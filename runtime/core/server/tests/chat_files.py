@@ -101,7 +101,7 @@ def composed(binary):
             compose(owner, instance, "send", {"text": ""}, altered, event_id=first_id, status=409)
             compose(owner, instance, "send", {"text": ""}, first, status=409)
             def count(db):
-                return db.execute("SELECT count(*) FROM row_chat_files").fetchone()[0]
+                return db.execute("SELECT count(*) FROM row_attachment_files").fetchone()[0]
 
             reply = (str(uuid4()), "peer.txt", b"concurrent peer")
             new_root = (str(uuid4()), "owner.txt", b"concurrent owner")
@@ -109,7 +109,7 @@ def composed(binary):
             compose(peer, instance, "reply", {**args, "rootId": "missing"}, [reply], status=422)
             with sqlite3.connect(database) as db:
                 assert count(db) == 2
-                db.execute("""CREATE TRIGGER fail_bundle BEFORE INSERT ON row_chat_files
+                db.execute("""CREATE TRIGGER fail_bundle BEFORE INSERT ON row_attachment_files
                     WHEN NEW.name='abort.txt' BEGIN SELECT RAISE(ABORT, 'forced rollback'); END""")
             aborted = [(str(uuid4()), "before.txt", b"before"), (str(uuid4()), "abort.txt", b"abort")]
             compose(owner, instance, "send", {"text": "Should roll back"}, aborted, status=500)
@@ -209,14 +209,14 @@ def check(binary):
             upload(owner, key, instance, b"other", id=file_id, status=409)
             route = f"/api/chat-files/{file_id}?" + urlencode({"instance": instance})
             with sqlite3.connect(database) as db:
-                before = db.execute("SELECT count(*),sum(size) FROM row_chat_files").fetchone()
+                before = db.execute("SELECT count(*),sum(size) FROM row_attachment_files").fetchone()
                 assert before == (1, len(PNG))
                 db.execute("""CREATE TRIGGER reject_file_revision BEFORE UPDATE ON spaces
                     WHEN NEW.workload='fabrichat'
                     BEGIN SELECT RAISE(ABORT, 'test attachment rollback'); END""")
             rejected = upload(owner, key, instance, b"rollback", status=500)
             with sqlite3.connect(database) as db:
-                assert db.execute("SELECT count(*),sum(size) FROM row_chat_files").fetchone() == before
+                assert db.execute("SELECT count(*),sum(size) FROM row_attachment_files").fetchone() == before
                 db.execute("DROP TRIGGER reject_file_revision")
             request(port, "GET", route.replace(file_id, rejected), owner.cookie, status=404)
             preview, contents = request(port, "GET", route + "&preview=true", reader_cookie)
@@ -245,7 +245,7 @@ def check(binary):
             ], status=413)
             assert len(owner.view("fabrichat", instance=instance)["messages"]) == 1
             with sqlite3.connect(database) as db:
-                assert db.execute("SELECT count(*),sum(size) FROM row_chat_files").fetchone() == (
+                assert db.execute("SELECT count(*),sum(size) FROM row_attachment_files").fetchone() == (
                     17, 15 * BLOCK + len(PNG) + len(script),
                 )
             owner.event("fabrichat", "send", {"text": "Many small files"}, instance=other_instance)
@@ -257,9 +257,9 @@ def check(binary):
                     """WITH RECURSIVE slots(n) AS (
                        VALUES (1) UNION ALL SELECT n+1 FROM slots WHERE n<255
                     )
-                    INSERT INTO row_chat_files(scope,id,message_id,name,media_type,body,size)
-                    SELECT scope,lower(hex(randomblob(16))),message_id,name,media_type,body,size
-                    FROM row_chat_files CROSS JOIN slots WHERE id=?""",
+                    INSERT INTO row_attachment_files(workload,scope,relation,id,message_id,name,media_type,body,size)
+                    SELECT workload,scope,relation,lower(hex(randomblob(16))),message_id,name,media_type,body,size
+                    FROM row_attachment_files CROSS JOIN slots WHERE id=?""",
                     (seed,),
                 )
             upload(owner, other_key, other_instance, b"y", status=413)

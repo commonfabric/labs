@@ -1,9 +1,9 @@
-//! Local, addressed membership for named shared FabriChat instances.
+//! Local addressed membership and workload-scoped use of shared rosters.
 
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -19,9 +19,95 @@ pub(super) fn install(db: &Connection) -> Result<()> {
            room TEXT NOT NULL, actor TEXT NOT NULL, generation INTEGER NOT NULL,
            PRIMARY KEY(room,actor), FOREIGN KEY(room) REFERENCES shared_chat_rooms(id)
          ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS shared_room_workloads(
+           room TEXT NOT NULL, workload TEXT NOT NULL,
+           PRIMARY KEY(room,workload), FOREIGN KEY(room) REFERENCES shared_chat_rooms(id)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS shared_room_admission(
+           workload TEXT PRIMARY KEY, mode TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS shared_room_adoption(
+           singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+         ) STRICT;
          CREATE INDEX IF NOT EXISTS shared_chat_actor ON shared_chat_members(actor,generation,room);
          CREATE INDEX IF NOT EXISTS shared_chat_owner ON shared_chat_rooms(owner,id);",
     )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Admission {
+    OwnerSelectedRoster,
+}
+
+impl Admission {
+    pub(super) fn verify(self, program: &Program) -> Result<()> {
+        if program.private_space
+            || program.observation.is_some()
+            || program.embedding.is_some()
+            || program.compiled.has_scheduled_effects()
+            || program.compiled.kept_flat_map().is_some()
+            || super::child_viewers::enabled(program)
+        {
+            return Err(Failure::new(
+                409,
+                "A shared roster requires a local public room workload",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn legacy_workload(programs: &BTreeMap<String, Program>) -> Option<&str> {
+    programs
+        .iter()
+        .find(|(_, program)| program.legacy_room_authority)
+        .map(|(name, _)| name.as_str())
+}
+
+pub(super) fn pin(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<()> {
+    let held: Option<String> = tx
+        .query_row(
+            "SELECT mode FROM shared_room_admission WHERE workload=?1",
+            [workload],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let next = program
+        .room_admission
+        .map(|rule| serde_json::to_string(&rule))
+        .transpose()?;
+    if held
+        .as_ref()
+        .is_some_and(|mode| Some(mode) != next.as_ref())
+    {
+        return Err(Failure::new(
+            409,
+            "The stored workload has a different room admission rule",
+        ));
+    }
+    if let Some(next) = next.filter(|_| held.is_none()) {
+        tx.execute(
+            "INSERT INTO shared_room_admission VALUES(?1,?2)",
+            params![workload, next],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn adopt_legacy(
+    tx: &Transaction<'_>,
+    programs: &BTreeMap<String, Program>,
+) -> Result<()> {
+    if let Some(workload) = legacy_workload(programs)
+        && tx.execute("INSERT OR IGNORE INTO shared_room_adoption VALUES(1)", [])? != 0
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO shared_room_workloads SELECT id,?1 FROM shared_chat_rooms",
+            [workload],
+        )?;
+    }
     Ok(())
 }
 
@@ -82,9 +168,21 @@ pub(super) fn admitted_home_room(
 
 pub(super) fn admitted(
     tx: &Transaction<'_>,
+    workload: &str,
+    program: &Program,
     actor: &Session,
     room: Uuid,
 ) -> Result<(String, String)> {
+    if program.room_admission.is_none()
+        || !program.legacy_room_authority && super::has_cfc_metadata(tx)?
+        || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM shared_room_workloads WHERE room=?1 AND workload=?2)",
+            params![room.to_string(), workload],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(unknown());
+    }
     let title = admitted_title(tx, actor, room)?.ok_or_else(unknown)?;
     Ok((store_scope(room), title))
 }
@@ -96,6 +194,7 @@ pub(crate) enum Command {
     Grant { room: Uuid, member: Uuid },
     Revoke { room: Uuid, member: Uuid },
     Leave { room: Uuid },
+    BindWorkload { room: Uuid, workload: String },
 }
 
 fn listed(db: &Connection, actor: &Session) -> Result<Vec<(String, String, bool)>> {
@@ -214,9 +313,6 @@ impl Store {
         command: Command,
     ) -> Result<Vec<Change>> {
         actor.require_writer()?;
-        if !self.programs.contains_key("fabrichat") {
-            return Err(unknown());
-        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -225,6 +321,7 @@ impl Store {
         let mut changes = Vec::new();
         match command {
             Command::Create { room, title } => {
+                let workload = legacy_workload(&self.programs).ok_or_else(unknown)?;
                 let title = title.trim();
                 if title.is_empty() || title.chars().count() > 120 {
                     return Err(Failure::new(422, "Use a room title of 1 to 120 characters"));
@@ -242,8 +339,11 @@ impl Store {
                     if !matches {
                         return Err(Failure::new(409, "Room ID is already in use"));
                     }
-                } else if directory {
-                    changes.extend(update_home(&tx, &actor.id)?);
+                } else {
+                    bind_workload(&tx, room, workload)?;
+                    if directory {
+                        changes.extend(update_home(&tx, &actor.id)?);
+                    }
                 }
             }
             Command::Grant { room, member } => {
@@ -271,10 +371,22 @@ impl Store {
                 remove_member(&tx, room, &member, directory, &mut changes)?;
             }
             Command::Leave { room } => {
-                admitted(&tx, actor, room)?;
+                admitted_title(&tx, actor, room)?.ok_or_else(unknown)?;
                 if !remove_member(&tx, room, &actor.id, directory, &mut changes)? {
                     return Err(unknown());
                 }
+            }
+            Command::BindWorkload { room, workload } => {
+                if !is_owner(&tx, actor, room)? {
+                    return Err(unknown());
+                }
+                let program = self.programs.get(&workload).ok_or_else(unknown)?;
+                if program.room_admission.is_none()
+                    || !program.legacy_room_authority && super::has_cfc_metadata(&tx)?
+                {
+                    return Err(unknown());
+                }
+                bind_workload(&tx, room, &workload)?;
             }
         }
         tx.commit()?;
@@ -298,21 +410,38 @@ fn remove_member(
             clear_room_preferences(tx, member, room)?;
             changes.extend(update_home(tx, member)?);
         }
-        changes.push(Change {
-            workload: "fabrichat".into(),
-            scope: store_scope(room),
-        });
+        let scope = store_scope(room);
+        let mut query = tx.prepare_cached(
+            "SELECT workload FROM shared_room_workloads WHERE room=?1 ORDER BY workload",
+        )?;
+        for workload in query.query_map([room.to_string()], |row| row.get::<_, String>(0))? {
+            changes.push(Change {
+                workload: workload?,
+                scope: scope.clone(),
+            });
+        }
     }
     Ok(removed)
 }
 
-fn require_owner(tx: &Transaction<'_>, actor: &Session, room: Uuid, member: &str) -> Result<()> {
-    let owns = tx.query_row(
+fn bind_workload(tx: &Transaction<'_>, room: Uuid, workload: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO shared_room_workloads VALUES(?1,?2)",
+        params![room.to_string(), workload],
+    )?;
+    Ok(())
+}
+
+fn is_owner(tx: &Transaction<'_>, actor: &Session, room: Uuid) -> Result<bool> {
+    Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM shared_chat_rooms WHERE id=?1 AND owner=?2)",
         params![room.to_string(), actor.id],
         |row| row.get::<_, bool>(0),
-    )?;
-    if !owns {
+    )?)
+}
+
+fn require_owner(tx: &Transaction<'_>, actor: &Session, room: Uuid, member: &str) -> Result<()> {
+    if !is_owner(tx, actor, room)? {
         return Err(unknown());
     }
     if actor.id == member {

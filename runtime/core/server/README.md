@@ -94,6 +94,51 @@ Topics uses the checked lookup for the public fields of its selected discussion.
 Its compatibility route still includes archive and discussion data with the
 usual viewer-specific edit controls.
 
+## Carry undated issuer rows into a civil period
+
+A stopped workload upgrade can include a `periodCarry` declaration in the
+successor artifact's display metadata. Name the executable `from` and `to`
+digests, `source` and `target` relations, the text `identity` field, and the
+target's integer `day` and `round` fields. An optional `referencedRelation`
+filters out absent targets. An optional `enumField` has a corresponding
+`allowed` list of permitted legacy values.
+
+The checked source relation and its issuer remain unchanged. The target must be
+a new, empty public issuer relation with exactly the existing payload and the
+two added fields. The host uses one observed civil day and round zero. The day
+marks the initial display period. Existing rows keep their source keys, issuer,
+and prior receipts. The ordinary stopped upgrade rules still apply, and the
+carry requires one unlabeled public scope.
+
+The store records which rows came from the predecessor. An authorized event that
+writes or deletes that same scoped row marks its carry evidence as superseded in
+the same transaction. The retained Lunch Poll migration uses the shared recipe
+and keeps its original provenance table readable.
+
+## Search a declared public projection
+
+An authored pattern can declare
+`publicSearchLookup(window, position, title,
+body)` over a bounded keyed public
+projection. Position must be an integer and title and body must select distinct
+text fields. The approved names can alias physical fields. Each installed
+workload maintains its own search class and updates it in the committed
+source-row transaction.
+
+Signed-in users can call `GET /api/search?workload=<id>&query=<text>`, with
+optional `prefix=true`. Results include at most 20 rows with rank and UTF-16
+highlight spans. `GET /api/search/subscribe` takes the same options and watches
+only changes to that workload. Restarts keep the index, and checkpoint forks
+rebuild the branch's index from its saved rows. A changed binding requires a
+separate installation. Adding a declaration to a populated workload uses a
+stopped upgrade to build its index.
+
+Topics declares the same binding and retains its archive and activity
+projections. During the stopped upgrade to its current lock revision, the host
+builds the declared index and retires the previous derived index. Archived rows
+and receipts remain readable. Existing Topics query URLs without a workload
+parameter still select Topics.
+
 ## Package and run a release
 
 From the build checkout, make a new release directory. The launcher builds the
@@ -353,6 +398,35 @@ inputs. The host supplies them only after its existing room admission and uses
 the same collection layout for the room and direct thread. Earlier FabriChat
 artifacts retain their executable digests and row storage.
 
+## Shared roster admission
+
+An operator can install a local public workload with
+`--room-admission
+ownerSelectedRoster`. A room owner enables that workload for
+an existing shared room by posting the following command to `/api/chat-rooms`:
+
+```json
+{
+  "action": "bindWorkload",
+  "room": "72b28a20-a3da-4b7e-8451-cc3f66737e9c",
+  "workload": "room-notebook"
+}
+```
+
+The owner and currently granted members can address that partition with the
+workload and the `shared:<room-uuid>` instance. Events, views, receipts and
+subscriptions use that partition. The general partition and other rooms have
+independent rows. A member who loses access cannot fetch the room or replay its
+old receipts, and that member's live subscriptions close in every workload bound
+to the room. After backup restore the existing roster generation fence still
+requires a fresh grant.
+
+Existing shared rooms keep their original default workload when the server opens
+a legacy database. Room creation, the Home personal-room directory, and the
+existing client room picker retain their compatibility behavior. This slice adds
+shared roster admission for an installed local workload and uses the existing
+room provisioning endpoint.
+
 ## View subscriptions
 
 A browser opens `GET /api/subscribe?workload=lunch_poll` for the poll. For a
@@ -469,9 +543,28 @@ endpoint. The host resolves the declared mapping after scope admission, and the
 canonical verb, file fingerprints and retry ID identify the original outcome.
 
 FabriChat declares its existing send and reply mappings in the startup catalog.
-Its earlier receipts, membership flow, and file table carry forward. Local
+Its earlier receipts, membership flow, and attachment bytes carry forward. Local
 generic attachments remain restricted to public collections and the existing
 local policy boundary.
+
+### Converting historical attachment storage
+
+Before starting this host on an existing database with historical attachments,
+stop its writer and retain the pre-upgrade database backup and matching restore
+journal. Run the candidate binary with the same release environment used for
+startup:
+
+```sh
+commonfabric-row-server --migrate-attachments /absolute/path/to/space.sqlite
+```
+
+Run this per database with historical attachments. It takes the writer lock and
+commits the file records, format fence, and removal of the old table together.
+It preserves attachment UUIDs, order, metadata, bytes, and event receipts. A
+repeat reports zero copied. A table with no historical attachments does not
+block startup. An old host cannot reopen the migrated format. To roll back, use
+the retained pre-upgrade database and journal with the matching old host,
+accounting for any writes accepted since the backup.
 
 ## Primitive columns for new authored installations
 

@@ -65,6 +65,7 @@ export type CompileResult =
     template?: TemplateNode[];
     publicReferenceLookup?: PublicReferenceLookup;
     publicRecordLookup?: Lowering["publicRecordLookup"];
+    publicSearchLookup?: Lowering["publicSearchLookup"];
     publicTextIndex?: Lowering["publicTextIndex"];
     mixedIssuerStorage?: Lowering["mixedIssuerStorage"];
     childApplications: ReturnType<typeof bindChildSites>["applications"];
@@ -286,6 +287,9 @@ function checkPattern(
       ...(template ? { template } : {}),
       ...(compiler.mixedIssuerStorage
         ? { mixedIssuerStorage: compiler.mixedIssuerStorage }
+        : {}),
+      ...(compiler.publicSearchLookup
+        ? { publicSearchLookup: compiler.publicSearchLookup }
         : {}),
       ...(compiler.publicTextIndex
         ? {

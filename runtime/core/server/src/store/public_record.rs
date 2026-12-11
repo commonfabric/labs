@@ -121,6 +121,15 @@ impl Lookup {
             }
             Some(_) => {}
         }
+        self.read_at(connection, workload, key)
+    }
+
+    pub(super) fn read_at(
+        &self,
+        connection: &Connection,
+        workload: &str,
+        key: &str,
+    ) -> Result<Record> {
         let source = row_storage::seek(connection, workload, "", &self.relation, key)?
             .ok_or_else(unknown)?;
         let mut projection = Map::new();

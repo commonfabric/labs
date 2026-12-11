@@ -18,7 +18,7 @@ def connect(path, mode):
 
 
 def metadata(db):
-    if db.execute("PRAGMA user_version").fetchone() not in ((1,), (2,), (3,), (4,)):
+    if db.execute("PRAGMA user_version").fetchone() not in ((1,), (2,), (3,), (4,), (5,)):
         raise ValueError("Unsupported row store format")
     row = db.execute(
         "SELECT store_id,generation,epoch,reserved FROM writer_meta WHERE singleton=1"

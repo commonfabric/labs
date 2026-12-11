@@ -142,6 +142,12 @@ export class Lowering {
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
   publicRecordLookup?: { window: string; fields: string[] };
+  publicSearchLookup?: {
+    window: string;
+    position: string;
+    title: string;
+    body: string;
+  };
   publicTextIndex?: { relation: string; referenceField: string };
   mixedIssuerStorage?: { relation: string; columns: Record<string, string> };
   readonly sourceModules: Record<string, string> = Object.create(null);
@@ -388,6 +394,24 @@ export class Lowering {
               window: this.#referenceName(window),
               fields,
             };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicSearchLookup",
+              prototype,
+              4,
+            )
+          ) {
+            if (this.publicSearchLookup) {
+              refuse(declaration, "Declare one public search lookup");
+            }
+            const [window, position, title, body] = declaration.initializer
+              .arguments.map(
+                (field) => this.#referenceName(field),
+              );
+            this.publicSearchLookup = { window, position, title, body };
             continue;
           }
           if (

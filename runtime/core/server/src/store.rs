@@ -8,6 +8,7 @@ mod view_clock;
 mod view_positions;
 use view_cache::SharedViews;
 pub(crate) use view_cache::ViewConsumer;
+pub(crate) mod attachment_migration;
 pub(crate) mod chat_files;
 mod collection_inputs;
 mod collection_layout;
@@ -31,8 +32,10 @@ pub(crate) mod lunch_period;
 mod mixed_rows;
 mod nearest;
 mod peer_generation;
+mod period_carry;
 mod public_record;
 mod public_rules;
+mod public_search;
 mod reference_lookup;
 pub(crate) mod room_access;
 mod row_storage;
@@ -43,7 +46,7 @@ mod topics_links;
 mod topics_mentions;
 mod topics_search;
 pub(crate) mod transform;
-pub(crate) use topics_search::TopicSearch;
+pub(crate) use public_search::Window as PublicSearchWindow;
 pub(crate) mod upgrade;
 pub(crate) mod wal;
 #[cfg(test)]
@@ -100,6 +103,7 @@ pub(crate) struct Program {
     pub(crate) display: Arc<Value>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
+    public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
     pub(crate) presentation_style: Option<String>,
@@ -113,7 +117,9 @@ pub(crate) struct Program {
     layouts: BTreeMap<String, collection_layout::Layout>,
     collection_inputs: collection_inputs::Inputs,
     attachment_view: Option<Box<chat_files::Projection>>,
-    legacy_attachment_store: bool,
+    legacy_attachment_authority: bool,
+    room_admission: Option<room_access::Admission>,
+    legacy_room_authority: bool,
     layout_source: Value,
     text_layout: Option<(String, locked_text::Layout)>,
     mixed_layout: Option<(String, mixed_rows::Layout)>,
@@ -183,7 +189,9 @@ impl Program {
             layouts: BTreeMap::new(),
             collection_inputs: BTreeMap::new(),
             attachment_view: None,
-            legacy_attachment_store: false,
+            legacy_attachment_authority: false,
+            room_admission: None,
+            legacy_room_authority: false,
             layout_source: json!({}),
             text_layout: None,
             mixed_layout: None,
@@ -200,6 +208,7 @@ impl Program {
             display: Arc::default(),
             reference_lookup: None,
             public_record: None,
+            public_search: None,
             startup_description: String::new(),
             startup_default: false,
             presentation_style: None,
@@ -240,8 +249,25 @@ pub(crate) struct Turn {
     pub(crate) change: Option<Change>,
 }
 
+// A test controller pauses one admitted turn while it owns its writer
+// worker and a SQLite write transaction. The production build has no controller.
+#[cfg(feature = "test-writer-hold")]
+fn hold_test_writer(id: uuid::Uuid) -> std::io::Result<()> {
+    use std::{io::Read, os::unix::net::UnixStream, time::Duration};
+
+    if let Ok(target) = std::env::var("CF_ROW_TEST_WRITER_HOLD")
+        && let Some((event, socket)) = target.split_once(' ')
+        && event.parse::<uuid::Uuid>().ok() == Some(id)
+    {
+        let mut controller = UnixStream::connect(socket)?;
+        controller.set_read_timeout(Some(Duration::from_secs(60)))?;
+        controller.read_exact(&mut [0])?;
+    }
+    Ok(())
+}
+
 impl Store {
-    pub(crate) fn open(path: &Path, mut programs: BTreeMap<String, Program>) -> Result<Self> {
+    fn writer_path(path: &Path) -> Result<PathBuf> {
         // Resolve directory and file symlinks so aliases share the writer lock.
         let path = if path.exists() {
             path.canonicalize().map_err(Failure::internal)?
@@ -265,6 +291,11 @@ impl Store {
                 ));
             }
         }
+        Ok(path)
+    }
+
+    pub(crate) fn open(path: &Path, mut programs: BTreeMap<String, Program>) -> Result<Self> {
+        let path = Self::writer_path(path)?;
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
@@ -284,13 +315,23 @@ impl Store {
             topics_search::install(&mut db, program)?;
         }
 
+        {
+            let tx = db.transaction()?;
+            room_access::adopt_legacy(&tx, &programs)?;
+            tx.commit()?;
+        }
         for (name, program) in &mut programs {
             collection_layout::install(&mut db, name, &program.layouts)?;
             let tx = db.transaction()?;
             mixed_rows::install_program(&tx, name, program)?;
             locked_text::install_program(&tx, name, program)?;
+            public_search::install(&tx, name, program)?;
+            if name == "topics" {
+                topics_search::retire_legacy_index(&tx, program)?;
+            }
             collection_inputs::bind(&tx, name, program)?;
             chat_files::bind(&tx, name, program)?;
+            room_access::pin(&tx, name, program)?;
             tx.commit()?;
             program.install_windows(name, &db)?;
         }
@@ -536,13 +577,21 @@ impl Store {
         Ok(output)
     }
 
-    pub(crate) fn update_topic_search(&mut self, window: &mut TopicSearch) -> Result<Value> {
+    pub(crate) fn update_public_search(
+        &mut self,
+        workload: &str,
+        window: &mut PublicSearchWindow,
+    ) -> Result<Value> {
         let program = self
             .programs
-            .get("topics")
-            .ok_or_else(|| Failure::new(404, "Topics search is unavailable"))?;
+            .get(workload)
+            .ok_or_else(public_search::unknown)?;
         self.writer.check_epoch(&self.db)?;
-        window.update(&mut self.db, program)
+        let mut reply = window.update(&mut self.db, workload, program)?;
+        if workload == "topics" && topics_search::supported(program) {
+            topics_search::enrich_search(&self.db, program, &mut reply)?;
+        }
+        Ok(reply)
     }
 
     pub(crate) fn set_topic_card_limit(&mut self, actor: &Session, shown: i64) -> Result<bool> {
@@ -560,14 +609,22 @@ impl Store {
         Ok(changed)
     }
 
-    pub(crate) fn search_topics(&mut self, query: &str, prefix: bool) -> Result<Value> {
+    pub(crate) fn search_public(
+        &mut self,
+        workload: &str,
+        input: &str,
+        prefix: bool,
+    ) -> Result<Value> {
         let program = self
             .programs
-            .get("topics")
-            .ok_or_else(|| Failure::new(404, "Topics search is unavailable"))?;
+            .get(workload)
+            .ok_or_else(public_search::unknown)?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let output = topics_search::read(&tx, program, query, prefix)?;
+        let mut output = public_search::read(&tx, workload, program, input, prefix)?;
+        if workload == "topics" && topics_search::supported(program) {
+            topics_search::enrich_search(&tx, program, &mut output)?;
+        }
         tx.commit()?;
         Ok(output)
     }
@@ -591,16 +648,21 @@ impl Store {
              FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
             [], |r| Ok((r.get(0)?,r.get(1)?))
         )?;
-        if version > row_storage::TYPED_SCHEMA_VERSION || (tables > 0 && known != 4) {
+        if version > row_storage::ATTACHMENTS_SCHEMA_VERSION || (tables > 0 && known != 4) {
             return Err(Failure::new(500, "Unsupported row database format"));
         }
+        attachment_migration::require_unified(&db)?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              PRAGMA fullfsync=ON;
              PRAGMA checkpoint_fullfsync=ON;
-             PRAGMA foreign_keys=ON;
-             CREATE TABLE IF NOT EXISTS sessions(
+             PRAGMA foreign_keys=ON;",
+        )?;
+        // A new space installs all base tables under one durable commit.
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions(
                token_hash TEXT PRIMARY KEY, actor TEXT NOT NULL
              );
              CREATE TABLE IF NOT EXISTS spaces(
@@ -629,12 +691,11 @@ impl Store {
                FOREIGN KEY(workload,scope) REFERENCES spaces(workload,scope)
              );",
         )?;
-        boolean_undo::install(&db)?;
-        scalar_observation::install_schema(&db)?;
-        crate::effects::tools::install(&db)?;
-        embedding::install(&db)?;
+        boolean_undo::install(&tx)?;
+        scalar_observation::install_schema(&tx)?;
+        crate::effects::tools::install(&tx)?;
+        embedding::install(&tx)?;
         if version == 0 {
-            let tx = db.transaction()?;
             tx.execute_batch(
                 "ALTER TABLE receipts RENAME TO legacy_receipts;
                 CREATE TABLE receipts(
@@ -650,41 +711,40 @@ impl Store {
                 DROP TABLE legacy_receipts;
                 PRAGMA user_version=1;",
             )?;
-            tx.commit()?;
         }
-        let accepts_null_revision = db.query_row(
+        let accepts_null_revision = tx.query_row(
             "SELECT \"notnull\"=0 FROM pragma_table_info('spaces') WHERE name='revision'",
             [],
             |row| row.get::<_, bool>(0),
         )?;
         if accepts_null_revision {
-            db.execute("UPDATE spaces SET revision=0 WHERE revision IS NULL", [])?;
+            tx.execute("UPDATE spaces SET revision=0 WHERE revision IS NULL", [])?;
         }
-        session_role::install(&db)?;
-        lunch_period::install(&db)?;
-        civil_calendar::install(&db)?;
-        view_clock::install(&db)?;
-        room_access::install(&db)?;
-        chat_files::install(&db)?;
-        upgrade::install(&db)?;
-        transform::install(&db)?;
-        peer_generation::install(&db)?;
-        public_rules::install(&db)?;
-        row_storage::install(&db)?;
-        kept_rows::install(&db)?;
-        actor_positions::install(&db)?;
-        child_viewers::install(&db)?;
-        source_debug::install(&db)?;
-        view_positions::install(&db)?;
-        let tx = db.unchecked_transaction()?;
+        session_role::install(&tx)?;
+        period_carry::install(&tx)?;
+        lunch_period::install(&tx)?;
+        civil_calendar::install(&tx)?;
+        view_clock::install(&tx)?;
+        room_access::install(&tx)?;
+        chat_files::install(&tx)?;
+        upgrade::install(&tx)?;
+        transform::install(&tx)?;
+        peer_generation::install(&tx)?;
+        public_rules::install(&tx)?;
+        row_storage::install(&tx)?;
+        kept_rows::install(&tx)?;
+        actor_positions::install(&tx)?;
+        child_viewers::install(&tx)?;
+        source_debug::install(&tx)?;
+        view_positions::install(&tx)?;
         nearest::install(&tx)?;
+        commonfabric_core_store::labels::install_schema(&tx).map_err(Failure::internal)?;
+        commonfabric_core_store::effects::install_schema(&tx).map_err(Failure::internal)?;
+        effects::install_scheduled(&tx)?;
+        dialog::install(&tx)?;
+        collection_layout::install_schema(&tx)?;
+        collection_inputs::install_schema(&tx)?;
         tx.commit()?;
-        commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
-        commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
-        effects::install_scheduled(&db)?;
-        dialog::install(&db)?;
-        collection_layout::install_schema(&db)?;
-        collection_inputs::install_schema(&db)?;
         Ok(db)
     }
 
@@ -912,6 +972,8 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
+        #[cfg(feature = "test-writer-hold")]
+        hold_test_writer(batch[0].event.id).map_err(Failure::internal)?;
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut log = BatchLog::with_image(self.image.clone());
         for (admission, actor) in batch.iter().zip(actors) {
@@ -1014,11 +1076,14 @@ fn instance_scope(
     instance: Option<InstanceId>,
 ) -> Result<Option<(String, String)>> {
     let Some(id) = instance else { return Ok(None) };
-    if name != "fabrichat" {
-        return Err(Failure::new(404, "Unknown instance"));
-    }
+    let program = programs
+        .get(name)
+        .ok_or_else(|| Failure::new(404, "Unknown instance"))?;
     if let InstanceId::Shared(room) = id {
-        return room_access::admitted(tx, actor, room).map(Some);
+        return room_access::admitted(tx, name, program, actor, room).map(Some);
+    }
+    if !program.legacy_room_authority {
+        return Err(Failure::new(404, "Unknown instance"));
     }
     let (_, directory) = read_view(tx, programs, "home", actor, None, None)?;
     let key = id.to_string();
@@ -1459,7 +1524,7 @@ fn apply_event(
     let raw = &admission.event;
     let attachments = admission.attachments.as_ref();
     let composition = chat_files::admit(tx, program, &raw.action, attachments.is_some())?;
-    if composition.is_some() && !program.legacy_attachment_store && !rules.is_empty() {
+    if composition.is_some() && !program.legacy_attachment_authority && !rules.is_empty() {
         return Err(Failure::new(
             422,
             "Attachment composition requires a local workload",
@@ -1732,7 +1797,6 @@ fn apply_event(
                     workload: name,
                     scope,
                     relation: projection.relation(),
-                    legacy: program.legacy_attachment_store,
                 };
                 let key = bundle.target_row(tx, &target, composer, actor, &output["patches"])?;
                 Ok::<_, Failure>((target, bundle, key.to_owned()))
@@ -1746,8 +1810,11 @@ fn apply_event(
         if let Some((target, bundle, key)) = files {
             bundle.insert(tx, &target, &key)?;
         }
-        if name == "lunch_poll" && scope.is_empty() && civil_clock.is_some() {
-            lunch_period::mark_superseded(tx, &output["patches"])?;
+        if civil_clock.is_some() {
+            period_carry::mark_superseded(tx, name, scope, &output["patches"])?;
+        }
+        if scope.is_empty() && program.public_search.is_some() {
+            public_search::apply(tx, name, program, &output["patches"])?;
         }
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
             topics_search::apply(tx, &output["patches"])?;
@@ -1972,6 +2039,9 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
     nearest::apply(tx, name, scope, program, &result["patches"])?;
     apply(tx, name, scope, &result["patches"], None)?;
     kept_rows::apply(tx, program, name, scope, &result["patches"])?;
+    if scope.is_empty() && program.public_search.is_some() {
+        public_search::apply(tx, name, program, &result["patches"])?;
+    }
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         topics_search::apply(tx, &result["patches"])?;
     }

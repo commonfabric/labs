@@ -52,6 +52,7 @@
   },
   {
     "id": "fabrichat",
+    "roomAdmission": "ownerSelectedRoster",
     "attachmentView": {
       "relation": "messages",
       "source": "messages",
@@ -170,15 +171,18 @@
     "predecessors": [
       {
         "path": "row-patterns/playable/history/topics-v5.json",
+        "inheritPublicSearch": true,
         "digest": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136"
       },
       {
         "path": "row-patterns/playable/history/topics-v4.json",
+        "inheritPublicSearch": true,
         "digest": "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b",
         "successor": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136"
       },
       {
         "path": "row-patterns/playable/history/topics-v3.json",
+        "inheritPublicSearch": true,
         "digest": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
         "successor": "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b"
       },

@@ -109,6 +109,8 @@ pub(crate) struct Artifact {
     pub(super) embedding: Option<super::embedding::Declaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) attachment_view: Option<Box<super::chat_files::Projection>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) room_admission: Option<super::room_access::Admission>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) civil_calendar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1013,21 @@ impl Artifact {
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
             .with_field_lock(&self.field_lock.to_string())?;
         if let Some(observation) = &self.observation {
+            if self.attachment_view.is_some()
+                || self.display.as_ref().is_some_and(|display| {
+                    [
+                        "publicRecordLookup",
+                        "publicSearchLookup",
+                        "publicReferenceLookup",
+                    ]
+                    .iter()
+                    .any(|key| display.get(key).is_some())
+                })
+            {
+                return Err(refused(
+                    "Public lookups and attachments are unavailable for scalar observation artifacts",
+                ));
+            }
             // A client pin covers all executable bytes, including the scalar entry.
             program.plan["observation"] = serde_json::to_value(observation)?;
             program.digest = super::hash(program.plan.to_string().as_bytes());
@@ -1041,6 +1058,11 @@ impl Artifact {
                         refused("A public text index needs field-locked public issuer text rows")
                     })?;
                 program.text_layout = Some((declaration.relation, layout));
+            }
+            if let Some(lookup) = display.get("publicSearchLookup") {
+                program.public_search = Some(Box::new(super::public_search::Binding::verify(
+                    lookup, &program,
+                )?));
             }
             if let Some(lookup) = display.get("publicRecordLookup") {
                 program.public_record =
@@ -1090,12 +1112,18 @@ impl Artifact {
         program
             .collection_inputs
             .clone_from(&self.collection_inputs);
-        program.legacy_attachment_store = trusted == Some("fabrichat");
+        program.legacy_attachment_authority = trusted == Some("fabrichat");
         if let Some(attachment) = &self.attachment_view {
             attachment.verify(&program)?;
             program.attachment_view = Some(attachment.clone());
         }
-        program.verify_legacy_attachment_relation()?;
+        program.legacy_room_authority = trusted == Some("fabrichat");
+        program.room_admission = self.room_admission.or(program
+            .legacy_room_authority
+            .then_some(super::room_access::Admission::OwnerSelectedRoster));
+        if let Some(admission) = program.room_admission {
+            admission.verify(&program)?;
+        }
         Ok(program)
     }
 
@@ -1124,7 +1152,7 @@ impl Artifact {
                 self.collection_inputs.is_empty() && !prior.collection_inputs.is_empty();
             let needs_attachment = prior.attachment_view.as_deref().is_some_and(|target| {
                 self.attachment_view.as_deref().is_none_or(|current| {
-                    prior.legacy_attachment_store && current.can_adopt_composer(target)
+                    prior.legacy_attachment_authority && current.can_adopt_composer(target)
                 })
             });
             if !needs_inputs && !needs_attachment {
@@ -1182,8 +1210,13 @@ impl Artifact {
                 "The upgrade changes the attachment projection for an existing plan",
             ));
         }
-        candidate.legacy_attachment_store |= installed.legacy_attachment_store;
-        candidate.verify_legacy_attachment_relation()?;
+        candidate.legacy_attachment_authority |= installed.legacy_attachment_authority;
+        if installed.legacy_room_authority {
+            candidate.legacy_room_authority = true;
+            let admission = super::room_access::Admission::OwnerSelectedRoster;
+            admission.verify(&candidate)?;
+            candidate.room_admission = Some(admission);
+        }
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
                 installed
@@ -1206,20 +1239,6 @@ impl Artifact {
 }
 
 impl Program {
-    fn verify_legacy_attachment_relation(&self) -> Result<()> {
-        if self.legacy_attachment_store
-            && self
-                .attachment_view
-                .as_deref()
-                .is_some_and(|declaration| !declaration.uses_legacy_relation())
-        {
-            return Err(refused(
-                "The preserved attachment store requires its original relation",
-            ));
-        }
-        Ok(())
-    }
-
     fn bind_civil_calendar(&mut self) -> Result<()> {
         if !self.compiled.view_inputs().time_bucket
             || self.plan["view"]
@@ -1530,6 +1549,7 @@ fn serialized(program: &Program) -> Result<String> {
         "collections": program.layout_source,
         "collectionInputs": program.collection_inputs,
         "attachmentView": program.attachment_view,
+        "roomAdmission": program.room_admission,
         "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
         "source": program.source.as_deref(),
         "display": program.display.as_ref(),
@@ -1898,6 +1918,15 @@ impl Store {
         }
         let linked = self.link_child(&mut artifact)?;
         let mut next = artifact.program(old)?;
+        if old.public_search.is_some() && old.public_search != next.public_search {
+            return Err(refused(
+                "A changed public search binding requires a separate installation",
+            ));
+        }
+        if old.room_admission.is_some() && old.room_admission != next.room_admission {
+            return Err(refused("The upgrade changes the named room admission rule"));
+        }
+        artifact.room_admission = next.room_admission;
         artifact
             .collection_inputs
             .as_mut()
@@ -1946,9 +1975,21 @@ impl Store {
             return Err(refused("The upgrade changes the declared civil calendar"));
         }
         artifact.civil_calendar = next.civil_calendar;
-        if carries_lunch && (workload != "lunch_poll" || !defaults.is_empty()) {
+        let carry = if carries_lunch {
+            if workload != "lunch_poll" || next.display.get("periodCarry").is_some() {
+                return Err(refused(
+                    "The retained period carry requires its reviewed recipe",
+                ));
+            }
+            Some(super::period_carry::Recipe::historical_lunch(old, &next)?)
+        } else if let Some(declaration) = next.display.get("periodCarry") {
+            super::period_carry::Recipe::selected(old, &next, declaration)?
+        } else {
+            None
+        };
+        if carry.is_some() && (expected.is_some() || !defaults.is_empty()) {
             return Err(refused(
-                "The period transition applies to Lunch Poll without migration defaults",
+                "A civil-period carry requires a stopped upgrade without defaults",
             ));
         }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
@@ -2022,6 +2063,11 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
         if expected.is_some() {
+            if old.public_search.is_none() && next.public_search.is_some() {
+                return Err(refused(
+                    "Adopting a new public search index requires a stopped upgrade",
+                ));
+            }
             let registered: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM crr_installed_patterns WHERE name=?1)",
                 [workload],
@@ -2052,9 +2098,9 @@ impl Store {
                 "The database does not contain one installed plan for this workload",
             ));
         }
-        if carries_lunch && instances != 1 {
+        if carry.is_some() && (instances != 1 || super::has_cfc_metadata(&tx)?) {
             return Err(refused(
-                "The period transition requires one public Lunch Poll",
+                "A civil-period carry requires one unlabeled public scope",
             ));
         }
         if !changes.is_empty() || !added_events.is_empty() {
@@ -2078,6 +2124,7 @@ impl Store {
         let primitive = super::locked_primitive::cutover(&tx, workload, old, &next)?;
         super::mixed_rows::install_program(&tx, workload, &next)?;
         super::locked_text::install_program(&tx, workload, &next)?;
+
         let boundary: i64 = tx.query_row(
             "SELECT coalesce(max(sequence),0) FROM event_batches",
             [],
@@ -2120,12 +2167,17 @@ impl Store {
             })
             .transpose()?;
         primitive.finish(&tx, workload)?;
+        super::public_search::install(&tx, workload, &next)?;
+        if workload == "topics" {
+            super::topics_search::retire_legacy_index(&tx, &next)?;
+        }
         super::locked_primitive::check(&tx, workload, &next)?;
         super::collection_inputs::bind(&tx, workload, &next)?;
         super::chat_files::bind(&tx, workload, &next)?;
+        super::room_access::pin(&tx, workload, &next)?;
         next.install_windows(workload, &tx)?;
-        let carry = carries_lunch
-            .then(|| super::lunch_period::carry_undated(&tx))
+        let evidence = carry
+            .map(|recipe| recipe.apply(&tx, workload, old))
             .transpose()?;
         if old.digest != next.digest || expected.is_some() {
             tx.execute(
@@ -2159,8 +2211,12 @@ impl Store {
         if let Some(progress) = transformed {
             report["transformation"] = progress;
         }
-        if let Some(carry) = carry {
-            report["undatedVoteCarry"] = carry;
+        if let Some(evidence) = evidence {
+            report[if carries_lunch {
+                "undatedVoteCarry"
+            } else {
+                "periodCarry"
+            }] = evidence;
         }
         tx.execute(
             "INSERT INTO crr_plan_cutovers(workload,revision,through_batch,prior_digest,report) VALUES (?1,?2,?3,?4,?5)",

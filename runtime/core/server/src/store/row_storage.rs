@@ -9,6 +9,7 @@ use super::mixed_rows;
 
 pub(super) const TEXT_SCHEMA_VERSION: u32 = 3;
 pub(super) const TYPED_SCHEMA_VERSION: u32 = 4;
+pub(super) const ATTACHMENTS_SCHEMA_VERSION: u32 = 5;
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     super::locked_text::install_schema(db)?;

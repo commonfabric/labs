@@ -24,7 +24,7 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 
 use crate::{
     App, Failure, Result, SearchQuery, ViewQuery, authenticated, cookie,
-    store::{Change, TopicSearch},
+    store::{Change, PublicSearchWindow},
     view_delta,
 };
 
@@ -256,21 +256,23 @@ pub(crate) async fn subscribe(
         .into_response())
 }
 
-/// Maintain a bounded public Topics search until the viewer closes its stream.
+/// Maintain a bounded public search until the viewer closes its stream.
 pub(crate) async fn search(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
 ) -> Result<Response> {
+    let workload = query.workload.unwrap_or_else(|| "topics".into());
+    let requested = workload.clone();
     let token = cookie(&headers, &app.cookie_name);
     let watches = app.changes.watches.clone();
     let (reply, window, mut watch, actor, token) = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            let mut window = TopicSearch::new(&query.query, query.prefix)?;
-            let reply = db.update_topic_search(&mut window)?;
+            let mut window = PublicSearchWindow::new(&query.query, query.prefix)?;
+            let reply = db.update_public_search(&requested, &mut window)?;
             let watch = watches.register(Change {
-                workload: "topics".into(),
+                workload: requested,
                 scope: String::new(),
             })?;
             Ok((reply, window, watch, actor, token))
@@ -295,13 +297,14 @@ pub(crate) async fn search(
             receiver.borrow_and_update();
             let session = token.clone();
             let expected = (actor.id.clone(), actor.role);
+            let requested = workload.clone();
             let updated = app
                 .with_store(move |db| {
                     let active = authenticated(db, session.as_deref())?;
                     if (active.id, active.role) != expected {
                         return Err(Failure::new(403, "Search session changed"));
                     }
-                    let reply = db.update_topic_search(&mut window)?;
+                    let reply = db.update_public_search(&requested, &mut window)?;
                     Ok((window, reply))
                 })
                 .await;

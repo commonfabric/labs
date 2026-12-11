@@ -156,9 +156,20 @@ withdrawn, the sender's outcome remains pending. Restoring the grant
 lets the sender confirm the historical outcome without recreating the
 rolled-back row. A fresh event commits normally on the restored target.
 The same fixture verifies source restore fencing and current target
-writer refusal. It exercises the configured public route only. Protected
-label translation, linked rollback across hosts, and deployment
-performance targets remain open.
+writer refusal.
+
+A three-host rehearsal restores source rows and one of two destinations
+from different checkpoints. The source advances to generation 2, and its
+destinations reach generations 3 and 1. Both read mirrors require current
+signed viewer statements and resume at the restored source position.
+A second destination restore preserves its generation floor and its original
+inbox receipts. Operators regrant rule admission to each destination for the
+source's new generation. The source records a separate acknowledgment for each
+fresh delivery. An inbox receipt does not recreate rows rolled back by restore.
+
+Atomic rollback across hosts, protected label translation, and deployment
+performance targets remain open. A public delivery awaiting confirmation can
+hold later routes behind it in the source queue.
 
 ## Gate
 

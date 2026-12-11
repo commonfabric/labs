@@ -57,6 +57,7 @@ fn artifact(old: bool) -> Artifact {
         observation: None,
         embedding: None,
         attachment_view: None,
+        room_admission: None,
         civil_calendar: false,
         boolean_undo: None,
         collection_inputs: Box::default(),

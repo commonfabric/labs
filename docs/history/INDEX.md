@@ -4,6 +4,10 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Compiled row implementation census](development/2026-12-10-compiled-row-milestone-census.md) — 2026-12-10, local work and owner decisions across M0–M12 at build 32.
+
+- [Rehearsing room admission, carried rows and search](development/2026-12-10-compiled-row-room-carry-search.md) — 2026-12-10, preserved room grants, provenance and archive search results across independent workloads.
+
 - [Declaring ballots, attachment submission and offline display](development/2026-12-10-compiled-row-ballot-storage-and-composer.md) — 2026-12-10, a populated storage cutover, atomic submission and removal of the browser fallback.
 
 - [Reading a thread and forking a workload](development/2026-12-10-compiled-row-thread-reads-and-forks.md) — 2026-12-10, scoped companion rows, typed reaction storage, catalog navigation and public workload forks.

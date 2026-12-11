@@ -1,16 +1,11 @@
-//! Integration for the installed public Topics workload's fixed title/body search.
+//! Topics compatibility projections for the board and archived discussions.
 
-use std::collections::BTreeSet;
-
-use commonfabric_core_store::search::{self, Document, Query};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
 use super::{Program, topics_activity, topics_mentions};
-
-const PUBLIC: u32 = 0;
 
 pub(super) fn supported(program: &Program) -> bool {
     let table = &program.plan["tables"]["topics"];
@@ -28,17 +23,6 @@ pub(super) fn supported(program: &Program) -> bool {
                 | topics_activity::TOPICS_V5
                 | topics_activity::TOPICS_V6
         )
-}
-
-fn document<'a>(key: &'a str, row: &'a Value) -> Result<Document<'a>> {
-    let corrupt = || Failure::new(500, "Invalid public Topics source row");
-    Ok(Document {
-        key,
-        class: PUBLIC,
-        position: row["number"].as_i64().ok_or_else(corrupt)?,
-        title: row["title"].as_str().ok_or_else(corrupt)?,
-        body: row["body"].as_str().ok_or_else(corrupt)?,
-    })
 }
 
 fn installed_revision(connection: &Connection, program: &Program) -> Result<Option<i64>> {
@@ -74,10 +58,7 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     }
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS row_topic_fts_version(
-           singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS public_topic_archive(
+        "CREATE TABLE IF NOT EXISTS public_topic_archive(
            row_key TEXT PRIMARY KEY, summary TEXT NOT NULL, detail TEXT NOT NULL
          ) WITHOUT ROWID;",
     )?;
@@ -88,6 +69,23 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     if super::topics_links::supported(program) {
         super::topics_links::install(&tx)?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Retire the old Topics-only search namespace after the declared index is built.
+pub(super) fn retire_legacy_index(tx: &Transaction<'_>, program: &Program) -> Result<()> {
+    if program.public_search.is_none() || !supported(program) {
+        return Ok(());
+    }
+    let legacy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='row_topic_fts_version')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !legacy {
+        return Ok(());
+    }
     let version: Option<i64> = tx
         .query_row(
             "SELECT version FROM row_topic_fts_version WHERE singleton=1",
@@ -95,148 +93,66 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
             |row| row.get(0),
         )
         .optional()?;
-    if version == Some(1) {
-        search::install(&tx)?;
-        tx.commit()?;
-        return Ok(());
+    match version {
+        None => return Ok(()),
+        Some(1) => {}
+        Some(_) => return Err(Failure::new(409, "Unknown legacy Topics search index")),
     }
-    if version.is_some() {
-        return Err(Failure::new(500, "Unsupported Topics search index version"));
+    let keys = tx
+        .prepare_cached("SELECT key FROM row_topic_fts_rows WHERE class=0")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in keys {
+        commonfabric_core_store::search::remove(tx, &key)?;
     }
-    search::install(&tx)?;
-    {
-        let mut select = tx.prepare(
-            "SELECT row_key,body FROM rows
-             WHERE workload='topics' AND scope='' AND relation='topics' ORDER BY row_key",
-        )?;
-        let mut rows = select.query([])?;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            let body: String = row.get(1)?;
-            let value: Value = serde_json::from_str(&body)?;
-            search::put(&tx, document(&key, &value)?)?;
-        }
-    }
-    tx.execute("INSERT INTO row_topic_fts_version VALUES (1,1)", [])?;
-    tx.commit()?;
+    // A previous binary can reconstruct this derived index if rolled back.
+    tx.execute("DELETE FROM row_topic_fts_version WHERE singleton=1", [])?;
     Ok(())
 }
 
 pub(super) fn apply(tx: &Transaction<'_>, patches: &Value) -> Result<()> {
-    let invalid = || Failure::new(500, "Invalid patch for public Topics index");
+    let invalid = || Failure::new(500, "Invalid patch for Topics references");
     for patch in patches.as_array().ok_or_else(invalid)? {
         if patch["table"] != "topics" {
             continue;
         }
         let key = patch["key"].as_str().ok_or_else(invalid)?;
         match patch.get("row") {
-            Some(Value::Null) => {
-                search::remove(tx, key)?;
-                topics_mentions::remove(tx, key)?;
-            }
-            Some(row) if row.is_object() => {
-                let document = document(key, row)?;
-                search::put(tx, document)?;
-                topics_mentions::replace(tx, key, row)?;
-            }
+            Some(Value::Null) => topics_mentions::remove(tx, key)?,
+            Some(row) if row.is_object() => topics_mentions::replace(tx, key, row)?,
             _ => return Err(invalid()),
         }
     }
     Ok(())
 }
 
-pub(super) fn read(
+pub(super) fn enrich_search(
     connection: &Connection,
     program: &Program,
-    input: &str,
-    prefix: bool,
-) -> Result<Value> {
-    if !supported(program) {
-        return Err(Failure::new(404, "Topics search is unavailable"));
-    }
-    let query = Query::new(input, prefix)
-        .map_err(|_| Failure::new(400, "Search supports at most 32 terms and 2048 bytes"))?;
-    let Some(revision) = installed_revision(connection, program)? else {
-        return Ok(json!({"ok":true,"revision":0,"hits":[]}));
-    };
-
-    let hits = search::ranks(connection, &BTreeSet::from([PUBLIC]), &query, false, 20)?;
-    response(connection, program, &query, revision, &hits)
-}
-
-fn response(
-    connection: &Connection,
-    program: &Program,
-    query: &Query,
-    revision: i64,
-    hits: &[search::Hit],
-) -> Result<Value> {
-    let mut select = connection.prepare_cached(
-        "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
-    )?;
-    let mut results = Vec::with_capacity(hits.len());
-    for hit in hits {
-        let body: String = select.query_row([&hit.key], |row| row.get(0))?;
-        let value: Value = serde_json::from_str(&body)?;
-        let document = document(&hit.key, &value)?;
-        let spans = query
-            .spans([document.title, document.body])?
-            .into_iter()
-            .map(|span| json!({"field":span.field,"start":span.start,"end":span.end}))
-            .collect::<Vec<_>>();
-        let mut result = json!({
-            "key":hit.key,"number":document.position,"title":document.title,"body":document.body,
-            "score":hit.score,"spans":spans
-        });
+    reply: &mut Value,
+) -> Result<()> {
+    let hits = reply["hits"]
+        .as_array_mut()
+        .ok_or_else(|| Failure::new(500, "Missing Topics search hit array"))?;
+    for hit in hits.iter_mut() {
+        let key = hit["key"]
+            .as_str()
+            .ok_or_else(|| Failure::new(500, "Missing Topics hit key"))?;
         if topics_activity::supported(program) {
-            result["activity"] = json!(topics_activity::summary(connection, &hit.key)?);
+            hit["activity"] = json!(topics_activity::summary(connection, key)?);
         }
-        results.push(result);
     }
-    archive_summaries(connection, &mut results, "key")?;
-    Ok(json!({"ok":true,"revision":revision,"hits":results}))
+    archive_summaries(connection, hits, "key")
 }
 
-pub(crate) struct TopicSearch {
-    query: Query,
-    maintained: search::Window,
-}
-
-impl TopicSearch {
-    pub(crate) fn new(input: &str, prefix: bool) -> Result<Self> {
-        let query = Query::new(input, prefix)
-            .map_err(|_| Failure::new(400, "Search supports at most 32 terms and 2048 bytes"))?;
-        let maintained = search::Window::new(query.clone(), BTreeSet::from([PUBLIC]), false, 20);
-        Ok(Self { query, maintained })
-    }
-
-    pub(super) fn update(
-        &mut self,
-        connection: &mut Connection,
-        program: &Program,
-    ) -> Result<Value> {
-        if !supported(program) {
-            return Err(Failure::new(404, "Topics search is unavailable"));
-        }
-        let revision = installed_revision(connection, program)?.unwrap_or(0);
-        self.maintained.update(connection)?;
-        response(
-            connection,
-            program,
-            &self.query,
-            revision,
-            self.maintained.rows(),
-        )
-    }
-}
-
-fn projection(document: Document<'_>) -> Value {
-    json!({
-        "key": document.key,
-        "number": document.position,
-        "title": document.title,
-        "body": document.body,
-    })
+fn projection(key: &str, row: &Value) -> Result<Value> {
+    let invalid = || Failure::new(500, "Invalid public Topics source row");
+    Ok(json!({
+        "key": key,
+        "number": row["number"].as_i64().ok_or_else(invalid)?,
+        "title": row["title"].as_str().ok_or_else(invalid)?,
+        "body": row["body"].as_str().ok_or_else(invalid)?,
+    }))
 }
 
 pub(super) fn is_archived(connection: &Connection, key: &str) -> Result<bool> {
@@ -275,7 +191,7 @@ pub(super) fn detail(
         let row = super::row_storage::seek(connection, "topics", "", "topics", key)?
             .map(Value::Object)
             .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
-        let topic = projection(document(key, &row)?);
+        let topic = projection(key, &row)?;
         (row, topic)
     };
     let archived: Option<String> = connection

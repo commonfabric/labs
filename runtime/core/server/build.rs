@@ -163,6 +163,7 @@ fn main() {
             fs::write(out_dir.join(filename), output.to_string())
                 .expect("Write the compiler output to OUT_DIR");
         }
+        let present_search = artifact["display"].get("publicSearchLookup").cloned();
         if let Some(predecessors) = entry
             .get_mut("predecessors")
             .and_then(serde_json::Value::as_array_mut)
@@ -182,16 +183,32 @@ fn main() {
                     "Predecessor digest does not match its retained plan at {}",
                     path.display()
                 );
-                for declaration in ["civilCalendar", "collectionInputs", "attachmentView"] {
+                for declaration in [
+                    "civilCalendar",
+                    "collectionInputs",
+                    "attachmentView",
+                    "roomAdmission",
+                ] {
                     if let Some(value) = predecessor.get(declaration) {
                         artifact[declaration] = value.clone();
                     }
+                }
+                if predecessor["inheritPublicSearch"] == true {
+                    let declared = present_search
+                        .as_ref()
+                        .expect("Retained public search requires a current source declaration");
+                    artifact["display"]["publicSearchLookup"] = declared.clone();
                 }
                 predecessor["artifact"] = artifact;
             }
         }
         entry["file"] = source.into();
-        for declaration in ["civilCalendar", "collectionInputs", "attachmentView"] {
+        for declaration in [
+            "civilCalendar",
+            "collectionInputs",
+            "attachmentView",
+            "roomAdmission",
+        ] {
             if let Some(value) = entry.get(declaration) {
                 artifact[declaration] = value.clone();
             }

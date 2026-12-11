@@ -114,6 +114,12 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   };
   let requestId: string | undefined;
   let referenceLookup: PublicReferenceLookup | undefined;
+  let searchLookup: {
+    window: string;
+    position: string;
+    title: string;
+    body: string;
+  } | undefined;
   let recordLookup: { window: string; fields: string[] } | undefined;
   let textIndex: { relation: string; referenceField: string } | undefined;
   let mixedLayout:
@@ -185,6 +191,15 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     publicTextIndex: (relation: string, referenceField: string) => {
       assert(textIndex === undefined);
       textIndex = { relation, referenceField };
+    },
+    publicSearchLookup: (
+      window: string,
+      position: string,
+      title: string,
+      body: string,
+    ) => {
+      assert(searchLookup === undefined);
+      searchLookup = { window, position, title, body };
     },
     publicRecordLookup: (window: string, fields: string[]) => {
       assert(recordLookup === undefined);
@@ -319,6 +334,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   return {
     referenceLookup,
     recordLookup,
+    searchLookup,
     textIndex,
     mixedLayout,
     event(actor: string, verb: string, args: Event, id: string, time: number) {
@@ -387,6 +403,7 @@ async function check(fixture: Fixture) {
   assertEquals(reference.referenceLookup, compiled.publicReferenceLookup);
   assertEquals(reference.textIndex, compiled.publicTextIndex);
   assertEquals(reference.recordLookup, compiled.publicRecordLookup);
+  assertEquals(reference.searchLookup, compiled.publicSearchLookup);
   assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
   const snapshot: Snapshot = {};
 

@@ -28,7 +28,7 @@ P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
 P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. One installed row-local flatMap has native, Wasm, JavaScript and SQLite agreement. Two rendered occurrences can target the same source row for editing. A stopped upgrade rebuilt every stored occurrence and preserved receipts. General callbacks remain open.
 D The reference crate evaluates checked functions in native and Wasm tests.
-P The verifier checks supported instructions and rejects invalid programs.
+P The verifier checks supported instructions and rejects invalid programs. Generated public scalar callbacks cover 64 valid plans, 192 inputs and 512 single-fault variants in native and Wasm tests.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
 P Declared confidentiality flows use the pinned writer-fit decision. Dynamic inputs, write-side integrity and compiler integration remain open.
 P Native and Wasm also accept the same bounded canonical flow-check request. The full plan-handle ABI remains open.
@@ -55,7 +55,7 @@ D Chromium runs the compiled poll and predicts eligible gestures in Wasm.
 P A three-browser relay trial measured voting; the complete target table remains open.
 """,
     "m4": """
-P Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.
+P A generated 101-topic board agrees with a separate calculation across the 50- and 100-card boundaries, off-screen references, retractions and a history-floor rebuild. Other join shapes remain open.
 P Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
 P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
@@ -63,7 +63,7 @@ P Readers of an installed public view share one preparation. Writers have their 
 P A parked Topics list rebuilds on return if its saved batch predates retained history. A shared indexed pager keeps independent page sizes for each viewer, scope and window. General parked-view recovery and history-size qualification remain open.
 P Topic search and activity updates have incremental paths.
 P A populated board and scale trials exercise the indexed path; the complete figures remain open.
-P FTS5, scoped results and subscribed updates run on the board.
+P Topics and separately installed workloads use declared, isolated full-text indexes for searches and live updates. A copied 4,222-topic archive retained its scores and highlighted spans.
 P A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. A bounded cache keeps separate nearest windows for alternating authorized partitions. General label classes and index migration remain open.
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
@@ -120,7 +120,7 @@ P An explicitly scheduled local embedding request updates a public nearest-neigh
 D Separate native processes exercise disconnects, revocation and restart.
 D Hosts exchange authenticated messages over persistent mutual TLS.
 P Public queries push filters and fields to a peer; protected projections remain open.
-P Signed public mirrors receive pushed changes and evict expired rows even when the source connection is silent. Durable grant positions remain open.
+P Signed public mirrors receive pushed changes and evict expired rows even when the source connection is silent. A three-host restore at generations 2, 3 and 1 required fresh proofs and preserved both historical inbox receipts. General grant recovery remains open.
 D A fenced event rejects a stale remote position. Removing the source grant during an in-flight confirmation leaves the target row, receipt and basis untouched.
 P A delayed four-host trial exists; the complete cross-server target table remains open.
 """,

@@ -108,6 +108,8 @@ jobs:
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          cargo build --locked --package commonfabric-core-testgen --example callback_cases
+          node testgen/check-callbacks.mjs target/debug/examples/callback_cases target/debug/commonfabric-core-abi target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --features kept-flat-map --target-dir target/flat-map
           bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           printf "Optional flatMap evaluation profile is %s compressed bytes\n" "$(gzip -n -9 -c target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm | wc -c)"
@@ -152,6 +154,7 @@ jobs:
           python3 -B server/tests/labeled_vote.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_view.py target/debug/commonfabric-row-server
+          python3 -B server/tests/attachment_migration.py target/debug/commonfabric-row-server
           python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
@@ -173,8 +176,8 @@ jobs:
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rules.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rule_peers.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_peer_rejoin.py target/debug/commonfabric-row-server
           python3 -B server/tests/peer_reads.py target/debug/commonfabric-row-server
-          python3 -B server/tests/many_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/legacy_store.py target/debug/commonfabric-row-server
           python3 -B server/tests/backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/label_backup_restore.py target/debug/commonfabric-row-server
@@ -187,6 +190,11 @@ jobs:
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server
           python3 -B server/tests/event_embedding.py target/debug/commonfabric-row-server
+
+      - name: 🧪 Verify admitted writer isolation across 100 spaces
+        run: |
+          cargo build --locked -p commonfabric-row-server --features test-writer-hold --target-dir target/writer-hold
+          python3 -B server/tests/many_spaces.py target/writer-hold/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium
         run: |
@@ -203,12 +211,14 @@ jobs:
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/public_reference_lookup.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_record.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser

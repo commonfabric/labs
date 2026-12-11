@@ -16,17 +16,7 @@ const ROOM_FILES: i64 = 256;
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS row_chat_files(
-           scope TEXT NOT NULL, id TEXT NOT NULL, message_id TEXT NOT NULL,
-           workload TEXT AS ('fabrichat') STORED,
-           relation TEXT AS ('messages') STORED,
-           name TEXT NOT NULL, media_type TEXT NOT NULL, body BLOB NOT NULL,
-           size INTEGER NOT NULL CHECK(size=length(body) AND size>0 AND size<=2097152),
-           PRIMARY KEY(scope,id),
-           FOREIGN KEY(workload,scope,relation,message_id)
-             REFERENCES rows(workload,scope,relation,row_key) ON DELETE CASCADE
-         ) STRICT;
-         CREATE TABLE IF NOT EXISTS row_attachment_files(
+        "CREATE TABLE IF NOT EXISTS row_attachment_files(
            workload TEXT NOT NULL, scope TEXT NOT NULL, relation TEXT NOT NULL,
            id TEXT NOT NULL, message_id TEXT NOT NULL, name TEXT NOT NULL,
            media_type TEXT NOT NULL, body BLOB NOT NULL,
@@ -38,19 +28,7 @@ pub(super) fn install(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS crr_attachment_views(
            workload TEXT NOT NULL, plan_digest TEXT NOT NULL, descriptor TEXT NOT NULL,
            PRIMARY KEY(workload,plan_digest)
-         ) STRICT, WITHOUT ROWID;
-         CREATE VIEW IF NOT EXISTS crr_attachment_records AS
-           SELECT workload,scope,relation,id,message_id,name,media_type,body,size,rowid AS position
-             FROM row_chat_files
-           UNION ALL
-           SELECT workload,scope,relation,id,message_id,name,media_type,body,size,rowid AS position
-             FROM row_attachment_files;
-         CREATE VIEW IF NOT EXISTS crr_attachment_metadata AS
-           SELECT workload,scope,relation,id,message_id,name,media_type,size,rowid AS position
-             FROM row_chat_files
-           UNION ALL
-           SELECT workload,scope,relation,id,message_id,name,media_type,size,rowid AS position
-             FROM row_attachment_files;",
+         ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
 }
@@ -106,10 +84,6 @@ impl Projection {
 
     pub(super) fn has_same_relation(&self, other: &Self) -> bool {
         self.relation == other.relation
-    }
-
-    pub(super) fn uses_legacy_relation(&self) -> bool {
-        self.relation == "messages"
     }
 
     pub(super) fn verify(&self, program: &Program) -> Result<()> {
@@ -229,6 +203,18 @@ pub(super) fn bind(db: &Connection, workload: &str, program: &Program) -> Result
     if program.layouts.is_empty() {
         return Ok(());
     }
+    let owner_relation = program.attachment_view.as_deref().map(Projection::relation);
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM row_attachment_files WHERE workload=?1
+                       AND relation IS NOT ?2)",
+        params![workload, owner_relation],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Failure::new(
+            409,
+            "Stored attachments require their original owner relation",
+        ));
+    }
     let held: Option<String> = db
         .query_row(
             "SELECT descriptor FROM crr_attachment_views WHERE workload=?1 AND plan_digest=?2",
@@ -239,8 +225,8 @@ pub(super) fn bind(db: &Connection, workload: &str, program: &Program) -> Result
     let next = program.attachment_view.as_deref();
     if let Some(held) = held {
         let frozen: Projection = serde_json::from_str(&held)?;
-        if let Some(next) =
-            next.filter(|next| program.legacy_attachment_store && frozen.can_adopt_composer(next))
+        if let Some(next) = next
+            .filter(|next| program.legacy_attachment_authority && frozen.can_adopt_composer(next))
         {
             db.execute(
                 "UPDATE crr_attachment_views SET descriptor=?3 WHERE workload=?1 AND plan_digest=?2",
@@ -265,7 +251,7 @@ fn projection<'a>(tx: &Transaction<'_>, program: &'a Program) -> Result<Option<&
     let Some(projection) = program.attachment_view.as_deref() else {
         return Ok(None);
     };
-    if !program.legacy_attachment_store && super::has_cfc_metadata(tx)? {
+    if !program.legacy_attachment_authority && super::has_cfc_metadata(tx)? {
         return Ok(None);
     }
     Ok(Some(projection))
@@ -359,7 +345,7 @@ impl Bundle {
             self.files.iter().map(|file| file.body.len()).sum(),
         )?;
         let mut present = tx.prepare_cached(
-            "SELECT 1 FROM crr_attachment_metadata WHERE workload=?1 AND scope=?2 AND id=?3",
+            "SELECT 1 FROM row_attachment_files WHERE workload=?1 AND scope=?2 AND id=?3",
         )?;
         for file in &self.files {
             if present.exists(params![workload, scope, file.id.to_string()])? {
@@ -448,7 +434,7 @@ fn check_capacity(
     bytes: usize,
 ) -> Result<()> {
     let (count, used): (i64, i64) = tx.query_row(
-        "SELECT count(*),coalesce(sum(size),0) FROM crr_attachment_metadata WHERE workload=?1 AND scope=?2",
+        "SELECT count(*),coalesce(sum(size),0) FROM row_attachment_files WHERE workload=?1 AND scope=?2",
         params![workload, scope],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -461,35 +447,10 @@ fn check_capacity(
     Ok(())
 }
 
-fn insert_legacy_file(
-    tx: &Transaction<'_>,
-    scope: &str,
-    message: &str,
-    id: &str,
-    name: &str,
-    body: &[u8],
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO row_chat_files(scope,id,message_id,name,media_type,body,size)
-         VALUES (?,?,?,?,?,?,?)",
-        params![
-            scope,
-            id,
-            message,
-            name,
-            media_type(body),
-            body,
-            body.len() as i64
-        ],
-    )?;
-    Ok(())
-}
-
 pub(super) struct FileTarget<'a> {
     pub(super) workload: &'a str,
     pub(super) scope: &'a str,
     pub(super) relation: &'a str,
-    pub(super) legacy: bool,
 }
 
 impl FileTarget<'_> {
@@ -501,9 +462,6 @@ impl FileTarget<'_> {
         name: &str,
         body: &[u8],
     ) -> Result<()> {
-        if self.legacy {
-            return insert_legacy_file(tx, self.scope, owner, id, name, body);
-        }
         tx.execute(
             "INSERT INTO row_attachment_files
                (workload,scope,relation,id,message_id,name,media_type,body,size)
@@ -520,7 +478,7 @@ impl FileTarget<'_> {
                 body.len() as i64
             ],
         )?;
-        Ok(())
+        super::row_storage::mark_typed(tx, super::row_storage::ATTACHMENTS_SCHEMA_VERSION)
     }
 }
 
@@ -541,10 +499,10 @@ fn metadata(
     relation: &str,
 ) -> Result<Vec<Metadata>> {
     let mut select = tx.prepare_cached(
-        "SELECT f.id,f.message_id,f.name,f.media_type,f.size FROM crr_attachment_metadata f
+        "SELECT f.id,f.message_id,f.name,f.media_type,f.size FROM row_attachment_files f
          JOIN rows r ON r.workload=f.workload AND r.scope=f.scope
            AND r.relation=f.relation AND r.row_key=f.message_id
-         WHERE f.workload=?1 AND f.scope=?2 AND f.relation=?3 ORDER BY f.position LIMIT ?4",
+         WHERE f.workload=?1 AND f.scope=?2 AND f.relation=?3 ORDER BY f.rowid LIMIT ?4",
     )?;
     Ok(select
         .query_map(params![workload, scope, relation, ROOM_FILES], |row| {
@@ -657,7 +615,7 @@ impl Store {
         let duplicate: Option<bool> = tx
             .query_row(
                 "SELECT relation=?1 AND message_id=?2 AND name=?3 AND body=?
-             FROM crr_attachment_records WHERE workload=?5 AND scope=?6 AND id=?7",
+             FROM row_attachment_files WHERE workload=?5 AND scope=?6 AND id=?7",
                 params![relation, message, name, body.as_ref(), workload, scope, id],
                 |row| row.get(0),
             )
@@ -674,7 +632,6 @@ impl Store {
             workload,
             scope,
             relation,
-            legacy: program.legacy_attachment_store,
         };
         target.insert(&tx, &message, &id, &name, &body)?;
         tx.execute(
@@ -720,7 +677,7 @@ impl Store {
         let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
         let file = tx
             .query_row(
-                "SELECT f.name,f.media_type,f.body FROM crr_attachment_records f
+                "SELECT f.name,f.media_type,f.body FROM row_attachment_files f
              JOIN rows r ON r.workload=f.workload AND r.scope=f.scope
                AND r.relation=f.relation AND r.row_key=f.message_id
              WHERE f.workload=?1 AND f.scope=?2 AND f.relation=?3 AND f.id=?4",

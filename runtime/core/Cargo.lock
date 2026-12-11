@@ -229,6 +229,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonfabric-core-testgen"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-ir",
+ "commonfabric-core-reference",
+ "commonfabric-core-verify",
+ "serde_json",
+]
+
+[[package]]
 name = "commonfabric-core-verify"
 version = "0.0.0"
 dependencies = [

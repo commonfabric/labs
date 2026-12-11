@@ -209,10 +209,9 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
         "../../../../../row-patterns/playable/history/fabrichat-v7.json"
     ))
     .unwrap();
-    plans.insert(
-        CHAT.to_owned(),
-        Program::load(retained["plan"].clone(), false, false).unwrap(),
-    );
+    let mut room = Program::load(retained["plan"].clone(), false, false).unwrap();
+    room.legacy_room_authority = true;
+    plans.insert(CHAT.to_owned(), room);
     let mut store = Store::open(&directory.0.join("private.sqlite"), plans).unwrap();
     store.db.trace(Some(count_snapshot_load));
     let [ada, bea] = std::array::from_fn(|_| Viewer::register(&store));

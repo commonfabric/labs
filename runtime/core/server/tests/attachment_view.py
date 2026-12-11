@@ -82,7 +82,7 @@ def check(binary):
             with sqlite3.connect(db) as connection:
                 assert connection.execute("SELECT revision FROM spaces WHERE workload=?", (WORKLOAD,)).fetchone() == revision
                 assert connection.execute("SELECT count(*) FROM row_attachment_files WHERE workload=?", (WORKLOAD,)).fetchone() == (2,)
-                assert connection.execute("SELECT count(*) FROM row_chat_files").fetchone() == (0,)
+                assert connection.execute("SELECT count(*) FROM sqlite_schema WHERE name='row_chat_files'").fetchone() == (0,)
             expected = [
                 {"id": first, "messageId": quartz, "name": "quartz.png", "mediaType": "image/png", "size": len(PNG)},
                 {"id": second, "messageId": mica, "name": "field.bin", "mediaType": "application/octet-stream", "size": 3},

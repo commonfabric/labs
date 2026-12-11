@@ -346,12 +346,13 @@ pub(crate) struct Event {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchQuery {
+    workload: Option<String>,
     query: String,
     #[serde(default)]
     prefix: bool,
 }
 
-async fn search_topics(
+async fn search_public(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<SearchQuery>,
@@ -359,7 +360,12 @@ async fn search_topics(
     let token = cookie(&headers, &app.cookie_name);
     app.with_store(move |db| {
         authenticated(db, token.as_deref())?;
-        Ok(Json(db.search_topics(&query.query, query.prefix)?))
+        let workload = query.workload.as_deref().unwrap_or("topics");
+        Ok(Json(db.search_public(
+            workload,
+            &query.query,
+            query.prefix,
+        )?))
     })
     .await
 }
@@ -962,6 +968,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--package-release")) {
+        if cfg!(feature = "test-writer-hold") {
+            return Err("The writer-hold test binary cannot package releases".into());
+        }
         let mut paths = env::args_os().skip(2);
         let destination = paths.next().ok_or("Pass a new release directory")?;
         if paths.next().is_some() {
@@ -975,6 +984,19 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             return Err("Unexpected argument".into());
         }
         println!("{}", inputs.catalog_path().display());
+        return Ok(());
+    }
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--migrate-attachments")) {
+        let mut paths = env::args_os().skip(2);
+        let path = paths
+            .next()
+            .ok_or("Pass an existing stopped SQLite database")?;
+        if paths.next().is_some() {
+            return Err("Usage: commonfabric-row-server --migrate-attachments DATABASE".into());
+        }
+        let report = Store::migrate_attachments(std::path::Path::new(&path))
+            .map_err(|failure| failure.message)?;
+        println!("{report}");
         return Ok(());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-database")) {
@@ -1326,7 +1348,7 @@ fn routes(app: App) -> Router {
         .route("/api/record", get(public_record))
         .route("/api/topic/subscribe", get(subscription::topic))
         .route("/api/topics/page", post(set_topic_card_limit))
-        .route("/api/search", get(search_topics))
+        .route("/api/search", get(search_public))
         .route("/api/search/subscribe", get(subscription::search))
         .route("/api/event", post(commit))
         .route("/api/{workload}/undo", post(undo))

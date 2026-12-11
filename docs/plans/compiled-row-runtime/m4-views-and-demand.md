@@ -187,14 +187,18 @@ is below the durable history floor is freed before reuse. The host rebuilds
 from the normal indexed inputs and applies each session's own page selection.
 An unrelated commit alone still permits a grace-period restore.
 
-The HTTP rehearsal trims disposable batch history, without changing the
-Topics revision, then checks one floor discard and one preparation on the
-returning subscription. The local debug run trimmed 60 batches at floor 61
-and returned the cold snapshot in 4.52 ms. The rehearsal compares the writer's
-60-card expanded page with the second writer's and read-only session's 50-card
-default pages and checks them again after reopen.
-Background retention, below-floor recovery for other plans, and measurements
-of pages and process memory remain open.
+The HTTP rehearsal generates 101 Topics at the 50-card and 100-card page
+boundaries. An independent recomputation uses submitted events, canonical
+row keys, and the host's recorded admission times. It checks activity
+ordering, comments and retractions, and off-window reference labels when a
+source or target changes page membership. Two writers and a read-only
+observer exercise each authorized page size.
+
+The rehearsal trims disposable batch history without changing the Topics
+revision, then checks one floor discard and one indexed preparation on the
+returning subscription. It checks both page sizes after SQLite reopen.
+Background retention, below-floor recovery for other plans, and process
+memory measurements remain open.
 
 ### M4.6 Parking with views
 

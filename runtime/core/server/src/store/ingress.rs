@@ -67,10 +67,11 @@ impl Writer {
         } else {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
         };
-        let journal = Connection::open_with_flags(journal_path, flags)?;
-        journal.execute_batch(
-            "PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
-            CREATE TABLE IF NOT EXISTS reservations(
+        let mut journal = Connection::open_with_flags(journal_path, flags)?;
+        journal.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
+        let setup = journal.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        setup.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reservations(
                 store_id TEXT NOT NULL, bound BLOB NOT NULL CHECK(length(bound)=8),
                 PRIMARY KEY(store_id,bound)
             ) WITHOUT ROWID;
@@ -90,20 +91,23 @@ impl Writer {
                 PRIMARY KEY(store_id,event_key)
             ) STRICT, WITHOUT ROWID;",
         )?;
-        let has_poll_day = journal.query_row(
+        let has_poll_day = setup.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('admitted_times') WHERE name='poll_day')",
             [],
             |row| row.get::<_, bool>(0),
         )?;
         if !has_poll_day {
-            journal.execute_batch("ALTER TABLE admitted_times ADD COLUMN poll_day INTEGER")?;
+            setup.execute_batch("ALTER TABLE admitted_times ADD COLUMN poll_day INTEGER")?;
         }
         let initialized = existing.is_some();
         let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
         // A genesis entry makes a missing or unrelated journal distinguishable
         // from a crash after the first reservation but before its second sync.
         if !initialized {
-            journal.execute("INSERT INTO reservations VALUES (?,zeroblob(8))", [&id])?;
+            setup.execute("INSERT INTO reservations VALUES (?,zeroblob(8))", [&id])?;
+        }
+        setup.commit()?;
+        if !initialized {
             db.execute("INSERT INTO writer_meta(singleton,store_id,epoch,reserved) VALUES (1,?,0,zeroblob(8))", [&id])?;
         }
         let epoch = db.query_row(

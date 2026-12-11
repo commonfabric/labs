@@ -74,6 +74,17 @@ def check(binary):
         database, operator = root / "vote.sqlite", root / "op"
         with host(binary, database, operator, 0) as (process, port):
             owner, viewer = Actor(port), Actor(port)
+            for name, binding in [
+                ("publicRecordLookup", {"window": "votes", "fields": ["color"]}),
+                ("publicSearchLookup", {"window": "votes", "position": "ordinal", "title": "title", "body": "body"}),
+                ("publicReferenceLookup", {"window": "votes", "links": "links", "sourceKey": "source", "targetKey": "target", "output": "related", "fields": ["color"]}),
+            ]:
+                public = {**artifact, "display": {**artifact.get("display", {}), name: binding}}
+                refusal = install(operator, owner.id, public, status=409)
+                assert "unavailable for scalar observation artifacts" in refusal["error"]["message"]
+            files = {**artifact, "attachmentView": {"relation": "votes", "source": "votes", "output": "files"}}
+            refusal = install(operator, owner.id, files, status=409)
+            assert "unavailable for scalar observation artifacts" in refusal["error"]["message"]
             install(operator, None, artifact, status=422)
             install(operator, str(uuid4()), artifact, status=422)
             install(operator, owner.id, {**artifact, "observation": {**observation, "entry": 1}}, status=422)

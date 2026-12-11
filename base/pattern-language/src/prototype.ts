@@ -62,6 +62,14 @@ export declare function publicRecordLookup(
   fields: readonly string[],
 ): void;
 
+/** Searches two text fields in a bounded public row view. */
+export declare function publicSearchLookup(
+  window: string,
+  position: string,
+  title: string,
+  body: string,
+): void;
+
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
   relation: string,

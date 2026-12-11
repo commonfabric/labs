@@ -125,6 +125,7 @@ if __name__ == "__main__":
     parser.add_argument("--id", required=True)
     parser.add_argument("--title", required=True)
     parser.add_argument("--source-debug", action="store_true")
+    parser.add_argument("--room-admission", choices=("ownerSelectedRoster",))
     parser.add_argument("--attachment-view", type=Path, help="verified attachment projection JSON")
     parser.add_argument("--boolean-undo", type=Path, help="verified boolean inverse declaration JSON")
     parser.add_argument("--collection-inputs", type=Path, help="verified companion relation declarations JSON")
@@ -154,6 +155,10 @@ if __name__ == "__main__":
     if args.attachment_view:
         payload = json.loads(artifact)
         payload["attachmentView"] = json.loads(args.attachment_view.read_text())
+        artifact = json.dumps(payload)
+    if args.room_admission:
+        payload = json.loads(artifact)
+        payload["roomAdmission"] = args.room_admission
         artifact = json.dumps(payload)
     online = args.expected_digest is not None or args.expected_lock_revision is not None
     if online:

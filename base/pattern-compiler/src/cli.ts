@@ -63,6 +63,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     debugSites,
     publicReferenceLookup,
     publicRecordLookup,
+    publicSearchLookup,
     publicTextIndex,
     mixedIssuerStorage,
   } = checked(
@@ -91,7 +92,8 @@ if (source === "--array-kernel" && option && value === undefined) {
       fieldLock,
       source: authoringSource,
       ...(title || template || debugSection || publicReferenceLookup ||
-          publicRecordLookup || publicTextIndex || mixedIssuerStorage
+          publicRecordLookup || publicSearchLookup || publicTextIndex ||
+          mixedIssuerStorage
         ? {
           display: {
             title,
@@ -101,6 +103,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             debug: debugSection,
             publicReferenceLookup,
             publicRecordLookup,
+            publicSearchLookup,
             publicTextIndex,
             mixedIssuerStorage,
           },

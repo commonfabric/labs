@@ -722,7 +722,7 @@ function searchTopics(query, resume = false) {
     selectedTopic = undefined;
     state.topicDetail = undefined;
   }
-  const params = new URLSearchParams({ query, prefix: "true" });
+  const params = new URLSearchParams({ workload, query, prefix: "true" });
   const stream = new EventSource(`api/search/subscribe?${params}`);
   searchStream = stream;
   const active = () => searchStream === stream && workload === "topics";

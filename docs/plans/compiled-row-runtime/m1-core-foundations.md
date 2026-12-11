@@ -171,6 +171,11 @@ covered. Selection and ordering still use the existing query path.
   effect, and read of a context value, placed in the handler's body and
   again in a helper two calls down. T-DATA-3. T-LABEL-8.
 
+The [test generator](../../../runtime/core/testgen/) exercises canonical scalar
+callbacks at installation, checks exact verifier reasons for single faults,
+and compares native and WebAssembly replies against an integer oracle. Field,
+reference and handler-effect mutations are outside this callback corpus.
+
 ### M1.6 The correspondence gate for Rust
 
 - [x] **Goal.**

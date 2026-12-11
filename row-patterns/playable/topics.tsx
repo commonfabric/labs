@@ -14,6 +14,7 @@ import {
   type LocalRelation,
   publicRecordLookup,
   publicReferenceLookup,
+  publicSearchLookup,
   requestId,
   require,
   rowKey,
@@ -286,6 +287,13 @@ export const selectedTopicRecord = publicRecordLookup("topics", [
   "title",
   "body",
 ]);
+
+export const searchTopics = publicSearchLookup(
+  "topics",
+  "number",
+  "title",
+  "body",
+);
 
 export const offWindowTopics = publicReferenceLookup(
   "topics",

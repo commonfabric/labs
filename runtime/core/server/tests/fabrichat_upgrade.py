@@ -82,7 +82,7 @@ def check(binary):
             with sqlite3.connect(database) as db:
                 return [
                     db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
-                    for table in ("rows", "receipts", "row_chat_files")
+                    for table in ("rows", "receipts", "row_attachment_files")
                 ]
 
         stored = durable()

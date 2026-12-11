@@ -86,6 +86,11 @@ def check(binary):
             assert host.view(WORKLOAD)["ownVotes"] == [vote]
             with sqlite3.connect(database) as connection:
                 rows = dict(connection.execute("SELECT legacy_key,superseded FROM row_lunch_carry"))
+                generic = dict(connection.execute(
+                    "SELECT source_key,superseded FROM crr_period_carries"
+                    " WHERE workload='lunch_poll' AND scope='' AND relation='periodVotes'"
+                ))
+                assert generic == rows
                 assert rows == {
                     json.dumps([host.id,"noodles"],separators=(",",":")):0,
                     json.dumps([participant.id,"noodles"],separators=(",",":")):1,
@@ -161,6 +166,8 @@ def check(binary):
         # Expire the same carried rows by date alone, before any reset.
         restore(carry_snapshot, database, binary=binary)
         with sqlite3.connect(database) as connection:
+            # The retained archive could have the legacy evidence table alone.
+            connection.execute("DELETE FROM crr_period_carries WHERE workload='lunch_poll'")
             connection.execute("UPDATE row_view_days SET day=? WHERE workload='lunch_poll'", (day + 1,))
         with running_server(binary, database, port):
             assert participant.view(WORKLOAD)["ownVotes"] == []
@@ -170,6 +177,11 @@ def check(binary):
             assert participant.view(WORKLOAD)["ownVotes"] == []
             participant.event(WORKLOAD, "cast", vote)
             assert participant.view(WORKLOAD)["ownVotes"] == [vote]
+        with sqlite3.connect(database) as connection:
+            assert connection.execute(
+                "SELECT count(*) FROM crr_period_carries WHERE workload='lunch_poll' AND carried_day=?",
+                (day,),
+            ).fetchone() == (2,)
         refused = subprocess.run([binary, "--lunch-timezone", database, "Asia/Tokyo"],
                                  capture_output=True, text=True)
         assert refused.returncode != 0 and "calendar is already in use" in refused.stderr
