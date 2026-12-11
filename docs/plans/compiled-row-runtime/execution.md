@@ -107,9 +107,10 @@ itself.
    `cargo fmt --check`, `cargo clippy` with warnings as errors, and
    `cargo test` for both builds.
 8. Live documents the change touches are updated in the same pull request.
-9. The marker script of [M0.8](m0-controls-and-floors.md) passes: every
-   site built on an unruled row is marked, and no marker names a
-   requirement that no unruled row cites.
+9. From M1 on, the marker script of [M0.8](m0-controls-and-floors.md)
+   passes: every site built on an unruled row is marked, and no marker
+   names a requirement that no unruled row cites. The packages of M0
+   write no engine code and have no site to mark.
 
 A subagent's statement that something works is not one of these.
 

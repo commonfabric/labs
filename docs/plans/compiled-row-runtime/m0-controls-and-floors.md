@@ -176,6 +176,11 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F21 | One transaction that writes one row, its 200 words to an FTS5 table, and its vector to a `vec0` table, with one sync |
   | F22 | Replacing the 200 words of one row of F18's table in FTS5, by its `delete` command given the row's number and the text as it was indexed, which is the old words after the header of the class the row was in (SEARCH-15, SEARCH-16), with `secure-delete` set and with its class's statistics, in one transaction and with no sync |
   | F23 | The same 100,000 vectors as values in an ordinary table led by class, the viewer's 50,000 read from the file and scanned in Rust with the arithmetic of SEARCH-23 |
+  | F24 | Delivering 50 plans: reading 50 verified plans of the workload's median size from SQLite by hash, sending them in one response, and decoding and checking each in a browser |
+  | F25 | Comparing two stored shapes of 20 fields each, field by field, by name, type, and the two marks of DATA-34 |
+  | F26 | One edit to a text of 100,000 characters held in SQLite: writing the changed text and one record of the edit, and moving the anchors after the edit's offset among 400, found through an index on text and offset |
+  | F27 | Applying one remote change to a CodeMirror document of 100,000 characters in a browser, with 200 highlighted ranges, to the next frame |
+  | F28 | Relaying one message of 100 bytes from one socket to four others in one server process, and drawing one caret in a CodeMirror document in the receiving browser |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -214,19 +219,19 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A nearest window over 50,000 vectors in memory | F19 |
   | The same through the vector index | F20, or F23 where the vectors are an ordinary table (M4.10) |
   | One event that writes a searched field and its vector | F5 + F21 |
-  | Cold open of a list of 1,000 messages of 10 plans | F16 + F9 + F1 in SQLite + F17 |
-  | The same when the 50 messages are of 50 plans and the client holds none of them | F16 + F9 + F1 in SQLite + F17. The plans come in the same response, so no round trip is added. |
+  | Cold open of a list of 1,000 messages of 10 plans | F16 + F9 + F1 in SQLite + F17 + F24 taken with 10 plans |
+  | The same when the 50 messages are of 50 plans and the client holds none of them | F16 + F9 + F1 in SQLite + F17 + F24. The plans come in the same response, so no round trip is added. |
   | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan | F1 in memory |
   | Wake that board from parked on disk, and return its first window | F9 for one file + F1 in SQLite |
   | One event that changes a topic's title, through the durable commit, with the board's order updated | F5 + F6 |
-  | Adding a topic of a plan the space does not hold | F5 + F6. The shape check is a comparison of two stored shapes and has no floor of its own; its time is reported apart. |
+  | Adding a topic of a plan the space does not hold | F5 + F6 + F25 |
   | Shared edit of a topic of a plan the second viewer's client does not hold | F16 + F5 + F6 + F15 |
-  | A person's own keystroke shown in their editor | F5 in the WebAssembly build + F15 |
-  | An edit, durable on the server, with the anchors after it moved | F5 + F6 |
-  | One person's edit shown in another person's editor | F16 + F5 + F6 + F15 |
-  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F15 |
+  | A person's own keystroke shown in their editor | F27, for a local change |
+  | An edit, durable on the server, with the anchors after it moved | F26 with one sync |
+  | One person's edit shown in another person's editor | F16 + F26 with one sync + F27 |
+  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F27. The comment writes one row and two anchors and changes no text. |
   | Cold open of the note to an editor that accepts typing | F16 + F9 + F1 in SQLite + F17 |
-  | A caret shown in another person's editor | F16. Nothing is stored, so no commit is in the floor. |
+  | A caret shown in another person's editor | F16 + F28. Nothing is stored, so no commit is in the floor. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their

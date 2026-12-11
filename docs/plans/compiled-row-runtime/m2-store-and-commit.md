@@ -21,8 +21,9 @@ the database is closed and reopened.
 ## Work packages
 
 M2.1 comes first. M2.2 to M2.5 own different modules of the `store` crate
-and run at the same time. M2.6 needs M2.3. M2.7 needs M2.3 and M2.6, because
-it kills the process at each step of a park. M2.8 needs all of them.
+and run at the same time. M2.6 needs M2.3. M2.7 needs M2.2, M2.3, and M2.6,
+because it kills the process at each step of admission, of a batch, and
+of a park. M2.8 needs all of them.
 
 ### M2.1 The schema and the binding
 

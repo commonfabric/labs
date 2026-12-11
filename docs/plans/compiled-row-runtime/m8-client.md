@@ -132,7 +132,9 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.7 last.
   the check, keeps its imports while today's runtime uses it, and is
   deleted with that runtime in [M12](m12-cutover.md). The list only
   shrinks: the check fails when a file is added to it after this package
-  merges. Nothing here
+  merges. Beside each file the list records the imports of replaced
+  packages the file has, and the check fails when a listed file imports
+  anything from them that its entry does not record. Nothing here
   changes what a component does under today's runtime.
 - **Done when.** A check fails on an import of a replaced package from
   either tree by a file that is not on the removal list, and every

@@ -61,7 +61,8 @@ and L.9 needs L.8.
 
 - [ ] **Goal.** Every pattern of
       [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
-      as a source file in the proposed language, each compiled on its own.
+      as a source file in the proposed language, each a module of its
+      own that type-checks alone. [M7.9](m7-compiler.md) compiles them.
 - **Needs.** L.1 and L.2.
 - **Files owned.** `base/pattern-language/survey/chat-extensions/`, one
   file per pattern, with a `NEEDS.md`.
@@ -91,7 +92,8 @@ and L.9 needs L.8.
   authorship, represented principal, and authorized writer are three
   distinct types; an integrity requirement carries typed parameters. The
   search functions have tests of their own, written by hand from the cases
-  T-SEARCH-2 lists. L.6 generates its search vectors from these functions
+  T-SEARCH-1 lists: rows, order, scores, distances, spans, labels, and
+  refusals. L.6 generates its search vectors from these functions
   afterward, so this package does not wait for L.6.
 - **Done when.** The package is a workspace member, and L.1's sources import
   only from it.

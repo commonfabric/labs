@@ -151,8 +151,11 @@ time. M6.6 needs all of them.
 
 - Every test of M3.1, M4.1, M5.1, and M6.1 passes in both builds.
 - The recomputing evaluator and the incremental one agree on every
-  workload, the paired-worlds test finds no observation that differs, and
-  a batch agrees with its events committed one at a time.
+  workload, the paired-worlds test finds no observation that differs, a
+  batch agrees with its events committed one at a time, and the native
+  build and the WebAssembly build give the same observations for every
+  workload, compared with each other and not only each against its own
+  tests.
 - Every target holds at median and at the 95th percentile on hand-written
   plans, apart from the targets across servers, which
   [M10](m10-two-servers.md) decides. A target that does not hold is a
