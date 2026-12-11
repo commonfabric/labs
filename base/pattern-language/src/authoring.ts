@@ -236,7 +236,8 @@ type StoredOutput = {
 type StoredOutputField<Value> = unknown extends Value ? StoredOutputValue
   : Value extends (...args: never[]) => unknown ? Value
   : Value extends object
-    ? [keyof Value] extends [never] ? StoredOutput : StoredOutputFields<Value>
+    ? [keyof Value] extends [never] ? Value & StoredOutputValue
+    : StoredOutputFields<Value>
   : Value;
 
 /** Checks only declared fields, preserving optional fields and tuple positions. */

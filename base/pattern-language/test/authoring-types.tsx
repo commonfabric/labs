@@ -341,6 +341,13 @@ export const broadFields = pattern<
   { value: unknown; items: readonly [string, object] }
 >(() => ({ value: { count: 1 }, items: ["entry", { count: 2 }] }));
 
+pattern<object, { value: object }>(() => ({ value: [1, 2] }));
+pattern<object, { value: object }>(() => ({ value: { title: "ok" } }));
+pattern<object, { value: object }>(
+  // @ts-expect-error An array in an `object` field cannot contain `null`.
+  () => ({ value: [1, null] }),
+);
+
 export const nullableObjectField = pattern<object, { value: object }>(
   // @ts-expect-error A field declared as `object` cannot contain nested nulls.
   () => ({ value: { invalid: null } }),
