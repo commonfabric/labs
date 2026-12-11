@@ -296,11 +296,22 @@ declares one only where the author asks.
   so a write to a member's relation reaches the view as VIEW-35 says. The
   verifier checks the reader's part when the reader's plan is installed
   and a member's part when the member's plan is.
-- **VIEW-77.** A derived relation (VIEW-19) can be over a collection of
-  instances, with one row per member that holds fields of the interface.
-  Each member plan's changes feed it as VIEW-20 says. A window ordered by
-  an interface field that the plans supply differently reads it, and so
-  reads the window's rows and not every member.
+- **VIEW-77.** A collection of instances has an _interface relation_: a
+  derived relation (VIEW-19) with one row per member, which holds the
+  fields of the reader's minimum (DATA-45) and every other interface field
+  that a view of the reader selects, orders, filters, or searches on. The
+  compiler declares it without being asked, because it has one row per
+  member and so cannot be larger than the collection. A commit that changes
+  what a member supplies for one of these fields writes the member's row
+  in the same transaction, by running that member's plan for that member
+  alone (VIEW-20). Indexes, text indexes, and vector indexes are declared
+  over it as over a stored collection (STORE-6, SEARCH-14).
+- **VIEW-78.** A window, a filter, an order, a search, or an aggregate over
+  fields the interface relation holds reads that relation and nothing of
+  any member. It loads and evaluates no member plan, and its work is that
+  of the same view over a collection with one plan, whatever the number of
+  distinct plans. A field the relation does not hold is read by the
+  grouped read of DATA-44 for the rows in the window.
 - **VIEW-33.** A viewer's time zone and locale are parameters of a query
   and not ambient state. Two viewers in different time zones read two
   parameter bindings of one view.

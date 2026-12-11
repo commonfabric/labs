@@ -125,8 +125,11 @@ the same number of rows to open as a room with 120.
 - **Read first.** Data model: "Collections of instances".
 - **Files owned.** The grouped-read operator in `runtime/core/exec/`.
 - **Tests.** T-DATA-6, T-DATA-12. Queries run for a list of 50 elements of
-  three plans number three and not fifty. The "A mixed list" workload runs
-  here at 1,000 messages of 10 plans, with its counts printed.
+  three plans number three and not fifty. The "A mixed list" and "A mixed
+  board" workloads run here at each number of plans, with their counts
+  printed, and are held to the mixed-kind targets. The interface relation
+  (VIEW-77, VIEW-78) and loading a member's plan on demand (DATA-71) are
+  part of this package.
 
 ### M5.5 Where a value comes from
 

@@ -63,20 +63,21 @@ across viewers is in
 - **LABEL-61.** A dictionary entry is immutable. Interning an atom or a
   record whose attributes differ from the stored entry's is a fault, and no
   caller obtains a view of an entry that it can change.
-- **LABEL-62.** The dictionary stores a label as a factored term: joins
-  and meets over atoms, interned by structure. A term is normalized where
-  it is built and is never distributed. A join is not multiplied through a
-  meet into a flat list of clauses, because each exchange rule combined
-  that way multiplies the clauses again. Normalizing flattens a join inside
-  a join and a meet inside a meet, sorts the operands and removes
-  duplicates, removes a top or a bottom operand that changes nothing, and
-  absorbs: `A ⊔ (A ⊓ B)` is `A`, and `A ⊓ (A ⊔ B)` is `A`. An exchange
-  unit, `default_ceiling ⊓ (lower_ceiling ⊔ release_condition)`, stays one
-  term. Two computations that build the same normalized term get the same
-  identifier within a space. Two terms that mean the same label and differ
-  in structure may get two, so whether two labels are equal is computed by
-  the kernel and memoized (LABEL-5, LABEL-6), and is never read from
-  whether their identifiers are equal.
+- **LABEL-62.** The dictionary stores a label in the canonical form the
+  specification gives for it, so two computations that produce the same
+  class produce the same identifier within a space. Some kinds of atom are
+  the exception: they are kept as they are and are not normalized into the
+  clauses around them. An exchange unit,
+  `default_ceiling ⊓ (lower_ceiling ⊔ release_condition)`, is the first
+  such kind. It is interned as one atom, and a join with it is not
+  distributed through its meet, because distributing multiplies the
+  clauses with every exchange rule combined. Normalizing such an atom
+  fully would rarely give a more compact label, since these atoms rarely
+  repeat or absorb one another. The kernel's table lists the kinds kept as
+  they are. Two labels that mean the same class and differ only inside
+  such atoms may get two identifiers, so whether two labels are equal is
+  computed by the kernel and memoized (LABEL-5, LABEL-6), and is never
+  read from whether their identifiers are equal.
 - **LABEL-63.** The key of a memo entry holds every input of the decision
   it records: both identifiers, the sink, the viewer's principal where the
   decision is relative to a viewer, and the policy and grant positions. A
@@ -344,8 +345,6 @@ timing the engine reports, and an audit record.
   rows reads as a total it is not. Permission for listings is therefore
   not permission for aggregates, and the type of a `skip` aggregate says
   that it may be partial, so code that needs a total does not accept it.
-  This requirement is proposed, and is a row of
-  [Rulings needed](#rulings-needed).
 - **LABEL-41.** The result of a `skip` carries the join of the rows that did
   contribute. The audit record of a `skip`, and any count of withheld rows,
   go to the audit log and are not returned to the viewer.
@@ -488,7 +487,7 @@ requirements are changed to say so when this engine implements D13.
 | The acting principal, its clearance, and its integrity are parameters of the request | LABEL-24, LABEL-75 | T-LABEL-10, T-LABEL-27 | C-079, C-167, B-093 |
 | The server builds the gesture evidence that it then verifies, with defaults that pass | LABEL-25 | T-LABEL-27 | B-110, C-164, C-165 |
 | Code that decides flows sits outside the governed set of the correspondence gate, cites a section that does not exist, and is described as conforming to kernel functions that do not exist | LABEL-16, LABEL-17, LABEL-67, LABEL-68 | T-LABEL-26 | C-080, C-081, C-082, B-150 |
-| A join of labels has no normal form, so one term built twice gets two identifiers, or a form that distributes joins over meets grows with every exchange rule | LABEL-62 | T-LABEL-8 | C-083 |
+| A join of labels has no canonical form, so equal classes get different identifiers, or a form that distributes every exchange rule grows with each rule combined | LABEL-62 | T-LABEL-8 | C-083 |
 | A memo of a boundary decision omits the viewer, the trust configuration, or a position that advances on revocation, so a revoked grant stays admitted | LABEL-5, LABEL-63 | T-LABEL-9 | C-084, B-073, B-065, A-007 |
 | Label identifiers in stored rows are indexes of one process's table. After a reopen their meaning is a placeholder, and an authorized reader is refused. | LABEL-2, LABEL-3 | T-LABEL-3 | C-085, B-071 |
 | A row's label is the join of all its fields' labels, so a public field of a mixed row is refused | LABEL-3, LABEL-36, LABEL-37 | T-LABEL-12 | B-052 |
@@ -697,7 +696,9 @@ correspondence procedure, which is where its text and its proof belong.
 | Fields of a joined annotation keeping separate labels | They keep separate labels. |
 | Statements, acceptance rules, and private statements kept in the issuer's partition | A statement whose existence is confidential is stored in its issuer's partition (LABEL-44). |
 | A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label. |
-| The canonical form of a joined label | A factored term, normalized and never distributed (LABEL-62). |
+| The canonical form of a joined label | The specification's canonical form, with the kinds of atom the kernel's table lists, exchange units first, kept as they are and not distributed (LABEL-62). |
+| `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
+| A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
 
 ### Parked
@@ -728,12 +729,14 @@ None of these is assumed by any milestone before its ruling.
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
-| A member's fields read one member at a time | DATA-70 proposes that a collection of instances is a row-set read of its occurrences and one dereference per member, so one unreadable member does not refuse the list. What the viewer learns from a member shown as unavailable has to be stated. |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
-| `skip` on an aggregate | LABEL-91 proposes that a schema permit `skip` for aggregates apart from listings, and that a `skip` aggregate be typed as possibly partial. A count or a sum that leaves out withheld rows can mislead a decision made from it. §8.17 has to say whether the two are told apart. |
 
 ## Open questions
 
+- **Which kinds of atom are kept as they are.** LABEL-62 names exchange
+  units. Whether other kinds belong in the kernel's table, and how often
+  two labels of one class then get two identifiers in the pattern corpus,
+  is not measured.
 - **The rate of the bound per principal and the size of the cap on
   machine-paced input** are not decided.
 - **How a refusal names the requirement it failed** without revealing a

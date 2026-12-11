@@ -309,7 +309,17 @@ pieces.
   written.
 - **DATA-44.** A read of such a collection groups its references by plan and
   evaluates each plan once over its instances. Its work grows with the number
-  of distinct plans and not with the number of rows.
+  of distinct plans and not with the number of rows. Where every member may
+  be of a different plan, that is the number of rows, so a listing does not
+  read members this way: it reads the collection's interface relation
+  (VIEW-77, VIEW-78), and this grouped read is left for interface fields
+  that relation does not hold.
+- **DATA-71.** A member's plan is loaded on the server when an event is sent
+  to the member, when a commit changes a relation of the member, or when a
+  view mounts the member's own view, and not when the member is listed. A
+  client is sent a member's plan when it mounts the member's own view
+  (CLIENT-41), and not for a row the reader draws from interface fields
+  with its own template.
 - **DATA-45.** A reader's interface can state a minimum that every member
   provides, such as a stable reference, an order, and a text to show when no
   richer view is available. What that text reveals is bounded by the labels
@@ -330,8 +340,7 @@ pieces.
   (DATA-35), which a view shows through the minimum of DATA-45 or as
   unavailable, and no other member is refused for it. An aggregate or an
   order over a field of the members reads every member, and is a row-set
-  read of them. This requirement is proposed, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  read of them.
 
 ### Where a value comes from
 
@@ -469,7 +478,10 @@ pattern that owns it, or kept somewhere else and referred to.
   differently reads the window's rows and not every member. With one
   member the viewer may not read, that member shows as unavailable and the
   others are read. The reader writes a `Writable` field and sends a verb of
-  the interface through a member of a plan it does not name.
+  the interface through a member of a plan it does not name. With 10,000
+  members of 10,000 plans, a window ordered by an interface field loads
+  and evaluates no member plan, on a maintained view and after a wake from
+  disk, and a change to one member's title runs one member plan.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.
@@ -522,6 +534,15 @@ pattern that owns it, or kept somewhere else and referred to.
 
 ## Open questions
 
+- **An interface field stored twice.** A member that stores a field of the
+  interface holds it in its own relation, and the interface relation holds
+  a copy (VIEW-77). Whether such a field can live only in the interface
+  relation, as a column the member's plan reads and writes there, is not
+  decided.
+- **Many plans in one process.** A board with a plan per topic can touch
+  thousands of plans over a day. The process keeps verified plans by hash
+  in a cache bounded in bytes, and what a first use of a plan costs after
+  it was evicted is not measured.
 - **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
   of minting cost in the burst workload decides whether another function is
   needed.

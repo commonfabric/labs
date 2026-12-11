@@ -234,7 +234,8 @@ CREATE TABLE search_stats (
 - **SEARCH-14.** The plan declares a text index for each call site of
   `searchText`, by its collection and its fields, as it declares any other
   index (STORE-6). An author declares none (LANG-7). The collection is a
-  stored collection, a collection input, or a kept collection (LANG-83),
+  stored collection, a collection input, a kept collection (LANG-83), or
+  the interface relation of a collection of instances (VIEW-77),
   and [Computed collections](#computed-collections) says which of these a
   search over a computed collection reads. A field computed from the row
   is held in a per-row derived relation (VIEW-19), and the index reads it
