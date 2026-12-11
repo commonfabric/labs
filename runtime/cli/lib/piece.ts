@@ -1936,14 +1936,16 @@ function lifecycleClient(pieces: PiecesController): LifecycleClientConfig {
   const storageManager = (pieces.runtime as Runtime | undefined)
     ?.storageManager;
   return {
-    session: (space, verb, body) => {
+    session: (space, verb, body, requires) => {
       if (storageManager?.runPatternLifecycle === undefined) {
         throw new Error(
           "This connection's storage manager has no memory sessions to send " +
             `the \`${verb}\` verb on`,
         );
       }
-      return storageManager.runPatternLifecycle(space, verb, body);
+      return requires === undefined
+        ? storageManager.runPatternLifecycle(space, verb, body)
+        : storageManager.runPatternLifecycle(space, verb, body, { requires });
     },
     takesOrigins: async (space) => {
       const flags = await storageManager?.serverFlags?.(space);

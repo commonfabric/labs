@@ -474,9 +474,15 @@ does not, or where the connection cannot report the flag, it refuses as
 `cf piece setsrc --origin <origin>` sends the origin with the program to a
 memory server that advertises `patternLifecycleOrigins`. Against one that does
 not, it refuses as `origin-unsupported` before sending, since such a server
-drops the field and detaches the piece. Where the connection cannot report the
-flag, a receipt naming no origin fails the command, saying the source update
-committed but the piece follows nothing.
+drops the field and detaches the piece.
+
+What decides each of these, and a `scope` on `setsrc` or `follow`, is the
+connection the verb goes out on. The command asks the deployment first, and the
+memory client checks the flags of the connection it sends the request on once
+the request is encoded for it (`runPatternLifecycle`'s `requires`), refusing it
+unsent with the same code when that connection's server did not advertise the
+flag. A deployment whose processes answer differently, one of them built before
+the flag, cannot have a field read past.
 
 `cf piece follow` sends the `follow` verb against a serving deployment, with the
 piece's id, the origin, and the pins and override it was given, and answers as a

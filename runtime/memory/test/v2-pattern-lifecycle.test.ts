@@ -679,6 +679,60 @@ describe("pattern.lifecycle", () => {
       }
     });
 
+    it("refuses a request without sending on a connection whose server did not advertise a flag it requires, and sends it on one that did", async () => {
+      const server = testServer();
+      const { calls, handler } = recording();
+      server.setPatternLifecycleHandler(handler);
+      // The same server, with the flag left out of the `hello` its
+      // connection answers, as a server built before the flag answers.
+      const older = {
+        connect: (
+          send: (message: ServerMessage, payload?: string) => void,
+          ...rest: unknown[]
+        ) =>
+          (server.connect as (...args: unknown[]) => {
+            receive(payload: string): Promise<void>;
+            close(): void;
+          })((message: ServerMessage, payload?: string) => {
+            if (message.type !== "hello.ok") return send(message, payload);
+            const { patternLifecycleRevisions: _, ...flags } = message.flags;
+            send({ ...message, flags } as ServerMessage);
+          }, ...rest),
+      };
+      const requires = [{
+        flag: "patternLifecycleRevisions" as const,
+        code: "revision-unsupported",
+        message: "not on this connection",
+      }];
+      const current = await mounted(server);
+      const client = await connect({ transport: loopback(older) });
+      try {
+        const session = await client.mount(
+          SPACE,
+          {},
+          testSessionOpenAuthFactory,
+        );
+        const refused = await session.runPatternLifecycle("setsrc", {
+          piece: "p",
+        }, { requires }).then(
+          () => undefined,
+          (error: Error & { code?: string }) => error,
+        );
+        expect(refused?.name).toBe("PatternLifecycleRefusal");
+        expect(refused?.code).toBe("revision-unsupported");
+        expect(refused?.message).toBe("not on this connection");
+        expect(calls).toEqual([]);
+
+        await current.session.runPatternLifecycle("setsrc", { piece: "p" }, {
+          requires,
+        });
+        expect(calls).toHaveLength(1);
+      } finally {
+        await client.close();
+        await current.client.close();
+      }
+    });
+
     /** The code a lifecycle call fails with, or `undefined` if it returned. */
     const codeOf = (call: Promise<unknown>) =>
       call.then(

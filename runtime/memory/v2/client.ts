@@ -186,6 +186,17 @@ const lifecycleRefusal = (code: string, message: string): Error => {
 };
 
 /**
+ * A flag a pattern-lifecycle request depends on: the request goes only on a
+ * connection whose server advertised `flag`, and is refused as `code`, with
+ * `message`, before it is sent on any other.
+ */
+export type PatternLifecycleRequirement = {
+  flag: keyof MemoryProtocolFlags;
+  code: string;
+  message: string;
+};
+
+/**
  * A `ServedRequestRefusal` raised before a request is sent, shaped as the
  * server's own refusal arrives: `.code` names the reason.
  */
@@ -4137,12 +4148,19 @@ export class SpaceSession {
    *   not advertise `patternLifecycle`, and `payload-too-large` when the
    *   request takes more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than
    *   the connection takes in one request (`ROUTED_QUEUE_LIMIT` when
-   *   routed). A connection lost before the answer throws a
+   *   routed). Each of `options.requires` is checked against the flags of
+   *   the connection the request goes out on, once it is encoded for it and
+   *   nothing else could still stop it there, and refuses with its own code
+   *   when that connection's server did not advertise its flag: a body
+   *   field a server does not know it reads past, so whether the field
+   *   holds is decided by the connection that carries it, not by one asked
+   *   earlier. A connection lost before the answer throws a
    *   `ConnectionError`, and the verb's outcome is then unknown.
    */
   async runPatternLifecycle(
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options: { requires?: readonly PatternLifecycleRequirement[] } = {},
   ): Promise<FabricPlainObject> {
     await this.#ensureSessionRestored();
     if (this.#client.serverFlags?.patternLifecycle !== true) {
@@ -4172,7 +4190,19 @@ export class SpaceSession {
           `this connection, and this one takes ${bytes}`,
       );
     }
-    return await this.#client.request<FabricPlainObject>(message);
+    const requires = options.requires ?? [];
+    return await this.#client.request<FabricPlainObject>(message, {
+      ...(requires.length === 0 ? {} : {
+        beforeSend: () => {
+          const flags = this.#client.serverFlags;
+          for (const requirement of requires) {
+            if (flags?.[requirement.flag] !== true) {
+              throw lifecycleRefusal(requirement.code, requirement.message);
+            }
+          }
+        },
+      }),
+    });
   }
 
   /**
