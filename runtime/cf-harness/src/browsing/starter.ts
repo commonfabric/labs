@@ -22,7 +22,11 @@
  * The run's answer returns to the starter with its whole label (BD35).
  */
 
-import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
+import {
+  CFC_ATOM_TYPE,
+  CFC_CONCEPT_KIND,
+  cfcAtom,
+} from "@commonfabric/api/cfc";
 import {
   type CfcConfClause,
   clauseAlternatives,
@@ -288,7 +292,8 @@ export type StartRelease =
  * not add to starts no run. A clause scoped to one site, the person's account
  * data there or a value released to it, is not released to the task: the
  * main agent holds it as it is, and is confined to that site (CFC
- * §13.13.19.4). A clause the main agent's ceiling does not admit refuses the
+ * §13.13.19.4). Such a clause starts a run only where each of its
+ * alternatives is the person's. A clause the main agent's ceiling does not admit refuses the
  * start.
  */
 export const startReleaseOf = (
@@ -304,15 +309,19 @@ export const startReleaseOf = (
   const whole: CfcConfClause[] = [words];
   join(whole, held);
   if (givenMore) join(whole, givenMoreConfidentiality(task.person));
+  const scoped = whole.filter(isSiteScoped);
   const released = personRelease(
     whole.filter((clause) => !isSiteScoped(clause)),
     task.person,
     browserTaskAtom(task),
   );
-  if (released === undefined) {
+  if (
+    released === undefined ||
+    !scoped.every((clause) => isPersonsAlone(clause, task.person))
+  ) {
     return { refused: "you hold data that is not the person's to release" };
   }
-  const confidentiality = [...released, ...whole.filter(isSiteScoped)];
+  const confidentiality = [...released, ...scoped];
   return browsingCeilingAdmits(
       confidentiality,
       browsingCeilingOf("main"),
@@ -323,17 +332,29 @@ export const startReleaseOf = (
 };
 
 /**
- * The sites that `clause` is scoped to: the person's account data there, a
+ * The site that `atom` scopes someone's data to: their account data there, a
  * value released to it, or an address for it.
  */
+const scopedSiteOf = (atom: unknown): string | undefined =>
+  (isResourceOf(atom, WEB_ACCOUNT_DATA_CLASS) ||
+      isResourceOf(atom, RELEASED_TO_SITE_CLASS) ||
+      isResourceOf(atom, URL_ADDRESS_CLASS)) &&
+    isObjectNotArray(atom.scope) && typeof atom.scope.site === "string"
+    ? atom.scope.site
+    : undefined;
+
+/** The sites that the alternatives of `clause` scope data to. */
 const scopedSitesOf = (clause: CfcConfClause): string[] =>
-  clauseAlternatives(clause).flatMap((atom) =>
-    (isResourceOf(atom, WEB_ACCOUNT_DATA_CLASS) ||
-        isResourceOf(atom, RELEASED_TO_SITE_CLASS) ||
-        isResourceOf(atom, URL_ADDRESS_CLASS)) &&
-      isObjectNotArray(atom.scope) && typeof atom.scope.site === "string"
-      ? [atom.scope.site]
-      : []
+  clauseAlternatives(clause).flatMap((atom) => scopedSiteOf(atom) ?? []);
+
+/**
+ * Whether every alternative of `clause` is `person`'s: their `User` atom, or
+ * their data scoped to one site.
+ */
+const isPersonsAlone = (clause: CfcConfClause, person: string): boolean =>
+  clauseAlternatives(clause).every((atom) =>
+    isObjectNotArray(atom) && atom.subject === person &&
+    (atom.type === CFC_ATOM_TYPE.User || scopedSiteOf(atom) !== undefined)
   );
 
 /** Whether `clause` is scoped to one site. */

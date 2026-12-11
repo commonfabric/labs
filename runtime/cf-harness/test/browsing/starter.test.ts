@@ -17,6 +17,7 @@ import {
   type BrowsingTask,
   releasedToSiteAtom,
   urlAddressAtom,
+  webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import type { HarnessCfcModelContext } from "../../src/contracts/cfc-model-context.ts";
@@ -233,6 +234,27 @@ describe("starter", () => {
       });
       expect(startReleaseOf(TASK, [{ anyOf: [OWNER, OTHER] }], false, false))
         .toMatchObject({ rule: "need" });
+    });
+
+    it("refuses a starter that holds a clause scoped to one site with an alternative that is not the person's, and keeps one whose alternatives all are", () => {
+      const SHOP = "https://shop.example";
+      const account = webAccountDataConfidentiality(PERSON, SHOP);
+      const refusals = [
+        { anyOf: [OTHER, webAccountDataAtom(PERSON, SHOP)] },
+        { anyOf: [OWNER, webAccountDataAtom(PERSON, SHOP), OTHER] },
+        webAccountDataConfidentiality(OTHER.subject, SHOP),
+        { anyOf: [OWNER, releasedToSiteAtom(OTHER.subject, SHOP)] },
+      ];
+
+      for (const clause of refusals) {
+        expect(startReleaseOf(TASK, [clause], false, false)).toEqual({
+          refused: "you hold data that is not the person's to release",
+        });
+      }
+      expect(startReleaseOf(TASK, [account], false, false)).toMatchObject({
+        rule: "need",
+        confidentiality: [WORDS, account],
+      });
     });
   });
 
