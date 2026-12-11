@@ -40,9 +40,10 @@ runs several toolshed processes routes each space's memory WebSocket, by its
 `space=<did>` query parameter, to one process, and the serving loop serves the
 space on that process. A request takes at most 8 MiB in UTF-8
 (`PATTERN_LIFECYCLE_MAX_BYTES`). On a connection through the memory router a
-request takes at most the request bound the router advertises, 4 MiB unless the
-deployment configures more, and the client refuses a larger one before sending
-it.
+request takes at most the smaller of 8 MiB and the router's wire bound: the
+bound it advertises to a streamed connection, 4 MiB unless the deployment
+configures more, and 4 MiB on legacy routed framing. The client refuses a larger
+one before sending it.
 
 The request is `{ type: "pattern.lifecycle", requestId, space, sessionId, verb,
 body }`, where `verb` is `upload`, `instantiate`, `setsrc`, or `follow`, and

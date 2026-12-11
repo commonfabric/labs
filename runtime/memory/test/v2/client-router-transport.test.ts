@@ -27,7 +27,16 @@ const DEFAULT_BOUNDS = { raw: 4 * MiB, expanded: 4 * MiB };
 async function peer(
   routerTransport: unknown,
   routerUploadWindow = 262_144,
-  { compression = false, offered = false } = {},
+  {
+    compression = false,
+    offered = false,
+    flags = {},
+  }: {
+    compression?: boolean;
+    offered?: boolean;
+    /** Capabilities the server advertises beyond this build's own. */
+    flags?: Record<string, boolean>;
+  } = {},
   advertised: Record<string, unknown> = {},
 ) {
   const identity = await Identity.fromRaw(new Uint8Array(32).fill(152));
@@ -64,6 +73,7 @@ async function peer(
             routedAuthV1: true,
             connectionAuth: true,
             routedCompressionV1: offered,
+            ...flags,
           },
           sessionOpen: {
             audience: identity.did(),
@@ -282,6 +292,41 @@ describe("client-router-transport", () => {
       }
       // A commit is still held to the router's bound.
       expect(client.requestBytesLimit).toBe(64 * MiB);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("refuses unsent a watch set past 4 MiB that a server without staged sets would take whole", async () => {
+    const p = await peer(1, 262_144, { flags: { watchSetPartsV1: false } }, {
+      routerRequestBytes: 64 * MiB,
+    });
+    const client = await connect({ transport: p.transport });
+    const watchSet = (requestId: string, length: number) => ({
+      type: "session.watch.set" as const,
+      requestId,
+      space: "did:key:z6Mk-whole-set",
+      sessionId: "s",
+      watches: Array.from({ length }, (_, i) => ({
+        id: `watch-${i}`,
+        kind: "graph" as const,
+        query: {
+          roots: [{
+            id: `of:${i}-${"x".repeat(4096)}`,
+            selector: { path: [], schema: false },
+          }],
+        },
+      })),
+    });
+    try {
+      // The router reads a control message whole within its own 4 MiB, so
+      // it would refuse this set; the client refuses it first.
+      await expect(client.requestWatchSet(watchSet("large-set", 1200)))
+        .rejects.toMatchObject({ name: "MessageTooLargeError" });
+      expect(p.requests).toEqual([]);
+      // A set within 4 MiB goes whole.
+      await client.requestWatchSet(watchSet("small-set", 10));
+      expect(p.requests).toHaveLength(1);
     } finally {
       await client.close();
     }

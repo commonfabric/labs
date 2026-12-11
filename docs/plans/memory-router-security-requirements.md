@@ -251,27 +251,28 @@ certificate private key, compromise exposes that key too.
     and legacy uploads alike. A consecutive safe-integer ordinal binds the grant
     to one request on one socket, without wrap or reuse. The endpoint retains at
     most one 4 KiB header without body allocation when its input budget,
-    `limits.requestBytes` (4 MiB by default and at least, at most 64 MiB),
-    is full, and admits it on reservation release. Per data socket the endpoint then holds
-    at most `limits.requestBytes` of declared request bodies, allocated as each
-    header arrives, and `limits.requestExpandedBytes` (4 MiB by default, at
-    most 256 MiB) of expanded bodies decoding or waiting for their turns, plus
-    the transient copies one body's decode makes, several times its expanded
-    size. These bounds are per data socket only: no toolshed-wide byte budget
-    exists, so a toolshed's admitted input grows with its data sockets. At the
-    512 contexts one router link admits by default, that is 4 GiB of declared
-    and expanded bodies at the default bounds and 160 GiB at the ceilings,
-    before the decode copies. Its successful grant-write
-    callback enables body reception. Wrong, duplicate, unsolicited or malformed
-    grants and premature body records fail closed. Cancellation releases owned
-    reservations exactly once. One bounded sender control slot permits admission
-    grants between response records without releasing logical output-body
-    counts. The router consumes grants before response assembly and public-output
-    ownership checks; an owned response can finish independently of a waiting
-    upload, while blocked downstream output may delay a grant. There is no
-    unbounded read-ahead or reliance on spare TCP buffering. Public upload credit
-    remains separate; public upload and private response headers cannot carry
-    private request ordinals. The exact records are specified in
+    `limits.requestBytes` (4 MiB by default, at least 4 MiB, at most 64 MiB), is
+    full, and admits it on reservation release. Per data socket the endpoint
+    then holds at most `limits.requestBytes` of declared request bodies,
+    allocated as each header arrives, and `limits.requestExpandedBytes` (4 MiB
+    by default, at least `limits.requestBytes`, at most 256 MiB) of expanded
+    bodies decoding or waiting for their turns, plus the transient copies one
+    body's decode makes, several times its expanded size. These bounds are per
+    data socket only: no toolshed-wide byte budget exists, so a toolshed's
+    admitted input grows with its data sockets. At the 512 contexts one router
+    link admits by default, that is 4 GiB of declared and expanded bodies at the
+    default bounds and 160 GiB at the ceilings, before the decode copies. Its
+    successful grant-write callback enables body reception. Wrong, duplicate,
+    unsolicited or malformed grants and premature body records fail closed.
+    Cancellation releases owned reservations exactly once. One bounded sender
+    control slot permits admission grants between response records without
+    releasing logical output-body counts. The router consumes grants before
+    response assembly and public-output ownership checks; an owned response can
+    finish independently of a waiting upload, while blocked downstream output
+    may delay a grant. There is no unbounded read-ahead or reliance on spare TCP
+    buffering. Public upload credit remains separate; public upload and private
+    response headers cannot carry private request ordinals. The exact records
+    are specified in
     [Mode A header admission](../specs/memory-v2/routed-mode-a.md#private-request-body-admission).
 
 ## Process isolation and operations

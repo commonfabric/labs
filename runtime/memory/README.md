@@ -132,7 +132,7 @@ router restarts. Public streaming and credit framing are unchanged.
 Private request headers carry consecutive per-socket `requestOrdinal` values
 starting at `1`, without wrapping past `2^53 - 1`. Admission is by credit: once
 the data socket is ready the host grants its whole pending-input budget,
-`limits.requestBytes` (4 MiB by default and at least, at most 64 MiB), as an
+`limits.requestBytes` (4 MiB by default, at least 4 MiB, at most 64 MiB), as an
 8-byte binary `mri\x02` record, the router sends a header only within the credit
 it holds and the body immediately after it, and the host returns each request's
 declared bytes when its turn ends. This covers streamed requests, buffered
@@ -155,16 +155,17 @@ each request to them, clamped to its own ceilings of 64 MiB on the wire
 (`ROUTER_BODY_LIMIT`) and 256 MiB expanded, with 4 MiB for an absent wire bound
 and the wire bound for an absent expanded one; it measures a request it will
 compress against the expanded bound and any other against the wire bound, and
-refuses one whose body would still pass the wire bound, unsent, as
-`MessageTooLargeError`. Legacy routed framing keeps 4 MiB, and a watch set past
-4 MiB is staged in parts, since the router reads a control message whole within
-4 MiB. One sender counter lets credit interleave between response records,
-coalesced, without releasing logical output-body counts. The router consumes
-credit before response assembly and public ownership checks; a blocked public
-downstream may delay credit without unbounded read-ahead. Malformed credit or
-out-of-order records close the connection, and cancellation releases each owned
-reservation exactly once. Request credit is independent of public `mrc\x01`
-credits.
+refuses one whose body would still exceed the wire bound, unsent, as
+`MessageTooLargeError`. Legacy routed framing keeps 4 MiB. The router reads a
+control message whole within 4 MiB, so a watch set past 4 MiB is staged in parts
+to a server that advertises `watchSetPartsV1`, and refused unsent, as
+`MessageTooLargeError`, by one that does not. One sender counter lets credit
+interleave between response records, coalesced, without releasing logical
+output-body counts. The router consumes credit before response assembly and
+public ownership checks; a blocked public downstream may delay credit without
+unbounded read-ahead. Malformed credit or out-of-order records close the
+connection, and cancellation releases each owned reservation exactly once.
+Request credit is independent of public `mrc\x01` credits.
 
 The label tables save little on documents written since labs #8767, #8788 and
 #8790 changed how link labels are carried: measured on 2026-10-23, they changed
@@ -220,8 +221,9 @@ exhaustion.
 The private Mode A host accepts partial `RoutedHostLimits` overrides. Omitted
 fields retain defaults, `null` disables an individual quota, and a positive safe
 integer sets a custom bound. This includes session, watch, holdings, principal,
-proof, request, space, context, ticket and socket quotas. `spacesPerContext`
-defaults to 1,200 distinct spaces over a context's lifetime;
+proof, request, space, context, ticket and socket quotas. The request bounds
+`requestBytes` and `requestExpandedBytes` are not quotas and take no `null`.
+`spacesPerContext` defaults to 1,200 distinct spaces over a context's lifetime;
 `sessionsPerContext` independently bounds simultaneous sessions.
 `viewsPerSession` defaults to 64 and `holdingsPerSession` to 8,192. `frameSlots`
 defaults to 150,000 JSON values; `null` disables value counting. The router
