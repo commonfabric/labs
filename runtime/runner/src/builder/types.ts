@@ -323,7 +323,13 @@ export type UnsafeBinding = {
   pattern: Pattern;
   materialize: (path: readonly PropertyKey[]) => any;
   space: MemorySpace;
-  tx: IExtendedStorageTransaction;
+
+  /**
+   * The transaction of the run, until it commits: the frame carrying this
+   * binding releases it then (`transaction-hold.ts`).
+   */
+  tx?: IExtendedStorageTransaction;
+
   parent?: UnsafeBinding;
 };
 
@@ -340,7 +346,13 @@ export type Frame = {
   anchorIdPrefix?: string;
   implementationIdentity?: ImplementationIdentity;
   runtime?: Runtime;
+
+  /**
+   * The transaction of the run this frame belongs to. A frame `makeFrame()`
+   * built releases it once it commits (`transaction-hold.ts`).
+   */
   tx?: IExtendedStorageTransaction;
+
   space?: MemorySpace;
   inHandler?: boolean;
   reactives: Set<Reactive<any>>;

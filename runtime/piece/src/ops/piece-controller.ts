@@ -15,7 +15,9 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { getLogger } from "@commonfabric/logger";
 import {
   applyPieceSourceTransition,
+  assertCellNotCommitted,
   Cell,
+  cellBinding,
   type CellPath,
   cellRuntime,
   cellTx,
@@ -1681,7 +1683,7 @@ export function durableSourceContract(
     const scopedRoot = pieces.runtime.getCellFromLink(
       { ...rawSourceLink, path: [], schema: undefined },
       undefined,
-      cellTx(linkedCell),
+      cellBinding(linkedCell),
     );
     const hasScopedMeta = scopedRoot.getMetaRaw("schema") !== undefined ||
       scopedRoot.getMetaRaw("result") !== undefined;
@@ -1691,7 +1693,7 @@ export function durableSourceContract(
   const sourceRoot = pieces.runtime.getCellFromLink(
     { ...sourceLink, path: [], schema: undefined },
     undefined,
-    cellTx(linkedCell),
+    cellBinding(linkedCell),
   );
 
   const resultSchema = readResultSchemaMeta(sourceRoot);
@@ -1717,7 +1719,7 @@ export function durableSourceContract(
   const ownerResult = pieces.runtime.getCellFromLink(
     { ...resultLink, schema: undefined },
     undefined,
-    cellTx(linkedCell),
+    cellBinding(linkedCell),
   );
   const relativePath = (
     producerLink: ReturnType<Cell<unknown>["getAsNormalizedFullLink"]>,
@@ -1750,7 +1752,7 @@ export function durableSourceContract(
         validationCell: pieces.runtime.getCellFromLink(
           { ...argumentLink, schema: undefined },
           undefined,
-          cellTx(linkedCell),
+          cellBinding(linkedCell),
         ),
         validationPath: path,
       });
@@ -1773,7 +1775,7 @@ export function durableSourceContract(
         const internalLink = pieces.runtime.getCellFromLink(
           parsedInternalLink,
           parsedInternalLink.schema,
-          cellTx(linkedCell),
+          cellBinding(linkedCell),
         ).getAsNormalizedFullLink();
         const path = relativePath(internalLink);
         if (path === undefined) continue;
@@ -1787,7 +1789,7 @@ export function durableSourceContract(
             validationCell: pieces.runtime.getCellFromLink(
               { ...internalLink, schema: undefined },
               undefined,
-              cellTx(linkedCell),
+              cellBinding(linkedCell),
             ),
             validationPath: path,
           });
@@ -1828,7 +1830,7 @@ export function durableSourceContract(
           const target = pieces.runtime.getCellFromLink(
             parsed,
             parsed.schema,
-            cellTx(linkedCell),
+            cellBinding(linkedCell),
           ).getAsNormalizedFullLink();
           // A projection is matched at the instance the link names. A result
           // alias reading a scoped input addresses the input's base slot and
@@ -2145,7 +2147,7 @@ function rowTarget(
   return pieces.runtime.getCellFromLink(
     { ...parseLinkOrThrow(stored, row), schema: undefined },
     undefined,
-    cellTx(row),
+    cellBinding(row),
   );
 }
 
@@ -2225,7 +2227,7 @@ function resolveDurableSource(
   const linkedCell = pieces.runtime.getCellFromLink(
     { ...link, schema: undefined },
     undefined,
-    cellTx(linkBase),
+    cellBinding(linkBase),
   );
   // A direct Cell view can be narrowed with asSchema() just as easily as a
   // serialized alias can carry a narrowed schema. Neither is a future-value
@@ -2272,7 +2274,7 @@ function resolveDurableSource(
       const root = pieces.runtime.getCellFromLink(
         { ...sourceLink, path: [], schema: undefined, scope },
         undefined,
-        cellTx(linkedCell),
+        cellBinding(linkedCell),
       );
       if (
         root.getMetaRaw("result") !== undefined ||
@@ -3039,7 +3041,9 @@ export function localizeWritableDestinationContracts(
   let contracts: PathSchemaContract[] = [{ schema: root, root }];
   let approximatedCorrelatedPath = false;
   const rawRoot = rootCell.getRawUntyped({ lastNode: "top" });
-  const materializedRoot = destination.validationCell.withTx(cellTx(rootCell))
+  const materializedRoot = destination.validationCell.withTx(
+    cellBinding(rootCell),
+  )
     .asSchema(root).get();
   const stagedMaterializedRoot = replaceMaterializedCellValueAtPath(
     materializedRoot,
@@ -3233,6 +3237,7 @@ export function omitMissingProjectionAliases(
       : schemaView;
     const tx = cellTx(cell);
     if (tx === undefined) {
+      assertCellNotCommitted(cell);
       throw new Error("projection alias reconciliation requires a transaction");
     }
     const parsed = parseLinkOrThrow(raw, cell);
@@ -6190,7 +6195,7 @@ export function pieceSourceArgumentEvidence(
       const linkedCell = pieces.runtime.getCellFromLink(
         { ...link, schema: undefined },
         undefined,
-        cellTx(linkBase),
+        cellBinding(linkBase),
       );
       // The contract reviewed is the one the retained-link proof used, which
       // a row passes on from its target, and a row can be pointed at another

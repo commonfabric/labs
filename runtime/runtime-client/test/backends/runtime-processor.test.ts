@@ -6897,6 +6897,11 @@ describe("runtime-processor", () => {
       }> = [];
       let prepared = false;
       const tx = {
+        // A push's frame carries the transaction, and the frame asks the
+        // transaction's hold (`transaction-hold.ts`) how it settles.
+        isLazyMaterialize: () => false,
+        settledOutcome: () => undefined,
+        addCommitCallback: () => {},
         commit: () => {
           expect(prepared).toBe(true);
           if (commitFailure) {

@@ -62,6 +62,7 @@ import type {
   IExtendedStorageTransaction,
   MemorySpace,
 } from "../storage/interface.ts";
+import { releaseFrameTransactionOnCommit } from "../transaction-hold.ts";
 import { toURI } from "../uri-utils.ts";
 import {
   REPLAYABLE_BUILTIN_REFS,
@@ -1391,13 +1392,14 @@ function anonymousSpaceName(frame: Frame): string {
  * which can be while an action awaits with its own frame still on the stack; a
  * module-evaluation frame inherits nothing from that frame, so the cells a
  * pattern body mints are not bound to the waiting action's space or
- * transaction. The frame is on no stack until something puts it there.
+ * transaction. The frame is on no stack until something puts it there. It lets
+ * go of its transaction once that commits (`transaction-hold.ts`).
  */
 export function makeFrame(frame: Partial<Frame> = {}): Frame {
   const parent = getTopFrame();
   const inherited = frame.moduleEvaluation ? undefined : parent;
 
-  return {
+  const result: Frame = {
     parent,
     reactives: new Set(),
     generatedIdCounter: 0,
@@ -1410,6 +1412,8 @@ export function makeFrame(frame: Partial<Frame> = {}): Frame {
     ...(parent?.moduleEvaluation && { moduleEvaluation: true as const }),
     ...frame,
   };
+  releaseFrameTransactionOnCommit(result);
+  return result;
 }
 
 /** Pushes a frame built as {@link makeFrame} builds it, and returns it. */
@@ -1517,6 +1521,7 @@ export function pushFrameFromCause(
     ...(eventKey !== undefined && { eventKey }),
     ...(unsafe_binding ? { unsafe_binding } : {}),
   };
+  releaseFrameTransactionOnCommit(frame);
   pushOntoFrameStack(frame);
   return frame;
 }

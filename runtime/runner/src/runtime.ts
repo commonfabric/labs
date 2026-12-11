@@ -254,6 +254,7 @@ import {
   type UnsafeHostTrust,
   type UnsafeHostTrustOptions,
 } from "./unsafe-host-trust.ts";
+import type { CellTransaction } from "./transaction-hold.ts";
 import { toURI } from "./uri-utils.ts";
 import { ViewReplicationClient } from "./view-replication-client.ts";
 const isFullNormalizedLinkShape = (
@@ -4926,19 +4927,19 @@ export class Runtime {
   getCellFromLink<T>(
     cellLink: CellLink | NormalizedLink | AnyCell<unknown>,
     schema?: JSONSchema,
-    tx?: IExtendedStorageTransaction,
+    tx?: CellTransaction,
     cfcLabelView?: CfcLabelView,
   ): Cell<T>;
   getCellFromLink<S extends JSONSchema = JSONSchema>(
     cellLink: CellLink | NormalizedLink | AnyCell<unknown>,
     schema: S,
-    tx?: IExtendedStorageTransaction,
+    tx?: CellTransaction,
     cfcLabelView?: CfcLabelView,
   ): Cell<Schema<S>>;
   getCellFromLink(
     cellLink: CellLink | NormalizedLink | AnyCell<unknown>,
     schema?: JSONSchema,
-    tx?: IExtendedStorageTransaction,
+    tx?: CellTransaction,
     cfcLabelView?: CfcLabelView,
   ): Cell<any> {
     const carriedLabelView = cfcLabelView ??

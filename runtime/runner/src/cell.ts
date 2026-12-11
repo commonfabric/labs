@@ -229,13 +229,14 @@ import {
   createNonReactiveTransaction,
   isStorageTransaction,
 } from "./storage/extended-storage-transaction.ts";
-import type {
-  ChangeGroup,
-  EventAppendDeliveryOutcome,
-  IExtendedStorageTransaction,
-  IMemorySpaceAddress,
-  IReadOptions,
-  Metadata,
+import {
+  type ChangeGroup,
+  type EventAppendDeliveryOutcome,
+  type IExtendedStorageTransaction,
+  type IMemorySpaceAddress,
+  type IReadOptions,
+  type Metadata,
+  toThrowable,
 } from "./storage/interface.ts";
 import { usesLocalReads } from "./storage/local-read-policy.ts";
 import {
@@ -246,7 +247,15 @@ import {
   mergeableOpRead,
   writeDestinationRead,
 } from "./storage/reactivity-log.ts";
+import { TransactionCompleteError } from "./storage/transaction-errors.ts";
 import { getTransactionReadActivities } from "./storage/transaction-inspection.ts";
+import {
+  type CellTransaction,
+  holdTransaction,
+  type SpeculationRunStamp,
+  TransactionHold,
+  transactionOf,
+} from "./transaction-hold.ts";
 import { fromURI, toURI } from "./uri-utils.ts";
 import { writtenPrincipalAt } from "./written-principal.ts";
 
@@ -936,7 +945,7 @@ declare module "@commonfabric/api" {
       schema?: JSONSchema,
     ): Cell<T>;
     asSchemaFromLinks<T = unknown>(): Cell<T>;
-    withTx(tx?: IExtendedStorageTransaction): Cell<T>;
+    withTx(tx?: CellTransaction): Cell<T>;
     sink(
       callback: (
         value: Readonly<T>,
@@ -1408,10 +1417,14 @@ export function encodeSqliteParams(
 /** What a cell holds when its storage manager hands out no document hold. */
 const NO_DOCUMENT_HOLD = {};
 
+/**
+ * Returns a cell at `link` bound to `runtime` and, when given, to `tx`, a
+ * transaction or another cell's hold on one.
+ */
 export function createCell<T>(
   runtime: Runtime,
   link?: NormalizedLink,
-  tx?: IExtendedStorageTransaction,
+  tx?: CellTransaction,
   synced = false,
   kind?: CellKind,
   cfcLabelView?: CfcLabelView,
@@ -1528,6 +1541,11 @@ let runtimeOf: (cell: CellImpl<FabricValue>) => Runtime;
 let txOf: (
   cell: CellImpl<FabricValue>,
 ) => IExtendedStorageTransaction | undefined;
+let bindingOf: (cell: CellImpl<FabricValue>) => CellTransaction | undefined;
+let scopeKeyIdentityOf: (
+  cell: CellImpl<FabricValue>,
+) => ScopeKeyIdentity | undefined;
+let usesLocalReadsOf: (cell: CellImpl<FabricValue>) => boolean;
 let exportOf: (cell: CellImpl<FabricValue>) => CellExport;
 let linkOutsideHandlerSpaceOf: (cell: CellImpl<FabricValue>) => void;
 let setOf: (
@@ -1573,7 +1591,13 @@ const reactiveProxyCells = new WeakMap<object, CellImpl<FabricValue>>();
 export class CellImpl<T extends FabricValue>
   implements ICell<T>, IStreamable<T> {
   #runtime: Runtime;
-  #tx: IExtendedStorageTransaction | undefined;
+
+  /**
+   * The transaction this cell is bound to: the shared hold on it
+   * (`transaction-hold.ts`), which releases it once it has committed, or the
+   * transaction itself where it has no hold. {@link #tx} reads it.
+   */
+  #transaction: CellTransaction | undefined;
 
   // Stream-specific fields
   #listeners = new Set<
@@ -1638,7 +1662,7 @@ export class CellImpl<T extends FabricValue>
         .hasLocalDocumentCoverage?.(
           id,
           scope,
-          this.#tx?.tx?.scopeKeyIdentity,
+          this.#scopeKeyIdentity,
         ) !==
         true
     ) {
@@ -1659,7 +1683,7 @@ export class CellImpl<T extends FabricValue>
     const { space, id, scope } = this.#link;
     this.#documentHold = this.#runtime.storageManager.holdDocument?.(
       { space, id, scope },
-      this.#tx?.tx?.scopeKeyIdentity,
+      this.#scopeKeyIdentity,
     ) ?? NO_DOCUMENT_HOLD;
   }
 
@@ -1669,13 +1693,15 @@ export class CellImpl<T extends FabricValue>
   }
 
   /**
-   * Constructs a cell bound to `runtime` and, when given, to `tx`. Pattern code
-   * can reach this constructor through any cell it holds, so it throws unless
-   * `runtime` is a runtime and `tx` a transaction the runtime created.
+   * Constructs a cell bound to `runtime` and, when given, to `tx`, a
+   * transaction or another cell's hold on one. Pattern code can reach this
+   * constructor through any cell it holds, so it throws unless `runtime` is a
+   * runtime and `tx` a transaction the runtime created, or a hold, which
+   * pattern code never holds.
    */
   constructor(
     runtime: Runtime,
-    tx: IExtendedStorageTransaction | undefined,
+    tx: CellTransaction | undefined,
     link?: NormalizedLink,
     synced: boolean = false,
     causeContainer?: CauseContainer,
@@ -1686,7 +1712,7 @@ export class CellImpl<T extends FabricValue>
       throw new TypeError("A cell's runtime must be a `Runtime`");
     }
     this.#runtime = runtime;
-    this.#tx = requireTransaction(tx);
+    this.#transaction = bindTransaction(tx);
     // The hold is taken on the first read, once the link is complete.
     this.#loadedAtDrops = synced ? this.#droppedDocuments() : undefined;
     this.#cfcLabelView = _cfcLabelView;
@@ -1746,6 +1772,84 @@ export class CellImpl<T extends FabricValue>
       link: this.#link,
       cfcLabelView: this.#cfcLabelView,
     };
+  }
+
+  /**
+   * The transaction this cell reads and writes through, or `undefined` when
+   * it is bound to none or its transaction has committed. A cell whose
+   * transaction has committed reads as a cell bound to none does, each read
+   * through a fresh transaction, and throws on a write as a write through a
+   * committed transaction does.
+   */
+  get #tx(): IExtendedStorageTransaction | undefined {
+    return transactionOf(this.#transaction);
+  }
+
+  /** The scope identity this cell's transaction reads as. */
+  get #scopeKeyIdentity(): ScopeKeyIdentity | undefined {
+    const transaction = this.#transaction;
+    return transaction instanceof TransactionHold
+      ? transaction.scopeKeyIdentity
+      : transaction?.tx?.scopeKeyIdentity;
+  }
+
+  /** Whether this cell's transaction is restricted to local reads. */
+  get #usesLocalReads(): boolean {
+    const transaction = this.#transaction;
+    return transaction instanceof TransactionHold
+      ? transaction.localReads
+      : usesLocalReads(transaction);
+  }
+
+  /**
+   * The speculation stamp of the run this cell's transaction belongs to, as
+   * far as a send reads it, which the hold keeps after the commit.
+   */
+  get #speculationRun(): SpeculationRunStamp | undefined {
+    const transaction = this.#transaction;
+    if (transaction instanceof TransactionHold) {
+      return transaction.speculationRun;
+    }
+    if (transaction === undefined) return undefined;
+    const speculation = speculationRunContextOf(transaction);
+    return speculation === undefined
+      ? undefined
+      : { kind: speculation.kind, eventId: speculation.eventId };
+  }
+
+  /**
+   * Throws, as a write through a committed transaction does, when this cell's
+   * transaction has committed. A write that finds no transaction calls this
+   * ahead of the error it throws for a cell bound to none.
+   */
+  #assertNotCommitted(): void {
+    const transaction = this.#transaction;
+    if (transaction instanceof TransactionHold && transaction.released) {
+      throw toThrowable(TransactionCompleteError());
+    }
+  }
+
+  /**
+   * Throws, as {@link #assertNotCommitted} does, when this cell's transaction
+   * has committed and belonged to a served run.
+   */
+  #assertNotCommittedServedRun(): void {
+    const transaction = this.#transaction;
+    if (transaction instanceof TransactionHold && transaction.servedRun) {
+      this.#assertNotCommitted();
+    }
+  }
+
+  /**
+   * Returns `cell`, which this cell made, bound to this cell's transaction as
+   * this cell is: through the same hold, so that the two release the
+   * transaction together and keep the same answers about it afterwards.
+   */
+  #bindLike<C>(cell: C): C {
+    if (typeof cell === "object" && cell !== null && #transaction in cell) {
+      cell.#transaction = this.#transaction;
+    }
+    return cell;
   }
 
   /**
@@ -2293,6 +2397,7 @@ export class CellImpl<T extends FabricValue>
     params?: ReadonlyArray<unknown> | Record<string, unknown>,
   ): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         ".exec() must be called within a transaction (e.g. inside a handler)",
       );
@@ -2464,6 +2569,7 @@ export class CellImpl<T extends FabricValue>
   add(kind: string, member: unknown): void {
     const collection = this.#indexedCollection();
     if (collection === undefined || !this.#tx) {
+      if (collection !== undefined) this.#assertNotCommitted();
       throw new TypeError(
         "`.add()` is only available on an indexed collection, within a " +
           "transaction (e.g. inside a handler)",
@@ -2686,8 +2792,7 @@ export class CellImpl<T extends FabricValue>
       if (
         this.#runtime.experimental.serverExecution === true &&
         this.#runtime.servingPosture !== true &&
-        (this.#tx === undefined ||
-          speculationRunContextOf(this.#tx) === undefined)
+        this.#speculationRun === undefined
       ) {
         firedEventId = deliveryEventId ??
           mintEventId(resolvedToValueLink, this.#tx ?? undefined);
@@ -2941,6 +3046,17 @@ export class CellImpl<T extends FabricValue>
       if (
         this.#runtime.experimental.serverExecution === true &&
         this.#runtime.servingPosture === true &&
+        this.#tx === undefined
+      ) {
+        // A send through a cell of a served run whose transaction has
+        // committed would write its entry into that transaction, or stage it
+        // into the wave the transaction was sealed into, and throws as a
+        // write through a committed transaction does.
+        this.#assertNotCommittedServedRun();
+      }
+      if (
+        this.#runtime.experimental.serverExecution === true &&
+        this.#runtime.servingPosture === true &&
         this.#tx !== undefined
       ) {
         const context = waveRunContextOf(this.#tx);
@@ -3177,9 +3293,7 @@ export class CellImpl<T extends FabricValue>
       // emitter's eventId the same way the serving arm's carriage does
       // (cell.ts's LT1 branch above); root fires (unstamped sends)
       // thread nothing and keep their durable-id capture.
-      const clientEmitterContext = this.#tx !== undefined
-        ? speculationRunContextOf(this.#tx)
-        : undefined;
+      const clientEmitterContext = this.#speculationRun;
       const clientCascadeParent =
         clientEmitterContext?.kind === "event-handler" &&
           clientEmitterContext.eventId !== undefined
@@ -3273,6 +3387,7 @@ export class CellImpl<T extends FabricValue>
     } else {
       // Regular cell behavior
       if (!this.#tx) {
+        this.#assertNotCommitted();
         throw new Error(
           "Transaction required for .set() - mutations only work in handlers\n" +
             "help: use handler() to create transaction context, or computed() for read-only transformations",
@@ -3419,6 +3534,7 @@ export class CellImpl<T extends FabricValue>
     values: V extends object ? AnyCellWrapping<V> : never,
   ): Cell<T> {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.update() requires transaction and object value\n" +
           "help: use in handlers for partial updates, or .set() for non-object values",
@@ -3505,6 +3621,7 @@ export class CellImpl<T extends FabricValue>
       : never,
   ): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.push() or Cell.pushAll() requires transaction and array " +
           "value\nhelp: use in handlers only, ensure cell is typed as array",
@@ -3612,6 +3729,7 @@ export class CellImpl<T extends FabricValue>
     ...value: T extends (infer U)[] ? (U | AnyCellWrapping<U>)[] : never
   ): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.addUnique() requires transaction and array value\n" +
           "help: use in handlers only, ensure cell is typed as array",
@@ -3756,6 +3874,7 @@ export class CellImpl<T extends FabricValue>
 
   increment(by: number = 1): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.increment() requires transaction and number value\n" +
           "help: use in handlers only, ensure cell is typed as number",
@@ -3817,6 +3936,7 @@ export class CellImpl<T extends FabricValue>
    */
   applyChanges(changes: TextChange | readonly TextChange[]): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.applyChanges() requires a transaction and a string value\n" +
           "help: use in handlers only, ensure cell is typed as string",
@@ -3871,6 +3991,7 @@ export class CellImpl<T extends FabricValue>
     ref: T extends (infer U)[] ? (U | AnyCell<U>) : never,
   ): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Cell.removeByValue() requires transaction and array value\n" +
           "help: use in handlers only, ensure cell is typed as array",
@@ -3972,14 +4093,14 @@ export class CellImpl<T extends FabricValue>
     // schema for prefixItems arrays. A caller that knows the element sits
     // in a tuple slot can pass the slot schema explicitly via `schema`.
     const elementSchema = schema ?? elementSchemaFor(arraySchema);
-    return this.#runtime.getCellFromEntityId(
+    return this.#bindLike(this.#runtime.getCellFromEntityId(
       resolvedLink.space,
       entityId,
       [],
       elementSchema,
       this.#tx,
       resolvedLink.scope,
-    );
+    ));
   }
 
   remove(
@@ -3998,6 +4119,7 @@ export class CellImpl<T extends FabricValue>
       // both, is `IndexedCollections.remove()`.
       const collection = this.#indexedCollection();
       if (collection === undefined || !this.#tx) {
+        if (collection !== undefined) this.#assertNotCommitted();
         throw new TypeError(
           "`.remove()` of a member is only available on an indexed " +
             "collection, within a transaction (e.g. inside a handler)",
@@ -4199,7 +4321,7 @@ export class CellImpl<T extends FabricValue>
 
     const child = new CellImpl(
       this.#runtime,
-      this.#tx,
+      this.#transaction,
       currentLink,
       this.#synced,
       this.#causeContainer,
@@ -4229,7 +4351,7 @@ export class CellImpl<T extends FabricValue>
 
     return new CellImpl(
       this.#runtime,
-      this.#tx,
+      this.#transaction,
       siblingLink,
       false, // Reset synced flag, since schema is changing
       this.#causeContainer, // Share the causeContainer with siblings
@@ -4260,7 +4382,7 @@ export class CellImpl<T extends FabricValue>
 
     return new CellImpl(
       this.#runtime,
-      this.#tx,
+      this.#transaction,
       {
         ...this.#_link,
         ...(schema !== undefined && { schema }),
@@ -4272,7 +4394,7 @@ export class CellImpl<T extends FabricValue>
     ) as unknown as Cell<T>;
   }
 
-  withTx(newTx?: IExtendedStorageTransaction): Cell<T> {
+  withTx(newTx?: CellTransaction): Cell<T> {
     // withTx creates a sibling with same identity but different transaction
     // Share the causeContainer so .for() calls propagate. The constructor
     // refuses a transaction the runtime did not create, and a cell of the run
@@ -4408,7 +4530,7 @@ export class CellImpl<T extends FabricValue>
    * as the values its reads returned.
    */
   #load(detached: boolean): Promise<Cell<T>> {
-    if (usesLocalReads(this.#tx)) {
+    if (this.#usesLocalReads) {
       return Promise.resolve(this as unknown as Cell<T>);
     }
     this.#synced = true;
@@ -4422,7 +4544,7 @@ export class CellImpl<T extends FabricValue>
     // arm) loads exactly as before. The manager decides whether the
     // identity names anything (own identity and space scope name
     // nothing).
-    const identity = this.#tx?.tx?.scopeKeyIdentity;
+    const identity = this.#scopeKeyIdentity;
     return this.#runtime.storageManager.syncCell<T>(
       view as unknown as Cell<T>,
       identity !== undefined ? { scopeKeyIdentity: identity } : undefined,
@@ -4525,7 +4647,7 @@ export class CellImpl<T extends FabricValue>
     return createCell(
       this.#runtime,
       link,
-      this.#tx,
+      this.#transaction,
       this.#synced,
       undefined,
       mergeCfcLabelViews([this.#cfcLabelView, dereferenceView]),
@@ -4540,7 +4662,7 @@ export class CellImpl<T extends FabricValue>
     const subPath = path || [];
     return createQueryResultProxy(
       this.#runtime,
-      requireTransaction(tx) ?? this.#tx ??
+      requireTransaction(tx) ?? this.#transaction ??
         singleReadTx(this.#runtime, undefined),
       {
         ...this.#link,
@@ -4651,7 +4773,10 @@ export class CellImpl<T extends FabricValue>
     onlyIfDifferent = false,
     schemaRole?: "output",
   ): void {
-    if (!this.#tx) throw new Error("Transaction required for setRaw");
+    if (!this.#tx) {
+      this.#assertNotCommitted();
+      throw new Error("Transaction required for setRaw");
+    }
 
     // No await for the sync, just kicking this off, so we have the data to
     // retry on conflict.
@@ -4698,6 +4823,7 @@ export class CellImpl<T extends FabricValue>
 
   applyCfcSchemaToExistingValue(): void {
     if (!this.#tx) {
+      this.#assertNotCommitted();
       throw new Error(
         "Transaction required for applyCfcSchemaToExistingValue",
       );
@@ -4737,9 +4863,9 @@ export class CellImpl<T extends FabricValue>
     if (linkObj === undefined) return undefined;
     const link = parseLink(linkObj, this.#_link);
     if (link === undefined) return undefined;
-    return this.#runtime.getCellFromLink(link, undefined, this.#tx).asSchema<U>(
-      schema,
-    );
+    return this.#bindLike(
+      this.#runtime.getCellFromLink(link, undefined, this.#tx),
+    ).asSchema<U>(schema);
   }
 
   getMetaRaw(
@@ -4773,7 +4899,10 @@ export class CellImpl<T extends FabricValue>
     value: FabricValue,
     authorization: RawMetaWriteAuthorization,
   ): void {
-    if (!this.#tx) throw new Error("Transaction required for setMetaRaw");
+    if (!this.#tx) {
+      this.#assertNotCommitted();
+      throw new Error("Transaction required for setMetaRaw");
+    }
     // No await for the sync, just kicking this off, so we have the data to
     // retry on conflict.
     if (!this.#synced) this.#startLoad();
@@ -5452,6 +5581,9 @@ export class CellImpl<T extends FabricValue>
     isCellImpl = (value): value is CellImpl<FabricValue> => #_link in value;
     runtimeOf = (cell) => cell.#runtime;
     txOf = (cell) => cell.#tx;
+    bindingOf = (cell) => cell.#transaction;
+    scopeKeyIdentityOf = (cell) => cell.#scopeKeyIdentity;
+    usesLocalReadsOf = (cell) => cell.#usesLocalReads;
     exportOf = (cell) => cell.#export();
     linkOutsideHandlerSpaceOf = (cell) => cell.#linkOutsideHandlerSpace();
     setOf = (cell, value, onCommit, sendOptions) => {
@@ -5530,6 +5662,21 @@ function requireTransaction(
 }
 
 /**
+ * Returns what a cell constructed with `tx` is bound to: the hold on `tx`
+ * that every cell bound to it shares, or `tx` itself where it has none. Throws
+ * as {@link requireTransaction} does.
+ */
+function bindTransaction(
+  tx: CellTransaction | undefined,
+): CellTransaction | undefined {
+  if (tx instanceof TransactionHold) return tx;
+  const required = requireTransaction(tx);
+  return required === undefined
+    ? undefined
+    : holdTransaction(required) ?? required;
+}
+
+/**
  * Returns the transaction of the handler or lift of `runtime` that is running,
  * while that transaction is open.
  */
@@ -5589,12 +5736,58 @@ export function cellRuntime(cell: AnyCell<unknown>): Runtime {
 
 /**
  * Returns the transaction `cell` reads and writes through, if it is bound to
- * one. Host code only.
+ * one that it has not released: one that has not committed, or a read-only
+ * one, which it keeps (`transaction-hold.ts`). Host code only.
  */
 export function cellTx(
   cell: AnyCell<unknown>,
 ): IExtendedStorageTransaction | undefined {
   return txOf(requireCellImpl(cell));
+}
+
+/**
+ * Returns what `cell` is bound to, for host code that makes another cell bound
+ * as `cell` is, through `Runtime.getCellFromLink()` or `withTx()`: the hold on
+ * its transaction, which keeps what a cell asks of the transaction after it
+ * commits (`transaction-hold.ts`), or the transaction where there is no hold.
+ * A cell made from {@link cellTx} instead is bound to none once the
+ * transaction has committed. Host code only.
+ */
+export function cellBinding(
+  cell: AnyCell<unknown>,
+): CellTransaction | undefined {
+  return bindingOf(requireCellImpl(cell));
+}
+
+/**
+ * Throws, as a write through a committed transaction does, when `cell` is
+ * bound to a transaction that has committed. Host code that finds no
+ * transaction through {@link cellTx} calls this ahead of the error it throws
+ * for a cell bound to none. Host code only.
+ */
+export function assertCellNotCommitted(cell: AnyCell<unknown>): void {
+  const binding = bindingOf(requireCellImpl(cell));
+  if (binding instanceof TransactionHold && binding.released) {
+    throw toThrowable(TransactionCompleteError());
+  }
+}
+
+/**
+ * Returns the scope identity `cell`'s transaction reads as, which a cell keeps
+ * after the transaction has committed. Host code only.
+ */
+export function cellScopeKeyIdentity(
+  cell: AnyCell<unknown>,
+): ScopeKeyIdentity | undefined {
+  return scopeKeyIdentityOf(requireCellImpl(cell));
+}
+
+/**
+ * Returns whether `cell`'s transaction is restricted to local reads, which a
+ * cell keeps after the transaction has committed. Host code only.
+ */
+export function cellUsesLocalReads(cell: AnyCell<unknown>): boolean {
+  return usesLocalReadsOf(requireCellImpl(cell));
 }
 
 /**
