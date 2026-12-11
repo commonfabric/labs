@@ -17,6 +17,7 @@ import {
   type Principal,
   type RequiresIntegrity,
   searchText,
+  type Verb,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -117,7 +118,9 @@ function authorOf(
   }
 }
 
-const file = handler<
+const file: (
+  state: Filing,
+) => Verb<{ title: string; body?: string; signature: Signature }> = handler<
   { title: string; body?: string; signature: Signature },
   Filing
 >(
@@ -178,86 +181,95 @@ function requireTopic(topics: TopicRow[], target: TopicRow): TopicRow {
   return row;
 }
 
-const updateTopic = handler<
-  { topic: TopicRow; action: TopicAction; signature: Signature },
-  BoundDiscussion
->(({ topic, action, signature }, state, { issuer, time }) => {
-  const target = requireTopic(state.topics, topic);
-  const by = authorOf(signature, state.profile, issuer);
-  switch (action.kind) {
-    case "title": {
-      const title = action.text.trim();
-      if (title === "") throw new Error("A topic needs a title.");
-      target.title = title;
-      target.titleEdit = { by, at: time };
-      break;
+const updateTopic: (
+  state: BoundDiscussion,
+) => Verb<{ topic: TopicRow; action: TopicAction; signature: Signature }> =
+  handler<
+    { topic: TopicRow; action: TopicAction; signature: Signature },
+    BoundDiscussion
+  >(({ topic, action, signature }, state, { issuer, time }) => {
+    const target = requireTopic(state.topics, topic);
+    const by = authorOf(signature, state.profile, issuer);
+    switch (action.kind) {
+      case "title": {
+        const title = action.text.trim();
+        if (title === "") throw new Error("A topic needs a title.");
+        target.title = title;
+        target.titleEdit = { by, at: time };
+        break;
+      }
+      case "body":
+        target.body = action.text;
+        target.bodyEdit = { by, at: time };
+        break;
     }
-    case "body":
-      target.body = action.text;
-      target.bodyEdit = { by, at: time };
-      break;
-  }
-});
+  });
 
-const comment = handler<
-  { topic: TopicRow; action: CommentAction; signature: Signature },
-  BoundDiscussion & Pick<TopicsInput, "comments">
->(({ topic, action, signature }, state, { issuer, time }) => {
-  const target = requireTopic(state.topics, topic);
-  const by = authorOf(signature, state.profile, issuer);
-  if (action.kind === "add") {
-    const text = action.text.trim();
-    if (text === "") throw new Error("A comment needs text.");
-    state.comments.push({ topic: target, text, posted: { by, at: time } });
-    return;
-  }
-  const existing = state.comments.find((row) =>
-    row === action.comment && row.topic === target
-  );
-  if (existing === undefined || existing.retracted !== undefined) {
-    throw new Error("Choose a live comment on this topic.");
-  }
-  if (action.kind === "retract") {
-    existing.retracted = { by, at: time };
-  } else {
-    const text = action.text.trim();
-    if (text === "") throw new Error("A comment needs text.");
-    existing.text = text;
-    existing.editedAt = time;
-  }
-});
-
-const link = handler<
-  { topic: TopicRow; action: LinkAction; signature: Signature },
-  BoundDiscussion & Pick<TopicsInput, "links">
->(({ topic, action, signature }, state, { issuer, time }) => {
-  const target = requireTopic(state.topics, topic);
-  const by = authorOf(signature, state.profile, issuer);
-  if (action.kind === "add") {
-    const url = action.url.trim();
-    if (!/^https?:\/\/[^/\s]+[^\s]*$/i.test(url)) {
-      throw new Error("A link needs an HTTP or HTTPS URL.");
+const comment: (
+  state: BoundDiscussion & Pick<TopicsInput, "comments">,
+) => Verb<{ topic: TopicRow; action: CommentAction; signature: Signature }> =
+  handler<
+    { topic: TopicRow; action: CommentAction; signature: Signature },
+    BoundDiscussion & Pick<TopicsInput, "comments">
+  >(({ topic, action, signature }, state, { issuer, time }) => {
+    const target = requireTopic(state.topics, topic);
+    const by = authorOf(signature, state.profile, issuer);
+    if (action.kind === "add") {
+      const text = action.text.trim();
+      if (text === "") throw new Error("A comment needs text.");
+      state.comments.push({ topic: target, text, posted: { by, at: time } });
+      return;
     }
-    state.links.push({
-      topic: target,
-      url,
-      kind: action.linkKind,
-      caption: action.caption,
-      posted: { by, at: time },
-    });
-    return;
-  }
-  const existing = action.kind === "retract"
-    ? state.links.find((row) => row === action.link && row.topic === target)
-    : state.links.findLast((row) =>
-      row.topic === target && row.url === action.url.trim() &&
-      row.retracted === undefined
+    const existing = state.comments.find((row) =>
+      row === action.comment && row.topic === target
     );
-  if (existing === undefined || existing.retracted !== undefined) {
-    throw new Error("Choose a live link on this topic.");
-  }
-  existing.retracted = { by, at: time };
-});
+    if (existing === undefined || existing.retracted !== undefined) {
+      throw new Error("Choose a live comment on this topic.");
+    }
+    if (action.kind === "retract") {
+      existing.retracted = { by, at: time };
+    } else {
+      const text = action.text.trim();
+      if (text === "") throw new Error("A comment needs text.");
+      existing.text = text;
+      existing.editedAt = time;
+    }
+  });
+
+const link: (
+  state: BoundDiscussion & Pick<TopicsInput, "links">,
+) => Verb<{ topic: TopicRow; action: LinkAction; signature: Signature }> =
+  handler<
+    { topic: TopicRow; action: LinkAction; signature: Signature },
+    BoundDiscussion & Pick<TopicsInput, "links">
+  >(({ topic, action, signature }, state, { issuer, time }) => {
+    const target = requireTopic(state.topics, topic);
+    const by = authorOf(signature, state.profile, issuer);
+    if (action.kind === "add") {
+      const url = action.url.trim();
+      if (!/^https?:\/\/[^/\s]+[^\s]*$/i.test(url)) {
+        throw new Error("A link needs an HTTP or HTTPS URL.");
+      }
+      state.links.push({
+        topic: target,
+        url,
+        kind: action.linkKind,
+        caption: action.caption,
+        posted: { by, at: time },
+      });
+      return;
+    }
+    const existing = action.kind === "retract"
+      ? state.links.find((row) => row === action.link && row.topic === target)
+      : state.links.findLast((row) =>
+        row.topic === target && row.url === action.url.trim() &&
+        row.retracted === undefined
+      );
+    if (existing === undefined || existing.retracted !== undefined) {
+      throw new Error("Choose a live link on this topic.");
+    }
+    existing.retracted = { by, at: time };
+  });
 
 const mention = handler<
   { source: TopicRow; target: TopicRow; include: boolean },
