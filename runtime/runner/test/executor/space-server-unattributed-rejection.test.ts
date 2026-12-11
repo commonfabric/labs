@@ -271,6 +271,7 @@ describe("SpaceServer", () => {
       await fixture.admit("counted", { count: true });
       await fixture.drain();
 
+      expect(fixture.bounded).toBe(false);
       expect(fixture.entry("refused")?.deliveryDeferral).toMatchObject({
         phase: "commit-finalization",
         failureClass: "unknown",
@@ -309,6 +310,7 @@ describe("SpaceServer", () => {
       await fixture.admit("refused", {});
       await fixture.drain();
 
+      expect(fixture.bounded).toBe(false);
       expect(isolationWarnings() - isolationsBefore).toBeGreaterThan(0);
       expect(fixture.entry("counted")?.consequenced).toBe(true);
       expect(fixture.stored(counterId)).toBe(1);
@@ -317,7 +319,6 @@ describe("SpaceServer", () => {
         phase: "commit-finalization",
         state: "failed",
       });
-      expect(fixture.bounded).toBe(false);
     });
   });
 
@@ -340,6 +341,7 @@ describe("SpaceServer", () => {
       await fixture.admit("counted", { count: true });
       await fixture.drain();
 
+      expect(fixture.bounded).toBe(false);
       expect(fixture.entry("retried")?.deliveryDeferral).toMatchObject({
         phase: "commit-finalization",
         failureClass: "unknown",
@@ -349,7 +351,6 @@ describe("SpaceServer", () => {
       await fixture.input();
 
       expect(refusals).toBe(3);
-      expect(fixture.bounded).toBe(false);
       expect(fixture.entry("retried")?.consequenced).toBe(true);
       expect(fixture.entry("retried")?.status).toBeUndefined();
       expect(fixture.entry("retried")?.deliveryDeferral).toBeUndefined();
