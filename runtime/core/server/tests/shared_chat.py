@@ -38,6 +38,7 @@ def check(binary, browser=False):
             rooms(peer, {**grant, "member": outsider.id}, status=404)
             rooms(owner, {**grant, "member": str(uuid4())}, status=422)
             assert peer.view("fabrichat", instance=instance, status=404) is None
+            outsider.event("fabrichat", "send", {"text": "Never granted"}, instance=instance, status=404)
             with subscribe(outsider, "fabrichat", instance, status=404):
                 pass
 
@@ -57,8 +58,31 @@ def check(binary, browser=False):
                 owner.event("fabrichat", "send", {"text": "Shared history"}, instance=instance)
                 feed.delta(1)
                 root, = feed.state["view"]["messages"]
+                admitted, _ = call(
+                    port, "/api/view?" + urlencode({"workload": "fabrichat", "instance": instance}),
+                    token,
+                )
+                assert admitted["view"]["messages"] == [root]
                 peer.event("fabrichat", "reply", {"text": "Joined", "rootId": root["$key"]}, instance=instance)
                 feed.delta(2)
+                reply = feed.state["view"]["messages"][1]
+                owner.event("fabrichat", "editMessage", {
+                    "messageId": reply["$key"], "text": "The room owner cannot edit a member",
+                }, instance=instance, status=422)
+                mark = {"messageId": root["$key"], "emoji": "👍", "present": True}
+                owner.event("fabrichat", "setReaction", mark, instance=instance)
+                feed.delta(3)
+                visible, _ = call(
+                    port, "/api/view?" + urlencode({"workload": "fabrichat", "instance": instance}),
+                    token,
+                )
+                assert visible["view"]["reactions"] == [{
+                    "issuer": owner.id, "messageId": root["$key"], "emoji": "👍",
+                }]
+                call(port, "/api/event", token, {
+                    "id": str(uuid4()), "workload": "fabrichat", "instance": instance,
+                    "action": "setReaction", "args": mark,
+                }, status=403)
                 thread = "/api/collection-thread?" + urlencode({
                     "workload": "fabrichat", "relation": "messages",
                     "root": root["$key"], "instance": instance,

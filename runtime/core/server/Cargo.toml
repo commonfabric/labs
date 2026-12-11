@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+commonfabric-core-oplib = { path = "../oplib" }
 bs58 = "0.5"
 ed25519-dalek = { version = "2.2", features = ["pkcs8"] }
 rustls-webpki = { version = "0.103", features = ["alloc"] }
@@ -14,6 +15,7 @@ commonfabric-core-store = { path = "../store" }
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
 getrandom = "0.4"
+jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
 commonfabric-core-engine = { path = "../engine" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

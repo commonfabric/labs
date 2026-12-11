@@ -2,14 +2,19 @@ import {
   assert,
   assertEquals,
   assertNotEquals,
+  assertRejects,
   assertThrows,
 } from "@std/assert";
 import { describe, it } from "@commonfabric/test-support/test";
 import { fromFileUrl } from "@std/path";
+import type { Plan } from "../src/lower.ts";
 import { compilePattern } from "../src/compile.ts";
 import {
+  addRelationLock,
+  bindFieldLock,
   createFieldLock,
   evolveFieldLock,
+  type FieldLock,
   FieldLockError,
   lockDeclarations,
   migrateLockedRows,
@@ -25,23 +30,105 @@ const lockFile = new URL(
   import.meta.url,
 );
 
+function messageFields(lock: FieldLock) {
+  const messages = lock.relations.find(({ name }) => name === "messages");
+  assert(messages);
+  return messages.fields;
+}
+
 describe("field lock", () => {
+  it("adds physical relation identities without changing declaration identities", async () => {
+    const initial: Plan = {
+      initial: {},
+      tables: {
+        topics: { fields: { title: "string" }, read: "all", write: "writer" },
+      },
+      events: {
+        file: [{
+          op: "put",
+          table: "topics",
+          key: "key",
+          fields: { title: "Draft" },
+        }],
+      },
+      view: { topics: { $: "rows", table: "topics" } },
+    };
+    const before = await createFieldLock(initial, "relation-addition");
+    const next: Plan = {
+      ...initial,
+      tables: {
+        ...initial.tables,
+        comments: { fields: { body: "string" }, read: "all", write: "writer" },
+        activity: {
+          fields: { count: "integer" },
+          read: "all",
+          write: "writer",
+        },
+      },
+      events: {
+        ...initial.events,
+        comment: [{
+          op: "put",
+          table: "comments",
+          key: "comment",
+          fields: { body: "Hello" },
+        }],
+      },
+    };
+    const added = await addRelationLock(next, before, "comments", "activity");
+    assertEquals(added.revision, before.revision + 1);
+    assertEquals(added.declarations, before.declarations);
+    assertEquals(added.relations[0], before.relations[0]);
+    const [, comments, activity] = added.relations;
+    const expected = await createFieldLock(next, before.lineage);
+    assertEquals(comments, expected.relations[1]);
+    assertEquals(activity, expected.relations[2]);
+    assertNotEquals(comments.fields[0].id, activity.fields[0].id);
+    assertThrows(
+      () => bindFieldLock(next, added),
+      FieldLockError,
+      "Explicitly update the lock",
+    );
+    const completed = await lockDeclarations(next, added);
+    assertEquals(
+      completed.declarations?.find((site) => site.path[1] === "file"),
+      before.declarations?.find((site) => site.path[1] === "file"),
+    );
+    assertEquals(bindFieldLock(next, completed), next);
+    for (
+      const name of [
+        "topics",
+        "missing",
+        "constructor",
+        "toString",
+        "__proto__",
+      ]
+    ) {
+      await assertRejects(
+        () => addRelationLock(next, before, name),
+        FieldLockError,
+        "Choose a newly declared relation",
+      );
+    }
+  });
+
   it("preserves declaration IDs, records retirement, and never revives an old site", async () => {
     const lock = parseFieldLock(JSON.parse(await Deno.readTextFile(lockFile)));
     const baseline = compilePattern(fromFileUrl(chat), lock);
     assert(baseline.ok, JSON.stringify(baseline));
     const initial = await lockDeclarations(baseline.plan, lock);
-    assertEquals(initial.declarations?.length, 5);
+    assertEquals(initial.declarations, lock.declarations);
     const moved = {
       ...baseline.plan,
-      events: {
-        reply: baseline.plan.events.reply,
-        send: baseline.plan.events.send,
-      },
+      events: Object.fromEntries(
+        Object.entries(baseline.plan.events).reverse(),
+      ),
     };
     assertEquals(await lockDeclarations(moved, initial), initial);
 
-    const reduced = { ...baseline.plan, events: { send: moved.events.send } };
+    const retained = { ...moved.events };
+    delete retained.reply;
+    const reduced = { ...baseline.plan, events: retained };
     const retirement = await lockDeclarations(reduced, initial);
     const oldReply = initial.declarations?.find(({ path }) =>
       path[0] === "write" && path[1] === "reply"
@@ -85,15 +172,19 @@ describe("field lock", () => {
       assert(result.ok, JSON.stringify(result));
       assertEquals(result.plan, baseline.plan);
       assertEquals(result.collections, baseline.collections);
-      const old = lock.relations[0].fields.find((field) =>
+      const old = messageFields(lock).find((field) =>
         field.name === "sequence"
       );
-      const next = renamed.relations[0].fields.find((field) =>
+      const next = messageFields(renamed).find((field) =>
         field.name === "position"
       );
-      assertEquals(next?.id, old?.id);
-      assertEquals(next?.storage, "sequence");
+      assert(old && next);
+      assertEquals(next.id, old.id);
+      assertEquals(next.storage, "sequence");
       const state = {
+        ...Object.fromEntries(
+          Object.keys(baseline.plan.tables).map((relation) => [relation, {}]),
+        ),
         messages: {
           key: { issuer: "ada", replyTo: "", sequence: 2, text: "one" },
         },
@@ -115,13 +206,13 @@ describe("field lock", () => {
     const third = await evolveFieldLock(second, [
       { kind: "add", relation: "messages", field: "replyTo", type: "string" },
     ]);
-    const fresh = third.relations[0].fields.find((field) =>
+    const fresh = messageFields(third).find((field) =>
       field.name === "replyTo" && !field.retired
     );
-    const retired = third.relations[0].fields.find((field) =>
+    const retired = messageFields(third).find((field) =>
       field.name === "replyTo" && field.retired
     );
-    const marked = third.relations[0].fields.find((field) =>
+    const marked = messageFields(third).find((field) =>
       field.name === "marked"
     );
     assert(fresh && retired && marked);
@@ -136,11 +227,17 @@ describe("field lock", () => {
       [marked.id]: false,
     });
     assertEquals(migrated.rows, {
+      ...Object.fromEntries(
+        Object.keys(base.plan.tables).map((relation) => [relation, {}]),
+      ),
       messages: {
         key: { issuer: "ada", sequence: 2, text: "one", marked: false },
       },
     });
     assertEquals(migrated.retired, {
+      ...Object.fromEntries(
+        Object.keys(base.plan.tables).map((relation) => [relation, {}]),
+      ),
       messages: { key: { replyTo: "old-thread" } },
     });
     const addedAgain = migrateLockedRows(second, third, migrated.rows, {
@@ -165,7 +262,7 @@ describe("field lock", () => {
       "does not extend",
     );
     const changed = structuredClone(second);
-    changed.relations[0].fields.find(({ name }) => name === "sequence")!.type =
+    messageFields(changed).find(({ name }) => name === "sequence")!.type =
       "string";
     assertThrows(
       () => migrateLockedRows(first, changed, firstRows, {}),

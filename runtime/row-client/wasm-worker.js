@@ -53,7 +53,7 @@ async function loadEngine() {
 }
 
 self.onmessage = async ({ data }) => {
-  const { id, actor, snapshot, action, args } = data;
+  const { id, actor, snapshot, action, args, time } = data;
   try {
     const core = await (engine ??= loadEngine());
     const result = invoke(
@@ -66,6 +66,7 @@ self.onmessage = async ({ data }) => {
         event: action,
         id,
         args,
+        time,
       }),
     );
     if (result.ok) self.postMessage({ id, view: result.view });

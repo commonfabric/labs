@@ -7,14 +7,16 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod nearest;
+pub use nearest::Nearest;
 mod expression;
 mod row_source;
 pub use expression::PublicWindow;
 use expression::{Expr, compile as compile_expr, eval};
 pub use row_source::RowSource;
 mod prepared_view;
-pub use prepared_view::PreparedView;
 use prepared_view::evaluate_view;
+pub use prepared_view::{ParkedView, PreparedView};
 
 type Tables = BTreeMap<String, Table>;
 type Row = Map<String, Value>;
@@ -219,17 +221,19 @@ impl CompiledPlan {
     }
 
     fn from_source(source: Value) -> Result<Self> {
-        fn reads_time(value: &Value) -> bool {
+        fn reads_clock(value: &Value, include_day: bool) -> bool {
             match value {
                 Value::Object(object) => {
-                    object.get("$").and_then(Value::as_str) == Some("time")
-                        || object.values().any(reads_time)
+                    let op = object.get("$").and_then(Value::as_str);
+                    op == Some("time")
+                        || include_day && op == Some("utcDay")
+                        || object.values().any(|value| reads_clock(value, include_day))
                 }
-                Value::Array(values) => values.iter().any(reads_time),
+                Value::Array(values) => values.iter().any(|value| reads_clock(value, include_day)),
                 _ => false,
             }
         }
-        if reads_time(&source["view"]) {
+        if reads_clock(&source["view"], false) {
             return Err(invalid(
                 "Admission time is available only in events".to_owned(),
             ));
@@ -238,7 +242,7 @@ impl CompiledPlan {
             .as_object()
             .into_iter()
             .flatten()
-            .filter(|(_, instructions)| reads_time(instructions))
+            .filter(|(_, instructions)| reads_clock(instructions, true))
             .map(|(name, _)| name.clone())
             .collect();
 
@@ -260,7 +264,7 @@ impl CompiledPlan {
             }
         }
         validate_snapshot(&tables, &initial, "invalid_plan")?;
-        let view = compile_expr(&tables, view)?;
+        let view = expression::compile_view(&tables, view)?;
         let shared_fields = match &view {
             Expr::Object(fields) => fields
                 .iter()
@@ -573,7 +577,7 @@ impl Mutation {
         } else {
             None
         };
-        if existing != row.as_ref() {
+        if !same_row(existing, row.as_ref()) {
             if first_write {
                 let previous = existing.cloned();
                 touched.insert(address, previous);
@@ -690,7 +694,7 @@ impl CompiledPlan {
             snapshot: &snapshot,
             args: &args,
             id,
-            time: None,
+            time,
             item: None,
             base: None,
         };
@@ -707,12 +711,20 @@ impl CompiledPlan {
     }
 }
 
+fn same_row(left: Option<&Row>, right: Option<&Row>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => commonfabric_core_oplib::value::same_record(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn patches(snapshot: &Snapshot, touched: TouchedRows) -> Vec<Patch> {
     touched
         .into_iter()
         .filter_map(|((table, key), previous)| {
             let current = snapshot.get(&table).and_then(|rows| rows.get(&key));
-            (previous.as_ref() != current).then(|| Patch {
+            (!same_row(previous.as_ref(), current)).then(|| Patch {
                 table,
                 key,
                 row: current.cloned(),

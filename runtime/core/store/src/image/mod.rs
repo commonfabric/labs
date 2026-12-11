@@ -160,6 +160,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mixed_columns_preserve_signed_zero_across_nested_edits() {
+        let mut writer = Relation::default();
+        for (old, new) in [
+            (json!(-0.0), json!(0.0)),
+            (
+                json!({"nested":[{"zero": -0.0}]}),
+                json!({"nested":[{"zero": 0.0}]}),
+            ),
+            (json!([[-0.0]]), json!([[0.0]])),
+        ] {
+            // Promote the chunk before writing the scalar case.
+            writer.write("promote", json!({"test":{}}).as_object());
+            writer.write("test", json!({"test":old,"unchanged":1}).as_object());
+            let prior = writer.clone();
+            let slot = writer.slot("test").unwrap();
+            writer.write("test", json!({"test":new,"unchanged":1}).as_object());
+            assert_eq!(
+                prior.field(slot, "test").unwrap().to_string(),
+                old.to_string()
+            );
+            assert_eq!(
+                writer.field(slot, "test").unwrap().to_string(),
+                new.to_string()
+            );
+            assert!(std::ptr::eq(
+                writer.chunk(slot, "unchanged").unwrap(),
+                prior.chunk(slot, "unchanged").unwrap()
+            ));
+            let unchanged = writer.clone();
+            writer.write("test", json!({"test":new,"unchanged":1}).as_object());
+            assert!(std::ptr::eq(
+                writer.chunk(slot, "test").unwrap(),
+                unchanged.chunk(slot, "test").unwrap()
+            ));
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_reader_holding_a_root_observes_one_state_across_a_commit() {

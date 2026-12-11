@@ -1,7 +1,7 @@
 //! Restricts a handler's reads to its installed workload and partition.
 
 use commonfabric_core_engine::RowSource;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::Transaction;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -30,21 +30,8 @@ impl RowSource for EventSource<'_> {
         if let Some(image) = self.image.borrow_mut().get(relation) {
             return Ok(image.slot(key).map(|slot| image.row(slot)));
         }
-        let mut stmt = self
-            .tx
-            .prepare_cached(
-                "SELECT body FROM rows WHERE workload=? AND scope=? AND relation=? AND row_key=?",
-            )
-            .map_err(|e| e.to_string())?;
-        let result: Option<String> = stmt
-            .query_row(params![self.workload, self.scope, relation, key], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|e| e.to_string())?;
-        result
-            .map(|body| serde_json::from_str(&body).map_err(|e| e.to_string()))
-            .transpose()
+        super::row_storage::seek(self.tx, self.workload, self.scope, relation, key)
+            .map_err(|error| error.message.to_owned())
     }
 
     fn scan(&self, relation: &str) -> Result<BTreeMap<String, Map<String, Value>>, String> {
@@ -54,25 +41,21 @@ impl RowSource for EventSource<'_> {
                 .map(|(key, slot)| (key.clone(), image.row(*slot)))
                 .collect());
         }
-        let mut stmt = self
-            .tx
-            .prepare_cached(
-                "SELECT row_key,body FROM rows
-             WHERE workload=? AND scope=? AND relation=? ORDER BY row_key",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut cursor = stmt
-            .query(params![self.workload, self.scope, relation])
-            .map_err(|e| e.to_string())?;
         let mut rows = BTreeMap::new();
         let mut image = commonfabric_core_store::image::Relation::default();
-        while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
-            let key: String = row.get(0).map_err(|e| e.to_string())?;
-            let body: String = row.get(1).map_err(|e| e.to_string())?;
-            let value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
-            image.write(&key, Some(&value));
-            rows.insert(key, value);
-        }
+        super::row_storage::visit(
+            self.tx,
+            self.workload,
+            self.scope,
+            Some(relation),
+            |_, key, stored| {
+                let value = stored.decode()?;
+                image.write(key, Some(&value));
+                rows.insert(key.into(), value);
+                Ok(true)
+            },
+        )
+        .map_err(|error| error.message.to_owned())?;
         self.image.borrow_mut().load(relation, image);
         Ok(rows)
     }

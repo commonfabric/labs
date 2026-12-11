@@ -349,31 +349,40 @@ export function bindEffectSites(
   };
 }
 
+async function lockRelation(
+  lineage: string,
+  relation: string,
+  schema: Table,
+): Promise<RelationIdentity> {
+  const fields = [];
+  for (const [field, type] of Object.entries(schema.fields)) {
+    fields.push({
+      id: await newId(lineage, [relation, field]),
+      name: field,
+      storage: field,
+      type,
+    });
+  }
+  return {
+    id: await newId(lineage, [relation]),
+    name: relation,
+    read: schema.read,
+    write: schema.write,
+    fields,
+  };
+}
+
 /** Explicitly adopts an existing local plan's physical field names. */
 export async function createFieldLock(
   plan: Plan,
   lineage: string,
 ): Promise<FieldLock> {
   name(lineage);
-  const relations = [];
-  for (const [relation, schema] of Object.entries(plan.tables)) {
-    const fields = [];
-    for (const [field, type] of Object.entries(schema.fields)) {
-      fields.push({
-        id: await newId(lineage, [relation, field]),
-        name: field,
-        storage: field,
-        type,
-      });
-    }
-    relations.push({
-      id: await newId(lineage, [relation]),
-      name: relation,
-      read: schema.read,
-      write: schema.write,
-      fields,
-    });
-  }
+  const relations = await Promise.all(
+    Object.entries(plan.tables).map(([relation, schema]) =>
+      lockRelation(lineage, relation, schema)
+    ),
+  );
   const lock = await lockDeclarations(plan, {
     format: 1,
     lineage,
@@ -383,26 +392,30 @@ export async function createFieldLock(
   return { ...lock, revision: 1 };
 }
 
-/** Adds one explicitly chosen, previously undeclared relation to the lock. */
+/** Adds explicitly selected, previously undeclared relations to the lock. */
 export async function addRelationLock(
   plan: Plan,
   previous: FieldLock,
   relation: string,
+  ...additional: string[]
 ): Promise<FieldLock> {
   const lock = parseFieldLock(previous);
-  const schema = plan.tables[relation];
-  if (!schema || lock.relations.some(({ name }) => name === relation)) {
-    return reject("Choose a newly declared relation");
+  for (const name of [relation, ...additional]) {
+    if (
+      !Object.hasOwn(plan.tables, name) ||
+      lock.relations.some(({ name: existing }) => existing === name)
+    ) {
+      return reject("Choose a newly declared relation");
+    }
+    lock.relations.push(
+      await lockRelation(lock.lineage, name, plan.tables[name]),
+    );
   }
-  const proposed = await createFieldLock(
-    { ...plan, tables: { [relation]: schema } },
-    lock.lineage,
-  );
-  lock.relations.push(proposed.relations[0]);
-  const next = await lockDeclarations(plan, lock);
-  next.revision = lock.revision + 1;
-  bindFieldLock(plan, next);
-  return parseFieldLock(next);
+  lock.revision++;
+  // Check the physical schema here. New verbs and write sites require the
+  // separate declaration update even when they use a relation just added.
+  bindFieldLock(plan, { ...lock, declarations: undefined });
+  return parseFieldLock(lock);
 }
 
 export type FieldChange =
@@ -505,7 +518,7 @@ function rewriteExpression(
       record.where = renameRecord(record.where, field);
     }
     if (
-      record.$ === "rows" && record.requireKey &&
+      record.requireKey &&
       !Array.isArray(record.requireKey) &&
       typeof record.requireKey === "object" &&
       typeof record.requireKey.field === "string"

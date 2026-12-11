@@ -90,6 +90,8 @@ interface Visible {
 
 interface Verbs {
   file: Verb<FileTopic>;
+  renameTopic: Verb<{ topicId: string; title: string }>;
+  editTopicBody: Verb<{ topicId: string; body: string }>;
   addComment: Verb<AddComment>;
   editComment: Verb<EditComment>;
   retractComment: Verb<CommentAddress>;
@@ -117,6 +119,36 @@ const fileTopic = handler<FileTopic, Pick<Board, "numbers" | "topics">>(
       body: event.body,
     });
     numbers.putKey("last", { number: number });
+  },
+);
+
+const renameTopic = handler<
+  { topicId: string; title: string },
+  Pick<Board, "topics">
+>(
+  (event, { topics }, { issuer }) => {
+    require(topics.field(event.topicId, "issuer") === issuer);
+    const title = event.title.trim();
+    require(title !== "");
+    topics.putKey(event.topicId, {
+      title: title,
+      body: topics.field(event.topicId, "body")!,
+      number: topics.field(event.topicId, "number")!,
+    });
+  },
+);
+
+const editTopicBody = handler<
+  { topicId: string; body: string },
+  Pick<Board, "topics">
+>(
+  (event, { topics }, { issuer }) => {
+    require(topics.field(event.topicId, "issuer") === issuer);
+    topics.putKey(event.topicId, {
+      title: topics.field(event.topicId, "title")!,
+      body: event.body,
+      number: topics.field(event.topicId, "number")!,
+    });
   },
 );
 
@@ -208,6 +240,8 @@ export default pattern<Board, Output>((
     compareRowKeys(a, b)
   ).map((row) => ({ sourceId: row.sourceId, targetId: row.targetId })),
   file: fileTopic({ numbers, topics }),
+  renameTopic: renameTopic({ topics }),
+  editTopicBody: editTopicBody({ topics }),
   addComment: addComment({ topics, comments }),
   editComment: editComment({ comments, commentChanges }),
   retractComment: retractComment({ comments, commentChanges }),
@@ -229,6 +263,32 @@ export default pattern<Board, Output>((
                     <span className="topic-badge">{topic.badge}</span>
                     <h2 aria-label={topic.title}>{topic.heading}</h2>
                   </div>
+                  {topic.canEdit && (
+                    <details>
+                      <summary>Rename</summary>
+                      <form
+                        className="form"
+                        data-close-details-on-reset=""
+                        onSubmit={submit(verbs.renameTopic, {
+                          topicId: topic.$key,
+                        })}
+                      >
+                        <label className="field">
+                          Topic title<input
+                            name="title"
+                            value={topic.heading}
+                            required
+                          />
+                        </label>
+                        <div className="actions">
+                          <button type="submit" className="primary">
+                            Save title
+                          </button>
+                          <button type="reset">Cancel</button>
+                        </div>
+                      </form>
+                    </details>
+                  )}
                   {topic.byline && (
                     <p className="topic-caption topic-byline">{topic.byline}</p>
                   )}
@@ -237,6 +297,32 @@ export default pattern<Board, Output>((
                     {topic.body
                       ? <p className="message-text">{topic.body}</p>
                       : <p className="empty">No body yet.</p>}
+                    {topic.canEdit && (
+                      <details>
+                        <summary>Edit body</summary>
+                        <form
+                          className="form"
+                          data-close-details-on-reset=""
+                          onSubmit={submit(verbs.editTopicBody, {
+                            topicId: topic.$key,
+                          })}
+                        >
+                          <label className="field">
+                            Topic body<textarea
+                              name="body"
+                              aria-label="Topic body"
+                              value={topic.body}
+                            />
+                          </label>
+                          <div className="actions">
+                            <button type="submit" className="primary">
+                              Save body
+                            </button>
+                            <button type="reset">Cancel</button>
+                          </div>
+                        </form>
+                      </details>
+                    )}
                   </section>
                   <section className="topic-section">
                     <h3>Links</h3>

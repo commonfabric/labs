@@ -8,8 +8,10 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   compareRowKeys,
+  compositeKey,
   type FabriChatPresentation,
   type Integer,
+  type LocalRelation,
   type LocalRowLink,
   require,
   rowKey,
@@ -24,7 +26,29 @@ interface Message extends Statement {
 }
 
 interface Room {
-  messages: PerSpace<Message[]>;
+  messages: PerSpace<LocalRelation<Message, "issuer">>;
+  reactions: PerSpace<LocalRelation<ReactionFact, "issuer">>;
+  messageEdits: PerSpace<LocalRelation<MessageEdit, "issuer">>;
+}
+
+interface EditMessage extends Send {
+  messageId: string;
+}
+
+interface MessageEdit extends Statement {
+  messageId: string;
+  editedAt: Integer;
+}
+
+interface ReactionInput {
+  messageId: string;
+  emoji: string;
+  present: boolean;
+}
+
+interface ReactionFact extends Statement {
+  messageId: string;
+  emoji: string;
 }
 
 interface Send {
@@ -42,19 +66,31 @@ interface Visible {
     text: string;
     replyTo: string;
   }[];
+  reactions: {
+    issuer: ReactionFact["issuer"];
+    messageId: string;
+    emoji: string;
+  }[];
+  messageEdits: { messageId: string; editedAt: Integer }[];
 }
 
 interface Verbs {
   send: Verb<Send>;
   reply: Verb<Reply>;
+  setReaction: Verb<ReactionInput>;
+  editMessage: Verb<EditMessage>;
 }
 
-type RoomActions = Verbs & { toggleReply: Verb<{ row: string }> };
+type RoomActions = Verbs & {
+  toggleReply: Verb<{ row: string }>;
+  toggleReactionPicker: Verb<{ row: string }>;
+  toggleMessageEditor: Verb<{ row: string }>;
+};
 
 type Output = Visible & Verbs & { [UI]: unknown };
 const cleanText = (value: string): string => value.trim();
 
-const send = handler<Send, Room>((event, { messages }) => {
+const send = handler<Send, Pick<Room, "messages">>((event, { messages }) => {
   require(cleanText(event.text) !== "");
   messages.push({
     text: event.text,
@@ -64,7 +100,7 @@ const send = handler<Send, Room>((event, { messages }) => {
   });
 });
 
-const reply = handler<Reply, Room>((event, { messages }) => {
+const reply = handler<Reply, Pick<Room, "messages">>((event, { messages }) => {
   const root = messages.find((row) => rowKey(row) === event.rootId);
   require(root !== undefined);
   require(root.replyTo === "");
@@ -77,7 +113,61 @@ const reply = handler<Reply, Room>((event, { messages }) => {
   });
 });
 
-export default pattern<Room, Output>(({ messages }) => ({
+const quickEmoji = (emoji: string): boolean =>
+  emoji === "👍"
+    ? true
+    : emoji === "❤️"
+    ? true
+    : emoji === "😂"
+    ? true
+    : emoji === "😮"
+    ? true
+    : emoji === "😢"
+    ? true
+    : emoji === "🎉";
+
+const setReaction = handler<
+  ReactionInput,
+  Pick<Room, "messages" | "reactions">
+>(
+  (event, { messages, reactions }, { issuer }) => {
+    require(quickEmoji(event.emoji));
+    const message = messages.find((row) => rowKey(row) === event.messageId);
+    require(message !== undefined);
+    const key = compositeKey(issuer, event.messageId, event.emoji);
+    if (event.present) {
+      reactions.putKey(key, {
+        messageId: event.messageId,
+        emoji: event.emoji,
+      }, reactions.hasKey(key) === false);
+    } else {
+      reactions.deleteKey(key);
+    }
+  },
+);
+
+const editMessage = handler<
+  EditMessage,
+  Pick<Room, "messages" | "messageEdits">
+>(
+  (event, { messages, messageEdits }, { issuer, time }) => {
+    require(messages.field(event.messageId, "issuer") === issuer);
+    require(cleanText(event.text) !== "");
+    messages.putKey(event.messageId, {
+      text: event.text,
+      replyTo: messages.field(event.messageId, "replyTo")!,
+      sequence: messages.field(event.messageId, "sequence")!,
+    });
+    messageEdits.putKey(compositeKey(issuer, event.messageId), {
+      messageId: event.messageId,
+      editedAt: time,
+    });
+  },
+);
+
+export default pattern<Room, Output>((
+  { messages, reactions, messageEdits },
+) => ({
   messages: messages.toSorted((a, b) =>
     (a.sequence - b.sequence) || compareRowKeys(a, b)
   )
@@ -89,6 +179,17 @@ export default pattern<Room, Output>(({ messages }) => ({
     })),
   send: send({ messages }),
   reply: reply({ messages }),
+  reactions: reactions.toSorted(compareRowKeys).map((row) => ({
+    issuer: row.issuer,
+    messageId: row.messageId,
+    emoji: row.emoji,
+  })),
+  setReaction: setReaction({ messages, reactions }),
+  messageEdits: messageEdits.toSorted(compareRowKeys).map((row) => ({
+    messageId: row.messageId,
+    editedAt: row.editedAt,
+  })),
+  editMessage: editMessage({ messages, messageEdits }),
   [UI]: template(
     "fabrichat",
     (view: FabriChatPresentation, verbs: RoomActions) => (
@@ -111,7 +212,89 @@ export default pattern<Room, Output>(({ messages }) => ({
                     </span>
                     <div>
                       <span className="author">{thread.author}</span>
-                      <p className="message-text">{thread.text}</p>
+                      {thread.editing
+                        ? (
+                          <form
+                            className="form chat-editor"
+                            onSubmit={submit(verbs.editMessage, {
+                              messageId: thread.$key,
+                            })}
+                          >
+                            <label className="field">
+                              Edit message body<textarea
+                                name="text"
+                                value={thread.text}
+                                data-draft-key={"edit-" + thread.$key}
+                              />
+                            </label>
+                            <div className="actions">
+                              <button type="submit" className="primary">
+                                Save edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  verbs.toggleMessageEditor({
+                                    row: thread.$key,
+                                  })}
+                              >
+                                Cancel edit
+                              </button>
+                            </div>
+                          </form>
+                        )
+                        : (
+                          <div>
+                            <p className="message-text">{thread.text}</p>
+                            {thread.edited && (
+                              <span className="meta">Edited</span>
+                            )}
+                            {thread.canEdit && (
+                              <button
+                                type="button"
+                                className="text-button"
+                                onClick={() =>
+                                  verbs.toggleMessageEditor({
+                                    row: thread.$key,
+                                  })}
+                              >
+                                Edit message
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      <div className="chat-files" />
+                      <div className="chat-reactions">
+                        <button
+                          type="button"
+                          data-writer-only=""
+                          className="text-button"
+                          aria-label="Add reaction"
+                          aria-expanded={thread.reactionOpen}
+                          onClick={() =>
+                            verbs.toggleReactionPicker({ row: thread.$key })}
+                        >
+                          React
+                        </button>
+                        {thread.reactions.map((reaction) => (
+                          <button
+                            key={reaction.$key}
+                            type="button"
+                            className="chat-reaction"
+                            data-readonly="disabled"
+                            aria-label={reaction.label}
+                            aria-pressed={reaction.own}
+                            onClick={() =>
+                              verbs.setReaction({
+                                messageId: reaction.messageId,
+                                emoji: reaction.emoji,
+                                present: !reaction.own,
+                              })}
+                          >
+                            {reaction.display}
+                          </button>
+                        ))}
+                      </div>
                       <button
                         type="button"
                         className="text-button chat-reply-link"
@@ -167,7 +350,83 @@ export default pattern<Room, Output>(({ messages }) => ({
                 </span>
                 <div>
                   <span className="author">{reply.author}</span>
-                  <p className="message-text">{reply.text}</p>
+                  {reply.editing
+                    ? (
+                      <form
+                        className="form chat-editor"
+                        onSubmit={submit(verbs.editMessage, {
+                          messageId: reply.$key,
+                        })}
+                      >
+                        <label className="field">
+                          Edit message body<textarea
+                            name="text"
+                            value={reply.text}
+                            data-draft-key={"edit-" + reply.$key}
+                          />
+                        </label>
+                        <div className="actions">
+                          <button type="submit" className="primary">
+                            Save edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              verbs.toggleMessageEditor({ row: reply.$key })}
+                          >
+                            Cancel edit
+                          </button>
+                        </div>
+                      </form>
+                    )
+                    : (
+                      <div>
+                        <p className="message-text">{reply.text}</p>
+                        {reply.edited && <span className="meta">Edited</span>}
+                        {reply.canEdit && (
+                          <button
+                            type="button"
+                            className="text-button"
+                            onClick={() =>
+                              verbs.toggleMessageEditor({ row: reply.$key })}
+                          >
+                            Edit message
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  <div className="chat-files" />
+                  <div className="chat-reactions">
+                    <button
+                      type="button"
+                      data-writer-only=""
+                      className="text-button"
+                      aria-label="Add reaction"
+                      aria-expanded={reply.reactionOpen}
+                      onClick={() =>
+                        verbs.toggleReactionPicker({ row: reply.$key })}
+                    >
+                      React
+                    </button>
+                    {reply.reactions.map((reaction) => (
+                      <button
+                        key={reaction.$key}
+                        type="button"
+                        className="chat-reaction"
+                        data-readonly="disabled"
+                        aria-label={reaction.label}
+                        aria-pressed={reaction.own}
+                        onClick={() =>
+                          verbs.setReaction({
+                            messageId: reaction.messageId,
+                            emoji: reaction.emoji,
+                            present: !reaction.own,
+                          })}
+                      >
+                        {reaction.display}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </article>
             ))}

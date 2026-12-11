@@ -1,18 +1,27 @@
 //! SQLite-backed turns. The evaluator alone constructs row patches and views.
 
 mod batch_log;
+mod view_cache;
+use view_cache::SharedViews;
+pub(crate) use view_cache::ViewConsumer;
+pub(crate) mod chat_files;
 mod collection_layout;
 #[cfg(test)]
 mod crash_tests;
 mod effects;
 mod event_source;
+mod fabrichat_reactions;
 mod image;
 pub(crate) use image::Candidate as ImageCandidate;
 mod ingress;
 mod installed;
+mod locked_text;
+pub(crate) mod lunch_period;
+mod nearest;
 mod peer_generation;
 mod public_rules;
 pub(crate) mod room_access;
+mod row_storage;
 mod topics_activity;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
@@ -28,7 +37,7 @@ mod lunch_batch_tests;
 mod shared_view_tests;
 use batch_log::BatchLog;
 
-use commonfabric_core_engine::{CompiledPlan, PreparedView};
+use commonfabric_core_engine::CompiledPlan;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -80,6 +89,17 @@ impl Program {
         source: &str,
     ) -> std::result::Result<Self, String> {
         self.layouts = collection_layout::parse(source, &self.compiled)?;
+        if !self.layouts.is_empty()
+            && self.plan["view"]
+                .as_object()
+                .is_some_and(|view| view.len() > 1)
+            && !matches!(
+                self.digest.as_str(),
+                upgrade::FABRICHAT_V4 | upgrade::FABRICHAT_V5
+            )
+        {
+            return Err("This host layout requires a single collection view".into());
+        }
         self.layout_source = serde_json::from_str(source).map_err(|error| error.to_string())?;
         if self.predict && !self.layouts.is_empty() {
             return Err("Browser prediction needs a complete snapshot".into());
@@ -97,7 +117,10 @@ impl Program {
         if private_space && compiled.has_scheduled_effects() {
             return Err("Scheduled effects require a public fixture workload".into());
         }
-        let predict = predict && compiled.all_rows_visible() && !compiled.has_scheduled_effects();
+        let predict = predict
+            && compiled.direct_nearest().is_none()
+            && compiled.all_rows_visible()
+            && !compiled.has_scheduled_effects();
         Ok(Self {
             plan,
             compiled: Arc::new(compiled),
@@ -120,8 +143,6 @@ impl Program {
 pub(crate) fn hash(input: &[u8]) -> String {
     format!("{:x}", Sha256::digest(input))
 }
-
-type SharedViews = BTreeMap<String, (i64, PreparedView)>;
 
 pub(crate) struct Store {
     shared_views: SharedViews,
@@ -176,11 +197,22 @@ impl Store {
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
+        if let Some(zone) = writer.lunch_timezone()? {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            lunch_period::configure(&tx, &zone)?;
+            tx.commit()?;
+        }
         installed::check_catalog(&db, &programs)?;
         installed::restore(&db, &mut programs)?;
         upgrade::restore_programs(&db, &mut programs)?;
         if let Some(program) = programs.get("topics") {
             topics_search::install(&mut db, program)?;
+        }
+
+        if let Some(program) = programs.get("fabrichat") {
+            let tx = db.transaction()?;
+            locked_text::install_program(&tx, "fabrichat", program)?;
+            tx.commit()?;
         }
 
         for (name, program) in &mut programs {
@@ -206,6 +238,32 @@ impl Store {
 
     pub(crate) fn configure_rules(&mut self, rules: Arc<[crate::rules::Rule]>) {
         self.rules = rules;
+    }
+
+    pub(crate) fn retain_shared_view(
+        &self,
+        name: &str,
+        actor: &Session,
+        instance: Option<InstanceId>,
+    ) -> Option<ViewConsumer> {
+        (instance.is_none()
+            && actor.role == Role::Writer
+            && self.programs.get(name).is_some_and(|program| {
+                !program.private_space && program.compiled.all_rows_visible()
+            }))
+        .then(|| self.shared_views.retain(name))
+    }
+
+    pub(crate) fn view_cache_metrics(&self) -> Value {
+        self.shared_views.metrics()
+    }
+
+    pub(crate) fn expire_parked_views(&self) {
+        self.shared_views.expire();
+    }
+
+    pub(crate) fn has_shared_view_consumers(&self) -> bool {
+        self.shared_views.has_consumers()
     }
 
     pub(crate) fn checkpoint(&self) -> Result<()> {
@@ -286,24 +344,53 @@ impl Store {
         let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
         let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
         let revision = open_space(&tx, name, scope, program)?;
-        let inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
+        let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
+        if fabrichat_reactions::supported(name, program) {
+            fabrichat_reactions::attach(&tx, scope, program, &mut inputs, true)?;
+        }
         let mut result = program.compiled.evaluate(json!({
             "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs
         }));
         require_success(&result)?;
-        let view = result["view"].take();
+        let mut view = result["view"].take();
+        if chat_files::supported(name, program) {
+            chat_files::project(&tx, scope, &mut view)?;
+        }
         tx.commit()?;
         Ok(json!({"revision":revision,"view":view}))
     }
 
-    pub(crate) fn topic_detail(&mut self, key: &str) -> Result<Value> {
+    pub(crate) fn configure_lunch_timezone(&mut self, zone: &str) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.writer.check_epoch(&tx)?;
+        lunch_period::configure(&tx, zone)?;
+        self.writer.remember_lunch_timezone(zone)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn lunch_day(&self) -> Result<Option<i64>> {
+        if !self
+            .programs
+            .get("lunch_poll")
+            .is_some_and(lunch_period::supported)
+        {
+            return Ok(None);
+        }
+        let clock = lunch_period::Clock::load(&self.db)?;
+        Ok(Some(clock.date_at(lunch_period::host_millis()?)?))
+    }
+
+    pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
         let program = self
             .programs
             .get("topics")
             .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let output = topics_search::detail(&tx, program, key)?;
+        let output = topics_search::detail(&tx, program, key, actor)?;
         tx.commit()?;
         Ok(output)
     }
@@ -362,7 +449,7 @@ impl Store {
              FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",
             [], |r| Ok((r.get(0)?,r.get(1)?))
         )?;
-        if version > 1 || (tables > 0 && known != 4) {
+        if version > row_storage::TYPED_SCHEMA_VERSION || (tables > 0 && known != 4) {
             return Err(Failure::new(500, "Unsupported row database format"));
         }
         db.execute_batch(
@@ -428,10 +515,17 @@ impl Store {
             db.execute("UPDATE spaces SET revision=0 WHERE revision IS NULL", [])?;
         }
         session_role::install(&db)?;
+        lunch_period::install(&db)?;
         room_access::install(&db)?;
+        fabrichat_reactions::install(&db)?;
+        chat_files::install(&db)?;
         upgrade::install(&db)?;
         peer_generation::install(&db)?;
         public_rules::install(&db)?;
+        row_storage::install(&db)?;
+        let tx = db.unchecked_transaction()?;
+        nearest::install(&tx)?;
+        tx.commit()?;
         commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
         commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
         effects::install_scheduled(&db)?;
@@ -509,7 +603,11 @@ impl Store {
             .programs
             .get(name)
             .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
-        if !program.layouts.is_empty() || program.windows.is_some() || instance.is_some() {
+        if program.compiled.direct_nearest().is_some()
+            || !program.layouts.is_empty()
+            || program.windows.is_some()
+            || instance.is_some()
+        {
             return Ok(None);
         }
         let scope = if program.private_space {
@@ -521,12 +619,10 @@ impl Store {
             return Ok(None);
         };
         if self.image.covers(&demand)
-            || self.shared_views.get(name).is_some_and(|(saved, _)| {
-                actor.role == Role::Writer
-                    && scope.is_empty()
-                    && program.compiled.all_rows_visible()
-                    && *saved == demand.revision()
-            })
+            || (actor.role == Role::Writer
+                && scope.is_empty()
+                && program.compiled.all_rows_visible()
+                && self.shared_views.covers(name, demand.revision()))
         {
             return Ok(None);
         }
@@ -744,7 +840,40 @@ fn read_view(
         .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
     let scope = instance.unwrap_or(if program.private_space { &actor.id } else { "" });
     let revision = open_space(tx, name, scope, program)?;
+    let (revision, clock) = if lunch_period::supported(program) {
+        let (revision, clock) = lunch_period::observe(tx, lunch_period::host_millis()?, revision)?;
+        (revision, Some(clock))
+    } else {
+        (revision, None)
+    };
+    let time = clock.as_ref().map(|clock| clock.day_start);
     let context = json!(actor);
+    if program.compiled.direct_nearest().is_some() {
+        let revision = nearest::visible_revision(tx, name, scope, program, &actor.id, revision)?;
+        let view = if let Some((shared, _, _)) = cache {
+            shared.read_nearest(tx, name, scope, program, &actor.id)?
+        } else {
+            nearest::read(
+                tx,
+                name,
+                scope,
+                program,
+                &actor.id,
+                &mut nearest::Cache::default(),
+            )?
+        };
+        return Ok((
+            Change {
+                workload: name.into(),
+                scope: scope.into(),
+            },
+            Turn {
+                status: 200,
+                change: None,
+                reply: json!({"ok":true,"revision":revision,"view":view,"actor":context}),
+            },
+        ));
+    }
     let predict = program.predict && actor.role == Role::Writer;
     let (prepared, image, prefetched) = match cache {
         Some((prepared, image, prefetched)) => (Some(prepared), Some(image), prefetched),
@@ -755,7 +884,11 @@ fn read_view(
     });
     let view_inputs = || {
         if !program.layouts.is_empty() {
-            return collection_layout::load(tx, name, scope, &program.layouts);
+            let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
+            if fabrichat_reactions::supported(name, program) {
+                fabrichat_reactions::attach(tx, scope, program, &mut selected, false)?;
+            }
+            return Ok(selected);
         }
         match &program.windows {
             Some(windows) => windows::load(tx, scope, windows),
@@ -767,27 +900,31 @@ fn read_view(
         }
     };
     let mut output = if let Some(cache) = shared {
-        if let Some((saved, prepared)) = cache.get(name)
-            && *saved == revision
-        {
+        if let Some(prepared) = cache.get(name, revision) {
             prepared.read(&actor.id, actor.role.wire(), predict)
         } else {
             // A revision identifies immutable inputs while this connection holds the transaction.
             let prepared = program
                 .compiled
-                .prepare_view(view_inputs()?, actor.role.wire())
+                .prepare_timed_view(view_inputs()?, actor.role.wire(), time)
                 .map_err(Failure::internal)?;
             let output = prepared.read(&actor.id, actor.role.wire(), predict);
-            cache.insert(name.into(), (revision, prepared));
+            cache.insert(name, revision, prepared);
             output
         }
     } else {
         program
             .compiled
-            .evaluate(json!({"op":"read","snapshot":view_inputs()?,"actor":context}))
+            .evaluate(json!({"op":"read","snapshot":view_inputs()?,"actor":context,"time":time}))
     };
     require_success(&output)?;
     let mut view = output["view"].take();
+    if let Some(clock) = clock {
+        view["period"] = clock.metadata()?;
+    }
+    if chat_files::supported(name, program) {
+        chat_files::project(tx, scope, &mut view)?;
+    }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         if topics_activity::supported(program) {
@@ -800,6 +937,9 @@ fn read_view(
     let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
     if predict {
         reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
+        if let Some(time) = time {
+            reply["prediction"]["time"] = json!(time);
+        }
     }
     Ok((
         Change {
@@ -918,11 +1058,9 @@ fn bind_child_args<'a>(
     ) {
         return Err(refused());
     }
-    let permitted: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM rows WHERE workload=? AND scope=? AND relation=? AND row_key=? AND json_extract(body,'$.issuer')=?)",
-        params![name,scope,binding.table,key,actor.id],
-        |row| row.get(0),
-    )?;
+    let permitted = row_storage::seek(tx, name, scope, &binding.table, key)?
+        .and_then(|row| row.get("issuer").cloned())
+        .is_some_and(|issuer| issuer == actor.id.as_str());
     if !permitted {
         return Err(refused());
     }
@@ -974,6 +1112,14 @@ fn apply_event(
             change: None,
         });
     }
+    let lunch_clock = if lunch_period::supported(program) {
+        let (current_revision, clock) =
+            lunch_period::observe(tx, lunch_period::host_millis()?, revision)?;
+        revision = current_revision;
+        Some(clock)
+    } else {
+        None
+    };
     let args = bind_child_args(tx, program, name, scope, actor, event)?;
     let ingress = writer.take();
     #[cfg(test)]
@@ -982,33 +1128,46 @@ fn apply_event(
     log.image.get_mut().at(name, scope, revision);
     let has_topic_activity =
         name == "topics" && scope.is_empty() && topics_activity::supported(program);
+    let topic_edit = has_topic_activity && topics_activity::is_edit(program, &event.action);
+    let archived_edit = topic_edit
+        && args
+            .get("topicId")
+            .and_then(Value::as_str)
+            .map(|key| topics_search::is_archived(tx, key))
+            .transpose()?
+            .unwrap_or(false);
     let time = if program.compiled.event_uses_admission_time(&event.action)
-        || has_topic_activity && event.action == "file"
+        || has_topic_activity && (event.action == "file" || topic_edit)
     {
         Some(writer.admission_time(
             &json!([name, scope, actor.id, event.action, event.id]).to_string(),
             &hash(request.as_bytes()),
+            lunch_clock.as_ref(),
         )?)
     } else {
         None
     };
-    let output = program.compiled.event_on(
-        &event_source::EventSource {
-            tx,
-            workload: name,
-            scope,
-            layouts: &program.layouts,
-            image: &log.image,
-        },
-        &actor.id,
-        actor.role.wire(),
-        &event.action,
-        &args,
-        commonfabric_core_engine::EventStamp {
-            allocation: &allocation,
-            time,
-        },
-    );
+    let output = if archived_edit {
+        json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}})
+    } else {
+        program.compiled.event_on(
+            &event_source::EventSource {
+                tx,
+                workload: name,
+                scope,
+                layouts: &program.layouts,
+                image: &log.image,
+            },
+            &actor.id,
+            actor.role.wire(),
+            &event.action,
+            &args,
+            commonfabric_core_engine::EventStamp {
+                allocation: &allocation,
+                time,
+            },
+        )
+    };
     let mut effect_id = None;
     let mut output = output;
     if let Some(intent) = output
@@ -1035,11 +1194,15 @@ fn apply_event(
         }
     }
     let (mut reply, status, changed) = if output["ok"] == true {
+        nearest::apply(tx, name, scope, program, &output["patches"])?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
+        if lunch_clock.is_some() {
+            lunch_period::mark_superseded(tx, &output["patches"])?;
+        }
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
             topics_search::apply(tx, &output["patches"])?;
             if has_topic_activity {
-                topics_activity::apply(tx, &output["patches"], time)?;
+                topics_activity::apply(tx, &output["patches"], time, topic_edit)?;
             }
         }
 
@@ -1076,6 +1239,11 @@ fn apply_event(
             ingress,
             admission.incoming.as_ref().map_or(0, |event| event.hops),
         )?;
+    }
+    if program.compiled.direct_nearest().is_some() {
+        reply["revision"] = json!(nearest::visible_revision(
+            tx, name, scope, program, &actor.id, revision
+        )?);
     }
     if let Some(effect_id) = effect_id {
         reply["effectId"] = json!(effect_id);
@@ -1197,6 +1365,7 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         "INSERT INTO spaces(workload,scope,plan_hash,revision) VALUES (?,?,?,0)",
         params![name, scope, program.digest],
     )?;
+    nearest::apply(tx, name, scope, program, &result["patches"])?;
     apply(tx, name, scope, &result["patches"], None)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         topics_search::apply(tx, &result["patches"])?;
@@ -1206,16 +1375,14 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
 }
 
 fn snapshot(tx: &Transaction<'_>, name: &str, scope: &str) -> Result<Value> {
-    let mut query = tx.prepare("SELECT relation,row_key,body FROM rows WHERE workload=? AND scope=? ORDER BY relation,row_key")?;
-    let mut cursor = query.query(params![name, scope])?;
     let mut tables = BTreeMap::<String, Map<String, Value>>::new();
-    while let Some(row) = cursor.next()? {
-        let body: String = row.get(2)?;
+    row_storage::visit(tx, name, scope, None, |relation, key, stored| {
         tables
-            .entry(row.get(0)?)
+            .entry(relation.into())
             .or_default()
-            .insert(row.get(1)?, serde_json::from_str(&body)?);
-    }
+            .insert(key.into(), Value::Object(stored.decode()?));
+        Ok(true)
+    })?;
     Ok(serde_json::to_value(tables)?)
 }
 
@@ -1237,18 +1404,12 @@ fn apply(
                 .get_mut()
                 .write(relation, key, patch["row"].as_object());
         }
-        match patch.get("row") {
-            Some(Value::Null) => {
-                tx.execute(
-                    "DELETE FROM rows WHERE workload=? AND scope=? AND relation=? AND row_key=?",
-                    params![name, scope, relation, key],
-                )?;
-            }
-            Some(row) if row.is_object() => {
-                tx.execute("INSERT INTO rows VALUES (?,?,?,?,?) ON CONFLICT(workload,scope,relation,row_key) DO UPDATE SET body=excluded.body",params![name,scope,relation,key,row.to_string()])?;
-            }
+        let body = match patch.get("row") {
+            Some(Value::Null) => None,
+            Some(Value::Object(body)) => Some(body),
             _ => return Err(malformed()),
-        }
+        };
+        row_storage::write(tx, name, scope, relation, key, body)?;
     }
     Ok(!items.is_empty())
 }
@@ -1256,10 +1417,10 @@ fn apply(
 #[test]
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
-        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V3, false),
+        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V5, false),
         (crate::HOME_PLAN, upgrade::HOME_V4, true),
-        (crate::TOPICS_PLAN, topics_activity::TOPICS_V4, false),
-        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V5, false),
+        (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
+        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V6, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();
         let program = Program::load(plan, private, false).unwrap();

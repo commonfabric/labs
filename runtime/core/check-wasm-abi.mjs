@@ -211,3 +211,39 @@ assert.deepEqual(replay.stdout, Buffer.from(observations.join("\n") + "\n"));
 console.log(
   `Replayed ${tape.length} prepared WebAssembly calls through the native CLI byte for byte.`,
 );
+
+// Write raw decimal zero tokens so JavaScript's JSON encoder cannot erase
+// the sign before either runtime receives the request.
+for (
+  const [prior, next] of [["-0.0", "0.0"], ["0.0", "-0.0"], ["-0.0", "-0.0"]]
+) {
+  const body = JSON.stringify({
+    op: "event",
+    event: "save",
+    actor: { id: "writer", role: "writer" },
+    snapshot: { samples: { existing: { data: [{ n: "prior-sign" }] } } },
+    args: { data: [{ n: "next-sign" }] },
+    plan: {
+      tables: { samples: { write: "writer", fields: { data: "json" } } },
+      events: {
+        save: [{
+          op: "put",
+          table: "samples",
+          key: "existing",
+          fields: { data: { $: "arg", name: "data" } },
+        }],
+      },
+      view: { sameNumber: { $: "eq", left: "prior-sign", right: "next-sign" } },
+    },
+  }).replaceAll('"prior-sign"', prior).replaceAll('"next-sign"', next);
+  const observation = roundTrip(body);
+  assert.equal(observation.view.sameNumber, true);
+  if (Object.is(Number(prior), Number(next))) {
+    assert.deepEqual(observation.patches, []);
+  } else {
+    assert(Object.is(observation.patches[0].row.data[0].n, Number(next)));
+  }
+}
+console.log(
+  "Signed zero changes and no-ops match the native and WebAssembly ABI.",
+);

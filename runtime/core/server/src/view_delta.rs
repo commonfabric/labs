@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use commonfabric_core_oplib::value::same_json;
 use serde_json::{Value, json};
 
 /// Selects the view and optional prediction from an authorized read response.
@@ -22,7 +23,7 @@ pub(crate) fn changes(old: &Value, new: &Value) -> Vec<Value> {
 }
 
 fn diff(old: &Value, new: &Value, path: &mut Vec<Value>, output: &mut Vec<Value>) {
-    if old == new {
+    if same_json(old, new) {
         return;
     }
     match (old, new) {
@@ -50,12 +51,16 @@ fn diff(old: &Value, new: &Value, path: &mut Vec<Value>, output: &mut Vec<Value>
             }
         }
         (Value::Array(before), Value::Array(after)) => {
-            let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+            let prefix = before
+                .iter()
+                .zip(after)
+                .take_while(|(a, b)| same_json(a, b))
+                .count();
             let suffix = before[prefix..]
                 .iter()
                 .rev()
                 .zip(after[prefix..].iter().rev())
-                .take_while(|(a, b)| a == b)
+                .take_while(|(a, b)| same_json(a, b))
                 .count();
             output.push(json!({
                 "path": path,
@@ -224,4 +229,23 @@ mod tests {
         apply(&mut state, &delta);
         assert_eq!(state, removed);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn visible_delta_tracks_signed_zero_under_arrays_and_splice_boundaries() {
+    let previous = json!({"view":{"sample":[-0.0]}});
+    let next = json!({"view":{"sample":[0.0]}});
+    let diff = changes(&previous, &next);
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0]["path"], json!(["view", "sample", 0]));
+    assert_eq!(diff[0]["value"].as_f64().unwrap().to_bits(), 0);
+    let longer = json!({"view":{"sample":[0.0,1]}});
+    let splice = changes(&previous, &longer);
+    assert_eq!(splice[0]["splice"]["index"], 0);
+    assert_eq!(splice[0]["splice"]["deleteCount"], 1);
+    assert_eq!(
+        splice[0]["splice"]["items"][0].as_f64().unwrap().to_bits(),
+        0
+    );
 }

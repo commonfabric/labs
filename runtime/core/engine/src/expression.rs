@@ -16,6 +16,7 @@ pub(super) enum Expr {
     Actor,
     EventId,
     Time,
+    UtcDay,
     Arg(String),
     Get {
         table: String,
@@ -26,6 +27,7 @@ pub(super) enum Expr {
         table: String,
         query: Query,
     },
+    Nearest(Box<crate::Nearest>),
     Count(Box<Self>),
     Aggregate {
         source: Box<Self>,
@@ -67,10 +69,10 @@ impl Expr {
     /// to be visible to all readers, since row filtering can depend on the actor.
     pub(super) fn independent(&self) -> bool {
         match self {
-            Self::Actor | Self::EventId | Self::Time | Self::Arg(_) => false,
+            Self::Nearest(_) | Self::Actor | Self::EventId | Self::Time | Self::Arg(_) => false,
             // The compiler binds each item to an enclosing map whose source is
             // checked along with its mapped expression.
-            Self::Literal(_) | Self::Item(_) => true,
+            Self::Literal(_) | Self::Item(_) | Self::UtcDay => true,
             Self::Array(items) | Self::Key(items) => items.iter().all(Self::independent),
             Self::Object(fields) => fields.iter().all(|(_, value)| value.independent()),
             Self::Get {
@@ -176,6 +178,21 @@ pub(super) fn compile(tables: &Tables, expression: Value) -> Result<Expr> {
     lower(tables, &expression, false)
 }
 
+pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
+    if let Some(fields) = expression.as_object()
+        && fields.len() == 1
+        && let Some((name, Value::Object(source))) = fields.iter().next()
+        && name != "$"
+        && operator(source)? == Some("nearest")
+    {
+        return Ok(Expr::Object(vec![(
+            name.clone(),
+            Expr::Nearest(Box::new(crate::Nearest::compile(tables, source)?)),
+        )]));
+    }
+    compile(tables, expression)
+}
+
 fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
     let lower = |expression| self::lower(tables, expression, item_scope);
     let object = match expression {
@@ -199,6 +216,10 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
         "time" => {
             verify_keys(object, &["$"])?;
             Expr::Time
+        }
+        "utcDay" => {
+            verify_keys(object, &["$"])?;
+            Expr::UtcDay
         }
         "actor" | "eventId" => {
             verify_keys(object, &["$"])?;
@@ -444,6 +465,13 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .filter(|time| (0..(1_i64 << 53)).contains(time))
             .map(|time| json!(time))
             .ok_or_else(|| failure("invalid_value", "Trusted admission time is required")),
+        Expr::UtcDay => Ok(json!(
+            context
+                .time
+                .filter(|value| (0..(1_i64 << 53)).contains(value))
+                .unwrap_or_default()
+                / 86_400_000
+        )),
         Expr::EventId => context
             .id
             .map(|id| json!(id))
@@ -472,6 +500,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 Some(field) => Ok(row.map(|row| datum(key, row, field)).unwrap_or(Value::Null)),
             }
         }
+        Expr::Nearest(query) => query.read(context),
         Expr::Rows { table, query } => rows(context, table, query),
         Expr::Item(field) => context
             .item
@@ -904,6 +933,15 @@ impl super::CompiledPlan {
             steps.iter().all(|step| match &step.operation {
                 Instruction::Put { table, key, fields } => {
                     if table != name { return true; }
+                    if let Expr::Arg(target) = key {
+                        return [order_field, parent_field].into_iter().all(|field| {
+                            fields.iter().any(|(name, expr)| name == field && matches!(expr,
+                                Expr::Get { table: source, key: selected, field: saved }
+                                    if source == table && saved.as_deref() == Some(field)
+                                        && matches!(selected.as_ref(), Expr::Arg(arg) if arg == target)
+                            ))
+                        });
+                    }
                     *found = true;
                     matches!(key, Expr::Key(parts) if matches!(parts.as_slice(), [Expr::Actor, Expr::EventId]))
                         && fields.iter().any(|(field, expr)| field == parent_field
@@ -936,10 +974,17 @@ impl super::CompiledPlan {
         let Expr::Object(fields) = &self.view else {
             return None;
         };
-        let [(_, Expr::Rows { table, query })] = fields.as_slice() else {
-            return None;
-        };
-        if table != name
+        let mut selections = fields
+            .iter()
+            .filter_map(|(_, expression)| match expression {
+                Expr::Rows { table, query } if table == name => Some(query),
+                _ => None,
+            });
+        let query = selections.next()?;
+        if selections.next().is_some()
+            || !fields
+                .iter()
+                .all(|(_, expression)| matches!(expression, Expr::Rows { .. }))
             || !query.filters.is_empty()
             || query.require_key.is_some()
             || !matches!(query.columns.as_slice(), [column] if column.field == order_field && !column.descending)
@@ -958,4 +1003,39 @@ fn scans_collection(source: &Expr, name: &str) -> bool {
     matches!(source, Expr::Rows { table, query }
         if table == name && query.filters.is_empty() && query.require_key.is_none() && query.project.is_none()
             && query.limit == usize::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn key_filter_requires_a_visible_referenced_row_before_limiting() {
+        let plan = json!({
+            "tables": {
+                "marks":{"fields":{"option":"string"},"write":"writer","read":"all"},
+                "options":{"fields":{"issuer":"string"},"write":"issuer","read":"issuer"}
+            },
+            "events":{},
+            "view":{"marks":{"$":"rows","table":"marks",
+                "requireKey":{"table":"options","field":"option"},"project":["$key"],"limit":1}}
+        });
+        let key = json!(["owner", "local-row"]).to_string();
+        let snapshot = json!({
+            "marks":{"a":{"option":"missing"},"b":{"option":key}},
+            "options":{(key):{"issuer":"owner"}}
+        });
+        let read = |actor| {
+            super::super::evaluate_json(
+                &serde_json::to_vec(&json!({
+                    "op":"read","plan":plan,"snapshot":snapshot,"actor":{"id":actor,"role":"reader"}
+                }))
+                .unwrap(),
+            )
+        };
+        let visible: serde_json::Value = serde_json::from_slice(&read("owner")).unwrap();
+        let hidden: serde_json::Value = serde_json::from_slice(&read("guest")).unwrap();
+        assert_eq!(visible["view"]["marks"], json!([{"$key":"b"}]), "{visible}");
+        assert_eq!(hidden["view"]["marks"], json!([]));
+    }
 }

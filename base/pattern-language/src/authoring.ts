@@ -83,12 +83,14 @@ export type PatternState<Input> = {
 /** The context available to derived values. */
 export interface PatternContext {
   readonly viewer: Principal;
+  readonly utcDay: number;
 }
 
 /** The replayable context supplied to a handler by the runtime. */
 export interface HandlerContext {
   readonly issuer: Principal;
   readonly time: number;
+  readonly utcDay: number;
   readonly random: () => number;
   readonly owner?: object;
 }

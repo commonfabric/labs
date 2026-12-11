@@ -46,6 +46,14 @@ impl Watches {
         })
     }
 
+    pub(crate) fn watching(&self, scope: &Change) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(scope)
+            .is_some_and(|sender| sender.receiver_count() > 0)
+    }
+
     pub(crate) fn publish(&self, scope: &Change) {
         let scopes = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(sender) = scopes.get(scope) {
@@ -86,11 +94,12 @@ pub(crate) async fn subscribe(
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let watches = app.changes.watches.clone();
-    let (reply, watch, preference) = app
+    let (reply, watch, preference, consumer) = app
         .db
         .with_view(query.clone(), token.clone(), {
             let query = query.clone();
             move |db, actor, candidate| {
+                let consumer = db.retain_shared_view(&query.workload, actor, query.instance);
                 let (scope, turn) =
                     db.read_scoped_with_image(&query.workload, actor, query.instance, candidate)?;
                 let has_paging = scope.scope.is_empty()
@@ -106,7 +115,7 @@ pub(crate) async fn subscribe(
                         })
                     })
                     .transpose()?;
-                Ok((turn.reply, watch, preference))
+                Ok((turn.reply, watch, preference, consumer))
             }
         })
         .await?;
@@ -118,15 +127,10 @@ pub(crate) async fn subscribe(
     snapshot["actor"] = reply["actor"].clone();
     let (sender, receiver) = mpsc::channel(1);
     sender.try_send(snapshot).map_err(Failure::internal)?;
-    tokio::spawn(deliver(
-        app,
-        watch,
-        preference,
-        query,
-        token,
-        (base, state),
-        sender,
-    ));
+    tokio::spawn(async move {
+        let _consumer = consumer;
+        deliver(app, watch, preference, query, token, (base, state), sender).await;
+    });
     let stream = ReceiverStream::new(receiver)
         .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
     Ok(Sse::new(stream)

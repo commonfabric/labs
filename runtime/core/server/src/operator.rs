@@ -67,9 +67,13 @@ async fn metrics(
     })
     .await
     .map_err(Failure::internal)??;
+    let space = app.db.clone();
+    let views = tokio::task::spawn_blocking(move || space.view_cache_metrics())
+        .await
+        .map_err(Failure::internal)??;
     let (queued, batch) = app.sequencer.gauges();
     Ok(Json(
-        json!({"space":name,"queuedEvents":queued,"currentBatchSize":batch,"store":totals}),
+        json!({"space":name,"queuedEvents":queued,"currentBatchSize":batch,"store":totals,"sharedViews":views}),
     ))
 }
 

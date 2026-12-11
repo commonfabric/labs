@@ -7,6 +7,10 @@
     "predict": true,
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/lunch_poll-v5.json",
+        "digest": "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9"
+      },
+      {
         "path": "row-patterns/playable/history/lunch_poll-v4.json",
         "digest": "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34"
       },
@@ -28,6 +32,14 @@
     "source": "row-patterns/playable/fabrichat.tsx",
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/fabrichat-v4.json",
+        "digest": "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d"
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v3.json",
+        "digest": "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e"
+      },
+      {
         "path": "row-patterns/playable/history/fabrichat-v2.json",
         "digest": "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b"
       }
@@ -40,6 +52,10 @@
     "predict": false,
     "source": "row-patterns/playable/topics.tsx",
     "predecessors": [
+      {
+        "path": "row-patterns/playable/history/topics-v4.json",
+        "digest": "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b"
+      },
       {
         "path": "row-patterns/playable/history/topics-v3.json",
         "digest": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"

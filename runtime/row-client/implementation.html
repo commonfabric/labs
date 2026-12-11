@@ -140,6 +140,188 @@
       color: var(--muted);
       padding-bottom: 3rem;
     }
+    #milestones {
+      margin-top: 2.25rem;
+    }
+    .progress-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: .6rem 1.3rem;
+      padding: .8rem 0 1.1rem;
+      list-style: none;
+    }
+    .progress-legend li,
+    .package-state {
+      display: inline-flex;
+      align-items: center;
+      gap: .45rem;
+    }
+    .progress-legend li {
+      margin: 0;
+      font-size: .82rem;
+      color: var(--muted);
+    }
+    .progress-legend b {
+      display: block;
+      font-size: .87rem;
+      color: var(--ink);
+    }
+    #milestones details {
+      padding: 0;
+    }
+    #milestones summary {
+      display: grid;
+      grid-template-columns: 4.1rem minmax(12rem,1.1fr) minmax(8rem,1fr) 8.7rem
+        1rem;
+      align-items: center;
+      gap: .8rem;
+      padding: .75rem .15rem;
+      list-style: none;
+    }
+    #milestones summary::-webkit-details-marker {
+      display: none;
+    }
+    #milestones summary::after {
+      content: "+";
+      color: var(--green);
+      font-size: 1.2rem;
+      text-align: center;
+    }
+    #milestones details[open] > summary::after {
+      content: "−";
+    }
+    #milestones summary span {
+      min-width: 0;
+    }
+    .milestone-title {
+      font-size: .99rem;
+      line-height: 1.3;
+    }
+    #milestones summary .package-meter {
+      display: flex;
+      gap: 2px;
+      align-items: stretch;
+      height: .85rem;
+    }
+    .package-meter i {
+      flex: 1 1 0;
+      min-width: 0;
+    }
+    .package-total {
+      color: var(--muted);
+      font-size: .78rem;
+      font-weight: 550;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .progress-legend i,
+    .package-state i {
+      display: inline-block;
+      width: .85rem;
+      height: .85rem;
+      flex: none;
+    }
+    .state-D {
+      background: #296249;
+      border: 1px solid #296249;
+    }
+    .state-P {
+      background: repeating-linear-gradient(135deg,#afc8b2 0 3px,#62816b 3px 4px);
+      border: 1px solid #819c87;
+    }
+    .state-O {
+      background: #f1f2ed;
+      border: 1px solid #aab5aa;
+    }
+    .state-X {
+      background: repeating-linear-gradient(45deg,#f8ead1 0 2px,#b9894b 2px 3px);
+      border: 1px solid #aa7b40;
+    }
+    .package-list {
+      list-style: none;
+      padding: .25rem 0 .7rem;
+      margin: .6rem 0;
+    }
+    .package-list li {
+      display: grid;
+      grid-template-columns: 3.5rem 1fr 7.2rem;
+      gap: .65rem;
+      padding: .5rem 0;
+      margin: 0;
+      border-top: 1px solid var(--line);
+      font-size: .86rem;
+    }
+    .package-id {
+      font: .8rem/1.65 ui-monospace,monospace;
+      color: var(--muted);
+    }
+    .package-copy b {
+      display: block;
+    }
+    .package-state {
+      align-self: start;
+      justify-self: end;
+      font-size: .78rem;
+      font-weight: 600;
+    }
+    @media (max-width: 47rem) {
+      #milestones summary {
+        grid-template-columns: 4rem minmax(0,1fr) auto 1rem;
+        gap: .28rem .55rem;
+      }
+      .milestone-title {
+        grid-column: 2 / 4;
+      }
+      #milestones summary::after {
+        grid-column: 4;
+        grid-row: 1;
+      }
+      .package-meter {
+        grid-column: 2;
+        grid-row: 2;
+      }
+      .package-total {
+        grid-column: 3;
+        grid-row: 2;
+      }
+    }
+    @media (max-width: 32rem) {
+      #milestones summary {
+        grid-template-columns: 3.8rem minmax(0,1fr) auto;
+      }
+      .milestone-title {
+        grid-column: 2;
+      }
+      #milestones summary::after {
+        grid-column: 3;
+      }
+      .package-meter {
+        grid-column: 1 / 3;
+        margin-right: 1rem;
+      }
+      .package-total {
+        grid-column: 3;
+      }
+      .package-list li {
+        grid-template-columns: 3.15rem 1fr;
+      }
+      .package-state {
+        grid-column: 2;
+        justify-self: start;
+      }
+    }
+    @media (forced-colors: active) {
+      .state-D {
+        background: CanvasText;
+        forced-color-adjust: none;
+      }
+      .state-P {
+        border: 3px double CanvasText;
+      }
+      .state-X {
+        border: 2px dashed CanvasText;
+      }
+    }
     @media (prefers-reduced-motion:reduce) {
       html {
         scroll-behavior: auto;
@@ -179,21 +361,21 @@
             <h3>
               <a href="/#lunch_poll">Lunch Poll</a>
             </h3>
-            <p>Join, cast a vote, then change or clear your own mark. The host can remove an option. Its votes disappear from everyone’s tally.</p>
+            <p>Vote for today in Pacific time. Change or clear a mark, or claim the host role to reset the round. The first upgraded round kept all 17 existing ballots.</p>
             <a href="/source/lunch_poll">View source</a>
           </article>
           <article>
             <h3>
               <a href="/#fabrichat">FabriChat</a>
             </h3>
-            <p>Open Shared rooms, create a room and add the member address from a second browser profile. Send a message and reply in its thread.</p>
+            <p>Open a shared room with another member, react to a reply, edit your own message or attach a file after sending. Room membership controls downloads.</p>
             <a href="/source/fabrichat">View source</a>
           </article>
           <article>
             <h3>
               <a href="/default/topics">Topics</a>
             </h3>
-            <p>Browse 4,222 topics. Open a numbered card in its own screen or go directly to its Fabric path. Back to board restores your place.</p>
+            <p>Browse 4,222 archived topics or file one of your own. Open its numbered link to rename it or edit its body. Back to board restores your place.</p>
             <a href="/source/topics">View source</a>
             <p><a href="/default/top/2884">Open topic #2884 from the capture</a></p>
           </article>
@@ -201,7 +383,7 @@
             <h3>
               <a href="/#home">Home</a>
             </h3>
-            <p>Save your profile, create a personal room, then rename it. Its original chat link still opens its messages.</p>
+            <p>Use Profile to create or select a local profile. In Spaces, create or rename a personal room. Its original chat link still opens its messages.</p>
             <a href="/source/home">View source</a>
           </article>
           <article>
@@ -246,11 +428,17 @@
         </nav>
       </section>
       <section id="milestones">
-        <h2>Milestones</h2>
-        <p>Open a milestone for its user story, the evidence on this fork, and what still has to land. Milestone order describes dependencies. Work on later slices continues while earlier gates are open.</p>
+        <h2>Milestone progress</h2>
+        <p>Each block represents one numbered work package in the proposal. Open a milestone to see what runs and what remains. Packages vary in size.</p>
+        <ul class="progress-legend" aria-label="Progress key">
+          <li><i class="state-D"></i><span><b>Demonstrated</b> Main behavior exercised locally</span></li>
+          <li><i class="state-P"></i><span><b>Partial</b> A narrower case works</span></li>
+          <li><i class="state-O"></i><span><b>Open</b> No verified implementation</span></li>
+          <li><i class="state-X"></i><span><b>Outside gate</b> Owner or deployment needed</span></li>
+        </ul>
         <details
           id="m0">
-          <summary><span>M0</span> Measure the baseline</summary>
+          <summary><span class="milestone-id">M0</span> <b class="milestone-title">Measure the baseline</b><span class="package-meter" role="img" aria-label="1 demonstrated, 6 partial, 1 outside gate"><i class="state-P" title="M0.1 · Partial"></i><i class="state-P" title="M0.2 · Partial"></i><i class="state-P" title="M0.3 · Partial"></i><i class="state-D" title="M0.4 · Demonstrated"></i><i class="state-P" title="M0.5 · Partial"></i><i class="state-X" title="M0.6 · Outside gate"></i><i class="state-P" title="M0.7 · Partial"></i><i class="state-P" title="M0.8 · Partial"></i></span><small class="package-total">1 of 8 demonstrated</small></summary>
           <p
             class="story">I can compare the cost of the same read and write under two storage layouts.</p>
           <p><strong>Verified.</strong> Matched local trials cover four workloads. A 10,000-topic first read took 0.138 ms median with the index and 8.855 ms with document IDs.</p>
@@ -258,10 +446,22 @@
             class="gap"><strong>Remaining.</strong> Gate A remains open. The durable write target was missed locally. Reference hardware, stable-media evidence and budget sign-off are outstanding.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m0-controls-and-floors.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M0 work packages">
+            <li><span class="package-id">M0.1</span><span class="package-copy"><b>The harness runs under the target conditions</b> Local probes run; the full production parking protocol is outstanding.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M0.2</span><span class="package-copy"><b>Each control ends where its target ends</b> The four workload controls cover a subset of the target endpoints.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M0.3</span><span class="package-copy"><b>Server controls</b> The benchmark harness covers selected server operations.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M0.4</span><span class="package-copy"><b>The Rust workspace and its checks</b> The Rust workspace and its native and Wasm CI lanes run on the fork.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M0.5</span><span class="package-copy"><b>Controls measured</b> Local measurements exist for selected controls.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M0.6</span><span class="package-copy"><b>The reference machine</b> The owner still needs to select the reference machine.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
+            <li><span class="package-id">M0.7</span><span class="package-copy"><b>Floors</b> Local floors exist; comparable measurements for every target are outstanding.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M0.8</span><span class="package-copy"><b>The results script, and the M0 record</b> The results script and performance records cover a subset of the target table.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m1">
-          <summary><span>M1</span> Run the same program twice</summary>
+          <summary><span class="milestone-id">M1</span> <b class="milestone-title">Run the same program twice</b><span class="package-meter" role="img" aria-label="3 demonstrated, 5 partial, 1 open"><i class="state-P" title="M1.1 · Partial"></i><i class="state-D" title="M1.2 · Demonstrated"></i><i class="state-P" title="M1.3 · Partial"></i><i class="state-D" title="M1.4 · Demonstrated"></i><i class="state-P" title="M1.5 · Partial"></i><i class="state-O" title="M1.6 · Open"></i><i class="state-P" title="M1.7 · Partial"></i><i class="state-P" title="M1.8 · Partial"></i><i class="state-D" title="M1.9 · Demonstrated"></i></span><small class="package-total">3 of 9 demonstrated</small></summary>
           <p
             class="story">As an author, I can check that my calculation agrees in the browser and on the server.</p>
           <p><strong>Verified.</strong> Native and Wasm agree byte for byte on 91 cases. The operation suite covers 607 of 787 vectors.</p>
@@ -269,32 +469,69 @@
             class="gap"><strong>Remaining.</strong> The remaining operations, full resource bounds and formal correspondence are open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m1-core-foundations.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M1 work packages">
+            <li><span class="package-id">M1.1</span><span class="package-copy"><b>The plan format and the function representation</b> The IR crate provides a checked subset for portable functions and plans.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.2</span><span class="package-copy"><b>Identity</b> Typed causes, keyed minting and text identities run against shared vectors.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M1.3</span><span class="package-copy"><b>The operation library</b> The operation library covers 607 of 787 vectors.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.4</span><span class="package-copy"><b>The reference interpreter</b> The reference crate evaluates checked functions in native and Wasm tests.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M1.5</span><span class="package-copy"><b>The plan verifier</b> The verifier checks supported instructions and rejects invalid programs.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.6</span><span class="package-copy"><b>The correspondence gate for Rust</b> Full kernel correspondence enforcement has no recorded passing gate.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M1.7</span><span class="package-copy"><b>The first kernel functions</b> The kernel implements a subset of policy decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.8</span><span class="package-copy"><b>The entry points, and plans written by hand</b> Byte entry points and hand-written workload fixtures exist for the supported plan format.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.9</span><span class="package-copy"><b>The two builds agree</b> CI builds both engines and compares their serialized results on the ABI corpus.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m2">
-          <summary><span>M2</span> Keep committed changes</summary>
+          <summary><span class="milestone-id">M2</span> <b class="milestone-title">Keep committed changes</b><span class="package-meter" role="img" aria-label="2 demonstrated, 5 partial, 1 open"><i class="state-P" title="M2.1 · Partial"></i><i class="state-D" title="M2.2 · Demonstrated"></i><i class="state-D" title="M2.3 · Demonstrated"></i><i class="state-P" title="M2.4 · Partial"></i><i class="state-O" title="M2.5 · Open"></i><i class="state-P" title="M2.6 · Partial"></i><i class="state-P" title="M2.7 · Partial"></i><i class="state-P" title="M2.8 · Partial"></i></span><small class="package-total">2 of 8 demonstrated</small></summary>
           <p
             class="story">I can retry a vote after losing the response and still count it once.</p>
-          <p><strong>Verified.</strong> SQLite stores changes and receipts together. Readers can hold an older image across a commit. Initial views and event streams load bounded, revision-checked images off the writer thread. Native tests cover fixed-width scalars, packed UTF-8 strings and mixed fields.</p>
+          <p><strong>Verified.</strong> SQLite stores changes and receipts together. Readers can hold an older image across a commit. Initial views and event streams load bounded, revision-checked images off the writer thread. Typed SQLite fields store ballots and reactions. Native tests cover fixed-width scalars, packed UTF-8 strings and mixed fields.</p>
           <p
-            class="gap"><strong>Remaining.</strong> Typed SQLite fields, cached reference targets, a process-wide memory budget and stable-media qualification remain open.</p>
+            class="gap"><strong>Remaining.</strong> Other layouts, cached reference targets, a process-wide memory budget and stable-media qualification remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m2-store-and-commit.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M2 work packages">
+            <li><span class="package-id">M2.1</span><span class="package-copy"><b>The schema and the binding</b> Typed SQLite layouts serve ballots and reaction marks; other relations still use JSON.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M2.2</span><span class="package-copy"><b>Events</b> Scoped admission, retry identity and retained outcomes survive restart.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M2.3</span><span class="package-copy"><b>The sequencer and the batch</b> The sequencer commits batches in order and rolls back failed transactions.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M2.4</span><span class="package-copy"><b>The memory image</b> Column chunks share old roots; bounded reads can load images off the writer thread.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M2.5</span><span class="package-copy"><b>The dictionary and the policies</b> The full stored label dictionary and grant/policy binding remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M2.6</span><span class="package-copy"><b>Parking and waking</b> Named spaces park and wake. Bounded cold reads cover selected workloads.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M2.7</span><span class="package-copy"><b>Recovery</b> Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M2.8</span><span class="package-copy"><b>The store&#x27;s figures</b> Batch, wake and storage measurements cover selected loads.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m3">
-          <summary><span>M3</span> Cast a vote with friends</summary>
+          <summary><span class="milestone-id">M3</span> <b class="milestone-title">Cast a vote with friends</b><span class="package-meter" role="img" aria-label="4 demonstrated, 3 partial, 1 open"><i class="state-P" title="M3.1 · Partial"></i><i class="state-D" title="M3.2 · Demonstrated"></i><i class="state-P" title="M3.3 · Partial"></i><i class="state-O" title="M3.4 · Open"></i><i class="state-D" title="M3.5 · Demonstrated"></i><i class="state-D" title="M3.6 · Demonstrated"></i><i class="state-D" title="M3.7 · Demonstrated"></i><i class="state-P" title="M3.8 · Partial"></i></span><small class="package-total">4 of 8 demonstrated</small></summary>
           <p
             class="story">I can join Lunch Poll, vote, change my mind and watch two other browsers converge.</p>
           <p><strong>Verified.</strong> Three Chromium profiles exercised 300 casts and 300 recasts through a 50 ms relay. Local feedback p95 was 9.1 ms on a cast.</p>
           <p
-            class="gap"><strong>Remaining.</strong> The trial uses local roles. Production information-flow rules, rollover and full original-pattern parity remain open.</p>
+            class="gap"><strong>Remaining.</strong> The trial uses local roles. The live poll uses Pacific time. Tests cover host reset, day rollover and daylight-saving transitions. Production information-flow rules and full original-pattern parity remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m3-one-vote.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M3 work packages">
+            <li><span class="package-id">M3.1</span><span class="package-copy"><b>The meaning tests for the slice</b> Meaning, retry and convergence checks cover the playable vote flow.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M3.2</span><span class="package-copy"><b>The plan, by hand</b> Hand-written poll fixtures exercise joining, casting and reading votes.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M3.3</span><span class="package-copy"><b>The recomputing evaluator</b> A recomputing evaluator agrees with independent fixture reads; full generated coverage remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M3.4</span><span class="package-copy"><b>Labels in the slice</b> The full paired-world label and observability suite remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M3.5</span><span class="package-copy"><b>Subscriptions and deltas</b> Three independent Chromium subscribers converge after casts, recasts and retries.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M3.6</span><span class="package-copy"><b>A minimal server host</b> The native HTTP host serves votes, reads and committed receipts.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M3.7</span><span class="package-copy"><b>A minimal browser host</b> Chromium runs the compiled poll and predicts eligible gestures in Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M3.8</span><span class="package-copy"><b>The slice&#x27;s figures</b> A three-browser relay trial measured voting; the complete target table remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m4">
-          <summary><span>M4</span> Find an older topic</summary>
+          <summary><span class="milestone-id">M4</span> <b class="milestone-title">Find an older topic</b><span class="package-meter" role="img" aria-label="10 partial, 1 open"><i class="state-P" title="M4.1 · Partial"></i><i class="state-P" title="M4.2 · Partial"></i><i class="state-P" title="M4.3 · Partial"></i><i class="state-O" title="M4.4 · Open"></i><i class="state-P" title="M4.5 · Partial"></i><i class="state-P" title="M4.6 · Partial"></i><i class="state-P" title="M4.7 · Partial"></i><i class="state-P" title="M4.8 · Partial"></i><i class="state-P" title="M4.9 · Partial"></i><i class="state-P" title="M4.10 · Partial"></i><i class="state-P" title="M4.11 · Partial"></i></span><small class="package-total">0 of 11 demonstrated</small></summary>
           <p
             class="story">I can search beyond the latest 50 cards and see a new match arrive while I read.</p>
           <p><strong>Verified.</strong> Scoped text search and maintained results work. A disposable 50,000-topic run found all 30 older markers.</p>
@@ -302,10 +539,25 @@
             class="gap"><strong>Remaining.</strong> Maintained vector results, general incremental views and their behavior under changing access rules remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m4-views-and-demand.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M4 work packages">
+            <li><span class="package-id">M4.1</span><span class="package-copy"><b>The harness covers views</b> Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.2</span><span class="package-copy"><b>Windows from indexes</b> Indexed reads bound the topic list and thread windows.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.3</span><span class="package-copy"><b>Derived relations</b> The board maintains topic activity and comment counts.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.4</span><span class="package-copy"><b>A view&#x27;s inputs</b> The verifier does not yet cover every dependency and expiry position.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M4.5</span><span class="package-copy"><b>Demand</b> Shared public views have subscription counts and a byte-bounded grace cache in the local build.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.6</span><span class="package-copy"><b>Parking with views</b> Spaces can park and reopen indexed views; full history-size qualification remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.7</span><span class="package-copy"><b>Incremental forms, one operator at a time</b> Topic search and activity updates have incremental paths.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.8</span><span class="package-copy"><b>The board&#x27;s plan and figures</b> A populated board and scale trials exercise the indexed path; the complete figures remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.9</span><span class="package-copy"><b>Text search</b> FTS5, scoped results and subscribed updates run on the board.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.10</span><span class="package-copy"><b>Nearest search</b> A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. General label classes and index migration remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.11</span><span class="package-copy"><b>Kept collections</b> Kept rows have stable keys and grouped reads; the complete collection contract remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
-          id="m5" open>
-          <summary><span>M5</span> Give each item its own action</summary>
+          id="m5">
+          <summary><span class="milestone-id">M5</span> <b class="milestone-title">Give each item its own action</b><span class="package-meter" role="img" aria-label="1 demonstrated, 7 partial"><i class="state-P" title="M5.1 · Partial"></i><i class="state-P" title="M5.2 · Partial"></i><i class="state-D" title="M5.3 · Demonstrated"></i><i class="state-P" title="M5.4 · Partial"></i><i class="state-P" title="M5.5 · Partial"></i><i class="state-P" title="M5.6 · Partial"></i><i class="state-P" title="M5.7 · Partial"></i><i class="state-P" title="M5.8 · Partial"></i></span><small class="package-total">1 of 8 demonstrated</small></summary>
           <p
             class="story">I want an Item pattern to receive one row, show its own button and keep acting on that row after a reorder.</p>
           <p><strong>Verified.</strong> Owned items passes each kept row into an Item component. Its Complete button stays bound to that row across a reorder. Chromium verified that another actor or a substituted row could not use the binding.</p>
@@ -313,10 +565,22 @@
             class="gap"><strong>Remaining.</strong> Two independent parents now pass a row into the same imported child module in Chromium tests. Local shared-room membership uses a host service. Separate deployment of child plans, nested child lifetimes and production profile grants remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m5-rows-and-composition.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M5 work packages">
+            <li><span class="package-id">M5.1</span><span class="package-copy"><b>Tests for composition</b> Keyed children, distinct actors and reordered rows have focused composition tests.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.2</span><span class="package-copy"><b>Instances and bindings</b> A parent binds imported child handlers; independently installed child plans remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.3</span><span class="package-copy"><b>State owned by a row</b> An item keeps its bound action across reordering and refuses another actor.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M5.4</span><span class="package-copy"><b>Collections of instances</b> Shared rows and child occurrence keys work for selected collections.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.5</span><span class="package-copy"><b>Where a value comes from</b> Bound row keys and issuer-scoped effects retain provenance in selected rewrites.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.6</span><span class="package-copy"><b>Writes through a reference</b> The child verb can write to an authorized row; general writes through references remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.7</span><span class="package-copy"><b>The room&#x27;s plan and figures</b> FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.8</span><span class="package-copy"><b>The Home&#x27;s plan, and the first screen</b> Home has compiled profiles, room selection and measured first screens.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m6">
-          <summary><span>M6</span> Wake a space on demand</summary>
+          <summary><span class="milestone-id">M6</span> <b class="milestone-title">Wake a space on demand</b><span class="package-meter" role="img" aria-label="2 demonstrated, 4 partial"><i class="state-P" title="M6.1 · Partial"></i><i class="state-D" title="M6.2 · Demonstrated"></i><i class="state-P" title="M6.3 · Partial"></i><i class="state-D" title="M6.4 · Demonstrated"></i><i class="state-P" title="M6.5 · Partial"></i><i class="state-P" title="M6.6 · Partial"></i></span><small class="package-total">2 of 6 demonstrated</small></summary>
           <p
             class="story">I can revisit a parked space and recover its own state.</p>
           <p><strong>Verified.</strong> A 100-space test exercised concurrent wake, replay, restart and isolation. Typed public projections cross local spaces. A public rule delivered one durable event to a second space across a crash and restore.</p>
@@ -324,10 +588,20 @@
             class="gap"><strong>Remaining.</strong> General rule lowering, protected references and fairness at the target load remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m6-many-spaces.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M6 work packages">
+            <li><span class="package-id">M6.1</span><span class="package-copy"><b>Tests across spaces</b> Multi-space isolation, replay and revocation have local tests.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M6.2</span><span class="package-copy"><b>Reads across spaces</b> A configured public projection reads across independently stored spaces.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M6.3</span><span class="package-copy"><b>Rules across spaces, and two commits</b> Public cross-space rules deliver durable events; protected rules remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M6.4</span><span class="package-copy"><b>The directory, and waking</b> Named spaces wake on demand and release their store on idle park.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M6.5</span><span class="package-copy"><b>Threads and fairness</b> A worker pool services concurrent spaces; target-load fairness remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M6.6</span><span class="package-copy"><b>The figures, and Gate A&#x27;s record</b> Matched storage trials exist; Gate A still needs the complete figures.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="language">
-          <summary><span>Language</span> Check a pattern before it runs</summary>
+          <summary><span class="milestone-id">Language</span> <b class="milestone-title">Check a pattern before it runs</b><span class="package-meter" role="img" aria-label="2 demonstrated, 5 partial, 2 open"><i class="state-D" title="L.1 · Demonstrated"></i><i class="state-P" title="L.2 · Partial"></i><i class="state-P" title="L.3 · Partial"></i><i class="state-P" title="L.4 · Partial"></i><i class="state-P" title="L.5 · Partial"></i><i class="state-P" title="L.6 · Partial"></i><i class="state-D" title="L.7 · Demonstrated"></i><i class="state-O" title="L.8 · Open"></i><i class="state-O" title="L.9 · Open"></i></span><small class="package-total">2 of 9 demonstrated</small></summary>
           <p
             class="story">I want a diagnostic that points to the expression my pattern cannot safely use.</p>
           <p><strong>Verified.</strong> The restricted authoring language checks source shapes and emits diagnostics. Original tests have been inventoried across the four workloads.</p>
@@ -335,10 +609,23 @@
             class="gap"><strong>Remaining.</strong> Broad language support, the full static flow checker and trials with other authors are open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/language-lane.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="Language work packages">
+            <li><span class="package-id">L.1</span><span class="package-copy"><b>Four patterns written in the language</b> The four runnable workload sources are checked into row-patterns.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">L.2</span><span class="package-copy"><b>The authoring types</b> Authoring types cover the supported rows, handlers, templates and child bindings.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.3</span><span class="package-copy"><b>The strict checker</b> The checker diagnoses unsupported source locations within its current language subset.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.4</span><span class="package-copy"><b>The census</b> A source census exists; the full corpus still needs complete compiler coverage.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.5</span><span class="package-copy"><b>The language&#x27;s definition</b> The language is specified with open constructs and authority decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.6</span><span class="package-copy"><b>Vectors for the standard library</b> Operation vectors are checked in; implementation coverage is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.7</span><span class="package-copy"><b>Plain evaluation of the workloads</b> Trusted JavaScript runs the workload fixtures beside native and Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">L.8</span><span class="package-copy"><b>The static flow check for handler writes</b> General static flow checks for handler writes remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">L.9</span><span class="package-copy"><b>The static flow check for queries, and the site of a refusal</b> General static flow checks for queries and refusal sites remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m7">
-          <summary><span>M7</span> Load another pattern</summary>
+          <summary><span class="milestone-id">M7</span> <b class="milestone-title">Load another pattern</b><span class="package-meter" role="img" aria-label="1 demonstrated, 6 partial, 2 open"><i class="state-D" title="M7.1 · Demonstrated"></i><i class="state-P" title="M7.2 · Partial"></i><i class="state-P" title="M7.3 · Partial"></i><i class="state-P" title="M7.4 · Partial"></i><i class="state-P" title="M7.5 · Partial"></i><i class="state-P" title="M7.6 · Partial"></i><i class="state-O" title="M7.7 · Open"></i><i class="state-O" title="M7.8 · Open"></i><i class="state-P" title="M7.9 · Partial"></i></span><small class="package-total">1 of 9 demonstrated</small></summary>
           <p
             class="story">I can compile a separate Checklist and add it to a running host without rebuilding the server.</p>
           <p><strong>Verified.</strong> The operator installed a fifth pattern from source and a field lock. Its verified plan, source and data survived restart.</p>
@@ -346,10 +633,23 @@
             class="gap"><strong>Remaining.</strong> The compiler accepts a restricted TypeScript subset. Room and search services still have workload-specific host code.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m7-compiler.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M7 work packages">
+            <li><span class="package-id">M7.1</span><span class="package-copy"><b>The lowering harness</b> The compiler harness compares trusted TypeScript fixtures with native and Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M7.2</span><span class="package-copy"><b>Declarations</b> Declarations lower with field locks and stable names for the supported language.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.3</span><span class="package-copy"><b>Expressions and derived values</b> The compiler lowers supported expressions and derived values.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Adjacent child modules can bind handlers to rows. Independent child deployment remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> Full static label-derivation verification remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> A complete site-by-site policy verdict report remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> Four workloads compile from source; full census and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m8">
-          <summary><span>M8</span> Render an authored screen</summary>
+          <summary><span class="milestone-id">M8</span> <b class="milestone-title">Render an authored screen</b><span class="package-meter" role="img" aria-label="2 demonstrated, 5 partial, 1 open"><i class="state-D" title="M8.1 · Demonstrated"></i><i class="state-D" title="M8.2 · Demonstrated"></i><i class="state-P" title="M8.3 · Partial"></i><i class="state-P" title="M8.4 · Partial"></i><i class="state-P" title="M8.5 · Partial"></i><i class="state-O" title="M8.6 · Open"></i><i class="state-P" title="M8.7 · Partial"></i><i class="state-P" title="M8.8 · Partial"></i></span><small class="package-total">2 of 8 demonstrated</small></summary>
           <p
             class="story">I can open pattern source, find the button I clicked and see which verb it calls.</p>
           <p><strong>Verified.</strong> All four workload screens passed Chromium checks using authored TSX. Checklist uses the same renderer. Lunch predicts votes in Wasm.</p>
@@ -357,10 +657,22 @@
             class="gap"><strong>Remaining.</strong> M8.3 calls for the real registered cf-* components, including IME-safe text fields. Checklist now uses the real Lit cf-input. Chromium checked composition, reset, and one POST per Enter; the whole form loaded about 21 KB more compressed JavaScript, with local median time to a usable field rising from 27.8 to 33.1 ms. The four starter screens still use native controls. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/row-client/README.md#components-in-the-original-screens">Original component inventory</a>. Topics now has standalone numbered links with browser history. A general shell route for opening an arbitrary authorized target, full offline event replay and the complete worker protocol remain open. Chat asks the host who can open a room and loads the chosen thread. Topics asks its search index for matches and fetches the selected discussion by key.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m8-client.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M8 work packages">
+            <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users and browser recovery.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M8.2</span><span class="package-copy"><b>Templates</b> The template renderer mounts keyed controls and updates them from authorized views.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M8.3</span><span class="package-copy"><b>Bindings for existing components</b> Checklist uses the registered cf-input. Most original components still lack bindings.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.4</span><span class="package-copy"><b>Pending events</b> Lunch predicts eligible gestures and reconciles with the host; general offline replay remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.5</span><span class="package-copy"><b>The first screen</b> Compiled first screens are measured on selected patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.6</span><span class="package-copy"><b>Trusted actions and guest frames</b> General trusted gesture evidence and guest-frame policy remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M8.7</span><span class="package-copy"><b>The figures</b> Cold payloads and selected interactions have measurements through the browser.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.8</span><span class="package-copy"><b>The UI package and the shell without the replaced packages</b> The address grammar is shared with the shell. Full UI package dependency removal remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m9">
-          <summary><span>M9</span> Finish an external request once</summary>
+          <summary><span class="milestone-id">M9</span> <b class="milestone-title">Finish an external request once</b><span class="package-meter" role="img" aria-label="3 partial, 5 open"><i class="state-P" title="M9.1 · Partial"></i><i class="state-P" title="M9.2 · Partial"></i><i class="state-P" title="M9.3 · Partial"></i><i class="state-O" title="M9.4 · Open"></i><i class="state-O" title="M9.5 · Open"></i><i class="state-O" title="M9.6 · Open"></i><i class="state-O" title="M9.7 · Open"></i><i class="state-O" title="M9.8 · Open"></i></span><small class="package-total">0 of 8 demonstrated</small></summary>
           <p
             class="story">When a handler schedules work and the host restarts, I can see whether it finished or its outcome is unknown.</p>
           <p><strong>Verified.</strong> A loopback connector test exercises automatic dispatch, cancellation and recovery. An ambiguous non-idempotent send records an unknown outcome.</p>
@@ -368,10 +680,22 @@
             class="gap"><strong>Remaining.</strong> This is an opt-in fixture. General sink policy, effects from derived values, agent tools, real providers and dialogs remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m9-effects-and-agents.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M9 work packages">
+            <li><span class="package-id">M9.1</span><span class="package-copy"><b>Tests against a sink the test controls</b> A controlled sink exercises dispatch, cancellation and recovery.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M9.2</span><span class="package-copy"><b>Sinks, ceilings, and the outbox</b> The local outbox commits typed requests atomically; general sink ceilings remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M9.3</span><span class="package-copy"><b>Connectors</b> A loopback connector handles retries; production HTTP and model connectors remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M9.4</span><span class="package-copy"><b>Requests from derived values</b> Compiler lowering for requests from derived values remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M9.5</span><span class="package-copy"><b>Streaming</b> Label-aware response streaming remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M9.6</span><span class="package-copy"><b>Dialogs, agents, and tools</b> Dialogs, agent tools and model-output authority remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M9.7</span><span class="package-copy"><b>A workload with effects, and its figures</b> The two original effect workloads lack an end-to-end comparison.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M9.8</span><span class="package-copy"><b>Embeddings for search</b> The embedding connector has no qualified search workload yet.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m10">
-          <summary><span>M10</span> See a change from another server</summary>
+          <summary><span class="milestone-id">M10</span> <b class="milestone-title">See a change from another server</b><span class="package-meter" role="img" aria-label="3 demonstrated, 3 partial"><i class="state-D" title="M10.1 · Demonstrated"></i><i class="state-D" title="M10.2 · Demonstrated"></i><i class="state-P" title="M10.3 · Partial"></i><i class="state-P" title="M10.4 · Partial"></i><i class="state-D" title="M10.5 · Demonstrated"></i><i class="state-P" title="M10.6 · Partial"></i></span><small class="package-total">3 of 6 demonstrated</small></summary>
           <p
             class="story">I can follow a public remote view, receive updates and have a stale write refused.</p>
           <p><strong>Verified.</strong> Four hosts on delayed mutual-TLS connections exercised signed public updates, revocation, stream release, reconnect and fenced writes.</p>
@@ -379,10 +703,20 @@
             class="gap"><strong>Remaining.</strong> Private mirrors require a flow-policy ruling. General remote scheduling and cross-server performance qualification remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m10-two-servers.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M10 work packages">
+            <li><span class="package-id">M10.1</span><span class="package-copy"><b>The two-process harness and its tests</b> Separate native processes exercise disconnects, revocation and restart.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M10.2</span><span class="package-copy"><b>Server identity and the wire</b> Hosts exchange authenticated messages over persistent mutual TLS.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M10.3</span><span class="package-copy"><b>Remote stages and pushdown</b> Public queries push filters and fields to a peer; protected projections remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M10.4</span><span class="package-copy"><b>Mirrors and leases</b> Signed public mirrors implement leases and pushed changes.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M10.5</span><span class="package-copy"><b>The freshness fence</b> A fenced event rejects a stale remote position.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M10.6</span><span class="package-copy"><b>The figures</b> A delayed four-host trial exists; the complete cross-server target table remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m11">
-          <summary><span>M11</span> Keep my data during an upgrade</summary>
+          <summary><span class="milestone-id">M11</span> <b class="milestone-title">Keep my data during an upgrade</b><span class="package-meter" role="img" aria-label="7 partial"><i class="state-P" title="M11.1 · Partial"></i><i class="state-P" title="M11.2 · Partial"></i><i class="state-P" title="M11.3 · Partial"></i><i class="state-P" title="M11.4 · Partial"></i><i class="state-P" title="M11.5 · Partial"></i><i class="state-P" title="M11.6 · Partial"></i><i class="state-P" title="M11.7 · Partial"></i></span><small class="package-total">0 of 7 demonstrated</small></summary>
           <p
             class="story">I can upgrade a compatible pattern and reopen my existing items and saved votes.</p>
           <p><strong>Verified.</strong> A stopped-space upgrade covered 100,000 rows. The demo upgraded Lunch to add Clear my vote, with zero rows rewritten. All 26 rows, four sessions and 16 receipts matched the backup before reopening.</p>
@@ -390,10 +724,21 @@
             class="gap"><strong>Remaining.</strong> Same-space online migration, branches, undo, production carry choices and full parity with the original workloads remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m11-lifecycle-and-rewrite.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M11 work packages">
+            <li><span class="package-id">M11.1</span><span class="package-copy"><b>Tests for lifecycle, and the parity harness</b> Rehearsals cover original workloads and schema lifecycle cases.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.2</span><span class="package-copy"><b>Field evolution and plan upgrades</b> Compatible offline upgrades preserve rows and receipts; online migration remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.3</span><span class="package-copy"><b>Undo, branches, and recovery</b> Restore journals cover recovery. Undo, branches and merge remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.4</span><span class="package-copy"><b>The transition tool</b> The carry tool imports supported public records and reports omitted data.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.5</span><span class="package-copy"><b>The tools</b> CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.6</span><span class="package-copy"><b>Where rewrites live, and the rewrite skill</b> Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M11.7</span><span class="package-copy"><b>The patterns</b> Four playable rewrites have parity audits. Original feature parity remains incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
         <details
           id="m12">
-          <summary><span>M12</span> Decide whether to switch</summary>
+          <summary><span class="milestone-id">M12</span> <b class="milestone-title">Decide whether to switch</b><span class="package-meter" role="img" aria-label="1 partial, 2 open, 3 outside gate"><i class="state-P" title="M12.1 · Partial"></i><i class="state-X" title="M12.2 · Outside gate"></i><i class="state-X" title="M12.3 · Outside gate"></i><i class="state-O" title="M12.4 · Open"></i><i class="state-X" title="M12.5 · Outside gate"></i><i class="state-O" title="M12.6 · Open"></i></span><small class="package-total">0 of 6 demonstrated</small></summary>
           <p
             class="story">As an operator, I can compare a migrated copy in private and choose whether to promote it or resume the original.</p>
           <p><strong>Verified.</strong> Both decisions ran on disposable fixtures. On decline the old engine accepted another commit. On promotion the source archive stayed byte-identical.</p>
@@ -401,6 +746,16 @@
             class="gap"><strong>Remaining.</strong> Deployment drain, comparison for every real member and space, owner acceptance and production retirement are outside gates.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m12-cutover.md">Milestone acceptance criteria</a>
+          <!-- package assessment -->
+          <ol class="package-list" aria-label="M12 work packages">
+            <li><span class="package-id">M12.1</span><span class="package-copy"><b>Rehearsal on copies</b> Copied stores exercise accept and decline. Production owner acceptance remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M12.2</span><span class="package-copy"><b>The deployment</b> Team deployment and operational acceptance require its operator.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
+            <li><span class="package-id">M12.3</span><span class="package-copy"><b>The switch</b> Draining and switching the team deployment require the owner.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
+            <li><span class="package-id">M12.4</span><span class="package-copy"><b>Live documentation</b> Live documentation for the full production replacement remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M12.5</span><span class="package-copy"><b>Removal</b> Retiring the deployed runtime requires an accepted production switch.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
+            <li><span class="package-id">M12.6</span><span class="package-copy"><b>The plan is archived</b> The plan remains active until the production switch and retirement are complete.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+          </ol>
+          <!-- end assessment -->
         </details>
       </section>
       <section id="decisions">

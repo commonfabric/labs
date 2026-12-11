@@ -227,22 +227,35 @@ impl Space {
         .map_err(Failure::internal)?
     }
 
-    fn park_if_idle(&self, idle: Duration) -> Result<()> {
+    pub(crate) fn view_cache_metrics(&self) -> Result<Option<serde_json::Value>> {
+        let slot = self.slot.lock().map_err(Failure::internal)?;
+        Ok(slot.open.as_ref().map(Store::view_cache_metrics))
+    }
+
+    fn park_if_idle(&self, idle: Option<Duration>) -> Result<()> {
         if let Ok(_image) = self.image_demand.try_lock()
             && let Ok(mut slot) = self.slot.try_lock()
-            && slot.touched.elapsed() >= idle
             && let Some(store) = slot.open.as_ref()
         {
-            store.checkpoint()?;
-            slot.open.take();
+            store.expire_parked_views();
+            if idle.is_some_and(|limit| slot.touched.elapsed() >= limit)
+                && !store.has_shared_view_consumers()
+            {
+                store.checkpoint()?;
+                slot.open.take();
+            }
         }
         Ok(())
     }
 }
 
-pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Duration) {
+pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Option<Duration>) {
     loop {
-        tokio::time::sleep(idle.min(Duration::from_secs(5))).await;
+        tokio::time::sleep(
+            idle.unwrap_or(Duration::from_secs(5))
+                .min(Duration::from_secs(5)),
+        )
+        .await;
         let spaces = spaces.clone();
         let result = tokio::task::spawn_blocking(move || {
             for entry in spaces {

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/topics",
-  "revision": 5,
+  "revision": 6,
   "relations": [
     {
       "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
@@ -254,6 +254,36 @@
         "write",
         "retractComment",
         "commentChanges"
+      ]
+    },
+    {
+      "id": "b2a1b378bd3996698148308d2d05c109a40cc2e47a9e7c7e2b4c5a1b9395f41c",
+      "path": [
+        "verb",
+        "editTopicBody"
+      ]
+    },
+    {
+      "id": "b902148974e12611e5738da0745218ac5c29ac6c8a5962847b91d92a90bf7004",
+      "path": [
+        "verb",
+        "renameTopic"
+      ]
+    },
+    {
+      "id": "2881d41934020d5728a4cee76d15edeb5da42b7ed89a39f8c790f585308ead22",
+      "path": [
+        "write",
+        "editTopicBody",
+        "topics"
+      ]
+    },
+    {
+      "id": "126b67bae57fd0972311cc24aa8a0c8559e40ca3a71e2e2caa28c23d22556d75",
+      "path": [
+        "write",
+        "renameTopic",
+        "topics"
       ]
     }
   ]

@@ -58,12 +58,26 @@ export declare function countBy<Row extends object, Field extends keyof Row>(
 /** An existing same-relation wire link. The empty string denotes no parent. */
 export type LocalRowLink = string;
 
+interface ReactionControl {
+  $key: string;
+  messageId: string;
+  emoji: string;
+  own: boolean;
+  label: string;
+  display: string;
+}
+
 interface MessageView {
   $key: string;
   author: string;
   shortAuthor: string;
   ownMessage: boolean;
   text: string;
+  canEdit: boolean;
+  edited: boolean;
+  editing: boolean;
+  reactionOpen: boolean;
+  reactions: ReactionControl[];
 }
 interface ThreadView extends MessageView {
   opened: boolean;
@@ -118,6 +132,7 @@ interface TopicView {
   heading: string;
   badge: string;
   byline: string;
+  canEdit: boolean;
   hasDiscussion: boolean;
   canComment: boolean;
   comments: TopicCommentPresentation[];
@@ -177,3 +192,5 @@ export declare function childPattern<Row, Verbs, Element>(
 
 /** Schedules the opt-in local fixture connector at the handler's locked site. */
 export declare function scheduleLoopback(payload: string): void;
+
+export { nearest, type NearestResult, toVector } from "./search.ts";

@@ -1,0 +1,213 @@
+"""Render work-package counts into the standalone HTML tracker from the numbered plan."""
+from collections import Counter
+from html import escape
+from pathlib import Path
+import argparse
+import re
+import subprocess
+
+CLIENT = Path(__file__).resolve().parent
+PLANS = CLIENT.parents[1] / "docs/plans/compiled-row-runtime"
+TRACKER = CLIENT / "implementation.html"
+LABELS = {"D": "Demonstrated", "P": "Partial", "O": "Open", "X": "Outside gate"}
+# One assessment per numbered package, in numeric order. Demonstrated covers
+# the main local behavior; the plan retains its full acceptance criteria.
+ASSESSMENTS = {
+    "m0": """
+P Local probes run; the full production parking protocol is outstanding.
+P The four workload controls cover a subset of the target endpoints.
+P The benchmark harness covers selected server operations.
+D The Rust workspace and its native and Wasm CI lanes run on the fork.
+P Local measurements exist for selected controls.
+X The owner still needs to select the reference machine.
+P Local floors exist; comparable measurements for every target are outstanding.
+P The results script and performance records cover a subset of the target table.
+""",
+    "m1": """
+P The IR crate provides a checked subset for portable functions and plans.
+D Typed causes, keyed minting and text identities run against shared vectors.
+P The operation library covers 607 of 787 vectors.
+D The reference crate evaluates checked functions in native and Wasm tests.
+P The verifier checks supported instructions and rejects invalid programs.
+O Full kernel correspondence enforcement has no recorded passing gate.
+P The kernel implements a subset of policy decisions.
+P Byte entry points and hand-written workload fixtures exist for the supported plan format.
+D CI builds both engines and compares their serialized results on the ABI corpus.
+""",
+    "m2": """
+P Typed SQLite layouts serve ballots and reaction marks; other relations still use JSON.
+D Scoped admission, retry identity and retained outcomes survive restart.
+D The sequencer commits batches in order and rolls back failed transactions.
+P Column chunks share old roots; bounded reads can load images off the writer thread.
+O The full stored label dictionary and grant/policy binding remain open.
+P Named spaces park and wake. Bounded cold reads cover selected workloads.
+P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
+P Batch, wake and storage measurements cover selected loads.
+""",
+    "m3": """
+P Meaning, retry and convergence checks cover the playable vote flow.
+D Hand-written poll fixtures exercise joining, casting and reading votes.
+P A recomputing evaluator agrees with independent fixture reads; full generated coverage remains open.
+O The full paired-world label and observability suite remains open.
+D Three independent Chromium subscribers converge after casts, recasts and retries.
+D The native HTTP host serves votes, reads and committed receipts.
+D Chromium runs the compiled poll and predicts eligible gestures in Wasm.
+P A three-browser relay trial measured voting; the complete target table remains open.
+""",
+    "m4": """
+P Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.
+P Indexed reads bound the topic list and thread windows.
+P The board maintains topic activity and comment counts.
+O The verifier does not yet cover every dependency and expiry position.
+P Shared public views have subscription counts and a byte-bounded grace cache in the local build.
+P Spaces can park and reopen indexed views; full history-size qualification remains open.
+P Topic search and activity updates have incremental paths.
+P A populated board and scale trials exercise the indexed path; the complete figures remain open.
+P FTS5, scoped results and subscribed updates run on the board.
+P A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. General label classes and index migration remain open.
+P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
+""",
+    "m5": """
+P Keyed children, distinct actors and reordered rows have focused composition tests.
+P A parent binds imported child handlers; independently installed child plans remain open.
+D An item keeps its bound action across reordering and refuses another actor.
+P Shared rows and child occurrence keys work for selected collections.
+P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
+P The child verb can write to an authorized row; general writes through references remain open.
+P FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.
+P Home has compiled profiles, room selection and measured first screens.
+""",
+    "m6": """
+P Multi-space isolation, replay and revocation have local tests.
+D A configured public projection reads across independently stored spaces.
+P Public cross-space rules deliver durable events; protected rules remain open.
+D Named spaces wake on demand and release their store on idle park.
+P A worker pool services concurrent spaces; target-load fairness remains open.
+P Matched storage trials exist; Gate A still needs the complete figures.
+""",
+    "m7": """
+D The compiler harness compares trusted TypeScript fixtures with native and Wasm.
+P Declarations lower with field locks and stable names for the supported language.
+P The compiler lowers supported expressions and derived values.
+P Checked handlers lower to mutations and selected effects.
+P Authored templates, keyed rows and component bindings lower for the playable patterns.
+P Adjacent child modules can bind handlers to rows. Independent child deployment remains open.
+O Full static label-derivation verification remains open.
+O A complete site-by-site policy verdict report remains open.
+P Four workloads compile from source; full census and target qualification remain open.
+""",
+    "m8": """
+D Chromium exercises the four workloads, independent users and browser recovery.
+D The template renderer mounts keyed controls and updates them from authorized views.
+P Checklist uses the registered cf-input. Most original components still lack bindings.
+P Lunch predicts eligible gestures and reconciles with the host; general offline replay remains open.
+P Compiled first screens are measured on selected patterns.
+O General trusted gesture evidence and guest-frame policy remain open.
+P Cold payloads and selected interactions have measurements through the browser.
+P The address grammar is shared with the shell. Full UI package dependency removal remains open.
+""",
+    "m9": """
+P A controlled sink exercises dispatch, cancellation and recovery.
+P The local outbox commits typed requests atomically; general sink ceilings remain open.
+P A loopback connector handles retries; production HTTP and model connectors remain open.
+O Compiler lowering for requests from derived values remains open.
+O Label-aware response streaming remains open.
+O Dialogs, agent tools and model-output authority remain open.
+O The two original effect workloads lack an end-to-end comparison.
+O The embedding connector has no qualified search workload yet.
+""",
+    "m10": """
+D Separate native processes exercise disconnects, revocation and restart.
+D Hosts exchange authenticated messages over persistent mutual TLS.
+P Public queries push filters and fields to a peer; protected projections remain open.
+P Signed public mirrors implement leases and pushed changes.
+D A fenced event rejects a stale remote position.
+P A delayed four-host trial exists; the complete cross-server target table remains open.
+""",
+    "m11": """
+P Rehearsals cover original workloads and schema lifecycle cases.
+P Compatible offline upgrades preserve rows and receipts; online migration remains open.
+P Restore journals cover recovery. Undo, branches and merge remain open.
+P The carry tool imports supported public records and reports omitted data.
+P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.
+P Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.
+P Four playable rewrites have parity audits. Original feature parity remains incomplete.
+""",
+    "m12": """
+P Copied stores exercise accept and decline. Production owner acceptance remains open.
+X Team deployment and operational acceptance require its operator.
+X Draining and switching the team deployment require the owner.
+O Live documentation for the full production replacement remains open.
+X Retiring the deployed runtime requires an accepted production switch.
+O The plan remains active until the production switch and retirement are complete.
+""",
+    "language": """
+D The four runnable workload sources are checked into row-patterns.
+P Authoring types cover the supported rows, handlers, templates and child bindings.
+P The checker diagnoses unsupported source locations within its current language subset.
+P A source census exists; the full corpus still needs complete compiler coverage.
+P The language is specified with open constructs and authority decisions.
+P Operation vectors are checked in; implementation coverage is incomplete.
+D Trusted JavaScript runs the workload fixtures beside native and Wasm.
+O General static flow checks for handler writes remain open.
+O General static flow checks for queries and refusal sites remain open.
+""",
+}
+
+
+def packages(key):
+    pattern = "language-lane.md" if key == "language" else key + "-*.md"
+    plan, = PLANS.glob(pattern)
+    headings = re.findall(r"^### ((?:M\d+|L)\.(\d+)) (.+)$", plan.read_text(), re.M)
+    headings.sort(key=lambda h: int(h[1]))
+    records = ASSESSMENTS[key].strip().splitlines()
+    if len(records) != len(headings):
+        raise ValueError(f"{plan.name} has {len(headings)} packages and {len(records)} assessments")
+    for number, ((ident, ordinal, title), record) in enumerate(zip(headings, records), 1):
+        state, note = record.split(" ", 1)
+        if int(ordinal) != number or state not in LABELS:
+            raise ValueError(f"Invalid assessment for {ident}")
+        yield ident, title, state, note
+
+
+def render(match):
+    opening, key, short, title, story = match.groups()
+    story = re.sub(r"\s*<!-- package assessment -->.*?<!-- end assessment -->", "", story, flags=re.S).strip("\n").rstrip()
+    rows = list(packages(key))
+    counts = Counter(state for _, _, state, _ in rows)
+    tiles = "".join(f'<i class="state-{state}" title="{escape(ident + " · " + LABELS[state])}"></i>'
+                    for ident, _, state, _ in rows)
+    description = ", ".join(f"{counts[s]} {label.lower()}" for s, label in LABELS.items() if counts[s])
+    label = f"{counts['D']} of {len(rows)} demonstrated"
+    items = "".join(f'<li><span class="package-id">{ident}</span><span class="package-copy"><b>{escape(name)}</b> {escape(note)}</span><span class="package-state"><i class="state-{state}"></i>{LABELS[state]}</span></li>\n'
+                    for ident, name, state, note in rows)
+    return (opening + f'<summary><span class="milestone-id">{short}</span> <b class="milestone-title">{title}</b>'
+            + f'<span class="package-meter" role="img" aria-label="{description}">{tiles}</span>'
+            + f'<small class="package-total">{label}</small></summary>\n'
+            + story + f'\n          <!-- package assessment -->\n          <ol class="package-list" aria-label="{short} work packages">\n{items}</ol>\n          <!-- end assessment -->\n        </details>')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    old = TRACKER.read_text()
+    # Match only the summaries in the milestone section. Stories and source links stay authored.
+    pattern = (r'(<details\s+id="(m\d+|language)"[^>]*>\s*)<summary><span(?: class="milestone-id")?>([^<]+)</span> '
+               r'(?:<b class="milestone-title">)?([^<]+)(?:</b>)?.*?</summary>'
+               r'(.*?)</details>')
+    result, matched = re.subn(pattern, render, old, flags=re.S)
+    if matched != len(ASSESSMENTS):
+        raise SystemExit("The milestone sections and progress assessments disagree")
+    result = subprocess.run(
+        ["deno", "fmt", "--ext=html", "-"], cwd=PLANS.parents[2],
+        input=result, text=True, stdout=subprocess.PIPE, check=True,
+    ).stdout
+    if args.check and old != result:
+        raise SystemExit("Refresh the tracker with python3 runtime/row-client/update-progress.py")
+    if not args.check:
+        TRACKER.write_text(result)
+
+
+if __name__ == "__main__":
+    main()

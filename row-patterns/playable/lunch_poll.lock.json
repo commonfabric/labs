@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/lunch_poll",
-  "revision": 5,
+  "revision": 7,
   "relations": [
     {
       "id": "bb9bf98c41e77dc1002efc2a23fe19f9ec4e1eb4cb915a289384c317ba20d5c0",
@@ -74,6 +74,58 @@
           "name": "optionId",
           "storage": "optionId",
           "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "1bcc715b5bf902958804e28f2c3ad371db173cdf3e4901914f01cadb67c2ee75",
+      "name": "periodVotes",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e1d950c90083d7c63b84e2ed40343d01275138ea1e4dabfac1bcd10a83e26f5a",
+          "name": "color",
+          "storage": "color",
+          "type": "string"
+        },
+        {
+          "id": "9f475f841629e734bd70f502f748046c9a48aff70b5279047bfb40bb7a1cb7f3",
+          "name": "day",
+          "storage": "day",
+          "type": "integer"
+        },
+        {
+          "id": "93f7aea4c754d5af2d74989559988881461a4d4b09dc530e701eba37f8d864fd",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "8ec5b6dffa020aed6ec225b4d4fb447a88b6433849998d80bdab95f508162ce2",
+          "name": "optionId",
+          "storage": "optionId",
+          "type": "string"
+        },
+        {
+          "id": "edc0b3598da11560d06c3402d1c3b96ee9e4039348104778140c42ee9adb0094",
+          "name": "round",
+          "storage": "round",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "8dda1a48f57b247766d5c7599f542e005ed9e5d718f6fe7decac79e15a67b3c6",
+      "name": "periodRound",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "b9320f5dfa4777265e902a643148e47014b9646a1c6698440f508ecd35f28a21",
+          "name": "round",
+          "storage": "round",
+          "type": "integer"
         }
       ]
     }
@@ -184,7 +236,8 @@
         "write",
         "cast",
         "votes"
-      ]
+      ],
+      "retired": true
     },
     {
       "id": "ff1ce8bd48028ce7b6880f24961233f3d7156a5a0e82234b45b18bf306889b2c",
@@ -223,6 +276,29 @@
       "path": [
         "verb",
         "removeOption"
+      ]
+    },
+    {
+      "id": "f00a0e0932d751ee16a11a0990c15ca38df7ff9c98b86f033674cbe580367f96",
+      "path": [
+        "verb",
+        "resetVotes"
+      ]
+    },
+    {
+      "id": "820ce8640cbf8f040ab4b74244da288a07f42a28f587e5c61ee91c586bda8c90",
+      "path": [
+        "write",
+        "cast",
+        "periodVotes"
+      ]
+    },
+    {
+      "id": "694375a91a21774521e8c6380cc3d7bd29016d759e5a755ecbbfabdbaafe4e3e",
+      "path": [
+        "write",
+        "resetVotes",
+        "periodRound"
       ]
     }
   ]

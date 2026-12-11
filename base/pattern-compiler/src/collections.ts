@@ -18,9 +18,9 @@ function operation(value: Expr, tag: string): Record<string, Expr> | undefined {
   return item?.$ === tag ? item : undefined;
 }
 
-function* writes(
-  instructions: Instruction[],
-): Generator<Extract<Instruction, { op: "put" | "delete" }>> {
+type Write = Extract<Instruction, { op: "put" | "delete" }>;
+
+function* writes(instructions: Instruction[]): Generator<Write> {
   for (const step of instructions) {
     if (step.op === "put" || step.op === "delete") yield step;
     if (step.op === "if") {
@@ -54,29 +54,42 @@ function appendField(
   return fields.length === 1 ? fields[0][0] : undefined;
 }
 
-/** Reports only relations for which all writes append at the next integer position. */
+/** Locks the order of appends and updates that preserve the same row's position. */
 export function deriveAppendCollections(
   plan: Plan,
   rowLinks: ReadonlyMap<string, string> = new Map(),
 ): Collections {
-  const candidates = new Map<string, string | undefined>();
+  const candidates = new Map<string, Write[]>();
   for (const instructions of Object.values(plan.events)) {
     for (const step of writes(instructions)) {
-      const field = step.op === "put" ? appendField(step, plan) : undefined;
-      if (!candidates.has(step.table) || candidates.get(step.table) !== field) {
-        candidates.set(
-          step.table,
-          candidates.has(step.table) ? undefined : field,
-        );
-      }
+      const steps = candidates.get(step.table) ?? [];
+      steps.push(step);
+      candidates.set(step.table, steps);
     }
   }
   const collections: [string, { orderField: string; parentField?: string }][] =
     [];
-  for (const [table, field] of candidates) {
+  for (const [table, steps] of candidates) {
+    const field = steps.flatMap((step) => {
+      const order = step.op === "put" ? appendField(step, plan) : undefined;
+      return order ? [order] : [];
+    })[0];
     if (Object.keys(plan.initial[table] ?? {}).length || field === undefined) {
       continue;
     }
+    const parentField = rowLinks.get(table);
+    const retainsPosition = steps.every((step) => {
+      if (step.op !== "put") return false;
+      if (appendField(step, plan) === field) return true;
+      const key = operation(step.key, "arg");
+      return !!key &&
+        [field, ...(parentField ? [parentField] : [])].every((name) => {
+          const previous = operation(step.fields[name], "get");
+          return previous?.table === table && previous.field === name &&
+            operation(previous.key, "arg")?.name === key.name;
+        });
+    });
+    if (!retainsPosition) continue;
     const observed = Object.values(plan.view).some((part) => {
       const view = operation(part, "rows");
       if (
@@ -87,7 +100,6 @@ export function deriveAppendCollections(
       return order?.field === field && !order.desc;
     });
     if (observed) {
-      const parentField = rowLinks.get(table);
       collections.push([
         table,
         { orderField: field, ...(parentField ? { parentField } : {}) },

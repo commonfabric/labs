@@ -157,7 +157,7 @@ fn durable_state(store: &Store) -> (Vec<String>, Vec<String>) {
     let rows = durable_rows(
         store,
         "SELECT json_array(relation,row_key,body)
-         FROM rows WHERE workload=?1 AND scope='' ORDER BY relation,row_key",
+         FROM row_values WHERE workload=?1 AND scope='' ORDER BY relation,row_key",
     );
     let receipts = durable_rows(
         store,

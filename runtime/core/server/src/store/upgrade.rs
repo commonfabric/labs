@@ -12,8 +12,9 @@ use crate::{Failure, Result};
 const LUNCH_V2: &str = "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d";
 const LUNCH_V3: &str = "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0";
 const LUNCH_V4: &str = "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34";
-pub(super) const LUNCH_V5: &str =
-    "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9";
+const LUNCH_V5: &str = "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9";
+pub(super) const LUNCH_V6: &str =
+    "c23f12e001b0b8a9743d8468eb723bdf3dc80230e21698300ca6781131e0b195";
 const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
 const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
 pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
@@ -264,6 +265,34 @@ impl Program {
         self.field_lock = Some(value);
         Ok(self)
     }
+
+    pub(super) fn checked_public_text_layout(
+        &self,
+        name: &str,
+        message_key: &str,
+    ) -> Result<Option<super::locked_text::Layout>> {
+        let Some(source) = &self.field_lock else {
+            return Ok(None);
+        };
+        let lock = check_lock(source, self)?;
+        let Some(relation) = lock.relations.iter().find(|relation| relation.name == name) else {
+            return Ok(None);
+        };
+        if relation.read != "all" || relation.write != "issuer" || self.private_space {
+            return Ok(None);
+        }
+        let fields: Option<Vec<_>> = relation
+            .fields
+            .iter()
+            .filter(|field| !field.retired)
+            .map(|field| (field.kind == "string").then(|| field.storage.clone()))
+            .collect();
+        fields
+            .map(|fields| {
+                super::locked_text::Layout::checked(relation.id.clone(), fields, message_key)
+            })
+            .transpose()
+    }
 }
 
 fn active(fields: &[Field]) -> BTreeMap<String, Field> {
@@ -482,6 +511,11 @@ fn owned_append_to_new_relation<'a>(event: &'a Value, plan: &Value) -> Option<&'
 const FABRICHAT_V2: &str = "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b";
 pub(super) const FABRICHAT_V3: &str =
     "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e";
+pub(super) const FABRICHAT_V4: &str =
+    "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d";
+
+pub(super) const FABRICHAT_V5: &str =
+    "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f";
 
 fn normalize_original_message_body(old: &Program, new: &Program, events: &mut Value) -> Result<()> {
     if old.digest != FABRICHAT_V2 || new.digest != FABRICHAT_V3 {
@@ -597,6 +631,8 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
         .filter(|name| !old_tables.contains_key(*name))
         .map(String::as_str)
         .collect();
+    let topic_edit_revision = old.digest == super::topics_activity::TOPICS_V4
+        && new.digest == super::topics_activity::TOPICS_V5;
     let topic_comment_revision = old.digest == super::topics_activity::TOPICS_V3
         && new.digest == super::topics_activity::TOPICS_V4;
     if topic_comment_revision {
@@ -610,7 +646,9 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
             // The approved pair adds two guarded verbs writing one empty issuer relation.
             let topic_comment =
                 topic_comment_revision && matches!(name.as_str(), "editComment" | "retractComment");
-            let reviewed = home_rename
+            let reviewed = (topic_edit_revision
+                && matches!(name.as_str(), "renameTopic" | "editTopicBody"))
+                || home_rename
                 || topic_comment
                 || option_removal && name == "removeOption"
                 || owned_delete_only(event, &new.plan)
@@ -696,11 +734,18 @@ impl Artifact {
 impl Program {
     fn retained_successor(&self, from: &str) -> Result<&Self> {
         let intermediate = match (from, self.digest.as_str()) {
-            (LUNCH_V2, LUNCH_V4 | LUNCH_V5) => LUNCH_V3,
-            (LUNCH_V3, LUNCH_V5) => LUNCH_V4,
+            (LUNCH_V2, LUNCH_V4 | LUNCH_V5 | LUNCH_V6) => LUNCH_V3,
+            (LUNCH_V3, LUNCH_V5 | LUNCH_V6) => LUNCH_V4,
+            (LUNCH_V4, LUNCH_V6) => LUNCH_V5,
             (HOME_V2, HOME_V4) => HOME_V3,
-            (super::topics_activity::TOPICS_V2, super::topics_activity::TOPICS_V4) => {
-                super::topics_activity::TOPICS_V3
+            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5) => FABRICHAT_V3,
+            (FABRICHAT_V3, FABRICHAT_V5) => FABRICHAT_V4,
+            (
+                super::topics_activity::TOPICS_V2,
+                super::topics_activity::TOPICS_V4 | super::topics_activity::TOPICS_V5,
+            ) => super::topics_activity::TOPICS_V3,
+            (super::topics_activity::TOPICS_V3, super::topics_activity::TOPICS_V5) => {
+                super::topics_activity::TOPICS_V4
             }
             _ => return Ok(self),
         };
@@ -754,6 +799,34 @@ fn classify_upgrade(
     old: &Lock,
     next: &Lock,
 ) -> Result<(Vec<Change>, Vec<String>)> {
+    if before.compiled.direct_nearest().is_some() || after.compiled.direct_nearest().is_some() {
+        return Err(refused("Nearest plan upgrades require an index migration"));
+    }
+    if before.digest == LUNCH_V5 && after.digest == LUNCH_V6 {
+        // The new public view uses dated issuer marks. The stopped operator
+        // preserves old rows and records the visible first-day carry separately.
+        let mut schema = old.clone();
+        if let Some(declarations) = schema.declarations.as_mut() {
+            for site in declarations {
+                if matches!(site.path.as_slice(), [kind, verb, table]
+                    if kind == "write" && matches!(verb.as_str(), "cast" | "clearMyVote") && table == "votes")
+                {
+                    // Retire the two old write sites without renumbering or
+                    // reusing their identities for the new period relation.
+                    site.retired = true;
+                }
+            }
+        }
+        if !compare(&schema, next)?.is_empty()
+            || before.plan["initial"] != after.plan["initial"]
+            || before.predict != after.predict
+            || before.private_space != after.private_space
+            || before.layout_source != after.layout_source
+        {
+            return Err(refused("The period cutover changes existing row storage"));
+        }
+        return Ok((Vec::new(), vec!["resetVotes".into()]));
+    }
     if before.digest == LUNCH_V3 && after.digest == LUNCH_V4 {
         // Only this reviewed executable gains host claims and host-gated writes.
         // The new relation starts empty; a populated roster grants nobody a role.
@@ -780,6 +853,23 @@ fn classify_upgrade(
         ));
     }
     let changes = compare(old, next)?;
+    let new_chat_action = match (before.digest.as_str(), after.digest.as_str()) {
+        (FABRICHAT_V3, FABRICHAT_V4) => Some("setReaction"),
+        (FABRICHAT_V4, FABRICHAT_V5) => Some("editMessage"),
+        _ => None,
+    };
+    if let Some(action) = new_chat_action {
+        if !changes.is_empty()
+            || before.layout_source != after.layout_source
+            || before.private_space != after.private_space
+            || before.predict != after.predict
+        {
+            return Err(refused(
+                "The FabriChat upgrade changes existing field storage",
+            ));
+        }
+        return Ok((changes, vec![action.into()]));
+    }
     if before.digest == HOME_V3 && after.digest == HOME_V4 {
         // The two new actor-scoped relations start empty. The original profile remains in place.
         if !changes.is_empty() {
@@ -870,6 +960,7 @@ fn migrate_relation(
     change: &Change,
     defaults: &Map<String, Value>,
 ) -> Result<(u64, u64)> {
+    super::row_storage::demote_for_upgrade(tx, workload, &change.relation)?;
     let added = change
         .new
         .iter()
@@ -1029,6 +1120,21 @@ impl Store {
                 "The retained Home transitions apply only to Home without migration defaults",
             ));
         }
+        if matches!(
+            (old.digest.as_str(), next.digest.as_str()),
+            (FABRICHAT_V3, FABRICHAT_V4) | (FABRICHAT_V4, FABRICHAT_V5)
+        ) && (workload != "fabrichat" || !defaults.is_empty())
+        {
+            return Err(refused(
+                "The retained FabriChat transitions apply only to FabriChat without migration defaults",
+            ));
+        }
+        let carries_lunch = old.digest == LUNCH_V5 && next.digest == LUNCH_V6;
+        if carries_lunch && (workload != "lunch_poll" || !defaults.is_empty()) {
+            return Err(refused(
+                "The period transition applies to Lunch Poll without migration defaults",
+            ));
+        }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
         next.windows = old.windows.clone();
@@ -1046,6 +1152,11 @@ impl Store {
                 "The database does not contain one installed plan for this workload",
             ));
         }
+        if carries_lunch && instances != 1 {
+            return Err(refused(
+                "The period transition requires one public Lunch Poll",
+            ));
+        }
         if !changes.is_empty() || !added_events.is_empty() {
             let carries_policy: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
@@ -1061,6 +1172,7 @@ impl Store {
                 ));
             }
         }
+        super::locked_text::install_program(&tx, workload, &next)?;
         let boundary: i64 = tx.query_row(
             "SELECT coalesce(max(sequence),0) FROM event_batches",
             [],
@@ -1091,6 +1203,9 @@ impl Store {
             updated += rows;
             retired += fields;
         }
+        let carry = carries_lunch
+            .then(|| super::lunch_period::carry_undated(&tx))
+            .transpose()?;
         if old.digest != next.digest {
             tx.execute(
                 "UPDATE spaces SET plan_hash=?2,revision=revision+1 WHERE workload=?1",
@@ -1100,7 +1215,7 @@ impl Store {
         if workload == "topics" && super::topics_activity::supported(&next) {
             super::topics_activity::install(&tx)?;
         }
-        let report = json!({
+        let mut report = json!({
             "workload": workload,
             "from": old.digest,
             "to": next.digest,
@@ -1111,6 +1226,9 @@ impl Store {
             "retainedFields": retired,
             "throughBatch": boundary,
         });
+        if let Some(carry) = carry {
+            report["undatedVoteCarry"] = carry;
+        }
         tx.execute(
             "INSERT INTO crr_plan_cutovers(workload,revision,through_batch,prior_digest,report) VALUES (?1,?2,?3,?4,?5)",
             params![workload, next_lock.revision, boundary, old.digest, report.to_string()],

@@ -102,8 +102,37 @@ or the room-window boundaries are not exercised.
 
 ## Files and editing
 
-No real file capability, pointer/CFC attachment model, store cleanup or authored
-message editor counterpart.
+The authored room editor opens the current body, offers Save and Cancel, and
+shows an edited marker on accepted changes. An author can edit their own root or
+reply. The stored message keeps its key, author, thread position, links to
+replies and reactions. A scoped reader sees the new body. The room owner cannot
+edit a member's message. The engine preserves the exact submitted text after
+checking that it contains a non-whitespace character. The admission clock
+timestamps the edit.
+
+The
+[stopped upgrade rehearsal](../runtime/core/server/tests/fabrichat_upgrade.py)
+advances populated v4 rooms to v5 without rewriting prior rows or receipts. The
+[browser smoke](../runtime/row-client/test/smoke.cjs) checks the initial body,
+cancellation, refusal and accepted edits by two authors, while a third browser
+observes the changes. Reload retains the thread and its reactions.
+
+On the local host, a writer can attach a file to a root or reply they authored.
+The room shows a named download link and an accessible preview for PNG, JPEG,
+and GIF. Each fetch checks the current session's room admission, including after
+revocation. Downloads carry no cache entry. The host commits the bytes,
+metadata, and room revision in one SQLite transaction. Files are limited to 2
+MiB each, 32 MiB and 256 attachments per room. Reusing the same upload ID with
+identical input is safe after an interrupted response.
+
+The [attachment acceptance](../runtime/core/server/tests/chat_files.py) checks
+live room metadata, exact download bytes, cross-room denial, revocation, quota,
+rollback, and restart. The [browser smoke](../runtime/row-client/test/smoke.cjs)
+exercises the file chooser and preview in separate sessions.
+
+Production profile labels, trusted integrity, attach-before-send and
+attachment-only messages, legacy file-store pointers and CFC transfer rules, and
+removal or obliteration remain open.
 
 - [attachments.test.tsx](../patterns/system/fabrichat/attachments.test.tsx)
 - [composer-attach.test.tsx](../patterns/system/fabrichat/composer-attach.test.tsx)
@@ -114,8 +143,25 @@ message editor counterpart.
 
 ## Reactions
 
-No executable reaction rows or legacy reaction parsing. A reply alone does not
-cover the first-reaction/first-reply combined journey.
+The compiled room shows the original six quick emoji choices under both root
+messages and replies. A count represents independent authenticated actors.
+Selecting a reaction adds the current actor's mark, and selecting their marked
+count removes it. A repeated desired state leaves the mark unchanged. The scoped
+room chooses which messages and reactions a reader can see.
+
+The
+[stopped upgrade rehearsal](../runtime/core/server/tests/fabrichat_upgrade.py)
+advances v2 through v3 to v4, preserves prior rows and receipts, and reopens
+root and reply reactions after restart. The
+[Chromium smoke](../runtime/row-client/test/smoke.cjs) checks two writers, an
+independent viewer, a removal, and persistence after reload. The
+[shared room acceptance](../runtime/core/server/tests/shared_chat.py) also
+checks a granted reader's successful read and an outsider's refused write.
+
+This uses the signed-in local actor as the issuer. The original reacting
+profile, reviewed integrity surfaces, hover card listing resolver-backed profile
+names, arbitrary single-emoji picker, and legacy malformed reactions remain
+outside this path.
 
 - [message-row-malformed-reactions.test.ts](../patterns/system/fabrichat/message-row-malformed-reactions.test.ts)
 - [reaction-controls.test.tsx](../patterns/system/fabrichat/reaction-controls.test.tsx)

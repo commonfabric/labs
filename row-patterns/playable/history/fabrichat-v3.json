@@ -1,0 +1,694 @@
+{
+  "plan": {
+    "tables": {
+      "messages": {
+        "fields": {
+          "issuer": "string",
+          "replyTo": "string",
+          "sequence": "integer",
+          "text": "string"
+        },
+        "write": "issuer",
+        "read": "all"
+      }
+    },
+    "initial": {},
+    "events": {
+      "send": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "text"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "table": "messages",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              }
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "messages",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "fields": {
+            "replyTo": "",
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                },
+                "field": "sequence"
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          }
+        }
+      ],
+      "reply": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "messages",
+            "key": {
+              "$": "arg",
+              "name": "rootId"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "table": "messages",
+              "key": {
+                "$": "arg",
+                "name": "rootId"
+              },
+              "field": "replyTo"
+            },
+            "right": ""
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "text"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "table": "messages",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              }
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "messages",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "fields": {
+            "replyTo": {
+              "$": "arg",
+              "name": "rootId"
+            },
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                },
+                "field": "sequence"
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          }
+        }
+      ]
+    },
+    "view": {
+      "messages": {
+        "$": "rows",
+        "table": "messages",
+        "project": [
+          "$key",
+          "issuer",
+          "text",
+          "replyTo"
+        ],
+        "sort": [
+          {
+            "field": "sequence"
+          }
+        ]
+      }
+    }
+  },
+  "collections": {
+    "messages": {
+      "orderField": "sequence",
+      "parentField": "replyTo"
+    }
+  },
+  "fieldLock": {
+    "format": 1,
+    "lineage": "compiled-row-local/fabrichat",
+    "revision": 3,
+    "relations": [
+      {
+        "id": "7bc161ed3b1a84915c56f70a9546b0c530e207a5f5cb4ec2c739af96c50f00fb",
+        "name": "messages",
+        "write": "issuer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "606c60a97db9a20174ac3dc2800288cbe676ca138936cbc56e9e03ac77cb2272",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "ed509aef8fc17be7dd3c1ef64a6cb75c30b24007dde5f926574eb43e885f0eb6",
+            "name": "replyTo",
+            "storage": "replyTo",
+            "type": "string"
+          },
+          {
+            "id": "3f7d44a14edf033849c029554e31215ea7bcf3dece823a6740acd3eebaa0dba3",
+            "name": "sequence",
+            "storage": "sequence",
+            "type": "integer"
+          },
+          {
+            "id": "4181784e7c7d764bab0ebb8fffaf75d03b8e2813b761164e2e321254b64eed7a",
+            "name": "text",
+            "storage": "text",
+            "type": "string"
+          }
+        ]
+      }
+    ],
+    "declarations": [
+      {
+        "id": "2fa185cf0496f1622bc69162e49e297c870eb51c598461fdf1097fcaf57a1c77",
+        "path": [
+          "output",
+          "messages"
+        ]
+      },
+      {
+        "id": "611e85b9e364088da7e4039eb87561c78f116f7bd130c5c1dfbb782d5936dd55",
+        "path": [
+          "verb",
+          "reply"
+        ]
+      },
+      {
+        "id": "b19b3d028b49ed3c577dbbc741e7282b5687f69f52425f1fd46599aea7e765b6",
+        "path": [
+          "verb",
+          "send"
+        ]
+      },
+      {
+        "id": "9a9528caf3b73a09532cf6113f8803e670727d23a7b75ea7c80e5314c03b658b",
+        "path": [
+          "write",
+          "reply",
+          "messages"
+        ]
+      },
+      {
+        "id": "301d55259b3a1fd73f6189274c1526597d078609d2a2543a637d50e550b8d0cf",
+        "path": [
+          "write",
+          "send",
+          "messages"
+        ]
+      }
+    ]
+  },
+  "source": "import {\n  handler,\n  pattern,\n  type PerSpace,\n  type Statement,\n  UI,\n  type Verb,\n} from \"@commonfabric/pattern-language\";\nimport {\n  compareRowKeys,\n  type FabriChatPresentation,\n  type Integer,\n  type LocalRowLink,\n  require,\n  rowKey,\n  submit,\n  template,\n} from \"@commonfabric/pattern-language/prototype\";\n\ninterface Message extends Statement {\n  text: string;\n  replyTo: LocalRowLink;\n  sequence: Integer;\n}\n\ninterface Room {\n  messages: PerSpace<Message[]>;\n}\n\ninterface Send {\n  text: string;\n}\n\ninterface Reply extends Send {\n  rootId: string;\n}\n\ninterface Visible {\n  messages: {\n    $key: string;\n    issuer: Message[\"issuer\"];\n    text: string;\n    replyTo: string;\n  }[];\n}\n\ninterface Verbs {\n  send: Verb<Send>;\n  reply: Verb<Reply>;\n}\n\ntype RoomActions = Verbs & { toggleReply: Verb<{ row: string }> };\n\ntype Output = Visible & Verbs & { [UI]: unknown };\nconst cleanText = (value: string): string => value.trim();\n\nconst send = handler<Send, Room>((event, { messages }) => {\n  require(cleanText(event.text) !== \"\");\n  messages.push({\n    text: event.text,\n    replyTo: \"\",\n    sequence: messages.reduce((max, row) =>\n      Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n  });\n});\n\nconst reply = handler<Reply, Room>((event, { messages }) => {\n  const root = messages.find((row) => rowKey(row) === event.rootId);\n  require(root !== undefined);\n  require(root.replyTo === \"\");\n  require(cleanText(event.text) !== \"\");\n  messages.push({\n    text: event.text,\n    replyTo: event.rootId,\n    sequence: messages.reduce((max, row) =>\n      Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n  });\n});\n\nexport default pattern<Room, Output>(({ messages }) => ({\n  messages: messages.toSorted((a, b) =>\n    (a.sequence - b.sequence) || compareRowKeys(a, b)\n  )\n    .map((row) => ({\n      $key: rowKey(row),\n      issuer: row.issuer,\n      text: row.text,\n      replyTo: row.replyTo,\n    })),\n  send: send({ messages }),\n  reply: reply({ messages }),\n  [UI]: template(\n    \"fabrichat\",\n    (view: FabriChatPresentation, verbs: RoomActions) => (\n      <section className=\"panel chat\">\n        <div className=\"chat-room-header\">\n          <h2>{view.room}</h2>\n        </div>\n        {view.hasMessages\n          ? (\n            <div className=\"messages\" aria-label=\"Conversation\">\n              {view.threads.map((thread) => (\n                <article key={thread.$key} className=\"message chat-message\">\n                  <div className=\"chat-message-row\" data-message={thread.$key}>\n                    <span\n                      className=\"chat-author-badge\"\n                      aria-hidden=\"true\"\n                      data-own-message={thread.ownMessage}\n                    >\n                      {thread.shortAuthor}\n                    </span>\n                    <div>\n                      <span className=\"author\">{thread.author}</span>\n                      <p className=\"message-text\">{thread.text}</p>\n                      <button\n                        type=\"button\"\n                        className=\"text-button chat-reply-link\"\n                        aria-expanded={thread.opened}\n                        onClick={() =>\n                          verbs.toggleReply({ row: thread.$key })}\n                      >\n                        {thread.replyLabel}\n                      </button>\n                    </div>\n                  </div>\n                </article>\n              ))}\n            </div>\n          )\n          : <p className=\"empty chat-empty\">No messages yet. Say hello!</p>}\n        <form className=\"form chat-composer\" onSubmit={submit(verbs.send)}>\n          <label className=\"field\">\n            <span>{view.messageLabel}</span>\n            <textarea name=\"text\" data-enter-submit=\"\" />\n          </label>\n          <button type=\"submit\" className=\"primary\">Send message</button>\n        </form>\n        {view.threadPanel.map((thread) => (\n          <section\n            key={thread.$key}\n            className=\"thread chat-thread\"\n            aria-label=\"Message thread\"\n          >\n            <div className=\"chat-thread-header\">\n              <h3>Thread</h3>\n              <button\n                type=\"button\"\n                className=\"text-button\"\n                onClick={() => verbs.toggleReply({ row: thread.$key })}\n              >\n                Close thread\n              </button>\n            </div>\n            <p className=\"chat-thread-preview\">{thread.threadPreview}</p>\n            {thread.replies.map((reply) => (\n              <article\n                key={reply.$key}\n                className=\"chat-message-row chat-reply\"\n                data-message={reply.$key}\n              >\n                <span\n                  className=\"chat-author-badge\"\n                  aria-hidden=\"true\"\n                  data-own-message={reply.ownMessage}\n                >\n                  {reply.shortAuthor}\n                </span>\n                <div>\n                  <span className=\"author\">{reply.author}</span>\n                  <p className=\"message-text\">{reply.text}</p>\n                </div>\n              </article>\n            ))}\n            <form\n              className=\"form chat-thread-composer\"\n              onSubmit={submit(verbs.reply, { rootId: thread.$key })}\n            >\n              <label className=\"field\">\n                Your reply<textarea\n                  name=\"text\"\n                  data-enter-submit=\"\"\n                  data-draft-key={thread.$key}\n                />\n              </label>\n              <button type=\"submit\" className=\"primary\">Send reply</button>\n            </form>\n          </section>\n        ))}\n      </section>\n    ),\n  ),\n}));\n",
+  "display": {
+    "title": "FabriChat",
+    "verbs": {
+      "send": {
+        "args": {
+          "text": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "reply": {
+        "args": {
+          "rootId": {
+            "type": "string",
+            "required": true
+          },
+          "text": {
+            "type": "string",
+            "required": true
+          }
+        }
+      }
+    },
+    "template": [
+      {
+        "presentation": "fabrichat",
+        "children": [
+          {
+            "tag": "section",
+            "attrs": {
+              "class": "panel chat"
+            },
+            "children": [
+              {
+                "tag": "div",
+                "attrs": {
+                  "class": "chat-room-header"
+                },
+                "children": [
+                  {
+                    "tag": "h2",
+                    "attrs": {},
+                    "children": [
+                      {
+                        "slot": "room"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "test": {
+                  "slot": "hasMessages"
+                },
+                "yes": [
+                  {
+                    "tag": "div",
+                    "attrs": {
+                      "class": "messages",
+                      "aria-label": "Conversation"
+                    },
+                    "children": [
+                      {
+                        "rows": {
+                          "slot": "threads"
+                        },
+                        "key": "$key",
+                        "item": {
+                          "tag": "article",
+                          "attrs": {
+                            "class": "message chat-message"
+                          },
+                          "children": [
+                            {
+                              "tag": "div",
+                              "attrs": {
+                                "class": "chat-message-row",
+                                "data-message": {
+                                  "slot": "$key"
+                                }
+                              },
+                              "children": [
+                                {
+                                  "tag": "span",
+                                  "attrs": {
+                                    "class": "chat-author-badge",
+                                    "aria-hidden": "true",
+                                    "data-own-message": {
+                                      "slot": "ownMessage"
+                                    }
+                                  },
+                                  "children": [
+                                    {
+                                      "slot": "shortAuthor"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "tag": "div",
+                                  "attrs": {},
+                                  "children": [
+                                    {
+                                      "tag": "span",
+                                      "attrs": {
+                                        "class": "author"
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "author"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "tag": "p",
+                                      "attrs": {
+                                        "class": "message-text"
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "text"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "tag": "button",
+                                      "attrs": {
+                                        "type": "button",
+                                        "class": "text-button chat-reply-link",
+                                        "aria-expanded": {
+                                          "slot": "opened"
+                                        }
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "replyLabel"
+                                        }
+                                      ],
+                                      "action": {
+                                        "verb": "toggleReply",
+                                        "args": {
+                                          "row": {
+                                            "slot": "$key"
+                                          }
+                                        },
+                                        "local": true
+                                      }
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ],
+                "no": [
+                  {
+                    "tag": "p",
+                    "attrs": {
+                      "class": "empty chat-empty"
+                    },
+                    "children": [
+                      "No messages yet. Say hello!"
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "form",
+                "attrs": {
+                  "class": "form chat-composer"
+                },
+                "children": [
+                  {
+                    "tag": "label",
+                    "attrs": {
+                      "class": "field"
+                    },
+                    "children": [
+                      {
+                        "tag": "span",
+                        "attrs": {},
+                        "children": [
+                          {
+                            "slot": "messageLabel"
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "textarea",
+                        "attrs": {
+                          "name": "text",
+                          "data-enter-submit": ""
+                        },
+                        "children": [],
+                        "field": "text"
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "button",
+                    "attrs": {
+                      "type": "submit",
+                      "class": "primary"
+                    },
+                    "children": [
+                      "Send message"
+                    ]
+                  }
+                ],
+                "action": {
+                  "verb": "send",
+                  "args": {}
+                }
+              },
+              {
+                "rows": {
+                  "slot": "threadPanel"
+                },
+                "key": "$key",
+                "item": {
+                  "tag": "section",
+                  "attrs": {
+                    "class": "thread chat-thread",
+                    "aria-label": "Message thread"
+                  },
+                  "children": [
+                    {
+                      "tag": "div",
+                      "attrs": {
+                        "class": "chat-thread-header"
+                      },
+                      "children": [
+                        {
+                          "tag": "h3",
+                          "attrs": {},
+                          "children": [
+                            "Thread"
+                          ]
+                        },
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "button",
+                            "class": "text-button"
+                          },
+                          "children": [
+                            " Close thread "
+                          ],
+                          "action": {
+                            "verb": "toggleReply",
+                            "args": {
+                              "row": {
+                                "slot": "$key"
+                              }
+                            },
+                            "local": true
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "tag": "p",
+                      "attrs": {
+                        "class": "chat-thread-preview"
+                      },
+                      "children": [
+                        {
+                          "slot": "threadPreview"
+                        }
+                      ]
+                    },
+                    {
+                      "rows": {
+                        "slot": "replies"
+                      },
+                      "key": "$key",
+                      "item": {
+                        "tag": "article",
+                        "attrs": {
+                          "class": "chat-message-row chat-reply",
+                          "data-message": {
+                            "slot": "$key"
+                          }
+                        },
+                        "children": [
+                          {
+                            "tag": "span",
+                            "attrs": {
+                              "class": "chat-author-badge",
+                              "aria-hidden": "true",
+                              "data-own-message": {
+                                "slot": "ownMessage"
+                              }
+                            },
+                            "children": [
+                              {
+                                "slot": "shortAuthor"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "div",
+                            "attrs": {},
+                            "children": [
+                              {
+                                "tag": "span",
+                                "attrs": {
+                                  "class": "author"
+                                },
+                                "children": [
+                                  {
+                                    "slot": "author"
+                                  }
+                                ]
+                              },
+                              {
+                                "tag": "p",
+                                "attrs": {
+                                  "class": "message-text"
+                                },
+                                "children": [
+                                  {
+                                    "slot": "text"
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "tag": "form",
+                      "attrs": {
+                        "class": "form chat-thread-composer"
+                      },
+                      "children": [
+                        {
+                          "tag": "label",
+                          "attrs": {
+                            "class": "field"
+                          },
+                          "children": [
+                            " Your reply",
+                            {
+                              "tag": "textarea",
+                              "attrs": {
+                                "name": "text",
+                                "data-enter-submit": "",
+                                "data-draft-key": {
+                                  "slot": "$key"
+                                }
+                              },
+                              "children": [],
+                              "field": "text"
+                            }
+                          ]
+                        },
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "submit",
+                            "class": "primary"
+                          },
+                          "children": [
+                            "Send reply"
+                          ]
+                        }
+                      ],
+                      "action": {
+                        "verb": "reply",
+                        "args": {
+                          "rootId": {
+                            "slot": "$key"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

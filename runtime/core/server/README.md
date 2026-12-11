@@ -81,6 +81,18 @@ python3 -B runtime/core/server/tests/observer_session.py
 The [browser test](../../row-client/README.md) drives all four workloads from
 three independent browser sessions.
 
+## Lunch Poll timezone
+
+Before the first dated observation or V5 ballot carry, configure the stopped
+database with `commonfabric-row-server --lunch-timezone DATABASE IANA_ZONE`. For
+example, `America/Los_Angeles` changes day at Pacific midnight through
+daylight-saving transitions. Each database has its own declaration. Once a
+calendar is in use, changing the zone is refused so dated ballots keep their
+meaning. The recovery journal preserves the zone through a restore and records
+the day assigned at each first admission. Existing polls without a declaration
+keep UTC. The server uses the IANA data bundled by Jiff.
+[Jiff timezone database documentation](https://docs.rs/jiff/latest/jiff/tz/struct.TimeZoneDatabase.html)
+
 ## View subscriptions
 
 A browser opens `GET /api/subscribe?workload=lunch_poll` for the poll. For a
@@ -111,7 +123,71 @@ Poll these include the tally and ranking. Each actor separately evaluates their
 own marks. The engine binds the prepared snapshot to one plan and role. Home,
 personal chat instances, and plans with restricted row reads follow the
 per-actor read path. A changed commit drops the old shared read. A replay or
-no-op retains it. Reopening the store clears all prepared reads.
+no-op retains it. A writer subscription holds the prepared view while it is
+connected. After the last consumer leaves, the host packs the snapshot and
+shared fields for up to 30 seconds. The parked cache has an 8 MiB per-space
+budget and evicts the least recently read view first. Expiry runs on idle hosts.
+The private operator metrics report consumers, active and parked views, charged
+bytes and the budget. Reopening the store clears prepared reads.
+
+## Typed Lunch Poll ballots
+
+Lunch Poll stores a newly written ballot in the relation named by its field
+lock. Retained plans use `votes`, with `issuer`, `optionId`, and `color` as
+canonical BLOB columns. The active `periodVotes` layout adds signed SQLite
+integer columns for the poll’s civil day and round. A ballot key is present in
+exactly one backing layout. A transaction writing a compatible legacy ballot
+deletes its JSON row and writes the typed row. SQLite checks both layouts for
+duplicate keys. Unchanged legacy ballots remain readable in the same partition.
+The row binding serves handler lookups, view scans, demand images, and batch
+before-images from either layout. The read-only `row_values` projection is
+available to store inspection tools.
+
+A first typed write sets database format 2 in its transaction. The server and
+backup tooling accept formats 1 through 3. Older binaries refuse formats above
+their supported version. A schema upgrade that rewrites ballot fields can first
+move the affected relation to the JSON migration representation in the upgrade
+transaction.
+
+| Ballot rows | Retained JSON | Retained typed | Period JSON | Period typed |
+| ----------- | ------------: | -------------: | ----------: | -----------: |
+| 100         |            15 |             12 |          17 |           12 |
+| 1,000       |            70 |             35 |          82 |           38 |
+| 10,000      |           616 |            273 |         738 |          304 |
+
+These are compacted database sizes in 4 KiB pages. Both typed scans decoded zero
+JSON rows. The loopback [mixed-layout test](tests/typed_votes.py) exercises
+old-format reopen, rollback between old and new storage, old-value logging, and
+backup and restore.
+
+Other relations still use JSON. Plan-derived layouts, independent
+visibility-class indexes and numeric key encoding, and production durability and
+page-read targets remain open.
+
+## Field-locked FabriChat reactions
+
+The writer derives the reaction table and its text columns from the checked
+relation ID and active storage names in the installed field lock. This layout
+requires a public read policy within the admitted room and issuer-checked
+writes. The first typed reaction sets database format 3 in the same SQLite
+transaction. The reaction key has one canonical representation. A rewritten row
+can move from legacy JSON to typed columns, while untouched legacy rows remain
+readable. An executable upgrade that changes an installed physical reaction
+layout requires a checked migration.
+
+The thread endpoint applies the ordinary room admission and selects reaction
+rows for the returned message IDs. The typed index starts with the public
+visibility class, then the admitted room scope and the indexed message
+reference. The legacy arm still uses its scoped JSON key index. No protected
+visibility classes are assigned by this layout. The measured typed statement
+takes 24 SQLite VM steps, with no fullscan steps and one decoded row, at both
+100 and 10,000 unrelated reactions.
+
+The [mixed reaction test](tests/typed_reactions.py) exercises an authorized
+thread across both layouts, an injected write failure, competing writer refusal,
+and restoring the mixed state while keeping a room revocation in force. Layout
+derivation for arbitrary installed relations and qualified page-read and sync
+targets remain open.
 
 ## Loading a cold row image
 

@@ -10,12 +10,19 @@ pub(crate) fn summary(path: &Path) -> Result<Value, Box<dyn std::error::Error>> 
     commonfabric_core_store::search::register(&db)?;
     let snapshot = db.transaction()?;
     let version: i64 = snapshot.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let projected: bool = snapshot.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='row_values')",
+        [],
+        |row| row.get(0),
+    )?;
+    let rows = if projected { "row_values" } else { "rows" };
     let instances = {
-        let mut query = snapshot.prepare(
+        let mut query = snapshot.prepare(&format!(
             "SELECT workload,scope,plan_hash,revision,
-                    (SELECT count(*) FROM rows WHERE rows.workload=spaces.workload AND rows.scope=spaces.scope)
+                    (SELECT count(*) FROM {rows} AS stored
+                     WHERE stored.workload=spaces.workload AND stored.scope=spaces.scope)
              FROM spaces ORDER BY workload,scope",
-        )?;
+        ))?;
         query
             .query_map([], |row| {
                 Ok(json!({

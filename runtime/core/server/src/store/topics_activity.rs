@@ -14,8 +14,15 @@ pub(super) const TOPICS_V3: &str =
 pub(super) const TOPICS_V4: &str =
     "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b";
 
+pub(super) const TOPICS_V5: &str =
+    "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136";
+
+pub(super) fn is_edit(program: &Program, event: &str) -> bool {
+    program.digest == TOPICS_V5 && matches!(event, "renameTopic" | "editTopicBody")
+}
+
 pub(super) fn supported(program: &Program) -> bool {
-    matches!(program.digest.as_str(), TOPICS_V3 | TOPICS_V4)
+    matches!(program.digest.as_str(), TOPICS_V3 | TOPICS_V4 | TOPICS_V5)
         && super::topics_search::supported(program)
 }
 
@@ -43,9 +50,9 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
          CREATE TABLE IF NOT EXISTS row_topic_activity_init(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
          CREATE TABLE IF NOT EXISTS row_topic_activity(
            row_key TEXT PRIMARY KEY, number INTEGER NOT NULL,
-           filed_at INTEGER NOT NULL DEFAULT 0, comment_at INTEGER NOT NULL DEFAULT 0,
+           filed_at INTEGER NOT NULL DEFAULT 0, local_activity_at INTEGER NOT NULL DEFAULT 0,
            archive_at INTEGER NOT NULL DEFAULT 0, comment_count INTEGER NOT NULL DEFAULT 0,
-           activity INTEGER GENERATED ALWAYS AS(max(filed_at,comment_at,archive_at)) STORED
+           activity INTEGER GENERATED ALWAYS AS(max(filed_at,local_activity_at,archive_at)) STORED
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS row_topic_activity_order ON row_topic_activity(activity DESC,number DESC);
          CREATE TABLE IF NOT EXISTS row_topic_comment_order(
@@ -57,6 +64,15 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
          ) STRICT, WITHOUT ROWID;
          ",
     )?;
+    let former_clock = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('row_topic_activity') WHERE name='comment_at')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if former_clock {
+        tx.execute_batch(
+            "ALTER TABLE row_topic_activity RENAME COLUMN comment_at TO local_activity_at",
+        )?;
+    }
     let revision_column = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('row_topic_activity') WHERE name='comment_revision')",
         [], |row| row.get::<_, bool>(0),
@@ -114,7 +130,7 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
            GROUP BY ordered.topic_key
          )
          UPDATE row_topic_activity AS activity SET
-           comment_at=max(comments.stamp,coalesce(changed.stamp,0)), comment_count=comments.visible
+           local_activity_at=max(comments.stamp,coalesce(changed.stamp,0)), comment_count=comments.visible
          FROM comments LEFT JOIN changed USING(topic_key) WHERE activity.row_key=comments.topic_key;
          INSERT INTO row_topic_activity_init VALUES (1);",
         archive_time = archive_time("a"),
@@ -122,7 +138,12 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(tx: &Transaction<'_>, patches: &Value, time: Option<i64>) -> Result<()> {
+pub(super) fn apply(
+    tx: &Transaction<'_>,
+    patches: &Value,
+    time: Option<i64>,
+    editing: bool,
+) -> Result<()> {
     let malformed = || Failure::new(500, "Invalid Topics activity patch");
     for patch in patches.as_array().ok_or_else(malformed)? {
         let key = patch["key"].as_str().ok_or_else(malformed)?;
@@ -130,11 +151,22 @@ pub(super) fn apply(tx: &Transaction<'_>, patches: &Value, time: Option<i64>) ->
         match patch["table"].as_str() {
             Some("topics") => {
                 let number = body["number"].as_i64().ok_or_else(malformed)?;
-                let filed_at = time.ok_or_else(malformed)?;
-                tx.execute(
-                    "INSERT INTO row_topic_activity(row_key,number,filed_at) VALUES (?1,?2,?3)",
-                    params![key, number, filed_at],
-                )?;
+                let stamp = time.ok_or_else(malformed)?;
+                if editing {
+                    if tx.execute(
+                        "UPDATE row_topic_activity SET local_activity_at=max(local_activity_at,?3),
+                         comment_revision=comment_revision+1 WHERE row_key=?1 AND number=?2",
+                        params![key, number, stamp],
+                    )? != 1
+                    {
+                        return Err(malformed());
+                    }
+                } else {
+                    tx.execute(
+                        "INSERT INTO row_topic_activity(row_key,number,filed_at) VALUES (?1,?2,?3)",
+                        params![key, number, stamp],
+                    )?;
+                }
             }
             Some("comments") => {
                 let topic = body["topicId"].as_str().ok_or_else(malformed)?;
@@ -148,7 +180,7 @@ pub(super) fn apply(tx: &Transaction<'_>, patches: &Value, time: Option<i64>) ->
                 )?;
                 if tx.execute(
                     "UPDATE row_topic_activity SET comment_count=comment_count+1, comment_revision=comment_revision+1,
-                        comment_at=max(comment_at,?2) WHERE row_key=?1",
+                        local_activity_at=max(local_activity_at,?2) WHERE row_key=?1",
                     params![topic, posted],
                 )? != 1
                 {
@@ -176,7 +208,7 @@ pub(super) fn apply(tx: &Transaction<'_>, patches: &Value, time: Option<i64>) ->
                 }
                 if tx.execute(
                     "UPDATE row_topic_activity SET comment_count=comment_count-?3,
-                      comment_at=max(comment_at,?2), comment_revision=comment_revision+1
+                      local_activity_at=max(local_activity_at,?2), comment_revision=comment_revision+1
                      WHERE row_key=?1",
                     params![topic, changed, retracted],
                 )? != 1
@@ -316,6 +348,6 @@ pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) 
         comments.push(projected);
     }
     metadata["comments"] = json!(comments);
-    metadata["canManageComments"] = json!(program.digest == TOPICS_V4);
+    metadata["canManageComments"] = json!(matches!(program.digest.as_str(), TOPICS_V4 | TOPICS_V5));
     Ok(metadata)
 }

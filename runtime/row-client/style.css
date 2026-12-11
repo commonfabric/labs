@@ -250,6 +250,49 @@ textarea {
   padding: 0;
   list-style: none;
 }
+.poll-shell .poll-intro {
+  background: white;
+}
+.poll-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.poll-period {
+  color: var(--muted);
+  font-weight: 650;
+}
+.poll-period:empty {
+  display: none;
+}
+.poll-host-badge {
+  padding: .2rem .55rem;
+  border-radius: 999px;
+  color: #355631;
+  background: #edf2e5;
+  font-size: .75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.poll-shell .ranking {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: .75rem;
+}
+.poll-shell .option {
+  display: grid;
+  align-content: start;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .65rem;
+  border: 1px solid var(--line);
+  border-radius: .65rem;
+  padding: .85rem;
+  background: white;
+}
+.poll-shell .option > .votes {
+  grid-column: 1 / -1;
+}
 .poll-intro h2,
 .poll-leader h3,
 .poll-intro p,
@@ -328,6 +371,23 @@ textarea {
 }
 .home-columns {
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+}
+.home-tabs {
+  display: flex;
+  gap: .75rem;
+  border-bottom: 1px solid var(--line);
+}
+.home-tabs a {
+  padding: .5rem .75rem;
+  text-decoration: none;
+}
+.home-tabs a[aria-current="page"] {
+  border-bottom: 2px solid var(--forest);
+  font-weight: 650;
+}
+#content[data-home-tab="profile"] .home-spaces,
+#content[data-home-tab="spaces"] .home-profiles {
+  display: none;
 }
 .topics {
   grid-template-columns: minmax(13rem, 1fr) minmax(0, 1.6fr);
@@ -724,6 +784,24 @@ textarea {
   font-size: .85rem;
 }
 
+.chat-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+  align-items: center;
+  margin-block: .2rem;
+}
+
+.chat-reactions button {
+  padding: .15rem .45rem;
+  font-size: .85rem;
+}
+
+.chat-reaction[aria-pressed="true"] {
+  background: #e2ebce;
+  border-color: #a4ae93;
+}
+
 .chat-composer .field,
 .chat-thread-composer .field {
   width: 100%;
@@ -765,4 +843,24 @@ textarea {
 .topic-back {
   display: inline-block;
   margin-block-end: .75rem;
+}
+
+.chat-files > ul {
+  padding-inline-start: 1rem;
+}
+.chat-files img {
+  display: block;
+  max-width: min(100%, 20rem);
+  max-height: 15rem;
+  object-fit: contain;
+}
+.chat-files form:not([hidden]) {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+.chat-files label > input {
+  display: block;
+  max-width: 100%;
 }

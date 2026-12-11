@@ -292,10 +292,17 @@ mod tests {
     use uuid::Uuid;
 
     fn program(limit: Option<u32>, layout: bool) -> Program {
-        let mut plan: Value = serde_json::from_str(crate::FABRICHAT_PLAN).unwrap();
-        if let Some(limit) = limit {
+        let plan: Value = if let Some(limit) = limit {
+            let archived: Value = serde_json::from_str(include_str!(
+                "../../../../../row-patterns/playable/history/fabrichat-v3.json"
+            ))
+            .unwrap();
+            let mut plan = archived["plan"].clone();
             plan["view"]["messages"]["limit"] = json!(limit);
-        }
+            plan
+        } else {
+            serde_json::from_str(crate::FABRICHAT_PLAN).unwrap()
+        };
         let program = Program::load(plan, false, false).unwrap();
         if layout {
             program
@@ -331,6 +338,40 @@ mod tests {
                 .with_collection_layouts(crate::FABRICHAT_COLLECTIONS)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn an_edit_can_keep_but_cannot_change_the_indexed_position() {
+        let edited: Value = serde_json::from_str(crate::FABRICHAT_PLAN).unwrap();
+        let verified = CompiledPlan::compile(edited.clone()).unwrap();
+        assert!(
+            verified
+                .append_collection_window("messages", "sequence", "replyTo")
+                .is_some()
+        );
+        for (field, replacement) in [
+            ("sequence", json!(1)),
+            (
+                "replyTo",
+                json!({"$":"get","table":"messages",
+                "key":{"$":"arg","name":"different"},"field":"replyTo"}),
+            ),
+        ] {
+            let mut changed = edited.clone();
+            let put = changed["events"]["editMessage"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|step| step["op"] == "put" && step["table"] == "messages")
+                .unwrap();
+            put["fields"][field] = replacement;
+            let candidate = CompiledPlan::compile(changed).unwrap();
+            assert!(
+                candidate
+                    .append_collection_window("messages", "sequence", "replyTo")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

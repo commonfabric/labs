@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Transaction, params};
 use serde_json::Value;
 
 use crate::{Failure, Result};
@@ -51,14 +51,8 @@ impl BatchLog {
         else {
             return Ok(());
         };
-        let prior: Option<String> = tx
-            .query_row(
-                "SELECT body FROM rows WHERE workload=? AND scope=? AND relation=? AND row_key=?",
-                params![name, scope, table, key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        entry.insert(prior.map(|body| serde_json::from_str(&body)).transpose()?);
+        let prior = super::row_storage::seek(tx, name, scope, table, key)?;
+        entry.insert(prior.map(Value::Object));
         Ok(())
     }
 

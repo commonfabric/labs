@@ -244,6 +244,38 @@ answers differently.
   nearest. M4.1's harness runs for every nearest view of the search plan,
   with its parks and wakes (T-VIEW-1).
 
+The installed row server accepts a bounded direct nearest projection,
+`nearest(relation, row => toVector([...]), toVector([...]), options).slice(0, limit)`.
+Each coordinate is a declared Integer field, the target is a fixed numeric
+literal vector, and the compiled plan has one nearest output. The verifier
+accepts public and issuer-only relations. A public query selects its admitted
+space and public class. An issuer-only query selects the current authenticated
+actor's namespace and ranks only that partition. Issuer view and receipt
+revisions advance on changes to that actor's source rows. A mutation writes
+the derived vector, class revision, visible revision, row, and receipt in the
+same SQLite transaction. Deletion zeros the index entry before removal.
+A change to a retained neighbor's other fields reaches the viewer through a
+fresh row projection even when distances are reused. One bounded in-process
+window caches neighbor keys and distances against the exact index namespace
+and class revision.
+
+The reproducible disk-backed probe runs
+`cargo test --locked -p commonfabric-row-server measure_nearest_store_path -- --ignored --nocapture`
+from `runtime/core`. On the local macOS debug build, 10,000 visible plus 10,000
+hidden vectors took 7.5 ms on first read after reopening the store and 80 µs on
+mean warm read over 20 repeats. With 100,000 of each, the figures were 71 ms
+and 91 µs. Both measurements used a one-coordinate vector, a two-result window,
+one cold authorized range scan, zero warm vector scans, and zero whole-relation
+loads. The measured interval covers the ordinary Store read path and excludes
+HTTP latency, startup, seeding, and any guarantee about OS page-cache residency.
+It compares the two results against fresh engine recomputation.
+
+`runtime/core/server/tests/nearest.py` installs authored source and checks the
+HTTP view, issuer isolation with a hidden exact match, replacement, deletion,
+reopening, and restoration. Source text and embedding-derived vectors, general
+protected contribution classes, dynamic targets, cursor paging, loaded-image
+search, index migrations, and the matched launch floors remain open.
+
 ### M4.11 Kept collections
 
 - [ ] **Goal.** A collection typed `Kept<T>` is a kept derived relation:

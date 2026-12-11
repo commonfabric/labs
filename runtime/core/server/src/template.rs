@@ -80,6 +80,16 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "opened",
             "replies",
             "threadPreview",
+            "canEdit",
+            "edited",
+            "editing",
+            "reactionOpen",
+            "reactions",
+            "messageId",
+            "emoji",
+            "own",
+            "label",
+            "display",
         ],
         ("topics", false) => &[
             "searching",
@@ -111,6 +121,7 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "cardMeta",
             "heading",
             "byline",
+            "canEdit",
             "hasDiscussion",
             "canComment",
             "comments",
@@ -142,9 +153,12 @@ fn local_action(
     args: &Map<String, Value>,
 ) -> bool {
     match (presentation, tag, verb) {
-        (Some("fabrichat"), "button", "toggleReply") | (Some("topics"), "button", "openTopic") => {
-            args.len() == 1 && args.contains_key("row")
-        }
+        (
+            Some("fabrichat"),
+            "button",
+            "toggleReply" | "toggleReactionPicker" | "toggleMessageEditor",
+        )
+        | (Some("topics"), "button", "openTopic") => args.len() == 1 && args.contains_key("row"),
         (Some("topics"), "form", "searchTopics") => only(args, &["query"]),
         (Some("topics"), "button", "clearTopicSearch" | "showMoreCards" | "showFewerCards") => {
             args.is_empty()

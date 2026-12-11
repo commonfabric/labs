@@ -32,6 +32,8 @@ let instance;
 let predictions = 0;
 let actor;
 let replyRoot;
+let reactionRoot;
+let chatEditor;
 let selectedTopic;
 let topicBoardScroll = 0;
 let worker;
@@ -750,6 +752,19 @@ function invokePresentationAction(verb, args) {
     typeof args.row === "string"
   ) {
     templateHost.action(verb, args);
+  } else if (
+    workload === "fabrichat" && verb === "toggleReactionPicker" &&
+    typeof args.row === "string" && actor?.role === "writer"
+  ) {
+    reactionRoot = reactionRoot === args.row ? undefined : args.row;
+    render();
+  } else if (
+    workload === "fabrichat" && verb === "toggleMessageEditor" &&
+    typeof args.row === "string" && actor?.role === "writer"
+  ) {
+    if (chatEditor) mounted?.discardDraft?.("edit-" + chatEditor);
+    chatEditor = chatEditor === args.row ? undefined : args.row;
+    render();
   } else if (workload === "topics") {
     if (verb === "searchTopics" && typeof args.query === "string") {
       searchTopics(args.query);
@@ -791,6 +806,22 @@ function linkCanonicalDestinations() {
   }
 }
 
+const pollDateLabel = new Intl.DateTimeFormat("en-US", {
+  dateStyle: "full",
+  timeZone: "UTC",
+});
+
+function showPollPeriod(period) {
+  const label = content.querySelector("[data-poll-period]");
+  if (!label || !period) return;
+  // The server supplies a calendar date. UTC here formats that date without
+  // shifting it into the browser's device timezone.
+  const date = new Date(period.date + "T00:00:00Z");
+  if (!Number.isFinite(date.valueOf())) return;
+  const text = pollDateLabel.format(date) + " · " + period.timezone;
+  if (label.textContent !== text) label.textContent = text;
+}
+
 function render() {
   const state = record(workload, instance);
   if (!state.view) return;
@@ -809,6 +840,8 @@ function render() {
     state.fresh,
     room,
     replyRoot,
+    reactionRoot,
+    chatEditor,
     selectedTopic,
     view !== state.view,
   ];
@@ -825,6 +858,8 @@ function render() {
     search: state.search,
     topicDetail: state.topicDetail,
     replyRoot,
+    reactionRoot,
+    editor: chatEditor,
     selectedTopic,
   };
   const focused = document.activeElement;
@@ -839,7 +874,33 @@ function render() {
       (verb, args, reset) =>
         mutate(verb, args, undefined, () => {
           reset?.();
-          if (workload === "topics" && verb === "file") clearTopicSearch();
+          if (
+            workload === "fabrichat" && verb === "setReaction" &&
+            reactionRoot === args.messageId
+          ) {
+            reactionRoot = undefined;
+            render();
+          }
+          if (
+            workload === "fabrichat" && verb === "editMessage" &&
+            chatEditor === args.messageId
+          ) {
+            chatEditor = undefined;
+            render();
+          }
+          if (workload === "topics") {
+            if (verb === "file") clearTopicSearch();
+            else if (
+              [
+                "addComment",
+                "editComment",
+                "retractComment",
+                "renameTopic",
+                "editTopicBody",
+              ].includes(verb) &&
+              args.topicId === selectedTopic
+            ) void openTopic(selectedTopic, false);
+          }
         }),
       (message) => showNotice(message, true),
       installed.presentation ? invokePresentationAction : undefined,
@@ -850,6 +911,12 @@ function render() {
         : view,
       canWrite: context.canWrite,
       saving,
+    });
+    installed.chatFiles?.(content, view, {
+      instance,
+      actor: actor?.id,
+      canWrite: state.fresh && context.canWrite,
+      fresh: state.fresh,
     });
     linkCanonicalDestinations();
     content.dataset.template = Array.isArray(installed.descriptor.template)
@@ -868,6 +935,8 @@ function render() {
     );
     content.dataset.template = "built-in";
   } else mounted.update(legacyTemplates.models[workload](view, context));
+  if (workload === "lunch_poll") showPollPeriod(state.view.period);
+  if (workload === "home") showHomeTab(location.hash.split("?", 2)[1]);
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
   }
@@ -906,6 +975,17 @@ async function openInstalled(generation) {
     content.replaceChildren(text, refresh);
   } catch (error) {
     if (generation === routeGeneration) showNotice(error.message, true);
+  }
+}
+
+function showHomeTab(query) {
+  const tab = new URLSearchParams(query).get("tab") === "profile"
+    ? "profile"
+    : "spaces";
+  content.dataset.homeTab = tab;
+  for (const link of content.querySelectorAll("[data-home-tab]")) {
+    if (link.dataset.homeTab === tab) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   }
 }
 
@@ -958,6 +1038,10 @@ function changeRoute() {
     ? "lunch_poll"
     : startupPatterns.values().next().value;
   const next = validPatternId(requested) ? requested : preferred;
+  if (next === "home") {
+    showHomeTab(search);
+    if (workload === "home" && record("home").fresh) return;
+  } else delete content.dataset.homeTab;
   if (next === "topics" && workload === "topics" && record("topics").fresh) {
     const topic = linkedTopic();
     if (topic !== selectedTopic) {
@@ -1002,6 +1086,8 @@ function changeRoute() {
     ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
     : undefined;
   replyRoot = undefined;
+  reactionRoot = undefined;
+  chatEditor = undefined;
   closeTopicSearch();
   subscription?.events?.close();
   subscription = undefined;
@@ -1053,6 +1139,7 @@ async function prepareRenderer(name, descriptor, current) {
     if (installed?.key === rendererKey) return;
     const wrapper = display.template?.[0];
     let presentation;
+    let chatFiles;
     if (wrapper?.presentation) {
       if (
         wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
@@ -1060,9 +1147,12 @@ async function prepareRenderer(name, descriptor, current) {
         throw new Error("This presentation adapter is unavailable.");
       }
       // deno-lint-ignore cf-imports/no-inline-module-import -- Only authoring adapters that need host projections load them.
-      const { authoredModels } = await import("./src/render/presentation.js");
+      const { authoredModels, renderChatFiles } = await import(
+        "./src/render/presentation.js"
+      );
       if (!current()) return;
       presentation = authoredModels[name];
+      if (name === "fabrichat") chatFiles = renderChatFiles;
     }
     installed = {
       descriptor: presentation
@@ -1071,6 +1161,7 @@ async function prepareRenderer(name, descriptor, current) {
       mount: mountInstalled,
       key: rendererKey,
       presentation,
+      chatFiles,
     };
     clearTemplate();
   } else if (!legacyTemplates) {
@@ -1123,6 +1214,8 @@ async function boot(name, room, generation) {
       clearTemplate();
       selectedTopic = undefined;
       replyRoot = undefined;
+      reactionRoot = undefined;
+      chatEditor = undefined;
     }
     actor = initial.actor;
     if (name === "topics") selectedTopic = linkedTopic();

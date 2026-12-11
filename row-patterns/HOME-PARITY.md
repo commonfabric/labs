@@ -41,6 +41,23 @@ still requires a host to allocate or adopt real space DIDs, establish grants,
 and maintain the production catalog and profile links. The local rename has no
 authority to change those resources.
 
+## Spaces and Profile screens
+
+The original [Home](../patterns/system/home/home.tsx) opens on Spaces and puts
+its profile picker in a separate Profile tab. The compiled Home mirrors those
+two screens with workspace-local links. A fresh Profile route shows one
+first-profile form. After creating the local profile, the screen shows a
+separate add form below the selectable profiles. The active Profile URL and
+durable selection survive reload. Switching panels preserves the current editor
+draft in that tab. Existing room and profile rows keep their executable format.
+An installed v4 display can be upgraded to this presentation without rewriting
+stored rows.
+
+The original Spaces screen opens pieces and real space DIDs. The compiled Spaces
+screen presents General and actor-owned chat instances. Favorites, Self, agents,
+social spaces, and production profile provisioning still depend on the original
+host.
+
 ## Selecting a second local profile
 
 The original profile picker appends a separately provisioned profile and can

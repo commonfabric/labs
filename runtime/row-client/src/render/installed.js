@@ -203,6 +203,9 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
     resetLocalForm(verb) {
       localForms.get(verb)?.();
     },
+    discardDraft(key) {
+      drafts.delete(key);
+    },
     dispose() {
       mounted?.dispose();
       visible.remove();

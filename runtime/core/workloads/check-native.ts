@@ -47,6 +47,8 @@ async function open(
         new TextEncoder().encode(
           JSON.stringify({
             plan,
+            // The shared meaning cases exercise one voting day.
+            time: Date.UTC(2026, 11, 10, 12),
             snapshot: Object.fromEntries(
               [...snapshot].map((
                 [name, rows],

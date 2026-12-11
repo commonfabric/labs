@@ -120,6 +120,7 @@ impl Store {
             ));
         }
         collection_layout::install_in(&tx, name, &program.layouts)?;
+        super::locked_text::install_program(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         open_space(&tx, name, "", &program)?;
         tx.execute(

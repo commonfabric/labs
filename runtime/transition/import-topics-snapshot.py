@@ -83,6 +83,7 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
         activity_plans = {
             "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
             "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b",
+            "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136",
         }
         if digest != baseline and digest not in activity_plans:
             raise ValueError("The startup catalog does not contain a supported public Topics layout")

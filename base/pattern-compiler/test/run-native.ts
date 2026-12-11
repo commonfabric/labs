@@ -48,9 +48,17 @@ type Snapshot = Record<string, Record<string, Row>>;
 type Effect = { table: string; key: string; row: Row | null };
 type Pattern = (
   state: Record<string, unknown>,
-  context: { viewer: string },
+  context: { viewer: string; utcDay: number },
 ) => Record<string, unknown>;
-type Play = readonly [actor: string, verb: string, args: Event, id?: string];
+const MILLIS_PER_DAY = 86_400_000;
+const FIRST_DAY = Date.UTC(2026, 11, 10);
+type Play = readonly [
+  actor: string,
+  verb: string,
+  args: Event,
+  id?: string,
+  dayOffset?: number,
+];
 type Fixture = {
   source: URL;
   tables: Record<
@@ -58,6 +66,7 @@ type Fixture = {
     "public" | "public-statement" | "self" | "own-statement"
   >;
   events: readonly Play[];
+  rollover?: boolean;
 };
 type Request = {
   op: "initialize" | "event" | "read";
@@ -205,11 +214,18 @@ async function plain(fixture: Fixture) {
   return {
     event(actor: string, verb: string, args: Event, id: string, time: number) {
       const stage = structuredClone(committed);
-      const bound = pattern(state(stage, actor), { viewer: actor })[verb];
+      const bound = pattern(state(stage, actor), {
+        viewer: actor,
+        utcDay: Math.floor(time / MILLIS_PER_DAY),
+      })[verb];
       assert(typeof bound === "function");
       requestId = id;
       try {
-        bound(args, { issuer: actor, time });
+        bound(args, {
+          issuer: actor,
+          time,
+          utcDay: Math.floor(time / MILLIS_PER_DAY),
+        });
         committed = stage;
         return true;
       } catch (error) {
@@ -219,9 +235,14 @@ async function plain(fixture: Fixture) {
         requestId = undefined;
       }
     },
-    view(actor: string) {
+    view(actor: string, time: number) {
       return Object.fromEntries(
-        Object.entries(pattern(state(committed, actor), { viewer: actor }))
+        Object.entries(
+          pattern(state(committed, actor), {
+            viewer: actor,
+            utcDay: Math.floor(time / MILLIS_PER_DAY),
+          }),
+        )
           .filter(([, part]) => typeof part !== "function"),
       );
     },
@@ -301,10 +322,11 @@ async function check(fixture: Fixture) {
   assert(initialized.ok, JSON.stringify(initialized));
   assertEquals(engineRows(snapshot), reference.rows());
   for (
-    const [index, [actor, verb, args, givenId]] of fixture.events.entries()
+    const [index, [actor, verb, args, givenId, dayOffset = 0]] of fixture.events
+      .entries()
   ) {
     const id = givenId ?? `request-${index}`;
-    const time = Date.UTC(2026, 11, 10) + index;
+    const time = FIRST_DAY + dayOffset * MILLIS_PER_DAY + index;
     const expected = reference.event(actor, verb, args, id, time);
     const reply = await native({
       op: "event",
@@ -325,15 +347,30 @@ async function check(fixture: Fixture) {
       const read = await native({
         op: "read",
         actor: { id: viewer, role: "writer" },
+        time,
       });
       assert(read.ok, JSON.stringify(read));
       assertEquals(
         read.view,
-        reference.view(viewer),
+        reference.view(viewer, time),
         `${fixture.source.pathname} ${viewer}`,
       );
       assertEquals(engineRows(read.snapshot), reference.rows(viewer));
     }
+  }
+  if (fixture.rollover) {
+    const time = FIRST_DAY + 2 * MILLIS_PER_DAY;
+    const before = structuredClone(snapshot);
+    const nextDay = await native({
+      op: "read",
+      actor: { id: "ada", role: "writer" },
+      time,
+    });
+    assert(nextDay.ok, JSON.stringify(nextDay));
+    assertEquals(nextDay.view, reference.view("ada", time));
+    assertEquals(nextDay.view.ownVotes, []);
+    assertEquals(nextDay.view.tallies, { red: [], green: [], yellow: [] });
+    assertEquals(snapshot, before);
   }
   console.log(
     `${
@@ -376,13 +413,51 @@ const fixtures: Fixture[] = [
   },
   {
     source: playback("fabrichat"),
-    tables: { messages: "public-statement" },
+    tables: {
+      messages: "public-statement",
+      reactions: "public-statement",
+      messageEdits: "public-statement",
+    },
     events: [
       ["ada", "send", { text: "  " }],
       ["ada", "send", { text: "  Open thread  " }, "open"],
       ["bea", "reply", { rootId: "missing", text: "Lost" }],
       ["bea", "reply", { rootId: firstMessage, text: "Welcome" }, "reply"],
       ["ada", "reply", { rootId: firstReply, text: "Nested" }],
+      ["ada", "setReaction", {
+        messageId: firstMessage,
+        emoji: "👍",
+        present: true,
+      }],
+      ["bea", "setReaction", {
+        messageId: firstMessage,
+        emoji: "👍",
+        present: false,
+      }],
+      ["bea", "setReaction", {
+        messageId: firstReply,
+        emoji: "🎉",
+        present: true,
+      }],
+      ["ada", "setReaction", {
+        messageId: firstMessage,
+        emoji: "👍",
+        present: false,
+      }],
+      ["bea", "setReaction", {
+        messageId: firstReply,
+        emoji: "text",
+        present: true,
+      }],
+      ["bea", "editMessage", {
+        messageId: firstMessage,
+        text: "Another author's message",
+      }],
+      ["ada", "editMessage", {
+        messageId: firstMessage,
+        text: "  Updated thread  ",
+      }],
+      ["bea", "editMessage", { messageId: firstReply, text: "Updated reply" }],
     ],
   },
   {
@@ -437,11 +512,14 @@ const fixtures: Fixture[] = [
   },
   {
     source: playback("lunch_poll"),
+    rollover: true,
     tables: {
       options: "public",
       roster: "public",
       hosts: "public",
       votes: "public-statement",
+      periodVotes: "public-statement",
+      periodRound: "public",
     },
     events: [
       ["ada", "cast", { optionId: "noodles", color: "red" }],
@@ -455,6 +533,11 @@ const fixtures: Fixture[] = [
       ["bea", "removeOption", { optionId: "noodles" }],
       ["ada", "removeOption", { optionId: "noodles" }],
       ["bea", "cast", { optionId: "noodles", color: "green" }],
+      ["bea", "resetVotes", {}],
+      ["ada", "resetVotes", {}],
+      ["ada", "cast", { optionId: "salad", color: "green" }],
+      ["ada", "cast", { optionId: "salad", color: "green" }, undefined, 1],
+      ["bea", "cast", { optionId: "salad", color: "yellow" }, undefined, 1],
     ],
   },
 ];

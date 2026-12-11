@@ -241,12 +241,19 @@ impl Window {
     /// Rebuild from committed rows when a permitted class changed.
     pub fn update(&mut self, db: &mut Connection, fuel: &mut Fuel) -> rusqlite::Result<bool> {
         let tx = db.transaction()?;
-        let revisions = revisions(&tx, &self.index, &self.allowed)?;
+        let changed = self.update_in(&tx, fuel)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Observe the exact snapshot already held by the caller.
+    pub fn update_in(&mut self, tx: &Transaction<'_>, fuel: &mut Fuel) -> rusqlite::Result<bool> {
+        let revisions = revisions(tx, &self.index, &self.allowed)?;
         if self.revision.as_ref() == Some(&revisions) {
             return Ok(false);
         }
         let rows = nearest(
-            &tx,
+            tx,
             &self.index,
             &self.allowed,
             &self.target,
@@ -254,7 +261,6 @@ impl Window {
             self.limit,
             fuel,
         )?;
-        tx.commit()?;
         let changed = std::mem::take(&mut self.discarded_output) || rows != self.rows;
         self.rows = rows;
         self.revision = Some(revisions);

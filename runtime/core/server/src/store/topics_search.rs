@@ -22,7 +22,10 @@ pub(super) fn supported(program: &Program) -> bool {
         && table["fields"]["body"] == "string"
         && matches!(
             program.digest.as_str(),
-            topics_activity::TOPICS_V2 | topics_activity::TOPICS_V3 | topics_activity::TOPICS_V4
+            topics_activity::TOPICS_V2
+                | topics_activity::TOPICS_V3
+                | topics_activity::TOPICS_V4
+                | topics_activity::TOPICS_V5
         )
 }
 
@@ -227,7 +230,18 @@ fn projection(document: Document<'_>, body: bool) -> Value {
     value
 }
 
-pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> Result<Value> {
+pub(super) fn is_archived(connection: &Connection, key: &str) -> Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM public_topic_archive WHERE row_key=?1)")?
+        .query_row([key], |row| row.get(0))?)
+}
+
+pub(super) fn detail(
+    connection: &Connection,
+    program: &Program,
+    key: &str,
+    actor: &crate::session_role::Session,
+) -> Result<Value> {
     if !supported(program) || installed_revision(connection, program)?.is_none() {
         return Err(Failure::new(404, "Unknown topic"));
     }
@@ -244,6 +258,10 @@ pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> R
         .optional()?;
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
+    } else if program.digest == topics_activity::TOPICS_V5 {
+        let own = row["issuer"].as_str() == Some(actor.id.as_str());
+        topic["authorship"] = json!(if own { "you" } else { "a local member" });
+        topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
     }
     if topics_activity::supported(program) {
         topic["discussion"] = topics_activity::discussion(connection, program, key)?;

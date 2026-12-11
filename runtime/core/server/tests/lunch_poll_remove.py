@@ -80,7 +80,7 @@ def check(binary):
             assert_projection()
             assert host.event("lunch_poll", "removeOption", removed, event_id=remove_id) == remove_receipt
             with sqlite3.connect(database) as conn:
-                sql = "SELECT body FROM rows WHERE workload='lunch_poll' AND relation='votes'"
+                sql = "SELECT body FROM row_values WHERE workload='lunch_poll' AND relation='votes'"
                 marks = [json.loads(body) for body, in conn.execute(sql)]
                 hidden = [row for row in marks if row["optionId"] == "noodles"]
                 assert {row["issuer"] for row in hidden} == {host.id, member.id}

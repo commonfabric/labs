@@ -3,7 +3,12 @@
 import ts from "typescript";
 import { dirname, fromFileUrl, join } from "@std/path";
 import type { TemplateNode } from "./template.ts";
-import { childImport, permitted, prototype } from "./authoring-modules.ts";
+import {
+  childImport,
+  permitted,
+  prototype,
+  search,
+} from "./authoring-modules.ts";
 import { type Collections, deriveAppendCollections } from "./collections.ts";
 import { type InputDescriptor, Lowering, type Plan, Refusal } from "./lower.ts";
 import {
@@ -73,6 +78,7 @@ export function compilePattern(
     module: ts.ModuleKind.ESNext,
     jsx: ts.JsxEmit.Preserve,
     types: [],
+    resolveJsonModule: true,
   };
   const host = ts.createCompilerHost(options);
   const sourcePath = ts.sys.resolvePath(path);
@@ -95,6 +101,22 @@ export function compilePattern(
           return undefined;
         }
         return { resolvedFileName: file, extension: ts.Extension.Tsx };
+      }
+      const origin = canonical(containingFile);
+      const language = dirname(search);
+      if (
+        origin === canonical(prototype) && name === "./search.ts" ||
+        origin === canonical(search) &&
+          ["./search-log.ts", "./tokenizer.ts"].includes(name) ||
+        origin === canonical(join(language, "tokenizer.ts")) &&
+          name === "./unicode-data.json"
+      ) {
+        return {
+          resolvedFileName: join(language, name),
+          extension: name.endsWith(".json")
+            ? ts.Extension.Json
+            : ts.Extension.Ts,
+        };
       }
       const target = permitted.get(name);
       return target &&

@@ -1,7 +1,8 @@
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const port = process.env.ROW_SMOKE_PORT || 17364;
+const port = process.env.ROW_SMOKE_PORT;
+assert.ok(port, "A disposable row server port is required");
 const url =
   new URL(process.env.ROW_SMOKE_PATH || "/", "http://127.0.0.1:" + port).href;
 const out = process.env.ROW_SMOKE_ARTIFACTS;
@@ -26,6 +27,9 @@ const matchesTally = (page, option, text) =>
 const scoped = (page) =>
   page.locator('#connection[data-transport="scoped"]').waitFor();
 const frames = (page) => page.evaluate(() => globalThis.scopedFrames);
+const currentFabriChat = process.env.ROW_ALLOW_LEGACY_FABRICHAT !== "1";
+const editedChatRoot = "Lunch moved to one";
+const editedChatReply = "I can make one.";
 const first = (page, title) =>
   page.waitForFunction(
     (title) => document.querySelector(".option h3")?.textContent === title,
@@ -187,15 +191,21 @@ async function verifyReader(browser) {
       ],
     );
     await open(page, "fabrichat");
-    await page.getByText("Lunch at twelve?", { exact: true }).waitFor();
+    const rootText = currentFabriChat ? editedChatRoot : "Lunch at twelve?";
+    const replyText = currentFabriChat
+      ? editedChatReply
+      : "Yes, see you there.";
+    await page.getByText(rootText, { exact: true }).waitFor();
     assert.equal(await btn(page, "Send message").count(), 0);
     await btn(page, "2 replies").click();
-    await page.getByText("Yes, see you there.", { exact: true }).waitFor();
+    await page.getByText(replyText, { exact: true }).waitFor();
     assert.equal(await btn(page, "Send reply").count(), 0);
     await open(page, "home");
     await page.getByRole("link", { name: "Open room" }).waitFor();
     assert.equal(await btn(page, "Save profile").count(), 0);
     assert.equal(await btn(page, "Create private room").count(), 0);
+    await homeTab(page, "Profile");
+    assert.equal(await btn(page, "Create profile").count(), 0);
     await open(page, "lunch_poll");
     await page.getByRole("heading", { name: "Ranked lunch options" }).waitFor();
     assert.equal(await btn(page, "Join").count(), 0);
@@ -205,6 +215,16 @@ async function verifyReader(browser) {
     );
   } finally {
     await context.close();
+  }
+}
+
+async function homeTab(page, name) {
+  const tab = page.locator(".home-tabs").getByRole("link", {
+    name,
+    exact: true,
+  });
+  if (process.env.ROW_ALLOW_LEGACY_HOME !== "1" || await tab.count()) {
+    await tab.click();
   }
 }
 
@@ -218,11 +238,12 @@ async function verifyOfflineRoleChange(browser) {
     page.setDefaultTimeout(8000);
     await page.goto(new URL("?plan=home&role=reader", url).href);
     await scoped(page);
+    await homeTab(page, "Profile");
     await page.getByLabel("Name", { exact: true }).fill("Offline fixture");
-    await btn(page, "Save profile").click();
+    await page.getByRole("button", { name: /^(Create|Save) profile$/ }).click();
     await page.getByRole("status").filter({ hasText: /^Saved$/ }).waitFor();
     await context.setOffline(true);
-    await page.getByRole("heading", { name: "Your profile" }).waitFor({
+    await page.getByRole("heading", { name: /Your profiles?/ }).waitFor({
       state: "hidden",
     });
     await context.clearCookies();
@@ -255,8 +276,8 @@ async function verifyOfflineRoleChange(browser) {
   try {
     const viewport = out ? { width: 1024, height: 768 } : undefined;
     const pages = await Promise.all(
-      Array.from({ length: 3 }, () => browser.newContext({ viewport })).map(
-        async (context) => (await context).newPage(),
+      ["America/Los_Angeles", "Asia/Tokyo", "UTC"].map(async (timezoneId) =>
+        (await browser.newContext({ viewport, timezoneId })).newPage()
       ),
     );
     const [a, b, c] = pages;
@@ -296,6 +317,22 @@ async function verifyOfflineRoleChange(browser) {
     }
     const observerReads = pages.map((page) => viewRequests.get(page).length);
     console.log("Three distinct browser actors");
+    const period = (await frames(a))[0].view.period;
+    if (period) {
+      const format = new Intl.DateTimeFormat("en-US", {
+        dateStyle: "full",
+        timeZone: "UTC",
+      });
+      const expected = format.format(new Date(period.date + "T00:00:00Z")) +
+        " · " + period.timezone;
+      for (const page of pages) {
+        assert.equal(
+          await page.locator("[data-poll-period]").innerText(),
+          expected,
+        );
+      }
+    }
+
     assert.equal(
       await a.getByRole("region", { name: "Top choice" }).count(),
       0,
@@ -630,6 +667,31 @@ async function verifyOfflineRoleChange(browser) {
           btn(page, "Like Noodle bowl").waitFor({ state: "detached" })
         ),
       );
+      await btn(a, "Like Soup").click();
+      await btn(c, "Neutral Curry").click();
+      await a.locator('#vote-green-soup[aria-pressed="true"]').waitFor();
+      await c.locator('#vote-yellow-curry[aria-pressed="true"]').waitFor();
+      assert.equal(
+        await a.getByText("Reset votes", { exact: true }).count(),
+        0,
+      );
+      const reset = b.getByText("Reset votes", { exact: true });
+      await reset.click();
+      await b.getByRole("button", { name: "Yes, reset" }).waitFor();
+      await reset.click();
+      await b.getByRole("button", { name: "Yes, reset" }).waitFor({
+        state: "hidden",
+      });
+      await a.locator('#vote-green-soup[aria-pressed="true"]').waitFor();
+      await reset.click();
+      await b.getByRole("button", { name: "Yes, reset" }).click();
+      await a.locator('#vote-green-soup[aria-pressed="false"]').waitFor();
+      await c.locator('#vote-yellow-curry[aria-pressed="false"]').waitFor();
+      await btn(a, "Like Soup").click();
+      await a.locator('#vote-green-soup[aria-pressed="true"]').waitFor();
+      console.log(
+        "Host reset cleared peer marks and the same color cast in the new round",
+      );
     }
     await Promise.all(pages.map((p) => open(p, "fabrichat")));
     await Promise.all(pages.map(scoped));
@@ -742,16 +804,164 @@ async function verifyOfflineRoleChange(browser) {
     console.log(
       "Remote update preserves the composing reply and one send clears its field",
     );
+    if (currentFabriChat) {
+      const chatRow = (page, text) =>
+        page.locator(".chat-message-row").filter({
+          has: page.getByText(text, { exact: true }),
+        });
+      const rootText = "Lunch at twelve?";
+      const react = (page, text) =>
+        chatRow(page, text).getByRole("button", {
+          name: "Add reaction",
+          exact: true,
+        });
+      const count = (page, text, label) =>
+        chatRow(page, text).getByText(label, { exact: true });
+      await react(a, rootText).click();
+      await chatRow(a, rootText).getByRole("button", {
+        name: "Add 👍 reaction",
+        exact: true,
+      }).click();
+      await count(b, rootText, "👍 1").click();
+      await Promise.all(
+        pages.map((page) => count(page, rootText, "👍 2").waitFor()),
+      );
+      assert.equal(
+        await count(a, rootText, "👍 2").getAttribute("aria-pressed"),
+        "true",
+      );
+      assert.equal(
+        await count(c, rootText, "👍 2").getAttribute("aria-pressed"),
+        "false",
+      );
+      await count(a, rootText, "👍 2").click();
+      await Promise.all(
+        pages.map((page) => count(page, rootText, "👍 1").waitFor()),
+      );
+      const responseText = "Yes, see you there.";
+      await react(c, responseText).click();
+      await chatRow(c, responseText).getByRole("button", {
+        name: "Add 🎉 reaction",
+        exact: true,
+      }).click();
+      await count(c, responseText, "🎉 1").waitFor();
+      await a.reload();
+      await count(a, rootText, "👍 1").waitFor();
+      assert.equal(
+        await count(a, rootText, "👍 1").getAttribute("aria-pressed"),
+        "false",
+      );
+      await chatRow(a, rootText).getByRole("button", { name: "2 replies" })
+        .click();
+      await count(a, responseText, "🎉 1").waitFor();
+      console.log(
+        "FabriChat grouped independent reactions, removed only the reacting actor's mark, and reopened the root and reply.",
+      );
+      const edit = (page, text) =>
+        chatRow(page, text).getByRole("button", {
+          name: "Edit message",
+          exact: true,
+        });
+      const editor = a.getByLabel("Edit message body");
+      assert.equal(await edit(b, rootText).count(), 0);
+      await edit(a, rootText).click();
+      assert.equal(await editor.inputValue(), rootText);
+      await editor.fill("Canceled edit");
+      await btn(a, "Cancel edit").click();
+      await editor.waitFor({ state: "detached" });
+      assert.equal(
+        await c.getByText("Canceled edit", { exact: true }).count(),
+        0,
+      );
+      await edit(a, rootText).click();
+      assert.equal(await editor.inputValue(), rootText);
+      await editor.fill("  ");
+      const refused = a.waitForResponse((response) =>
+        eventMatches(response.request(), "editMessage")
+      );
+      await btn(a, "Save edit").click();
+      assert.equal((await refused).status(), 422);
+      assert.equal(await editor.inputValue(), "  ");
+      const editedRoot = editedChatRoot;
+      await editor.fill(editedRoot);
+      await btn(a, "Save edit").click();
+      await Promise.all(
+        pages.map((page) => count(page, editedRoot, "👍 1").waitFor()),
+      );
+      assert.equal(
+        await chatRow(c, editedRoot).getByText("Edited", { exact: true })
+          .count(),
+        1,
+      );
+      await edit(b, responseText).click();
+      await b.getByLabel("Edit message body").fill(editedChatReply);
+      await btn(b, "Save edit").click();
+      await c.getByText(editedChatReply, { exact: true }).waitFor();
+      await a.reload();
+      await count(a, editedRoot, "👍 1").waitFor();
+      await chatRow(a, editedRoot).getByRole("button", { name: "2 replies" })
+        .click();
+      await count(a, editedChatReply, "🎉 1").waitFor();
+      const ownMessage = chatRow(a, editedRoot);
+      const peerMessage = chatRow(c, editedRoot);
+      assert.equal(
+        await peerMessage.getByLabel("Attach a file").isVisible(),
+        false,
+      );
+      const image = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+        "base64",
+      );
+      await ownMessage.getByLabel("Attach a file").setInputFiles({
+        name: "schedule.png",
+        mimeType: "image/png",
+        buffer: image,
+      });
+      await ownMessage.getByRole("button", { name: "Upload" }).click();
+      await ownMessage.getByText("File uploaded.", { exact: true }).waitFor();
+      await peerMessage.getByRole("img", { name: "Preview of schedule.png" })
+        .waitFor();
+      await c.waitForFunction(() =>
+        document.querySelector('img[alt="Preview of schedule.png"]')
+          ?.naturalWidth === 1
+      );
+      const link = peerMessage.getByRole("link", { name: "schedule.png" });
+      const [download] = await Promise.all([
+        c.waitForEvent("download"),
+        link.click(),
+      ]);
+      assert.equal(download.suggestedFilename(), "schedule.png");
+      assert.deepEqual(fs.readFileSync(await download.path()), image);
+      await c.reload();
+      await chatRow(c, editedRoot).getByRole("link", { name: "schedule.png" })
+        .waitFor();
+      console.log(
+        "FabriChat uploaded an authored-message image, previewed and downloaded it in another browser, and reopened it.",
+      );
+
+      console.log(
+        "FabriChat authors edited the root and reply without moving the thread or dropping reactions.",
+      );
+    }
     await Promise.all([open(a, "home"), open(b, "home")]);
     if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
       await a.locator('#content[data-template="authored"]').waitFor();
       await b.locator('#content[data-template="authored"]').waitFor();
     }
+    await Promise.all([homeTab(a, "Profile"), homeTab(b, "Profile")]);
+    if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
+      await a.getByRole("heading", { name: "Create your profile" }).waitFor();
+      assert.equal(
+        await a.getByRole("heading", { name: "My Spaces" }).isVisible(),
+        false,
+      );
+    }
     await a.getByLabel("Name", { exact: true }).fill("Rina");
     await a.getByLabel("Bio", { exact: true }).fill(
       "Testing the compiled workspace.",
     );
-    await btn(a, "Save profile").click();
+    await a.getByRole("button", { name: /^(Create|Save) profile$/ }).first()
+      .click();
     await a.getByText("Saved", { exact: true }).waitFor();
     await a.reload();
     await a.waitForFunction(() =>
@@ -760,17 +970,20 @@ async function verifyOfflineRoleChange(browser) {
         "Testing the compiled workspace."
     );
     await a.getByLabel("Name", { exact: true }).fill("Unsaved Rina");
+    await homeTab(a, "Spaces");
     await a.getByLabel("Private room name").fill("Rina room");
     await btn(a, "Create private room").click();
     const room = a.locator(".room").filter({ hasText: "Rina room" });
     await btn(room, "Select").click();
     await btn(room, "Selected").waitFor();
+    await homeTab(a, "Profile");
     assert.equal(
       await a.getByLabel("Name", { exact: true }).inputValue(),
       "Unsaved Rina",
     );
     assert.equal(await b.getByLabel("Name", { exact: true }).inputValue(), "");
     assert.equal(await b.getByText("Rina room", { exact: true }).count(), 0);
+    await homeTab(a, "Spaces");
     await shot(a, "home");
     const link = room.getByRole("link", { name: "Open room" });
     const hash = await link.getAttribute("href");
@@ -815,6 +1028,11 @@ async function verifyOfflineRoleChange(browser) {
     assert.equal(outsiderFrames.includes("Rina renamed room"), false);
     if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
       await Promise.all([open(a, "home"), open(b, "home")]);
+      await Promise.all([
+        a.getByRole("heading", { name: "My Spaces" }).waitFor(),
+        b.getByRole("heading", { name: "My Spaces" }).waitFor(),
+      ]);
+      await Promise.all([homeTab(a, "Profile"), homeTab(b, "Profile")]);
       const createProfile = a.getByLabel("New profile name");
       await createProfile.fill("Second local profile");
       await a.getByLabel("New profile bio").fill("Independent bio");
@@ -846,7 +1064,7 @@ async function verifyOfflineRoleChange(browser) {
       await a.waitForFunction(() =>
         document.querySelector("#content input[name=name]")?.value === "Rina"
       );
-      await b.getByLabel("New profile name").waitFor();
+      await b.getByRole("heading", { name: "Create your profile" }).waitFor();
       assert.equal(
         await b.getByRole("heading", { name: "Rina", exact: true }).count(),
         0,

@@ -52,22 +52,40 @@ original authorizes a resolved profile in its space.
 
 ## Reset and day rollover
 
-The original clears all vote entities on a host reset. It retains stale votes
-over local calendar days and treats a same-color click on a stale mark as a new
-cast. The compiled plan still uses an undated voter/option mark. A reset should
-advance a durable host-only round rather than mutate another issuer's mark. A
-projected mark should belong to the current round, a live option, and the
-current voting day. The round check should run within the same transaction that
-admits a cast, so a concurrent reset and a recast have one commit order.
+The original clears all vote entities on a host reset and derives its local
+calendar day from a shared clock wish. A later day hides old marks, and a
+same-color click on a stale mark counts as a new cast. The compiled host reset
+advances the round in the same transaction that authorizes the host. Casts and
+withdrawals operate on issuer-owned keys that include the option, the voting
+day, and the round. The visible poll includes only the current day and round. A
+concurrent reset and cast follow native commit order.
 
-Rollover needs a space-configured IANA timezone with explicit daylight-saving
-transitions. The host must supply the admitted event day, retain it for retries,
-and publish a fresh authorized read at the local day boundary. Native and Wasm
-should evaluate the same server-provided context. Initial migration must make an
-explicit decision about undated votes, since their original timestamps cannot be
-recovered. Deterministic tests need an injected host clock and should cover a
-day boundary, stale same-color recast, reset racing a cast, and receipt replay
-across both boundaries. These reset, clock, and migration semantics remain open.
+Each compiled poll uses midnight in its declared IANA timezone and defaults to
+UTC. The stopped operator can declare its timezone before the first observation
+or V5 ballot carry. The recovery journal retains the selection, including after
+a backup restore. A live calendar cannot be retimed. The server uses bundled
+IANA data and prevents a backwards clock correction from reopening a previous
+voting day. It records the chosen day on first admission and supplies the same
+date to its native view and Wasm prediction. An open subscription receives the
+new view within the minute clock check.
+
+The stopped V5 upgrade carries active-option undated marks into round zero on
+the poll's configured migration day. It keeps the source rows and issuer
+identities, with original cast dates unknown. Separate provenance records the
+compatibility day and whether a live cast superseded that mark. Removed options
+are excluded. Carried votes expire at the next voting day or on reset.
+
+The [period rehearsal](../runtime/core/server/tests/lunch_poll_period.py) checks
+Pacific configured before the V5 carry, an independent Tokyo poll, first-day
+carry, reset and recast across two actors, a racing reset and cast, and replay
+after backup restore. The JavaScript/native/Wasm fixture advances an otherwise
+unchanged poll across injected days. Native clock tests exercise both Pacific
+daylight-saving transitions and a backwards clock correction.
+
+The dated header, host marker, top choice and option cards mirror the original
+layout. The compiled option cards remain sorted by rank. Original insertion
+order, cuisine artwork, participant swatches and visit history remain separate
+contracts.
 
 The legacy run passed 116 pattern assertions. The helper suite is a standard
 Deno unit test and passed ten checks when run through Deno instead of the

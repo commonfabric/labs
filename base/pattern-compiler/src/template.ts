@@ -54,7 +54,11 @@ const presentations = {
       },
     },
     fields: ["room", "hasMessages", "threads", "messageLabel", "threadPanel"],
-    actions: { toggleReply: { args: { row: textInput } } },
+    actions: {
+      toggleReply: { args: { row: textInput } },
+      toggleReactionPicker: { args: { row: textInput } },
+      toggleMessageEditor: { args: { row: textInput } },
+    },
   },
   topics: {
     rows: {

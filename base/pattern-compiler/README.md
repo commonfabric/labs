@@ -106,6 +106,11 @@ the relation follows the same event-keyed sequence rule and the view reads that
 order. A parent field must be declared as a prototype `LocalRowLink`. The
 sidecar leaves executable plan hashes unchanged.
 
+Use `--add-relation SOURCE.ts LOCK RELATION [RELATION ...]` to assign physical
+identities to selected new relations. It preserves the lock's existing export
+and write-site entries, including when the source adds verbs that write to those
+relations.
+
 Use `--lock-declarations SOURCE.ts LOCK` to add or update export and write-site
 entries. Existing locks without these entries remain valid. The compiler matches
 a write by bound verb and relation. Multiple writes to one relation within a

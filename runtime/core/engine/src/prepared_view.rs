@@ -21,6 +21,56 @@ pub struct PreparedView {
     snapshot: Snapshot,
     role: Role,
     shared: CachedFields,
+    time: Option<i64>,
+}
+
+/// Compact immutable state of a prepared view between consumers.
+pub struct ParkedView {
+    plan: Arc<CompiledPlan>,
+    bytes: Box<[u8]>,
+    role: Role,
+    time: Option<i64>,
+}
+
+impl ParkedView {
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len() + size_of::<Self>()
+    }
+
+    /// The buffer is private and can only be constructed from a verified prepared view.
+    pub fn wake(&self) -> Option<PreparedView> {
+        let (snapshot, fields): (Snapshot, BTreeMap<usize, Value>) =
+            serde_json::from_slice(&self.bytes).ok()?;
+        Some(PreparedView {
+            plan: Arc::clone(&self.plan),
+            snapshot,
+            shared: fields
+                .into_iter()
+                .map(|(index, value)| (index, Ok(value)))
+                .collect(),
+            role: self.role,
+            time: self.time,
+        })
+    }
+}
+
+struct LimitedBuffer {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl CompiledPlan {
@@ -30,6 +80,15 @@ impl CompiledPlan {
         self: &Arc<Self>,
         snapshot: Value,
         role: &str,
+    ) -> std::result::Result<PreparedView, String> {
+        self.prepare_timed_view(snapshot, role, None)
+    }
+
+    pub fn prepare_timed_view(
+        self: &Arc<Self>,
+        snapshot: Value,
+        role: &str,
+        time: Option<i64>,
     ) -> std::result::Result<PreparedView, String> {
         let role = parse_role(role).ok_or_else(|| "Unknown viewer role".to_owned())?;
         let snapshot = serde_json::from_value(snapshot).map_err(|error| error.to_string())?;
@@ -44,7 +103,7 @@ impl CompiledPlan {
                 role,
             };
             let args = Row::new();
-            let context = view_context(self, &actor, &snapshot, &args);
+            let context = view_context(self, &actor, &snapshot, &args, time);
             for &index in &self.shared_fields {
                 let (name, value) = &fields[index];
                 shared.insert(index, evaluate_field(&context, name, value));
@@ -55,11 +114,32 @@ impl CompiledPlan {
             snapshot,
             role,
             shared,
+            time,
         })
     }
 }
 
 impl PreparedView {
+    /// Packs successful shared fields and their source snapshot within the parked-cache budget.
+    pub fn park(&self, limit: usize) -> Option<ParkedView> {
+        let mut buffer = LimitedBuffer {
+            bytes: Vec::new(),
+            limit: limit.checked_sub(size_of::<ParkedView>())?,
+        };
+        let fields: BTreeMap<_, _> = self
+            .shared
+            .iter()
+            .map(|(index, result)| Some((*index, result.as_ref().ok()?)))
+            .collect::<Option<_>>()?;
+        serde_json::to_writer(&mut buffer, &(&self.snapshot, fields)).ok()?;
+        Some(ParkedView {
+            plan: Arc::clone(&self.plan),
+            bytes: buffer.bytes.into_boxed_slice(),
+            role: self.role,
+            time: self.time,
+        })
+    }
+
     /// Evaluates a view for an already-authorized actor of the prepared role.
     /// The optional reply snapshot includes only rows visible to this actor.
     pub fn read(&self, actor_id: &str, role: &str, include_snapshot: bool) -> Value {
@@ -78,7 +158,7 @@ impl PreparedView {
             role: self.role,
         };
         let args = Row::new();
-        let context = view_context(&self.plan, &actor, &self.snapshot, &args);
+        let context = view_context(&self.plan, &actor, &self.snapshot, &args, self.time);
         let view = evaluate_view(&context, &self.plan.view, Some(&self.shared))?;
         let mut reply = json!({"ok":true,"view":view,"patches":[]});
         if include_snapshot {
@@ -108,6 +188,7 @@ fn view_context<'a>(
     actor: &'a Actor,
     snapshot: &'a Snapshot,
     args: &'a Row,
+    time: Option<i64>,
 ) -> Context<'a> {
     Context {
         plan,
@@ -115,7 +196,7 @@ fn view_context<'a>(
         snapshot,
         args,
         id: None,
-        time: None,
+        time,
         item: None,
         base: None,
     }

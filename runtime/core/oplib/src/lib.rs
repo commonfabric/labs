@@ -6,6 +6,7 @@ pub mod numeric;
 pub mod search;
 pub mod text;
 pub mod tokenize;
+pub mod value;
 pub mod vector;
 
 /// An operation failed before producing a value.

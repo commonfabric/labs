@@ -23,7 +23,10 @@ fn literal(value: &str) -> String {
 
 impl WindowRead {
     pub(super) fn compile(workload: &str, window: PublicWindow) -> Option<Self> {
-        if workload.contains('\0') || window.table.contains('\0') {
+        if workload.contains('\0')
+            || window.table.contains('\0')
+            || super::row_storage::typed(workload, &window.table)
+        {
             return None;
         }
         let predicate = format!(

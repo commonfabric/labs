@@ -173,6 +173,8 @@ function compileElement(template) {
     let scope = initial;
     const draftKey = () =>
       host.permitsAction ? read(attrs["data-draft-key"], scope) : scope.formKey;
+    const defaultValue = () =>
+      scope.defaults?.[field] ?? read(attrs.value, scope) ?? "";
     let composing = false;
     let previousDefault;
     let previousDraft;
@@ -192,7 +194,7 @@ function compileElement(template) {
           reset() {
             host.setDraft(draftKey(), field, undefined);
             previousDraft = undefined;
-            return scope.defaults?.[field] ?? "";
+            return defaultValue();
           },
         });
         textPort.publish(pendingValue);
@@ -234,6 +236,18 @@ function compileElement(template) {
         });
       }
     }
+    const clearFormDraft = () => {
+      for (const field of element.querySelectorAll("[data-draft-key][name]")) {
+        host.setDraft(field.dataset.draftKey, field.name, undefined);
+      }
+    };
+    if (tag === "form" && attrs["data-close-details-on-reset"] === "") {
+      element.addEventListener("reset", () => {
+        clearFormDraft();
+        const parent = element.closest("details");
+        if (parent) parent.open = false;
+      });
+    }
     if (action) {
       if (tag === "form") actionForms.add(element);
       if (tag === "form" && host.permitsAction) {
@@ -272,13 +286,7 @@ function compileElement(template) {
           tag === "form" ? scope.formKey : undefined,
           tag === "form" && host.permitsAction
             ? () => {
-              for (
-                const field of element.querySelectorAll(
-                  "[data-draft-key][name]",
-                )
-              ) {
-                host.setDraft(field.dataset.draftKey, field.name, undefined);
-              }
+              clearFormDraft();
               element.reset();
             }
             : undefined,
@@ -310,7 +318,7 @@ function compileElement(template) {
         }
       }
       if (field && !composing && draftKey() !== undefined) {
-        const fallback = scope.defaults?.[field] ?? "";
+        const fallback = defaultValue();
         const draft = host.getDraft(draftKey(), field);
         if (draft !== previousDraft || fallback !== previousDefault) {
           const value = draft ?? fallback;

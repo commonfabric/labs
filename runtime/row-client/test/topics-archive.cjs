@@ -157,6 +157,46 @@ async function run(origin) {
       await page.getByRole("link", { name: "Back to board" }).click();
       await oldCard.waitFor();
     }
+
+    await page.getByLabel("Title", { exact: true }).fill("Local cedar");
+    await page.getByLabel("Description").fill("Initial local text");
+    await page.getByRole("button", { name: "File topic" }).click();
+    const cedar = page.getByRole("link", { name: "#3 Local cedar" });
+    await cedar.waitFor();
+    const address = await cedar.getAttribute("href");
+    await cedar.click();
+    await page.getByRole("heading", { name: "#3 Local cedar" }).waitFor();
+    await page.getByText("Started by you", { exact: false }).waitFor();
+    await observer.goto(origin + "?role=reader" + address);
+    await observer.getByRole("heading", { name: "#3 Local cedar" }).waitFor();
+    assert.equal(
+      await observer.getByText("Rename", { exact: true }).count(),
+      0,
+    );
+
+    const rename = page.getByText("Rename", { exact: true });
+    await rename.click();
+    const title = page.getByRole("textbox", { name: "Topic title" });
+    assert.equal(await title.inputValue(), "Local cedar");
+    await title.fill("Unsaved title");
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await title.waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: "#3 Local cedar" }).waitFor();
+    await rename.click();
+    assert.equal(await title.inputValue(), "Local cedar");
+    await title.fill("Renamed cedar");
+    await page.getByRole("button", { name: "Save title" }).click();
+    await observer.getByRole("heading", { name: "#3 Renamed cedar" }).waitFor();
+    await title.waitFor({ state: "hidden" });
+    assert.equal(new URL(page.url()).hash, address);
+
+    await page.getByText("Edit body", { exact: true }).click();
+    const body = page.getByRole("textbox", { name: "Topic body" });
+    assert.equal(await body.inputValue(), "Initial local text");
+    await body.fill("Durable edited text");
+    await page.getByRole("button", { name: "Save body" }).click();
+    await observer.getByText("Durable edited text", { exact: true }).waitFor();
+    await body.waitFor({ state: "hidden" });
   } finally {
     await browser.close();
   }

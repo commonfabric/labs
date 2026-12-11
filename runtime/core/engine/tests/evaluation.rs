@@ -289,3 +289,39 @@ fn admission_time_is_available_only_to_timed_events_with_a_valid_host_value() {
         assert_eq!(run_with_stamp(Some(time))["patches"], first["patches"]);
     }
 }
+
+#[test]
+fn stored_patch_comparison_keeps_signed_zero_without_changing_language_equality() {
+    let plan = json!({
+        "tables":{"measurements":{"write":"writer","fields":{"data":"json"}}},
+        "initial":{},
+        "events":{"save":[{"op":"put","table":"measurements","key":"same",
+            "fields":{"data":{"$":"arg","name":"data"}}}]},
+        "view":{"sameNumber":{"$":"eq","left":-0.0,"right":0.0}}
+    });
+    for (previous, next) in [(-0.0f64, 0.0f64), (0.0, -0.0)] {
+        let mut turn = request(
+            "event",
+            plan.clone(),
+            json!({
+                "measurements":{"same":{"data":{"sample":[{"n":previous}]}}}
+            }),
+            "writer",
+            "writer",
+        );
+        turn["event"] = json!("save");
+        turn["args"] = json!({"data":{"sample":[{"n":next}]}});
+        let changed = evaluate(turn.clone());
+        assert_eq!(changed["ok"], true, "{changed}");
+        assert_eq!(changed["view"]["sameNumber"], true);
+        assert_eq!(
+            changed["patches"][0]["row"]["data"]["sample"][0]["n"]
+                .as_f64()
+                .unwrap()
+                .to_bits(),
+            next.to_bits(),
+        );
+        turn["args"]["data"]["sample"][0]["n"] = json!(previous);
+        assert_eq!(evaluate(turn)["patches"], json!([]));
+    }
+}

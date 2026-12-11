@@ -74,14 +74,21 @@ copies the touched field chunk and its index path, and preserves other chunks by
 reference. Scalar chunks store fixed-width tags and bits, including exact
 integer and floating-point representations. String chunks pack UTF-8 bytes with
 end offsets and separate presence bits. A chunk that needs mixed or structured
-values shares immutable JSON cells by reference. The same image tests run
-natively and in WebAssembly.
+values shares immutable JSON cells by reference. Mixed and nested values use the
+same bit-preserving comparison as fixed chunks when deciding whether to retain a
+chunk. A change from one signed zero to the other updates the stored value, and
+a second write of the same sign shares the chunk. Engine write staging, patch
+coalescing, and authorized subscription deltas use the same comparison.
+Author-level numeric equality keeps its existing behavior. The same image tests
+run natively and in WebAssembly.
 
 The native host keeps the most recently demanded partition image. Full reads and
 handler scans load rows, while keyed cold reads and bounded SQL windows continue
 to use indexes. A batch starts with a private root and publishes it after the
 SQLite commit. The next Lunch Poll recomputation uses this new revision without
 rescanning the row table. A scope change, revision mismatch, offline upgrade or
-reopening discards the cached root. Cold loading and JSON materialization still
-run on the store thread. Typed SQLite storage, cached reference targets,
-concurrent host readers and accounting for allocator overhead remain open.
+reopening discards the cached root. Eligible cold views can build an image on a
+read-only worker and revalidate the snapshot on the writer connection. The
+server uses typed SQLite storage for its ballot and checked public reaction
+relations. Other layouts, cached reference targets, general concurrent host
+readers, and accounting for allocator overhead remain open.

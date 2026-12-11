@@ -39,10 +39,33 @@ zero.
 | [state-version](../patterns/apps/topics/state-version.test.tsx)                                                                                             | Local operator plan-upgrade and restart tests exercise a different migration mechanism.                                                     | Original lazy authored-state version validation, incomplete migration retention, and upgrade-before-handler behavior.                                                                          |
 | [topic](../patterns/apps/topics/topic.test.tsx)                                                                                                             | Local explicit public link is shown on the board.                                                                                           | Prose mentions, verb-addressed references, map-following and removal across both paths.                                                                                                        |
 | [topics-rejections](../patterns/apps/topics/topics-rejections.test.tsx)                                                                                     | HTTP/native refuse blank filing and invalid or foreign-author reference writes.                                                             | Original reference-level copied and foreign comment checks, link mutation, invalid stored number seeds, and unnumbered paths.                                                                  |
-| [topics](../patterns/apps/topics/topics.test.tsx)                                                                                                           | Empty board, field-backed public title/body filing, number assignment, reference display and blank rejection.                               | Body/title editing, carried profile authors, optional author projection/avatar and original edit cancellation.                                                                                 |
+| [topics](../patterns/apps/topics/topics.test.tsx)                                                                                                           | Empty board, field-backed public title/body filing, number assignment, reference display and blank rejection.                               | Original profile grants and author avatars, structured mention editing, and editor gesture integrity.                                                                                          |
 | [view-identity](../patterns/apps/topics/view-identity.test.tsx)                                                                                             | None.                                                                                                                                       | Ordered comment stamps, separate view membership/count, admitted reader projection and link stamping through views.                                                                            |
 | [browser measurement](../patterns/integration/topics-browser-measurement.test.ts)                                                                           | Native and browser smoke measure/use a synthetic public board.                                                                              | Matched original instrumentation with real profile/authority and private backlink endpoint.                                                                                                    |
 | [navigation helpers](../patterns/integration/topics-navigation-helpers.test.ts), [navigation](../patterns/integration/topics-navigation.test.ts)            | Browser follows an older public referenced item and returns to board.                                                                       | Original address mappings, navigation bridge, inaccessible backlink placeholders and legacy route reconciliation.                                                                              |
+
+## Editing local topics
+
+The original [detail editor](../patterns/apps/topics/topic.tsx) saves the title
+and body from separate session drafts. It also saves the body's structured
+mention map with the prose. The local detail gives the filing actor separate
+**Rename** and **Edit body** controls, each with Save and Cancel. It holds the
+typed draft until Save, retains the original creator and topic number, and keeps
+explicit references addressed to the same topic keys. A title change updates
+reference labels. A body edit preserves whitespace.
+
+Only the admitted local writer who filed the topic can edit it. The original
+authorization uses an active profile and the piece's space grant. Imported
+topics have no mapping from archival authorship to local sessions. Their title
+and body stay read-only even if their stored issuer matches a session. Real
+changes update full-text search and the indexed activity window in the same
+commit. The local form edits plain text and does not provide the original
+Markdown editor or coupled mention-map rewrite.
+
+The [edit rehearsal](../runtime/core/server/tests/topics_edit.py) covers an
+explicit upgrade, refusal, search, link preservation and receipt replay across
+restart. The same rehearsal ran against SQLite backup copies of the 4,222-topic
+public archive and its restore journal, with archive rows unchanged.
 
 ## Board and detail navigation
 

@@ -210,9 +210,13 @@ export default pattern<Home, Output>((
   addRoom: add({ rooms, privateRooms }),
   renameRoom: rename({ privateRooms }),
   [UI]: template((view: Visible, verbs: Verbs) => (
-    <div className="columns home-columns">
-      <section className="panel">
-        <h2>Rooms</h2>
+    <div className="stack home-directory">
+      <div className="home-tabs" aria-label="Home sections">
+        <a href="#home" data-home-tab="spaces">Spaces</a>
+        <a href="#home?tab=profile" data-home-tab="profile">Profile</a>
+      </div>
+      <section className="panel home-spaces" aria-label="Spaces">
+        <h2>My Spaces</h2>
         <p className="meta">
           Open the shared General room or create a personal room only you can
           open.
@@ -268,10 +272,11 @@ export default pattern<Home, Output>((
           <button type="submit" className="primary">Create private room</button>
         </form>
       </section>
-      <section className="panel">
-        <h2>Your profiles</h2>
+      <section className="panel home-profiles" aria-label="Profile">
+        <h2>Profile</h2>
+        <h3>Your profiles</h3>
         <div className="room">
-          <h3>{view.profile?.name ?? "Original profile"}</h3>
+          <h3>{view.profile?.name ?? "Create your profile"}</h3>
           {!view.selectedProfile
             ? (
               <form className="form" onSubmit={submit(verbs.editProfile)}>
@@ -291,7 +296,9 @@ export default pattern<Home, Output>((
                     value={view.profile?.bio ?? ""}
                   />
                 </label>
-                <button type="submit" className="primary">Save profile</button>
+                <button type="submit" className="primary">
+                  {view.profile?.name ? "Save profile" : "Create profile"}
+                </button>
               </form>
             )
             : (
@@ -347,15 +354,20 @@ export default pattern<Home, Output>((
               )}
           </div>
         ))}
-        <form className="form" onSubmit={submit(verbs.createProfile)}>
-          <label className="field">
-            New profile name<input name="name" maxLength={80} required />
-          </label>
-          <label className="field">
-            New profile bio<textarea name="bio" maxLength={500} />
-          </label>
-          <button type="submit">Create profile</button>
-        </form>
+        {view.profile?.name && (
+          <section className="room">
+            <h3>Add another profile</h3>
+            <form className="form" onSubmit={submit(verbs.createProfile)}>
+              <label className="field">
+                New profile name<input name="name" maxLength={80} required />
+              </label>
+              <label className="field">
+                New profile bio<textarea name="bio" maxLength={500} />
+              </label>
+              <button type="submit">Create profile</button>
+            </form>
+          </section>
+        )}
       </section>
     </div>
   )),

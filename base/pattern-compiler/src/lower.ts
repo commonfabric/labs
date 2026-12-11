@@ -8,6 +8,7 @@ import {
   childImport,
   prototype,
   prototypeImport,
+  search,
 } from "./authoring-modules.ts";
 
 export type Scalar = string | number | boolean | null;
@@ -330,12 +331,21 @@ export class Lowering {
       }
       for (const item of viewer.name.elements) {
         if (
-          propertyName(item.propertyName ?? item.name) !== "viewer" ||
           item.initializer || item.dotDotDotToken || !ts.isIdentifier(item.name)
         ) {
           refuse(item, "Only the declared viewer is available");
         }
-        bindings.set(this.#symbol(item.name), { kind: "actor" });
+        const field = propertyName(item.propertyName ?? item.name);
+        if (field === "viewer") {
+          bindings.set(this.#symbol(item.name), { kind: "actor" });
+        } else if (field === "utcDay") {
+          bindings.set(this.#symbol(item.name), {
+            kind: "lowered",
+            value: { $: "utcDay" },
+          });
+        } else {
+          return refuse(item, "Use the declared viewer or host UTC day");
+        }
       }
     }
     const view: [string, Expr][] = [];
@@ -412,6 +422,15 @@ export class Lowering {
         view.push([name, this.#expr(value, bindings)]);
         projectedTypes.set(name, this.#checker.getTypeAtLocation(value));
       }
+    }
+    if (
+      view.length !== 1 &&
+      view.some(([, value]) =>
+        value && typeof value === "object" && !Array.isArray(value) &&
+        value.$ === "nearest"
+      )
+    ) {
+      refuse(source, "Export nearest as the only value projection");
     }
     for (const [symbol, handler] of handlers) {
       if (!used.has(symbol)) {
@@ -1189,6 +1208,101 @@ export class Lowering {
       this.#program.isSourceFileDefaultLibrary(declaration.getSourceFile());
   }
 
+  #nearest(window: ts.CallExpression, bindings: Bindings): Expr | undefined {
+    if (
+      !ts.isPropertyAccessExpression(window.expression) ||
+      !this.#libraryMethod(window, "slice")
+    ) return;
+    const node = window.expression.expression;
+    if (
+      !this.#isCall(node, "nearest", search, 3) &&
+      !this.#isCall(node, "nearest", search, 4)
+    ) return;
+    const [start, end] = window.arguments;
+    if (
+      window.arguments.length !== 2 || !ts.isNumericLiteral(start) ||
+      Number(start.text) !== 0 || !ts.isNumericLiteral(end) ||
+      !Number.isInteger(Number(end.text)) || Number(end.text) < 1 ||
+      Number(end.text) > 200
+    ) {
+      return refuse(
+        window,
+        "Use nearest(...).slice(0, limit) with a limit from 1 to 200",
+      );
+    }
+    const limit = Number(end.text);
+    const [relation, key, query, options] = node.arguments;
+    const rows = this.#rows(relation, bindings);
+    const select = callback(key);
+    const parameter = select.parameters[0]?.name;
+    if (
+      !rows || Object.keys(rows).length !== 2 ||
+      this.#tables[rows.table].read === "self" ||
+      select.parameters.length !== 1 || !parameter ||
+      !ts.isIdentifier(parameter) || ts.isBlock(select.body) ||
+      !this.#isCall(select.body, "toVector", search, 1) ||
+      !this.#isCall(query, "toVector", search, 1)
+    ) {
+      return refuse(
+        node,
+        "Search a direct local relation with numeric vectors",
+      );
+    }
+    const components = select.body.arguments[0];
+    const targetValues = query.arguments[0];
+    if (
+      !ts.isArrayLiteralExpression(components) ||
+      !ts.isArrayLiteralExpression(targetValues) ||
+      components.elements.length !== targetValues.elements.length ||
+      components.elements.length < 1 || components.elements.length > 32
+    ) {
+      return refuse(node, "Use fixed numeric vectors of 1 to 32 components");
+    }
+    const columns = components.elements.map((member) => {
+      if (
+        !ts.isPropertyAccessExpression(member) ||
+        !ts.isIdentifier(member.expression) ||
+        this.#symbol(member.expression) !== this.#symbol(parameter) ||
+        this.#tables[rows.table].fields[member.name.text] !== "integer"
+      ) {
+        return refuse(
+          member,
+          "Use a declared Integer field as a vector component",
+        );
+      }
+      return member.name.text;
+    });
+    const target = targetValues.elements.map((value) => {
+      const numeric = ts.isNumericLiteral(value)
+        ? Number(value.text)
+        : ts.isPrefixUnaryExpression(value) &&
+            value.operator === ts.SyntaxKind.MinusToken &&
+            ts.isNumericLiteral(value.operand)
+        ? -Number(value.operand.text)
+        : NaN;
+      return Number.isFinite(Math.fround(numeric))
+        ? numeric
+        : refuse(value, "Use a literal finite binary32 coordinate");
+    });
+    let metric = "cosine";
+    for (const option of options ? object(options).properties : []) {
+      if (!ts.isPropertyAssignment(option)) {
+        return refuse(option, "Use named nearest options");
+      }
+      const name = propertyName(option.name);
+      const value = option.initializer;
+      if (
+        name === "metric" && ts.isStringLiteral(value) &&
+        ["cosine", "euclidean"].includes(value.text)
+      ) {
+        metric = value.text;
+      } else {
+        return refuse(value, "Specify a cosine or Euclidean metric");
+      }
+    }
+    return { $: "nearest", table: rows.table, columns, target, metric, limit };
+  }
+
   #expr(
     node: ts.Expression,
     bindings: Bindings,
@@ -1200,6 +1314,10 @@ export class Lowering {
       (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
     ) {
       return refuse(node, "Use a statically known value");
+    }
+    if (!event && ts.isCallExpression(node)) {
+      const nearest = this.#nearest(node, bindings);
+      if (nearest) return nearest;
     }
     if (allowRows) {
       const rows = this.#rows(node, bindings);
@@ -1554,10 +1672,10 @@ export class Lowering {
         const field = propertyName(item.propertyName ?? item.name);
         if (field === "issuer") {
           state.set(this.#symbol(item.name), { kind: "actor" });
-        } else if (field === "time") {
+        } else if (field === "time" || field === "utcDay") {
           state.set(this.#symbol(item.name), {
             kind: "lowered",
-            value: { $: "time" },
+            value: { $: field },
           });
         } else {
           return refuse(item, "Use the trusted issuer or admission time");

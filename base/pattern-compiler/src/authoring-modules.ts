@@ -17,3 +17,7 @@ export const permitted = new Map([
 ]);
 
 export const childImport = /^\.\/[a-zA-Z0-9_-]+\.child\.tsx$/;
+
+export const search = fromFileUrl(
+  new URL("../../pattern-language/src/search.ts", import.meta.url),
+);

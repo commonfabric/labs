@@ -9,6 +9,7 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "docs/plans/compiled-row-runtime/**"
       - "runtime/navigation/**"
       - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
@@ -30,6 +31,7 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "docs/plans/compiled-row-runtime/**"
       - "runtime/navigation/**"
       - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
@@ -67,6 +69,9 @@ jobs:
         uses: ./.github/actions/deno-setup
         with:
           cache: "false"
+
+      - name: Check the milestone chart against the numbered plan
+        run: python3 ../row-client/update-progress.py --check
 
       - name: 🔧 Prepare SQLite for the original-space rehearsal
         working-directory: .
@@ -119,9 +124,15 @@ jobs:
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_remove.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_poll_period.py target/debug/commonfabric-row-server
+          python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
+          python3 -B server/tests/typed_votes.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
+          python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_edit.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/topics_snapshot.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
@@ -140,6 +151,7 @@ jobs:
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
+          python3 -B server/tests/nearest.py target/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium
         run: |

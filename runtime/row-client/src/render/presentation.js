@@ -5,7 +5,9 @@ export const formModel = (formKey, saving, fields = {}) => ({
   ...fields,
 });
 
-function namedMessage(actor, message) {
+const quickReactions = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+
+function namedMessage(actor, message, counts, reactionOpen) {
   const { $key: key, issuer, text } = message;
   return {
     key,
@@ -13,15 +15,55 @@ function namedMessage(actor, message) {
     shortAuthor: issuer === actor ? "Y" : issuer.slice(-2).toUpperCase(),
     ownMessage: issuer === actor,
     text,
+    reactionOpen,
+    reactions: quickReactions.flatMap((emoji) => {
+      const actors = counts?.get(emoji);
+      const count = actors?.size ?? 0;
+      if (!count && !reactionOpen) return [];
+      const own = actors?.has(actor) ?? false;
+      const description = count
+        ? `, ${count} ${count === 1 ? "reaction" : "reactions"}`
+        : "";
+      return [{
+        $key: emoji,
+        messageId: key,
+        emoji,
+        own,
+        label: `${own ? "Remove" : "Add"} ${emoji} reaction${description}`,
+        display: count ? `${emoji} ${count}` : emoji,
+      }];
+    }),
   };
 }
 
 export function chatModel(
   view,
-  { saving, room, instance, actor, replyRoot, canWrite },
+  { saving, room, instance, actor, replyRoot, reactionRoot, editor, canWrite },
 ) {
   const replies = new Map();
   const roots = [];
+  const reactions = new Map();
+  const edited = new Set(
+    (view.messageEdits ?? []).map(({ messageId }) => messageId),
+  );
+  for (const { messageId, emoji, issuer } of view.reactions ?? []) {
+    if (!reactions.has(messageId)) reactions.set(messageId, new Map());
+    const group = reactions.get(messageId);
+    if (!group.has(emoji)) group.set(emoji, new Set());
+    group.get(emoji).add(issuer);
+  }
+  const present = (row) => ({
+    ...namedMessage(
+      actor,
+      row,
+      reactions.get(row.$key),
+      canWrite && reactionRoot === row.$key,
+    ),
+    canEdit: canWrite && Array.isArray(view.messageEdits) &&
+      row.issuer === actor,
+    editing: canWrite && row.issuer === actor && editor === row.$key,
+    edited: edited.has(row.$key),
+  });
   for (const row of view.messages) {
     if (!row.replyTo) roots.push(row);
     else {
@@ -37,15 +79,13 @@ export function chatModel(
       label: `Message ${room}`,
     }),
     threads: roots.map((root) => {
-      const base = namedMessage(actor, root);
+      const base = present(root);
       const rows = replies.get(base.key) ?? [];
       return {
         ...base,
         opened: replyRoot === base.key,
         canWrite,
-        replies: replyRoot === base.key
-          ? rows.map((row) => namedMessage(actor, row))
-          : [],
+        replies: replyRoot === base.key ? rows.map(present) : [],
         replyLabel: rows.length
           ? `${rows.length} ${rows.length === 1 ? "reply" : "replies"}`
           : "Reply",
@@ -201,9 +241,12 @@ export function topicModel(
       byline: [
         current.archive?.authorName
           ? "Started by " + current.archive.authorName
+          : current.authorship
+          ? "Started by " + current.authorship
           : "",
         dateLabel(current.archive?.createdAt ?? current.discussion?.createdAt),
       ].filter(Boolean).join(" · "),
+      canEdit: canWrite && current.canEdit === true,
       hasDiscussion: Boolean(current.discussion) ||
         Array.isArray(current.archive?.comments),
       canComment: canWrite && Boolean(current.discussion),
@@ -258,6 +301,11 @@ export const authoredModels = {
         opened,
         replyLabel,
         replies,
+        reactionOpen,
+        reactions,
+        canEdit,
+        editing,
+        edited,
       },
     ) => ({
       $key: key,
@@ -269,6 +317,11 @@ export const authoredModels = {
       replyLabel,
       threadPreview: `Replying to: ${topicSnippet(text)}`,
       replies: replies.map(projected),
+      reactionOpen,
+      reactions,
+      canEdit,
+      editing,
+      edited,
     }));
     return {
       room: model.room,
@@ -287,6 +340,7 @@ export const authoredModels = {
       heading: row.heading,
       badge: row.badge,
       byline: row.byline,
+      canEdit: row.canEdit,
       hasDiscussion: row.hasDiscussion,
       canComment: row.canComment,
       comments: row.comments,
@@ -313,3 +367,127 @@ export const authoredModels = {
     };
   },
 };
+
+const fileSlots = new WeakMap();
+
+function createFileSlot(slot, message, instance) {
+  const list = document.createElement("ul");
+  list.setAttribute("aria-label", "Message attachments");
+  const form = document.createElement("form");
+  const label = document.createElement("label");
+  label.textContent = "Attach a file";
+  const input = document.createElement("input");
+  input.type = "file";
+  input.required = true;
+  label.append(input);
+  const send = document.createElement("button");
+  send.type = "submit";
+  send.textContent = "Upload";
+  const status = document.createElement("span");
+  status.setAttribute("role", "status");
+  form.append(label, send, status);
+  slot.append(list, form);
+
+  const room = instance ? { instance } : {};
+  let id;
+  let pending = false;
+  input.addEventListener("change", () => {
+    id = undefined;
+    status.textContent = "";
+  });
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const file = input.files[0];
+    if (!file || pending || form.hidden) return;
+    if (file.size === 0 || file.size > 2 * 1024 * 1024) {
+      status.textContent = "Choose a non-empty file up to 2 MiB.";
+      return;
+    }
+    id ??= crypto.randomUUID();
+    pending = send.disabled = input.disabled = true;
+    status.textContent = "Uploading…";
+    const query = new URLSearchParams({
+      ...room,
+      id,
+      message,
+      name: file.name,
+    });
+    try {
+      const response = await fetch("api/chat-files?" + query, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => null);
+        throw new Error(
+          result?.error?.message ??
+            (response.status === 413
+              ? "The attachment is too large."
+              : "Upload failed. Try again."),
+        );
+      }
+      form.reset();
+      id = undefined;
+      status.textContent = "File uploaded.";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      pending = send.disabled = input.disabled = false;
+    }
+  });
+
+  let signature;
+  return (files, writable) => {
+    form.hidden = !writable;
+    const next = JSON.stringify(files);
+    if (next === signature) return;
+    signature = next;
+    list.hidden = files.length === 0;
+    list.replaceChildren(...files.map((file) => {
+      const item = document.createElement("li");
+      const endpoint = "api/chat-files/" + encodeURIComponent(file.id);
+      if (["image/png", "image/jpeg", "image/gif"].includes(file.mediaType)) {
+        const image = document.createElement("img");
+        image.src = endpoint + "?" +
+          new URLSearchParams({ ...room, preview: "true" });
+        image.alt = "Preview of " + file.name;
+        image.loading = "lazy";
+        item.append(image);
+      }
+      const link = document.createElement("a");
+      link.href = endpoint + "?" + new URLSearchParams(room);
+      link.textContent = file.name;
+      link.download = file.name;
+      item.append(link);
+      return item;
+    }));
+  };
+}
+
+export function renderChatFiles(
+  content,
+  view,
+  { instance, actor, canWrite, fresh },
+) {
+  if (!Array.isArray(view.files)) return;
+  const byMessage = new Map();
+  if (fresh) {
+    for (const file of view.files) {
+      if (!byMessage.has(file.messageId)) byMessage.set(file.messageId, []);
+      byMessage.get(file.messageId).push(file);
+    }
+  }
+  const own = new Set(
+    view.messages.filter((row) => row.issuer === actor).map((row) => row.$key),
+  );
+  for (const slot of content.querySelectorAll(".chat-files")) {
+    const key = slot.closest("[data-message]")?.dataset.message;
+    if (!key) continue;
+    const writable = canWrite && own.has(key);
+    if (!fileSlots.has(slot)) {
+      fileSlots.set(slot, createFileSlot(slot, key, instance));
+    }
+    fileSlots.get(slot)(byMessage.get(key) ?? [], writable);
+  }
+}

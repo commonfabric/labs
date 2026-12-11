@@ -1,6 +1,7 @@
 //! Fixed-width scalar cells and packed variable-width cells of one field.
 
 use super::CHUNK_ROWS;
+use commonfabric_core_oplib::value::same_json;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -135,7 +136,9 @@ impl Chunk {
                         .as_str()
                         .is_some_and(|text| strings.bytes[strings.range(index)] == *text.as_bytes())
             }
-            Self::Mixed(cells) => cells[index].as_deref() == Some(value),
+            Self::Mixed(cells) => cells[index]
+                .as_deref()
+                .is_some_and(|held| same_json(held, value)),
         }
     }
 

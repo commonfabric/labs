@@ -75,12 +75,24 @@ impl Writer {
                 store_id TEXT NOT NULL, bound BLOB NOT NULL CHECK(length(bound)=8),
                 PRIMARY KEY(store_id,bound)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS lunch_calendars(
+                store_id TEXT PRIMARY KEY, timezone TEXT NOT NULL
+            ) STRICT, WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS admitted_times(
                 store_id TEXT NOT NULL, event_key TEXT NOT NULL, request TEXT NOT NULL,
                 time_millis INTEGER NOT NULL CHECK(time_millis>=0),
+                poll_day INTEGER,
                 PRIMARY KEY(store_id,event_key)
             ) STRICT, WITHOUT ROWID;",
         )?;
+        let has_poll_day = journal.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('admitted_times') WHERE name='poll_day')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_poll_day {
+            journal.execute_batch("ALTER TABLE admitted_times ADD COLUMN poll_day INTEGER")?;
+        }
         let initialized = existing.is_some();
         let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
         // A genesis entry makes a missing or unrelated journal distinguishable
@@ -191,25 +203,60 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn admission_time(&mut self, key: &str, fingerprint: &str) -> Result<i64> {
+    pub(super) fn lunch_timezone(&self) -> Result<Option<String>> {
+        Ok(self
+            .journal
+            .query_row(
+                "SELECT timezone FROM lunch_calendars WHERE store_id=?1",
+                [&self.id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(super) fn remember_lunch_timezone(&mut self, zone: &str) -> Result<()> {
         let tx = self
             .journal
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let previous: Option<(String, i64)> = tx
+        remember_timezone(&tx, &self.id, zone)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(super) fn admission_time(
+        &mut self,
+        key: &str,
+        fingerprint: &str,
+        poll: Option<&super::lunch_period::Clock>,
+    ) -> Result<i64> {
+        let tx = self
+            .journal
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(clock) = poll {
+            remember_timezone(&tx, &self.id, clock.name())?;
+        }
+        let previous: Option<(String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT request,time_millis FROM admitted_times WHERE store_id=?1 AND event_key=?2",
+                "SELECT request,time_millis,poll_day FROM admitted_times WHERE store_id=?1 AND event_key=?2",
                 params![self.id, key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        if let Some((prior, time)) = previous {
+        if let Some((prior, time, day)) = previous {
             if prior != fingerprint {
                 return Err(Failure::new(
                     409,
                     "Event ID was already used with different input",
                 ));
             }
-            return Ok(time);
+            // Existing entries predate the per-poll calendar and were UTC.
+            return Ok(if poll.is_some() {
+                day.unwrap_or(
+                    time.div_euclid(super::lunch_period::MILLIS_PER_DAY)
+                        * super::lunch_period::MILLIS_PER_DAY,
+                )
+            } else {
+                time
+            });
         }
         let now: i64 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -217,12 +264,13 @@ impl Writer {
             .as_millis()
             .try_into()
             .map_err(Failure::internal)?;
+        let day = poll.map(|poll| poll.admission_day(now)).transpose()?;
         tx.execute(
-            "INSERT INTO admitted_times VALUES (?1,?2,?3,?4)",
-            params![self.id, key, fingerprint, now],
+            "INSERT INTO admitted_times(store_id,event_key,request,time_millis,poll_day) VALUES (?1,?2,?3,?4,?5)",
+            params![self.id, key, fingerprint, now, day],
         )?;
         tx.commit()?;
-        Ok(now)
+        Ok(day.unwrap_or(now))
     }
 
     pub(super) fn take(&mut self) -> u64 {
@@ -230,5 +278,29 @@ impl Writer {
         let number = self.next;
         self.next += 1;
         number
+    }
+}
+
+fn remember_timezone(journal: &Connection, id: &str, zone: &str) -> Result<()> {
+    let previous: Option<String> = journal
+        .query_row(
+            "SELECT timezone FROM lunch_calendars WHERE store_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match previous {
+        Some(previous) if previous != zone => Err(Failure::new(
+            409,
+            "The recovery journal records a different Lunch Poll timezone",
+        )),
+        Some(_) => Ok(()),
+        None => {
+            journal.execute(
+                "INSERT INTO lunch_calendars VALUES(?1,?2)",
+                params![id, zone],
+            )?;
+            Ok(())
+        }
     }
 }

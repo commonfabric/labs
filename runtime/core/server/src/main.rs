@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod binding;
+mod chat_files;
 mod database_verification;
 mod directory;
 mod effects;
@@ -442,8 +443,8 @@ async fn topic_detail(
 ) -> Result<Json<Value>> {
     let token = cookie(&headers, &app.cookie_name);
     app.with_store(move |db| {
-        authenticated(db, token.as_deref())?;
-        Ok(Json(db.topic_detail(&query.key)?))
+        let actor = authenticated(db, token.as_deref())?;
+        Ok(Json(db.topic_detail(&query.key, &actor)?))
     })
     .await
 }
@@ -726,6 +727,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if env::args().nth(1).as_deref() == Some("--lunch-timezone") {
+        args.next();
+        let database = PathBuf::from(args.next().ok_or("Pass a poll database file")?);
+        let timezone = args.next().ok_or("Pass an IANA timezone")?;
+        if args.next().is_some() || database.is_dir() {
+            return Err(
+                "Usage: commonfabric-row-server --lunch-timezone DATABASE IANA_ZONE".into(),
+            );
+        }
+        store::lunch_period::validate_timezone(&timezone).map_err(|failure| failure.message)?;
+        let mut store =
+            Store::open(&database, load_workloads()?).map_err(|failure| failure.message)?;
+        store
+            .configure_lunch_timezone(&timezone)
+            .map_err(|failure| failure.message)?;
+        println!("Lunch Poll timezone: {timezone}");
+        return Ok(());
+    }
+
     if env::args().nth(1).as_deref() == Some("--upgrade-workload") {
         args.next();
         let database = PathBuf::from(args.next().ok_or("Pass an existing database file")?);
@@ -901,6 +921,36 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let make_app = |db: Arc<directory::Space>, cookie_name: String, cookie_path: String| {
         let subscribers = Arc::new(Subscribers::default());
+        let watchers = Arc::downgrade(&subscribers);
+        let calendar = db.clone();
+        tokio::spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut observed = None;
+            let change = Change {
+                workload: "lunch_poll".into(),
+                scope: String::new(),
+            };
+            loop {
+                timer.tick().await;
+                let Some(watchers) = watchers.upgrade() else {
+                    break;
+                };
+                if !watchers.watches.watching(&change) {
+                    observed = None;
+                    continue;
+                }
+                let calendar = calendar.clone();
+                let Ok(Ok(Some(day))) =
+                    tokio::task::spawn_blocking(move || calendar.with(|store| store.lunch_day()))
+                        .await
+                else {
+                    continue;
+                };
+                if observed.replace(day) != Some(day) {
+                    watchers.publish(change.clone());
+                }
+            }
+        });
         let sequencer =
             sequencer::Sequencer::start(db.clone(), subscribers.clone(), workers.clone());
         App {
@@ -985,7 +1035,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let entries = entries.into_values().collect();
         tokio::spawn(directory::sweep(
             entries,
-            std::time::Duration::from_secs(manifest.idle_seconds),
+            Some(std::time::Duration::from_secs(manifest.idle_seconds)),
         ));
         root
     } else {
@@ -995,6 +1045,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             fixture.clone(),
         ));
         db.with(|_| Ok(())).map_err(|e| e.message)?;
+        tokio::spawn(directory::sweep(vec![db.clone()], None));
         let app = make_app(db, format!("cf_row_session_{port}"), "/".into());
         effects::start_scheduled(&app);
         if let Some(dir) = &operator_dir {
@@ -1026,6 +1077,8 @@ fn routes(app: App) -> Router {
             "/api/chat-rooms",
             get(shared_chat_rooms).post(change_shared_chat_room),
         )
+        .route("/api/chat-files", post(chat_files::upload))
+        .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))
         .route("/api/topics/page", post(set_topic_card_limit))
         .route("/api/search", get(search_topics))

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -414,4 +415,90 @@ fn panic_rolls_back_and_next_store_use_reopens_the_connection() {
     );
     assert_eq!(observer.try_recv().unwrap(), TOPICS);
     assert_no_notice(&mut observer);
+}
+
+#[test]
+fn durable_signed_zero_survives_batch_log_and_reopen() {
+    let directory = TempDirectory::new();
+    let path = directory.0.join("signed-zero.sqlite");
+    let workload = "measurements";
+    let program = Program::load(
+        json!({
+            "tables":{"sample":{"write":"writer","fields":{"data":"json"}}},
+            "initial":{"sample":{"same":{"data":{"reading":[-0.0]}}}},
+            "events":{"save":[{"op":"put","table":"sample","key":"same",
+                "fields":{"data":{"$":"arg","name":"data"}}}]},
+            "view":{"samples":{"$":"rows","table":"sample","project":["data"]}}
+        }),
+        false,
+        false,
+    )
+    .unwrap();
+    let programs = BTreeMap::from([(workload.to_owned(), program)]);
+    let mut store = Store::open(&path, programs.clone()).unwrap();
+    let (actor, token) = store.register().unwrap();
+    let read = |store: &mut Store| {
+        let reply = store.read(workload, &actor, None).unwrap().reply;
+        let value = reply["view"]["samples"][0]["data"]["reading"][0]
+            .as_f64()
+            .unwrap()
+            .to_bits();
+        (value, reply["revision"].as_u64().unwrap())
+    };
+    assert_eq!(read(&mut store), ((-0.0f64).to_bits(), 0));
+    let save = |store: &mut Store, sign| {
+        let (reply, _) = oneshot::channel();
+        let turn = store
+            .submit(&[Admission {
+                fence: None,
+                incoming: None,
+                token: Some(token.clone()),
+                event: Event {
+                    id: Uuid::new_v4(),
+                    workload: workload.into(),
+                    action: "save".into(),
+                    args: json!({"data":{"reading":[sign]}}),
+                    instance: None,
+                },
+                reply,
+            }])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, 200, "{}", turn.reply);
+    };
+    for (value, revision) in [(0.0f64, 1), (0.0, 1), (-0.0, 2)] {
+        save(&mut store, value);
+        assert_eq!(read(&mut store), (value.to_bits(), revision));
+    }
+    let previous: String = store
+        .db
+        .query_row(
+            "SELECT prior_rows FROM event_batches ORDER BY sequence DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let previous: Value = serde_json::from_str(&previous).unwrap();
+    assert_eq!(
+        previous["sample"]["same"]["data"]["reading"][0]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        0
+    );
+    drop(store);
+
+    let mut reopened = Store::open(&path, programs).unwrap();
+    assert_eq!(read(&mut reopened), ((-0.0f64).to_bits(), 2));
+    let stored: String = reopened
+        .db
+        .query_row(
+            "SELECT body FROM rows WHERE workload=? AND relation='sample' AND row_key='same'",
+            [workload],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, r#"{"data":{"reading":[-0.0]}}"#);
 }

@@ -8,7 +8,7 @@ const origin = "http://127.0.0.1:" + address;
 const screens = [
   ["lunch_poll", "Ranked lunch options", true],
   ["fabrichat", "General", true, true],
-  ["home", "Your profile", true],
+  ["home", "My Spaces", true],
   ["topics", "Board", true, true],
 ];
 

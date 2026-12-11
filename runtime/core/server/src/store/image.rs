@@ -179,25 +179,18 @@ impl Demand {
         let mut tables = Map::new();
         let mut count = 0;
         let mut bytes = 0usize;
-        {
-            let mut query = tx.prepare(
-                "SELECT relation,row_key,body FROM rows WHERE workload=? AND scope=?
-                 ORDER BY relation,row_key LIMIT ?",
-            )?;
-            let mut rows = query.query(params![self.workload, self.scope, MAX_DEMAND_ROWS + 1])?;
-            while let Some(row) = rows.next()? {
-                let table = row.get_ref(0)?.as_str().map_err(crate::Failure::internal)?;
-                let key = row.get_ref(1)?.as_str().map_err(crate::Failure::internal)?;
-                let body = row
-                    .get_ref(2)?
-                    .as_bytes()
-                    .map_err(crate::Failure::internal)?;
+        let complete = super::row_storage::visit(
+            &tx,
+            &self.workload,
+            &self.scope,
+            None,
+            |table, key, stored| {
                 count += 1;
-                bytes = bytes.saturating_add(table.len() + key.len() + body.len());
+                bytes = bytes.saturating_add(table.len() + key.len() + stored.byte_len());
                 if count > MAX_DEMAND_ROWS || bytes > MAX_DEMAND_BYTES {
-                    return Ok(None);
+                    return Ok(false);
                 }
-                let parsed = serde_json::from_slice::<Map<String, Value>>(body)?;
+                let parsed = stored.decode()?;
                 root.loaded
                     .entry(table.into())
                     .or_default()
@@ -209,7 +202,11 @@ impl Demand {
                     .as_object_mut()
                     .expect("snapshot table map")
                     .insert(key.into(), Value::Object(parsed));
-            }
+                Ok(true)
+            },
+        )?;
+        if !complete {
+            return Ok(None);
         }
         tx.commit()?;
         root.complete = true;
