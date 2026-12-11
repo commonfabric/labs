@@ -67,7 +67,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
 - **DATA-7.** A field's type distinguishes three things: a field that holds
   no value, a field that holds a value, and, in an update, a field the update
   does not mention. A read of a row that does not exist is a fourth thing,
-  and it is not a row of empty fields.
+  and it is not a row of empty fields. A field has one way of holding no
+  value (LANG-96). `null` is not it and is never stored in a field. A
+  grouping value or a distinct value that is part of a cause (DATA-17) may
+  be "no value", which has its own canonical encoding there, and is never
+  `null`.
 - **DATA-56.** Creating a row always creates a new row. No operation creates
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
@@ -461,6 +465,60 @@ pattern that owns it, or kept somewhere else and referred to.
   the source's indexes serve it. Two providers that store their rows
   differently satisfy the same input.
 
+### Shared text
+
+A field that several people edit at once is a _text field_. It reads as a
+string. What differs is how it is written: by edits that the core
+integrates in order, so that two people typing at once both keep what
+they typed.
+
+- **DATA-81.** A field typed `Text` holds a string and a version, which
+  starts at zero and grows by one with each committed edit. Every read of
+  it, in a derived value, a query, a text index, and a handler, gives the
+  string. Offsets into it count UTF-16 code units, as an index into a
+  JavaScript string does.
+- **DATA-82.** An _edit_ is a list of changes, each a range of the text
+  and the text that replaces it, stated against one version of the field.
+  An edit is an event's write like any other and is committed at the
+  event's position. An edit stated against an earlier version is mapped
+  through the edits committed since, and then applied: text inserted at
+  the same offset by two edits keeps the order of their commits, and a
+  change inside text that another edit deleted becomes an insertion where
+  the deletion began. The mapping is a function of the two edits alone, is
+  written in this specification's terms and tested against CodeMirror's
+  change sets, and is the same in both builds. An edit is refused as stale
+  only when the store no longer holds the edits since its version
+  (STORE-79).
+- **DATA-83.** A handler edits a text field with `applyChanges`, stated
+  against the text it read. A handler runs at one position, so its edit
+  has nothing to be mapped through. An assignment to a text field is the
+  edit that replaces the whole text. Each edit is attributed to the acting
+  principal of its event, so who changed what is known from the batch log
+  and is not something a client reports.
+- **DATA-84.** An _anchor_ is a value that names a text field of a row, an
+  offset in it, and a side. It is stored in a field typed `Anchor`, in any
+  row. In the transaction that commits an edit, the core moves every
+  anchor of that field through the edit: text inserted before an anchor
+  moves it, text inserted at an anchor goes on the anchor's side, and an
+  anchor inside deleted text moves to where the deletion began. A _range_ is
+  two anchors, the first with its side after and the second before, so
+  text typed at the start of a range is inside it and text typed at its
+  end is outside.
+- **DATA-85.** A handler makes an anchor from an offset and the version
+  the offset was read at, which a selection in an editor carries. The core
+  maps the offset through the edits committed since that version, as it
+  maps an edit. A handler never compares text to find out whether a
+  selection is still where it was.
+- **DATA-86.** The anchors of a text field are found through an index the
+  system keeps by the field they name, and the work of an edit is in
+  proportion to the anchors at or after its first change. An anchor is
+  removed with the row that holds it. An anchor whose text field's row was
+  removed reads as absent (DATA-15).
+- **DATA-87.** A comment, a highlight, and a bookmark are ordinary rows
+  that hold a range. A view reads a range's two offsets as numbers, and
+  they are values derived from the anchor, so a view that shows them
+  changes when an edit moves them.
+
 ### Removal
 
 - **DATA-53.** Removing a row removes the rows that it owns: its state rows
@@ -569,6 +627,15 @@ pattern that owns it, or kept somewhere else and referred to.
 - **T-DATA-14. Three kinds of nothing.** A field holding no value, a field
   holding zero or the empty string, a field an update omits, and a row that
   does not exist are told apart through an outer join and through a handler.
+  A row created with a field left out and one created with it as
+  `undefined` are the same, and an update that gives `undefined` empties a
+  field that an update leaving it out does not touch. Rows with no value
+  in the order key come last ascending and descending, through an index
+  and through the recomputing evaluator. Two rows with no value in a field
+  join on it and fall in one group. A response with a JSON null and one
+  with the key missing decode to `null` and `undefined`, and a declared
+  type that allows neither refuses both. A row type that includes `null`
+  does not compile.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.
@@ -590,6 +657,19 @@ pattern that owns it, or kept somewhere else and referred to.
   read their reference as absent. A new option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
+- **T-DATA-23. Shared text.** Three clients each make a generated
+  sequence of edits to one text field, stated against versions that lag by
+  a generated amount, and the events are committed in a generated order.
+  The text after every commit equals what a reference implementation of
+  CodeMirror's change sets gives for that order, in both builds, and every
+  client that applies the delivered edits holds that text. Anchors and
+  ranges placed before and during the sequence end where DATA-84 says: at
+  the start of a deletion that covered them, inside for text typed at a
+  range's start, and outside for text typed at its end. An anchor made
+  from a selection at an old version is where the selected text is now.
+  A handler's `applyChanges` in the same batch as a client's edit loses
+  neither. An edit against a version older than the store holds is refused
+  and changes nothing.
 - **T-DATA-22. Pattern references.** A host whose plan names no card
   pattern is given a reference with one input bound. It stores it, a
   second instance reads it and stores it again, and each makes an instance
@@ -630,6 +710,17 @@ pattern that owns it, or kept somewhere else and referred to.
 
 ## Open questions
 
+- **Shared values other than text.** DATA-81 to DATA-87 cover one string.
+  Rich text with marks, and a list that two people reorder at once, are
+  not covered. Whether they are further codecs over the same edits, or
+  rows and ranges over a text field, is not decided.
+- **Many anchors on one text.** DATA-86 moves each anchor after an edit's
+  first change. A text with thousands of anchors needs them kept by
+  position in a structure that moves a suffix in one step. The default is
+  the plain form, and the shared-note workload measures it.
+- **Edits made while offline for long.** An edit against a version the
+  store no longer holds is refused (STORE-79). What the person is offered
+  then, beyond their text as a copy, is a product decision.
 - **A home that goes away.** A pattern reference names one home. A space
   that has made an instance holds the plan itself, and a space that only
   stores the reference depends on the home. Whether a reference should

@@ -89,10 +89,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Tests.** A deliberately misformatted file and a clippy warning each fail
   the workflow.
 - **Out of scope.** Any engine code.
-- **Rules.** The ceiling on the WebAssembly build's size (CORE-17) is
-  proposed here from the cold-open target and the bytes the first screen
-  already carries, and the owner agrees to it before M1 starts. The check
-  that enforces it exists from this package on.
+- **Rules.** The WebAssembly build's size, compressed and not, is reported on
+  every pull request from this package on, with the difference from the base
+  commit's sizes, and fails nothing (CORE-17). The build is made twice and the
+  two are compared byte for byte (CORE-18). The ceiling is set in
+  [M8](m8-client.md).
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
@@ -117,9 +118,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
   machine and gives the procedure, and the test.
-- **Out of scope.** Choosing the machine. The owner chooses. This package
-  proposes candidates with their measured sync times.
-- **Done when.** The owner has chosen, and the test passes on that machine.
+- **Rules.** The machine is the host the controls of this milestone run
+  on. The document records its processor, memory, storage, operating
+  system, and the measured time of its sync call.
+- **Done when.** The document names the machine, and the test passes on
+  it.
 
 ### M0.7 Floors
 
@@ -218,11 +221,21 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       and writes one table. The milestone's record is that table with its
       notes, and it is the one record that holds M0's figures (TGT-37).
 - **Read first.** TGT-11, TGT-12, TGT-37, T-TGT-1.
-- **Files owned.** The results script and its output format.
+- **Files owned.** The results script and its output format, and the
+  marker script: it lists every `RULING-PENDING(...)` marker in the new
+  runtime's source with its file and line, and fails on a marker whose
+  identifier no parked or open row of "Rulings needed" cites, and on a
+  built requirement of such a row that has no marker.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
   its sum of floors from M0.7's table, lacks a control where one exists,
   or lacks its counts. A row for today's runtime carries the counts that
-  runtime can report, and names each count it cannot.
+  runtime can report, and names each count it cannot. The marker script
+  has tests of its own over a fixture tree and a fixture table of rows: it
+  passes when every marker names a requirement an unruled row cites and
+  every built requirement of such a row is marked; it fails, naming the
+  file and line, on a marker with an unknown identifier, on one whose row
+  the owner has ruled, and on a malformed marker; and it fails, naming the
+  requirement, when a built requirement of an unruled row has no marker.
 - **Done when.** The record is under
   `docs/history/development/performance/`, is listed in
   `docs/history/INDEX.md`, and says for each figure what it exercises and

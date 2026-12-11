@@ -157,6 +157,14 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
+- **STORE-81.** A field that holds no value is SQL `NULL` in a column of
+  its own and a cleared presence bit in the packed column, at every depth
+  of a nested record. Nothing else is stored as `NULL` in a field's
+  column, so `NULL` there always means no value. A key-encoded column of a
+  field a view orders on is never `NULL`: a row with no value has the
+  key's leading mark (CORE-91), so the index holds it and a window reads
+  it last. An opaque value is stored as its bytes, whatever `null` it
+  holds inside.
 - **STORE-78.** A row is not limited to scalar fields. A nested record
   that is one field (DATA-68) is stored as one value in the packed column,
   and so is a tagged union and an array of values. A nested field with an
@@ -217,6 +225,8 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
+| `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
+| `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
@@ -574,6 +584,16 @@ around it.
   integrity check of the file runs on a schedule and not on a wake, because
   its cost grows with the file.
 
+- **STORE-79.** Each committed edit of a text field is a row of
+  `text_ops`, written in the batch's transaction with the row's new text
+  and version. The store keeps a field's edits for at least the retention
+  window of the batch log, and an edit stated against an earlier version
+  than the oldest kept is refused as stale. Recovery needs nothing of this
+  table that the batch log does not hold.
+- **STORE-80.** Several edits to one text field in one batch write the
+  row's text once. The row holds the whole text, and the cost of a commit
+  grows with the text's length, which the shared-note workload measures.
+
 ### Retention
 
 Every table that only grows has a rule that shortens it.
@@ -731,6 +751,12 @@ after the database is closed and reopened.
   trimmed the file returns to a stated size. In paired worlds that differ
   only in whether a withheld row holds the same bytes, every observation
   of a viewer is the same.
+- **T-STORE-25. Edits of a text field.** After a crash at each step of a
+  commit that holds edits, the text, the version, the kept edits, and the
+  anchors agree with each other and with the batch log. Fifty edits to one
+  field in one batch write its row once. An edit against a version older
+  than the oldest kept edit is refused, and one against the oldest kept is
+  accepted.
 - **T-STORE-24. Visibility classes.** A relation holds 5,000 rows whose
   existence, order key, or reference is withheld from a viewer and 50 the
   viewer may read. A window of 50 through each index reads a number of

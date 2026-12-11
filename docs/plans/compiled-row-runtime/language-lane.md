@@ -166,7 +166,8 @@ needs L.3, and L.9 needs L.8.
 - **Rules.** The harness supplies string comparison, a table of labels
   per row for reads that require integrity, and wrapper values with a
   reason for unavailable inputs, as Verification says, and nothing else of
-  the engine.
+  the engine. The plain-evaluation halves of T-VIEW-24 and T-LABEL-29 are
+  written here.
 - **Out of scope.** The operations of [M6](m6-many-spaces.md) across
   spaces. They have no pattern source in L.1, and M6 holds them with the
   recomputation and paired-worlds tests.

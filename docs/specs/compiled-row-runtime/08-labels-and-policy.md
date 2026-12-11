@@ -79,6 +79,16 @@ across viewers is in
   reference. Without the evidence, DATA-76 applies in full. This
   requirement is proposed, and is a row of
   [Rulings needed](#rulings-needed).
+- **LABEL-95.** A text field's string, its version, and each of its kept
+  edits carry the field's label, and an edit is a write to the field that
+  integrity admits like any other (LABEL-46). An anchor's offset carries
+  the join of the label of the value its writer supplied and the label of
+  the text field, because the core computes the offset from the field's
+  edits, and which anchors an edit moved says where the edit fell. A
+  presence record is released only to sessions that may read the field,
+  because a caret's offset says where text is and how long it is. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-4.** An expiry time is kept beside the label and not inside it, so
   a sliding expiry creates no new identifier.
 - **LABEL-5.** Joins and checks are memoized by identifier. A memo entry is
@@ -727,10 +737,23 @@ No row holds up the build. This runtime is written new, and some of these
 can only be decided well once it runs and there are measurements and
 patterns written against it. A row with no ruling is built as the
 requirement it names proposes. Each site built on such a row carries a
-marker that names the row, so the sites can be listed. After the build the
-owner goes through every parked and open row with what was learned, rules
-on it, and the ruling is filed with the CFC specification. A ruling that
-differs from what was built changes the code at the marked sites.
+marker, so the sites can be listed. The marker is a comment of the form
+`RULING-PENDING(LABEL-92)`, naming the proposed requirement the site
+implements. A script lists every marker and fails when one names an
+identifier that no parked or open row cites, or when a parked or open
+row's requirement that has been built has no marker. It runs at every
+milestone's gate, and its list is what the owner reads at the revisit.
+
+A marked site refuses where the proposal is in doubt: it never admits a
+flow or a write that the proposed requirement would refuse, and where the
+proposal is itself a relaxation, such as a release by a gesture, the site
+is behind a setting that is off unless a deployment turns it on. After
+the build the owner goes through every parked and open row with what was
+learned, rules on it, and the ruling is filed with the CFC specification
+under the correspondence procedure, with its proof. A ruling that differs
+from what was built changes the code at the marked sites. The deployment
+does not move to this engine (D19) while a marker names a row with no
+ruling, unless the owner records for that row that it moves as built.
 
 ### Ruled by the owner
 
@@ -792,7 +815,8 @@ proposed.
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
-| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. |
+| The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
+| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 

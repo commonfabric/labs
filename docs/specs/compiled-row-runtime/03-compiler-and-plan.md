@@ -645,6 +645,7 @@ reports a cost and does not.
 | Unresolved name | A call, an identifier, a field, a component, or an event target does not resolve | Error |
 | Unresolved policy | A policy value does not resolve to a constant, or cannot be carried exactly | Error |
 | Mixed numbers | An operation has operands of two numeric types | Error |
+| `null` in stored state | A row type, an input, an output, an event's type, or a query's parameters includes `null`, or an expression whose type includes `null` is an order key or a grouping value (LANG-96, CORE-91) | Error |
 | Ambiguous absence | A field that may hold no value is read through a row that may not exist | Error |
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
