@@ -54,6 +54,12 @@ const dateOf = (
   return at === undefined ? undefined : nsecOf(at);
 };
 
+/** The fields the outcome `requests` holds under `id` has. */
+const fieldsOf = (
+  requests: Writable<Record<string, ChatRequestOutcome>>,
+  id: string,
+): string[] => Object.keys(requests.get()?.[id] ?? {});
+
 /** Whether `requests` holds an outcome under `id`. */
 const holds = (
   requests: Writable<Record<string, ChatRequestOutcome>>,
@@ -189,7 +195,8 @@ export default pattern(() => {
         assertion: assert(() =>
           dateOf(aged, "undated") !== undefined &&
           dateOf(aged, "undated") === dateOf(aged, "aged-trigger") &&
-          dateOf(aged, "pending") === undefined
+          !fieldsOf(aged, "pending").includes("at") &&
+          fieldsOf(aged, "pending").includes("status")
         ),
       },
       // An act that is no start shows nothing to the session.
