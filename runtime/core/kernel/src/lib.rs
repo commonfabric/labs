@@ -4,23 +4,64 @@
 
 use serde::{Deserialize, Serialize};
 
-mod decisions;
-mod flows;
+pub mod clearance;
+pub mod decisions;
+pub mod dictionary;
+mod factored;
+pub mod flows;
+mod integrity;
 
+pub use clearance::Clearance;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
+pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
+pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+pub use integrity::{
+    DerivedIntegrity, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
+    PinnedSourcePattern, integrity_satisfies_floor,
+};
 
-/// Supported confidentiality atoms from the pinned specification.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+/// Supported confidentiality and principal atoms from the pinned specification.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
     User(String),
+    Service(String),
     DisplayableToUser(String),
     Expires(u64),
     Ttl(u64),
+    Runtime { environment: RuntimeEnvironment },
+}
+
+/// Standard runtime principal environments from §4.1.2.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RuntimeEnvironment {
+    Local {
+        device_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        platform: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        app_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attestation: Option<String>,
+    },
+    Confidential {
+        tee: String,
+        provider: String,
+        image_hash: String,
+        attestation: String,
+    },
+    Server {
+        operator: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        image_hash: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        attestation: Option<String>,
+    },
 }
 
 /// A disjunction of alternatives.
@@ -30,20 +71,61 @@ pub type Clause = Vec<Atom>;
 pub type Confidentiality = Vec<Clause>;
 
 /// Integrity witnesses supported by the current kernel.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum IntegrityAtom {
     PolicyCertified {
         policy_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enforcer: Option<Atom>,
     },
     AuthoredBy {
         sender: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+    },
+    ExternalIngest(ExternalIngest),
+    /// Environment provenance from a measured runtime image.
+    RuntimeImage {
+        image_hash: String,
     },
 }
 
+/// Trusted admission evidence for the exact bytes named by `value_digest`.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ExternalIngest {
+    Channel {
+        channel: String,
+        audience: String,
+        received_at: String,
+        value_digest: String,
+    },
+    Fetch {
+        kind: IngestKind,
+        pinned_source: PinnedSource,
+        received_at: String,
+        value_digest: String,
+    },
+}
+
+/// The discriminator on a pinned fetch receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestKind {
+    Fetch,
+}
+
+/// The exact source revision observed by a fetch boundary.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSource {
+    pub url: String,
+    pub commit_sha: String,
+}
+
 /// A confidentiality conjunction and a set of integrity witnesses.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Label {
     pub confidentiality: Confidentiality,
@@ -57,8 +139,12 @@ pub struct Principal<'a> {
 }
 
 #[cfg(test)]
+mod vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decisions::verify_required_integrity_coherent;
 
     fn disclosure(actor: &str) -> Atom {
         Atom::User(actor.into())
@@ -99,6 +185,7 @@ mod tests {
     fn joins_confidential_alternatives_and_only_shared_hereditary_evidence() {
         let shared = IntegrityAtom::PolicyCertified {
             policy_id: "safety".into(),
+            enforcer: None,
         };
         let direct = IntegrityAtom::AuthoredBy {
             sender: "ada".into(),
@@ -142,6 +229,46 @@ mod tests {
         assert!(!is_more_restrictive_cnf(
             &restricted,
             &[vec![disclosure("ada")]]
+        ));
+    }
+
+    #[test]
+    fn rejects_conflicting_bindings_before_checking_consumed_labels() {
+        let agreeing = [("owner", "alice"), ("owner", "alice")];
+        let conflicting = [("owner", "alice"), ("owner", "bob")];
+        assert!(verify_required_integrity_coherent(&[], &[], &agreeing));
+        assert!(!verify_required_integrity_coherent(&[], &[], &conflicting));
+    }
+
+    #[test]
+    fn requires_a_shared_carried_witness_for_each_pattern() {
+        let alice = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m1".into()),
+        }];
+        let later = [IntegrityAtom::AuthoredBy {
+            sender: "alice".into(),
+            message_id: Some("m2".into()),
+        }];
+        let required = [IntegrityPattern::AuthoredBy {
+            sender: Some("alice".into()),
+            message_id: None,
+        }];
+        let bindings: [(&str, &str); 0] = [];
+        assert!(verify_required_integrity_coherent(
+            &required,
+            &[&alice, &alice],
+            &bindings
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[&alice, &later],
+            &bindings
+        ));
+        assert!(!verify_required_integrity_coherent(
+            &required,
+            &[],
+            &bindings
         ));
     }
 }
