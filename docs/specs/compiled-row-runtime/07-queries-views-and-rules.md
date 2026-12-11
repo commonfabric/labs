@@ -811,19 +811,18 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   drops the row under `skip`, and over a pending field is pending. A
   pending result writes nothing to the store. A reason whose label the
   viewer may not read arrives as refused with no message.
-- **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000
-  groups whose contributors are of two classes that rank the groups alike
-  reads a number of derived rows proportional to 50 for a count, on a
-  first read and for a new viewer class. Where one class contributes `i`
-  to group `i` and the other 10,000 less `i`, and one group in the middle
-  has the highest total, the result is exact, the walk stops at its
-  budget, the first read for that set of classes builds the combined
-  relation once and reports it, and every later read by any viewer of
-  that set is proportional to 50. A group gains one contributor of lower integrity and loses it
-  again, and its integrity equals what recomputation gives. A write to a
-  relation that a filter looks up changes the outer rows it affects and
-  scans no relation. A latest-state rule whose handler reads a field it
-  writes fails to compile.
+- **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000 groups
+  whose contributors are of two classes that rank the groups alike reads a
+  number of derived rows proportional to 50 for a count, on a first read and
+  for a new viewer class. Where one class contributes `i` to group `i` and the
+  other 10,000 less `i`, and one group in the middle has the highest total, the
+  result is exact, the walk stops at its budget, the first read for that set of
+  classes builds the combined relation once and reports it, and every later
+  read by any viewer of that set is proportional to 50. A group gains one
+  contributor of lower integrity and loses it again, and its integrity equals
+  what recomputation gives. A write to a relation that a filter looks up
+  changes the outer rows it affects and scans no relation. A latest-state rule
+  whose handler reads a field it writes fails to compile.
 
 ## Interfaces to other modules
 
