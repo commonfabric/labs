@@ -3,6 +3,41 @@
 use super::{PlanRejection::*, *};
 use schema::Fields;
 
+fn operator_work(operator: &Operator) -> usize {
+    match operator {
+        Operator::Input { arguments, .. } => arguments.len(),
+        Operator::Join { on, .. } => on.len(),
+        Operator::Group { aggregates, .. } => aggregates.len(),
+        Operator::Window { spec, .. } => spec.order.len(),
+        Operator::Union { sources } | Operator::Apply { sources, .. } => sources.len(),
+        _ => 0,
+    }
+}
+
+fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
+    match operator {
+        Operator::Join { left, right, .. } => vec![left, right],
+        Operator::Union { sources } | Operator::Apply { sources, .. } => {
+            sources.iter_mut().collect()
+        }
+        Operator::Lookup { from, .. }
+        | Operator::Filter { from, .. }
+        | Operator::Map { from, .. }
+        | Operator::Group { from, .. }
+        | Operator::Window { from, .. }
+        | Operator::PerRow { from, .. }
+        | Operator::PerRowRef { from, .. }
+        | Operator::Members { from, .. }
+        | Operator::Distinct { from, .. }
+        | Operator::TextSearch { from, .. }
+        | Operator::Nearest { from, .. } => vec![from],
+        Operator::Scan { .. }
+        | Operator::Input { .. }
+        | Operator::PointRead { .. }
+        | Operator::CollectionPointRead { .. } => vec![],
+    }
+}
+
 impl Schema<'_> {
     pub fn queries_and_views(&self) -> Check {
         for (&id, query) in &self.plan.queries {
@@ -15,7 +50,7 @@ impl Schema<'_> {
             let mut sources = Vec::with_capacity(query.nodes.len());
             let mut identities = Vec::with_capacity(query.nodes.len());
             for (index, node) in query.nodes.iter().enumerate() {
-                self.ty(node.row_type)?;
+                self.storable(node.row_type)?;
                 check.operator(index, node, &identities)?;
                 if query.evaluation == Evaluation::Incremental {
                     check.incremental(id, &sources, &node.operator)?;
@@ -454,8 +489,7 @@ impl QueryCheck<'_, '_> {
     ) -> Check {
         require(
             *identity != ElementIdentity::Untraced
-                && source.identity == *identity
-                && source.output == *edge
+                && source.output.row_type == edge.row_type
                 && source.row_set_mode == self.query.row_set_mode,
             QueryIdentity,
         )?;
@@ -471,45 +505,56 @@ impl QueryCheck<'_, '_> {
             source.parameters == self.query.parameters && source.guards == self.query.guards,
             QueryIdentity,
         )?;
-        let mut pending = vec![edge.node];
-        let mut compared = std::collections::BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !compared.insert(id) {
+
+        let mut pending = vec![(edge.node, source.output.node)];
+        let mut mapping = BTreeMap::new();
+        let mut reverse = BTreeMap::new();
+        while let Some((consumer, producer)) = pending.pop() {
+            self.schema.charge(1)?;
+            if let Some(previous) = mapping.insert(consumer, producer) {
+                require(previous == producer, QueryIdentity)?;
                 continue;
             }
-            self.schema.charge(1)?;
-            let index = id.0 as usize;
-            let node = &self.query.nodes[index];
-            match &node.operator {
-                Operator::Input { arguments, .. } => self.schema.charge(arguments.len())?,
-                Operator::Join {
-                    left, right, on, ..
-                } => {
-                    self.schema.charge(on.len())?;
-                    pending.extend([left.node, right.node]);
-                }
-                Operator::Group {
-                    from, aggregates, ..
-                } => {
-                    self.schema.charge(aggregates.len())?;
-                    pending.push(from.node);
-                }
-                Operator::Window { from, spec } => {
-                    self.schema.charge(spec.order.len())?;
-                    pending.push(from.node);
-                }
-                Operator::Distinct { from, .. }
-                | Operator::Filter { from, .. }
-                | Operator::Lookup { from, .. }
-                | Operator::Map { from, .. }
-                | Operator::Members { from, .. }
-                | Operator::Nearest { from, .. }
-                | Operator::TextSearch { from, .. } => pending.push(from.node),
-                _ => {}
+            require(reverse.insert(producer, consumer).is_none(), QueryIdentity)?;
+            let consumer = self
+                .query
+                .nodes
+                .get(consumer.0 as usize)
+                .ok_or(QueryIdentity)?;
+            let producer = source.nodes.get(producer.0 as usize).ok_or(QueryIdentity)?;
+            require(consumer.row_type == producer.row_type, QueryIdentity)?;
+            self.schema
+                .charge(operator_work(&consumer.operator) + operator_work(&producer.operator))?;
+            let mut normalized = consumer.operator.clone();
+            let mut upstream = producer.operator.clone();
+            let children = operator_edges(&mut normalized);
+            let upstream_children = operator_edges(&mut upstream);
+            require(children.len() == upstream_children.len(), QueryIdentity)?;
+            for (child, upstream_child) in children.into_iter().zip(upstream_children) {
+                pending.push((child.node, upstream_child.node));
+                child.node = upstream_child.node;
             }
-            require(source.nodes.get(index) == Some(node), QueryIdentity)?;
+            require(normalized == producer.operator, QueryIdentity)?;
         }
-        Ok(())
+
+        let mapped = |id: NodeId| mapping.get(&id).copied().ok_or(QueryIdentity);
+        let normalized = match *identity {
+            ElementIdentity::Input { from } => ElementIdentity::Input {
+                from: mapped(from)?,
+            },
+            ElementIdentity::Join { left, right, site } => ElementIdentity::Join {
+                left: mapped(left)?,
+                right: mapped(right)?,
+                site,
+            },
+            ElementIdentity::SubKey { from, key, site } => ElementIdentity::SubKey {
+                from: mapped(from)?,
+                key,
+                site,
+            },
+            _ => identity.clone(),
+        };
+        require(normalized == source.identity, QueryIdentity)
     }
 
     pub(super) fn operator(

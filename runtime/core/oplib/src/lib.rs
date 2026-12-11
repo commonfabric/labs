@@ -4,6 +4,7 @@
 
 pub mod collections;
 pub mod numeric;
+pub mod profile;
 pub mod search;
 pub mod text;
 pub mod tokenize;

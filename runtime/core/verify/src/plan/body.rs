@@ -1,5 +1,7 @@
 //! Structured SSA, definite assignment, and instruction verification.
 
+use std::cell::RefCell;
+
 use super::{PlanRejection::*, effects::*, *};
 
 mod data;
@@ -8,7 +10,7 @@ mod state;
 #[derive(Clone, Copy)]
 struct Value {
     ty: TypeId,
-    origins: u128,
+    provenance: Provenance,
     tag: Tag,
 }
 
@@ -24,19 +26,43 @@ impl Value {
     fn new(ty: TypeId, origins: u128) -> Self {
         Self {
             ty,
-            origins,
+            provenance: Provenance::from(origins),
             tag: Tag::Unknown,
         }
     }
 }
 
-type Locals = Vec<Option<u128>>;
+#[derive(Clone, Copy, Default)]
+struct Provenance {
+    origins: u128,
+    record: Option<usize>,
+}
+
+impl From<u128> for Provenance {
+    fn from(origins: u128) -> Self {
+        Self {
+            origins,
+            record: None,
+        }
+    }
+}
+
+impl Provenance {
+    fn join(self, other: Self) -> Self {
+        Self {
+            origins: self.origins | other.origins,
+            record: self.record.filter(|record| Some(*record) == other.record),
+        }
+    }
+}
+
+type Locals = Vec<Option<Provenance>>;
 
 struct Frame<'a> {
     body: &'a Block,
     looping: bool,
     exit_locals: Option<Locals>,
-    exit_origins: u128,
+    exit_provenance: Option<Provenance>,
 }
 
 struct Body<'s, 'p> {
@@ -45,6 +71,8 @@ struct Body<'s, 'p> {
     id: FunctionId,
     return_type: TypeId,
     parameter_origins: u128,
+    records: RefCell<Vec<BTreeMap<u32, Provenance>>>,
+    regexes: &'s CompiledRegexes,
 }
 
 struct InstructionCheck<'a, 's, 'p> {
@@ -54,7 +82,7 @@ struct InstructionCheck<'a, 's, 'p> {
 }
 
 impl Schema<'_> {
-    pub fn function_bodies(&self) -> Check {
+    pub fn function_bodies(&self, regexes: &CompiledRegexes) -> Check {
         for (index, function) in self.plan.functions.iter().enumerate() {
             let (parameters, result) = self.signature(function.signature)?;
             require(
@@ -86,6 +114,8 @@ impl Schema<'_> {
                 id: FunctionId(index as u32),
                 return_type: result,
                 parameter_origins,
+                records: RefCell::default(),
+                regexes,
             };
             body.block(
                 &function.body,
@@ -100,14 +130,18 @@ impl Schema<'_> {
 }
 
 /// Joins all paths that can leave a block, retaining only definitely assigned locals.
-fn merge(exit: &mut Option<Locals>, locals: &[Option<u128>]) {
+fn merge(exit: &mut Option<Locals>, locals: &[Option<Provenance>]) {
     if let Some(prior) = exit {
         for (left, right) in prior.iter_mut().zip(locals) {
-            *left = left.zip(*right).map(|(a, b)| a | b);
+            *left = left.zip(*right).map(|(a, b)| a.join(b));
         }
     } else {
         *exit = Some(locals.to_vec());
     }
+}
+
+fn merge_provenance(exit: &mut Option<Provenance>, value: Provenance) {
+    *exit = Some(exit.map_or(value, |prior| prior.join(value)));
 }
 
 impl<'p> Body<'_, 'p> {
@@ -118,7 +152,7 @@ impl<'p> Body<'_, 'p> {
         mut locals: Locals,
         looping: bool,
         frames: &mut Vec<Frame<'p>>,
-    ) -> Check<(Option<Locals>, u128)> {
+    ) -> Check<(Option<Locals>, Provenance)> {
         require(frames.len() <= 12, BlockDepth)?;
         require(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
@@ -138,7 +172,7 @@ impl<'p> Body<'_, 'p> {
             body: block,
             looping,
             exit_locals: None,
-            exit_origins: 0,
+            exit_provenance: None,
         });
         let mut slots: Vec<_> = arguments.iter().copied().map(Some).collect();
         for instruction in &block.instructions {
@@ -150,18 +184,17 @@ impl<'p> Body<'_, 'p> {
                 slots: &slots,
                 result: instruction.result,
             };
-            let origins = self.instruction(&check, &instruction.operation, &mut locals, frames)?;
-            let origins = if let Some(ty) = instruction.result
+            let mut provenance =
+                self.instruction(&check, &instruction.operation, &mut locals, frames)?;
+            if let Some(ty) = instruction.result
                 && self.schema.contains_reference(ty)?
             {
-                if origins == 0 || matches!(instruction.operation, Operation::Call { .. }) {
-                    origins | UNBOUND
-                } else {
-                    origins
+                if provenance.origins == 0 {
+                    provenance.origins = UNBOUND;
                 }
             } else {
-                0
-            };
+                provenance = Provenance::default();
+            }
             slots.push(instruction.result.map(|ty| {
                 let tag = match instruction.operation {
                     Operation::OptionalSome { .. } => Tag::Case(1),
@@ -173,7 +206,11 @@ impl<'p> Body<'_, 'p> {
                     }
                     _ => Tag::Unknown,
                 };
-                Value { ty, origins, tag }
+                Value {
+                    ty,
+                    provenance,
+                    tag,
+                }
             }));
         }
         let check = InstructionCheck {
@@ -184,9 +221,9 @@ impl<'p> Body<'_, 'p> {
         match &block.exit {
             Exit::Yield { value } => {
                 require(frames.len() > 1, InvalidExit)?;
-                let bits = check.exit_value(*value, block.result, BranchSignature)?;
+                let provenance = check.exit_value(*value, block.result, BranchSignature)?;
                 let frame = frames.last_mut().ok_or(InvalidExit)?;
-                frame.exit_origins |= bits;
+                merge_provenance(&mut frame.exit_provenance, provenance);
                 merge(&mut frame.exit_locals, &locals);
             }
             Exit::Branch { target } => self.branch(&check, target, &locals, frames)?,
@@ -210,14 +247,14 @@ impl<'p> Body<'_, 'p> {
             }
         }
         let frame = frames.pop().ok_or(InvalidExit)?;
-        Ok((frame.exit_locals, frame.exit_origins))
+        Ok((frame.exit_locals, frame.exit_provenance.unwrap_or_default()))
     }
 
     fn branch(
         &self,
         check: &InstructionCheck<'_, '_, 'p>,
         branch: &Branch,
-        locals: &[Option<u128>],
+        locals: &[Option<Provenance>],
         frames: &mut [Frame<'p>],
     ) -> Check {
         let index = frames
@@ -234,8 +271,8 @@ impl<'p> Body<'_, 'p> {
                     [value] => Some(*value),
                     _ => return Err(BranchSignature),
                 };
-                frame.exit_origins |=
-                    check.exit_value(value, frame.body.result, BranchSignature)?;
+                let provenance = check.exit_value(value, frame.body.result, BranchSignature)?;
+                merge_provenance(&mut frame.exit_provenance, provenance);
                 merge(&mut frame.exit_locals, locals);
             }
             BranchKind::Continue => {
@@ -252,8 +289,8 @@ impl<'p> Body<'_, 'p> {
         operation: &'p Operation,
         locals: &mut Locals,
         frames: &mut Vec<Frame<'p>>,
-    ) -> Check<u128> {
-        let origins = match operation {
+    ) -> Check<Provenance> {
+        let provenance = match operation {
             Operation::LocalGet { local } => {
                 let ty = self
                     .function
@@ -271,8 +308,8 @@ impl<'p> Body<'_, 'p> {
                     .ok_or(UnknownLocal(*local))?;
                 let value = check.typed(*value, *ty)?;
                 check.exact_result(None)?;
-                locals[local.0 as usize] = Some(value.origins);
-                0
+                locals[local.0 as usize] = Some(value.provenance);
+                Provenance::default()
             }
             Operation::Block { arm } => {
                 self.arms(check, [(arm.as_ref(), None)].into_iter(), locals, frames)?
@@ -335,7 +372,8 @@ impl<'p> Body<'_, 'p> {
                 // Later iterations can receive any compatible argument or local reference.
                 for value in &mut values {
                     if self.schema.contains_reference(value.ty)? {
-                        value.origins |= self.parameter_origins | UNBOUND;
+                        value.provenance =
+                            (value.provenance.origins | self.parameter_origins | UNBOUND).into();
                     }
                     value.tag = Tag::Unknown;
                 }
@@ -343,7 +381,7 @@ impl<'p> Body<'_, 'p> {
                     if let Some(assigned) = assigned
                         && self.schema.contains_reference(ty)?
                     {
-                        *assigned |= self.parameter_origins | UNBOUND;
+                        *assigned = (assigned.origins | self.parameter_origins | UNBOUND).into();
                     }
                 }
                 let (after, origins) = self.block(body, &values, locals.clone(), true, frames)?;
@@ -355,10 +393,13 @@ impl<'p> Body<'_, 'p> {
             Operation::Call {
                 function,
                 arguments,
-            } => check.call(*function, arguments)?,
-            _ => return check.data_or_state(operation),
+            } => check.call(*function, arguments)?.into(),
+            _ => {
+                let origins = check.data_or_state(operation)?;
+                check.project_provenance(operation, origins)?
+            }
         };
-        Ok(origins)
+        Ok(provenance)
     }
 
     fn arms(
@@ -367,9 +408,9 @@ impl<'p> Body<'_, 'p> {
         arms: impl Iterator<Item = (&'p Arm, Option<(ValueId, u32)>)>,
         locals: &mut Locals,
         frames: &mut Vec<Frame<'p>>,
-    ) -> Check<u128> {
+    ) -> Check<Provenance> {
         let mut after = None;
-        let mut origins = 0;
+        let mut provenance = None;
         for (arm, refinement) in arms {
             require(arm.body.result == check.result, BranchSignature)?;
             let mut args =
@@ -384,16 +425,16 @@ impl<'p> Body<'_, 'p> {
                     arg.tag = Tag::Unknown;
                 }
             }
-            let (flow, bits) = self.block(&arm.body, &args, locals.clone(), false, frames)?;
+            let (flow, result) = self.block(&arm.body, &args, locals.clone(), false, frames)?;
             if let Some(flow) = flow {
                 merge(&mut after, &flow);
+                merge_provenance(&mut provenance, result);
             }
-            origins |= bits;
         }
         if let Some(after) = after {
             *locals = after;
         }
-        Ok(origins)
+        Ok(provenance.unwrap_or_default())
     }
 }
 
@@ -448,10 +489,10 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         id: Option<ValueId>,
         expected: Option<TypeId>,
         rejection: PlanRejection,
-    ) -> Check<u128> {
+    ) -> Check<Provenance> {
         let value = id.map(|id| self.value(id)).transpose()?;
         require(value.map(|value| value.ty) == expected, rejection)?;
-        Ok(value.map_or(0, |value| value.origins))
+        Ok(value.map_or_else(Provenance::default, |value| value.provenance))
     }
 
     fn arguments(
@@ -487,6 +528,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     fn cover_call(&self, function: FunctionId, values: &[Value]) -> Check {
         let s = self.schema();
         let target = s.function(function)?;
+        let (parameters, _) = s.signature(target.signature)?;
         require(
             self.body.function.calls.contains(&function),
             UndeclaredCall(function),
@@ -494,24 +536,36 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         if self.body.function.kind == FunctionKind::Pure {
             require(target.kind == FunctionKind::Pure, PureEffects)?;
         }
-        cover(s, &self.body.function.effects, &target.effects, |param| {
-            values
-                .get(param.0 as usize)
-                .map(|value| (value.origins, Some(value.ty)))
-                .ok_or(UnknownParameter(param))
-        })?;
+        cover(
+            s,
+            &self.body.function.effects,
+            &target.effects,
+            parameters,
+            |param| {
+                values
+                    .get(param.0 as usize)
+                    .map(|value| (value.provenance.origins, Some(value.ty)))
+                    .ok_or(UnknownParameter(param))
+            },
+        )?;
         for (index, &value) in values.iter().enumerate() {
             let parameter = ParameterId(index as u32);
-            s.cover_binding(self.body.id, function, parameter, value.ty, value.origins)?;
+            s.cover_binding(
+                self.body.id,
+                function,
+                parameter,
+                value.ty,
+                value.provenance.origins,
+            )?;
         }
         Ok(())
     }
 
     fn call(&self, id: FunctionId, arguments: &[ValueId]) -> Check<u128> {
-        let (result, values) = self.call_arguments(id, arguments)?;
+        let (result, _) = self.call_arguments(id, arguments)?;
         if self.result.is_some() || !matches!(self.schema().ty(result)?, TypeDef::Unit) {
             self.exact_result(Some(result))?;
         }
-        Ok(values.iter().fold(0, |bits, value| bits | value.origins))
+        Ok(UNBOUND)
     }
 }

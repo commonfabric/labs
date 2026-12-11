@@ -15,7 +15,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::Copy { value } => {
                 let value = self.value(*value)?;
                 self.exact_result(Some(value.ty))?;
-                value.origins
+                value.provenance.origins
             }
             Operation::Null => {
                 self.result(&TypeDef::FunctionLocal {
@@ -99,22 +99,16 @@ impl InstructionCheck<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
-                let signature = profile::library_signature(*op)?;
-                require(
-                    arguments.len() == signature.arguments.len(),
-                    LibraryArity(*op),
+                profile::library_call(
+                    s,
+                    *op,
+                    arguments
+                        .iter()
+                        .map(|&id| self.value(id).map(|value| value.ty)),
+                    *regex,
+                    self.body.regexes,
+                    self.result,
                 )?;
-                for (&argument, ty) in arguments.iter().zip(signature.arguments) {
-                    self.operand(argument, ty)?;
-                }
-                require(signature.regex == regex.is_some(), InvalidConstant)?;
-                if let Some(regex) = regex {
-                    require(
-                        matches!(s.constant(*regex)?, Constant::Regex { .. }),
-                        InvalidConstant,
-                    )?;
-                }
-                self.result(&signature.result)?;
                 0
             }
             Operation::RecordNew { fields } => self.record_fields(self.outcome()?, fields, true)?,
@@ -124,12 +118,12 @@ impl InstructionCheck<'_, '_, '_> {
                     return Err(OperandType);
                 };
                 self.field_result(lookup(fields, *field, UnknownField(FieldId(*field)))?)?;
-                value.origins
+                value.provenance.origins
             }
             Operation::RecordWith { record, fields } => {
                 let value = self.value(*record)?;
                 self.exact_result(Some(value.ty))?;
-                value.origins | self.record_fields(s.ty(value.ty)?, fields, false)?
+                value.provenance.origins | self.record_fields(s.ty(value.ty)?, fields, false)?
             }
             Operation::OptionalNone => {
                 require(
@@ -141,7 +135,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::OptionalSome { value } => {
                 let value = self.value(*value)?;
                 self.result(&TypeDef::Optional { value: value.ty })?;
-                value.origins
+                value.provenance.origins
             }
             Operation::OptionalIsSome { value } => {
                 require(
@@ -158,13 +152,14 @@ impl InstructionCheck<'_, '_, '_> {
                 let value = self.value(*value)?;
                 require(value.tag == Tag::Case(1), UnprovenProjection)?;
                 self.exact_result(Some(*ty))?;
-                value.origins
+                value.provenance.origins
             }
             Operation::UnionNew { tag, value } => {
                 let TypeDef::Union { cases } = self.outcome()? else {
                     return Err(ResultType);
                 };
                 self.typed(*value, *cases.get(tag).ok_or(OperandType)?)?
+                    .provenance
                     .origins
             }
             Operation::UnionTag { value } => {
@@ -182,7 +177,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let union = self.value(*union)?;
                 require(union.tag == Tag::Case(*tag), UnprovenProjection)?;
                 self.exact_result(Some(*cases.get(tag).ok_or(OperandType)?))?;
-                union.origins
+                union.provenance.origins
             }
             Operation::EnumEq { left, right } => {
                 let value = self.value(*left)?;
@@ -213,7 +208,7 @@ impl InstructionCheck<'_, '_, '_> {
                     OutOfRange::Fault => self.exact_result(Some(element))?,
                     OutOfRange::Absent => self.result(&TypeDef::Optional { value: element })?,
                 }
-                array.origins
+                array.provenance.origins
             }
             Operation::ArrayPush { array, value }
             | Operation::ArraySet { array, value, .. }
@@ -226,7 +221,7 @@ impl InstructionCheck<'_, '_, '_> {
                     _ => {}
                 }
                 self.exact_result(Some(array.ty))?;
-                array.origins | value.origins
+                array.provenance.origins | value.provenance.origins
             }
             Operation::ArraySlice { array, start, end } => {
                 self.slice(*start, *end)?;
@@ -239,7 +234,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::ArrayPop { array } | Operation::ArrayShift { array } => {
                 let (value, _) = self.array(*array)?;
                 self.exact_result(Some(value.ty))?;
-                value.origins
+                value.provenance.origins
             }
             Operation::ArraySplice {
                 array,
@@ -262,7 +257,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let (params, result) = s.pure(*compare)?;
                 require(params.starts_with(&[element, element]), FunctionSignature)?;
                 let mut values = self.arguments(captures, &params[2..], FunctionSignature)?;
-                let item = Value::new(element, array.origins);
+                let item = Value::new(element, array.provenance.origins);
                 values.splice(..0, [item, item]);
                 require(
                     matches!(s.ty(result)?, TypeDef::Number | TypeDef::Int),
@@ -270,7 +265,7 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 self.cover_call(*compare, &values)?;
                 self.exact_result(Some(array.ty))?;
-                array.origins
+                array.provenance.origins
             }
             Operation::MapNew { entries } => {
                 let TypeDef::Map { key, value } = self.outcome()? else {
@@ -278,8 +273,8 @@ impl InstructionCheck<'_, '_, '_> {
                 };
                 let mut bits = 0;
                 for entry in entries {
-                    bits |= self.typed(entry.key, *key)?.origins
-                        | self.typed(entry.value, *value)?.origins;
+                    bits |= self.typed(entry.key, *key)?.provenance.origins
+                        | self.typed(entry.value, *value)?.provenance.origins;
                 }
                 bits
             }
@@ -299,11 +294,13 @@ impl InstructionCheck<'_, '_, '_> {
                 match operation {
                     Operation::MapGet { .. } => {
                         self.result(&TypeDef::Optional { value: *value })?;
-                        map.origins
+                        map.provenance.origins
                     }
                     Operation::MapSet { value: id, .. } => {
                         self.exact_result(Some(map.ty))?;
-                        map.origins | key.origins | self.typed(*id, *value)?.origins
+                        map.provenance.origins
+                            | key.provenance.origins
+                            | self.typed(*id, *value)?.provenance.origins
                     }
                     Operation::MapHas { .. } => {
                         self.result(&TypeDef::Bool)?;
@@ -311,7 +308,7 @@ impl InstructionCheck<'_, '_, '_> {
                     }
                     _ => {
                         self.exact_result(Some(map.ty))?;
-                        map.origins
+                        map.provenance.origins
                     }
                 }
             }
@@ -344,7 +341,7 @@ impl InstructionCheck<'_, '_, '_> {
                         )?;
                     }
                 }
-                map.origins
+                map.provenance.origins
             }
             Operation::SetNew { values } => {
                 let TypeDef::Set { element } = self.outcome()? else {
@@ -365,7 +362,7 @@ impl InstructionCheck<'_, '_, '_> {
                     0
                 } else {
                     self.exact_result(Some(set.ty))?;
-                    set.origins | value.origins
+                    set.provenance.origins | value.provenance.origins
                 }
             }
             Operation::SetSize { set }
@@ -380,7 +377,7 @@ impl InstructionCheck<'_, '_, '_> {
                     Operation::SetClear { .. } => self.exact_result(Some(set.ty))?,
                     _ => self.result(&TypeDef::Array { element: *element })?,
                 }
-                set.origins
+                set.provenance.origins
             }
             Operation::RefEq { left, right } => {
                 let left = self.value(*left)?;
@@ -415,6 +412,56 @@ impl InstructionCheck<'_, '_, '_> {
             _ => return self.state(operation),
         };
         Ok(origins)
+    }
+
+    pub(super) fn project_provenance(
+        &self,
+        operation: &Operation,
+        origins: u128,
+    ) -> Check<Provenance> {
+        let records = &self.body.records;
+        let (base, fields) = match operation {
+            Operation::RecordNew { fields } => (None, fields),
+            Operation::RecordWith { record, fields } => {
+                (self.value(*record)?.provenance.record, fields)
+            }
+            Operation::Copy { value }
+            | Operation::OptionalSome { value }
+            | Operation::OptionalGet { value }
+            | Operation::UnionNew { value, .. }
+            | Operation::UnionGet { union: value, .. } => {
+                return Ok(self.value(*value)?.provenance);
+            }
+            Operation::RowGet {
+                row: record,
+                field: FieldId(field),
+            }
+            | Operation::RecordGet { record, field } => {
+                let provenance = self.value(*record)?.provenance;
+                return Ok(provenance.record.map_or_else(
+                    || origins.into(),
+                    |id| records.borrow()[id].get(field).copied().unwrap_or_default(),
+                ));
+            }
+            _ => return Ok(origins.into()),
+        };
+        let mut records = records.borrow_mut();
+        let (index, mut entries) = (records.len(), BTreeMap::new());
+        if let Some(base) = base {
+            self.schema().charge(records[base].len())?;
+            entries = records[base].clone();
+        } else if matches!(operation, Operation::RecordWith { .. }) {
+            return Ok(origins.into());
+        }
+        self.schema().charge(fields.len())?;
+        for field in fields {
+            entries.insert(field.field, self.value(field.value)?.provenance);
+        }
+        records.push(entries);
+        Ok(Provenance {
+            origins,
+            record: Some(index),
+        })
     }
 
     fn binary(
@@ -479,7 +526,7 @@ impl InstructionCheck<'_, '_, '_> {
                         && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value } if *value == field.ty)),
                 OperandType,
             )?;
-            origins |= value.origins;
+            origins |= value.provenance.origins;
         }
         require(
             !complete || required.iter().all(|slot| seen.contains(slot)),
@@ -499,13 +546,13 @@ impl InstructionCheck<'_, '_, '_> {
     fn same_array(&self, id: ValueId) -> Check<u128> {
         let (array, _) = self.array(id)?;
         self.exact_result(Some(array.ty))?;
-        Ok(array.origins)
+        Ok(array.provenance.origins)
     }
 
     fn elements(&self, elements: &[ValueId], ty: TypeId) -> Check<u128> {
-        elements
-            .iter()
-            .try_fold(0, |bits, &id| Ok(bits | self.typed(id, ty)?.origins))
+        elements.iter().try_fold(0, |bits, &id| {
+            Ok(bits | self.typed(id, ty)?.provenance.origins)
+        })
     }
 
     fn index(&self, index: ValueId) -> Check {

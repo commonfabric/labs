@@ -20,33 +20,46 @@ impl Schema<'_> {
             require(function.kind == FunctionKind::Handler, InvalidFunctionKind)?;
             let (parameters, result) = self.signature(function.signature)?;
             self.row(handler.argument_row_type)?;
-            self.ty(handler.result)?;
+            self.storable(handler.argument_row_type)?;
+            self.storable(handler.result)?;
             require(
                 parameters.first() == Some(&handler.argument_row_type)
                     && result == handler.result
                     && parameters.len() == 1 + handler.state.len(),
                 FunctionSignature,
             )?;
-            for (parameter, input) in &handler.state {
+            for (&parameter, &input_id) in &handler.state {
                 require(parameter.0 != 0, FunctionSignature)?;
-                let input = self.input(*input)?;
+                let input = self.input(input_id)?;
                 require(
-                    parameter_type(parameters, *parameter)? == input.ty,
+                    parameter_type(parameters, parameter)? == input.ty,
                     FunctionSignature,
                 )?;
                 if let InputKind::Reference { reads, writes } = &input.kind {
-                    if let Some(actual) = handler.effects.reads.through_parameters.get(parameter) {
+                    if binding_reference(self.reference(input.ty)?) {
+                        for summary in [&function.effects.reads, &handler.effects.reads] {
+                            let expected = binding_obligation(self, summary, parameter, input.ty)?;
+                            require(expected.is_none_or(|id| id == input_id), UndeclaredRead)?;
+                        }
+                    } else if let Some(actual) =
+                        handler.effects.reads.through_parameters.get(&parameter)
+                    {
                         require(actual.is_subset(reads), UndeclaredRead)?;
                     }
-                    if let Some(actual) = handler.effects.writes_through_parameters.get(parameter) {
+                    if let Some(actual) = handler.effects.writes_through_parameters.get(&parameter)
+                    {
                         require(actual.is_subset(writes), UndeclaredReferenceWrite)?;
                     }
                 }
             }
             self.effect_summary(&handler.effects, parameters, false)?;
-            cover(self, &handler.effects, &function.effects, |param| {
-                Ok((1_u128 << param.0, None))
-            })?;
+            cover(
+                self,
+                &handler.effects,
+                &function.effects,
+                parameters,
+                |param| Ok((1_u128 << param.0, None)),
+            )?;
             if let Some(verb) = handler.exported_verb {
                 require(
                     lookup(&self.plan.interface.verbs, verb, UnknownVerb(verb))?.handler == id,
@@ -120,9 +133,14 @@ impl Schema<'_> {
             self.field_use(field)?;
         }
         for (&param, fields) in &effects.reads.through_parameters {
-            let reference = self.reference(parameter_type(params, param)?)?;
-            for &field in fields {
-                self.reference_field(reference, field, false)?;
+            let ty = parameter_type(params, param)?;
+            let reference = self.reference(ty)?;
+            if binding_reference(reference) {
+                binding_obligation(self, &effects.reads, param, ty)?;
+            } else {
+                for &field in fields {
+                    self.reference_field(reference, field, false)?;
+                }
             }
         }
         for (&param, fields) in &effects.writes_through_parameters {
@@ -174,34 +192,47 @@ impl Schema<'_> {
     ) -> Check<Option<InputId>> {
         let (parameters, _) = self.function_signature(function)?;
         require(parameter_type(parameters, parameter)? == ty, UndeclaredRead)?;
-        let reads = &self.function(function)?.effects.reads.inputs;
+        let reads = &self.function(function)?.effects.reads;
+        let stated = binding_obligation(self, reads, parameter, ty)?;
         let states = self.states_for(function);
-        let mut binding = None;
         if states.is_empty() {
-            // The read summary identifies inputs by ID. A helper's type can
-            // select one of those IDs only when the declaration is unambiguous.
-            self.charge(reads.len())?;
-            for &id in reads {
-                if self.input(id)?.ty == ty {
+            if stated.is_some() {
+                return Ok(stated);
+            }
+            // A singleton binding contract has an unambiguous formal and input.
+            if parameters
+                .iter()
+                .filter(|&&parameter| parameter == ty)
+                .count()
+                != 1
+            {
+                return Ok(None);
+            }
+            self.charge(reads.inputs.len())?;
+            let mut binding = None;
+            for &input in &reads.inputs {
+                if self.input(input)?.ty == ty {
                     require(binding.is_none(), UndeclaredRead)?;
-                    binding = Some(id);
+                    binding = Some(input);
                 }
             }
+            Ok(binding)
         } else {
             self.charge(states.len())?;
             let declared = |state: &BTreeMap<ParameterId, InputId>| {
                 state
                     .get(&parameter)
                     .copied()
-                    .filter(|id| reads.contains(id))
+                    .filter(|id| reads.inputs.contains(id))
             };
-            binding = declared(states[0]);
+            let binding = declared(states[0]);
             require(
-                states.iter().all(|state| declared(state) == binding),
+                stated.is_none_or(|input| binding == Some(input))
+                    && states.iter().all(|state| declared(state) == binding),
                 UndeclaredRead,
             )?;
+            Ok(binding)
         }
-        Ok(binding)
     }
 
     pub fn cover_binding(
@@ -215,36 +246,49 @@ impl Schema<'_> {
         let TypeDef::Reference { kind } = self.ty(ty)? else {
             return Ok(());
         };
-        let local_row = match kind {
-            RefKind::Collection { row_type } => Some(*row_type),
-            RefKind::RowRef { .. } | RefKind::Query { .. } | RefKind::Output { .. } => None,
-            _ => return Ok(()),
-        };
-        if let Some(expected) = self.parameter_binding(callee, parameter, ty)? {
-            require(sources != 0 && sources & UNBOUND == 0, UndeclaredRead)?;
+        if binding_reference(kind)
+            && let Some(expected) = self.parameter_binding(callee, parameter, ty)?
+        {
+            require(
+                sources != 0 && sources & (UNBOUND | LOCAL) == 0,
+                UndeclaredRead,
+            )?;
             for source in origins(sources) {
                 require(
                     self.parameter_binding(caller, source, ty)? == Some(expected),
                     UndeclaredRead,
                 )?;
             }
-        } else if let Some(row) = local_row {
-            // A relation-only collection contract accepts local collections.
-            let reads = &self.function(callee)?.effects.reads.relations;
-            let relations = self.relations_for(row);
-            self.charge(relations.len())?;
-            if relations.iter().any(|id| reads.contains(id)) {
-                for source in origins(sources) {
-                    require(
-                        self.states_for(caller).is_empty()
-                            && self.parameter_binding(caller, source, ty)?.is_none(),
-                        UndeclaredRead,
-                    )?;
-                }
-            }
         }
         Ok(())
     }
+}
+
+fn binding_reference(kind: &RefKind) -> bool {
+    matches!(
+        kind,
+        RefKind::Collection { .. } | RefKind::Query { .. } | RefKind::Output { .. }
+    )
+}
+
+/// These references have no field slots. Their per-parameter read entry uses
+/// one slot to name the binding ID, which must also appear in the input set.
+fn binding_obligation(
+    schema: &Schema<'_>,
+    reads: &ReadSummary,
+    parameter: ParameterId,
+    ty: TypeId,
+) -> Check<Option<InputId>> {
+    let Some(slots) = reads.through_parameters.get(&parameter) else {
+        return Ok(None);
+    };
+    require(slots.len() == 1, UndeclaredRead)?;
+    let input = InputId(slots.first().ok_or(UndeclaredRead)?.0);
+    require(
+        reads.inputs.contains(&input) && schema.input(input)?.ty == ty,
+        UndeclaredRead,
+    )?;
+    Ok(Some(input))
 }
 
 pub(super) fn parameter_type(types: &[TypeId], param: ParameterId) -> Check<TypeId> {
@@ -255,6 +299,8 @@ pub(super) fn parameter_type(types: &[TypeId], param: ParameterId) -> Check<Type
 }
 
 pub(super) const UNBOUND: u128 = 1 << 64;
+
+pub(super) const LOCAL: u128 = 1 << 65;
 
 pub(super) fn origins(bits: u128) -> impl Iterator<Item = ParameterId> {
     let mut pending = bits & (UNBOUND - 1);
@@ -287,6 +333,7 @@ pub(super) fn cover(
     schema: &Schema<'_>,
     caller: &EffectSummary,
     callee: &EffectSummary,
+    parameters: &[TypeId],
     origin: impl Fn(ParameterId) -> Check<(u128, Option<TypeId>)>,
 ) -> Check {
     let read = &callee.reads;
@@ -330,11 +377,17 @@ pub(super) fn cover(
         ),
     ] {
         for (&param, fields) in actual {
-            if fields.is_empty() {
+            if fields.is_empty()
+                || (rejection == UndeclaredRead
+                    && binding_reference(schema.reference(parameter_type(parameters, param)?)?))
+            {
                 continue;
             }
             let (sources, ty) = origin(param)?;
-            require(sources != 0, InvalidReferenceOrigin)?;
+            require(
+                sources != 0 && sources & UNBOUND == 0,
+                InvalidReferenceOrigin,
+            )?;
             for source in origins(sources) {
                 require(
                     declared
@@ -343,7 +396,7 @@ pub(super) fn cover(
                     rejection,
                 )?;
             }
-            if sources & UNBOUND != 0 {
+            if sources & LOCAL != 0 {
                 let kind = schema.reference(ty.ok_or(InvalidReferenceOrigin)?)?;
                 let row = match *kind {
                     RefKind::RowRef { row_type }
@@ -384,7 +437,7 @@ pub(super) fn cover(
             let (sources, _) = origin(*parameter)?;
             require(
                 sources != 0
-                    && sources & UNBOUND == 0
+                    && sources & (UNBOUND | LOCAL) == 0
                     && origins(sources).all(|parameter| {
                         caller
                             .sends

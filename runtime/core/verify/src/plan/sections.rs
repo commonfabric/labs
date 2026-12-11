@@ -62,7 +62,7 @@ impl Schema<'_> {
             )?;
             let (params, _) = self.function_signature(handler.function)?;
             self.effect_summary(&verb.effects, params, false)?;
-            cover(self, &verb.effects, &handler.effects, |param| {
+            cover(self, &verb.effects, &handler.effects, params, |param| {
                 Ok((1_u128 << param.0, None))
             })?;
             self.optional_policy(verb.caller_requirements)?;
@@ -75,14 +75,16 @@ impl Schema<'_> {
         {
             for field in contract.inputs.values().chain(contract.outputs.values()) {
                 self.field_type(&field.ty)?;
+                self.storable(field.ty.ty)?;
             }
             for query in contract.queries.values() {
-                self.ty(query.row_type)?;
+                self.storable(query.row_type)?;
                 self.parameters(&query.parameters)?;
             }
             for verb in contract.verbs.values() {
                 self.row(verb.argument_row_type)?;
-                self.ty(verb.result)?;
+                self.storable(verb.argument_row_type)?;
+                self.storable(verb.result)?;
                 self.optional_policy(verb.caller_requirements)?;
             }
         }
@@ -679,7 +681,7 @@ impl Schema<'_> {
                 }
             }
         }
-        Ok(())
+        self.static_flows()
     }
 
     fn confidentiality(&self, value: &Confidentiality) -> Check {
@@ -769,7 +771,10 @@ fn node_count(node: &TemplateNode) -> usize {
     }
 }
 
-fn instruction_site<'a>(mut block: &'a Block, site: &InstructionSite) -> Check<&'a Operation> {
+pub(super) fn instruction_site<'a>(
+    mut block: &'a Block,
+    site: &InstructionSite,
+) -> Check<&'a Operation> {
     let mut path = site.block_path.chunks_exact(2);
     for pair in &mut path {
         let op = &block

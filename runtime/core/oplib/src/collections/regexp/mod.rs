@@ -25,15 +25,28 @@ type RegExpSearch = dyn Fn(&[u16], &mut Fuel) -> Result<Option<usize>> + Send + 
 impl Text {
     /// Compiles a regexp literal into a reusable search over UTF-16 input.
     pub fn compile_regexp(&self, flags: &[u16]) -> std::result::Result<Box<RegExpSearch>, Fault> {
+        self.compile_regexp_with_groups(flags)
+            .map(|(search, _)| search)
+    }
+
+    /// Compiles a literal and reports the count of named capture groups.
+    pub fn compile_regexp_with_groups(
+        &self,
+        flags: &[u16],
+    ) -> std::result::Result<(Box<RegExpSearch>, usize), Fault> {
         let source = self.to_utf16();
         let (node, flags, names) = parse_literal(&source, flags)?;
+        let groups = names.iter().flatten().count();
         let captures = names.len();
         let cost = (node.instructions() * source.len().max(1)) as u64;
-        Ok(Box::new(move |input, fuel| {
-            fuel.charge(cost)?;
-            let machine = Machine::new(node.clone(), &flags, input, captures, fuel)?;
-            Ok(machine.find(0, fuel)?.map(|entry| entry.start))
-        }))
+        Ok((
+            Box::new(move |input, fuel| {
+                fuel.charge(cost)?;
+                let machine = Machine::new(node.clone(), &flags, input, captures, fuel)?;
+                Ok(machine.find(0, fuel)?.map(|entry| entry.start))
+            }),
+            groups,
+        ))
     }
 }
 

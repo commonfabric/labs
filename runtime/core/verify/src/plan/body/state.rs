@@ -12,7 +12,11 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.row_type(value, false)?;
                 self.field_result(s.row_field(row, *field)?)?;
                 self.field_access(value, row, *field, false)?;
-                0
+                if matches!(s.ty(value.ty)?, TypeDef::Row { .. }) {
+                    value.provenance.origins
+                } else {
+                    UNBOUND
+                }
             }
             Operation::RowExists { row } => {
                 let value = self.value(*row)?;
@@ -67,7 +71,7 @@ impl InstructionCheck<'_, '_, '_> {
                     },
                 })?;
                 require(effects.creates.contains(relation), UndeclaredCreation)?;
-                0
+                LOCAL
             }
             Operation::RowSet { row, field, value } => {
                 self.handler_only()?;
@@ -291,7 +295,7 @@ impl InstructionCheck<'_, '_, '_> {
                     self.store_value(argument, &field.ty)?;
                 }
                 self.exact_result(Some(value.ty))?;
-                value.origins
+                value.provenance.origins
             }
             Operation::LabelMeets { value, requirement } => {
                 self.value(*value)?;
@@ -356,9 +360,9 @@ impl InstructionCheck<'_, '_, '_> {
                 self.arguments(&[*event], params, FunctionSignature)?;
                 self.exact_result(None)?;
                 require(
-                    value.origins != 0
-                        && value.origins & UNBOUND == 0
-                        && origins(value.origins).all(|parameter| {
+                    value.provenance.origins != 0
+                        && value.provenance.origins & UNBOUND == 0
+                        && origins(value.provenance.origins).all(|parameter| {
                             effects
                                 .sends
                                 .contains(&EventTarget::VerbParameter { parameter })
@@ -475,15 +479,20 @@ impl InstructionCheck<'_, '_, '_> {
     fn field_access(&self, value: Value, row: TypeId, field: FieldId, write: bool) -> Check {
         let effects = &self.body.function.effects;
         let s = self.schema();
-        let relations = s.relations_for(row);
-        if relations.is_empty() && matches!(s.ty(value.ty)?, TypeDef::Reference { .. }) {
+        let reference = matches!(s.ty(value.ty)?, TypeDef::Reference { .. });
+        if reference {
             require(
-                value.origins != 0 && value.origins & UNBOUND == 0,
+                value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
                 InvalidReferenceOrigin,
             )?;
         }
+        let relations = if !reference || value.provenance.origins & LOCAL != 0 {
+            s.relations_for(row)
+        } else {
+            &[]
+        };
         if write {
-            for parameter in origins(value.origins) {
+            for parameter in origins(value.provenance.origins) {
                 covers_parameter(
                     &effects.writes_through_parameters,
                     parameter,
@@ -505,20 +514,22 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
             }
         } else {
-            self.read_row(row)?;
             for &relation in relations {
                 require(
-                    effects.reads.fields.contains(&FieldUse { relation, field }),
+                    effects.reads.relations.contains(&relation)
+                        && effects.reads.fields.contains(&FieldUse { relation, field }),
                     UndeclaredRead,
                 )?;
             }
-            for parameter in origins(value.origins) {
-                covers_parameter(
-                    &effects.reads.through_parameters,
-                    parameter,
-                    field,
-                    UndeclaredRead,
-                )?;
+            if reference {
+                for parameter in origins(value.provenance.origins) {
+                    covers_parameter(
+                        &effects.reads.through_parameters,
+                        parameter,
+                        field,
+                        UndeclaredRead,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -527,21 +538,16 @@ impl InstructionCheck<'_, '_, '_> {
     fn binding_read(&self, value: Value, row: TypeId) -> Check {
         let s = self.schema();
         self.read_row(row)?;
-        let local = matches!(
-            s.reference(value.ty)?,
-            RefKind::RowRef { .. } | RefKind::Collection { .. }
-        ) && !s.relations_for(row).is_empty();
         require(
-            value.origins != 0 && (value.origins & UNBOUND == 0 || local),
+            value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
             UndeclaredRead,
         )?;
-        for parameter in origins(value.origins) {
+        for parameter in origins(value.provenance.origins) {
             let states = s.states_for(self.body.id);
             if states.is_empty() {
                 require(
                     s.parameter_binding(self.body.id, parameter, value.ty)?
-                        .is_some()
-                        || local,
+                        .is_some(),
                     UndeclaredRead,
                 )?;
             } else {

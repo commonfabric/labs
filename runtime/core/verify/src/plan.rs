@@ -6,6 +6,7 @@ use commonfabric_core_ir::plan::*;
 
 mod body;
 mod effects;
+mod flows;
 mod imports;
 mod profile;
 mod query;
@@ -55,6 +56,7 @@ rejections! {
     RecursiveValueType,
     NonCanonicalFloat,
     StoredNull(TypeId),
+    StoredCollection(TypeId),
     UnknownType(TypeId),
     UnknownRelation(RelationId),
     UnknownField(FieldId),
@@ -84,6 +86,7 @@ rejections! {
     InvalidConstant,
     InvalidRegExp(ConstantId, commonfabric_core_oplib::Fault),
     InvalidPolicy,
+    UnderivableFlow,
     InvalidLabelTarget,
     InvalidLabelParameter(ParameterId),
     InvalidBinding,
@@ -164,7 +167,12 @@ type RegexSearch = dyn Fn(
     ) -> Result<Option<usize>, commonfabric_core_oplib::collections::Error>
     + Send
     + Sync;
-type CompiledRegexes = BTreeMap<ConstantId, Box<RegexSearch>>;
+struct CompiledRegex {
+    search: Box<RegexSearch>,
+    groups: usize,
+}
+
+type CompiledRegexes = BTreeMap<ConstantId, CompiledRegex>;
 
 enum Regexes<'a> {
     Owned(CompiledRegexes),
@@ -199,7 +207,10 @@ impl<'a> VerifiedPlan<'a> {
 
     /// Returns the compiled search for a regexp constant, yielding a UTF-16 match offset.
     pub fn regexp(&self, id: ConstantId) -> Option<&RegexSearch> {
-        self.regexes.get().get(&id).map(Box::as_ref)
+        self.regexes
+            .get()
+            .get(&id)
+            .map(|regex| regex.search.as_ref())
     }
 
     /// Returns the verified classification of a function's labels.
@@ -308,7 +319,7 @@ fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Compil
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
-    schema.function_bodies()?;
+    schema.function_bodies(&regexes)?;
     schema.queries_and_views()?;
     schema.bindings_and_templates()?;
     schema.policies_and_labels()?;

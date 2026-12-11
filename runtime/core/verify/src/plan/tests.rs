@@ -519,6 +519,76 @@ fn durable_effect_requests_reject_null_nested_in_records() {
 }
 
 #[test]
+fn durable_schemas_reject_nested_local_collections() {
+    let mut plan = fixture();
+    let leaf = TypeId(plan.types.len() as u32);
+    let union = TypeId(leaf.0 + 1);
+    let array = TypeId(leaf.0 + 2);
+    let request = TypeId(leaf.0 + 3);
+    let signature = TypeId(leaf.0 + 4);
+    plan.types.extend([
+        TypeDef::Int,
+        TypeDef::Union {
+            cases: BTreeMap::from([(0, leaf), (1, UNIT)]),
+        },
+        TypeDef::Array { element: union },
+        TypeDef::Record {
+            fields: BTreeMap::from([(0, field(array))]),
+        },
+        TypeDef::Signature {
+            parameters: vec![],
+            result: request,
+        },
+    ]);
+    let producer = &mut plan.functions[2];
+    producer.signature = signature;
+    producer.body.instructions = vec![
+        instruction(Some(array), Operation::ArrayNew { elements: vec![] }),
+        instruction(
+            Some(request),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: 0,
+                    value: ValueId(0),
+                }],
+            },
+        ),
+    ];
+    producer.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+
+    for collection in [
+        TypeDef::Map {
+            key: INT,
+            value: INT,
+        },
+        TypeDef::Set { element: INT },
+    ] {
+        required_mutation("LANG-96 nested durable collection", || {
+            mutation(&plan, StoredCollection(leaf), |changed| {
+                changed.types[leaf.0 as usize] = collection.clone();
+            });
+        });
+        let durable_input = InputId(14);
+        let mut stored = plan.clone();
+        stored.effects.clear();
+        stored.inputs.insert(
+            durable_input,
+            InputDef {
+                ty: request,
+                kind: InputKind::Value,
+                default: None,
+                requires_integrity: None,
+            },
+        );
+        mutation(&stored, StoredCollection(leaf), |changed| {
+            changed.types[leaf.0 as usize] = collection;
+        });
+    }
+}
+
+#[test]
 fn refuses_forged_reference_literals() {
     let mut plan = fixture();
     let bytes = TypeId(plan.types.len() as u32);
@@ -770,8 +840,34 @@ impl Observation {
                 ));
                 UndeclaredRead
             }
-            Self::Write | Self::ReferenceWrite => {
+            Self::Write => {
+                summary.creates.insert(RELATION);
                 summary.writes.insert(field);
+                instructions.push(instruction(
+                    Some(ROW_REF),
+                    Operation::RowCreate {
+                        relation: RELATION,
+                        site: SITE,
+                        record: ValueId(0),
+                    },
+                ));
+                instructions.push(instruction(
+                    Some(INT),
+                    Operation::Constant {
+                        constant: ConstantId(0),
+                    },
+                ));
+                instructions.push(instruction(
+                    None,
+                    Operation::RowSet {
+                        row: ValueId(3),
+                        field: FIELD,
+                        value: ValueId(4),
+                    },
+                ));
+                UndeclaredWrite
+            }
+            Self::ReferenceWrite => {
                 summary
                     .writes_through_parameters
                     .insert(FIELD_PARAM, BTreeSet::from([FIELD]));
@@ -788,11 +884,7 @@ impl Observation {
                         value: ValueId(3),
                     },
                 ));
-                if matches!(self, Self::Write) {
-                    UndeclaredWrite
-                } else {
-                    UndeclaredReferenceWrite
-                }
+                UndeclaredReferenceWrite
             }
             Self::Create => {
                 summary.creates.insert(RELATION);
@@ -1543,9 +1635,9 @@ fn admits_typed_library_operations_for_the_bootstrap_profile() {
     for (check, expected, operation) in [
         (
             "CORE-31 library id",
-            UnknownLibraryOperation(LibraryOpId(9)),
+            UnknownLibraryOperation(LibraryOpId(u32::MAX)),
             Operation::Library {
-                op: LibraryOpId(9),
+                op: LibraryOpId(u32::MAX),
                 arguments: vec![ValueId(0)],
                 regex: None,
             },
@@ -1593,6 +1685,136 @@ fn admits_typed_library_operations_for_the_bootstrap_profile() {
 }
 
 #[test]
+fn bootstrap_profile_admits_and_executes_structured_library_calls() {
+    use commonfabric_core_oplib::{Fuel, collections::Data, profile};
+
+    let mut plan = fixture();
+    let optional_string = TypeId(plan.types.len() as u32);
+    let captures = TypeId(optional_string.0 + 1);
+    let groups = TypeId(optional_string.0 + 2);
+    let matched = TypeId(optional_string.0 + 3);
+    let nullable = TypeId(optional_string.0 + 4);
+    let strings = TypeId(optional_string.0 + 5);
+    plan.types.extend([
+        TypeDef::Optional { value: STRING },
+        TypeDef::Array {
+            element: optional_string,
+        },
+        TypeDef::Record {
+            fields: BTreeMap::from([(0, field(optional_string))]),
+        },
+        TypeDef::Record {
+            fields: BTreeMap::from([
+                (0, field(captures)),
+                (1, field(NUMBER)),
+                (2, field(STRING)),
+                (
+                    3,
+                    FieldType {
+                        optional: true,
+                        ..field(groups)
+                    },
+                ),
+            ]),
+        },
+        TypeDef::Union {
+            cases: BTreeMap::from([(0, NULL), (1, matched)]),
+        },
+        TypeDef::Array { element: STRING },
+    ]);
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants[1] = Constant::Regex {
+        source: "(?<letter>A)".into(),
+        global: false,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+        unicode: true,
+    };
+    for value in ["A", "NFC"] {
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String {
+                value: value.into(),
+            },
+        });
+    }
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant: source }),
+        instruction(
+            Some(STRING),
+            Operation::Constant {
+                constant: ConstantId(source.0 + 1),
+            },
+        ),
+        instruction(
+            Some(strings),
+            Operation::ArrayNew {
+                elements: vec![ValueId(0)],
+            },
+        ),
+    ];
+    for (op, args, result, regex) in [
+        (
+            BootstrapLibraryOp::StringNormalize,
+            vec![ValueId(0), ValueId(1)],
+            STRING,
+            None,
+        ),
+        (
+            BootstrapLibraryOp::RegExpExec,
+            vec![ValueId(0)],
+            nullable,
+            Some(ConstantId(1)),
+        ),
+        (
+            BootstrapLibraryOp::ArrayLength,
+            vec![ValueId(2)],
+            NUMBER,
+            None,
+        ),
+        (BootstrapLibraryOp::MathAbs, vec![ValueId(5)], NUMBER, None),
+    ] {
+        plan.functions[2].body.instructions.push(instruction(
+            Some(result),
+            Operation::Library {
+                op: LibraryOpId(op as u32),
+                arguments: args,
+                regex,
+            },
+        ));
+    }
+    install(&plan, &[]).unwrap();
+    mutation(&plan, ResultType, |changed| {
+        changed.types[groups.0 as usize] = TypeDef::Record {
+            fields: BTreeMap::new(),
+        };
+    });
+    let fuel = &mut Fuel::new(100_000);
+    let normalize = profile::operation(BootstrapLibraryOp::StringNormalize as u32).unwrap();
+    assert_eq!(
+        normalize.run(vec![Data::text("A\u{30a}"), Data::text("NFC")], None, fuel),
+        Ok(Data::text("Å")),
+    );
+    let exec = profile::operation(BootstrapLibraryOp::RegExpExec as u32).unwrap();
+    let source: Vec<_> = "(?<letter>A)".encode_utf16().collect();
+    let regex = || {
+        Some(profile::RegExp {
+            source: &source,
+            flags: &[b'u' as u16],
+        })
+    };
+    assert!(matches!(
+        exec.run(vec![Data::text("A")], regex(), fuel),
+        Ok(Data::Record(fields)) if fields.len() == 4
+    ));
+    assert_eq!(
+        exec.run(vec![Data::text("B")], regex(), fuel),
+        Ok(Data::Null)
+    );
+}
+
+#[test]
 fn installed_plans_retain_reusable_compiled_regexp_literals() {
     let plan = fixture();
     let owned =
@@ -1617,98 +1839,304 @@ fn installed_plans_retain_reusable_compiled_regexp_literals() {
     ));
 }
 
+fn install(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<InstalledPlan> {
+    InstalledPlan::install_with_imports(
+        &encode_executable(plan).unwrap(),
+        executable_hash(plan).unwrap(),
+        imports,
+    )
+}
+
 #[test]
 fn installation_refuses_an_underivable_lattice_pair() {
-    use commonfabric_core_kernel::{
-        DeclaredPolicy, FlowVerdict, Label, LabelExpr as KernelExpr,
-        UnknownPolicy as KernelUnknownPolicy, check_flows,
-    };
-
-    for (present, missing) in [(PolicyId(0), PolicyId(1)), (PolicyId(1), PolicyId(0))] {
+    for (private, public) in [(PolicyId(5), PolicyId(9)), (PolicyId(9), PolicyId(5))] {
         let mut plan = fixture();
-        let public = Label::default();
-        let known = KernelExpr::Declared(0);
-        let unknown = KernelExpr::Declared(1);
-        let policies = [DeclaredPolicy::ConfidentialityOnly(&public)];
-        assert_eq!(
-            check_flows(&policies, &[(&known, &known)]),
-            Ok(vec![FlowVerdict::Allowed])
-        );
-        let policy = plan.policies.remove(&POLICY).unwrap();
-        plan.policies.insert(present, policy);
-        let join = |right| LabelExpr::Join {
-            terms: vec![
-                LabelExpr::Declared { policy: present },
-                LabelExpr::Declared { policy: right },
-            ],
-        };
-        plan.functions[2].result_label = join(present);
-        let install = |plan: &ExecutablePlan| {
-            InstalledPlan::install(
-                &encode_executable(plan).unwrap(),
-                executable_hash(plan).unwrap(),
-            )
-        };
-        install(&plan).unwrap();
-        required_mutation("T-LABEL-8 underivable pair", || {
-            assert_eq!(
-                check_flows(&policies, &[(&known, &unknown)]),
-                Err(KernelUnknownPolicy(1))
-            );
-            plan.functions[2].result_label = join(missing);
-            assert_rejection(install(&plan).unwrap_err(), UnknownPolicy(missing));
+        let public_policy = plan.policies.remove(&POLICY).unwrap();
+        let mut private_policy = public_policy.clone();
+        private_policy.confidentiality.clauses.insert(PolicyClause {
+            alternatives: BTreeSet::from([PolicyAtom {
+                kind: 0,
+                parameters: vec![AtomParameter::Principal {
+                    value: "did:key:owner".into(),
+                }],
+                guards: BTreeMap::new(),
+                evidence: BTreeMap::new(),
+            }]),
         });
+        plan.policies
+            .extend([(private, private_policy), (public, public_policy)]);
+        plan.functions[0].effects.creates.insert(RELATION);
+        plan.handlers.get_mut(&HANDLE).unwrap().effects = plan.functions[0].effects.clone();
+        plan.functions[0].body.instructions.push(instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record: ValueId(0),
+            },
+        ));
+        let site = InstructionSite {
+            function: FunctionId(0),
+            block_path: vec![],
+            instruction: 0,
+        };
+        plan.labels.extend([
+            (
+                LabelTarget::SinkValue { site: site.clone() },
+                LabelExpr::Declared { policy: public },
+            ),
+            (
+                LabelTarget::SinkDestination { site: site.clone() },
+                LabelExpr::Declared { policy: public },
+            ),
+            (
+                LabelTarget::SinkBranch { site: site.clone() },
+                LabelExpr::Declared { policy: private },
+            ),
+        ]);
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        relation.policies.write_ceiling = Some(private);
+        install(&plan, &[]).unwrap();
+
+        required_mutation("T-LABEL-8 underivable pair", || {
+            plan.relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .policies
+                .write_ceiling = Some(public);
+            assert_rejection(install(&plan, &[]).unwrap_err(), UnderivableFlow);
+        });
+        plan.labels
+            .insert(LabelTarget::SinkBranch { site }, LabelExpr::Dynamic);
+        install(&plan, &[]).unwrap();
     }
 }
 
 #[test]
 fn local_reference_call_obligations_require_target_relation_coverage() {
-    use super::effects::{UNBOUND, cover};
-
-    let plan = fixture();
-    let schema = Schema::new(&plan, &[]).unwrap();
+    let mut plan = fixture();
+    let signature = TypeId(plan.types.len() as u32);
+    let holder = TypeId(signature.0 + 1);
+    plan.types.extend([
+        TypeDef::Signature {
+            parameters: vec![ROW_REF],
+            result: UNIT,
+        },
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, field(ROW_REF)), (FieldId(1), field(ROW_REF))]),
+        },
+    ]);
+    let mut helper = function(signature, vec![ROW_REF], FunctionKind::Handler);
+    let parameter = ParameterId(0);
+    helper
+        .effects
+        .reads
+        .through_parameters
+        .insert(parameter, BTreeSet::from([FIELD]));
+    helper
+        .effects
+        .writes_through_parameters
+        .insert(parameter, BTreeSet::from([FIELD]));
+    helper.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(0),
+                field: FIELD,
+                value: ValueId(1),
+            },
+        ),
+    ];
+    let helper_id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(helper);
+    let caller = &mut plan.functions[0];
     let destination = FieldUse {
         relation: RELATION,
         field: FIELD,
     };
-    let mut caller = EffectSummary::default();
-    caller.reads.relations.insert(RELATION);
-    caller.reads.fields.insert(destination.clone());
-    caller.writes.insert(destination);
-    let mut helper = EffectSummary::default();
+    caller.effects.creates.insert(RELATION);
+    caller.effects.reads.relations.insert(RELATION);
+    caller.effects.reads.fields.insert(destination.clone());
+    caller.effects.writes.insert(destination);
+    caller.calls.insert(helper_id);
+    caller.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(holder),
+            Operation::RecordNew {
+                fields: vec![
+                    RecordEntry {
+                        field: 0,
+                        value: ValueId(3),
+                    },
+                    RecordEntry {
+                        field: 1,
+                        value: ValueId(1),
+                    },
+                ],
+            },
+        ),
+        instruction(
+            Some(ROW_REF),
+            Operation::RowGet {
+                row: ValueId(4),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            None,
+            Operation::Call {
+                function: helper_id,
+                arguments: vec![ValueId(5)],
+            },
+        ),
+    ];
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    for (check, rejection, clear) in [
+        ("CORE-42 local reference read at call", UndeclaredRead, true),
+        (
+            "CORE-42 local reference write at call",
+            UndeclaredWrite,
+            false,
+        ),
+    ] {
+        required_mutation(check, || {
+            mutation(&plan, rejection, |changed| {
+                let effects = &mut changed.functions[0].effects;
+                if clear {
+                    effects.reads.fields.clear();
+                } else {
+                    effects.writes.clear();
+                }
+                changed.handlers.get_mut(&HANDLE).unwrap().effects = effects.clone();
+            });
+        });
+    }
+    required_mutation("CORE-42 unresolved call reference", || {
+        let id = FunctionId(plan.functions.len() as u32);
+        let identity_signature = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature {
+            parameters: vec![ROW_REF],
+            result: ROW_REF,
+        });
+        let mut identity = function(identity_signature, vec![ROW_REF], FunctionKind::Pure);
+        identity.body.exit = Exit::Return {
+            value: Some(ValueId(0)),
+        };
+        plan.functions.push(identity);
+        plan.functions[0].calls.insert(id);
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.functions[0].body.instructions[2] = instruction(
+                Some(ROW_REF),
+                Operation::Call {
+                    function: id,
+                    arguments: vec![ValueId(1)],
+                },
+            );
+        });
+    });
+}
+
+#[test]
+fn projected_writable_requires_the_input_write_contract() {
+    let mut plan = fixture();
+    let signature = TypeId(plan.types.len() as u32);
+    let holder = TypeId(signature.0 + 1);
+    plan.types.extend([
+        TypeDef::Signature {
+            parameters: vec![WRITABLE],
+            result: UNIT,
+        },
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, field(WRITABLE))]),
+        },
+    ]);
+    let mut helper = function(signature, vec![WRITABLE], FunctionKind::Handler);
     helper
-        .reads
-        .through_parameters
-        .insert(REF_PARAM, BTreeSet::from([FIELD]));
-    helper
+        .effects
+        .writes_through_parameters
+        .insert(ParameterId(0), BTreeSet::from([FIELD]));
+    helper.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            None,
+            Operation::FieldSet {
+                reference: ValueId(0),
+                value: ValueId(1),
+            },
+        ),
+    ];
+    let helper_id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(helper);
+    let caller = &mut plan.functions[0];
+    caller.calls.insert(helper_id);
+    caller.effects.writes.insert(FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    });
+    caller
+        .effects
         .writes_through_parameters
         .insert(FIELD_PARAM, BTreeSet::from([FIELD]));
-    let check = |schema: &Schema<'_>, caller: &EffectSummary| {
-        cover(schema, caller, &helper, |parameter| {
-            let ty = if parameter == REF_PARAM {
-                ROW_REF
-            } else {
-                WRITABLE
-            };
-            Ok((UNBOUND, Some(ty)))
-        })
-    };
-    check(&schema, &caller).unwrap();
-    required_mutation("CORE-42 local reference read at call", || {
-        let mut missing_read = caller.clone();
-        missing_read.reads.fields.clear();
-        assert_rejection(check(&schema, &missing_read).unwrap_err(), UndeclaredRead);
-    });
-    required_mutation("CORE-42 local reference write at call", || {
-        let mut missing_write = caller.clone();
-        missing_write.writes.clear();
-        assert_rejection(check(&schema, &missing_write).unwrap_err(), UndeclaredWrite);
-    });
-    required_mutation("CORE-42 unresolved call reference", || {
-        let mut unresolved = plan.clone();
-        unresolved.relations.clear();
-        let schema = Schema::new(&unresolved, &[]).unwrap();
-        assert_rejection(check(&schema, &caller).unwrap_err(), InvalidReferenceOrigin);
+    caller.body.instructions = vec![
+        instruction(
+            Some(holder),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: FIELD.0,
+                    value: ValueId(2),
+                }],
+            },
+        ),
+        instruction(
+            Some(WRITABLE),
+            Operation::RowGet {
+                row: ValueId(3),
+                field: FIELD,
+            },
+        ),
+        instruction(
+            None,
+            Operation::Call {
+                function: helper_id,
+                arguments: vec![ValueId(4)],
+            },
+        ),
+    ];
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    required_mutation("LABEL-45 projected writable input", || {
+        mutation(&plan, UndeclaredReferenceWrite, |changed| {
+            changed.functions[0]
+                .effects
+                .writes_through_parameters
+                .clear();
+            changed
+                .handlers
+                .get_mut(&HANDLE)
+                .unwrap()
+                .effects
+                .writes_through_parameters
+                .clear();
+        });
     });
 }
 
@@ -1716,46 +2144,85 @@ fn local_reference_call_obligations_require_target_relation_coverage() {
 fn call_obligations_follow_exact_binding_identity() {
     let mut plan = fixture();
     let collection = TypeId(plan.types.len() as u32);
-    let helper_signature = TypeId(collection.0 + 1);
+    let rows = TypeId(collection.0 + 1);
+    let helper_signature = TypeId(collection.0 + 2);
+    let parameters = vec![ROW, collection, collection];
     plan.types.extend([
         TypeDef::Reference {
             kind: RefKind::Collection { row_type: ROW },
         },
+        TypeDef::Array { element: ROW },
         TypeDef::Signature {
-            parameters: vec![collection],
+            parameters: vec![collection, collection],
             result: UNIT,
         },
     ]);
-    let TypeDef::Signature { parameters, .. } = &mut plan.types[HANDLER_SIG.0 as usize] else {
-        unreachable!()
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: parameters.clone(),
+        result: UNIT,
     };
-    parameters[REF_PARAM.0 as usize] = collection;
-    let first = InputId(0);
-    let second = InputId(3);
-    plan.inputs.get_mut(&first).unwrap().ty = collection;
-    plan.inputs.insert(second, plan.inputs[&first].clone());
-    let caller = FunctionId(0);
-    let helper = FunctionId(2);
-    plan.functions[2].signature = helper_signature;
-    plan.functions[0]
-        .effects
-        .reads
-        .inputs
-        .extend([first, second]);
-    plan.functions[2].effects.reads.inputs.insert(first);
-    let check = |plan: &ExecutablePlan| {
-        Schema::new(plan, &[])?.cover_binding(
-            caller,
-            helper,
-            ParameterId(0),
-            collection,
-            1_u128 << REF_PARAM.0,
+    let first = InputId(12);
+    let second = InputId(7);
+    for input in [first, second] {
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty: collection,
+                default: None,
+                requires_integrity: None,
+                kind: InputKind::Reference {
+                    reads: BTreeSet::new(),
+                    writes: BTreeSet::new(),
+                },
+            },
+        );
+    }
+    let mut helper = function(
+        helper_signature,
+        vec![collection, collection],
+        FunctionKind::Pure,
+    );
+    helper.effects.reads.inputs.extend([first, second]);
+    helper.effects.reads.relations.insert(RELATION);
+    helper.effects.reads.through_parameters.extend([
+        (ParameterId(0), BTreeSet::from([FieldId(first.0)])),
+        (ParameterId(1), BTreeSet::from([FieldId(second.0)])),
+    ]);
+    helper.body.instructions.extend([0, 1].map(|id| {
+        instruction(
+            Some(rows),
+            Operation::CollectionRead {
+                collection: ValueId(id),
+            },
         )
-    };
-    check(&plan).unwrap();
+    }));
+    let id = FunctionId(plan.functions.len() as u32);
+    let caller = &mut plan.functions[0];
+    caller.body.parameters = parameters;
+    caller.calls.insert(id);
+    caller.effects.reads.inputs = helper.effects.reads.inputs.clone();
+    caller.effects.reads.relations = helper.effects.reads.relations.clone();
+    caller.body.instructions = vec![instruction(
+        None,
+        Operation::Call {
+            function: id,
+            arguments: vec![ValueId(1), ValueId(2)],
+        },
+    )];
+    let handler = plan.handlers.get_mut(&HANDLE).unwrap();
+    handler.state = BTreeMap::from([(REF_PARAM, first), (FIELD_PARAM, second)]);
+    handler.effects = caller.effects.clone();
+    plan.functions.push(helper);
+
     required_mutation("CORE-42 exact helper binding", || {
-        plan.functions[2].effects.reads.inputs = BTreeSet::from([second]);
-        assert_rejection(check(&plan).unwrap_err(), UndeclaredRead);
+        for arguments in [[2, 1], [2, 2], [1, 1]] {
+            mutation(&plan, UndeclaredRead, |changed| {
+                changed.functions[0].body.instructions[0].operation = Operation::Call {
+                    function: id,
+                    arguments: arguments.map(ValueId).into(),
+                };
+            });
+        }
     });
 }
 
@@ -1827,36 +2294,172 @@ fn collection_field_read_requires_both_relations() {
 
 #[test]
 fn per_row_identity_belongs_to_the_consumed_edge() {
-    use super::query::QueryCheck;
-
-    let mut plan = query_fixture();
-    let other_relation = RelationId(1);
-    plan.relations
-        .insert(other_relation, plan.relations[&RELATION].clone());
-    let schema = Schema::new(&plan, &[]).unwrap();
-    let query = &plan.queries[&QUERY];
-    let check = QueryCheck {
-        schema: &schema,
-        query,
+    let mut remote = fixture();
+    let interface = InterfaceId(0);
+    let contract = MinimumInterface {
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        queries: BTreeMap::new(),
+        verbs: BTreeMap::new(),
+        allow_skip: false,
     };
-    check
-        .per_row_identity(&query.output, query, &query.identity)
-        .unwrap();
-    required_mutation("PLAN-26 unrelated per-row identity", || {
-        let mut unrelated = query.clone();
-        unrelated.nodes[0].operator = Operator::Scan {
-            relation: other_relation,
+    remote
+        .interface
+        .provides
+        .insert(interface, contract.clone());
+    let remote = install(&remote, &[]).unwrap();
+
+    for by_reference in [false, true] {
+        let mut plan = query_fixture();
+        let owner = if by_reference {
+            let pattern = TypeId(plan.types.len() as u32);
+            let owner = TypeId(pattern.0 + 1);
+            plan.types.extend([
+                TypeDef::Reference {
+                    kind: RefKind::PatternRef { interface },
+                },
+                TypeDef::Row {
+                    fields: BTreeMap::from([(FIELD, field(pattern))]),
+                },
+            ]);
+            let relation = plan.relations.get_mut(&RELATION).unwrap();
+            relation.row_type = owner;
+            let field = relation.fields.get_mut(&FIELD).unwrap();
+            field.ty = match &plan.types[owner.0 as usize] {
+                TypeDef::Row { fields } => fields[&FIELD].clone(),
+                _ => unreachable!(),
+            };
+            field.default = None;
+            owner
+        } else {
+            ROW
         };
-        unrelated.inputs.insert(ViewInput::Relation {
+        plan.interface.requires.insert(interface, contract.clone());
+        let other_relation = RelationId(1);
+        plan.relations
+            .insert(other_relation, plan.relations[&RELATION].clone());
+        plan.views.clear();
+        plan.templates.clear();
+        plan.interface.outputs.clear();
+
+        let owner_ref = TypeId(plan.types.len() as u32);
+        let instance = TypeId(owner_ref.0 + 1);
+        let predicate_sig = TypeId(owner_ref.0 + 2);
+        let true_value = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: BOOL,
+            value: Literal::Bool { value: true },
+        });
+        plan.types.extend([
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type: owner },
+            },
+            TypeDef::Reference {
+                kind: RefKind::PerRowRef {
+                    interface,
+                    owner: owner_ref,
+                },
+            },
+            TypeDef::Signature {
+                parameters: vec![owner],
+                result: BOOL,
+            },
+        ]);
+        let mut predicate = function(predicate_sig, vec![owner], FunctionKind::Pure);
+        predicate.body.instructions.push(instruction(
+            Some(BOOL),
+            Operation::Constant {
+                constant: true_value,
+            },
+        ));
+        predicate.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+        plan.functions[3] = predicate;
+        let edge = |node| QueryEdge {
+            node: NodeId(node),
+            row_type: owner,
+        };
+        let scan = |relation| QueryNode {
+            row_type: owner,
+            operator: Operator::Scan { relation },
+        };
+        let filter = |from| QueryNode {
+            row_type: owner,
+            operator: Operator::Filter {
+                from: edge(from),
+                predicate: FunctionId(3),
+            },
+        };
+        let producer = plan.queries.get_mut(&QUERY).unwrap();
+        producer.nodes = vec![scan(RELATION), filter(0)];
+        producer.output = edge(1);
+        producer.evaluation = Evaluation::Recompute;
+        let target = if by_reference {
+            SubPlanTarget::Reference { interface }
+        } else {
+            SubPlanTarget::Plan {
+                hash: remote.verified().hash(),
+            }
+        };
+        let sub_plan = SubPlanUseId(0);
+        plan.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site: SITE,
+                target,
+                mode: SubPlanMode::PerRow { query: QUERY },
+                bindings: if by_reference {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([
+                        (InputId(0), Binding::Input { input: InputId(0) }),
+                        (InputId(1), Binding::Input { input: InputId(1) }),
+                    ])
+                },
+            },
+        );
+        let mut consumer = producer.clone();
+        consumer.nodes = vec![
+            scan(other_relation),
+            scan(RELATION),
+            filter(1),
+            QueryNode {
+                row_type: instance,
+                operator: if by_reference {
+                    Operator::PerRowRef {
+                        from: edge(2),
+                        pattern: FIELD,
+                        sub_plan,
+                    }
+                } else {
+                    Operator::PerRow {
+                        from: edge(2),
+                        sub_plan,
+                    }
+                },
+            },
+        ];
+        consumer.inputs.insert(ViewInput::Relation {
             relation: other_relation,
         });
-        assert_rejection(
-            check
-                .per_row_identity(&query.output, &unrelated, &query.identity)
-                .unwrap_err(),
-            QueryIdentity,
-        );
-    });
+        consumer.output = QueryEdge {
+            node: NodeId(3),
+            row_type: instance,
+        };
+        consumer.identity = ElementIdentity::Untraced;
+        plan.queries.insert(QueryId(1), consumer);
+        install(&plan, &[&remote]).unwrap();
+
+        required_mutation("PLAN-26 unrelated per-row identity", || {
+            let producer = plan.queries.get_mut(&QUERY).unwrap();
+            producer.nodes[0] = scan(other_relation);
+            producer.inputs = BTreeSet::from([ViewInput::Relation {
+                relation: other_relation,
+            }]);
+            assert_rejection(install(&plan, &[&remote]).unwrap_err(), QueryIdentity);
+        });
+    }
 }
 
 #[test]
@@ -1910,7 +2513,9 @@ const REQUIRED_SPEC_MUTATIONS: &[&str] = &[
     "CORE-42 unresolved call reference",
     "CORE-50 library regexp operand",
     "CORE-50 regexp dialect",
+    "LABEL-45 projected writable input",
     "LANG-96 nested durable request",
+    "LANG-96 nested durable collection",
     "PLAN-13 unsupported profile",
     "PLAN-25 collection field holder",
     "PLAN-25 collection field target",
@@ -1942,6 +2547,7 @@ fn every_rejection_rule_has_a_mutation() {
         regexp_literals_use_the_same_subset_and_limits_as_oplib,
         null_is_confined_to_transient_values,
         durable_effect_requests_reject_null_nested_in_records,
+        durable_schemas_reject_nested_local_collections,
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
         query_export_and_template_mutations,
@@ -1958,6 +2564,7 @@ fn every_rejection_rule_has_a_mutation() {
         admits_typed_library_operations_for_the_bootstrap_profile,
         installation_refuses_an_underivable_lattice_pair,
         local_reference_call_obligations_require_target_relation_coverage,
+        projected_writable_requires_the_input_write_contract,
         call_obligations_follow_exact_binding_identity,
         collection_field_read_requires_both_relations,
         per_row_identity_belongs_to_the_consumed_edge,

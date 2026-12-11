@@ -14,8 +14,9 @@ pub(super) struct Schema<'a> {
     pub imports: BTreeMap<PlanHash, &'a ExecutablePlan>,
     pub plan: &'a ExecutablePlan,
     relations_by_row: BTreeMap<TypeId, Vec<RelationId>>,
-    null_types: Vec<Option<TypeId>>,
+    unstorable_types: Vec<Option<TypeId>>,
     reference_types: Vec<bool>,
+    library_types: Vec<bool>,
     nested_fields: BTreeMap<(TypeId, FieldId), &'a FieldType>,
     grouped: BTreeSet<QueryId>,
     states: BTreeMap<FunctionId, Vec<&'a BTreeMap<ParameterId, InputId>>>,
@@ -28,8 +29,9 @@ impl<'a> Schema<'a> {
             imports: imports.iter().map(|plan| (plan.hash, &plan.plan)).collect(),
             plan,
             relations_by_row: BTreeMap::new(),
-            null_types: vec![None; plan.types.len()],
+            unstorable_types: vec![None; plan.types.len()],
             reference_types: vec![false; plan.types.len()],
+            library_types: vec![false; plan.types.len()],
             nested_fields: BTreeMap::new(),
             grouped: BTreeSet::new(),
             states: BTreeMap::new(),
@@ -100,15 +102,31 @@ impl<'a> Schema<'a> {
         }
         for id in ordered {
             let ty = schema.ty(id)?;
-            let mut null = matches!(ty, TypeDef::FunctionLocal { .. }).then_some(id);
+            let mut unstorable = matches!(
+                ty,
+                TypeDef::FunctionLocal { .. } | TypeDef::Map { .. } | TypeDef::Set { .. }
+            )
+            .then_some(id);
             let mut reference = matches!(ty, TypeDef::Reference { .. });
+            let mut library_type = profile::is_scalar(ty)
+                || matches!(
+                    ty,
+                    TypeDef::Record { .. }
+                        | TypeDef::Array { .. }
+                        | TypeDef::Optional { .. }
+                        | TypeDef::FunctionLocal {
+                            ty: FunctionType::Null
+                        }
+                );
             visit_types(ty, |id| {
-                null = null.or(schema.null_types[id.0 as usize]);
+                unstorable = unstorable.or(schema.unstorable_types[id.0 as usize]);
                 reference |= schema.reference_types[id.0 as usize];
+                library_type &= schema.library_types[id.0 as usize];
                 Ok(())
             })?;
-            schema.null_types[id.0 as usize] = null;
+            schema.unstorable_types[id.0 as usize] = unstorable;
             schema.reference_types[id.0 as usize] = reference;
+            schema.library_types[id.0 as usize] = library_type;
         }
         Ok(schema)
     }
@@ -161,9 +179,20 @@ impl<'a> Schema<'a> {
         Ok(self.reference_types[ty.0 as usize])
     }
 
+    pub fn library_data(&self, ty: TypeId) -> Check<bool> {
+        self.ty(ty)?;
+        Ok(self.library_types[ty.0 as usize])
+    }
+
     pub fn storable(&self, id: TypeId) -> Check {
         self.ty(id)?;
-        self.null_types[id.0 as usize].map_or(Ok(()), |id| Err(StoredNull(id)))
+        match self.unstorable_types[id.0 as usize] {
+            Some(leaf) if matches!(self.ty(leaf)?, TypeDef::FunctionLocal { .. }) => {
+                Err(StoredNull(leaf))
+            }
+            Some(leaf) => Err(StoredCollection(leaf)),
+            None => Ok(()),
+        }
     }
 
     pub fn ty(&self, id: TypeId) -> Check<&'a TypeDef> {
@@ -344,7 +373,10 @@ impl<'a> Schema<'a> {
         let mut regexes = BTreeMap::new();
         for (index, constant) in self.plan.constants.iter().enumerate() {
             match constant {
-                Constant::Value { ty, value } => self.literal(*ty, value)?,
+                Constant::Value { ty, value } => {
+                    self.storable(*ty)?;
+                    self.literal(*ty, value)?;
+                }
                 Constant::Regex {
                     source,
                     global,
@@ -364,10 +396,10 @@ impl<'a> Schema<'a> {
                     .filter_map(|(flag, enabled)| enabled.then_some(flag as u16))
                     .collect::<Vec<_>>();
                     let id = ConstantId(index as u32);
-                    let compiled = source
-                        .compile_regexp(&flags)
+                    let (search, groups) = source
+                        .compile_regexp_with_groups(&flags)
                         .map_err(|fault| InvalidRegExp(id, fault))?;
-                    regexes.insert(id, compiled);
+                    regexes.insert(id, CompiledRegex { search, groups });
                 }
             }
         }
@@ -468,6 +500,7 @@ impl<'a> Schema<'a> {
             self.layout(relation)?;
         }
         for input in self.plan.inputs.values() {
+            self.storable(input.ty)?;
             self.optional_policy(input.requires_integrity)?;
             if let Some(default) = input.default {
                 require(self.value_constant(default)? == input.ty, InvalidConstant)?;
@@ -538,6 +571,7 @@ impl<'a> Schema<'a> {
         }
         let mut paths = BTreeSet::new();
         for (&id, slot) in &relation.fields {
+            self.storable(slot.ty.ty)?;
             self.field_type(&slot.ty)?;
             self.optional_policy(slot.floor)?;
             self.optional_policy(slot.write_ceiling)?;
@@ -703,6 +737,7 @@ impl<'a> Schema<'a> {
     pub fn parameters(&self, parameters: &[Parameter]) -> Check {
         let mut seen = BTreeSet::new();
         for parameter in parameters {
+            self.storable(parameter.ty)?;
             let ty = self.ty(parameter.ty)?;
             require(seen.insert(parameter.id), InvalidParameter)?;
             let valid = match parameter.source {
