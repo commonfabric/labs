@@ -1152,7 +1152,9 @@ policy admit that label.
     material-risk caveat. So a starter that has read what someone else wrote
     gives `request: true` instead of a task text: trusted code copies the
     person's words that an intent covers, the job's prompt and each later
-    message, oldest first, or the latest alone for a run it goes on from. A
+    message, oldest first, or the latest alone for a run it goes on from.
+    R-need releases those words as it releases a task text the starter
+    writes, so a start that is a need refuses them past 4000 characters. A
     payment card number in a task text the starter writes is replaced by words
     that say one was there.
 - **Needs the starter supplies** (BD31's `from`). The starter gives what it

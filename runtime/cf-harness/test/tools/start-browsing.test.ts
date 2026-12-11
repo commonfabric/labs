@@ -27,6 +27,7 @@ import {
   type BrowsingRunRecord,
   type BrowsingRunSpec,
   BrowsingStarter,
+  MAX_TASK_TEXT_LENGTH,
   START_NEED,
 } from "../../src/browsing/starter.ts";
 import {
@@ -1060,6 +1061,33 @@ describe("start-browsing", () => {
       expect(JSON.stringify(receipts)).not.toContain("5555 5555");
       expect(JSON.stringify(receipts)).toContain("to search near [a card");
       expect(sessions.takeHeldForSite(CLINIC)).toHaveLength(1);
+    });
+
+    it("refuses `request: true` where the person's words are longer than a task may be, and starts a run on them where it has read only them", async () => {
+      const { engine, starter } = jobEngine({
+        holding: READ_MAIL,
+        assessor: "run-checker",
+      });
+      const long = "x".repeat(MAX_TASK_TEXT_LENGTH);
+      starter.noteMessage(long, "intent-2");
+      const { engine: onlyWords, starter: readNothing } = jobEngine();
+      readNothing.noteMessage(long, "intent-3");
+
+      expect(await start(engine, { request: true })).toMatchObject({
+        status: "error",
+        code: "refused",
+        message: expect.stringContaining(`${MAX_TASK_TEXT_LENGTH} characters`),
+      });
+      expect(judged).toEqual([]);
+      expect(started).toEqual([]);
+      expect(startReceipts()).toEqual([expect.objectContaining({
+        basis: "none",
+        outcome: "refused",
+      })]);
+      expect(await start(onlyWords, { request: true })).toMatchObject({
+        status: "answered",
+      });
+      expect(started[0].task.length).toBeGreaterThan(MAX_TASK_TEXT_LENGTH);
     });
 
     it("refuses a start the consent checker does not find within what the person asked, and records the refusal", async () => {

@@ -326,6 +326,16 @@ export const startBrowsingTool: HarnessToolDefinition<
           release.confidentiality,
         );
       }
+      // R-need releases the task text as a value of the start's schema, which
+      // the person's words copied as the task may outgrow.
+      if (release.rule === "need" && taskText.length > MAX_TASK_TEXT_LENGTH) {
+        await record("refused", "none");
+        return fail(
+          "refused",
+          `the person's words run past the ${MAX_TASK_TEXT_LENGTH} characters a task may hold once you have read anything but them`,
+          release.confidentiality,
+        );
+      }
       const earlier = continues ? await start.continuation() : undefined;
       if (continues && earlier === undefined) {
         await record("refused", "none");
