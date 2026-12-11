@@ -866,26 +866,34 @@ describe("test-records-key", () => {
       expect(await collectCommand(deps)).toBe(0);
     });
 
-    it("stops at a token that is rate limited rather than refused", async () => {
-      await storeIdentity();
-      withStub({});
-      withToken(
-        "limited",
-        () =>
-          new Response("{}", {
-            status: 403,
-            headers: { "x-ratelimit-remaining": "0" },
-          }),
-      );
-      offering(
-        { source: "GH_TOKEN", token: "limited" },
-        { source: "`gh auth token`", token: "gh-token" },
-      );
+    describe("stops at a token that is rate limited rather than refused", () => {
+      for (
+        const [status, headers] of [
+          [403, { "x-ratelimit-remaining": "0" }],
+          [429, {}],
+        ] as const
+      ) {
+        it(`with HTTP ${status}`, async () => {
+          await storeIdentity();
+          withStub({});
+          withToken(
+            "limited",
+            () => new Response("{}", { status, headers }),
+          );
+          offering(
+            { source: "GH_TOKEN", token: "limited" },
+            { source: "`gh auth token`", token: "gh-token" },
+          );
 
-      await expect(collectCommand(deps)).rejects.toThrow(
-        "Asking GitHub whose GH_TOKEN is failed: HTTP 403 (rate limited)",
-      );
-      expect(carried.some(({ token }) => token === "gh-token")).toBe(false);
+          await expect(collectCommand(deps)).rejects.toThrow(
+            `Asking GitHub whose GH_TOKEN is failed: HTTP ${status} ` +
+              "(rate limited)",
+          );
+          expect(carried.some(({ token }) => token === "gh-token")).toBe(
+            false,
+          );
+        });
+      }
     });
 
     it("passes over a token whose owner GitHub does not name", async () => {
@@ -967,12 +975,53 @@ describe("test-records-key", () => {
         "read-only",
         "gh-token",
       ]);
-      // The token that could start the run is the one that follows it.
+    });
+
+    it("collects with a later token when the first cannot see the runs", async () => {
+      const identity = await storeIdentity();
+      const published = await delivery(identity);
+      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      // A token that can name its owner but may not read this repository.
+      withToken(
+        "unscoped",
+        (url) =>
+          url.endsWith("/user") ? undefined : new Response("{}", {
+            status: 404,
+          }),
+      );
+      offering(
+        { source: "GH_TOKEN", token: "unscoped" },
+        { source: "`gh auth token`", token: "gh-token" },
+      );
+
+      expect(await collectCommand(deps)).toBe(0);
       expect(
         carried.filter(({ url }) => url.endsWith("/zip")).map(({ token }) =>
           token
         ),
-      ).toEqual(["gh-token"]);
+      ).toEqual(["unscoped", "gh-token"]);
+    });
+
+    it("reports the last refusal when no token may do what was asked", async () => {
+      await storeIdentity();
+      withStub({});
+      for (const token of ["unscoped", "also-unscoped"]) {
+        withToken(
+          token,
+          (url) =>
+            url.endsWith("/user") ? undefined : new Response("{}", {
+              status: 404,
+            }),
+        );
+      }
+      offering(
+        { source: "GH_TOKEN", token: "unscoped" },
+        { source: "`gh auth token`", token: "also-unscoped" },
+      );
+
+      await expect(collectCommand(deps)).rejects.toThrow(
+        "Listing minting runs failed: HTTP 404",
+      );
     });
   });
 
@@ -1846,6 +1895,34 @@ describe("test-records-key", () => {
         ),
       ).toBe(KEY_TEXT);
       expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
+        `alias l=ls\n\n${MARKER}\n${legacyLine}\n`,
+      );
+    });
+
+    it("names a profile it cannot point at the moved key", async () => {
+      await legacyInstall();
+      // A profile linked into a directory that cannot be written, as a
+      // read-only dotfiles checkout is.
+      const store = join(home, "store");
+      await Deno.mkdir(store);
+      await Deno.rename(join(home, ".zshenv"), join(store, "zshenv"));
+      await Deno.symlink(join(store, "zshenv"), join(home, ".zshenv"));
+      await Deno.chmod(store, 0o500);
+      const said: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => said.push(line);
+      try {
+        await requestCommand(deps);
+      } finally {
+        console.log = log;
+        await Deno.chmod(store, 0o700);
+      }
+
+      expect(said.join("\n")).toContain(
+        `${join(home, ".zshenv")} exports CF_TEST_RECORDS_KEY_FILE at the ` +
+          "key's old place and cannot be rewritten",
+      );
+      expect(await Deno.readTextFile(join(store, "zshenv"))).toBe(
         `alias l=ls\n\n${MARKER}\n${legacyLine}\n`,
       );
     });

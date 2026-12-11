@@ -233,7 +233,7 @@ describe("test-records-shell-config", () => {
 
       const removals = await unexportFromProfiles(
         VARIABLE,
-        KEY_PATH,
+        [KEY_PATH],
         zshEnv(),
         "darwin",
       );
@@ -255,7 +255,7 @@ describe("test-records-shell-config", () => {
 
       const removals = await unexportFromProfiles(
         VARIABLE,
-        KEY_PATH,
+        [KEY_PATH],
         zshEnv(),
         "darwin",
       );
@@ -276,7 +276,7 @@ describe("test-records-shell-config", () => {
       /** Asks both to change the profile, and says what each did. */
       async function attempt(): Promise<unknown[]> {
         return [
-          await unexportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin"),
+          await unexportFromProfiles(VARIABLE, [KEY_PATH], zshEnv(), "darwin"),
           await reexportFromProfiles(
             VARIABLE,
             KEY_PATH,
@@ -294,7 +294,7 @@ describe("test-records-shell-config", () => {
 
         expect(await attempt()).toEqual([
           [{ path: profile, outcome: "inaccessible" }],
-          [],
+          { repointed: [], stuck: [] },
         ]);
       });
 
@@ -309,7 +309,7 @@ describe("test-records-shell-config", () => {
         try {
           expect(await attempt()).toEqual([
             [{ path: join(home, ".zshenv"), outcome: "inaccessible" }],
-            [],
+            { repointed: [], stuck: [join(home, ".zshenv")] },
           ]);
         } finally {
           await Deno.chmod(store, 0o700);
@@ -318,9 +318,33 @@ describe("test-records-shell-config", () => {
       });
     });
 
+    it("removes the line it wrote for each value it is given", async () => {
+      const legacy = join(home, "old", "k.json");
+      await Deno.writeTextFile(
+        join(home, ".zshenv"),
+        `alias l=ls\n\n${MARKER}\n${
+          exportLine("zsh", VARIABLE, legacy, home)
+        }\n`,
+      );
+
+      expect(
+        await unexportFromProfiles(
+          VARIABLE,
+          [KEY_PATH, legacy],
+          zshEnv(),
+          "darwin",
+        ),
+      ).toEqual([{ path: join(home, ".zshenv"), outcome: "removed" }]);
+      expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
+        "alias l=ls\n",
+      );
+    });
+
     it("returns nothing when no profile mentions it", async () => {
       await Deno.writeTextFile(join(home, ".zshenv"), "alias l=ls\n");
-      expect(await unexportFromProfiles(VARIABLE, KEY_PATH, zshEnv(), "darwin"))
+      expect(
+        await unexportFromProfiles(VARIABLE, [KEY_PATH], zshEnv(), "darwin"),
+      )
         .toEqual([]);
     });
 
@@ -332,7 +356,7 @@ describe("test-records-shell-config", () => {
 
       const removals = await unexportFromProfiles(
         VARIABLE,
-        KEY_PATH,
+        [KEY_PATH],
         zshEnv(),
         "darwin",
       );
@@ -363,7 +387,7 @@ describe("test-records-shell-config", () => {
           zshEnv(),
           "darwin",
         ),
-      ).toEqual([join(home, ".zshenv")]);
+      ).toEqual({ repointed: [join(home, ".zshenv")], stuck: [] });
       expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
         `${MARKER}\n${exportLine("zsh", VARIABLE, moved, home)}\n# end\n`,
       );
@@ -376,7 +400,7 @@ describe("test-records-shell-config", () => {
           zshEnv(),
           "darwin",
         ),
-      ).toEqual([]);
+      ).toEqual({ repointed: [], stuck: [] });
     });
 
     it("leaves a line it did not write, whatever it names", async () => {
@@ -394,7 +418,7 @@ describe("test-records-shell-config", () => {
           zshEnv(),
           "darwin",
         ),
-      ).toEqual([]);
+      ).toEqual({ repointed: [], stuck: [] });
       expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
         `${line}\n${other}`,
       );
