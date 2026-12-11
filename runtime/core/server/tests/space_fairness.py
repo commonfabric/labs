@@ -26,16 +26,18 @@ def percentile(samples, p):
     return sorted(samples)[math.ceil(len(samples) * p) - 1]
 
 
-def run_phase(port, quiet, noisy, samples, active):
+def run_phase(port, quiet, noisy, samples, active, mixed):
     stop = threading.Event()
     busy_started = threading.Event()
     previous = [None] * len(quiet)
     elapsed = [[] for _ in quiet]
 
-    def file(target, title, body):
+    def file(target, title, body, *, chat=False):
         prefix, cookie, _ = target
         record = {"workload": "topics", "action": "file", "id": str(uuid.uuid4()),
                   "args": {"title": title, "body": body}}
+        if chat:
+            record.update(workload="fabrichat", action="send", args={"text":body + title})
         start = time.perf_counter_ns()
         reply, _ = call(port, prefix + "/event", cookie, record)
         assert reply["ok"], reply
@@ -44,7 +46,8 @@ def run_phase(port, quiet, noisy, samples, active):
     def keep_busy(worker):
         count = 0
         while not stop.is_set():
-            file(noisy, f"Producer {worker}, record {count}", "Synthetic busy space " * 32)
+            file(noisy, f"Producer {worker}, record {count}", "Synthetic busy space " * 32,
+                 chat=mixed and (worker + count) % 2 == 0)
             count += 1
             busy_started.set()
         return count
@@ -71,7 +74,7 @@ def run_phase(port, quiet, noisy, samples, active):
     return elapsed, count
 
 
-def check(binary, samples):
+def check(binary, samples, mixed):
     with tempfile.TemporaryDirectory(prefix="row-fairness-") as temp:
         directory = Path(temp)
         names = [f"fair-{n:02}" for n in range(93)]
@@ -88,7 +91,7 @@ def check(binary, samples):
             grouped = {False: [[] for _ in actors[1:]], True: [[] for _ in actors[1:]]}
             busy_counts = []
             for active in (False, True, True, False):
-                elapsed, count = run_phase(port, actors[1:], actors[0], samples, active)
+                elapsed, count = run_phase(port, actors[1:], actors[0], samples, active, mixed)
                 for group, values in zip(grouped[active], elapsed, strict=True):
                     group.extend(values)
                 busy_counts.append(count)
@@ -100,6 +103,7 @@ def check(binary, samples):
             } for name, quiet, noisy in zip(names[1:], grouped[False], grouped[True], strict=True)]
             print(json.dumps({
                 "spaces": len(names),
+                "mixedWorkloads": mixed,
                 "eachPostPerPosture": 2 * samples,
                 "busyReceiptsByPhase": busy_counts,
                 "quietP95Millis": percentile(sum(grouped[False], []), 0.95),
@@ -114,7 +118,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--samples-per-phase", type=int, default=8)
+    parser.add_argument("--mixed", action="store_true", help="Also send FabriChat events in the noisy space")
     options = parser.parse_args()
     if options.samples_per_phase < 1:
         parser.error("sample count must be positive")
-    check(options.binary.resolve(), options.samples_per_phase)
+    check(options.binary.resolve(), options.samples_per_phase, options.mixed)

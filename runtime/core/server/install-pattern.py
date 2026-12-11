@@ -66,7 +66,11 @@ def link_child(consumer, provider, provider_name, site):
     origin = child_node(provider["display"]["template"], site)
     verb = target["child"]["verb"]
     mutation = consumer["plan"]["events"][verb]
-    if target != origin or mutation != provider["plan"]["events"].get(verb):
+    def code(node):
+        return {**node, "child": {key: value for key, value in node["child"].items()
+                                  if key not in ("siteId", "path")}}
+
+    if code(target) != code(origin) or mutation != provider["plan"]["events"].get(verb):
         raise ValueError("The standalone child does not match the compiled binding")
     consumer["display"]["childImport"] = {
         "provider": provider_name, "planDigest": digest(provider["plan"]),

@@ -184,6 +184,27 @@ pub(crate) async fn upload(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct ListQuery {
+    instance: Option<InstanceId>,
+}
+
+pub(crate) async fn list(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let reply = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            db.list_chat_files(&actor, query.instance)
+        })
+        .await?;
+    session_response(&app, reply, None)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct DownloadQuery {
     instance: Option<InstanceId>,
     preview: Option<bool>,

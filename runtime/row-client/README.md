@@ -198,6 +198,21 @@ browser-observed JavaScript bytes and the local layout endpoint. The approved
 byte ceiling, first Wasm entry budget, and reference measurements remain
 separate.
 
+## Cold FabriChat room over the delay proxy
+
+Run the existing M0 socket relay against a standalone release and a disposable
+room. Each observation waits for the database to park, opens a fresh Chromium
+profile with an existing writer session, and establishes a connection before
+navigating to the named room. The probe records the time to focus the authorized
+composer, the time to its first trusted input event, and browser resource
+timings. It verifies the typed draft and the latest seeded message. It accepts
+30 or 120 messages. These fixtures contain plain messages. Author badges,
+embedded pattern messages and reference hardware remain separate requirements.
+
+```sh
+python3 -B runtime/core/server/tests/cold_room_probe.py /path/to/release --messages 30 --samples 20
+```
+
 ## Compiled Lunch Poll over the delay proxy
 
 Build the row server in release mode and run the browser probe from the
@@ -253,12 +268,13 @@ the registered element. The three Lunch Poll vote colors bind the original
 `cf-button` to an exported cast verb. The browser first mounts a native button,
 then transfers the current row and keyboard focus when the component loads. A
 failed component download leaves the native action usable. Each button posts one
-vote for a click, Space or Enter. A cold module contains 68,488 bytes of
-JavaScript (21,325 bytes with gzip on the local build). Matching the original
-card layout can proceed independently of components that need host services,
-such as profile badges, cell links, space creation and authorship displays.
-Their binding needs the corresponding host identity, navigation or authorization
-contract.
+vote for a click, Space or Enter. The packaged browser probe measures its
+decoded and gzip sizes at first layout. Matching the original card layout can
+proceed independently of components that need host services, such as profile
+badges, cell links, space creation and authorship displays. Their binding needs
+the corresponding host identity, navigation or authorization contract. The
+complete Kept collection contract and trusted gesture evidence for arbitrary
+verbs also remain open.
 
 ### Opening a screen by its address
 

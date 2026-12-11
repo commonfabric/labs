@@ -316,6 +316,11 @@ room membership, and quotas before committing the authored message row,
 attachment bytes and metadata, revision, and retry receipt together. Each file
 can be up to 2 MiB, each message up to eight files and 8 MiB, and each room up
 to 256 files and 32 MiB. The download route checks current room admission again.
+An authenticated room member can open **Files** to list its attachments.
+`GET /api/chat-files` returns metadata only. Pass the same optional room
+`instance` used by the message view. The host checks room admission on every
+list and download. Listings are bounded by the existing 256-file room quota.
+
 A stopped v5→v6 upgrade preserves existing message rows, attachments, and
 receipts.
 

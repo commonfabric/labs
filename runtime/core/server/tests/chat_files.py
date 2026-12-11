@@ -165,6 +165,11 @@ def check(binary):
                 call(port, "/api/chat-rooms", owner.cookie, {
                     "action": "create", "room": key, "title": title,
                 })
+            files_route = "/api/chat-files?" + urlencode({"instance": instance})
+            other_files = "/api/chat-files?" + urlencode({"instance": other_instance})
+            call(port, files_route, status=401)
+            call(port, files_route, outsider.cookie, status=404)
+            assert call(port, files_route, owner.cookie)[0] == {"ok": True, "files": []}
             _, reader_cookie = call(port, "/api/session?role=reader")
             reader_cookie = reader_cookie.split(";")[0]
             reader = call(port, "/api/session", reader_cookie)[0]["actor"]["id"]
@@ -194,6 +199,12 @@ def check(binary):
                     "id": file_id, "messageId": key, "name": "photo.png",
                     "mediaType": "image/png", "size": len(PNG),
                 }]
+            for cookie in (owner.cookie, peer.cookie, reader_cookie):
+                listing, items = request(port, "GET", files_route, cookie)
+                assert listing.getheader("Cache-Control") == "no-store"
+                assert json.loads(items) == {"ok": True, "files": feed.state["view"]["files"]}
+            assert call(port, other_files, owner.cookie)[0]["files"] == []
+            assert call(port, "/api/chat-files", reader_cookie)[0]["files"] == []
             assert upload(owner, key, instance, PNG, id=file_id) == file_id
             upload(owner, key, instance, b"other", id=file_id, status=409)
             route = f"/api/chat-files/{file_id}?" + urlencode({"instance": instance})
@@ -260,10 +271,16 @@ def check(binary):
             })
             request(port, "GET", route, peer.cookie, status=404)
             request(port, "GET", route, reader_cookie)
+            call(port, files_route, peer.cookie, status=404)
+            assert len(call(port, other_files, owner.cookie)[0]["files"]) == 256
+            retained, _ = call(port, files_route, reader_cookie)
+            assert len(retained["files"]) == 17
         with running_server(binary, database, port):
             request(port, "GET", route, reader_cookie)
             request(port, "GET", route, peer.cookie, status=404)
             assert len(owner.view("fabrichat", instance=instance)["files"]) == 17
+            assert call(port, files_route, reader_cookie)[0] == retained
+            call(port, files_route, peer.cookie, status=404)
     print("FabriChat files: room admission, current revocation, byte and count limits, atomic rollback and restart")
 
 

@@ -27,6 +27,8 @@ struct Lock {
     revision: u64,
     relations: Vec<Relation>,
     declarations: Option<Vec<Declaration>>,
+    #[serde(rename = "childSites")]
+    child_sites: Option<Vec<ChildSite>>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -36,6 +38,18 @@ struct Declaration {
     path: Vec<String>,
     #[serde(default)]
     retired: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChildSite {
+    id: String,
+    path: [String; 3],
+    site: String,
+    #[serde(default)]
+    retired: bool,
+    #[serde(default)]
+    previous_paths: Vec<[String; 3]>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -228,6 +242,25 @@ fn check_lock(source: &Value, plan: &Program) -> Result<Lock> {
             return Err(refused("The field lock does not cover all active fields"));
         }
     }
+    if let Some(sites) = &lock.child_sites {
+        let mut paths = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for site in sites {
+            if !valid_id(&site.id)
+                || !ids.insert(&site.id)
+                || !valid_name(&site.site)
+                || site.path.iter().any(|part| !valid_name(part))
+                || site
+                    .previous_paths
+                    .iter()
+                    .flatten()
+                    .any(|part| !valid_name(part))
+                || !site.retired && (!paths.insert(&site.path) || !names.insert(&site.site))
+            {
+                return Err(refused("Invalid locked child application identity"));
+            }
+        }
+    }
     let expected = declared_paths(&plan.plan, lock.declarations.is_some())?;
     if let Some(declarations) = &lock.declarations {
         let mut active = BTreeMap::new();
@@ -373,6 +406,25 @@ fn compare(previous: &Lock, next: &Lock) -> Result<Vec<Change>> {
             return Err(refused(
                 "An upgrade changes an existing export or write-site identity",
             ));
+        }
+    }
+    if let Some(sites) = &previous.child_sites {
+        let candidate = next.child_sites.as_deref().unwrap_or_default();
+        for old in sites {
+            let new = candidate
+                .iter()
+                .find(|site| site.id == old.id)
+                .ok_or_else(|| refused("An upgrade removed a historical child identity"))?;
+            if old.site != new.site
+                || old.retired && !new.retired
+                || !new.previous_paths.starts_with(&old.previous_paths)
+                || old.path != new.path
+                    && new.previous_paths.get(old.previous_paths.len()) != Some(&old.path)
+            {
+                return Err(refused(
+                    "An upgrade changes a child identity or its history",
+                ));
+            }
         }
     }
     let mut result = Vec::new();
@@ -751,6 +803,38 @@ pub(super) fn install(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn check_child_sites(lock: &Lock, program: &Program) -> Result<()> {
+    let candidates = lock.child_sites.as_deref().unwrap_or_default();
+    let active = candidates.iter().filter(|item| !item.retired);
+    if lock.child_sites.is_none() {
+        if program
+            .child_bindings
+            .values()
+            .all(|binding| binding.site_path.is_none())
+        {
+            return Ok(());
+        }
+    } else {
+        let mut by_path: BTreeMap<_, _> = active.map(|site| (&site.path, site)).collect();
+        if program.child_bindings.values().all(|binding| {
+            binding
+                .site_path
+                .as_ref()
+                .and_then(|path| by_path.remove(path))
+                .is_some_and(|site| {
+                    binding.site == site.site
+                        && crate::template::child_site_id(&site.id) == Some(binding.site_id)
+                })
+        }) && by_path.is_empty()
+        {
+            return Ok(());
+        }
+    }
+    Err(refused(
+        "The locked child applications do not match the verified template",
+    ))
+}
+
 impl Artifact {
     pub(crate) fn verified_program(&self, private_space: bool, predict: bool) -> Result<Program> {
         self.verified_presentation(private_space, predict, None)
@@ -778,6 +862,8 @@ impl Artifact {
                 return Err(refused("Viewer-owned children require a shared local view"));
             }
         }
+        let lock = check_lock(&self.field_lock, &program)?;
+        check_child_sites(&lock, &program)?;
         program.source = self.source.as_deref().map(Into::into);
         program.display = self.display.clone().unwrap_or_default().into();
         Ok(program)
@@ -789,7 +875,14 @@ impl Artifact {
             installed.predict,
             installed.display["template"][0]["presentation"].as_str(),
         )?;
-        if candidate.child_bindings != installed.child_bindings {
+        if candidate.child_bindings.len() != installed.child_bindings.len()
+            || candidate.child_bindings.iter().any(|(verb, binding)| {
+                installed
+                    .child_bindings
+                    .get(verb)
+                    .is_none_or(|prior| !binding.same_owner_binding(prior))
+            })
+        {
             return Err(refused("The upgrade changes a child owner binding"));
         }
         Ok(candidate)

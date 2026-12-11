@@ -738,6 +738,21 @@ cf-button.vote.yellow[aria-pressed="true"]::part(button) {
   font-weight: 700;
 }
 
+.chat-file-directory {
+  padding: .35rem 0;
+}
+.chat-file-directory > summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.chat-file-directory [role="status"]:empty {
+  display: none;
+}
+.chat-file-directory ul {
+  margin: .4rem 0;
+  padding-inline-start: 1.4rem;
+}
+
 .chat-room-header {
   padding: .25rem 0 .75rem;
   border-bottom: 1px solid var(--line);

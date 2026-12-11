@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/shared-occurrences",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "9ea5e2139f6963d4cd728cec7860a079a769873e0232398f4c8ac96f67763c7b",
@@ -115,6 +115,17 @@
         "setDone",
         "progress"
       ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "17202eaf82871421728bb68cdf8be72bbcf6d210ac8ed6da350d902973ee27d5",
+      "path": [
+        "shown",
+        ".",
+        "Card"
+      ],
+      "site": "Card"
     }
   ]
 }

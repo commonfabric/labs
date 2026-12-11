@@ -59,7 +59,7 @@ P Focused window, visibility and projection checks exist; the general recomputat
 P Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
 P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
-P Shared public views have subscription counts and a byte-bounded grace cache in the local build.
+P Readers of an installed public view share one preparation. Writers have their own. When its last subscriber leaves, each class parks independently and checks its input positions on return. Rule and downstream demand remain open.
 P Spaces can park and reopen indexed views; full history-size qualification remains open.
 P Topic search and activity updates have incremental paths.
 P A populated board and scale trials exercise the indexed path; the complete figures remain open.
@@ -82,12 +82,12 @@ P Multi-space isolation, replay and revocation have local tests.
 D A configured public projection reads across independently stored spaces.
 P Public cross-space rules deliver durable events; protected rules remain open.
 D Named spaces wake on demand and release their store on idle park.
-P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. The fairness target remains open.
+P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. A space now returns the writer slot after each SQLite transaction prefix. The wall-clock fairness target remains open.
 P Matched storage trials exist; Gate A still needs the complete figures.
 """,
     "m7": """
 D The compiler harness compares trusted TypeScript fixtures with native and Wasm.
-P Declarations lower with field locks and stable names for the supported language.
+P A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.
 P The compiler lowers supported expressions and derived values.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
@@ -103,7 +103,7 @@ P Lunch Poll uses cf-button for votes. Checklist and Topics Rename use cf-input.
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 O General trusted gesture evidence and guest-frame policy remain open.
-P Cold payloads and selected interactions have measurements through the browser.
+P Cold room trials measure real composer input over a 50 ms relay after SQLite parks. All four screens have byte measurements. Reference hardware and full original content remain open.
 P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input and cf-button. Package-wide dependency removal remains open.
 """,
     "m9": """

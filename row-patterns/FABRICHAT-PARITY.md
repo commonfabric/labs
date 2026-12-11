@@ -155,6 +155,30 @@ CFC transfer rules, and stored-attachment removal remain open.
 - [row-editor.test.tsx](../patterns/system/fabrichat/row-editor.test.tsx)
 - [fabrichat-file-store-multi-runtime.test.ts](../patterns/integration/fabrichat-file-store-multi-runtime.test.ts)
 
+## Room file directory
+
+The original [room files test](../patterns/system/fabrichat/room-files.test.tsx)
+opens the file store only for that session and only from its root room. Compiled
+General, personal, and shared rooms can open their own **Files** disclosure. The
+disclosure starts closed in each browser tab. Opening it requests the room's
+attachment names and download addresses, including files attached to replies in
+closed threads. A live attachment updates an open directory. The browser does
+not fetch new file bodies for this directory. Selecting a file uses the existing
+authenticated download route.
+
+The [room browser test](../runtime/row-client/test/shared-chat.cjs) checks
+independent disclosures, live updates, exact download bytes, and removal of the
+directory on revocation. It holds a previously authorized directory response
+until after revocation and verifies it cannot repopulate the room. The
+[attachment acceptance](../runtime/core/server/tests/chat_files.py) covers
+reader access, anonymous and outsider denial, isolated rooms, the 256-file
+bound, and restart. Production file-store entries, owner management,
+rename/removal, and root-space identity are separate original contracts.
+
+The source lock can adopt display revision 7 through the stopped
+`--upgrade-workload DATABASE fabrichat` command. This presentation update keeps
+the executable digest and needs no row migration.
+
 ## Reactions
 
 The compiled room shows the original six quick emoji choices under both root

@@ -2,6 +2,7 @@
 
 import ts from "typescript";
 import { basename, dirname, fromFileUrl, join } from "@std/path";
+import { bindChildSites } from "./child-sites.ts";
 import type { TemplateNode } from "./template.ts";
 import {
   authoring,
@@ -56,6 +57,7 @@ export type CompileResult =
     sourceModules?: Record<string, string>;
     debugSites?: DebugSite[];
     template?: TemplateNode[];
+    childApplications: ReturnType<typeof bindChildSites>["applications"];
   }
   | { ok: false; diagnostics: Diagnostic[] };
 
@@ -254,16 +256,22 @@ function checkPattern(
         .find((candidate) => !candidate.retired && candidate.name === field)
         ?.storage ?? field,
     ]));
+    const { template, applications } = bindChildSites(
+      compiler.template,
+      lock,
+      draft,
+    );
     return {
       ok: true,
       plan,
+      childApplications: applications,
       collections: deriveAppendCollections(plan, links),
       verbInputs: compiler.verbInputs,
       source: source.text,
       ...(Object.keys(compiler.sourceModules).length
         ? { sourceModules: compiler.sourceModules }
         : {}),
-      ...(compiler.template ? { template: compiler.template } : {}),
+      ...(template ? { template } : {}),
       ...(debug
         ? {
           debugSites: Object.entries(raw.events).flatMap(([event, steps]) =>

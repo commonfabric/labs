@@ -2,6 +2,7 @@
 
 use crate::{Failure, Result};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 const TAGS: &[&str] = &[
@@ -83,6 +84,7 @@ fn local_link(value: &Value) -> bool {
 fn projected(name: &str, presentation: &str, row: bool) -> bool {
     let fields: &[&str] = match (presentation, row) {
         ("fabrichat", false) => &[
+            "hasFileDirectory",
             "room",
             "hasMessages",
             "threads",
@@ -205,6 +207,8 @@ struct Validator<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChildBinding {
     pub(crate) site: String,
+    pub(crate) site_id: [u8; 32],
+    pub(crate) site_path: Option<[String; 3]>,
     pub(crate) collection: String,
     pub(crate) table: String,
     pub(crate) owner: String,
@@ -217,6 +221,42 @@ pub(crate) struct ChildState {
     pub(crate) relation: String,
     pub(crate) defaults: Map<String, Value>,
     pub(crate) per_user: bool,
+}
+
+pub(crate) fn child_site_id(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut id = [0; 32];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(id)
+}
+
+fn legacy_child_site(site: &str, verb: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"cf-fixture-child-binding/v1\0");
+    hash.update(site.as_bytes());
+    hash.update([0]);
+    hash.update(verb.as_bytes());
+    hash.finalize().into()
+}
+
+impl ChildBinding {
+    pub(crate) fn same_owner_binding(&self, prior: &Self) -> bool {
+        self.site == prior.site
+            && self.site_id == prior.site_id
+            && self.collection == prior.collection
+            && self.table == prior.table
+            && self.owner == prior.owner
+            && self.filter == prior.filter
+            && self.state == prior.state
+    }
 }
 
 fn primitive_field(value: &Value, field: &Value) -> bool {
@@ -269,6 +309,24 @@ fn child_binding(
     let site = identifier("site")?;
     let verb = identifier("verb")?;
     let owner = identifier("owner")?;
+    let (site_id, site_path) = match (child.get("siteId"), child.get("path")) {
+        (None, None) => (legacy_child_site(site, verb), None),
+        (Some(site_id), Some(path)) => {
+            let id = site_id
+                .as_str()
+                .and_then(child_site_id)
+                .ok_or_else(invalid)?;
+            let path: [String; 3] = serde_json::from_value(path.clone()).map_err(|_| invalid())?;
+            if path[0] != collection
+                || !safe_name(&path[2])
+                || path[1] != "." && display["sourceModules"][&path[1]].as_str().is_none()
+            {
+                return Err(invalid());
+            }
+            (id, Some(path))
+        }
+        _ => return Err(invalid()),
+    };
     let projection = &plan["view"][collection];
     let table = projection["table"]
         .as_str()
@@ -359,8 +417,18 @@ fn child_binding(
     let signature = display["verbs"][verb]["args"]
         .as_object()
         .ok_or_else(invalid)?;
-    if !only(info, &["site", "collection", "verb", "owner", "state"])
-        || child["collection"] != collection
+    if !only(
+        info,
+        &[
+            "site",
+            "siteId",
+            "path",
+            "collection",
+            "verb",
+            "owner",
+            "state",
+        ],
+    ) || child["collection"] != collection
         || projection["$"] != "rows"
         || !projection
             .as_object()
@@ -434,6 +502,8 @@ fn child_binding(
         verb.into(),
         ChildBinding {
             site: site.into(),
+            site_id,
+            site_path,
             collection: collection.into(),
             table: table.into(),
             owner: owner.into(),

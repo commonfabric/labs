@@ -136,6 +136,15 @@ fn field_ids(lock: &Value, relation: &str) -> Option<Value> {
     Some(json!([table["id"], columns]))
 }
 
+fn child_contract(node: &Value) -> Value {
+    let mut contract = node["child"].clone();
+    if let Some(fields) = contract.as_object_mut() {
+        fields.remove("siteId");
+        fields.remove("path");
+    }
+    contract
+}
+
 fn projected_fields(projection: &Value) -> Option<BTreeSet<&str>> {
     projection["project"]
         .as_array()?
@@ -204,7 +213,7 @@ impl Store {
         let mut inserted = false;
         let template = display.get_mut("template").ok_or_else(child_link_refused)?;
         if visit_child(template, &link.site, |node| {
-            if node["child"] == component["child"] && node["item"].is_null() {
+            if child_contract(node) == child_contract(&component) && node["item"].is_null() {
                 node["item"] = component["item"].clone();
                 inserted = true;
             }

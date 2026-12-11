@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Opening a parked FabriChat room](development/performance/2026-12-10-compiled-row-room-open.md) — 2026-12-10, browser request timing, file-directory parity, child identities, view demand and fair writer turns.
+
 - [Predicting Checklist edits and serving neighboring spaces](development/2026-12-10-compiled-row-checklist-and-fairness.md) — 2026-12-10, installed-plan predictions, reusable component bindings, refusal attribution and local scheduling measurements.
 
 - [What the packaged browser received](development/2026-12-10-compiled-row-wire-and-viewer-state.md) — 2026-12-10, observed transfer sizes, array programs, viewer state and checkpoint bounds.

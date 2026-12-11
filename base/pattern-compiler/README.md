@@ -182,3 +182,19 @@ fixed input subset. The effective verdict remains `not_static` for stored
 labels, handler arguments, context, and other unresolved inputs. The command
 emits diagnostics only. Annotated execution, runtime refusal-site mapping, and
 activation of static derivations require the remaining verifier and policy work.
+
+### Locked child applications
+
+A source with keyed child applications records each kept output, resolved child
+module, and child declaration in the field lock. The root module is spelled `.`
+in this path. `--create-lock` records those sites for a new pattern. Use
+`--lock-child-sites SOURCE LOCK` to register new applications and retire removed
+ones. For a pattern previously installed with the local fixture's legacy child
+tokens, use `--adopt-child-sites SOURCE LOCK` on its existing source to keep
+those tokens in the first locked revision.
+
+Use `--rename-child-site LOCK OLD_PATH NEW_PATH` to retain the identity through
+a component or module rename. Pass each path as a JSON array of the containing
+kept output name, the module name, and the declared component name. This retains
+the old path in the lock's history. The offline host upgrade checks that
+history.

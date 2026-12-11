@@ -250,6 +250,13 @@ impl Store {
         self.rules = rules;
     }
 
+    fn shares_preparation(program: &Program, scope: &str, role: Role) -> bool {
+        scope.is_empty()
+            && !program.private_space
+            && program.compiled.all_rows_visible()
+            && (role == Role::Writer || view_positions::selective(program, scope))
+    }
+
     pub(crate) fn retain_shared_view(
         &self,
         name: &str,
@@ -257,11 +264,11 @@ impl Store {
         instance: Option<InstanceId>,
     ) -> Option<ViewConsumer> {
         (instance.is_none()
-            && actor.role == Role::Writer
-            && self.programs.get(name).is_some_and(|program| {
-                !program.private_space && program.compiled.all_rows_visible()
-            }))
-        .then(|| self.shared_views.retain(name))
+            && self
+                .programs
+                .get(name)
+                .is_some_and(|program| Self::shares_preparation(program, "", actor.role)))
+        .then(|| self.shared_views.retain(name, actor.role))
     }
 
     pub(crate) fn view_cache_metrics(&self) -> Value {
@@ -654,11 +661,10 @@ impl Store {
             return Ok(None);
         };
         if self.image.covers(&demand)
-            || (actor.role == Role::Writer
-                && scope.is_empty()
-                && program.compiled.all_rows_visible()
+            || (Self::shares_preparation(program, scope, actor.role)
                 && self.shared_views.covers(
                     name,
+                    actor.role,
                     &view_positions::current(
                         &self.db,
                         program,
@@ -941,9 +947,7 @@ fn read_view(
         Some((prepared, image, prefetched)) => (Some(prepared), Some(image), prefetched),
         None => (None, None, None),
     };
-    let shared = prepared.filter(|_| {
-        actor.role == Role::Writer && scope.is_empty() && program.compiled.all_rows_visible()
-    });
+    let shared = prepared.filter(|_| Store::shares_preparation(program, scope, actor.role));
     let view_inputs = || {
         if !program.layouts.is_empty() {
             let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
@@ -963,7 +967,7 @@ fn read_view(
     };
     let mut output = if let Some(cache) = shared {
         let stamp = view_positions::current(tx, program, name, scope, revision, time)?;
-        if let Some(prepared) = cache.get(name, &stamp) {
+        if let Some(prepared) = cache.get(name, actor.role, &stamp) {
             prepared.read(&actor.id, actor.role.wire(), predict)
         } else {
             // The stamp and immutable inputs belong to this same SQLite snapshot.
@@ -972,7 +976,7 @@ fn read_view(
                 .prepare_timed_view(view_inputs()?, actor.role.wire(), time)
                 .map_err(Failure::internal)?;
             let output = prepared.read(&actor.id, actor.role.wire(), predict);
-            cache.insert(name, stamp, prepared);
+            cache.insert(name, actor.role, stamp, prepared);
             output
         }
     } else {
@@ -1053,15 +1057,6 @@ struct CommitResources<'a> {
     rules: &'a [crate::rules::Rule],
 }
 
-fn child_site(binding: &crate::template::ChildBinding, action: &str) -> SiteId {
-    let mut hash = Sha256::new();
-    hash.update(b"cf-fixture-child-binding/v1\0");
-    hash.update(binding.site.as_bytes());
-    hash.update([0]);
-    hash.update(action.as_bytes());
-    SiteId(hash.finalize().into())
-}
-
 fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
     child_viewers::key(&actor.id, key).encode_utf16().collect()
 }
@@ -1083,8 +1078,8 @@ fn attach_child_bindings(
         None
     };
     let mint = secret.as_ref().map(SpaceIdentity::new);
-    for (action, binding) in &program.child_bindings {
-        let site = child_site(binding, action);
+    for binding in program.child_bindings.values() {
+        let site = SiteId(binding.site_id);
         let Some(rows) = view[&binding.collection].as_array_mut() else {
             continue;
         };
@@ -1248,7 +1243,7 @@ fn bind_child_args<'a>(
     let cause_key = child_cause_key(actor, key);
     if !SpaceIdentity::new(&secret).verifies(
         &Cause::Derived {
-            site: child_site(binding, &event.action),
+            site: SiteId(binding.site_id),
             from: Derivation::Group(IdentityKey::String(&cause_key)),
         },
         &token,

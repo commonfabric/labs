@@ -134,6 +134,7 @@ jobs:
           python3 -B server/tests/lunch_poll_period.py target/debug/commonfabric-row-server
           python3 -B server/tests/trusted_day.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
+          python3 -B server/tests/view_demand.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_votes.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/checklist_lifecycle.py target/debug/commonfabric-row-server
@@ -178,6 +179,7 @@ jobs:
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
+          python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser

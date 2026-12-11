@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/occurrence-items",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "5dafbfe14333f8f4ec081cfe15c8b2083474c9d635fcbe6167c566035ae8837e",
@@ -137,6 +137,17 @@
         "setVisible",
         "items"
       ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "17202eaf82871421728bb68cdf8be72bbcf6d210ac8ed6da350d902973ee27d5",
+      "path": [
+        "shown",
+        "occurrence-card.child.tsx",
+        "Card"
+      ],
+      "site": "Card"
     }
   ]
 }

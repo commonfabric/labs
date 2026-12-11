@@ -173,7 +173,7 @@ mod tests {
 
     fn cache(store: &Store) -> Arc<commonfabric_core_engine::PreparedView> {
         let stamp = current(&store.db, &store.programs[NAME], NAME, "", 0, None).unwrap();
-        store.shared_views.get(NAME, &stamp).unwrap()
+        store.shared_views.get(NAME, Role::Writer, &stamp).unwrap()
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "owned-items",
-  "revision": 2,
+  "revision": 3,
   "relations": [
     {
       "id": "730b56e3882fdead7d79a3af2cfa5f8e9be7698615a1a465f326e8c91b93f08f",
@@ -88,6 +88,17 @@
         "setDone",
         "items"
       ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "7dedaea54a4d0cd1ed2732f54618c84b0c13aa21014035d3c5bfd8e872fef6c3",
+      "path": [
+        "items",
+        "owned-item.child.tsx",
+        "Item"
+      ],
+      "site": "Item"
     }
   ]
 }

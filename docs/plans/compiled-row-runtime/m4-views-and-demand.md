@@ -165,6 +165,22 @@ key-range invalidation remain open for the generalized declaration.
   from the index, returns what a fresh read returns, and keeps nothing of
   its old state (VIEW-59, STORE-67).
 
+Installed local public views keep independent prepared states for writers
+and observers. Subscribers of one class share its preparation and drop
+their leases on disconnect. When the last subscriber in a class leaves,
+its preparation moves into the common byte-bounded parked cache. On
+return, a class reuses only a matching verified input stamp. Operator
+metrics count preparations and parked restores. The installed demand board
+test exercises two independent observers and a writer, a commit outside
+the view's declared inputs, a parked commit, revalidation, and SQLite reopen.
+
+This slice covers unparameterized local public views. Protected, scoped,
+and specialized reader paths retain their existing authorization and demand
+behavior. Rule and downstream view consumers, range-bound edges, single
+row-image ownership across viewer classes, and post-trim history-floor
+handling remain open. The operator counts track preparation of shared view
+fields. Per-viewer reads and process memory require separate measurements.
+
 ### M4.6 Parking with views
 
 - [ ] **Goal.** A park writes, for each view, either nothing, because an

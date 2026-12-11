@@ -1,5 +1,10 @@
 import { compileArrayKernel } from "./array-kernel.ts";
 import { debugDigest } from "./debug-map.ts";
+import {
+  type ChildPath,
+  evolveChildSites,
+  renameChildSite,
+} from "./child-sites.ts";
 import { viewInputs } from "./view-inputs.ts";
 import { compilePattern, type CompileResult } from "./compile.ts";
 import {
@@ -119,6 +124,33 @@ if (source === "--array-kernel" && option && value === undefined) {
     JSON.parse(await Deno.readTextFile(defaults)),
   ));
 } else if (
+  (source === "--lock-child-sites" || source === "--adopt-child-sites") &&
+  option && value && !extra.length
+) {
+  const lock = await readLock(value);
+  const { childApplications } = checked(compilePattern(option, lock, true));
+  emit(
+    await evolveChildSites(
+      childApplications,
+      lock,
+      source === "--adopt-child-sites",
+    ),
+  );
+} else if (
+  source === "--rename-child-site" && option && value && extra.length === 1
+) {
+  const path = (input: string): ChildPath => {
+    const value: unknown = JSON.parse(input);
+    if (
+      !Array.isArray(value) || value.length !== 3 ||
+      value.some((part) => typeof part !== "string")
+    ) {
+      throw new Error("Pass a child path as [collection,module,component]");
+    }
+    return [value[0], value[1], value[2]];
+  };
+  emit(renameChildSite(await readLock(option), path(value), path(extra[0])));
+} else if (
   source === "--rename-field" && option && value && extra.length === 2
 ) {
   const [from, to] = extra;
@@ -140,6 +172,8 @@ if (source === "--array-kernel" && option && value === undefined) {
       "Usage: compile SOURCE.ts [--field-lock FILE | --create-lock LINEAGE]\n" +
         "       compile --collections|--artifact|--debug-artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
         "       compile --rename-field LOCK RELATION FROM TO\n" +
+        "       compile --lock-child-sites|--adopt-child-sites SOURCE LOCK\n" +
+        "       compile --rename-child-site LOCK OLD_PATH NEW_PATH\n" +
         "       compile --lock-declarations SOURCE.ts LOCK\n" +
         "       compile --view-inputs SOURCE.ts [LOCK]\n" +
         "       compile --artifact-view-inputs SOURCE.ts [LOCK [TITLE]]\n" +
@@ -152,9 +186,9 @@ if (source === "--array-kernel" && option && value === undefined) {
   const result = checked(
     compilePattern(source, lock, option === "--create-lock"),
   );
-  emit(
-    option === "--create-lock"
-      ? await createFieldLock(result.plan, value)
-      : result.plan,
-  );
+  if (option === "--create-lock") {
+    const lock = await createFieldLock(result.plan, value);
+    const next = await evolveChildSites(result.childApplications, lock, false);
+    emit({ ...next, revision: 1 });
+  } else emit(result.plan);
 }

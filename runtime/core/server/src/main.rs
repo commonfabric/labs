@@ -593,7 +593,7 @@ async fn address_shell(State(app): State<App>) -> Result<Response> {
         &app.space_name
     };
     let head = format!(
-        "<head><base href=\"{}\" data-row-space=\"{space}\">",
+        "<head><base href=\"{}\" data-row-space=\"{space}\"><link rel=\"modulepreload\" href=\"./src/address.js\">",
         app.cookie_path,
     );
     // The host supplies the only base URL, rooted at its existing cookie scope.
@@ -1072,7 +1072,10 @@ fn routes(app: App) -> Router {
             "/api/chat-rooms",
             get(shared_chat_rooms).post(change_shared_chat_room),
         )
-        .route("/api/chat-files", post(chat_files::upload))
+        .route(
+            "/api/chat-files",
+            get(chat_files::list).post(chat_files::upload),
+        )
         .route("/api/chat-compose", post(chat_files::compose))
         .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))

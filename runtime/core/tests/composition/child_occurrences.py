@@ -38,14 +38,22 @@ def check(binary):
         consumer.write_text(
             source.read_text().replace("b.position - a.position", "a.position - b.position")
             .replace("{ $key: rowKey(item), title: item.title }", "{ title: item.title, $key: rowKey(item) }")
+            .replace("occurrence-card.child.tsx", "consumer-card.child.tsx")
         )
-        shutil.copy(source.with_name("occurrence-card.child.tsx"), scratch)
+        shutil.copy(source.with_name("occurrence-card.child.tsx"), scratch / "consumer-card.child.tsx")
         reordered = json.loads(source.with_suffix(".lock.json").read_bytes())
         for relation in reordered["relations"]:
             relation["fields"].reverse()
+        reordered.pop("childSites")
         consumer_lock = scratch / "consumer.lock.json"
         consumer_lock.write_text(json.dumps(reordered))
+        consumer_lock.write_bytes(subprocess.check_output([
+            "deno", "run", "--frozen", "--allow-read", "--allow-env",
+            "base/pattern-compiler/src/cli.ts", "--lock-child-sites", consumer, consumer_lock,
+        ], cwd=ROOT))
         other = loader.compile_source(consumer, consumer_lock, "Other occurrence")
+        assert json.loads(other)["fieldLock"]["childSites"][0]["id"] != \
+            json.loads(artifact)["fieldLock"]["childSites"][0]["id"]
         assert loader.digest(json.loads(other)["plan"]) != loader.digest(json.loads(artifact)["plan"])
         linked = loader.link_child(other, artifact, "occurrence-items", "Card")
         assert "setDone" not in json.loads(linked)["plan"]["events"]

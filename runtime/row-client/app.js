@@ -52,10 +52,11 @@ let addressModule;
 let addressDestination;
 let addressGeneration = 0;
 
-const startupPatterns = new Set(
+const hintedModules = new Set();
+const startupPatterns = new Map(
   Array.from(
     document.querySelectorAll('nav[aria-label="Workspace"] [data-workload]'),
-    (link) => link.dataset.workload,
+    (link) => [link.dataset.workload, link.dataset.renderer],
   ),
 );
 
@@ -764,17 +765,20 @@ function watchTopic(key, initial) {
   };
   events.onmessage = ({ data }) => {
     if (!active()) return;
+    let frame;
     try {
-      const frame = JSON.parse(data);
-      if (frame.unavailable === true) {
-        closeTopicStream();
-        update({ key, error: "Topic unavailable" });
-      } else if (frame.ready === true && frame.stamp === initial.stamp) {
-        update(initial);
-      } else if (frame.topic?.key === key && typeof frame.stamp === "string") {
-        update(frame);
-      } else throw new Error();
+      frame = JSON.parse(data);
     } catch {
+      frame = null;
+    }
+    if (frame?.unavailable === true) {
+      closeTopicStream();
+      update({ key, error: "Topic unavailable" });
+    } else if (frame?.ready === true && frame.stamp === initial.stamp) {
+      update(initial);
+    } else if (frame?.topic?.key === key && typeof frame.stamp === "string") {
+      update(frame);
+    } else {
       closeTopicStream();
       update({ key, error: "The topic update could not be verified." });
     }
@@ -1195,7 +1199,7 @@ function changeRoute() {
     : hash || query.get("plan");
   const preferred = startupPatterns.has("lunch_poll")
     ? "lunch_poll"
-    : startupPatterns.values().next().value;
+    : startupPatterns.keys().next().value;
   const next = validPatternId(requested) ? requested : preferred;
   if (next === "home") {
     showHomeTab(search);
@@ -1339,9 +1343,25 @@ async function prepareRenderer(name, descriptor, current) {
   }
 }
 
+function preloadRenderer(path) {
+  if (hintedModules.has(path)) return;
+  hintedModules.add(path);
+  const link = document.createElement("link");
+  link.rel = "modulepreload";
+  link.href = path;
+  document.head.append(link);
+}
+
 async function boot(name, room, generation) {
   status("Connecting…");
   const current = () => generation === routeGeneration && navigator.onLine;
+  // Fetch public renderer code alongside the authorized first response. The
+  // descriptor still determines what mounts for this caller.
+  const renderer = startupPatterns.get(name);
+  if (renderer || !builtIn(name)) preloadRenderer("./src/render/installed.js");
+  if (renderer === "presentation") {
+    preloadRenderer("./src/render/presentation.js");
+  }
   const params = scope(name, room);
   const firstTopic = name === "topics" ? linkedTopic() : undefined;
   if (firstTopic) params.set("topic", firstTopic);

@@ -227,6 +227,12 @@ export default pattern<Room, Output>((
         <div className="chat-room-header">
           <h2>{view.room}</h2>
         </div>
+        {view.hasFileDirectory && (
+          <details className="chat-file-directory" data-chat-file-directory="">
+            <summary>Files</summary>
+            <div data-chat-file-list="" />
+          </details>
+        )}
         {view.hasMessages
           ? (
             <div className="messages" aria-label="Conversation">

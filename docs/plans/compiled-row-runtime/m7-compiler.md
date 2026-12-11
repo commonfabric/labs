@@ -78,6 +78,22 @@ counts a compiled plan has to match.
   module changes no site, and a compiler change that would renumber an
   unchanged pattern fails.
 
+A keyed child application in the local authored template gets an identity
+from the containing kept output and the resolved child module and declaration.
+Formatting and import aliases leave that path unchanged. A second application
+with the same path is a compile-time ambiguity. Evolving the lock can retire
+a path or explicitly move its identity to a renamed module or component.
+
+The native host verifies the child descriptor against the locked path, wire
+name, and identity. The offline upgrade verifies the prior path history and
+the same owner, filter, and state binding. Adoption of a legacy child keeps
+its prior token cause and wire name. A component rename preserves the
+executable plan digest, the existing token, sparse rows, and exact receipts.
+The [native rehearsal](../../../runtime/core/tests/composition/child_sites.py)
+checks refusal of a changed identity or missing path history and reopens a
+populated adopted instance after renaming. Cross-scope child writes and
+upgrading the owner relation or collection remain outside this slice.
+
 ### M7.3 Expressions and derived values
 
 - [ ] **Goal.** Expressions over rows and collections lower to operators

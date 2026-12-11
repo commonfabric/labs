@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "personal-queue",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "b1772394ae3dbffbc6fa874fad3ef2218f783e46dbea6f15eb5902358ee72fdf",
@@ -73,6 +73,17 @@
         "finishItem",
         "items"
       ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "b513e08e8d7fed5ba1066ed2327c78200a5adf6aa1e7a432e675be7597b939ca",
+      "path": [
+        "items",
+        "owned-item.child.tsx",
+        "Item"
+      ],
+      "site": "Item"
     }
   ]
 }

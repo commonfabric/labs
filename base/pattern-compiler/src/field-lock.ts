@@ -1,5 +1,6 @@
 /** Stable field identities and physical names for the local row-plan format. */
 
+import type { ChildPath, ChildSite } from "./child-sites.ts";
 import type { Expr, Instruction, Plan, Scalar, Table } from "./lower.ts";
 
 type FieldType = Table["fields"][string];
@@ -33,6 +34,7 @@ export interface FieldLock {
   revision: number;
   relations: RelationIdentity[];
   declarations?: DeclarationIdentity[];
+  childSites?: ChildSite[];
 }
 
 export class FieldLockError extends Error {}
@@ -103,6 +105,7 @@ export function parseFieldLock(value: unknown): FieldLock {
     "revision",
     "relations",
     "declarations",
+    "childSites",
   ]);
   if (
     input.format !== 1 || typeof input.revision !== "number" ||
@@ -169,6 +172,39 @@ export function parseFieldLock(value: unknown): FieldLock {
         ...(item.retired === true ? { retired: true } : {}),
       };
     });
+  const pathOf = (value: unknown): ChildPath => {
+    const path = list(value).map(name);
+    if (path.length !== 3) return reject("Invalid child application path");
+    return [path[0], path[1], path[2]];
+  };
+  const childSites = input.childSites === undefined
+    ? undefined
+    : list(input.childSites).map((value): ChildSite => {
+      const entry = object(value);
+      knownKeys(entry, ["id", "path", "site", "retired", "previousPaths"]);
+      if (entry.retired !== undefined && entry.retired !== true) {
+        return reject("Invalid retired child identity");
+      }
+      return {
+        id: identifier(entry.id),
+        path: pathOf(entry.path),
+        site: name(entry.site),
+        ...(entry.retired ? { retired: true } : {}),
+        ...(entry.previousPaths === undefined ? {} : {
+          previousPaths: list(entry.previousPaths).map(pathOf),
+        }),
+      };
+    });
+  unique(
+    (childSites ?? []).filter(({ retired }) => !retired)
+      .map(({ path }) => JSON.stringify(path)),
+    "Reused child application path",
+  );
+  unique(
+    (childSites ?? []).filter(({ retired }) => !retired)
+      .map(({ site }) => site),
+    "Reused child application name",
+  );
   unique(
     (declarations ?? []).filter((item) => !item.retired)
       .map((item) => JSON.stringify(item.path)),
@@ -181,6 +217,7 @@ export function parseFieldLock(value: unknown): FieldLock {
         { id, fields },
       ) => [id, ...fields.map((field) => field.id)]),
       ...(declarations ?? []).map(({ id }) => id),
+      ...(childSites ?? []).map(({ id }) => id),
     ],
     "Reused field-lock identifier",
   );
@@ -190,10 +227,11 @@ export function parseFieldLock(value: unknown): FieldLock {
     revision: input.revision,
     relations,
     ...(declarations ? { declarations } : {}),
+    ...(childSites ? { childSites } : {}),
   };
 }
 
-async function newId(
+export async function newId(
   lineage: string,
   path: string[],
   generation = 1,
@@ -204,9 +242,13 @@ async function newId(
     path,
     generation,
   ]);
+  return await sha256(request);
+}
+
+export async function sha256(text: string): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
-    new TextEncoder().encode(request),
+    new TextEncoder().encode(text),
   );
   return [...new Uint8Array(digest)].map((byte) =>
     byte.toString(16).padStart(2, "0")

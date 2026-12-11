@@ -52,10 +52,10 @@ describe the outstanding production and hardware evidence.
 ## Provisional nearest-search choice
 
 The compiled fork uses the ordinary class-keyed table and exact scan for native
-nearest windows. The local comparison alternates the indexed and ordinary
-fixtures and checks that each result equals the same exact reference. It
-includes 10 and 1,000 readable classes and an equally large denied population.
-sqlite-vec stays optional in this diagnostic crate. The recorded comparison
-should be repeated on the reference hardware before making this a production
-storage selection.
+nearest windows. The local comparison runs the ordinary and indexed fixtures in
+separate processes and checks that each result equals the same exact reference.
+It includes 10 and 1,000 readable classes and an equally large denied
+population. sqlite-vec stays optional in this diagnostic crate. The recorded
+comparison should be repeated on the reference hardware before making this a
+production storage selection.
 [Upstream Rust extension registration](https://github.com/asg017/sqlite-vec/blob/main/site/using/rust.md)

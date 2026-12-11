@@ -1,6 +1,8 @@
 /** Lowers the local JSX template subset into scalar bindings over authorized output. */
 
 import ts from "typescript";
+import { basename } from "@std/path";
+import type { ChildPath } from "./child-sites.ts";
 
 type Scalar = string | number | boolean | null;
 type Value =
@@ -29,6 +31,8 @@ export type TemplateNode =
   | {
     child: {
       site: string;
+      path?: ChildPath;
+      siteId?: string;
       collection: string;
       verb: string;
       owner: string;
@@ -64,7 +68,14 @@ const presentations = {
         replyTo: "string",
       },
     },
-    fields: ["room", "hasMessages", "threads", "messageLabel", "threadPanel"],
+    fields: [
+      "room",
+      "hasMessages",
+      "threads",
+      "messageLabel",
+      "threadPanel",
+      "hasFileDirectory",
+    ],
     actions: {
       toggleReply: { args: { row: textInput } },
       toggleReactionPicker: { args: { row: textInput } },
@@ -568,6 +579,13 @@ export function lowerTemplate(
     return {
       child: {
         site: name.text,
+        path: [
+          collection,
+          opening.getSourceFile() === call.getSourceFile()
+            ? "."
+            : basename(call.getSourceFile().fileName),
+          child.getName(),
+        ],
         collection,
         verb: actionName,
         owner: owner.text,

@@ -183,29 +183,46 @@ fn insert_file(
     Ok(())
 }
 
-pub(super) fn project(tx: &Transaction<'_>, scope: &str, view: &mut Value) -> Result<()> {
-    let mut files = Vec::new();
-    let mut stmt = tx.prepare_cached(
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Metadata {
+    id: String,
+    message_id: String,
+    name: String,
+    media_type: String,
+    size: i64,
+}
+
+fn metadata(tx: &Transaction<'_>, scope: &str) -> Result<Vec<Metadata>> {
+    let mut select = tx.prepare_cached(
         "SELECT id,message_id,name,media_type,size FROM row_chat_files
-         WHERE scope=? ORDER BY rowid",
+         WHERE scope=? ORDER BY rowid LIMIT ?",
     )?;
+    let files = select
+        .query_map(params![scope, ROOM_FILES], |row| {
+            Ok(Metadata {
+                id: row.get(0)?,
+                message_id: row.get(1)?,
+                name: row.get(2)?,
+                media_type: row.get(3)?,
+                size: row.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(files)
+}
+
+pub(super) fn project(tx: &Transaction<'_>, scope: &str, view: &mut Value) -> Result<()> {
     let messages: std::collections::BTreeSet<_> = view["messages"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| row["$key"].as_str())
         .collect();
-    let mut rows = stmt.query([scope])?;
-    while let Some(row) = rows.next()? {
-        let message: String = row.get(1)?;
-        if messages.contains(message.as_str()) {
-            files.push(json!({
-                "id":row.get::<_,String>(0)?, "messageId":message,
-                "name":row.get::<_,String>(2)?, "mediaType":row.get::<_,String>(3)?,
-                "size":row.get::<_,i64>(4)?
-            }));
-        }
-    }
+    let files = metadata(tx, scope)?
+        .into_iter()
+        .filter(|file| messages.contains(file.message_id.as_str()))
+        .collect::<Vec<_>>();
     view["files"] = json!(files);
     Ok(())
 }
@@ -304,6 +321,27 @@ impl Store {
             workload: "fabrichat".into(),
             scope: scope.into(),
         }))
+    }
+
+    pub(crate) fn list_chat_files(
+        &mut self,
+        actor: &Session,
+        instance: Option<InstanceId>,
+    ) -> Result<Value> {
+        if !self
+            .programs
+            .get("fabrichat")
+            .is_some_and(|p| supported("fabrichat", p))
+        {
+            return Err(Failure::new(404, "Attachments are unavailable"));
+        }
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let room = instance_scope(&tx, &self.programs, "fabrichat", actor, instance)?;
+        let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
+        let files = metadata(&tx, scope)?;
+        tx.commit()?;
+        Ok(json!({"ok":true,"files":files}))
     }
 
     pub(crate) fn read_chat_file(

@@ -77,10 +77,21 @@ pub(crate) fn navigation(
     use std::fmt::Write;
     let mut links = String::new();
     for (id, program) in programs {
+        let renderer = match program.display["template"].as_array() {
+            Some(nodes)
+                if nodes
+                    .first()
+                    .is_some_and(|node| node["presentation"].is_string()) =>
+            {
+                " data-renderer=\"presentation\""
+            }
+            Some(_) => " data-renderer=\"template\"",
+            None => "",
+        };
         // Catalog IDs have already passed the slug check. Titles are operator text.
         write!(
             &mut links,
-            r##"<a href="#{id}" data-workload="{id}">{}</a>"##,
+            r##"<a href="#{id}" data-workload="{id}"{renderer}>{}</a>"##,
             escape(title(id, program))
         )
         .expect("write HTML string");

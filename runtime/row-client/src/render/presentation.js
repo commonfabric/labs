@@ -349,6 +349,7 @@ export const authoredModels = {
     }));
     return {
       room: model.room,
+      hasFileDirectory: Array.isArray(view.files),
       hasMessages: model.hasMessages,
       messageLabel: model.send.label,
       threads,
@@ -397,6 +398,91 @@ export const authoredModels = {
 };
 
 const fileSlots = new WeakMap();
+
+function fileLink(file, room) {
+  const link = document.createElement("a");
+  link.href = "api/chat-files/" + encodeURIComponent(file.id) + "?" +
+    new URLSearchParams(room);
+  link.textContent = file.name;
+  link.download = file.name;
+  return link;
+}
+
+const fileDirectories = new WeakMap();
+
+function bindFileDirectory(disclosure, slot, instance) {
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  const list = document.createElement("ul");
+  list.setAttribute("aria-label", "Room files");
+  const refresh = document.createElement("button");
+  refresh.type = "button";
+  refresh.textContent = "Refresh files";
+  refresh.className = "text-button";
+  const room = instance ? { instance } : {};
+  let request;
+  let fresh = false;
+  let signature;
+
+  function clear() {
+    request?.abort();
+    request = undefined;
+    slot.replaceChildren();
+    list.replaceChildren();
+  }
+
+  async function load() {
+    if (!fresh || !disclosure.open || !disclosure.isConnected) return;
+    request?.abort();
+    const current = new AbortController();
+    request = current;
+    status.textContent = "Loading files…";
+    if (!slot.contains(list)) slot.append(status, list, refresh);
+    try {
+      const response = await fetch(
+        "api/chat-files?" + new URLSearchParams(room),
+        {
+          signal: current.signal,
+        },
+      );
+      if (!response.ok) throw new Error("Could not list room files.");
+      const { files } = await response.json();
+      if (request !== current || !disclosure.open || !disclosure.isConnected) {
+        return;
+      }
+      list.replaceChildren(...files.map((file) => {
+        const item = document.createElement("li");
+        item.append(fileLink(file, room));
+        return item;
+      }));
+      status.textContent = files.length ? "" : "No files in this room.";
+    } catch {
+      if (request !== current || !disclosure.open || !disclosure.isConnected) {
+        return;
+      }
+      list.replaceChildren();
+      status.textContent = "Could not list room files.";
+    }
+  }
+
+  disclosure.addEventListener("toggle", () => {
+    if (disclosure.open) void load();
+    else clear();
+  });
+  refresh.addEventListener("click", () => void load());
+  return (nextFresh, files) => {
+    const next = files.map(({ id }) => id).join(",");
+    const reload = nextFresh && (!fresh || next !== signature);
+    fresh = nextFresh;
+    signature = next;
+    if (!fresh) {
+      disclosure.open = false;
+      clear();
+    } else if (reload && disclosure.open) {
+      void load();
+    }
+  };
+}
 
 function createFileSlot(slot, message, instance) {
   const list = document.createElement("ul");
@@ -483,11 +569,7 @@ function createFileSlot(slot, message, instance) {
         image.loading = "lazy";
         item.append(image);
       }
-      const link = document.createElement("a");
-      link.href = endpoint + "?" + new URLSearchParams(room);
-      link.textContent = file.name;
-      link.download = file.name;
-      item.append(link);
+      item.append(fileLink(file, room));
       return item;
     }));
   };
@@ -620,6 +702,17 @@ export function renderChatFiles(
     }
   }
   if (!Array.isArray(view.files)) return;
+  const directory = content.querySelector("details[data-chat-file-directory]");
+  const fileList = directory?.querySelector("[data-chat-file-list]");
+  if (fileList) {
+    if (!fileDirectories.has(directory)) {
+      fileDirectories.set(
+        directory,
+        bindFileDirectory(directory, fileList, instance),
+      );
+    }
+    fileDirectories.get(directory)(fresh, view.files);
+  }
   const byMessage = new Map();
   if (fresh) {
     for (const file of view.files) {

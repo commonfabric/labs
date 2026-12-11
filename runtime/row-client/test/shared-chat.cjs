@@ -51,6 +51,20 @@ async function run(origin) {
     await owner.getByRole("button", { name: /Reply/ }).first().click();
     await owner.getByText("I can write here", { exact: true }).waitFor();
 
+    const roomFiles = (page) => page.locator("[data-chat-file-directory]");
+    const directories = [];
+    for (const page of [owner, member]) {
+      page.on("request", (request) => {
+        if (
+          request.method() === "GET" &&
+          new URL(request.url()).pathname.endsWith("/api/chat-files")
+        ) {
+          directories.push(page);
+        }
+      });
+      await roomFiles(page).locator("summary").waitFor();
+    }
+
     const rootComposer = owner.locator(".chat-composer");
     const mainFile = rootComposer.getByLabel("Attach files");
     const file = (name, body) => ({
@@ -98,18 +112,39 @@ async function run(origin) {
       0,
     );
 
+    assert.deepEqual(directories, []);
+    await roomFiles(owner).locator("summary").click();
+    const ownerDirectory = roomFiles(owner).getByRole("list", {
+      name: "Room files",
+    });
+    await ownerDirectory.getByRole("link", { name: "second-file.txt" })
+      .waitFor();
+    assert.deepEqual(directories, [owner]);
+    assert.equal(await roomFiles(member).getByRole("list").count(), 0);
+
     const threadComposer = member.locator(".chat-thread-composer");
     await threadComposer.getByLabel("Attach files").setInputFiles(
       file("thread-file.txt", "Attachment-only reply"),
     );
     await threadComposer.getByRole("button", { name: "Send reply" }).click();
-    await owner.getByRole("link", { name: "thread-file.txt" }).waitFor();
+    await ownerDirectory.getByRole("link", { name: "thread-file.txt" })
+      .waitFor();
     assert.equal(
       await member.getByRole("link", { name: "thread-file.txt" }).count(),
       1,
     );
-    const download = await owner.getByRole("link", { name: "thread-file.txt" })
-      .getAttribute("href");
+    const download = await ownerDirectory.getByRole("link", {
+      name: "thread-file.txt",
+    }).getAttribute("href");
+    await roomFiles(member).locator("summary").click();
+    const memberDirectory = roomFiles(member).getByRole("list", {
+      name: "Room files",
+    });
+    await memberDirectory.getByRole("link", { name: "thread-file.txt" })
+      .waitFor();
+    assert.deepEqual(directories, [owner, owner, member]);
+    await roomFiles(owner).locator("summary").click();
+    await ownerDirectory.waitFor({ state: "detached" });
     assert.equal(
       await owner.evaluate(
         async (href) => (await fetch(href)).text(),
@@ -120,16 +155,48 @@ async function run(origin) {
     await member.locator(".chat-composer").getByLabel("Attach files")
       .setInputFiles(file("revoked-draft.txt", "Never sent"));
 
-    await ownerPanel.getByRole("button", { name: "Remove member" }).click();
-    await member.locator("#notice").getByText("Unknown instance", {
-      exact: true,
-    }).waitFor();
+    let releaseDirectory;
+    const pendingDirectory = new Promise((resolve) =>
+      releaseDirectory = resolve
+    );
+    let authorizedDirectory;
+    const receivedDirectory = new Promise((resolve) =>
+      authorizedDirectory = resolve
+    );
+    let deliveredDirectory;
+    const finishedDirectory = new Promise((resolve) =>
+      deliveredDirectory = resolve
+    );
+    await member.route(
+      (url) => url.pathname.endsWith("/api/chat-files"),
+      async (route) => {
+        const response = await route.fetch();
+        authorizedDirectory(response.status());
+        await pendingDirectory;
+        await route.fulfill({ response });
+        deliveredDirectory();
+      },
+      { times: 1 },
+    );
+    try {
+      await roomFiles(member).getByRole("button", { name: "Refresh files" })
+        .click();
+      assert.equal(await receivedDirectory, 200);
+      await ownerPanel.getByRole("button", { name: "Remove member" }).click();
+      await member.locator("#notice").getByText("Unknown instance", {
+        exact: true,
+      }).waitFor();
+    } finally {
+      releaseDirectory();
+    }
+    await finishedDirectory;
     assert.equal(
       await member.getByText("Only shared with the group", {
         exact: true,
       }).count(),
       0,
     );
+    assert.equal(await memberDirectory.count(), 0);
     assert.equal(await member.getByLabel("Message Study group").count(), 0);
     assert.equal(await member.getByText("revoked-draft.txt").count(), 0);
     assert.equal(await owner.getByText("revoked-draft.txt").count(), 0);

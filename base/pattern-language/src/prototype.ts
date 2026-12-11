@@ -87,6 +87,7 @@ interface ThreadView extends MessageView {
 }
 export interface FabriChatPresentation {
   room: string;
+  hasFileDirectory: boolean;
   hasMessages: boolean;
   messageLabel: string;
   threads: ThreadView[];

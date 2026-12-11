@@ -1,4 +1,4 @@
-//! Normalization of UTF-16 text using the authoring profile's Unicode data.
+//! Normalization of UTF-16 text using the pinned unicode-normalization crate's Unicode 17 tables.
 
 use unicode_normalization::UnicodeNormalization;
 
