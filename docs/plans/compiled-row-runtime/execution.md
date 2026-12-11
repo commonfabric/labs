@@ -121,6 +121,7 @@ of the specification is named neither by a work package nor here.
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 |
+| T-CORE-17 | M3.4, with M7.4 for what the compiler reports about the handler |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |

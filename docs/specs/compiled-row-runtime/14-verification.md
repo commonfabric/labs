@@ -219,7 +219,7 @@ code it tests.
 | [Targets and measurement](01-targets-and-measurement.md#tests) | `T-TGT-1` to `T-TGT-13` | 13 | M0, and the benchmark work package of each milestone |
 | [Pattern language](02-pattern-language.md#tests) | `T-LANG-1` to `T-LANG-19` | 19 | The language lane, then M7, M8 for the example in a browser, and M11 for parity |
 | [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-23` | 23 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
-| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-16` | 16 | M1, and M3 for the executor |
+| [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-17` | 17 | M1, and M3 for the executor |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-22` | 22 | M1 for identity, M2 for events, M5 for composition |
 | [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-24` | 24 | M2, and M8 for evidence of a gesture |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-24` | 24 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
@@ -232,7 +232,7 @@ code it tests.
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-4` | 4 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-17` | 17 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings |
 
-There are 270 tests in all. The six tests of this module run for every
+There are 271 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

@@ -254,6 +254,7 @@ an `Apply`.
 | --- | --- |
 | `rows.filter(p)` | `Filter`. Where `p` compares a field with a parameter or a captured value, the core can serve it from an index. |
 | `rows.map(f)` | `Map` |
+| `rows.find((r) => r === ref)`, `rows.find((r) => r.id === id)`, where the predicate compares the row or its identifier and nothing else | A point read (CORE-103). No `Filter` and no `Window` |
 | `rows.find(p)` | `Filter`, then a `Window` of one in the collection's order. The result may be absent. |
 | `rows.some(p)`, `rows.every(p)`, `rows.includes(x)` | `Group` with an existence aggregate |
 | `rows.length`, `rows.filter(p).length` | `Group` with a count |
@@ -552,6 +553,12 @@ error: this write to a field anyone in the space may read reveals whether
   ([LABEL-88](08-labels-and-policy.md#observations)), and a tool that has
   the debug section shows for it the same locations a compile error would
   have named.
+- **PLAN-89.** The plan's interface states, for each handler and each
+  collection bound to it, whether the handler reads the collection as a
+  set, by point reads, or not at all (CORE-104), and the compiler's report
+  shows it beside the handler's influences. A handler bound to a list that
+  it reads only by point reads has the same verdicts, read set, and write
+  set as the same handler given the row's reference.
 - **PLAN-83.** A static verdict removes no check. A check is skipped at run
   time only where the verifier accepted the derivation (CORE-47). A plan
   compiled with this analysis turned off, or by another compiler, is
