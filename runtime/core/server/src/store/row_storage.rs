@@ -5,147 +5,15 @@ use serde_json::{Map, Value};
 
 use crate::{Failure, Result};
 
-const BALLOT_SCHEMA_VERSION: u32 = 2;
+use super::mixed_rows;
+
 pub(super) const TEXT_SCHEMA_VERSION: u32 = 3;
 pub(super) const TYPED_SCHEMA_VERSION: u32 = 4;
-
-const POLL: &str = "lunch_poll";
-const STRINGS: [&str; 3] = ["issuer", "optionId", "color"];
-
-#[derive(Clone, Copy)]
-struct Layout {
-    relation: &'static str,
-    table: &'static str,
-    periodic: bool,
-}
-
-const VOTE: Layout = Layout {
-    relation: "votes",
-    table: "r_d7a893232a360c6b2556614de8a066c2d8eeb618f288caa6fea51d7c64493757",
-    periodic: false,
-};
-const PERIODIC: Layout = Layout {
-    relation: "periodVotes",
-    table: "r_1bcc715b5bf902958804e28f2c3ad371db173cdf3e4901914f01cadb67c2ee75",
-    periodic: true,
-};
-const LAYOUTS: [Layout; 2] = [VOTE, PERIODIC];
-
-fn layout(workload: &str, relation: &str) -> Option<Layout> {
-    if workload != POLL {
-        return None;
-    }
-    LAYOUTS
-        .into_iter()
-        .find(|layout| layout.relation == relation)
-}
-
-pub(super) fn fixed_ballot(workload: &str, relation: &str) -> bool {
-    layout(workload, relation).is_some()
-}
-
-impl Layout {
-    fn columns(self) -> &'static str {
-        if self.periodic {
-            "issuer,option_id,color,day,round"
-        } else {
-            "issuer,option_id,color"
-        }
-    }
-
-    fn read<'a>(self, row: &'a Row<'_>, column: usize) -> Result<Stored<'a>> {
-        let fields = [
-            bytes(row, column)?,
-            bytes(row, column + 1)?,
-            bytes(row, column + 2)?,
-        ];
-        let period = if self.periodic {
-            Some([row.get(column + 3)?, row.get(column + 4)?])
-        } else {
-            None
-        };
-        Ok(Stored::Ballot(fields, period))
-    }
-
-    fn write(
-        self,
-        tx: &Transaction<'_>,
-        scope: &str,
-        key: &str,
-        row: &Map<String, Value>,
-    ) -> Result<bool> {
-        let mut fields = STRINGS
-            .iter()
-            .filter_map(|name| row.get(*name)?.as_str().map(str::as_bytes));
-        let (Some(issuer), Some(option), Some(color)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
-            return Ok(false);
-        };
-        let period = match (self.periodic, row.len()) {
-            (false, 3) => None,
-            (true, 5) => match (
-                row.get("day").and_then(Value::as_i64),
-                row.get("round").and_then(Value::as_i64),
-            ) {
-                (Some(day), Some(round)) => Some([day, round]),
-                _ => return Ok(false),
-            },
-            _ => return Ok(false),
-        };
-
-        delete_json(tx, POLL, scope, self.relation, key)?;
-        let table = self.table;
-        if let Some([day, round]) = period {
-            tx.prepare_cached(&format!(
-                "INSERT INTO {table}(scope,row_key,issuer,option_id,color,day,round) VALUES (?,?,?,?,?,?,?)
-                 ON CONFLICT(scope,row_key) DO UPDATE SET issuer=excluded.issuer,option_id=excluded.option_id,
-                 color=excluded.color,day=excluded.day,round=excluded.round",
-            ))?.execute(params![scope, key, issuer, option, color, day, round])?;
-        } else {
-            tx.prepare_cached(&format!(
-                "INSERT INTO {table}(scope,row_key,issuer,option_id,color) VALUES (?,?,?,?,?)
-                 ON CONFLICT(scope,row_key) DO UPDATE SET
-                 issuer=excluded.issuer,option_id=excluded.option_id,color=excluded.color",
-            ))?
-            .execute(params![scope, key, issuer, option, color])?;
-        }
-        mark_typed(tx, BALLOT_SCHEMA_VERSION)?;
-        Ok(true)
-    }
-}
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     super::locked_text::install_schema(db)?;
     super::locked_primitive::install_schema(db)?;
-    for layout in LAYOUTS {
-        // Identifiers come only from the locked layout constants above.
-        let Layout {
-            relation,
-            table,
-            periodic,
-        } = layout;
-        let period_columns = if periodic {
-            "day INTEGER NOT NULL, round INTEGER NOT NULL,"
-        } else {
-            ""
-        };
-        db.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {table} (
-                workload TEXT GENERATED ALWAYS AS ('lunch_poll') VIRTUAL,
-                scope TEXT NOT NULL,
-                row_key TEXT NOT NULL,
-                issuer BLOB NOT NULL,
-                option_id BLOB NOT NULL,
-                color BLOB NOT NULL,
-                {period_columns}
-                PRIMARY KEY (scope,row_key),
-                FOREIGN KEY (workload,scope) REFERENCES spaces(workload,scope)
-             ) STRICT, WITHOUT ROWID;
-             ",
-        ))?;
-        install_single_copy_guards(db, POLL, relation, table)?;
-    }
+    mixed_rows::install_schema(db)?;
     refresh_view(db)
 }
 
@@ -156,8 +24,9 @@ pub(super) fn install_single_copy_guards(
     workload: &str,
     relation: &str,
     table: &str,
+    retained: bool,
 ) -> Result<()> {
-    let identity = if fixed_ballot(workload, relation) {
+    let identity = if retained {
         relation.to_owned()
     } else {
         super::hash(format!("{workload}\0{relation}").as_bytes())
@@ -189,26 +58,7 @@ pub(super) fn refresh_view(db: &Connection) -> Result<()> {
     let mut view = String::from(
         "CREATE VIEW row_values AS SELECT workload,scope,relation,row_key,body FROM rows",
     );
-    for Layout {
-        relation,
-        table,
-        periodic,
-    } in LAYOUTS
-    {
-        let (day, round) = if periodic {
-            (",'day',day", ",'round',round")
-        } else {
-            ("", "")
-        };
-        use std::fmt::Write as _;
-        write!(
-            view,
-            " UNION ALL SELECT 'lunch_poll',scope,'{relation}',row_key,
-               json_object('color',CAST(color AS TEXT){day},'issuer',CAST(issuer AS TEXT),
-                           'optionId',CAST(option_id AS TEXT){round}) FROM {table}",
-        )
-        .expect("write compatibility view SQL");
-    }
+    view.push_str(&mixed_rows::projection(db)?);
     view.push_str(&super::locked_text::projection(db)?);
     view.push_str(&super::locked_primitive::projection(db)?);
     let existing: Option<String> = db
@@ -241,7 +91,6 @@ pub(super) fn mark_typed(tx: &Transaction<'_>, version: u32) -> Result<()> {
 
 pub(super) enum Stored<'a> {
     Json(&'a [u8]),
-    Ballot([&'a [u8]; 3], Option<[i64; 2]>),
     LockedText(Vec<(&'a str, &'a [u8])>),
     Primitive(Vec<(&'a str, super::locked_primitive::Primitive<'a>)>),
 }
@@ -252,10 +101,6 @@ impl Stored<'_> {
             Self::LockedText(fields) => fields.iter().map(|(_, bytes)| bytes.len()).sum(),
             Self::Primitive(fields) => fields.iter().map(|(_, value)| value.byte_len()).sum(),
             Self::Json(bytes) => bytes.len(),
-            Self::Ballot(fields, period) => {
-                fields.iter().map(|field| field.len()).sum::<usize>()
-                    + usize::from(period.is_some()) * 16
-            }
         }
     }
 
@@ -273,18 +118,6 @@ impl Stored<'_> {
                 .map(|(name, value)| Ok((name.into(), value.decode()?)))
                 .collect(),
             Self::Json(bytes) => Ok(serde_json::from_slice(bytes)?),
-            Self::Ballot(fields, period) => {
-                let mut row = Map::new();
-                for (name, bytes) in STRINGS.into_iter().zip(fields) {
-                    let text = std::str::from_utf8(bytes).map_err(Failure::internal)?;
-                    row.insert(name.into(), Value::String(text.into()));
-                }
-                if let Some([day, round]) = period {
-                    row.insert("day".into(), Value::from(day));
-                    row.insert("round".into(), Value::from(round));
-                }
-                Ok(row)
-            }
         }
     }
 }
@@ -304,11 +137,11 @@ pub(super) fn seek(
     relation: &str,
     key: &str,
 ) -> Result<Option<Map<String, Value>>> {
-    if let Some(layout) = layout(workload, relation) {
+    if let Some(layout) = mixed_rows::lookup(db, workload, relation)? {
         let mut query = db.prepare_cached(&format!(
             "SELECT {} FROM {} WHERE scope=? AND row_key=?",
             layout.columns(),
-            layout.table,
+            layout.table(),
         ))?;
         let mut rows = query.query(params![scope, key])?;
         if let Some(row) = rows.next()? {
@@ -358,21 +191,24 @@ pub(super) fn visit(
             return Ok(false);
         }
     }
-    if workload == POLL {
-        for layout in LAYOUTS
+    let mixed = if let Some(relation) = relation {
+        mixed_rows::lookup(db, workload, relation)?
+            .map(|layout| (relation.to_owned(), layout))
             .into_iter()
-            .filter(|layout| relation.is_none_or(|name| name == layout.relation))
-        {
-            let mut query = db.prepare_cached(&format!(
-                "SELECT row_key,{} FROM {} WHERE scope=? ORDER BY row_key",
-                layout.columns(),
-                layout.table,
-            ))?;
-            let mut rows = query.query([scope])?;
-            while let Some(row) = rows.next()? {
-                if !read(layout.relation, text(row, 0)?, layout.read(row, 1)?)? {
-                    return Ok(false);
-                }
+            .collect()
+    } else {
+        mixed_rows::layouts(db, workload)?
+    };
+    for (name, layout) in mixed {
+        let mut query = db.prepare_cached(&format!(
+            "SELECT row_key,{} FROM {} WHERE scope=? ORDER BY row_key",
+            layout.columns(),
+            layout.table(),
+        ))?;
+        let mut rows = query.query([scope])?;
+        while let Some(row) = rows.next()? {
+            if !read(&name, text(row, 0)?, layout.read(row, 1)?)? {
+                return Ok(false);
             }
         }
     }
@@ -411,13 +247,13 @@ pub(super) fn write(
     key: &str,
     row: Option<&Map<String, Value>>,
 ) -> Result<()> {
-    if let Some(layout) = layout(workload, relation) {
+    if let Some(layout) = mixed_rows::lookup(tx, workload, relation)? {
         if let Some(row) = row
-            && layout.write(tx, scope, key, row)?
+            && layout.write(tx, workload, relation, scope, key, row)?
         {
             return Ok(());
         }
-        let table = layout.table;
+        let table = layout.table();
         tx.prepare_cached(&format!("DELETE FROM {table} WHERE scope=? AND row_key=?"))?
             .execute(params![scope, key])?;
     }
@@ -487,8 +323,8 @@ pub(super) fn demote_for_upgrade(
     workload: &str,
     relation: &str,
 ) -> Result<()> {
-    if let Some(layout) = layout(workload, relation) {
-        let table = layout.table;
+    if let Some(layout) = mixed_rows::lookup(tx, workload, relation)? {
+        let table = layout.table();
         // Removing the old canonical copy first is safe within the transaction.
         // RETURNING buffers affected rows, so migrate bounded batches.
         loop {
@@ -526,8 +362,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const VOTES: &str = VOTE.relation;
-    const TYPED: &str = VOTE.table;
+    const POLL: &str = "lunch_poll";
+    const PERIODIC: &str = "r_1bcc715b5bf902958804e28f2c3ad371db173cdf3e4901914f01cadb67c2ee75";
+    const VOTES: &str = "votes";
+    const TYPED: &str = "r_d7a893232a360c6b2556614de8a066c2d8eeb618f288caa6fea51d7c64493757";
 
     fn storage() -> Connection {
         let db = Connection::open_in_memory().unwrap();
@@ -558,13 +396,13 @@ mod tests {
         install(&db).unwrap();
         assert_eq!(schema_version(&db), before);
 
-        let relation = PERIODIC.relation;
+        let relation = "periodVotes";
         let body = json!({"issuer":"stable-actor","optionId":"noodles","color":"yellow","day":20800,"round":3});
         let tx = db.transaction().unwrap();
         write(&tx, POLL, "", relation, "first", body.as_object()).unwrap();
         tx.commit().unwrap();
         let types: String = db.query_row(
-            &format!("SELECT typeof(issuer)||','||typeof(option_id)||','||typeof(color)||','||typeof(day)||','||typeof(round) FROM {}", PERIODIC.table),
+            &format!("SELECT typeof(issuer)||','||typeof(option_id)||','||typeof(color)||','||typeof(day)||','||typeof(round) FROM {}", PERIODIC),
             [],
             |row| row.get(0),
         ).unwrap();
@@ -584,8 +422,8 @@ mod tests {
 
         let mut visited = 0;
         visit(&db, POLL, "", None, |relation, _, stored| {
-            assert_eq!(relation, PERIODIC.relation);
-            assert!(matches!(&stored, Stored::Ballot(_, Some([20800, 3]))));
+            assert_eq!(relation, "periodVotes");
+            assert!(matches!(&stored, Stored::Primitive(_)));
             assert_eq!(Value::Object(stored.decode()?), body);
             visited += 1;
             Ok(true)
@@ -605,14 +443,14 @@ mod tests {
         assert_eq!(version(&db), 1);
         let failed = db.transaction().unwrap();
         write(&failed, POLL, "", VOTES, "first", body.as_object()).unwrap();
-        assert_eq!(version(&failed), BALLOT_SCHEMA_VERSION);
+        assert_eq!(version(&failed), mixed_rows::SCHEMA_VERSION);
         failed.rollback().unwrap();
         assert_eq!(version(&db), 1);
         assert!(seek(&db, POLL, "", VOTES, "first").unwrap().is_none());
         let committed = db.transaction().unwrap();
         write(&committed, POLL, "", VOTES, "first", body.as_object()).unwrap();
         committed.commit().unwrap();
-        assert_eq!(version(&db), BALLOT_SCHEMA_VERSION);
+        assert_eq!(version(&db), mixed_rows::SCHEMA_VERSION);
     }
 
     #[test]
@@ -655,15 +493,15 @@ mod tests {
 
     #[test]
     fn typed_ballots_reduce_sqlite_pages_and_skip_json_decodes() {
-        let key = |layout: Layout, row: &Value| {
-            if layout.periodic {
+        let key = |periodic: bool, row: &Value| {
+            if periodic {
                 json!([row["issuer"], row["optionId"], row["day"], row["round"]]).to_string()
             } else {
                 json!([row["issuer"], row["optionId"]]).to_string()
             }
         };
-        for layout in LAYOUTS {
-            let relation = layout.relation;
+        for relation in ["votes", "periodVotes"] {
+            let periodic = relation == "periodVotes";
             for size in [100u32, 1_000, 10_000] {
                 let mut measurement = Vec::new();
                 for typed in [false, true] {
@@ -672,11 +510,11 @@ mod tests {
                     for index in 0..size {
                         let actor = format!("f0a01000-c012-4fd1-8c23-{index:012}");
                         let mut row = json!({"issuer":actor,"optionId":"noodles","color":"green"});
-                        if layout.periodic {
+                        if periodic {
                             row["day"] = json!(20800 + index % 5);
                             row["round"] = json!(index % 2);
                         }
-                        let key = key(layout, &row);
+                        let key = key(periodic, &row);
                         let body = row.as_object().unwrap();
                         if typed {
                             write(&tx, POLL, "", relation, &key, Some(body)).unwrap();
@@ -696,7 +534,7 @@ mod tests {
                         json_decodes += usize::from(matches!(stored, Stored::Json(_)));
                         let body = Value::Object(stored.decode()?);
                         assert_eq!(body["color"], "green");
-                        assert_eq!(stored_key, key(layout, &body));
+                        assert_eq!(stored_key, key(periodic, &body));
                         rows += 1;
                         Ok(true)
                     })

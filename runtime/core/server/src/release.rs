@@ -29,7 +29,6 @@ const CLIENT_FILES: &[(&str, &str)] = &[
     ("app.js", "text/javascript"),
     ("src/shared-chat.js", "text/javascript"),
     ("src/render/template.js", "text/javascript"),
-    ("src/render/workloads.js", "text/javascript"),
     ("src/render/presentation.js", "text/javascript"),
     ("src/render/installed.js", "text/javascript"),
     ("src/streams/effect.js", "text/javascript"),

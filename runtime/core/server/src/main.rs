@@ -333,7 +333,7 @@ struct ViewQuery {
     instance: Option<InstanceId>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Event {
     id: Uuid,
@@ -449,6 +449,7 @@ fn first_reply(
     instance: Option<InstanceId>,
     topic: Option<String>,
 ) -> Result<Value> {
+    let general = instance.is_none();
     let mut reply = db.read_as(workload, actor, instance)?.reply;
     if let Some(key) = topic {
         reply["topicDetail"] = match db.topic_detail(&key, actor) {
@@ -460,8 +461,9 @@ fn first_reply(
         };
     }
     let program = &db.programs[workload];
-    if program.display["template"].is_array() {
-        reply["descriptor"] = source::describe(workload, program)?;
+    reply["descriptor"] = source::describe(workload, program)?;
+    if general && actor.role == session_role::Role::Writer && program.current_stale_view {
+        reply["retainStale"] = json!(true);
     }
     Ok(reply)
 }
@@ -481,6 +483,29 @@ async fn topic_detail(
     app.with_store(move |db| {
         let actor = authenticated(db, token.as_deref())?;
         Ok(Json(db.topic_detail(&query.key, &actor)?))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicRecordQuery {
+    workload: String,
+    key: String,
+}
+
+async fn public_record(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<PublicRecordQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    if query.key.is_empty() || query.key.len() > 4096 {
+        return Err(Failure::new(400, "Invalid public record key"));
+    }
+    app.with_store(move |db| {
+        authenticated(db, token.as_deref())?;
+        Ok(Json(db.public_record(&query.workload, &query.key)?))
     })
     .await
 }
@@ -798,6 +823,8 @@ fn load_workloads(
         predecessors: Vec<Predecessor>,
         #[serde(rename = "displayFloor")]
         display_floor: Option<DisplayFloor>,
+        #[serde(rename = "staleView")]
+        stale_view: Option<StaleView>,
         #[serde(rename = "presentationStyle")]
         presentation_style: Option<String>,
     }
@@ -805,6 +832,12 @@ fn load_workloads(
     #[serde(deny_unknown_fields)]
     struct DisplayFloor {
         lineage: String,
+        revision: std::num::NonZeroU64,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StaleView {
+        digest: String,
         revision: std::num::NonZeroU64,
     }
     #[derive(Deserialize)]
@@ -843,6 +876,9 @@ fn load_workloads(
                 .bind_display_floor(&floor.lineage, floor.revision)
                 .map_err(|failure| failure.message)?;
         }
+        program.current_stale_view = entry.stale_view.is_some_and(|stale| {
+            program.allows_current_stale_view(&stale.digest, stale.revision.get())
+        });
         for predecessor in entry.predecessors {
             let mut historical = predecessor
                 .artifact
@@ -1287,6 +1323,7 @@ fn routes(app: App) -> Router {
         .route("/api/chat-compose", post(chat_files::compose))
         .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))
+        .route("/api/record", get(public_record))
         .route("/api/topic/subscribe", get(subscription::topic))
         .route("/api/topics/page", post(set_topic_card_limit))
         .route("/api/search", get(search_topics))

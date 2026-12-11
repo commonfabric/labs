@@ -25,6 +25,7 @@ struct Declaration {
 pub(super) struct Lookup {
     declaration: Declaration,
     relation: String,
+    summary_columns: Vec<String>,
 }
 
 impl Lookup {
@@ -49,19 +50,16 @@ impl Lookup {
             .iter()
             .find(|item| item.output == declaration.links)
             .ok_or_else(invalid)?;
-        let columns = |output: &str| {
-            program.plan["view"][output]["project"]
-                .as_array()
-                .ok_or_else(invalid)
-        };
-        let visible_columns = columns(&declaration.window)?;
-        let link_columns = columns(&declaration.links)?;
+        let visible_columns = visible.projection.as_ref().ok_or_else(invalid)?;
+        let link_columns = links.projection.as_ref().ok_or_else(invalid)?;
         let link_fields = &program.plan["tables"][&links.table]["fields"];
-        if !visible_columns.iter().any(|field| field == "$key")
+        if visible_columns.get("$key").map(String::as_str) != Some("$key")
             || [&declaration.source_key, &declaration.target_key]
                 .into_iter()
                 .any(|key| {
-                    link_fields[key] != "string" || !link_columns.iter().any(|field| field == key)
+                    link_columns
+                        .get(key)
+                        .is_none_or(|stored| link_fields[stored] != "string")
                 })
             || program.plan["view"].get(&declaration.output).is_some()
             || declaration.output.is_empty()
@@ -75,16 +73,23 @@ impl Lookup {
             || declaration.fields.iter().collect::<BTreeSet<_>>().len() != declaration.fields.len()
             || declaration.fields.iter().any(|field| {
                 matches!(field.as_str(), "key" | "$key")
-                    || !visible_columns.iter().any(|projected| projected == field)
-                    || !matches!(
-                        program.plan["tables"][&visible.table]["fields"][field].as_str(),
-                        Some("integer" | "string" | "boolean")
-                    )
+                    || visible_columns.get(field).is_none_or(|stored| {
+                        !matches!(
+                            program.plan["tables"][&visible.table]["fields"][stored].as_str(),
+                            Some("integer" | "string" | "boolean")
+                        )
+                    })
             })
         {
             return Err(invalid());
         }
+        let summary_columns = declaration
+            .fields
+            .iter()
+            .map(|field| visible_columns[field].clone())
+            .collect();
         Ok(Self {
+            summary_columns,
             declaration,
             relation: visible.table.clone(),
         })
@@ -115,8 +120,8 @@ impl Lookup {
             if let Some(row) = row_storage::seek(db, workload, scope, &self.relation, key)? {
                 let mut summary = Map::new();
                 summary.insert("key".into(), json!(key));
-                for field in &binding.fields {
-                    let value = row.get(field).ok_or_else(|| {
+                for (field, column) in binding.fields.iter().zip(&self.summary_columns) {
+                    let value = row.get(column).ok_or_else(|| {
                         Failure::new(500, "A stored reference row is missing a projected field")
                     })?;
                     summary.insert(field.clone(), value.clone());

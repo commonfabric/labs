@@ -29,6 +29,20 @@ def check_gallery(binary, scratch, operator):
     relation, = artifact["fieldLock"]["relations"]
     table = "r_" + relation["id"]
     database = scratch / "gallery.sqlite"
+    with host(binary, scratch / "renamed.sqlite", operator, 0) as (_, port):
+        renamed_source = scratch / "renamed-labels.ts"
+        renamed_source.write_text(source.read_text().replace("exhibit", "artwork"))
+        renamed_lock = scratch / "renamed-labels.lock.json"
+        lock = json.loads(source.with_suffix(".lock.json").read_text())
+        lock["revision"] += 1
+        next(field for field in lock["relations"][0]["fields"] if field["name"] == "exhibit")["name"] = "artwork"
+        renamed_lock.write_text(json.dumps(lock))
+        compiled = json.loads(loader.compile_source(renamed_source, renamed_lock, "Renamed gallery"))
+        assert compiled["display"]["publicTextIndex"]["referenceField"] == "exhibit"
+        assert loader.install(operator, "default", "renamed-labels", json.dumps(compiled))["installed"]
+        actor = Actor(port)
+        actor.event("renamed-labels", "label", {"key": actor.id, "artwork": "moon", "caption": "New"})
+        assert actor.view("renamed-labels")["labels"][0]["artwork"] == "moon"
     with host(binary, database, operator, 0) as (_, port):
         invalid = json.loads(json.dumps(artifact))
         invalid["plan"]["tables"]["labels"]["read"] = "issuer"

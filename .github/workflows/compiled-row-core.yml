@@ -152,6 +152,7 @@ jobs:
           python3 -B server/tests/labeled_vote.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_view.py target/debug/commonfabric-row-server
+          python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_conversion.py target/debug/commonfabric-row-server
@@ -201,6 +202,7 @@ jobs:
           python3 -B server/tests/topics_title.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/public_reference_lookup.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_record.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
@@ -210,6 +212,7 @@ jobs:
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser

@@ -35,7 +35,7 @@ pub(super) struct Layout {
     pub(super) fields: Vec<Field>,
 }
 
-struct Bind<'a>(ValueRef<'a>);
+pub(super) struct Bind<'a>(ValueRef<'a>);
 
 impl ToSql for Bind<'_> {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
@@ -83,43 +83,60 @@ impl Field {
     }
 
     fn sql_type(&self) -> &'static str {
-        match self.kind {
-            Kind::Integer | Kind::Boolean => "INTEGER",
-            Kind::String => "BLOB",
-        }
+        self.kind.sql_type()
     }
 
     fn bind<'a>(&self, row: &'a Map<String, Value>) -> Result<Bind<'a>> {
-        let value = row.get(&self.storage).ok_or_else(invalid)?;
-        match self.kind {
-            Kind::Integer => value.as_i64().map(ValueRef::Integer),
-            Kind::Boolean => value
-                .as_bool()
-                .map(|boolean| ValueRef::Integer(i64::from(boolean))),
-            Kind::String => value.as_str().map(|text| ValueRef::Blob(text.as_bytes())),
-        }
-        .map(Bind)
-        .ok_or_else(invalid)
+        row.get(&self.storage)
+            .and_then(|value| self.kind.bind(value))
+            .ok_or_else(invalid)
     }
 
     fn read<'a>(&self, row: &'a Row<'_>, i: usize) -> Result<Primitive<'a>> {
-        Ok(match (self.kind, row.get_ref(i)?) {
-            (Kind::Integer, ValueRef::Integer(value)) => Primitive::Integer(value),
-            (Kind::Boolean, ValueRef::Integer(0)) => Primitive::Boolean(false),
-            (Kind::Boolean, ValueRef::Integer(1)) => Primitive::Boolean(true),
-            (Kind::String, ValueRef::Blob(value)) => Primitive::String(value),
+        self.kind.read(row, i)
+    }
+
+    fn json_sql(&self) -> String {
+        self.kind.json_sql(&self.storage, &self.column())
+    }
+}
+
+impl Kind {
+    pub(super) fn sql_type(self) -> &'static str {
+        match self {
+            Self::Integer | Self::Boolean => "INTEGER",
+            Self::String => "BLOB",
+        }
+    }
+
+    pub(super) fn bind(self, value: &Value) -> Option<Bind<'_>> {
+        match self {
+            Self::Integer => value.as_i64().map(ValueRef::Integer),
+            Self::Boolean => value
+                .as_bool()
+                .map(|boolean| ValueRef::Integer(i64::from(boolean))),
+            Self::String => value.as_str().map(|text| ValueRef::Blob(text.as_bytes())),
+        }
+        .map(Bind)
+    }
+
+    pub(super) fn read<'a>(self, row: &'a Row<'_>, i: usize) -> Result<Primitive<'a>> {
+        Ok(match (self, row.get_ref(i)?) {
+            (Self::Integer, ValueRef::Integer(value)) => Primitive::Integer(value),
+            (Self::Boolean, ValueRef::Integer(0)) => Primitive::Boolean(false),
+            (Self::Boolean, ValueRef::Integer(1)) => Primitive::Boolean(true),
+            (Self::String, ValueRef::Blob(value)) => Primitive::String(value),
             _ => return Err(invalid()),
         })
     }
 
-    fn json_sql(&self) -> String {
-        let column = self.column();
-        let value = match self.kind {
-            Kind::Integer => column,
-            Kind::Boolean => format!("json(CASE {column} WHEN 1 THEN 'true' ELSE 'false' END)"),
-            Kind::String => format!("CAST({column} AS TEXT)"),
+    pub(super) fn json_sql(self, storage: &str, column: &str) -> String {
+        let value = match self {
+            Self::Integer => column.to_owned(),
+            Self::Boolean => format!("json(CASE {column} WHEN 1 THEN 'true' ELSE 'false' END)"),
+            Self::String => format!("CAST({column} AS TEXT)"),
         };
-        format!("{},{value}", literal(&self.storage))
+        format!("{},{value}", literal(storage))
     }
 }
 
@@ -400,8 +417,13 @@ fn eligible_layouts(
 ) -> Result<Vec<(String, Layout)>> {
     let mut layouts = program.checked_primitive_layouts()?;
     let text = super::locked_text::layouts(db, workload)?;
+    let mixed = super::mixed_rows::layouts(db, workload)?;
     layouts.retain(|(relation, _)| {
-        !super::row_storage::fixed_ballot(workload, relation)
+        !mixed.contains_key(relation)
+            && program
+                .mixed_layout
+                .as_ref()
+                .is_none_or(|(name, _)| name != relation)
             && !text.iter().any(|(name, _)| name == relation)
             && program
                 .text_layout

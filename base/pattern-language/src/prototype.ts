@@ -56,10 +56,22 @@ export declare function publicReferenceLookup(
   fields: readonly string[],
 ): void;
 
+/** Opens one public record by its exact key using fields from a bounded view. */
+export declare function publicRecordLookup(
+  window: string,
+  fields: readonly string[],
+): void;
+
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
   relation: string,
   referenceField: string,
+): void;
+
+/** Declares fixed columns for a public issuer relation with primitive fields. */
+export declare function mixedIssuerStorage(
+  relation: string,
+  columns: Readonly<Record<string, string>>,
 ): void;
 
 /** Declares deterministic initial records for a local synthetic workload. */

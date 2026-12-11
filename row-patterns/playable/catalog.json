@@ -6,6 +6,10 @@
       "lineage": "compiled-row-local/lunch_poll",
       "revision": 16
     },
+    "staleView": {
+      "digest": "f98f9246752684fbbe99a9fae820d98a55d8feeff486b82931a853f8fd0110ba",
+      "revision": 17
+    },
     "civilCalendar": true,
     "title": "Lunch Poll",
     "source": "row-patterns/playable/lunch_poll.tsx",
@@ -51,7 +55,19 @@
     "attachmentView": {
       "relation": "messages",
       "source": "messages",
-      "output": "files"
+      "output": "files",
+      "compose": {
+        "send": { "verb": "sendAttached" },
+        "reply": { "verb": "replyAttached" },
+        "postReply": {
+          "verb": "postReplyAttached",
+          "marker": {
+            "relation": "mainReplies",
+            "sourceField": "replyTo",
+            "markerField": "rootId"
+          }
+        }
+      }
     },
     "displayFloor": {
       "lineage": "compiled-row-local/fabrichat",
@@ -83,7 +99,11 @@
         "attachmentView": {
           "relation": "messages",
           "source": "messages",
-          "output": "files"
+          "output": "files",
+          "compose": {
+            "send": { "verb": "sendAttached" },
+            "reply": { "verb": "replyAttached" }
+          }
         },
         "collectionInputs": {
           "reactions": {

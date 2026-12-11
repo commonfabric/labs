@@ -15,6 +15,7 @@ import {
   countBy,
   type Integer,
   type LocalRelation,
+  mixedIssuerStorage,
   rankedRows,
   requestId,
   require,
@@ -400,6 +401,14 @@ const removeVisit = handler<
     visits.deleteKey(event.visitId);
   },
 );
+
+export const ballotStorage = mixedIssuerStorage("periodVotes", {
+  issuer: "issuer",
+  optionId: "option_id",
+  color: "color",
+  day: "day",
+  round: "round",
+});
 
 export default pattern<Poll, Output>((
   { options, roster, periodVotes, periodRound, hosts, visits },

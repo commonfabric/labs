@@ -114,7 +114,11 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   };
   let requestId: string | undefined;
   let referenceLookup: PublicReferenceLookup | undefined;
+  let recordLookup: { window: string; fields: string[] } | undefined;
   let textIndex: { relation: string; referenceField: string } | undefined;
+  let mixedLayout:
+    | { relation: string; columns: Record<string, string> }
+    | undefined;
   const prototype = {
     rowKey,
     template: (callback: unknown) => callback,
@@ -174,9 +178,17 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         ...values,
       }));
     },
+    mixedIssuerStorage: (relation: string, columns: Record<string, string>) => {
+      assert(mixedLayout === undefined);
+      mixedLayout = { relation, columns };
+    },
     publicTextIndex: (relation: string, referenceField: string) => {
       assert(textIndex === undefined);
       textIndex = { relation, referenceField };
+    },
+    publicRecordLookup: (window: string, fields: string[]) => {
+      assert(recordLookup === undefined);
+      recordLookup = { window, fields };
     },
     publicReferenceLookup: (
       window: string,
@@ -306,7 +318,9 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
 
   return {
     referenceLookup,
+    recordLookup,
     textIndex,
+    mixedLayout,
     event(actor: string, verb: string, args: Event, id: string, time: number) {
       const stage = structuredClone(committed);
       const bound = pattern(state(stage, actor), {
@@ -372,6 +386,8 @@ async function check(fixture: Fixture) {
   const reference = await plain(fixture, compiled.sourceModules ?? {});
   assertEquals(reference.referenceLookup, compiled.publicReferenceLookup);
   assertEquals(reference.textIndex, compiled.publicTextIndex);
+  assertEquals(reference.recordLookup, compiled.publicRecordLookup);
+  assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
   const snapshot: Snapshot = {};
 
   async function native(request: Request) {

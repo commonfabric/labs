@@ -868,7 +868,7 @@ impl<'a> Validator<'a> {
             if let Some(text) = object.get("textKey") {
                 let field = text
                     .as_str()
-                    .filter(|value| safe_name(value))
+                    .filter(|value| *value != "$key" && safe_name(value))
                     .ok_or_else(invalid)?;
                 if row
                     || self.presentation.is_some()
@@ -1287,6 +1287,10 @@ mod tests {
                           "item":{"tag":"li","attrs":{},"children":[{"slot":"name"}]}});
         let valid = |node| check_display(&json!({"template":[node]}), &plan, None).is_ok();
         assert!(valid(text.clone()));
+        let mut identity = text.clone();
+        identity["textKey"] = json!("$key");
+        identity["item"]["children"][0]["slot"] = json!("$key");
+        assert!(!valid(identity));
         for change in [
             json!({"tag":"li","attrs":{"data-token":{"slot":"$key"}},"children":[{"slot":"name"}]}),
             json!({"tag":"li","attrs":{},"children":[{"slot":"$key"}]}),

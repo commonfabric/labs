@@ -64,10 +64,12 @@ def check_store(binary, root):
             DROP VIEW row_values;
             DROP TRIGGER json_votes_insert;
             DROP TRIGGER json_votes_key_update;
-            DROP TRIGGER json_periodVotes_insert;
-            DROP TRIGGER json_periodVotes_key_update;
+            DROP TRIGGER IF EXISTS json_periodVotes_insert;
+            DROP TRIGGER IF EXISTS json_periodVotes_key_update;
             DROP TABLE {TYPED};
-            DROP TABLE {PERIODIC};
+            DROP TABLE IF EXISTS {PERIODIC};
+        DROP TABLE crr_mixed_issuer_layout;
+
             PRAGMA user_version=1;
         """)
         db.executemany("INSERT INTO rows VALUES(?,?,?,?,?)", legacy)

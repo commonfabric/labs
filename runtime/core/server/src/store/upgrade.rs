@@ -353,6 +353,20 @@ impl Program {
         Ok(())
     }
 
+    pub(crate) fn allows_current_stale_view(&self, digest: &str, revision: u64) -> bool {
+        !self.private_space
+            && self.predict
+            && self.digest == digest
+            && self.compiled.all_rows_visible()
+            && self.display["template"].is_array()
+            && self
+                .field_lock
+                .as_ref()
+                .and_then(|lock| lock["revision"].as_u64())
+                == Some(revision)
+            && self.supports_display()
+    }
+
     pub(crate) fn supports_display(&self) -> bool {
         self.minimum_display_revision.is_none_or(|floor| {
             self.field_lock
@@ -418,6 +432,59 @@ impl Program {
         }
         layouts.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(layouts)
+    }
+
+    fn declared_mixed_layout(
+        &self,
+        declaration: &Value,
+    ) -> Result<(String, super::mixed_rows::Layout)> {
+        use super::{
+            locked_primitive::Kind,
+            mixed_rows::{Field, Layout},
+        };
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Declaration {
+            relation: String,
+            columns: BTreeMap<String, String>,
+        }
+        let invalid =
+            || refused("A mixed layout needs a complete field-locked public issuer relation");
+        let spec: Declaration =
+            serde_json::from_value(declaration.clone()).map_err(|_| invalid())?;
+        let hold = self.field_lock.as_ref().ok_or_else(invalid)?;
+        let lock = check_lock(hold, self)?;
+        let relation = lock
+            .relations
+            .into_iter()
+            .find(|item| item.name == spec.relation)
+            .ok_or_else(invalid)?;
+        if self.private_space || relation.read != "all" || relation.write != "issuer" {
+            return Err(invalid());
+        }
+        let fields = relation
+            .fields
+            .into_iter()
+            .filter(|field| !field.retired)
+            .map(|field| {
+                let column = spec.columns.get(&field.name).ok_or_else(invalid)?.clone();
+                let kind = match field.kind.as_str() {
+                    "string" => Kind::String,
+                    "integer" => Kind::Integer,
+                    "boolean" => Kind::Boolean,
+                    _ => return Err(invalid()),
+                };
+                Ok(Field {
+                    storage: field.storage,
+                    column,
+                    kind,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if fields.len() != spec.columns.len() {
+            return Err(invalid());
+        }
+        Ok((spec.relation, Layout::checked(relation.id, fields)?))
     }
 
     pub(super) fn checked_public_text_layout(
@@ -953,6 +1020,9 @@ impl Artifact {
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
             program.dialogs = super::dialog::bindings(display, &program.plan);
+            if let Some(layout) = display.get("mixedIssuerStorage") {
+                program.mixed_layout = Some(program.declared_mixed_layout(layout)?);
+            }
             if let Some(index) = display.get("publicTextIndex") {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -971,6 +1041,10 @@ impl Artifact {
                         refused("A public text index needs field-locked public issuer text rows")
                     })?;
                 program.text_layout = Some((declaration.relation, layout));
+            }
+            if let Some(lookup) = display.get("publicRecordLookup") {
+                program.public_record =
+                    Some(super::public_record::Lookup::verify(lookup, &program)?);
             }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
@@ -1048,8 +1122,11 @@ impl Artifact {
         let adopted = known.and_then(|prior| {
             let needs_inputs =
                 self.collection_inputs.is_empty() && !prior.collection_inputs.is_empty();
-            let needs_attachment =
-                self.attachment_view.is_none() && prior.attachment_view.is_some();
+            let needs_attachment = prior.attachment_view.as_deref().is_some_and(|target| {
+                self.attachment_view.as_deref().is_none_or(|current| {
+                    prior.legacy_attachment_store && current.can_adopt_composer(target)
+                })
+            });
             if !needs_inputs && !needs_attachment {
                 return None;
             }
@@ -1077,12 +1154,18 @@ impl Artifact {
             candidate.bind_civil_calendar()?;
         }
         if installed.legacy_undo {
-            if candidate.digest == super::lifecycle::PLAN && candidate.boolean_undo.is_none() {
+            if installed.inferred_boolean_undo
+                && candidate.digest == installed.digest
+                && candidate.boolean_undo.is_none()
+            {
+                candidate.inferred_boolean_undo = true;
                 candidate.boolean_undo = installed.boolean_undo.clone();
             }
             candidate.legacy_undo = true;
         }
-        if installed.boolean_undo != candidate.boolean_undo {
+        if installed.boolean_undo != candidate.boolean_undo
+            && !(installed.inferred_boolean_undo && candidate.boolean_undo.is_none())
+        {
             return Err(refused("The upgrade changes the declared boolean inverse"));
         }
         if installed.digest == candidate.digest
@@ -1471,7 +1554,7 @@ pub(super) fn restore_programs(
             .optional()?;
         if let Some((digest, artifact)) = artifact {
             let installed: Artifact = serde_json::from_str(&artifact)?;
-            let updated = installed.program(program)?;
+            let mut updated = installed.program(program)?;
             if digest != updated.digest {
                 return Err(refused(
                     "The installed plan artifact does not match its digest",
@@ -1485,6 +1568,9 @@ pub(super) fn restore_programs(
                     "The database installed a plan from a foreign lineage",
                 ));
             }
+            // Restore the release grant only for identical checked artifact content.
+            updated.current_stale_view =
+                program.current_stale_view && serialized(&updated)? == serialized(program)?;
             *program = updated;
         } else if !program.predecessors.is_empty() {
             let mut select =
@@ -1817,12 +1903,13 @@ impl Store {
             .as_mut()
             .clone_from(&next.collection_inputs);
         if let Some(previous) = old.attachment_view.as_deref()
-            && next
-                .attachment_view
-                .as_deref()
-                .is_none_or(|current| !current.has_same_relation(previous))
+            && next.attachment_view.as_deref().is_none_or(|current| {
+                !current.has_same_relation(previous) || !previous.keeps_composers(current)
+            })
         {
-            return Err(refused("The upgrade changes the attachment owner relation"));
+            return Err(refused(
+                "The upgrade changes the attachment owner relation or a composer binding",
+            ));
         }
         artifact.attachment_view.clone_from(&next.attachment_view);
         if old.digest == LUNCH_V3
@@ -1989,6 +2076,7 @@ impl Store {
             return Err(refused("A kept rebuild requires an unlabeled store"));
         }
         let primitive = super::locked_primitive::cutover(&tx, workload, old, &next)?;
+        super::mixed_rows::install_program(&tx, workload, &next)?;
         super::locked_text::install_program(&tx, workload, &next)?;
         let boundary: i64 = tx.query_row(
             "SELECT coalesce(max(sequence),0) FROM event_batches",

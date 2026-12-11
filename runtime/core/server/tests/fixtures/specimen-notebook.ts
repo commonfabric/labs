@@ -30,6 +30,7 @@ interface RecordSpecimen {
 interface View {
   entries: { $key: string; label: string }[];
   record: Verb<RecordSpecimen>;
+  recordPhotographed: Verb<RecordSpecimen>;
 }
 
 const record = handler<RecordSpecimen, Notebook>((event, { specimens }) => {
@@ -41,6 +42,17 @@ const record = handler<RecordSpecimen, Notebook>((event, { specimens }) => {
   });
 });
 
+const recordPhotographed = handler<RecordSpecimen, Notebook>(
+  (event, { specimens }) => {
+    specimens.push({
+      label: event.label,
+      parent: "",
+      ordinal: specimens.reduce((max, row) =>
+        Math.max(max, row.ordinal), specimens[0]?.ordinal ?? 0) + 1,
+    });
+  },
+);
+
 export default pattern<Notebook, View>(({ specimens }) => ({
   entries: specimens.toSorted((a, b) =>
     (a.ordinal - b.ordinal) || compareRowKeys(a, b)
@@ -49,4 +61,5 @@ export default pattern<Notebook, View>(({ specimens }) => ({
     label: row.label,
   })),
   record: record({ specimens }),
+  recordPhotographed: recordPhotographed({ specimens }),
 }));

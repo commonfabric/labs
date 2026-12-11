@@ -232,7 +232,7 @@ impl Layout {
              CREATE INDEX IF NOT EXISTS {index} ON {table}(visibility,scope,f_{message},row_key);
              "
         ))?;
-        super::row_storage::install_single_copy_guards(db, workload, relation, &table)
+        super::row_storage::install_single_copy_guards(db, workload, relation, &table, false)
     }
 }
 
@@ -269,7 +269,7 @@ pub(super) fn install_program(db: &Connection, workload: &str, program: &Program
             ))
         };
     }
-    if super::row_storage::fixed_ballot(workload, relation)
+    if super::mixed_rows::lookup(db, workload, relation)?.is_some()
         || super::locked_primitive::lookup(db, workload, relation)?.is_some()
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)",

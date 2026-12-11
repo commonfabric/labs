@@ -35,7 +35,7 @@ P Native and Wasm also accept the same bounded canonical flow-check request. The
 D CI builds both engines and compares their serialized results on the ABI corpus.
 """,
     "m2": """
-P Ballots, reactions and eligible new public relations use typed SQLite columns. An operator can convert one populated public relation while its server is stopped. In a 10,001-row rehearsal, IDs, views and exact receipts survived. Protected layouts and online conversion remain open.
+P Lunch Poll and Library Priorities declare their mixed-type issuer columns. FabriChat and Gallery Labels declare a public text index. An operator can convert one populated public relation while its server is stopped. In a 10,001-row rehearsal, IDs, views and exact receipts survived. Protected layouts and online conversion remain open.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
 P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. With 100,000 unpaced commits and two readers, the measured peak was 8.44 MB and all 100,000 receipts survived. Stable-media qualification remains open.
@@ -100,7 +100,7 @@ P Four workloads compile from source; full census and target qualification remai
 P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
-P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
+P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 X M8.6 is waiting for CFC rulings on session-key gesture evidence and the browser render boundary. The row spec defines the reviewed-action protocol. Ordinary Chat sends and replies lack the original trusted UI guard. An isolated trial was withheld. Verified message authorship and guest policy remain open.
 P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.

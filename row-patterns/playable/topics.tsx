@@ -12,6 +12,7 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  publicRecordLookup,
   publicReferenceLookup,
   requestId,
   require,
@@ -279,6 +280,12 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
     });
   },
 );
+
+export const selectedTopicRecord = publicRecordLookup("topics", [
+  "number",
+  "title",
+  "body",
+]);
 
 export const offWindowTopics = publicReferenceLookup(
   "topics",

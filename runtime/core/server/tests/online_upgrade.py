@@ -129,6 +129,12 @@ def check(binary):
                 "args": {"id": first["$key"], "done": False},
             }
             assert call(port, prefix(TARGET) + "/event", cookie, between)[0]["ok"]
+            checked = {**between, "id": str(uuid4()), "args": {"id": first["$key"], "done": True}}
+            assert call(port, prefix(TARGET) + "/event", cookie, checked)[0]["ok"]
+            undo_path = prefix(TARGET) + f"/{NAME}/undo"
+            undo_request = {"id": str(uuid4()), "originalEventId": checked["id"]}
+            undo_receipt, _ = call(port, undo_path, cookie, undo_request)
+            assert undo_receipt["undo"] == "restored"
             expect_conflict(
                 lambda: upgrade(operator, added, digest, prior_revision + 1, {field_id: "bad"}),
                 "bounded typed default",
@@ -222,10 +228,15 @@ def check(binary):
                 assert time.monotonic() < deadline, "Target did not park"
                 time.sleep(0.1)
             assert call(port, prefix(TARGET) + f"/view?workload={NAME}", cookie)[0]["view"] == final["view"]
+            assert call(port, undo_path, cookie, undo_request)[0] == undo_receipt
+            fresh_undo = {"id": str(uuid4()), "originalEventId": old_action["id"]}
+            call(port, undo_path, cookie, fresh_undo, status=403)
             process.kill()
             process.wait(timeout=5)
 
         with host(binary, spaces, operator, port):
+            assert call(port, undo_path, cookie, undo_request)[0] == undo_receipt
+            call(port, undo_path, cookie, fresh_undo, status=403)
             assert call(port, prefix(TARGET) + f"/view?workload={NAME}", cookie)[0]["view"] == final["view"]
             assert call(port, prefix(TARGET) + "/event", cookie, base_event)[0] == base_receipt
     print("Online compatible cutovers preserved receipts, subscriptions, old event contracts and neighboring progress")

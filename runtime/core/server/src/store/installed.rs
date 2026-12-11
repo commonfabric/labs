@@ -105,10 +105,13 @@ impl Program {
                 .into_iter()
                 .collect();
             let text = super::locked_text::layouts(db, name)?;
+            let mixed = super::mixed_rows::layouts(db, name)?;
             self.windows = windows
                 .into_iter()
                 .map(|window| {
-                    if text.iter().any(|(relation, _)| relation == &window.table) {
+                    if mixed.contains_key(&window.table)
+                        || text.iter().any(|(relation, _)| relation == &window.table)
+                    {
                         return None;
                     }
                     let layout = primitive.get(&window.table);
@@ -365,6 +368,7 @@ impl Store {
             observation.bind(&tx, name, owner)?;
         }
         collection_layout::install_in(&tx, name, &program.layouts)?;
+        super::mixed_rows::install_program(&tx, name, &program)?;
         super::locked_text::install_program(&tx, name, &program)?;
         super::locked_primitive::install(&tx, name, &program)?;
         super::collection_inputs::bind(&tx, name, &program)?;

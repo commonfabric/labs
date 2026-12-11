@@ -38,6 +38,7 @@ export type TemplateNode =
   | {
     rows: { slot: string };
     order?: { slot: string };
+    textKey?: string;
     key: "$key";
     item: TemplateNode;
   }
@@ -1030,6 +1031,11 @@ export function lowerTemplate(
           : refuse(initializer, "Use a static or scalar-bound attribute");
       }
     }
+    if (
+      Object.hasOwn(attrs, "max") && (tag !== "input" || attrs.type !== "date")
+    ) {
+      return refuse(opening, "Bind max only on a date input");
+    }
     if (browserActivation) {
       if (
         tag !== "button" || attrs.type !== "button" || !action || action.local
@@ -1331,7 +1337,8 @@ export function lowerTemplate(
           const textField = text ? list.arguments[1] : undefined;
           if (
             text && (list.arguments.length !== 2 ||
-              !textField || !ts.isStringLiteral(textField))
+              !textField || !ts.isStringLiteral(textField) ||
+              textField.text === "$key")
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }

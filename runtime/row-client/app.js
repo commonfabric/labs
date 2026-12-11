@@ -1,9 +1,5 @@
 import { sharedChatPanel } from "./src/shared-chat.js";
-import {
-  mountTemplate,
-  shellRouteKey,
-  showShellTabs,
-} from "./src/render/template.js";
+import { shellRouteKey, showShellTabs } from "./src/render/template.js";
 
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
@@ -35,7 +31,6 @@ let searchProbe = 0;
 let topicStream;
 let installed;
 let catalogRequest;
-let legacyTemplates;
 let addressModule;
 let addressDestination;
 let addressGeneration = 0;
@@ -55,9 +50,6 @@ const startupPatterns = new Map(
   ),
 );
 
-// These archived templates still support catalogs from before authored displays.
-const legacyPages = new Set(["lunch_poll", "fabrichat", "home", "topics"]);
-const builtIn = (name) => legacyPages.has(name);
 const validPatternId = (id) =>
   typeof id === "string" && /^[a-z0-9_-]{1,64}$/.test(id);
 
@@ -119,7 +111,7 @@ function showNotice(message, failure = false, retry) {
 }
 
 function record(name, room) {
-  const key = name === "fabrichat" && room ? `fabrichat:${room}` : name;
+  const key = JSON.stringify([name, room]);
   if (!records.has(key)) records.set(key, { revision: -1 });
   return records.get(key);
 }
@@ -199,6 +191,14 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
       state.pending.view = undefined;
       state.pending.predictionStopped = true;
     }
+    const stale = state.retainStale;
+    if (
+      stale && (!prediction?.snapshot || prediction.digest !== stale.digest ||
+        prediction.actor?.id !== stale.actor ||
+        prediction.actor?.role !== "writer")
+    ) {
+      state.retainStale = undefined;
+    }
     state.prediction = prediction;
     if (isCurrent(name, room) || (name === "home" && instance)) render();
     if (
@@ -210,8 +210,12 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
 }
 
 async function refresh(name, room, expectedSubscription) {
+  const generation = routeGeneration;
   const result = await request(`api/view?${scope(name, room)}`);
-  if (!expectedSubscription || subscription === expectedSubscription) {
+  if (
+    generation === routeGeneration &&
+    (!expectedSubscription || subscription === expectedSubscription)
+  ) {
     acceptView(
       name,
       room,
@@ -227,6 +231,15 @@ function readRoomLabel() {
   refresh("home").catch(() => {});
 }
 
+function clearView(state) {
+  state.view = undefined;
+  state.prediction = undefined;
+  state.retainStale = undefined;
+  state.search = undefined;
+  state.topicDetail = undefined;
+  state.revision = -1;
+}
+
 function scopedError(name, room, error) {
   if (!isCurrent(name, room)) return;
   content.removeAttribute("aria-busy");
@@ -236,9 +249,7 @@ function scopedError(name, room, error) {
     if (name === "fabrichat" && room?.startsWith("shared:")) {
       showSharedChat(true);
     }
-    state.view = undefined;
-    state.prediction = undefined;
-    state.revision = -1;
+    clearView(state);
     clearTemplate();
     delete content.dataset.viewSource;
     delete content.dataset.revision;
@@ -269,10 +280,14 @@ function disconnected(name, room, message) {
     state.pending.view = undefined;
     state.pending.predictionStopped = true;
   }
-  if (name === "home" || room || !builtIn(name)) {
-    state.view = undefined;
-    state.prediction = undefined;
-    state.revision = -1;
+  state.prediction = undefined;
+  const stale = state.retainStale;
+  if (
+    !stale || room || stale.actor !== actor?.id || actor?.role !== "writer" ||
+    installed?.descriptor.id !== name ||
+    stale.digest !== installed.descriptor.digest
+  ) {
+    clearView(state);
     clearTemplate();
     delete content.dataset.viewSource;
     delete content.dataset.revision;
@@ -1087,77 +1102,61 @@ function render() {
     selectedTopic,
   };
   const focused = document.activeElement;
-  if (installed?.descriptor.id === workload || !builtIn(workload)) {
-    if (!installed || installed.descriptor.id !== workload) {
-      rendered = undefined;
-      return;
-    }
-    mounted ??= installed.mount(
-      content,
-      installed.descriptor,
-      (verb, args, reset) => {
-        const attachments = installed.selectedChatFiles?.(content, verb);
-        mutate(verb, args, undefined, (receipt) => {
-          reset?.(receipt);
-          if (
-            workload === "fabrichat" && verb === "editMessage" &&
-            chatEditor === args.messageId
-          ) {
-            chatEditor = undefined;
-            render();
-          }
-          if (workload === "topics") {
-            if (verb === "file") clearTopicSearch();
-            else if (
-              [
-                "addComment",
-                "editComment",
-                "retractComment",
-                "renameTopic",
-                "editTopicBody",
-              ].includes(verb) &&
-              args.topicId === selectedTopic &&
-              topicStream?.key !== args.topicId
-            ) void openTopic(selectedTopic, false);
-          }
-        }, attachments && { ...attachments, body: installed.composeChatBody });
-      },
-      (message) => showNotice(message, true),
-      installed.presentation ? invokePresentationAction : undefined,
-    );
-    mounted.update({
-      view: installed.presentation
-        ? installed.presentation(view, context)
-        : view,
-      canWrite: context.canWrite,
-      fresh: state.fresh,
-      saving,
-      busy,
-    });
-    installed.chatFiles?.(content, view, {
-      instance,
-      editor: chatEditor,
-      actor: actor?.id,
-      canWrite: state.fresh && context.canWrite,
-      fresh: state.fresh,
-    });
-    linkCanonicalDestinations();
-    content.dataset.template = Array.isArray(installed.descriptor.template)
-      ? "authored"
-      : "generated";
-  } else if (!legacyTemplates) {
+  if (!installed || installed.descriptor.id !== workload) {
     rendered = undefined;
     return;
-  } else if (!mounted) {
-    content.replaceChildren();
-    mounted = mountTemplate(
-      content,
-      legacyTemplates.templates[workload],
-      legacyTemplates.models[workload](view, context),
-      templateHost,
-    );
-    content.dataset.template = "built-in";
-  } else mounted.update(legacyTemplates.models[workload](view, context));
+  }
+  mounted ??= installed.mount(
+    content,
+    installed.descriptor,
+    (verb, args, reset) => {
+      const attachments = installed.selectedChatFiles?.(content, verb);
+      mutate(verb, args, undefined, (receipt) => {
+        reset?.(receipt);
+        if (
+          workload === "fabrichat" && verb === "editMessage" &&
+          chatEditor === args.messageId
+        ) {
+          chatEditor = undefined;
+          render();
+        }
+        if (workload === "topics") {
+          if (verb === "file") clearTopicSearch();
+          else if (
+            [
+              "addComment",
+              "editComment",
+              "retractComment",
+              "renameTopic",
+              "editTopicBody",
+            ].includes(verb) &&
+            args.topicId === selectedTopic &&
+            topicStream?.key !== args.topicId
+          ) void openTopic(selectedTopic, false);
+        }
+      }, attachments && { ...attachments, body: installed.composeChatBody });
+    },
+    (message) => showNotice(message, true),
+    installed.presentation ? invokePresentationAction : undefined,
+  );
+  mounted.update({
+    view: installed.presentation ? installed.presentation(view, context) : view,
+    canWrite: context.canWrite,
+    fresh: state.fresh,
+    saving,
+    busy,
+  });
+  installed.chatFiles?.(content, view, {
+    instance,
+    editor: chatEditor,
+    actor: actor?.id,
+    canWrite: state.fresh && context.canWrite,
+    fresh: state.fresh,
+  });
+  linkCanonicalDestinations();
+  content.dataset.template = Array.isArray(installed.descriptor.template)
+    ? "authored"
+    : "generated";
   showShellTabs(content, new URL(location.href), addressSpace, followPath);
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
@@ -1201,7 +1200,10 @@ async function openInstalled(generation) {
   }
 }
 
+let routedHref;
+
 function route() {
+  routedHref = location.href;
   if (!addressSpace) {
     changeRoute();
     return;
@@ -1283,6 +1285,7 @@ function changeRoute() {
     }
     return;
   }
+  if (workload) clearView(record(workload, instance));
   delete document.body.dataset.presentationStyle;
   workload = next;
   showSharedChat(workload === "fabrichat");
@@ -1316,6 +1319,7 @@ function changeRoute() {
   subscription?.events?.close();
   subscription = undefined;
   const state = record(workload, instance);
+  clearView(state);
   state.fresh = false;
   const page = startupPatterns.get(workload);
   heading(page?.textContent ?? workload, page?.dataset.description);
@@ -1331,11 +1335,6 @@ function changeRoute() {
   loading.className = "empty";
   loading.textContent = "Loading…";
   content.replaceChildren(loading);
-  if (
-    builtIn(workload) && workload !== "home" && !instance && !state.authored
-  ) {
-    render();
-  }
   const generation = ++routeGeneration;
   if (navigator.onLine) void boot(workload, instance, generation);
   else disconnected(workload, instance, "Offline");
@@ -1348,67 +1347,62 @@ function sessionLock(read) {
     : read();
 }
 
-async function prepareRenderer(name, descriptor, current) {
-  if (!builtIn(name) || Array.isArray(descriptor?.template)) {
-    const [display, { mountInstalled }] = await Promise.all([
-      descriptor ?? request(`api/descriptor?${scope(name)}`),
-      // deno-lint-ignore cf-imports/no-inline-module-import -- Source-authored and installed patterns use this renderer.
-      import("./src/render/installed.js"),
-    ]);
-    if (!current()) return;
-    if (display.id !== name || !Array.isArray(display.verbs)) {
-      throw new Error("This pattern is unavailable.");
-    }
-    heading(
-      display.title ?? name,
-      display.description ?? startupPatterns.get(name)?.dataset.description,
-    );
-    const rendererKey = JSON.stringify(display);
-    if (installed?.key === rendererKey) return;
-    const wrapper = display.template?.[0];
-    let presentation;
-    let chatFiles;
-    let selectedChatFiles;
-    let composeChatBody;
-    if (wrapper?.presentation) {
-      if (
-        wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
-      ) {
-        throw new Error("This presentation adapter is unavailable.");
-      }
-      // deno-lint-ignore cf-imports/no-inline-module-import -- Only authoring adapters that need host projections load them.
-      const adapters = await import(
-        "./src/render/presentation.js"
-      );
-      if (!current()) return;
-      presentation = adapters.authoredModels[name];
-      if (name === "fabrichat") {
-        chatFiles = adapters.renderChatFiles;
-        selectedChatFiles = adapters.selectedChatFiles;
-        composeChatBody = adapters.composeChatBody;
-      }
-    }
-    if (display.presentationStyle === name) {
-      document.body.dataset.presentationStyle = name;
-    } else {
-      delete document.body.dataset.presentationStyle;
-    }
-    installed = {
-      descriptor: presentation
-        ? { ...display, template: wrapper.children }
-        : display,
-      mount: mountInstalled,
-      key: rendererKey,
-      presentation,
-      chatFiles,
-      selectedChatFiles,
-      composeChatBody,
-    };
-    clearTemplate();
-  } else if (!legacyTemplates) {
-    // deno-lint-ignore cf-imports/no-inline-module-import -- Authored first screens do not load the legacy workload templates.
-    legacyTemplates = await import("./src/render/workloads.js");
+async function prepareRenderer(name, display, current) {
+  if (
+    display?.id !== name || !Array.isArray(display.verbs) ||
+    (display.template !== null && !Array.isArray(display.template))
+  ) {
+    throw new Error("This pattern is unavailable.");
   }
+  // deno-lint-ignore cf-imports/no-inline-module-import -- Verified displays use the shared renderer.
+  const { mountInstalled } = await import("./src/render/installed.js");
+  if (!current()) return;
+  heading(
+    display.title ?? name,
+    display.description ?? startupPatterns.get(name)?.dataset.description,
+  );
+  const rendererKey = JSON.stringify(display);
+  if (installed?.key === rendererKey) return;
+  const wrapper = display.template?.[0];
+  let presentation;
+  let chatFiles;
+  let selectedChatFiles;
+  let composeChatBody;
+  if (wrapper?.presentation) {
+    if (
+      wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
+    ) {
+      throw new Error("This presentation adapter is unavailable.");
+    }
+    // deno-lint-ignore cf-imports/no-inline-module-import -- Only authoring adapters that need host projections load them.
+    const adapters = await import(
+      "./src/render/presentation.js"
+    );
+    if (!current()) return;
+    presentation = adapters.authoredModels[name];
+    if (name === "fabrichat") {
+      chatFiles = adapters.renderChatFiles;
+      selectedChatFiles = adapters.selectedChatFiles;
+      composeChatBody = adapters.composeChatBody;
+    }
+  }
+  if (display.presentationStyle === name) {
+    document.body.dataset.presentationStyle = name;
+  } else {
+    delete document.body.dataset.presentationStyle;
+  }
+  installed = {
+    descriptor: presentation
+      ? { ...display, template: wrapper.children }
+      : display,
+    mount: mountInstalled,
+    key: rendererKey,
+    presentation,
+    chatFiles,
+    selectedChatFiles,
+    composeChatBody,
+  };
+  clearTemplate();
 }
 
 function preloadRenderer(path) {
@@ -1464,7 +1458,7 @@ async function boot(name, room, generation) {
   // Fetch public renderer code alongside the authorized first response. The
   // descriptor still determines what mounts for this caller.
   const renderer = startupPatterns.get(name)?.dataset.renderer;
-  if (renderer || !builtIn(name)) preloadRenderer("./src/render/installed.js");
+  preloadRenderer("./src/render/installed.js");
   if (renderer === "presentation") {
     preloadRenderer("./src/render/presentation.js");
   }
@@ -1474,31 +1468,7 @@ async function boot(name, room, generation) {
   const role = new URLSearchParams(location.search).get("role");
   if (role === "reader") params.set("role", role);
   try {
-    let initial;
-    try {
-      initial = await firstFrame(params, current);
-    } catch (error) {
-      if (error.status !== 404 || error.message !== "Unknown asset") {
-        throw error;
-      }
-      const path = role === "reader"
-        ? "api/session?role=reader"
-        : "api/session";
-      const session = await sessionLock(() => request(path));
-      if (!current()) return;
-      const descriptor = name === "topics"
-        ? await request(`api/descriptor?${scope(name)}`).catch(() => undefined)
-        : undefined;
-      if (!current()) return;
-      await prepareRenderer(name, descriptor, current);
-      if (!current()) return;
-      actor = session.actor;
-      if (room) readRoomLabel();
-      subscribe(name, room);
-      const linked = name === "topics" ? linkedTopic() : undefined;
-      if (linked !== undefined) showTopicScreen(linked);
-      return;
-    }
+    const initial = await firstFrame(params, current);
     if (!initial || !current()) return;
     await prepareRenderer(name, initial.descriptor, current);
     if (!current()) return;
@@ -1520,8 +1490,10 @@ async function boot(name, room, generation) {
         record(name, room).topicDetail = initial.topicDetail;
       }
     }
-    record(name, room).authored = installed?.descriptor.id === name &&
-      Array.isArray(installed.descriptor.template);
+    record(name, room).retainStale = initial.retainStale === true && !room &&
+        actor.role === "writer"
+      ? { actor: actor.id, digest: initial.descriptor.digest }
+      : undefined;
     acceptView(name, room, initial.revision, initial, true);
     // Paint the authorized first frame before opening the steady-state stream.
     await new Promise((resolve) =>
@@ -1549,13 +1521,38 @@ async function boot(name, room, generation) {
 }
 
 function reroute() {
+  // Fragment traversal can deliver both popstate and hashchange for the same URL.
+  if (location.href === routedHref) return;
   discardFirstPreload();
   route();
 }
 
 addEventListener("hashchange", reroute);
 addEventListener("popstate", reroute);
-addEventListener("pagehide", discardFirstPreload);
+addEventListener("pagehide", (event) => {
+  discardFirstPreload();
+  if (!event.persisted) return;
+  routeGeneration++;
+  closeTopicSearch();
+  closeTopicStream();
+  subscription?.events?.close();
+  subscription = undefined;
+  for (const state of records.values()) {
+    state.fresh = false;
+    if (state.pending) {
+      state.pending.view = undefined;
+      state.pending.predictionStopped = true;
+    }
+    clearView(state);
+  }
+  clearTemplate();
+  content.replaceChildren();
+  delete content.dataset.viewSource;
+  delete content.dataset.revision;
+});
+addEventListener("pageshow", (event) => {
+  if (event.persisted) route();
+});
 addEventListener("offline", () => {
   discardFirstPreload();
   routeGeneration++;

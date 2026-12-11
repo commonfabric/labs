@@ -971,6 +971,8 @@ pub struct PublicWindow {
     pub table: String,
     pub order: Vec<(String, bool)>,
     pub limit: Option<u32>,
+    /// Projected output names and their source columns, including field-lock aliases.
+    pub projection: Option<BTreeMap<String, String>>,
 }
 
 impl super::CompiledPlan {
@@ -985,8 +987,38 @@ impl super::CompiledPlan {
         };
         let mut windows = Vec::with_capacity(fields.len());
         for (output, expr) in fields {
-            let Expr::Rows { table, query } = expr else {
+            let (source, aliases) = match expr {
+                Expr::Map { source, value } => {
+                    let Expr::Object(fields) = value.as_ref() else {
+                        return None;
+                    };
+                    (source.as_ref(), Some(fields))
+                }
+                direct => (direct, None),
+            };
+            let Expr::Rows { table, query } = source else {
                 return None;
+            };
+            let projection = if let Some(fields) = aliases {
+                let selected = query.project.as_ref()?;
+                let mut columns = BTreeMap::new();
+                for (output, expr) in fields {
+                    let Expr::Item(column) = expr else {
+                        return None;
+                    };
+                    if !selected.contains(column) {
+                        return None;
+                    }
+                    columns.insert(output.clone(), column.clone());
+                }
+                Some(columns)
+            } else {
+                query.project.as_ref().map(|fields| {
+                    fields
+                        .iter()
+                        .map(|field| (field.clone(), field.clone()))
+                        .collect()
+                })
             };
             if !query.filters.is_empty() || query.require_key.is_some() {
                 return None;
@@ -1015,6 +1047,7 @@ impl super::CompiledPlan {
                 table: table.clone(),
                 order,
                 limit,
+                projection,
             });
         }
         windows.iter().any(|w| w.limit.is_some()).then_some(windows)

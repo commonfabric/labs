@@ -64,7 +64,9 @@ export type CompileResult =
     debugSites?: DebugSite[];
     template?: TemplateNode[];
     publicReferenceLookup?: PublicReferenceLookup;
+    publicRecordLookup?: Lowering["publicRecordLookup"];
     publicTextIndex?: Lowering["publicTextIndex"];
+    mixedIssuerStorage?: Lowering["mixedIssuerStorage"];
     childApplications: ReturnType<typeof bindChildSites>["applications"];
   }
   | { ok: false; diagnostics: Diagnostic[] };
@@ -258,11 +260,13 @@ function checkPattern(
       lock,
       draft,
     );
-    const links = new Map([...compiler.rowLinks].map(([table, field]) => [
-      table,
+    const storageField = (table: string, field: string) =>
       lock?.relations.find((relation) => relation.name === table)?.fields
         .find((candidate) => !candidate.retired && candidate.name === field)
-        ?.storage ?? field,
+        ?.storage ?? field;
+    const links = new Map([...compiler.rowLinks].map(([table, field]) => [
+      table,
+      storageField(table, field),
     ]));
     const { template, applications } = bindChildSites(
       compiler.template,
@@ -280,8 +284,22 @@ function checkPattern(
         ? { sourceModules: compiler.sourceModules }
         : {}),
       ...(template ? { template } : {}),
+      ...(compiler.mixedIssuerStorage
+        ? { mixedIssuerStorage: compiler.mixedIssuerStorage }
+        : {}),
       ...(compiler.publicTextIndex
-        ? { publicTextIndex: compiler.publicTextIndex }
+        ? {
+          publicTextIndex: {
+            ...compiler.publicTextIndex,
+            referenceField: storageField(
+              compiler.publicTextIndex.relation,
+              compiler.publicTextIndex.referenceField,
+            ),
+          },
+        }
+        : {}),
+      ...(compiler.publicRecordLookup
+        ? { publicRecordLookup: compiler.publicRecordLookup }
         : {}),
       ...(compiler.publicReferenceLookup
         ? { publicReferenceLookup: compiler.publicReferenceLookup }

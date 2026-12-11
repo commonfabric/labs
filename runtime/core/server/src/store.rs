@@ -28,8 +28,10 @@ pub(crate) mod lifecycle;
 mod locked_primitive;
 mod locked_text;
 pub(crate) mod lunch_period;
+mod mixed_rows;
 mod nearest;
 mod peer_generation;
+mod public_record;
 mod public_rules;
 mod reference_lookup;
 pub(crate) mod room_access;
@@ -97,9 +99,11 @@ pub(crate) struct Program {
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
     reference_lookup: Option<reference_lookup::Lookup>,
+    public_record: Option<public_record::Lookup>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
     pub(crate) presentation_style: Option<String>,
+    pub(crate) current_stale_view: bool,
     pub(crate) minimum_display_revision: Option<std::num::NonZeroU64>,
     pub(crate) dialogs: BTreeMap<String, dialog::Binding>,
     child_bindings: BTreeMap<String, crate::template::ChildBinding>,
@@ -112,6 +116,7 @@ pub(crate) struct Program {
     legacy_attachment_store: bool,
     layout_source: Value,
     text_layout: Option<(String, locked_text::Layout)>,
+    mixed_layout: Option<(String, mixed_rows::Layout)>,
     field_lock: Option<Value>,
     predecessors: BTreeMap<String, upgrade::RetainedProgram>,
     observation: Option<Arc<scalar_observation::Observation>>,
@@ -119,6 +124,7 @@ pub(crate) struct Program {
     civil_calendar: bool,
     boolean_undo: Option<Box<boolean_undo::Declaration>>,
     legacy_undo: bool,
+    inferred_boolean_undo: bool,
 }
 
 impl Program {
@@ -180,6 +186,7 @@ impl Program {
             legacy_attachment_store: false,
             layout_source: json!({}),
             text_layout: None,
+            mixed_layout: None,
             field_lock: None,
             predecessors: BTreeMap::new(),
             observation: None,
@@ -187,13 +194,16 @@ impl Program {
             civil_calendar: false,
             boolean_undo: None,
             legacy_undo: false,
+            inferred_boolean_undo: false,
             source_file: None,
             source: None,
             display: Arc::default(),
             reference_lookup: None,
+            public_record: None,
             startup_description: String::new(),
             startup_default: false,
             presentation_style: None,
+            current_stale_view: false,
             minimum_display_revision: None,
             dialogs: BTreeMap::new(),
             child_bindings: BTreeMap::new(),
@@ -277,6 +287,7 @@ impl Store {
         for (name, program) in &mut programs {
             collection_layout::install(&mut db, name, &program.layouts)?;
             let tx = db.transaction()?;
+            mixed_rows::install_program(&tx, name, program)?;
             locked_text::install_program(&tx, name, program)?;
             collection_inputs::bind(&tx, name, program)?;
             chat_files::bind(&tx, name, program)?;
@@ -495,6 +506,22 @@ impl Store {
                 Ok((scope, day))
             })
             .collect()
+    }
+
+    pub(crate) fn public_record(&mut self, workload: &str, key: &str) -> Result<Value> {
+        let program = self
+            .programs
+            .get(workload)
+            .ok_or_else(public_record::unknown)?;
+        let lookup = program
+            .public_record
+            .as_ref()
+            .ok_or_else(public_record::unknown)?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let saved = lookup.read(&tx, workload, program, key)?;
+        tx.commit()?;
+        Ok(json!({"ok":true,"record":saved.projection}))
     }
 
     pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
@@ -1133,7 +1160,7 @@ fn read_view(
         view["period"] = clock.metadata()?;
     }
     chat_files::project(tx, name, scope, program, &mut view)?;
-    if chat_files::composing_supported(name, program) {
+    if chat_files::composing_supported(tx, program)? {
         view["composeFiles"] = json!(true);
     }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
@@ -1429,7 +1456,20 @@ fn apply_event(
         input,
     }: CommitResources<'_>,
 ) -> Result<Turn> {
-    let event = &admission.event;
+    let raw = &admission.event;
+    let attachments = admission.attachments.as_ref();
+    let composition = chat_files::admit(tx, program, &raw.action, attachments.is_some())?;
+    if composition.is_some() && !program.legacy_attachment_store && !rules.is_empty() {
+        return Err(Failure::new(
+            422,
+            "Attachment composition requires a local workload",
+        ));
+    }
+    let canonical = composition.map(|(_, composer)| crate::Event {
+        action: composer.verb.clone(),
+        ..raw.clone()
+    });
+    let event = canonical.as_ref().unwrap_or(raw);
     let name = event.workload.as_str();
     if let Some(observation) = &program.observation {
         observation.admit(tx, event, actor)?;
@@ -1490,17 +1530,6 @@ fn apply_event(
             "Undo requires a declared local public boolean write",
         ));
     }
-    let attachments = admission.attachments.as_ref();
-    let composing = name == "fabrichat"
-        && matches!(
-            event.action.as_str(),
-            "sendAttached" | "replyAttached" | "postReplyAttached"
-        );
-    if composing != attachments.is_some()
-        || composing && !chat_files::composing_supported(name, program)
-    {
-        return Err(Failure::new(422, "Message attachment bundle unavailable"));
-    }
     let mut revision = open_space(tx, name, scope, program)?;
     let request = if let Some(undo) = undo {
         json!([undo.original_event_id])
@@ -1541,8 +1570,11 @@ fn apply_event(
             change: None,
         });
     }
+    if undo.is_some() && program.boolean_undo.is_none() {
+        return Err(Failure::new(403, "This version has no verified inverse"));
+    }
     if let Some(bundle) = attachments {
-        bundle.check_room(tx, scope)?;
+        bundle.check_room(tx, name, scope)?;
     }
     let civil_clock = if program.civil_calendar {
         let (current_revision, clock) =
@@ -1693,13 +1725,26 @@ fn apply_event(
                     .as_ref()
                     .is_some_and(|binding| binding.verb == action),
         )?;
+        let files = composition
+            .zip(attachments)
+            .map(|((projection, composer), bundle)| {
+                let target = chat_files::FileTarget {
+                    workload: name,
+                    scope,
+                    relation: projection.relation(),
+                    legacy: program.legacy_attachment_store,
+                };
+                let key = bundle.target_row(tx, &target, composer, actor, &output["patches"])?;
+                Ok::<_, Failure>((target, bundle, key.to_owned()))
+            })
+            .transpose()?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if changed {
             kept_rows::apply(tx, program, name, scope, &output["patches"])?;
         }
         let changed = changed || (program.embedding.is_some() && effect_id.is_some());
-        if let Some(bundle) = attachments {
-            bundle.insert(tx, scope, actor, &output["patches"])?;
+        if let Some((target, bundle, key)) = files {
+            bundle.insert(tx, &target, &key)?;
         }
         if name == "lunch_poll" && scope.is_empty() && civil_clock.is_some() {
             lunch_period::mark_superseded(tx, &output["patches"])?;

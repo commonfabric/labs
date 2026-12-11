@@ -178,6 +178,22 @@ identity. This declaration covers indexed text keys. Lunch Poll's legacy ballot
 tables still use their recorded column aliases and fixed mixed text/integer
 formats.
 
+## Authoring mixed issuer storage
+
+`mixedIssuerStorage("relation", { field: "column" })` binds every field of a
+field-locked public issuer relation to a fixed SQLite column. The verified field
+types determine BLOB text and INTEGER storage. The binding keeps the engine's
+issuer authorization and the host's scope checks. The shared row registry
+chooses the physical table for writes, reads and replay. A row key can occupy
+one backing table. Updating a compatible legacy JSON row moves it into typed
+columns in the same transaction.
+
+Lunch Poll declares the existing physical aliases for `periodVotes`. The host
+registers the old ballot tables in historic databases without changing their
+columns or rows, and keeps the transactional fallback for older shapes. A
+replacement declaration that changes a registered layout requires a checked
+migration.
+
 ## Restoring an installed relation's typed layout
 
 Stop the compiled server and back up the database before converting a populated

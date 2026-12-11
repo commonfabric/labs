@@ -141,7 +141,9 @@ export class Lowering {
   > = Object.create(null);
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
+  publicRecordLookup?: { window: string; fields: string[] };
   publicTextIndex?: { relation: string; referenceField: string };
+  mixedIssuerStorage?: { relation: string; columns: Record<string, string> };
   readonly sourceModules: Record<string, string> = Object.create(null);
   readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
@@ -355,6 +357,42 @@ export class Lowering {
           if (
             this.#isCall(
               declaration.initializer,
+              "publicRecordLookup",
+              prototype,
+              2,
+            )
+          ) {
+            if (this.publicRecordLookup) {
+              refuse(declaration, "Declare one public record lookup");
+            }
+            const [window, projection] = declaration.initializer.arguments;
+            if (
+              !ts.isArrayLiteralExpression(projection) ||
+              !projection.elements.length || projection.elements.length > 8
+            ) {
+              refuse(projection, "Declare one to eight public record fields");
+            }
+            const fields = projection.elements.map((field) =>
+              this.#referenceName(field)
+            );
+            if (
+              new Set(fields).size !== fields.length ||
+              fields.some((field) => field === "key" || field === "issuer")
+            ) {
+              refuse(
+                projection,
+                "Choose distinct record fields apart from key and issuer",
+              );
+            }
+            this.publicRecordLookup = {
+              window: this.#referenceName(window),
+              fields,
+            };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
               "publicTextIndex",
               prototype,
               2,
@@ -368,6 +406,35 @@ export class Lowering {
             this.publicTextIndex = {
               relation: this.#referenceName(relation),
               referenceField: this.#referenceName(referenceField),
+            };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "mixedIssuerStorage",
+              prototype,
+              2,
+            )
+          ) {
+            if (this.mixedIssuerStorage) {
+              refuse(declaration, "Declare one mixed issuer layout");
+            }
+            const [relation, record] = declaration.initializer.arguments;
+            const columns: Record<string, string> = Object.create(null);
+            for (const property of object(record).properties) {
+              if (!ts.isPropertyAssignment(property)) {
+                refuse(property, "Declare a named physical column");
+              }
+              const field = propertyName(property.name);
+              if (Object.hasOwn(columns, field)) {
+                refuse(property, "Repeat no layout fields");
+              }
+              columns[field] = this.#referenceName(property.initializer);
+            }
+            this.mixedIssuerStorage = {
+              relation: this.#referenceName(relation),
+              columns,
             };
             continue;
           }

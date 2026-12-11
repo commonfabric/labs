@@ -27,10 +27,7 @@ impl WindowRead {
         window: PublicWindow,
         typed: Option<&Layout>,
     ) -> Option<Self> {
-        if workload.contains('\0')
-            || window.table.contains('\0')
-            || super::row_storage::fixed_ballot(workload, &window.table)
-        {
+        if workload.contains('\0') || window.table.contains('\0') {
             return None;
         }
         let (table, body, predicate, index_keys, index_filter) = if let Some(layout) = typed {

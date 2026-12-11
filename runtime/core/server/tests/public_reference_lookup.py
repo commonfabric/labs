@@ -5,6 +5,7 @@ from contextlib import closing
 import http.client
 import json
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
@@ -74,6 +75,23 @@ def exhibits(binary, directory, operator):
                 assert "Reference lookup requires public direct row projections" in str(error)
             else:
                 raise AssertionError(f"Invalid lookup was installed: {case}")
+        # Change authored names while keeping the original physical columns and IDs.
+        aliases = {"label": "displayLabel", "currentExhibit": "fromExhibit", "relatedExhibit": "toExhibit"}
+        renamed = directory / "renamed-exhibits.ts"
+        renamed.write_text(re.sub(r"\b(?:label|currentExhibit|relatedExhibit)\b",
+                                  lambda match: aliases[match[0]], source.read_text()))
+        lock = json.loads(source.with_suffix(".lock.json").read_text())
+        lock["revision"] += 1
+        for relation in lock["relations"]:
+            for field in relation["fields"]:
+                field["name"] = aliases.get(field["name"], field["name"])
+        renamed_lock = directory / "renamed-exhibits.lock.json"
+        renamed_lock.write_text(json.dumps(lock))
+        compiled = loader.compile_source(renamed, renamed_lock, "Renamed exhibits")
+        assert loader.install(operator, "default", "renamed-museum", compiled)["installed"]
+        assert Actor(port).view("renamed-museum")["labels"] == [
+            {"key": "b", "displayLabel": "Bronze casting"}, {"key": "c", "displayLabel": "Painted vessel"}
+        ]
         assert loader.install(operator, "default", "museum", json.dumps(artifact))["installed"]
         writer, observer = Actor(port), Actor(port)
         view = observer.view("museum")

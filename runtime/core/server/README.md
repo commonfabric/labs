@@ -81,6 +81,19 @@ cutovers and retained predecessor plans. The successor's display is verified
 against its plan and locked lineage. The existing upgrade rules continue to
 check verbs, layout changes, and authority.
 
+## Read a public record by key
+
+An authored pattern can declare `publicRecordLookup(window, fields)` for a
+bounded keyed window over a public relation. Its verified artifact enables
+`GET /api/record?workload=<id>&key=<row-key>` for signed-in readers and writers.
+The exact key may identify a row outside the visible window. The response
+includes the key and up to eight scalar fields from that window's projection.
+The declaration neither enables room scopes nor exposes issuer metadata.
+
+Topics uses the checked lookup for the public fields of its selected discussion.
+Its compatibility route still includes archive and discussion data with the
+usual viewer-specific edit controls.
+
 ## Package and run a release
 
 From the build checkout, make a new release directory. The launcher builds the
@@ -446,9 +459,19 @@ Files listing returns the authorized partition's metadata. The same UUID and
 bytes replay without a new write. Upload limits, filename handling, and preview
 isolation match the FabriChat route.
 
-The generic interface covers local public collections and a separate upload to
-an existing authored row. FabriChat retains its existing atomic composer and
-membership flow. Existing file records retain their original bytes and metadata.
+A local public pattern may also declare a `compose` map in that projection. For
+example, `"compose":{"record":{"verb":"recordPhotographed"}}` lets a caller send
+the `record` event and binary files together to `POST /api/chat-compose`. The
+verifier requires the same arguments on both verbs and one new actor-owned
+collection row in the bundled handler. A declared companion marker must share
+its key and checked reference. A bundled verb is available only through this
+endpoint. The host resolves the declared mapping after scope admission, and the
+canonical verb, file fingerprints and retry ID identify the original outcome.
+
+FabriChat declares its existing send and reply mappings in the startup catalog.
+Its earlier receipts, membership flow, and file table carry forward. Local
+generic attachments remain restricted to public collections and the existing
+local policy boundary.
 
 ## Primitive columns for new authored installations
 

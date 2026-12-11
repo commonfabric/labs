@@ -143,14 +143,6 @@ cf-button.vote.red[aria-pressed="true"]::part(button) {
   color: #842a18;
   border-color: #af5a47;
 }
-@media (max-width: 440px) {
-  .option {
-    grid-template-columns: 2.25rem minmax(0, 1fr);
-  }
-  .votes {
-    grid-column: 2;
-  }
-}
 button.vote.yellow[aria-pressed="true"],
 cf-button.vote.yellow[aria-pressed="true"]::part(button) {
   background: #f6edbf;

@@ -62,7 +62,9 @@ if (source === "--array-kernel" && option && value === undefined) {
     template,
     debugSites,
     publicReferenceLookup,
+    publicRecordLookup,
     publicTextIndex,
+    mixedIssuerStorage,
   } = checked(
     compilePattern(option, fieldLock, false, debug),
   );
@@ -89,7 +91,7 @@ if (source === "--array-kernel" && option && value === undefined) {
       fieldLock,
       source: authoringSource,
       ...(title || template || debugSection || publicReferenceLookup ||
-          publicTextIndex
+          publicRecordLookup || publicTextIndex || mixedIssuerStorage
         ? {
           display: {
             title,
@@ -98,7 +100,9 @@ if (source === "--array-kernel" && option && value === undefined) {
             sourceModules,
             debug: debugSection,
             publicReferenceLookup,
+            publicRecordLookup,
             publicTextIndex,
+            mixedIssuerStorage,
           },
         }
         : {}),

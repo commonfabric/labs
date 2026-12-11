@@ -1,14 +1,13 @@
 //! Partition attachments tied to a verified authored row.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{
-    Change, Program, Store, instance_scope, open_space,
-    upgrade::{FABRICHAT_V6, FABRICHAT_V8},
-};
+use super::{Change, Program, Store, instance_scope, open_space};
 use crate::{Failure, InstanceId, Result, session_role::Session};
 
 pub(crate) const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -62,9 +61,49 @@ pub(super) struct Projection {
     relation: String,
     source: String,
     output: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    compose: BTreeMap<String, Composer>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Composer {
+    pub(super) verb: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker: Option<Marker>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Marker {
+    relation: String,
+    source_field: String,
+    marker_field: String,
+}
+
+fn invalid_composer() -> Failure {
+    Failure::new(409, "Invalid checked attachment composer")
 }
 
 impl Projection {
+    pub(super) fn relation(&self) -> &str {
+        &self.relation
+    }
+
+    pub(super) fn can_adopt_composer(&self, next: &Self) -> bool {
+        self.compose.is_empty()
+            && !next.compose.is_empty()
+            && self.relation == next.relation
+            && self.source == next.source
+            && self.output == next.output
+    }
+
+    pub(super) fn keeps_composers(&self, next: &Self) -> bool {
+        self.compose
+            .iter()
+            .all(|(alias, composer)| next.compose.get(alias) == Some(composer))
+    }
+
     pub(super) fn has_same_relation(&self, other: &Self) -> bool {
         self.relation == other.relation
     }
@@ -102,6 +141,86 @@ impl Projection {
                 "An attachment projection needs a checked public issuer collection and projected row keys",
             ));
         }
+        let mut verbs = BTreeSet::new();
+        if self.compose.len() > 8
+            || !self.compose.is_empty()
+                && (self.output == "composeFiles" || view.get("composeFiles").is_some())
+        {
+            return Err(invalid_composer());
+        }
+        for (alias, composer) in &self.compose {
+            if !verbs.insert(&composer.verb) || self.compose.contains_key(&composer.verb) {
+                return Err(invalid_composer());
+            }
+            composer.verify(program, &self.relation, alias)?;
+        }
+        Ok(())
+    }
+}
+
+impl Composer {
+    fn verify(&self, program: &Program, relation: &str, alias: &str) -> Result<()> {
+        let events = &program.plan["events"];
+        let Some(steps) = events[&self.verb].as_array() else {
+            return Err(invalid_composer());
+        };
+        let public = &program.display["verbs"][alias]["args"];
+        if program.observation.is_some()
+            || program.embedding.is_some()
+            || !events[alias].is_array()
+            || !public.is_object()
+            || public != &program.display["verbs"][&self.verb]["args"]
+            || program.child_bindings.contains_key(alias)
+            || program.child_bindings.contains_key(&self.verb)
+            || program
+                .dialogs
+                .values()
+                .any(|binding| binding.clear == self.verb || binding.clear == alias)
+        {
+            return Err(invalid_composer());
+        }
+        let key = json!({"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]});
+        let mut primary: Option<&Value> = None;
+        let mut marker: Option<&Value> = None;
+        for step in steps {
+            if step["op"] == "require" {
+                continue;
+            }
+            if step["op"] != "put" || step["key"] != key {
+                return Err(invalid_composer());
+            }
+            if step["table"] == relation && step.get("when").is_none() && primary.is_none() {
+                primary = Some(step);
+            } else if self
+                .marker
+                .as_ref()
+                .is_some_and(|spec| step["table"] == spec.relation)
+                && step["table"] != relation
+                && marker.is_none()
+            {
+                marker = Some(step);
+            } else {
+                return Err(invalid_composer());
+            }
+        }
+        let primary = primary.ok_or_else(invalid_composer)?;
+        match (&self.marker, marker) {
+            (None, None) => {}
+            (Some(spec), Some(marker)) => {
+                let schema = &program.plan["tables"][&spec.relation];
+                let source = &program.plan["tables"][relation];
+                if schema["read"] != "all"
+                    || schema["write"] != "issuer"
+                    || schema["fields"][&spec.marker_field] != "string"
+                    || source["fields"][&spec.source_field] != "string"
+                    || marker["fields"][&spec.marker_field].is_null()
+                    || marker["fields"][&spec.marker_field] != primary["fields"][&spec.source_field]
+                {
+                    return Err(invalid_composer());
+                }
+            }
+            _ => return Err(invalid_composer()),
+        }
         Ok(())
     }
 }
@@ -117,21 +236,26 @@ pub(super) fn bind(db: &Connection, workload: &str, program: &Program) -> Result
             |row| row.get(0),
         )
         .optional()?;
-    let next = program
-        .attachment_view
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
-    if held.is_some() && held != next {
-        return Err(Failure::new(
-            409,
-            "The attachment projection differs from the verified plan binding",
-        ));
-    }
-    if let Some(next) = next.filter(|_| held.is_none()) {
+    let next = program.attachment_view.as_deref();
+    if let Some(held) = held {
+        let frozen: Projection = serde_json::from_str(&held)?;
+        if let Some(next) =
+            next.filter(|next| program.legacy_attachment_store && frozen.can_adopt_composer(next))
+        {
+            db.execute(
+                "UPDATE crr_attachment_views SET descriptor=?3 WHERE workload=?1 AND plan_digest=?2",
+                params![workload, program.digest, serde_json::to_string(next)?],
+            )?;
+        } else if Some(&frozen) != next {
+            return Err(Failure::new(
+                409,
+                "The attachment projection differs from the verified plan binding",
+            ));
+        }
+    } else if let Some(next) = next {
         db.execute(
             "INSERT INTO crr_attachment_views VALUES(?1,?2,?3)",
-            params![workload, program.digest, next],
+            params![workload, program.digest, serde_json::to_string(next)?],
         )?;
     }
     Ok(())
@@ -147,18 +271,38 @@ fn projection<'a>(tx: &Transaction<'_>, program: &'a Program) -> Result<Option<&
     Ok(Some(projection))
 }
 
-pub(super) fn composing_supported(name: &str, program: &Program) -> bool {
-    name == "fabrichat"
-        && program.attachment_view.is_some()
-        && matches!(program.digest.as_str(), FABRICHAT_V6 | FABRICHAT_V8)
+pub(super) fn composing_supported(tx: &Transaction<'_>, program: &Program) -> Result<bool> {
+    Ok(projection(tx, program)?.is_some_and(|target| !target.compose.is_empty()))
 }
 
-pub(crate) fn composed_action(name: &str) -> Option<&'static str> {
-    match name {
-        "send" => Some("sendAttached"),
-        "reply" => Some("replyAttached"),
-        "postReply" => Some("postReplyAttached"),
-        _ => None,
+pub(super) fn admit<'a>(
+    tx: &Transaction<'_>,
+    program: &'a Program,
+    action: &str,
+    bundled: bool,
+) -> Result<Option<(&'a Projection, &'a Composer)>> {
+    let unavailable = || Failure::new(422, "Message attachment bundle unavailable");
+    let Some(target) = program.attachment_view.as_deref() else {
+        return if bundled {
+            Err(unavailable())
+        } else {
+            Ok(None)
+        };
+    };
+    if bundled {
+        let composer = target.compose.get(action).ok_or_else(unavailable)?;
+        if projection(tx, program)?.is_none() {
+            return Err(unavailable());
+        }
+        Ok(Some((target, composer)))
+    } else if target
+        .compose
+        .values()
+        .any(|composer| composer.verb == action)
+    {
+        Err(unavailable())
+    } else {
+        Ok(None)
     }
 }
 
@@ -201,63 +345,86 @@ impl Bundle {
         )
     }
 
-    // All user-facing refusals happen before the engine writes its message.
-    pub(super) fn check_room(&self, tx: &Transaction<'_>, scope: &str) -> Result<()> {
+    pub(super) fn check_room(
+        &self,
+        tx: &Transaction<'_>,
+        workload: &str,
+        scope: &str,
+    ) -> Result<()> {
         check_capacity(
             tx,
+            workload,
             scope,
             self.files.len(),
             self.files.iter().map(|file| file.body.len()).sum(),
         )?;
-        let mut present =
-            tx.prepare_cached("SELECT 1 FROM row_chat_files WHERE scope=? AND id=?")?;
+        let mut present = tx.prepare_cached(
+            "SELECT 1 FROM crr_attachment_metadata WHERE workload=?1 AND scope=?2 AND id=?3",
+        )?;
         for file in &self.files {
-            if present.exists(params![scope, file.id.to_string()])? {
+            if present.exists(params![workload, scope, file.id.to_string()])? {
                 return Err(Failure::new(409, "Attachment ID is already used"));
             }
         }
         Ok(())
     }
 
+    pub(super) fn target_row<'a>(
+        &self,
+        tx: &Transaction<'_>,
+        target: &FileTarget<'_>,
+        composer: &Composer,
+        actor: &Session,
+        patches: &'a Value,
+    ) -> Result<&'a str> {
+        let invalid = || {
+            Failure::new(
+                500,
+                "Expected one newly authored row for this attachment bundle",
+            )
+        };
+        let emitted = patches.as_array().ok_or_else(invalid)?;
+        let mut owner = emitted
+            .iter()
+            .filter(|patch| patch["table"] == target.relation);
+        let row = owner.next().ok_or_else(invalid)?;
+        let id = row["key"].as_str().ok_or_else(invalid)?;
+        if owner.next().is_some() || row["row"]["issuer"] != actor.id {
+            return Err(invalid());
+        }
+        match emitted.len() {
+            1 => {}
+            2 => {
+                let spec = composer.marker.as_ref().ok_or_else(invalid)?;
+                let marker = emitted
+                    .iter()
+                    .find(|patch| patch["table"] == spec.relation)
+                    .ok_or_else(invalid)?;
+                if marker["key"] != id
+                    || marker["row"]["issuer"] != actor.id
+                    || marker["row"][&spec.marker_field] != row["row"][&spec.source_field]
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        if super::row_storage::seek(tx, target.workload, target.scope, target.relation, id)?
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(id)
+    }
+
     pub(super) fn insert(
         &self,
         tx: &Transaction<'_>,
-        scope: &str,
-        actor: &Session,
-        patches: &Value,
+        target: &FileTarget<'_>,
+        id: &str,
     ) -> Result<()> {
-        let message = patches
-            .as_array()
-            .and_then(|rows| {
-                let (row, marker) = match rows.as_slice() {
-                    [message] => (message, None),
-                    [message, marker] if message["table"] == "messages" => (message, Some(marker)),
-                    [marker, message] => (message, Some(marker)),
-                    _ => return None,
-                };
-                if row["table"] != "messages"
-                    || row["row"]["issuer"] != actor.id
-                    || marker.is_some_and(|mark| {
-                        mark["table"] != "mainReplies"
-                            || mark["key"] != row["key"]
-                            || mark["row"]["issuer"] != actor.id
-                            || mark["row"]["rootId"] != row["row"]["replyTo"]
-                    })
-                {
-                    return None;
-                }
-                row["key"].as_str()
-            })
-            .ok_or_else(|| Failure::new(500, "Expected one message for this attachment bundle"))?;
         for file in &self.files {
-            insert_file(
-                tx,
-                scope,
-                message,
-                &file.id.to_string(),
-                &file.name,
-                &file.body,
-            )?;
+            target.insert(tx, id, &file.id.to_string(), &file.name, &file.body)?;
         }
         Ok(())
     }
@@ -273,10 +440,16 @@ fn valid_file(name: &str, body: &[u8]) -> bool {
         && body.len() <= MAX_BYTES
 }
 
-fn check_capacity(tx: &Transaction<'_>, scope: &str, files: usize, bytes: usize) -> Result<()> {
+fn check_capacity(
+    tx: &Transaction<'_>,
+    workload: &str,
+    scope: &str,
+    files: usize,
+    bytes: usize,
+) -> Result<()> {
     let (count, used): (i64, i64) = tx.query_row(
-        "SELECT count(*),coalesce(sum(size),0) FROM row_chat_files WHERE scope=?",
-        [scope],
+        "SELECT count(*),coalesce(sum(size),0) FROM crr_attachment_metadata WHERE workload=?1 AND scope=?2",
+        params![workload, scope],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if count + files as i64 > ROOM_FILES || used + bytes as i64 > ROOM_BYTES {
@@ -288,7 +461,7 @@ fn check_capacity(tx: &Transaction<'_>, scope: &str, files: usize, bytes: usize)
     Ok(())
 }
 
-fn insert_file(
+fn insert_legacy_file(
     tx: &Transaction<'_>,
     scope: &str,
     message: &str,
@@ -310,6 +483,45 @@ fn insert_file(
         ],
     )?;
     Ok(())
+}
+
+pub(super) struct FileTarget<'a> {
+    pub(super) workload: &'a str,
+    pub(super) scope: &'a str,
+    pub(super) relation: &'a str,
+    pub(super) legacy: bool,
+}
+
+impl FileTarget<'_> {
+    fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        owner: &str,
+        id: &str,
+        name: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        if self.legacy {
+            return insert_legacy_file(tx, self.scope, owner, id, name, body);
+        }
+        tx.execute(
+            "INSERT INTO row_attachment_files
+               (workload,scope,relation,id,message_id,name,media_type,body,size)
+               VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                self.workload,
+                self.scope,
+                self.relation,
+                id,
+                owner,
+                name,
+                media_type(body),
+                body,
+                body.len() as i64
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -457,39 +669,14 @@ impl Store {
                 Err(Failure::new(409, "Attachment ID is already used"))
             };
         }
-        let (count, used): (i64, i64) = tx.query_row(
-            "SELECT count(*),coalesce(sum(size),0) FROM crr_attachment_metadata WHERE workload=?1 AND scope=?2",
-            params![workload, scope],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if count + 1 > ROOM_FILES || used + body.len() as i64 > ROOM_BYTES {
-            return Err(Failure::new(
-                413,
-                "This room has reached its attachment limit",
-            ));
-        }
-        // Keep existing composer and explicit upload on the same legacy
-        // storage while that composer is still provided by the old host.
-        if program.legacy_attachment_store {
-            insert_file(&tx, scope, &message, &id, &name, &body)?;
-        } else {
-            tx.execute(
-                "INSERT INTO row_attachment_files
-                   (workload,scope,relation,id,message_id,name,media_type,body,size)
-                   VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    workload,
-                    scope,
-                    relation,
-                    id,
-                    message,
-                    name,
-                    media_type(&body),
-                    body.as_ref(),
-                    body.len() as i64
-                ],
-            )?;
-        }
+        check_capacity(&tx, workload, scope, 1, body.len())?;
+        let target = FileTarget {
+            workload,
+            scope,
+            relation,
+            legacy: program.legacy_attachment_store,
+        };
+        target.insert(&tx, &message, &id, &name, &body)?;
         tx.execute(
             "UPDATE spaces SET revision=revision+1 WHERE workload=?1 AND scope=?2",
             params![workload, scope],

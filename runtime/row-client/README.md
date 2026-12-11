@@ -339,3 +339,18 @@ and disposes them on close. An authored form with
 `data-close-details-on-reset=""` closes its containing disclosure after a
 successful receipt resets the form. When the interaction leaves focus on the
 closed form, focus returns to its summary.
+
+Startup links supply title and renderer hints. The authorized first frame always
+supplies the checked descriptor. An authored template mounts directly. A
+descriptor with a null template mounts the generic projected rows and verb
+forms. A retained artifact below its catalog presentation floor requires an
+operator upgrade before the browser opens it.
+
+An exact executable digest and field-lock revision may be declared in the
+release catalog as eligible for same-document stale display for the active
+writer. The host checks the declaration against the verified program and its
+public relations. The browser keeps the authoritative view in memory during a
+disconnect and disables writes. Navigation, a refused read, or a change of actor
+clears it. Readers, private views, and room instances clear on disconnect.
+General FabriChat, Topics, Home and installed patterns also clear until a fresh
+authorized render.

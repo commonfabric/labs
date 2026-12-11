@@ -96,6 +96,14 @@ fn declared_successor_selects_one_verified_step_by_digest() {
     current
         .add_predecessor(&next, None, middle.clone())
         .unwrap();
+    let mut self_link = current.clone();
+    assert_eq!(
+        self_link
+            .add_predecessor(&digest, Some(digest.clone()), oldest.clone())
+            .unwrap_err()
+            .message,
+        "Register the retained intermediate plan first"
+    );
     let mut direct = current.clone();
     direct
         .add_predecessor(&digest, None, oldest.clone())
@@ -106,10 +114,12 @@ fn declared_successor_selects_one_verified_step_by_digest() {
         .unwrap();
     assert_eq!(current.packaged_upgrade(&digest).unwrap().plan, middle.plan);
     assert_eq!(current.packaged_upgrade(&next).unwrap().plan, current.plan);
-    assert!(
+    assert_eq!(
         current
-            .add_predecessor(&digest, Some(digest.clone()), oldest)
-            .is_err()
+            .add_predecessor(&digest, None, oldest)
+            .unwrap_err()
+            .message,
+        "Duplicate retained predecessor digest"
     );
 }
 

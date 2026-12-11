@@ -109,16 +109,18 @@ pub(super) fn adopt_legacy(db: &Connection, name: &str, program: &mut Program) -
             .boolean_undo
             .as_deref()
             .is_some_and(|declared| declared != &binding)
-            || predecessor && program.boolean_undo.is_none()
         {
             return Err(Failure::new(
                 409,
                 "Undo changes a previously installed binding",
             ));
         }
-        binding.verify(program)?;
-        program.boolean_undo = Some(Box::new(binding));
         program.legacy_undo = true;
+        if exact || program.boolean_undo.is_some() {
+            binding.verify(program)?;
+            program.inferred_boolean_undo = program.boolean_undo.is_none();
+            program.boolean_undo = Some(Box::new(binding));
+        }
     }
     Ok(())
 }
@@ -130,7 +132,13 @@ pub(super) enum Outcome {
 }
 
 pub(super) fn allowed(tx: &Transaction<'_>, program: &Program, workload: &str) -> Result<bool> {
-    if program.boolean_undo.is_none() || super::has_cfc_metadata(tx)? {
+    // A public successor can replay this actor's receipt after the inferred
+    // inverse expires. A new undo still needs a verified assignment.
+    if (program.boolean_undo.is_none() && !program.legacy_undo)
+        || program.private_space
+        || !program.compiled.all_rows_visible()
+        || super::has_cfc_metadata(tx)?
+    {
         return Ok(false);
     }
     Ok(tx.query_row(

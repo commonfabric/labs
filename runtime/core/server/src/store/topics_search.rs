@@ -251,16 +251,33 @@ pub(super) fn detail(
     key: &str,
     actor: &crate::session_role::Session,
 ) -> Result<Value> {
-    if !supported(program) || installed_revision(connection, program)?.is_none() {
+    if !supported(program) {
         return Err(Failure::new(404, "Unknown topic"));
     }
-    let source: Option<String> = connection.query_row(
-        "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
-        [key], |row|row.get(0),
-    ).optional()?;
-    let row: Value =
-        serde_json::from_str(&source.ok_or_else(|| Failure::new(404, "Unknown topic"))?)?;
-    let mut topic = projection(document(key, &row)?);
+    let (row, mut topic) = if let Some(lookup) = &program.public_record
+        && lookup.projects("topics", &["number", "title", "body"])
+    {
+        let saved = lookup
+            .read(connection, "topics", program, key)
+            .map_err(|error| {
+                if error.status.as_u16() == 404 {
+                    Failure::new(404, "Unknown topic")
+                } else {
+                    error
+                }
+            })?;
+        (Value::Object(saved.source), Value::Object(saved.projection))
+    } else {
+        // Retained artifacts already supported this detail route.
+        if installed_revision(connection, program)?.is_none() {
+            return Err(Failure::new(404, "Unknown topic"));
+        }
+        let row = super::row_storage::seek(connection, "topics", "", "topics", key)?
+            .map(Value::Object)
+            .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
+        let topic = projection(document(key, &row)?);
+        (row, topic)
+    };
     let archived: Option<String> = connection
         .prepare_cached("SELECT detail FROM public_topic_archive WHERE row_key=?1")?
         .query_row([key], |r| r.get(0))

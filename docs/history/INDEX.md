@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Declaring ballots, attachment submission and offline display](development/2026-12-10-compiled-row-ballot-storage-and-composer.md) — 2026-12-10, a populated storage cutover, atomic submission and removal of the browser fallback.
+
 - [Reading a thread and forking a workload](development/2026-12-10-compiled-row-thread-reads-and-forks.md) — 2026-12-10, scoped companion rows, typed reaction storage, catalog navigation and public workload forks.
 
 - [Declaring poll presentation, references and undo](development/2026-12-10-compiled-row-presentation-and-inverses.md) — 2026-12-10, static presentation assets, indexed public references, conditional inversion and authoring fixture coverage.

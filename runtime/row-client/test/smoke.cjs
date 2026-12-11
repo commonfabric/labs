@@ -1264,6 +1264,14 @@ async function verifyOfflineRoleChange(browser) {
       (requestUrl) => requestUrl.pathname.endsWith("/api/subscribe"),
       (route) => route.fulfill({ status: 404, body: "Not found" }),
     );
+    const beforeLegacy = viewRequests.get(c).length;
+    await c.reload();
+    await c.locator('#connection[data-transport="legacy"]').waitFor();
+    await c.getByRole("link", { name: /Window fixture 52/ }).waitFor();
+    assert.ok(viewRequests.get(c).length > beforeLegacy);
+    console.log(
+      "Hosts without scoped subscriptions still load via the legacy feed",
+    );
     await c.route(
       (requestUrl) => requestUrl.pathname.endsWith("/api/first"),
       (route) =>
@@ -1272,13 +1280,11 @@ async function verifyOfflineRoleChange(browser) {
           json: { ok: false, error: { message: "Unknown asset" } },
         }),
     );
-    const beforeLegacy = viewRequests.get(c).length;
     await c.reload();
-    await c.locator('#connection[data-transport="legacy"]').waitFor();
-    await c.getByRole("link", { name: /Window fixture 52/ }).waitFor();
-    assert.ok(viewRequests.get(c).length > beforeLegacy);
+    await c.getByRole("status").filter({ hasText: "Unknown asset" }).waitFor();
+    assert.equal(await c.locator("#content[data-view-source]").count(), 0);
     console.log(
-      "Hosts without scoped subscriptions still load via the legacy feed",
+      "A host without a checked first response cannot mount a screen",
     );
     assert.deepEqual(failures, []);
     await verifySharedProfileBootstrap(browser);

@@ -17,7 +17,6 @@ use crate::{
     App, Event, Failure, InstanceId, Result, authenticated, cookie, session_response,
     store::chat_files::{
         Bundle, MAX_BYTES, MAX_COMPOSER_BYTES, MAX_COMPOSER_FILES, SelectedFile, Upload,
-        composed_action,
     },
 };
 
@@ -82,17 +81,15 @@ pub(crate) async fn compose(State(app): State<App>, request: Request) -> Result<
         return Err(invalid());
     }
     let mut offset = 4 + size;
-    let ComposeHeader { mut event, files } =
+    let ComposeHeader { event, files } =
         serde_json::from_slice(body.get(4..offset).ok_or_else(invalid)?).map_err(|_| invalid())?;
-    if event.workload != "fabrichat"
-        || !event.args.is_object()
+    if !event.args.is_object()
         || files.is_empty()
         || files.len() > MAX_COMPOSER_FILES
         || body.len() - offset > MAX_COMPOSER_BYTES
     {
         return Err(invalid());
     }
-    event.action = composed_action(&event.action).ok_or_else(invalid)?.into();
     let mut ids = BTreeSet::new();
     let mut selected = Vec::with_capacity(files.len());
     for file in files {

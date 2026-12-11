@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "specimen-notebook",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "9ca1a2fc96450057d6c46f1317d3cd54a30c3ce6b1d5dbd0cfa5262ae904ff5b",
@@ -56,6 +56,21 @@
       "path": [
         "write",
         "record",
+        "specimens"
+      ]
+    },
+    {
+      "id": "8c327b14853d856e4e43214c708864950fd806330dbc949f27b18245590a9291",
+      "path": [
+        "verb",
+        "recordPhotographed"
+      ]
+    },
+    {
+      "id": "58b7642373695fd7695f7e5bba73dccc507ab16aa1db32682753209e23a313c0",
+      "path": [
+        "write",
+        "recordPhotographed",
         "specimens"
       ]
     }
