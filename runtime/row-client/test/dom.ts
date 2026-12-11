@@ -1,4 +1,5 @@
 import type { DomElement, DomHost, DomNode } from "../src/mod.ts";
+import type { DomSelection } from "../src/render/dom.ts";
 
 interface Operations {
   elements: string[];
@@ -13,6 +14,9 @@ class TestNode implements DomNode {
   readonly childNodes: TestNode[] = [];
   parentNode: TestNode | null = null;
   moveBefore?: (node: DomNode, before: DomNode | null) => void;
+  connectedCallback?(): void;
+  disconnectedCallback?(): void;
+  connectedMoveCallback?(): void;
   #text: string;
 
   constructor(readonly dom: TestDocument, readonly kind: string, text = "") {
@@ -20,7 +24,7 @@ class TestNode implements DomNode {
     if (dom.atomicMoves) {
       this.moveBefore = (node, before) => {
         this.dom.operations.moves++;
-        this.#insert(node as TestNode, before as TestNode | null);
+        this.#insert(node as TestNode, before as TestNode | null, true);
       };
     }
   }
@@ -73,8 +77,15 @@ class TestNode implements DomNode {
     const child = node as TestNode;
     this.dom.operations.inserts++;
     if (child.kind === "fragment") {
+      const failAfter = this.dom.root?.contains(this)
+        ? this.dom.failPlacementAfter
+        : undefined;
+      if (failAfter !== undefined) this.dom.failPlacementAfter = undefined;
+      let placed = 0;
       for (const nested of [...child.childNodes]) {
+        if (placed === failAfter) throw new Error("Fragment placement failed");
         this.#insert(nested, before as TestNode | null);
+        placed++;
       }
     } else {
       if (child.parentNode && child.contains(this.dom.activeElement)) {
@@ -89,7 +100,9 @@ class TestNode implements DomNode {
     const child = node as TestNode;
     this.dom.operations.removes++;
     if (child.contains(this.dom.activeElement)) this.dom.activeElement = null;
+    const connected = this.dom.root?.contains(child);
     this.#detach(child);
+    if (connected) child.#notify("disconnectedCallback");
     return child;
   }
 
@@ -100,23 +113,59 @@ class TestNode implements DomNode {
     return false;
   }
 
+  /** Reports the standard position flags for nodes in the test tree. */
+  compareDocumentPosition(other: DomNode): number {
+    if (this === other) return 0;
+    if (this.contains(other)) return 4 | 16;
+    if (other.contains(this)) return 2 | 8;
+    const left = treePath(this);
+    const right = treePath(other);
+    if (left[0] !== right[0]) return 1;
+    let index = 1;
+    while (left[index] === right[index]) index++;
+    const siblings = Array.from(left[index - 1].childNodes);
+    return siblings.indexOf(left[index]) < siblings.indexOf(right[index])
+      ? 4
+      : 2;
+  }
+
   #detach(node: TestNode): void {
     const index = this.childNodes.indexOf(node);
     if (index < 0) throw new Error("Expected a child node");
-    this.dom.selection?.beforeRemove(node, this, index);
+    this.dom.selection?.range.beforeRemove(node, this, index);
     this.childNodes.splice(index, 1);
     node.parentNode = null;
   }
 
-  #insert(node: TestNode, before: TestNode | null): void {
+  #insert(node: TestNode, before: TestNode | null, atomic = false): void {
+    const connected = this.dom.root?.contains(node);
     if (node.parentNode) node.parentNode.#detach(node);
+    if (connected && !atomic) node.#notify("disconnectedCallback");
     const index = before
       ? this.childNodes.indexOf(before)
       : this.childNodes.length;
     if (index < 0) throw new Error("Expected a reference child");
-    this.dom.selection?.beforeInsert(this, index);
+    this.dom.selection?.range.beforeInsert(this, index);
     this.childNodes.splice(index, 0, node);
     node.parentNode = this;
+    if (this.dom.root?.contains(this)) {
+      node.#notify(atomic ? "connectedMoveCallback" : "connectedCallback");
+    }
+  }
+
+  #notify(
+    callback:
+      | "connectedCallback"
+      | "disconnectedCallback"
+      | "connectedMoveCallback",
+  ): void {
+    if (callback === "connectedMoveCallback" && !this.connectedMoveCallback) {
+      this.disconnectedCallback?.();
+      this.connectedCallback?.();
+    } else {
+      this[callback]?.();
+    }
+    for (const child of this.childNodes) child.#notify(callback);
   }
 }
 
@@ -125,6 +174,7 @@ class TestElement extends TestNode implements DomElement {
   readonly properties = new Map<string, string>();
   readonly listeners = new Map<string, Set<EventListener>>();
   readonly content?: TestNode | string;
+  readonly lifecycle: string[] = [];
   #value = "";
   checked = false;
   selectionStart = 0;
@@ -149,6 +199,14 @@ class TestElement extends TestNode implements DomElement {
       this.content = new TestNode(dom, "fragment");
     }
     if (localName === "cf-chat-message") this.content = "";
+    if (localName === "cf-test-state") {
+      this.connectedCallback = () => this.lifecycle.push("connected");
+      this.disconnectedCallback = () => {
+        this.lifecycle.push("disconnected");
+        this.value = "";
+      };
+      this.connectedMoveCallback = () => this.lifecycle.push("moved");
+    }
   }
 
   get value(): string {
@@ -249,21 +307,31 @@ class TestRange {
   setStart(node: DomNode, offset: number): void {
     this.startContainer = node;
     this.startOffset = offset;
+    if (follows(node, offset, this.endContainer, this.endOffset)) {
+      this.endContainer = node;
+      this.endOffset = offset;
+    }
   }
 
   setEnd(node: DomNode, offset: number): void {
     this.endContainer = node;
     this.endOffset = offset;
+    if (follows(this.startContainer, this.startOffset, node, offset)) {
+      this.startContainer = node;
+      this.startOffset = offset;
+    }
   }
 
   beforeRemove(node: DomNode, parent: DomNode, index: number): void {
     if (node.contains(this.startContainer)) {
-      this.setStart(parent, index);
+      this.startContainer = parent;
+      this.startOffset = index;
     } else if (this.startContainer === parent && this.startOffset > index) {
       this.startOffset--;
     }
     if (node.contains(this.endContainer)) {
-      this.setEnd(parent, index);
+      this.endContainer = parent;
+      this.endOffset = index;
     } else if (this.endContainer === parent && this.endOffset > index) {
       this.endOffset--;
     }
@@ -279,9 +347,96 @@ class TestRange {
   }
 }
 
+/** Orders boundary points by their path through the DOM tree. */
+function follows(start: DomNode, from: number, end: DomNode, to: number) {
+  function coordinates(node: DomNode, offset: number): number[] {
+    const path = treePath(node);
+    return [
+      ...path.slice(1).map((child, index) =>
+        Array.from(path[index].childNodes).indexOf(child) * 2 + 1
+      ),
+      offset * 2,
+    ];
+  }
+  const first = coordinates(start, from);
+  const last = coordinates(end, to);
+  const difference = first.findIndex((value, index) => value !== last[index]);
+  return difference >= 0 && first[difference] > last[difference];
+}
+
+/** The root and successive ancestors down to the node itself. */
+function treePath(node: DomNode): DomNode[] {
+  const path = [node];
+  for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+    path.push(parent);
+  }
+  return path.reverse();
+}
+
+/** A selection whose directional endpoints follow its live range. */
+class TestSelection implements DomSelection {
+  readonly rangeCount = 1;
+  readonly setBaseAndExtent?: DomSelection["setBaseAndExtent"];
+  readonly collapse?: DomSelection["collapse"];
+  readonly extend?: DomSelection["extend"];
+  #backwards: boolean;
+
+  constructor(
+    readonly range: TestRange,
+    backwards: boolean,
+    api: "setBaseAndExtent" | "extend" | "range",
+  ) {
+    this.#backwards = backwards;
+    if (api === "setBaseAndExtent") this.setBaseAndExtent = this.#set;
+    if (api === "extend") {
+      this.collapse = (node, offset = 0) => {
+        if (node) this.#set(node, offset, node, offset);
+      };
+      this.extend = (node, offset = 0) => {
+        this.#set(this.anchorNode, this.anchorOffset, node, offset);
+      };
+    }
+  }
+
+  get anchorNode(): DomNode {
+    return this.#backwards
+      ? this.range.endContainer
+      : this.range.startContainer;
+  }
+
+  get anchorOffset(): number {
+    return this.#backwards ? this.range.endOffset : this.range.startOffset;
+  }
+
+  get focusNode(): DomNode {
+    return this.#backwards
+      ? this.range.startContainer
+      : this.range.endContainer;
+  }
+
+  get focusOffset(): number {
+    return this.#backwards ? this.range.startOffset : this.range.endOffset;
+  }
+
+  getRangeAt(): TestRange {
+    return this.range;
+  }
+
+  #set(anchor: DomNode, from: number, focus: DomNode, to: number): void {
+    this.#backwards = follows(anchor, from, focus, to);
+    const [start, startOffset, end, endOffset] = this.#backwards
+      ? [focus, to, anchor, from] as const
+      : [anchor, from, focus, to] as const;
+    this.range.setStart(start, startOffset);
+    this.range.setEnd(end, endOffset);
+  }
+}
+
 class TestDocument implements DomHost {
   activeElement: TestElement | null = null;
-  selection?: TestRange;
+  root?: TestElement;
+  selection?: TestSelection;
+  failPlacementAfter?: number;
   operations: Operations = {
     elements: [],
     clones: 0,
@@ -296,13 +451,23 @@ class TestDocument implements DomHost {
     readonly templateContent: boolean,
   ) {}
 
-  select(start: DomNode, from: number, end: DomNode, to: number): TestRange {
-    return this.selection = new TestRange(start, from, end, to);
+  select(
+    start: DomNode,
+    from: number,
+    end: DomNode,
+    to: number,
+    { backwards = false, api = "setBaseAndExtent" }: {
+      backwards?: boolean;
+      api?: "setBaseAndExtent" | "extend" | "range";
+    } = {},
+  ): TestRange {
+    const range = new TestRange(start, from, end, to);
+    this.selection = new TestSelection(range, backwards, api);
+    return range;
   }
 
   getSelection() {
-    const range = this.selection;
-    return range ? { rangeCount: 1, getRangeAt: () => range } : null;
+    return this.selection ?? null;
   }
 
   reset(): void {
@@ -337,5 +502,6 @@ class TestDocument implements DomHost {
 /** Creates an isolated test DOM with externally visible operation counts. */
 export function testDom(atomicMoves = true, templateContent = true) {
   const document = new TestDocument(atomicMoves, templateContent);
-  return { document, root: document.createElement("main") };
+  const root = document.root = document.createElement("main");
+  return { document, root };
 }

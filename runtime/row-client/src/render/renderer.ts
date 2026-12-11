@@ -32,6 +32,8 @@ const EDITING_EVENTS = new Set([
   "beforeinput",
   "cf-change",
   "cf-input",
+  "cf-keydown",
+  "cf-keypress",
   "cf-submit",
   "change",
   "input",
@@ -258,7 +260,7 @@ export class Renderer {
       case "ListMove":
       case "ListRemove":
       case "Rekey":
-        return this.#changeList(change);
+        return this.#changeList(change, report);
     }
   }
 
@@ -484,7 +486,7 @@ export class Renderer {
   }
 
   /** Unlinks an instance and releases its listeners, bindings, and children. */
-  #unmount(mounted: Mounted): void {
+  #unmount(mounted: Mounted, rollbackNodes?: readonly DomNode[]): void {
     if (typeof mounted.instance === "number") {
       this.#instances.delete(mounted.instance);
     }
@@ -498,12 +500,17 @@ export class Renderer {
     for (const writers of mounted.holes.values()) {
       for (const writer of writers) this.#deferredWrites.delete(writer);
     }
-    for (const child of mounted.children) this.#unmount(child);
-    for (const node of range(mounted)) {
+    for (const child of mounted.children) this.#unmount(child, rollbackNodes);
+    // A failed placement can leave sibling ranges split between two parents.
+    const first = rollbackNodes?.indexOf(mounted.first) ?? -1;
+    const nodes = rollbackNodes && first >= 0
+      ? rollbackNodes.slice(first, rollbackNodes.indexOf(mounted.last) + 1)
+      : range(mounted);
+    for (const node of nodes) {
       if (this.#composing && node.contains(this.#composing)) {
         this.#composing = null;
       }
-      node.parentNode!.removeChild(node);
+      node.parentNode?.removeChild(node);
     }
   }
 
@@ -590,6 +597,7 @@ export class Renderer {
       Change,
       { kind: "ListInsert" | "ListMove" | "ListRemove" | "Rekey" }
     >,
+    report: Report,
   ): Fault | undefined {
     const list = this.#list(change.list);
     if (!list) return "unknown-target";
@@ -621,9 +629,21 @@ export class Renderer {
       if (item.list !== list || item.item || list.items.has(change.key)) {
         return "invalid-change";
       }
+      const fragment = item.first.parentNode!;
+      const nodes = Array.from(fragment.childNodes);
+      try {
+        before.parentNode!.insertBefore(fragment, before);
+      } catch {
+        this.#unmount(item, nodes);
+        report({
+          kind: "invalid-template",
+          templateKey: item.templateKey,
+          message: "Could not insert list item",
+        });
+        return;
+      }
       list.items.set(change.key, item);
       item.item = { key: change.key };
-      before.parentNode!.insertBefore(item.first.parentNode!, before);
       return;
     }
     const item = list.items.get(change.key);
@@ -638,6 +658,8 @@ export class Renderer {
     const parent = before.parentNode!;
     const root = this.#root.getRootNode?.();
     let nodes = range(item);
+    // Lifecycle-sensitive custom elements opt into state-preserving moves
+    // with `connectedMoveCallback`. See the package README.
     if (!parent.moveBefore) {
       // Rotate the siblings around an edited item to keep it connected.
       const active = root?.activeElement ?? this.#document.activeElement;
@@ -756,23 +778,46 @@ function preserveSelection(
       const end = restoreEnd ? endContainer : range.endContainer;
       const to = restoreEnd ? endOffset : range.endOffset;
       try {
+        const anchor = backwards ? end : start;
+        const anchorOffset = backwards ? to : from;
+        const focus = backwards ? start : end;
+        const focusOffset = backwards ? from : to;
+        const single = selection.rangeCount === 1;
+        const matches = () =>
+          selection.anchorNode === anchor &&
+          selection.anchorOffset === anchorOffset &&
+          selection.focusNode === focus &&
+          selection.focusOffset === focusOffset;
+        if (single && selection.setBaseAndExtent) {
+          if (!matches()) {
+            selection.setBaseAndExtent(
+              anchor,
+              anchorOffset,
+              focus,
+              focusOffset,
+            );
+          }
+          return;
+        }
+
         if (
           start !== range.startContainer || from !== range.startOffset ||
           end !== range.endContainer || to !== range.endOffset
         ) {
-          range.setStart(start, from);
-          range.setEnd(end, to);
+          // `Range` setters collapse the range if the boundaries cross.
+          if (pointFollows(start, from, end, to)) {
+            range.setStart(end, to);
+            range.setEnd(start, from);
+          } else {
+            range.setStart(start, from);
+            range.setEnd(end, to);
+          }
         }
-        // Relocation can collapse a backwards selection and lose its direction.
         if (
-          selection.rangeCount === 1 &&
-          (backwards || start !== range.startContainer ||
-            from !== range.startOffset) &&
-          (selection.anchorNode !== (backwards ? end : start) ||
-            selection.anchorOffset !== (backwards ? to : from))
+          single && selection.collapse && selection.extend && !matches()
         ) {
-          if (backwards) selection.setBaseAndExtent?.(end, to, start, from);
-          else selection.setBaseAndExtent?.(start, from, end, to);
+          selection.collapse(anchor, anchorOffset);
+          selection.extend(focus, focusOffset);
         }
       } catch {
         // A component's lifecycle callback can also replace the selected text.
@@ -782,6 +827,27 @@ function preserveSelection(
   return () => {
     for (const restore of restorers) restore();
   };
+}
+
+/** Compares live boundary points, including offsets into ancestor containers. */
+function pointFollows(
+  node: DomNode,
+  offset: number,
+  other: DomNode,
+  otherOffset: number,
+): boolean {
+  if (node === other) return offset > otherOffset;
+  if (node.contains(other)) {
+    let child = other;
+    while (child.parentNode !== node) child = child.parentNode!;
+    return Array.from(node.childNodes).indexOf(child) < offset;
+  }
+  if (other.contains(node)) {
+    return !pointFollows(other, otherOffset, node, offset);
+  }
+  const DOCUMENT_POSITION_PRECEDING = 2;
+  return (node.compareDocumentPosition(other) & DOCUMENT_POSITION_PRECEDING) !==
+    0;
 }
 
 /** Runs each teardown even if another host callback throws. */

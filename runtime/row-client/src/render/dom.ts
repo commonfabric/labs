@@ -1,8 +1,12 @@
 /** The live selection and range operations used when moving DOM nodes. */
 export interface DomSelection {
-  /** Anchor node and offset, which identify a backwards selection. */
+  /** Node and offset at which the selection begins. */
   readonly anchorNode?: DomNode | null;
   readonly anchorOffset?: number;
+
+  /** Node and offset at which the selection ends. */
+  readonly focusNode?: DomNode | null;
+  readonly focusOffset?: number;
 
   /** Number of live ranges in the selection. */
   readonly rangeCount: number;
@@ -17,6 +21,12 @@ export interface DomSelection {
     focusNode: DomNode,
     focusOffset: number,
   ): void;
+
+  /** Collapses the selection to a single point. */
+  collapse?(node: DomNode | null, offset?: number): void;
+
+  /** Moves the focus to a point while retaining the anchor. */
+  extend?(node: DomNode, offset?: number): void;
 }
 
 /** The boundary points of a live DOM range. */
@@ -53,6 +63,10 @@ export interface DomNode {
   insertBefore(node: DomNode, before: DomNode | null): DomNode;
   removeChild(node: DomNode): DomNode;
   contains(node: DomNode | null): boolean;
+
+  /** The standard flags describing the other node's position in the tree. */
+  compareDocumentPosition(other: DomNode): number;
+
   getRootNode?(): DomNode;
   getSelection?(): DomSelection | null;
   moveBefore?(node: DomNode, before: DomNode | null): void;

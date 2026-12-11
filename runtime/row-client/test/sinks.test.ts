@@ -84,6 +84,36 @@ describe("sinks", () => {
       expect(root.childNodes).toEqual([]);
     });
 
+    for (const tag of ["select", "textarea", "fieldset", "output", "div"]) {
+      it(`rejects a form association in a <${tag}> template`, () => {
+        const { root, renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template(
+            element(tag, [], [["form", { kind: "Constant", value: 0 }]]),
+          ),
+          new Map([[0, "ext"]]),
+        );
+        renderer.registerTemplate(
+          key(2),
+          template(
+            element(tag, [], [["form", { kind: "Hole", hole: 0 }]]),
+            [{ kind: "Attribute" }],
+          ),
+        );
+
+        expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual(
+          [0, 1].map((changeIndex) => ({
+            kind: "invalid-template",
+            changeIndex,
+            templateKey: key(changeIndex + 1),
+            message: "Template cannot set a native form submission destination",
+          })),
+        );
+        expect(root.childNodes).toEqual([]);
+      });
+    }
+
     it("cancels native form submission when the template has no submit binding", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(key(1), template(element("form")));

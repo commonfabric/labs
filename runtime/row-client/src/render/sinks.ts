@@ -231,9 +231,8 @@ function textOrAttributeWriter(
 
 /** Identifies attributes that redirect submission to a URL or another form. */
 export function isFormDestination(tag: string, name: string): boolean {
-  return (tag === "form" && name === "action") ||
-    ((tag === "input" || tag === "button") &&
-      (name === "formaction" || name === "form"));
+  return name === "form" || (tag === "form" && name === "action") ||
+    ((tag === "input" || tag === "button") && name === "formaction");
 }
 
 /** Writes a checked HTML attribute and clears it when a value is refused. */

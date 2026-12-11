@@ -5,10 +5,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 import type {
   Change,
   DomContainer,
+  DomElement,
   DomHost,
   InstanceRef,
   ListRef,
   RenderEvent,
+  TemplateNode,
 } from "../src/mod.ts";
 import {
   binding,
@@ -152,7 +154,10 @@ describe("Renderer", () => {
         it(`keeps a live selection and nested component state in a ${shape} with ${method} moves`, () => {
           const { document, root, renderer } = fixture(undefined, atomic);
           const children = [
-            element("cf-test-state", [{ kind: "Text", value: "first" }]),
+            element("cf-test-passive-state", [{
+              kind: "Text",
+              value: "first",
+            }]),
             element("span", [{ kind: "Text", value: "second" }]),
           ];
           renderer.registerTemplate(key(1), template(listNode));
@@ -173,7 +178,7 @@ describe("Renderer", () => {
             ...insert(list, 3, "b"),
           ])).toEqual([]);
           const [first, second] = root.elements("div");
-          const [state] = first.elements("cf-test-state");
+          const [state] = first.elements("cf-test-passive-state");
           const label = fragmented
             ? root.elements("span")[0]
             : first.elements("span")[0];
@@ -187,7 +192,7 @@ describe("Renderer", () => {
             .toEqual([]);
           expect(root.elements("div")[0]).toBe(second);
           expect(root.elements("div")[1]).toBe(first);
-          expect(first.elements("cf-test-state")[0]).toBe(state);
+          expect(first.elements("cf-test-passive-state")[0]).toBe(state);
           expect(state.value).toBe("local state");
           expect(selected.startContainer).toBe(start);
           expect(selected.endContainer).toBe(end);
@@ -328,6 +333,192 @@ describe("Renderer", () => {
         expect(renderer.apply([setHole(4, 0, "removed")])).toEqual([
           { kind: "unknown-target", changeIndex: 0 },
         ]);
+      });
+    }
+
+    for (const fragmented of [false, true]) {
+      const shape = fragmented ? "fragment" : "single element";
+      for (const api of ["setBaseAndExtent", "extend", "range"] as const) {
+        const behavior = api === "range"
+          ? "restores the range of a backwards selection"
+          : "keeps the anchor and focus of a backwards selection";
+        it(`${behavior} across reordered ${shape} items with ${api}`, () => {
+          const { document, root, renderer } = fixture(
+            undefined,
+            api === "setBaseAndExtent",
+          );
+          const label = element("span", [{ kind: "Text", value: "label" }]);
+          renderer.registerTemplate(key(1), template(listNode));
+          renderer.registerTemplate(
+            key(2),
+            template(
+              fragmented
+                ? { kind: "Fragment", children: [label, element("b")] }
+                : label,
+            ),
+          );
+          expect(renderer.apply([
+            mount(1, 1),
+            ...insert(list, 2, "a"),
+            ...insert(list, 3, "b"),
+          ])).toEqual([]);
+          const [first, second] = root.elements("span");
+          const [focus] = first.childNodes;
+          const [anchor] = second.childNodes;
+          document.select(focus, 1, anchor, 3, {
+            backwards: true,
+            api,
+          });
+
+          expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
+            .toEqual([]);
+
+          expect(root.elements("span")[0]).toBe(second);
+          expect(root.elements("span")[1]).toBe(first);
+          const selection = document.getSelection()!;
+          if (api !== "range") {
+            expect(selection.anchorNode).toBe(anchor);
+            expect(selection.anchorOffset).toBe(3);
+            expect(selection.focusNode).toBe(focus);
+            expect(selection.focusOffset).toBe(1);
+          }
+          const selected = selection.getRangeAt();
+          expect(selected.startContainer).toBe(anchor);
+          expect(selected.endContainer).toBe(focus);
+          expect([selected.startOffset, selected.endOffset]).toEqual([3, 1]);
+        });
+      }
+
+      for (const atomic of [true, false]) {
+        const behavior = atomic
+          ? "runs only the move callback on the relocated component"
+          : "keeps the focused sibling connected as another item moves past it";
+        it(`${behavior} in a ${shape} item`, () => {
+          const { document, root, renderer } = fixture(undefined, atomic);
+          const component = element("cf-test-state", [element("input")]);
+          renderer.registerTemplate(key(1), template(listNode));
+          renderer.registerTemplate(
+            key(2),
+            template(
+              fragmented
+                ? { kind: "Fragment", children: [component, element("b")] }
+                : element("div", [component]),
+            ),
+          );
+          expect(renderer.apply([
+            mount(1, 1),
+            ...insert(list, 2, "a"),
+            ...insert(list, 3, "b"),
+          ])).toEqual([]);
+          const items = () =>
+            fragmented
+              ? root.elements("cf-test-state")
+              : root.elements("div").flatMap((item) =>
+                item.elements("cf-test-state")
+              );
+          const [first, second] = items();
+          const stateful = atomic ? first : second;
+          const [input] = stateful.elements("input");
+          input.focus();
+          stateful.value = "local state";
+          expect(stateful.lifecycle).toEqual(["connected"]);
+
+          expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
+            .toEqual([]);
+
+          expect(items()[0]).toBe(second);
+          expect(items()[1]).toBe(first);
+          expect(document.activeElement).toBe(input);
+          expect(stateful.value).toBe("local state");
+          expect(stateful.lifecycle).toEqual(
+            atomic ? ["connected", "moved"] : ["connected"],
+          );
+          if (!atomic) {
+            expect(first.lifecycle).toEqual([
+              "connected",
+              "disconnected",
+              "connected",
+            ]);
+          }
+        });
+      }
+    }
+
+    for (const placed of [0, 3]) {
+      it(`disposes a failed list insertion after placing ${placed} fragment nodes and continues the batch`, () => {
+        const subscriptions = new Set<DomElement>();
+        const { document, root, renderer } = fixture({
+          components: {
+            bindProperty: (element) => {
+              subscriptions.add(element);
+              return {
+                write() {},
+                dispose: () => subscriptions.delete(element),
+              };
+            },
+          },
+        });
+        const component: TemplateNode = {
+          kind: "Component",
+          component: "cf-subscription",
+          children: [],
+          events: new Map([["click", binding()]]),
+          properties: new Map([["label", { kind: "Hole", hole: 0 }]]),
+        };
+        const label = element("span", [{ kind: "Hole", hole: 0 }]);
+        renderer.registerTemplate(key(1), template(listNode));
+        renderer.registerTemplate(
+          key(2),
+          template({ kind: "Fragment", children: [component, listNode] }, [
+            { kind: "ComponentProperty", property: "label" },
+          ]),
+        );
+        renderer.registerTemplate(
+          key(3),
+          template(component, [
+            { kind: "ComponentProperty", property: "label" },
+          ]),
+        );
+        renderer.registerTemplate(key(4), template(label, [{ kind: "Text" }]));
+        expect(renderer.apply([
+          mount(1, 1),
+          ...insert(list, 2, "existing", undefined, 4),
+          mount(3, 2, { kind: "list-item", list }),
+          ...insert({ instance: 3, list: 0 }, 4, "nested", undefined, 3),
+        ])).toEqual([]);
+        expect(subscriptions.size).toBe(2);
+        const existing = [...root.childNodes];
+        document.failPlacementAfter = placed;
+
+        expect(renderer.apply([
+          { kind: "ListInsert", list, key: "new", item: 3, before: "existing" },
+          { kind: "ListRemove", list, key: "new" },
+          setHole(3, 0, "discarded parent"),
+          setHole(4, 0, "discarded child"),
+          setHole(2, 0, "batch continued"),
+        ])).toEqual([
+          {
+            kind: "invalid-template",
+            changeIndex: 0,
+            templateKey: key(2),
+            message: "Could not insert list item",
+          },
+          { kind: "unknown-target", changeIndex: 1 },
+          { kind: "unknown-target", changeIndex: 2 },
+          { kind: "unknown-target", changeIndex: 3 },
+        ]);
+        expect([...subscriptions]).toEqual([]);
+        expect(root.childNodes.length).toBe(existing.length);
+        existing.forEach((node, index) =>
+          expect(root.childNodes[index]).toBe(node)
+        );
+        expect(root.textContent).toBe("batch continued");
+
+        expect(renderer.apply([
+          ...insert(list, 3, "new", "existing", 4),
+          setHole(3, 0, "retried item. "),
+        ])).toEqual([]);
+        expect(root.textContent).toBe("retried item. batch continued");
       });
     }
 

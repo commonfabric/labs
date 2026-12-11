@@ -110,6 +110,8 @@ describe("events", () => {
               ["change", binding()],
               ["cf-input", binding()],
               ["cf-change", binding()],
+              ["cf-keydown", binding("key")],
+              ["cf-keypress", binding("key")],
             ]),
           ],
           [],
@@ -130,6 +132,8 @@ describe("events", () => {
         "beforeinput",
         "cf-input",
         "cf-change",
+        "cf-keydown",
+        "cf-keypress",
         "keydown",
         "keypress",
       ]
@@ -161,6 +165,11 @@ describe("events", () => {
     const keydown = new Event("keydown");
     Object.defineProperty(keydown, "key", { value: "Enter" });
     input.dispatch(keydown);
+    for (const type of ["cf-keydown", "cf-keypress"]) {
+      const event = new Event(type);
+      Object.defineProperty(event, "key", { value: "Enter" });
+      input.dispatch(event);
+    }
     form.dispatch(new Event("cf-submit"));
     expect(events).toEqual([
       {
@@ -173,6 +182,18 @@ describe("events", () => {
         instance: 1,
         bindingIndex: 3,
         eventType: "keydown",
+        handles: { key: "Enter" },
+      },
+      {
+        instance: 1,
+        bindingIndex: 9,
+        eventType: "cf-keydown",
+        handles: { key: "Enter" },
+      },
+      {
+        instance: 1,
+        bindingIndex: 10,
+        eventType: "cf-keypress",
         handles: { key: "Enter" },
       },
       { instance: 1, bindingIndex: 1, eventType: "cf-submit", handles: {} },
