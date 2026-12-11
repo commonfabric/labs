@@ -1,67 +1,55 @@
 # Compiled row runtime reference machine
 
-The [server targets](../specs/compiled-row-runtime/01-targets-and-measurement.md#server-targets)
-budget roughly 1 ms for a sync that reaches stable media. The owner selects one
-host after measuring both the sync call and the SQLite commit path on its
-benchmark volume.
+The owner selected this Apple M5 Max MacBook Pro as the reference machine for
+the [server targets](../specs/compiled-row-runtime/01-targets-and-measurement.md#server-targets).
 
-| Candidate | Configuration | Use |
-| --- | --- | --- |
-| Dedicated Linux server | Direct-attached Micron 7450 PRO NVMe with power-loss protection. Use a local ext4 or XFS filesystem with barriers enabled. Record the drive model and firmware, kernel, mount options, and any controller cache. | First candidate for the durable target. |
-| Apple M5 Max developer Mac | Internal SSD and APFS on external power. Record the macOS build, volume, and system load. | Local development and a second hardware measurement. |
+| Component | Configuration |
+| --- | --- |
+| MacBook Pro | Mac17,11, model Z1V3001C1LL/A |
+| CPU and memory | Apple M5 Max, 18 cores (6 Super and 12 Performance), 128 GiB |
+| Operating system | macOS 27.2.1 (26B8132), Darwin 27.2.0, arm64 |
+| Internal SSD | 2 TB Apple SSD AP2048Z, firmware 241.40.4 |
+| Benchmark volume | APFS Data, mounted at `/System/Volumes/Data` (`disk3s5` at measurement), APFS physical store `disk0s2` |
 
-The candidate drive's specification describes its power-loss protection.
-[Micron 7450 technical product specification](https://www.micron.com/content/dam/micron/global/public/documents/products/technical-marketing-brief/7450-nvme-ssd-tech-prod-spec.pdf)
+## Sync probe
 
-## Measure the sync call
+On December 11, 2026, the [sync probe](../../runtime/runner/bench/server-controls/sync-check.ts)
+recorded 300 successful `fcntl(fd, F_FULLFSYNC)` calls. The median was
+**3.786 ms** and the p95 was **4.101 ms**. The probe ran on AC power with Deno
+2.9.8 and system load averages of 17.89, 24.58, and 41.10. The measured median
+is above the server budget of roughly 1 ms for a sync.
 
-Use [the sync probe](../../runtime/runner/bench/server-controls/sync-check.ts) on
-each candidate. The probe writes a fresh 4 KiB record before each timed call and
-checks all records after reopening the file. It reports the machine, sample
-count, syscall latency, and number of returned sync calls as JSON. Point it at
-the same filesystem that will hold the benchmark databases.
+Run the probe from the repository root. Point it at a writable directory on
+the APFS Data volume that will hold the benchmark databases.
 
 ```sh
-CF_SYNC_CHECK_DIR=/path/to/benchmark-volume deno run -A \
+CF_SYNC_CHECK_DIR="$PWD" deno run -A \
   runtime/runner/bench/server-controls/sync-check.ts --samples=300
 ```
 
-- On macOS the probe calls `fcntl(fd, F_FULLFSYNC)`. For SQLite, enable
-  `PRAGMA synchronous=FULL` and `PRAGMA fullfsync=ON` on each writer connection.
-  `F_FULLFSYNC` requests a device-cache flush after the filesystem sync.
-  [Darwin fcntl(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
-- On Linux the probe uses `fdatasync` for the pre-existing test file. Use
-  `fsync` when the protocol requires flushing file metadata, and sync the
-  containing directory when publishing a newly created or renamed file.
-  For SQLite, inspect its VFS calls on the actual filesystem in WAL mode
-  with `synchronous=FULL`.
-  [Linux fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)
+The probe writes a fresh 4 KiB record with a sequence number before each timed
+call. It checks the syscall return value, closes and reopens the file, then
+checks its length and every sequence number. Darwin documents `F_FULLFSYNC`
+as requesting a device-cache flush after the filesystem sync.
+[Darwin fcntl(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fcntl.2.html)
 
-Run when the machine is otherwise idle. Keep the probe JSON beside the SQLite
-commit benchmark output for owner review. An ordinary Memory v2 commit uses
-`synchronous=NORMAL` in WAL mode. The probe measures the hardware's sync path
-independently of the runtime's commit posture.
+## Stable-media verification
 
-## Verify stable-media behavior
+T-TGT-5 remains open for the SQLite write path. The successful syscall
+returns and readback establish the probe's behavior on APFS. Reopening may
+read through the OS cache. The probe records `powerLossVerified: false`.
 
-For T-TGT-5, capture the flush from the database's write path through the
-device. On Linux, trace the candidate SQLite workload's `fsync` and
-`fdatasync`, and capture the matching block flush or force-unit-access
-requests and their completions on the NVMe namespace. Record the mapping from
-the mounted volume to that namespace and confirm the device's cache and
-power-loss protection configuration. Correlate each successful SQLite
-durability boundary with the device trace. For macOS this requires a
-device-level trace of `F_FULLFSYNC` or the dedicated power-loss test below.
+For the SQLite durability benchmark, use WAL with `PRAGMA synchronous=FULL`
+and `PRAGMA fullfsync=ON` on each writer connection. Ordinary Memory v2
+commits use WAL with `synchronous=NORMAL`. To close T-TGT-5 with a device
+trace, record each SQLite durability boundary on the benchmark volume,
+identify the backing device, and correlate the successful
+`F_FULLFSYNC` returns with flush requests and completions at the device.
 
-On a disposable hardware fixture, a power-loss test can verify recovery
-directly. Start with an existing SQLite database on the target volume. Write
-uniquely numbered, checksummed transactions using the benchmark's sync
-configuration. An independently powered controller records each acknowledged
-sequence and cuts the fixture's storage power during the following commit.
-After recovery, run SQLite's integrity check and verify every acknowledged
-transaction and checksum. Repeat at multiple cut points and retain the
-controller log and recovered state. Use a fixture dedicated to the test.
-
-The local probe checks syscall success and readback and emits
-`powerLossVerified: false`. The device trace or recovery evidence and the
-owner's hardware selection complete the reference-machine check.
+Power-loss recovery provides another verification path. On a disposable
+fixture with the reference storage configuration, write uniquely numbered,
+checksummed SQLite transactions. Have an independently powered controller
+record each acknowledged sequence and cut storage power during the following
+commit. After recovery, run SQLite's integrity check and verify every
+acknowledged transaction and checksum. Repeat at multiple cut points and
+retain the controller log and recovered state.

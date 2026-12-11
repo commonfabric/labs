@@ -32,7 +32,12 @@ is read from the page after a paint opportunity. The burst observer pairs each
 event-append request with its acknowledgment and requires a time interval shared
 by all of them. Cold diagnostics check the actual database descriptors before
 navigation. The diagnostic remains a failed target row when stable-media
-durability or another required condition is unavailable.
+durability or another required condition is unavailable. Its `exercises` field
+lists the observations it verified. For a shared edit these include rendered
+tallies, and the report flags any missing or extra event-append acknowledgments.
+For first-time Home creation the observations include a Home SQLite file and a
+rendered profile-picker input after clicking the Profile tab. The report
+identifies any observations where the file already existed before navigation.
 
 Run the in-process server controls with
 `deno run -A runtime/runner/bench/server-controls/run.ts --samples=1`. The

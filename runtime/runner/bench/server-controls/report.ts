@@ -12,6 +12,7 @@ export interface ControlRow {
   exercises: string[];
   leavesOut: string[];
   historyRows?: number;
+  readClass?: "first" | "afterWrite" | "anotherViewer" | "repeat";
   warmupSamples: number;
 }
 

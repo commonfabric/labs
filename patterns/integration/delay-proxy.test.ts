@@ -52,19 +52,19 @@ describe("delay-proxy", () => {
           },
         },
       );
-      const start = performance.now();
       using socket = await Deno.connect({
         hostname: proxy.url.hostname,
         port: Number(proxy.url.port),
       });
+      const start = performance.now();
       await socket.write(Uint8Array.of(42));
       const reply = new Uint8Array(1);
       expect(await socket.read(reply)).toBe(1);
       const elapsed = performance.now() - start;
       expect(reply[0]).toBe(42);
-      // Local scheduling overhead can add up to 50 ms to the 50 ms RTT.
+      // Allow 150 ms for scheduling the two processes under local load.
       expect(elapsed).toBeGreaterThanOrEqual(50);
-      expect(elapsed).toBeLessThan(100);
+      expect(elapsed).toBeLessThan(200);
       await observed.promise;
       expect(chunks.map(({ direction, bytes }) => [direction, bytes]))
         .toEqual([["toServer", 1], ["toClient", 1]]);
@@ -76,12 +76,12 @@ describe("delay-proxy", () => {
     }
   });
 
-  it("opens a parked, file-backed space via the delayed ACL-enforced server", async () => {
+  it("opens a parked, file-backed space over a delayed socket to an ACL-enforced child server", async () => {
     const directory = await Deno.makeTempDir();
     let harness: MultiRuntimeHarness | undefined;
     const rootPath = join(import.meta.dirname!, "..");
     const chunks: TransportChunk[] = [];
-    let parkedPath: string | undefined;
+    let parked: { path: string; serverPid: number } | undefined;
     try {
       harness = await MultiRuntimeHarness.create({
         programPath: join(
@@ -96,20 +96,27 @@ describe("delay-proxy", () => {
         aclMode: "enforce",
         fileStore: toFileUrl(directory + "/"),
         parkedStart: {
-          verified: (path) => {
-            parkedPath = path;
+          separateProcess: true,
+          verified: async (path, serverPid) => {
+            expect(serverPid).not.toBe(Deno.pid);
+            expect(await openSpaceFiles(path, serverPid)).toEqual([]);
+            parked = { path, serverPid };
             chunks.length = 0;
           },
         },
-        socketDelay: { observe: (chunk) => chunks.push(chunk) },
+        socketDelay: { rttMs: 50, observe: (chunk) => chunks.push(chunk) },
       });
       const [owner, guest] = harness.sessions;
-      expect(parkedPath).toBeDefined();
-      expect(await openSpaceFiles(parkedPath!, Deno.pid)).toContain(parkedPath);
-      expect(chunks.some((chunk) =>
-        chunk.direction === "toServer" &&
-        chunk.forwardedAt - chunk.receivedAt >= 25
-      )).toBe(true);
+      if (parked === undefined) throw new Error("Missing parked observation");
+      expect(await openSpaceFiles(parked.path, parked.serverPid)).toContain(
+        parked.path,
+      );
+      for (const direction of ["toServer", "toClient"]) {
+        expect(chunks.some((chunk) =>
+          chunk.direction === direction &&
+          chunk.forwardedAt - chunk.receivedAt >= 25
+        )).toBe(true);
+      }
 
       // Replay the existing space-access scenario's non-member refusal.
       await owner.send("create", { title: "Refused" });

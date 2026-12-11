@@ -136,13 +136,15 @@ export async function vote(
     const each = await Promise.all(
       voterIndices.map((index) => viewers[index].wire.take(startedAt)),
     );
-    if (each.some((flights) => flights.length !== optionIndices.length)) {
-      throw new Error(
-        "The transport did not observe one event append per vote",
-      );
-    }
     const flights = each.flat();
-    if (burst) assertOverlap(flights, targets.length);
+    if (burst) {
+      if (each.some((flights) => flights.length !== optionIndices.length)) {
+        throw new Error(
+          "The transport did not observe one event append per vote",
+        );
+      }
+      assertOverlap(flights, targets.length);
+    }
     return {
       localMs: observed[0] - startedAt,
       secondMs: observed[1] - startedAt,

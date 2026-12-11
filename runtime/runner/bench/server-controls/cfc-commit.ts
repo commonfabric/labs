@@ -119,8 +119,8 @@ export async function checkCommit(
       status: "ok",
       historyRows,
       ...summarize(times),
-      counts: { coreEntries: times.length },
-      missingCounts: ["rows read", "pages read"],
+      counts: {},
+      missingCounts: ["coreEntries", "rows read", "pages read"],
       exercises: [
         "Enforce-strict production transaction preparation",
         "800 confidential input cells and 200 writes with a matching confidentiality ceiling",

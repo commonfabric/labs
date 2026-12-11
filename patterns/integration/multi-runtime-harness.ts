@@ -15,10 +15,10 @@
  * Workers are essential, not an optimization: one JS realm cannot host two
  * runtimes (verified-load registries, frame stacks and similar module-level
  * state cross-talk), and production never does — every browser tab or CLI
- * process is its own realm. The storage server is self-hosted in-process
- * (@commonfabric/memory/v2/standalone), and serves the authored patterns tree
- * beside it, so no toolshed is needed; pass `apiUrl` to target a running
- * toolshed instead. Serving that tree is what lets a session resolve a
+ * process is its own realm. The harness hosts a storage server and the
+ * authored patterns tree. It runs in-process by default and can restart a
+ * parked standalone server in a child process. Pass `apiUrl` to target a
+ * running toolshed. Serving that tree is what lets a session resolve a
  * `system:` origin, and so what lets a `#profile` wish open its real create
  * surface rather than an account of why it could not.
  *
@@ -107,6 +107,7 @@ import {
 } from "./pieces-controller.ts";
 import { namesInstancesByDefault } from "@commonfabric/runner/storage/cache.deno";
 import { DelayProxy, type TransportChunk } from "./delay-proxy.ts";
+import { startParkedMemoryProcess } from "./parked-memory-process.ts";
 
 /** Host CFC settings carried into each independent test runtime. */
 export type MultiRuntimeCfcOptions = Pick<
@@ -295,7 +296,13 @@ export interface MultiRuntimeHarnessOptions {
    * Seeds the piece, closes the standalone server, then checks its SQLite
    * files before any request to the restarted server. Requires `fileStore`.
    */
-  parkedStart?: { verified?: (path: string) => void };
+  parkedStart?: {
+    /** Restarts the standalone server in a child process with server execution off. */
+    separateProcess?: boolean;
+
+    /** Observes the unopened database path and the restarted server's PID. */
+    verified?: (path: string, serverPid: number) => void | Promise<void>;
+  };
 
   /**
    * Write-side `requiredIntegrity` floor for every runtime this harness
@@ -1083,10 +1090,13 @@ async function startFileServingServer(
   }
 }
 
-/** The in-process server a harness hosts, when it hosts one. */
+/** A server the harness owns. */
 type HostedServer = {
-  /** The memory server, whose admitted commits include the serving loop's. */
-  readonly server: Pick<MemoryServer, "watchAdmittedCommits">;
+  /** The memory server's commit observer, available for in-process servers. */
+  readonly server?: Pick<MemoryServer, "watchAdmittedCommits">;
+
+  /** The child process's PID when the server runs outside the harness. */
+  readonly pid?: number;
 
   /** The serving loop, when the server has one. */
   readonly host?: Pick<ServingLoopHandle, "diagnostics" | "stats">;
@@ -1169,6 +1179,15 @@ export class MultiRuntimeHarness {
     if (options.parkedStart && !options.fileStore) {
       throw new Error("parkedStart needs a fileStore");
     }
+    if (options.parkedStart?.separateProcess && serverExecutionOn) {
+      throw new Error("A separate parked server needs server execution off");
+    }
+    const namesInstances = () =>
+      namesInstancesByDefault(
+        typeof firstSession === "string"
+          ? undefined
+          : firstSession.cfc?.experimental,
+      );
     const startLocal = () => {
       if (serverExecutionOn && options.fileStore) {
         return startFileServingServer(options.fileStore, aclMode, serve);
@@ -1187,18 +1206,14 @@ export class MultiRuntimeHarness {
         : StandaloneMemoryServer.start({
           // The posture of a toolshed whose runtimes run the first session's
           // flags (INV-16), as the server-execution posture above is read.
-          namesInstances: () =>
-            namesInstancesByDefault(
-              typeof firstSession === "string"
-                ? undefined
-                : firstSession.cfc?.experimental,
-            ),
+          namesInstances,
           serve,
           store: options.fileStore,
           ...(aclMode !== undefined ? { acl: { mode: aclMode } } : {}),
         });
     };
-    let server = options.apiUrl === undefined ? await startLocal() : undefined;
+    let server: (HostedServer & { url: URL }) | undefined =
+      options.apiUrl === undefined ? await startLocal() : undefined;
     const targetUrl = options.apiUrl ?? server!.url;
     let proxy: DelayProxy | undefined;
     let apiUrl = targetUrl.href;
@@ -1312,7 +1327,14 @@ export class MultiRuntimeHarness {
         await proxy?.close();
         proxy = undefined;
         await server.close();
-        server = await startLocal();
+        server = undefined;
+        server = options.parkedStart.separateProcess
+          ? await startParkedMemoryProcess({
+            store: options.fileStore.href,
+            aclMode,
+            namesInstances: namesInstances(),
+          })
+          : await startLocal();
         if (serverExecutionOn) {
           releasePatternEnvironment();
           releasePatternEnvironment = claimPatternEnvironment(server.url);
@@ -1320,11 +1342,12 @@ export class MultiRuntimeHarness {
         const path = await Deno.realPath(
           fromFileUrl(resolveSpaceStoreUrl(options.fileStore, spaceDid)),
         );
-        const open = await openSpaceFiles(path, Deno.pid);
+        const serverPid = server.pid ?? Deno.pid;
+        const open = await openSpaceFiles(path, serverPid);
         if (open.length) {
           throw new Error(`Space is still open: ${open.join(", ")}`);
         }
-        options.parkedStart.verified?.(path);
+        await options.parkedStart.verified?.(path, serverPid);
         proxy = options.socketDelay
           ? DelayProxy.start(server.url, options.socketDelay)
           : undefined;
@@ -1490,15 +1513,12 @@ export class MultiRuntimeHarness {
    * which `settle()` does not cover because no session fired an event for
    * it: the surface a wish opens under server execution is one. The loop's
    * wave commits are admitted like any other commit, so the commit that
-   * writes the state wakes the attempt that sees it. Throws on a harness that
-   * targets a running toolshed, whose commits this process does not see.
+   * writes the state wakes the attempt that sees it. Requires an in-process
+   * server.
    */
   async settleUntil(predicate: () => Promise<boolean>): Promise<void> {
-    if (this.#server === undefined) {
-      throw new Error(
-        "settleUntil() watches the server the harness hosts, and this " +
-          "harness targets a running toolshed",
-      );
+    if (this.#server?.server === undefined) {
+      throw new Error("settleUntil() needs an in-process server");
     }
     await awaitAdmitted(this.#server.server, async () => {
       await this.settle();
@@ -1509,17 +1529,13 @@ export class MultiRuntimeHarness {
   /**
    * Runs `during`, and returns every commit the hosted server admitted while
    * it ran, oldest first: the sessions' own and the serving loop's alike.
-   * Throws on a harness that targets a running toolshed, whose commits this
-   * process does not see.
+   * Requires an in-process server.
    */
   async admittedCommitsDuring(
     during: () => Promise<void>,
   ): Promise<AdmittedCommitNotice[]> {
-    if (this.#server === undefined) {
-      throw new Error(
-        "admittedCommitsDuring() watches the server the harness hosts, and " +
-          "this harness targets a running toolshed",
-      );
+    if (this.#server?.server === undefined) {
+      throw new Error("admittedCommitsDuring() needs an in-process server");
     }
     const admitted: AdmittedCommitNotice[] = [];
     const stopWatching = this.#server.server.watchAdmittedCommits((notice) => {
@@ -1583,14 +1599,15 @@ export class MultiRuntimeHarness {
    * has no `await` to spend — a process-exit listener, which Deno runs
    * synchronously. `dispose()` is the ordinary path and says goodbye properly;
    * this one exists so a harness held for the life of a process is still
-   * released deterministically rather than left to process teardown. The
-   * in-process server is not closed, because closing it is asynchronous and it
-   * has nothing outside this process to release. The pattern environment the
-   * harness set is released, as `dispose()` releases it.
+   * released deterministically. The child server closes when its control pipe
+   * reaches EOF. The harness also releases its pattern environment claim.
    */
   terminate(): void {
     for (const session of this.sessions) void session.client().terminate();
-    void this.#proxy?.close().catch(console.error);
+    const proxyClosed = this.#proxy?.close() ?? Promise.resolve();
+    void proxyClosed.finally(() => {
+      if (this.#server?.pid !== undefined) return this.#server.close();
+    }).catch(console.error);
     this.#releasePatternEnvironment();
   }
 

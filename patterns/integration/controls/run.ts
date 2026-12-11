@@ -1,6 +1,5 @@
 /**
- * Emits target-condition results and can exercise the rendered endpoints on an
- * isolated local Toolshed. Diagnostic runs never report comparative latency.
+ * Reports target conditions and the observations made on an isolated Toolshed.
  */
 
 import { join, toFileUrl } from "@std/path";
@@ -174,9 +173,10 @@ async function seedPiece(apiUrl: URL, people: Identity[], path: string) {
 async function poll(apiUrl: URL, samples: number, burst: boolean) {
   const people = await voters();
   const view = await seedPiece(apiUrl, people, "apps/lunch-poll/main.tsx");
-  await withViewers(apiUrl, people, view, async (viewers) => {
+  return await withViewers(apiUrl, people, view, async (viewers) => {
     await seedPoll(viewers);
     const colors: string[] = Array(100).fill("");
+    let acknowledgedVotes = 0;
     if (burst) {
       for (let sample = 0; sample < samples; sample++) {
         const winner = sample % 10;
@@ -192,9 +192,11 @@ async function poll(apiUrl: URL, samples: number, burst: boolean) {
       // observe one author's cast and alternating recasts.
       for (let sample = 0; sample < samples; sample++) {
         colors[0] = sample % 2 ? "red" : "green";
-        await vote(viewers.slice(0, 3), colors, [0], [0]);
+        const result = await vote(viewers.slice(0, 3), colors, [0], [0]);
+        if (result.eventAppends === 1) acknowledgedVotes++;
       }
     }
+    return acknowledgedVotes;
   });
 }
 
@@ -321,7 +323,7 @@ async function home(apiUrl: URL, host: Deployment, cold: boolean) {
       await controller.dispose();
     }
   }
-  await withViewers(apiUrl, [person], initial, async ([viewer]) => {
+  return await withViewers(apiUrl, [person], initial, async ([viewer]) => {
     if (cold) {
       await openHome(
         viewer,
@@ -330,11 +332,16 @@ async function home(apiUrl: URL, host: Deployment, cold: boolean) {
         "Control Home",
         "Control Room",
       );
-    } else await createHome(viewer, person, host);
+      return;
+    }
+    return await createHome(viewer, person, host);
   });
 }
 
-async function diagnostics(target: string, samples: number) {
+async function diagnostics(
+  target: string,
+  samples: number,
+): Promise<{ exercises: string[]; limitation?: string }> {
   const apiUrl = new URL(Deno.env.get("CF_CONTROL_DIAGNOSTIC_API") ?? "");
   if (
     apiUrl.protocol !== "http:" ||
@@ -372,9 +379,41 @@ async function diagnostics(target: string, samples: number) {
 
   const isCold = target.includes("-cold-open");
   if (target === "lunch-poll-burst" || target.startsWith("shared-edit-")) {
-    await poll(apiUrl, samples, target === "lunch-poll-burst");
+    const burst = target === "lunch-poll-burst";
+    const acknowledgedVotes = await poll(apiUrl, samples, burst);
+    if (burst) {
+      return {
+        exercises: [
+          "Ten browsers rendered the expected winner and all vote swatches",
+          "All 100 observed vote appends overlapped in flight",
+        ],
+      };
+    }
+    const exercises = [
+      "The author and two other browsers rendered the expected winner and vote swatches",
+    ];
+    if (acknowledgedVotes === samples) {
+      exercises.push(
+        "The transport matched one event-append acknowledgment per vote",
+      );
+    }
+    return {
+      exercises,
+      ...(acknowledgedVotes === samples ? {} : {
+        limitation:
+          `The transport matched exactly one event-append acknowledgment in ${acknowledgedVotes} of ${samples} observations.`,
+      }),
+    };
   } else if (target.startsWith("fabrichat-")) {
     await chat(apiUrl, host, samples, Number(target.split("-").at(-1)), isCold);
+    const exercises = isCold
+      ? [
+        "Rendered the last 20 verified messages in order and an enabled composer",
+      ]
+      : [
+        "Three browsers rendered the verified message with an enabled composer",
+      ];
+    return { exercises };
   } else if (target.startsWith("topics-")) {
     await topics(
       apiUrl,
@@ -383,8 +422,37 @@ async function diagnostics(target: string, samples: number) {
       Number(target.split("-").at(-1)),
       isCold,
     );
+    const exercises = isCold
+      ? ["Rendered cards with links for the last three seeded topics"]
+      : [
+        "Three browsers rendered both new topic cards with links",
+        "The two observed event appends overlapped in flight",
+      ];
+    return { exercises };
   } else {
-    for (let i = 0; i < samples; i++) await home(apiUrl, host, isCold);
+    let existedBefore = 0;
+    for (let i = 0; i < samples; i++) {
+      const observation = await home(apiUrl, host, isCold);
+      if (observation?.databaseExistedBeforeNavigation) existedBefore++;
+    }
+    if (isCold) {
+      return {
+        exercises: ["Rendered the stored profile and a selectable room"],
+      };
+    }
+    const exercises = [
+      "Verified the Home SQLite file exists after navigation",
+      "Opened the profile picker from the enabled Profile tab and rendered its name input",
+    ];
+    return {
+      exercises,
+      ...(existedBefore > 0
+        ? {
+          limitation:
+            `The Home SQLite file already existed before navigation in ${existedBefore} of ${samples} observations.`,
+        }
+        : {}),
+    };
   }
 }
 
@@ -402,10 +470,9 @@ if (import.meta.main) {
     const selected = controls.find((row) => row.target === diagnostic);
     if (!selected) throw new Error("Unknown diagnostic target");
     try {
-      await diagnostics(diagnostic, samples);
-      selected.exercises.push(
-        "Browser diagnostic reached its asserted endpoint",
-      );
+      const { exercises, limitation } = await diagnostics(diagnostic, samples);
+      selected.exercises = exercises;
+      if (limitation) selected.reason += ` ${limitation}`;
     } catch (error) {
       selected.reason += ` Browser diagnostic failed: ${String(error)}`;
     }

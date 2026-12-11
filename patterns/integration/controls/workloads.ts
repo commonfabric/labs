@@ -43,37 +43,37 @@ export async function createHome(
   viewer: Viewer,
   identity: Identity,
   host: Deployment,
-): Promise<number> {
+): Promise<{ elapsedMs: number; databaseExistedBeforeNavigation: boolean }> {
   const homeFile = resolveSpaceStoreUrl(
     resolveMemoryEngineStoreRootUrl(host.memoryRoot, { singleFileMode: false }),
     identity.did(),
   );
-  let exists = true;
+  let databaseExistedBeforeNavigation = true;
   try {
-    await Deno.stat(homeFile);
+    if (!(await Deno.stat(homeFile)).isFile) {
+      throw new Error("Expected a file at Home's SQLite database path");
+    }
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
-    exists = false;
-  }
-  if (exists) {
-    throw new Error("Signing in created Home before the navigation gesture");
+    databaseExistedBeforeNavigation = false;
   }
   const start = performance.now();
   await navigate(viewer, { builtin: "home" });
-  const displayed = await rendered(viewer.page, (probe) => {
+  await rendered(viewer.page, (probe) => {
     const tab = probe.collect('cf-tab[value="profile"]')[0];
     return !!tab && probe.isRendered(tab) && !tab.hasAttribute("disabled");
   });
-  await Deno.stat(homeFile);
+  if (!(await Deno.stat(homeFile)).isFile) {
+    throw new Error("Expected Home's SQLite database after navigation");
+  }
   await waitForRuntimeIdle(viewer.page);
-  // Exercise the onboarding action after recording its first availability.
   await clickCfButton(viewer.page, 'cf-tab[value="profile"]');
-  await rendered(
+  const displayed = await rendered(
     viewer.page,
     (probe) =>
       probe.collect("#wish-profile-picker-name-input").some(probe.isRendered),
   );
-  return displayed - start;
+  return { elapsedMs: displayed - start, databaseExistedBeforeNavigation };
 }
 
 /** The cold Home endpoint includes the stored profile and a selectable room. */

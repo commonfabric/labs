@@ -130,7 +130,10 @@ if (import.meta.main) {
         ] as const
       ) {
         try {
-          controls.push(await run(store, historyRows, samples));
+          const rows = await run(store, historyRows, samples);
+          for (const row of Array.isArray(rows) ? rows : [rows]) {
+            controls.push(row);
+          }
         } catch (error) {
           controls.push({
             ...unavailable(target, "failed", String(error)),
