@@ -28,6 +28,7 @@ fn main() {
         "runtime/ui/src/v2/core",
         "runtime/ui/src/v2/styles",
         "runtime/ui/src/v2/components/cf-input",
+        "runtime/ui/src/v2/components/cf-button",
         "runtime/ui/src/v2/components/form/form-context.ts",
         "runtime/ui/src/v2/components/theme-context.ts",
         "runtime/ui/deno.jsonc",
@@ -42,6 +43,12 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    browser_bundle(
+        &repository,
+        &out_dir,
+        "row-cf-button",
+        "runtime/ui/src/v2/components/cf-button/index.ts",
+    );
     browser_bundle(
         &repository,
         &out_dir,

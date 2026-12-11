@@ -98,6 +98,7 @@ const allowedTags = new Set([
   "a",
   "article",
   "button",
+  "cf-button",
   "cf-input",
   "details",
   "div",
@@ -578,7 +579,8 @@ export function lowerTemplate(
         key = true;
       } else if (name === "onClick") {
         if (
-          action || tag !== "button" || !value || !ts.isArrowFunction(value) ||
+          action || !["button", "cf-button"].includes(tag) || !value ||
+          !ts.isArrowFunction(value) ||
           value.parameters.length || !ts.isCallExpression(value.body) ||
           value.body.arguments.length !== 1 ||
           !ts.isObjectLiteralExpression(value.body.arguments[0])
@@ -797,7 +799,17 @@ export function lowerTemplate(
         return refuse(child, "Unsupported JSX view child");
       }
     }
-    if (tag === "button" && !attrs.type) {
+    if (
+      tag === "cf-button" &&
+      (!action || action.local ||
+        attrs.type !== undefined && attrs.type !== "button")
+    ) {
+      return refuse(
+        opening,
+        "Bind cf-button to an exported click verb with type button",
+      );
+    }
+    if ((tag === "button" || tag === "cf-button") && !attrs.type) {
       attrs.type = action ? "button" : "submit";
     }
     if (action && tag === "button" && attrs.type !== "button") {

@@ -4,8 +4,10 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Voting with a registered button and reading a typed relation](development/2026-12-10-compiled-row-vote-button-and-typed-windows.md) — 2026-12-10, first-click fallback, populated upgrade, SQLite pager and portable operation measurements.
 - [Sending files with a message and checking authored flows](development/2026-12-10-compiled-row-composer-and-flow-reports.md) — 2026-12-10, atomic attachment sends, a populated upgrade rehearsal and source-located flow reports.
 - [Reading a live effect and comparing two copies of a Checklist](development/2026-12-10-compiled-row-stream-and-branch.md) — 2026-12-10, authored browser streams, portable flow checks, branch comparison and replay.
+- [Numbered prose links on the local Topics board](development/2026-12-10-compiled-row-topic-mentions.md) — 2026-12-10, explicit numeric notation, keyed reverse lookup, archive rehearse and bounded browsing.
 - [Keeping the board open between topics](development/2026-12-10-compiled-row-topic-navigation.md) — 2026-12-10, browser navigation, kernel and view dependencies, streams and standalone rollback.
 - [Carrying the live poll into a dated round](development/2026-12-10-compiled-row-rounds-and-parking.md) — 2026-12-10, attributed ballot carry and a bounded public-view cache.
 - [Opening the populated board by its Fabric address](development/2026-12-10-compiled-row-addresses.md) — 2026-12-10, scoped room and topic paths, poll removal, and a populated store upgrade.

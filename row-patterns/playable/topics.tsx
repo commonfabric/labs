@@ -295,7 +295,30 @@ export default pattern<Board, Output>((
                   <section className="topic-section">
                     <h3>Body</h3>
                     {topic.body
-                      ? <p className="message-text">{topic.body}</p>
+                      ? (
+                        <p className="message-text">
+                          {topic.hasBodyParts
+                            ? (
+                              <span>
+                                {topic.bodyParts.map((part) => (
+                                  <span key={part.$key}>
+                                    {part.link
+                                      ? (
+                                        <a
+                                          href={"#topics?number=" +
+                                            part.routeNumber}
+                                        >
+                                          {part.text}
+                                        </a>
+                                      )
+                                      : <span>{part.text}</span>}
+                                  </span>
+                                ))}
+                              </span>
+                            )
+                            : <span>{topic.body}</span>}
+                        </p>
+                      )
                       : <p className="empty">No body yet.</p>}
                     {topic.canEdit && (
                       <details>
@@ -313,6 +336,9 @@ export default pattern<Board, Output>((
                               aria-label="Topic body"
                               value={topic.body}
                             />
+                            <span className="meta">
+                              Link a topic with [label][#42].
+                            </span>
                           </label>
                           <div className="actions">
                             <button type="submit" className="primary">
@@ -326,6 +352,11 @@ export default pattern<Board, Output>((
                   </section>
                   <section className="topic-section">
                     <h3>Links</h3>
+                    {topic.moreMentions && (
+                      <p className="meta">
+                        Showing the first 50 prose targets.
+                      </p>
+                    )}
                     {topic.archiveLinks.map((link) => (
                       <div key={link.$key} className="topic-detail-link">
                         {link.kind && (
@@ -479,6 +510,9 @@ export default pattern<Board, Output>((
                   {topic.hasBacklinks && (
                     <section className="topic-section">
                       <h3>Referenced by</h3>
+                      {topic.moreBacklinks && (
+                        <p className="meta">Showing the first 50 backlinks.</p>
+                      )}
                       <div className="topic-references">
                         {topic.backlinks.map((backlink) => (
                           <a
@@ -578,6 +612,9 @@ export default pattern<Board, Output>((
                   </label>
                   <label className="field">
                     Description<textarea name="body" maxLength={4000} />
+                    <span className="meta">
+                      Link a topic with [label][#42].
+                    </span>
                   </label>
                   <button type="submit" className="primary">File topic</button>
                 </form>

@@ -2,6 +2,7 @@
 
 mod batch_log;
 mod view_cache;
+mod view_clock;
 mod view_positions;
 use view_cache::SharedViews;
 pub(crate) use view_cache::ViewConsumer;
@@ -17,6 +18,7 @@ pub(crate) use image::Candidate as ImageCandidate;
 mod ingress;
 mod installed;
 pub(crate) mod lifecycle;
+mod locked_primitive;
 mod locked_text;
 pub(crate) mod lunch_period;
 mod nearest;
@@ -25,6 +27,7 @@ mod public_rules;
 pub(crate) mod room_access;
 mod row_storage;
 mod topics_activity;
+mod topics_mentions;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
@@ -314,8 +317,16 @@ impl Store {
             |r| r.get(0),
         )?;
         let inputs = if measure {
-            let (inputs, loaded, steps, fullscan) = windows::load_export(&tx, "", window)?;
-            eprintln!("row-peer-export examined={loaded} steps={steps} fullscan={fullscan}");
+            let (inputs, cost) = windows::load_export(&tx, "", window)?;
+            eprintln!(
+                "row-peer-export examined={} steps={} fullscan={} sorts={} page-hits={} page-misses={}",
+                cost.decoded,
+                cost.steps,
+                cost.fullscan,
+                cost.sorts,
+                cost.page_hits,
+                cost.page_misses
+            );
             inputs
         } else {
             windows::load(&tx, "", std::slice::from_ref(window))?
@@ -346,12 +357,13 @@ impl Store {
         let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
         let scope = room.as_ref().map_or("", |(scope, _)| scope.as_str());
         let revision = open_space(&tx, name, scope, program)?;
+        let (revision, time, _) = read_time(&tx, name, scope, program, revision)?;
         let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
         if fabrichat_reactions::supported(name, program) {
             fabrichat_reactions::attach(&tx, scope, program, &mut inputs, true)?;
         }
         let mut result = program.compiled.evaluate(json!({
-            "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs
+            "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs,"time":time
         }));
         require_success(&result)?;
         let mut view = result["view"].take();
@@ -373,16 +385,27 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn lunch_day(&self) -> Result<Option<i64>> {
-        if !self
-            .programs
-            .get("lunch_poll")
-            .is_some_and(lunch_period::supported)
-        {
-            return Ok(None);
-        }
-        let clock = lunch_period::Clock::load(&self.db)?;
-        Ok(Some(clock.date_at(lunch_period::host_millis()?)?))
+    pub(crate) fn uses_day_clock(&self, workload: &str) -> bool {
+        self.programs.get(workload).is_some_and(|program| {
+            program.compiled.view_inputs().time_bucket || lunch_period::supported(program)
+        })
+    }
+
+    pub(crate) fn clock_days(&self, scopes: Vec<Change>) -> Result<Vec<(Change, i64)>> {
+        let now = view_clock::host_millis()?;
+        scopes
+            .into_iter()
+            .filter(|scope| self.uses_day_clock(&scope.workload))
+            .map(|scope| {
+                let program = &self.programs[&scope.workload];
+                let day = if lunch_period::supported(program) {
+                    lunch_period::Clock::load(&self.db)?.date_at(now)?
+                } else {
+                    view_clock::day_start(&self.db, &scope.workload, &scope.scope, now)?
+                };
+                Ok((scope, day))
+            })
+            .collect()
     }
 
     pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
@@ -518,6 +541,7 @@ impl Store {
         }
         session_role::install(&db)?;
         lunch_period::install(&db)?;
+        view_clock::install(&db)?;
         room_access::install(&db)?;
         fabrichat_reactions::install(&db)?;
         chat_files::install(&db)?;
@@ -844,6 +868,25 @@ fn instance_scope(
     Ok(Some((format!("{}/{id}", actor.id), title.to_owned())))
 }
 
+fn read_time(
+    tx: &Transaction<'_>,
+    workload: &str,
+    scope: &str,
+    program: &Program,
+    revision: i64,
+) -> Result<(i64, Option<i64>, Option<lunch_period::Clock>)> {
+    if lunch_period::supported(program) {
+        let (revision, clock) = lunch_period::observe(tx, view_clock::host_millis()?, revision)?;
+        Ok((revision, Some(clock.day_start), Some(clock)))
+    } else if program.compiled.view_inputs().time_bucket {
+        let (revision, time) =
+            view_clock::observe(tx, workload, scope, revision, view_clock::host_millis()?)?;
+        Ok((revision, Some(time), None))
+    } else {
+        Ok((revision, None, None))
+    }
+}
+
 fn read_view(
     tx: &Transaction<'_>,
     programs: &BTreeMap<String, Program>,
@@ -857,13 +900,7 @@ fn read_view(
         .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
     let scope = instance.unwrap_or(if program.private_space { &actor.id } else { "" });
     let revision = open_space(tx, name, scope, program)?;
-    let (revision, clock) = if lunch_period::supported(program) {
-        let (revision, clock) = lunch_period::observe(tx, lunch_period::host_millis()?, revision)?;
-        (revision, Some(clock))
-    } else {
-        (revision, None)
-    };
-    let time = clock.as_ref().map(|clock| clock.day_start);
+    let (revision, time, clock) = read_time(tx, name, scope, program, revision)?;
     let context = json!(actor);
     if program.compiled.direct_nearest().is_some() {
         let revision = nearest::visible_revision(tx, name, scope, program, &actor.id, revision)?;
@@ -1150,7 +1187,7 @@ fn apply_event(
     }
     let lunch_clock = if lunch_period::supported(program) {
         let (current_revision, clock) =
-            lunch_period::observe(tx, lunch_period::host_millis()?, revision)?;
+            lunch_period::observe(tx, view_clock::host_millis()?, revision)?;
         revision = current_revision;
         Some(clock)
     } else {
@@ -1397,8 +1434,14 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         }
         return Ok(revision);
     }
+    let time = program
+        .compiled
+        .view_inputs()
+        .time_bucket
+        .then(view_clock::host_millis)
+        .transpose()?;
     let result = program.compiled.evaluate(
-        json!({"op":"initialize","snapshot":{},"actor":{"id":"fixture-owner","role":"owner"}}),
+        json!({"op":"initialize","snapshot":{},"actor":{"id":"fixture-owner","role":"owner"},"time":time}),
     );
     require_success(&result)?;
     tx.execute(

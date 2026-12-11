@@ -68,9 +68,15 @@ impl Program {
         if !self.predict
             && let Some(windows) = self.compiled.public_windows()
         {
+            let primitive: BTreeMap<_, _> = super::locked_primitive::layouts(db, name)?
+                .into_iter()
+                .collect();
             self.windows = windows
                 .into_iter()
-                .map(|window| windows::WindowRead::compile(name, window))
+                .map(|window| {
+                    let layout = primitive.get(&window.table);
+                    windows::WindowRead::compile(name, window, layout)
+                })
                 .collect();
             for window in self.windows.iter().flatten() {
                 window.install(db)?;
@@ -121,6 +127,7 @@ impl Store {
         }
         collection_layout::install_in(&tx, name, &program.layouts)?;
         super::locked_text::install_program(&tx, name, &program)?;
+        super::locked_primitive::install(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         open_space(&tx, name, "", &program)?;
         tx.execute(

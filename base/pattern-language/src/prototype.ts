@@ -139,6 +139,15 @@ interface TopicView {
   archiveLinks: ArchiveLink[];
   backlinks: TopicLink[];
   hasBacklinks: boolean;
+  moreBacklinks: boolean;
+  moreMentions: boolean;
+  bodyParts: {
+    $key: string;
+    text: string;
+    link: boolean;
+    routeNumber: string;
+  }[];
+  hasBodyParts: boolean;
   references: TopicLink[];
   choices: TopicLink[];
   hasReferences: boolean;

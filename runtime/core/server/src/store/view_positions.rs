@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use super::{Program, lunch_period};
+use super::{Program, lunch_period, view_clock::MILLIS_PER_DAY};
 use crate::Result;
 
 #[derive(PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub(super) fn current(
 ) -> Result<Stamp> {
     if !selective(program, scope) {
         let bucket = if program.compiled.view_inputs().time_bucket {
-            time.map(|day_start| day_start / 86_400_000)
+            time.map(|day_start| day_start / MILLIS_PER_DAY)
         } else {
             None
         };

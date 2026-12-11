@@ -1,6 +1,7 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let engine;
+let searchModule;
 
 async function fetchAsset(url) {
   const response = await fetch(url);
@@ -31,8 +32,8 @@ function invoke(core, operation, input) {
   }
 }
 
-async function loadCore() {
-  const response = await fetchAsset("./core.wasm");
+async function loadCore(url) {
+  const response = await fetchAsset(url);
   if (response.headers.get("Content-Type") === "application/wasm") {
     return (await WebAssembly.instantiateStreaming(response)).instance.exports;
   }
@@ -42,7 +43,7 @@ async function loadCore() {
 
 async function loadEngine() {
   const [core, plan] = await Promise.all([
-    loadCore(),
+    loadCore("./core.wasm"),
     fetchAsset("./plans/lunch_poll.json").then((response) => response.text()),
   ]);
   const installed = invoke(core, core.install, plan);
@@ -52,7 +53,41 @@ async function loadEngine() {
   return core;
 }
 
+async function checkSearchTerms(id, query) {
+  if (typeof query !== "string" || query.length > 512) return;
+  try {
+    const core = await (searchModule ??= loadCore("./search.wasm"));
+    const input = {
+      version: 1,
+      family: "search",
+      operation: "tokenize",
+      inputs: [{
+        kind: "utf16",
+        value: Array.from(
+          { length: query.length },
+          (_, index) => query.charCodeAt(index),
+        ),
+      }],
+      fuel: 32768,
+    };
+    const result = invoke(core, core.run_operation, JSON.stringify(input));
+    if (result.ok && result.output?.kind === "array") {
+      self.postMessage({
+        kind: "search-preview",
+        id,
+        empty: result.output.value.length === 0,
+      });
+    }
+  } catch {
+    searchModule = undefined;
+  }
+}
+
 self.onmessage = async ({ data }) => {
+  if (data.kind === "search-preview") {
+    await checkSearchTerms(data.id, data.query);
+    return;
+  }
   const { id, actor, snapshot, action, args, time } = data;
   try {
     const core = await (engine ??= loadEngine());

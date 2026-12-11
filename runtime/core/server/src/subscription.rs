@@ -30,34 +30,47 @@ use crate::{
 
 /// A watch coalesces dirty notifications until this subscriber can read again.
 #[derive(Default)]
-pub(crate) struct Watches(Mutex<BTreeMap<Change, watch::Sender<()>>>);
+pub(crate) struct Watches(Mutex<BTreeMap<Change, Watched>>);
+
+struct Watched {
+    sender: watch::Sender<()>,
+    clock_consumers: usize,
+}
 
 impl Watches {
     fn register(self: &Arc<Self>, scope: Change) -> Result<Watch> {
+        self.register_scoped(scope, false)
+    }
+
+    fn register_scoped(self: &Arc<Self>, scope: Change, day_clock: bool) -> Result<Watch> {
         let mut scopes = self.0.lock().map_err(Failure::internal)?;
-        let receiver = scopes
-            .entry(scope.clone())
-            .or_insert_with(|| watch::channel(()).0)
-            .subscribe();
+        let entry = scopes.entry(scope.clone()).or_insert_with(|| Watched {
+            sender: watch::channel(()).0,
+            clock_consumers: 0,
+        });
+        entry.clock_consumers += usize::from(day_clock);
         Ok(Watch {
             scope,
             watches: self.clone(),
-            receiver: Some(receiver),
+            receiver: Some(entry.sender.subscribe()),
+            day_clock,
         })
     }
 
-    pub(crate) fn watching(&self, scope: &Change) -> bool {
+    pub(crate) fn clock_scopes(&self) -> Vec<Change> {
         self.0
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .get(scope)
-            .is_some_and(|sender| sender.receiver_count() > 0)
+            .iter()
+            .filter(|(_, entry)| entry.clock_consumers > 0)
+            .map(|(scope, _)| scope.clone())
+            .collect()
     }
 
     pub(crate) fn publish(&self, scope: &Change) {
         let scopes = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sender) = scopes.get(scope) {
-            sender.send_replace(());
+        if let Some(entry) = scopes.get(scope) {
+            entry.sender.send_replace(());
         }
     }
 }
@@ -66,17 +79,18 @@ struct Watch {
     scope: Change,
     watches: Arc<Watches>,
     receiver: Option<watch::Receiver<()>>,
+    day_clock: bool,
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.receiver.take();
         let mut scopes = self.watches.0.lock().unwrap_or_else(|e| e.into_inner());
-        if scopes
-            .get(&self.scope)
-            .is_some_and(|sender| sender.receiver_count() == 0)
-        {
-            scopes.remove(&self.scope);
+        if let Some(entry) = scopes.get_mut(&self.scope) {
+            entry.clock_consumers -= usize::from(self.day_clock);
+            if entry.sender.receiver_count() == 0 {
+                scopes.remove(&self.scope);
+            }
         }
     }
 }
@@ -106,7 +120,8 @@ pub(crate) async fn subscribe(
                     && query.workload == "topics"
                     && turn.reply["view"].get("topicPaging").is_some();
                 // The writer cannot change state between this read and registration.
-                let watch = watches.register(scope)?;
+                let clock = db.uses_day_clock(&query.workload);
+                let watch = watches.register_scoped(scope, clock)?;
                 let preference = has_paging
                     .then(|| {
                         watches.register(Change {
@@ -202,6 +217,94 @@ pub(crate) async fn search(
         .into_response())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TopicWatchQuery {
+    key: String,
+    seen: Option<String>,
+}
+
+/// Maintain only the authorized detail of the selected topic. A matching
+/// stamp lets the client attach without replaying what its GET already sent.
+pub(crate) async fn topic(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<TopicWatchQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let watches = app.changes.watches.clone();
+    let key = query.key;
+    let (first, mut watch, actor) = app
+        .with_store({
+            let key = key.clone();
+            let token = token.clone();
+            move |db| {
+                let actor = authenticated(db, token.as_deref())?;
+                let detail = db.topic_detail(&key, &actor)?;
+                let watch = watches.register(Change {
+                    workload: "topics".into(),
+                    scope: String::new(),
+                })?;
+                Ok((detail, watch, actor))
+            }
+        })
+        .await?;
+    let (send, receive) = mpsc::channel(1);
+    let mut stamp = first["stamp"].clone();
+    let initial = if query.seen.as_deref() == stamp.as_str() {
+        json!({"ready":true,"stamp":stamp})
+    } else {
+        first
+    };
+    send.try_send(initial).map_err(Failure::internal)?;
+    tokio::spawn(async move {
+        let receiver = watch.receiver.as_mut().expect("registered topic receiver");
+        loop {
+            let reading_detail = tokio::select! {
+                _ = send.closed() => return,
+                changed = receiver.changed() => if changed.is_ok() { true } else { return },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+            };
+            let Ok(permit) = send.reserve().await else {
+                return;
+            };
+            if reading_detail {
+                receiver.borrow_and_update();
+            }
+            let session = token.clone();
+            let selected = key.clone();
+            let expected = (actor.id.clone(), actor.role);
+            let updated = app
+                .with_store(move |db| {
+                    let session = authenticated(db, session.as_deref())?;
+                    if (session.id.clone(), session.role) != expected {
+                        return Err(Failure::new(403, "Topic session changed"));
+                    }
+                    reading_detail
+                        .then(|| db.topic_detail(&selected, &session))
+                        .transpose()
+                })
+                .await;
+            match updated {
+                Ok(Some(reply)) if reply["stamp"] != stamp => {
+                    stamp = reply["stamp"].clone();
+                    permit.send(reply);
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    permit.send(json!({"unavailable":true}));
+                    return;
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receive)
+        .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
 async fn deliver(
     app: App,
     mut watch: Watch,
@@ -285,6 +388,26 @@ async fn deliver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_wakes_apply_only_while_the_clock_dependent_scope_is_watched() {
+        let watches = Arc::new(Watches::default());
+        let scope = Change {
+            workload: "clock".into(),
+            scope: "private".into(),
+        };
+        let ordinary = watches.register(scope.clone()).unwrap();
+        let first = watches.register_scoped(scope.clone(), true).unwrap();
+        let second = watches.register_scoped(scope.clone(), true).unwrap();
+        assert!(watches.clock_scopes() == [scope.clone()]);
+        drop(first);
+        assert!(watches.clock_scopes() == [scope.clone()]);
+        drop(second);
+        assert!(watches.clock_scopes().is_empty());
+        assert!(watches.0.lock().unwrap().contains_key(&scope));
+        drop(ordinary);
+        assert!(watches.0.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn room_watch_lifetime_and_notifications_are_scoped_to_the_exact_room() {

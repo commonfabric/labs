@@ -78,6 +78,7 @@ def check(binary, browser=False):
             source = get(port, "/source/topics")
             assert b"Topics pattern source" in source and b"export default" in source
             assert get(port, "/core.wasm").startswith(b"\x00asm")
+            assert get(port, "/search.wasm").startswith(b"\x00asm")
             assert b"data-row-space" in get(port, "/default/top/1")
             assert b"implementation" in get(port, "/implementation").lower()
             replacement = base / "tracker.next"
@@ -108,6 +109,11 @@ def check(binary, browser=False):
         wasm.rename(moved / "unused.wasm")
         refused(executable, start, env, "Cannot read compiled host file")
         (moved / "unused.wasm").rename(wasm)
+        search_wasm = moved / "search.wasm"
+        search = search_wasm.read_bytes()
+        search_wasm.write_bytes(search + b"unexpected")
+        refused(executable, start, env, "checksum mismatch: search.wasm")
+        search_wasm.write_bytes(search)
         manifest = moved / "release.json"
         contents = json.loads(manifest.read_text())
         contents["format"] += 1

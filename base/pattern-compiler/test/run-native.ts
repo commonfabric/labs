@@ -67,13 +67,14 @@ type Fixture = {
   >;
   events: readonly Play[];
   rollover?: boolean;
+  clock?: boolean;
 };
 type Request = {
   op: "initialize" | "event" | "read";
   actor: { id: string; role: "owner" | "writer" };
   id?: string;
   event?: string;
-  time?: number;
+  time?: number | string | null;
   args?: Event;
 };
 
@@ -315,9 +316,33 @@ async function check(fixture: Fixture) {
   const tables = Object.keys(fixture.tables);
   const engineRows = (source: Snapshot) =>
     Object.fromEntries(tables.map((table) => [table, source[table] ?? {}]));
+  if (fixture.clock) {
+    const reader = { id: "ada", role: "writer" } as const;
+    const before = await native({ op: "read", actor: reader });
+    assert(!before.ok && before.error.code === "invalid_value");
+    for (const time of [null, -1, Number.MAX_SAFE_INTEGER + 1]) {
+      const reply = await native({ op: "read", actor: reader, time });
+      assert(!reply.ok && reply.error.code === "invalid_value");
+    }
+    for (const time of ["0", 0.5]) {
+      const reply = await native({ op: "read", actor: reader, time });
+      assert(!reply.ok && reply.error.code === "invalid_request");
+    }
+    const unstamped = await native({
+      op: "initialize",
+      actor: { id: "fixture-owner", role: "owner" },
+    });
+    assert(!unstamped.ok && unstamped.error.code === "invalid_value");
+    for (const time of [0, MILLIS_PER_DAY - 1, MILLIS_PER_DAY]) {
+      const reply = await native({ op: "read", actor: reader, time });
+      assert(reply.ok);
+      assertEquals(reply.view, reference.view("ada", time));
+    }
+  }
   const initialized = await native({
     op: "initialize",
     actor: { id: "fixture-owner", role: "owner" },
+    time: FIRST_DAY,
   });
   assert(initialized.ok, JSON.stringify(initialized));
   assertEquals(engineRows(snapshot), reference.rows());
@@ -397,6 +422,12 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/clock-check.ts", import.meta.url),
+    tables: { witnesses: "public" },
+    events: [["ada", "sample", { day: 0, millis: 0 }]],
+    clock: true,
+  },
   {
     source: new URL("./fixtures/public-message-count.ts", import.meta.url),
     tables: { messages: "public-statement" },

@@ -37,7 +37,7 @@ zero.
 | [naming](../patterns/apps/topics/naming.test.tsx)                                                                                                           | Consecutive public filings preserve their numbers after subsequent filings and restart.                                                     | Standalone/keyless topic behavior, named declaration output, board counter seeding, legacy index/no-expansion and permanent link-address maps.                                                 |
 | [render-shape](../patterns/apps/topics/render-shape.test.tsx)                                                                                               | Rendered board title and number.                                                                                                            | Original editor mentionable list and edited state/marker.                                                                                                                                      |
 | [state-version](../patterns/apps/topics/state-version.test.tsx)                                                                                             | Local operator plan-upgrade and restart tests exercise a different migration mechanism.                                                     | Original lazy authored-state version validation, incomplete migration retention, and upgrade-before-handler behavior.                                                                          |
-| [topic](../patterns/apps/topics/topic.test.tsx)                                                                                                             | Local explicit public link is shown on the board.                                                                                           | Prose mentions, verb-addressed references, map-following and removal across both paths.                                                                                                        |
+| [topic](../patterns/apps/topics/topic.test.tsx)                                                                                                             | Local prose links and inverse mentions update on edit alongside explicit public links.                                                      | Original reference map creation, repointing, and verb-addressed mention retraction.                                                                                                            |
 | [topics-rejections](../patterns/apps/topics/topics-rejections.test.tsx)                                                                                     | HTTP/native refuse blank filing and invalid or foreign-author reference writes.                                                             | Original reference-level copied and foreign comment checks, link mutation, invalid stored number seeds, and unnumbered paths.                                                                  |
 | [topics](../patterns/apps/topics/topics.test.tsx)                                                                                                           | Empty board, field-backed public title/body filing, number assignment, reference display and blank rejection.                               | Original profile grants and author avatars, structured mention editing, and editor gesture integrity.                                                                                          |
 | [view-identity](../patterns/apps/topics/view-identity.test.tsx)                                                                                             | None.                                                                                                                                       | Ordered comment stamps, separate view membership/count, admitted reader projection and link stamping through views.                                                                            |
@@ -66,6 +66,34 @@ The [edit rehearsal](../runtime/core/server/tests/topics_edit.py) covers an
 explicit upgrade, refusal, search, link preservation and receipt replay across
 restart. The same rehearsal ran against SQLite backup copies of the 4,222-topic
 public archive and its restore journal, with archive rows unchanged.
+
+## Prose mentions and backlinks
+
+A local topic links to another topic in the current public board with
+`[label][#42]`. The destination is keyed by its canonical number and the label
+stays as the author's wording. Bare numbers, unknown targets, and opaque
+reference-map keys render as text. Editing or removing the reference updates the
+reverse index in the same commit, and duplicate occurrences produce one
+backlink. Explicit links remain separate facts. Detail responses show up to 50
+prose targets and 50 backlink sources in canonical topic-number order. The body
+links up to 100 occurrences, and list titles are abbreviated after 160
+characters. Text and metadata beyond those display limits remain in storage.
+
+The original editor offers `#` and `[[` completion, then stores a document-local
+opaque key and separate reference map. The compiled board uses explicit numeric
+spelling. Archived body text and captured metadata remain intact. The detail
+screen joins the captured links and local index over topics this public board
+can read. A cold permalink includes authorized detail in its initial response.
+Its keyed feed attaches with a content stamp so it does not repeat the detail
+when unchanged.
+
+The [mention acceptance](../runtime/core/server/tests/topics_mentions.py) covers
+imported topics beyond the first page, two writers, exact retry, index rebuild,
+session revocation, and isolation between named boards.
+[Chromium](../runtime/row-client/test/topics-mentions.cjs) exercises author
+wording, canonical navigation, live backlink removal, and revocation. Original
+opaque-key authoring, protected and cross-space references, automatic title
+synchronization, and full Markdown editing remain open.
 
 ## Board and detail navigation
 

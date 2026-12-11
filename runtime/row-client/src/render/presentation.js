@@ -239,20 +239,25 @@ export function topicModel(
     const references = [...all, ...supplemental].filter(({ $key }) =>
       linked.has($key)
     ).map(item);
-    for (const mention of current.archive?.mentions ?? []) {
+    for (const mention of current.mentions ?? current.archive?.mentions ?? []) {
       if (linked.has(mention.key)) continue;
       linked.add(mention.key);
       references.push(item({ ...mention, $key: mention.key }));
     }
-    const backlinks = (current.archive?.backlinks ?? []).map((backlink) =>
-      item({ ...backlink, $key: backlink.key })
-    );
+    const backlinks = (current.backlinks ?? current.archive?.backlinks ?? [])
+      .map((backlink) => item({ ...backlink, $key: backlink.key }));
     const choices = all.filter(({ $key }) => $key !== key && !linked.has($key))
       .map(item);
     model.detail.push({
       key,
       title: item(current).label,
       body: current.body,
+      bodyParts: (current.bodyParts ?? []).map((part) => ({
+        $key: part.key,
+        text: part.text,
+        link: Number.isSafeInteger(part.number) && part.number > 0,
+        routeNumber: String(part.number ?? ""),
+      })),
       heading: current.title,
       badge: `#${current.number}`,
       byline: [
@@ -294,6 +299,8 @@ export function topicModel(
       archiveLinks: (current.archive?.links ?? []).map(archivalLink),
       backlinks,
       hasBacklinks: backlinks.length > 0,
+      moreBacklinks: current.moreBacklinks === true,
+      moreMentions: current.moreMentions === true,
       references,
       hasReferences: references.length > 0,
       canReference: !preview && canWrite && choices.length > 0,
@@ -354,6 +361,8 @@ export const authoredModels = {
       $key: row.key,
       title: row.title,
       body: row.body,
+      bodyParts: row.bodyParts,
+      hasBodyParts: row.bodyParts.length > 0,
       heading: row.heading,
       badge: row.badge,
       byline: row.byline,
@@ -364,6 +373,8 @@ export const authoredModels = {
       archiveLinks: row.archiveLinks,
       backlinks: row.backlinks.map(projected),
       hasBacklinks: row.hasBacklinks,
+      moreBacklinks: row.moreBacklinks,
+      moreMentions: row.moreMentions,
       references: row.references.map(projected),
       choices: row.addReference.choices.map(projected),
       hasReferences: row.hasReferences,

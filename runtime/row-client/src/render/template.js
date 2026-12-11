@@ -32,6 +32,7 @@ const nodes = new Set([
   "a",
   "article",
   "button",
+  "cf-button",
   "cf-input",
   "details",
   "div",
@@ -349,6 +350,54 @@ function compileElement(template) {
   };
 }
 
+let buttonModule;
+let buttonAttempts = 0;
+
+function compileRegisteredButton(template) {
+  const registered = compileElement(template);
+  const native = compileElement({ ...template, tag: "button" });
+  return (parent, before, initial, host) => {
+    if (customElements.get("cf-button")) {
+      return registered(parent, before, initial, host);
+    }
+    let scope = initial;
+    let active = native(parent, before, scope, host);
+    const anchor = parent.ownerDocument.createComment("");
+    parent.insertBefore(anchor, active.first);
+    const end = parent.ownerDocument.createComment("");
+    parent.insertBefore(end, before);
+    if (!buttonModule) {
+      const attempt = buttonAttempts++;
+      const url = "../bindings/cf-button.js" +
+        (attempt ? `?retry=${attempt}` : "");
+      buttonModule = import(url).catch(() => {
+        buttonModule = undefined;
+      });
+    }
+    buttonModule.then(() => {
+      if (!active || !customElements.get("cf-button")) return;
+      const focused = parent.ownerDocument.activeElement === active.first;
+      active.dispose();
+      active = registered(parent, end, scope, host);
+      if (focused) active.first.focus({ preventScroll: true });
+    });
+    return {
+      first: anchor,
+      last: end,
+      update(next) {
+        scope = next;
+        active.update(next);
+      },
+      dispose() {
+        active.dispose();
+        active = undefined;
+        anchor.remove();
+        end.remove();
+      },
+    };
+  };
+}
+
 function compileEffectText(verb) {
   return (parent, before, _initial, host) => {
     const text = parent.ownerDocument.createTextNode("");
@@ -547,6 +596,8 @@ function compile(template) {
       ? compileScope(template)
       : Object.hasOwn(template, "child")
       ? compileChild(template)
+      : template.tag === "cf-button"
+      ? compileRegisteredButton(template)
       : compileElement(template);
     factories.set(template, mount);
   }

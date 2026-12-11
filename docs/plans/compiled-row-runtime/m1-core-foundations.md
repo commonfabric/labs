@@ -82,6 +82,20 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   regular expression outside the supported subset is refused when the plan
   is verified, not when it runs.
 
+The portable operation entry point replays 100 additional L.6 vectors across
+the native CLI and the shipped Wasm module. The wave covers 52 dense
+collection and detached row-edit cases, 40 Boolean cases, four JSON cases,
+and four code-point text ordering cases. It shares the scalar value type
+with the verified interpreter. The tally is 707 of 787 using the scalar
+baseline's counting convention. See the operation library README for the
+remaining callback, normalization, regexp, and structured IR work.
+
+The 22 search vectors also replay through the native and shipped lazy search
+ABI, raising the tally to 729 of 787. The local search adapter reuses the
+existing tokenizer, binary32 conversion, nearest distance, and text scoring.
+The Topics browser worker loads the search module on a submitted query for
+a token-empty preview while the authenticated server subscription proceeds.
+
 ### M1.4 The reference interpreter
 
 - [ ] **Goal.** The `reference` crate runs a function of the representation

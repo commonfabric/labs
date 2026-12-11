@@ -26,7 +26,7 @@ P The results script and performance records cover a subset of the target table.
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
-P The operation library covers 607 of 787 vectors.
+P The operation library covers 729 of 787 vectors.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
@@ -35,7 +35,7 @@ P Native and Wasm also accept the same bounded canonical flow-check request. The
 D CI builds both engines and compares their serialized results on the ABI corpus.
 """,
     "m2": """
-P Typed SQLite layouts serve ballots and reaction marks; other relations still use JSON.
+P Ballots, reactions and newly installed public relations with locked integer, Boolean or string fields use typed SQLite columns. Existing JSON and protected relations keep their storage.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
 P Column chunks share old roots; bounded reads can load images off the writer thread.
@@ -56,8 +56,8 @@ P A three-browser relay trial measured voting; the complete target table remains
 """,
     "m4": """
 P Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.
-P Indexed reads bound the topic list and thread windows.
-P The board maintains topic activity and comment counts.
+P Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
+P The board maintains topic activity, comment counts and same-board prose backlinks.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Shared public views have subscription counts and a byte-bounded grace cache in the local build.
 P Spaces can park and reopen indexed views; full history-size qualification remains open.
@@ -99,7 +99,7 @@ P Four workloads compile from source; full census and target qualification remai
     "m8": """
 D Chromium exercises the four workloads, independent users and browser recovery.
 D The template renderer mounts keyed controls and updates them from authorized views.
-P Checklist uses the registered cf-input. Most original components still lack bindings.
+P Lunch Poll uses the registered cf-button for colored votes and Checklist uses cf-input. Other component bindings remain open.
 P Lunch predicts eligible gestures and reconciles with the host; general offline replay remains open.
 P Compiled first screens are measured on selected patterns.
 O General trusted gesture evidence and guest-frame policy remain open.

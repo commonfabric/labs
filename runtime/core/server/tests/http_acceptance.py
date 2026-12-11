@@ -21,14 +21,14 @@ from unittest.mock import patch
 
 
 @contextmanager
-def running_process(binary, database, port=0, *, stderr=None):
+def running_process(binary, database, port=0, *, stderr=None, startup_timeout=10):
     with subprocess.Popen(
         [binary, database, str(port)], stdout=subprocess.PIPE, stderr=stderr, text=True
     ) as child:
         try:
             with selectors.DefaultSelector() as ready:
                 ready.register(child.stdout, selectors.EVENT_READ)
-                assert ready.select(timeout=10), "Server startup did not complete"
+                assert ready.select(timeout=startup_timeout), "Server startup did not complete"
             line = child.stdout.readline().strip()
             prefix = "Compiled row server listening on http://127.0.0.1:"
             assert line.startswith(prefix), line
@@ -44,8 +44,8 @@ def running_process(binary, database, port=0, *, stderr=None):
 
 
 @contextmanager
-def running_server(binary, database, port=0):
-    with running_process(binary, database, port) as (_, bound):
+def running_server(binary, database, port=0, *, startup_timeout=10):
+    with running_process(binary, database, port, startup_timeout=startup_timeout) as (_, bound):
         yield bound
 
 

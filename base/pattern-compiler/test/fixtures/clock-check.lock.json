@@ -1,0 +1,58 @@
+{
+  "format": 1,
+  "lineage": "clock-check",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "19f253cd1c3405751318e072d85eaf8cf3c0a0f6adfaeec16986807a4e9a8553",
+      "name": "witnesses",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "2b1906fef0bd290b9a62638c73aa9b01f29596e13cc52378d8007a9caa26faf8",
+          "name": "day",
+          "storage": "day",
+          "type": "integer"
+        },
+        {
+          "id": "d1392df9d32dde3999d360b45100d896800aea8ee1b6e85116b8d4842729de8b",
+          "name": "millis",
+          "storage": "millis",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "d00e8d01613a5057bd3266ebd1f994aeb771b1d8fee86f95dd21502bb18666be",
+      "path": [
+        "output",
+        "day"
+      ]
+    },
+    {
+      "id": "a01666ff06f7bdb2c7133fe5771ccc7fc1fff427de7f4a02ee13702f56dfd04f",
+      "path": [
+        "output",
+        "witnesses"
+      ]
+    },
+    {
+      "id": "477603c20b55c5987e4c26badefe5ba4134d79d1391c20eca97b4a2fd9795d53",
+      "path": [
+        "verb",
+        "sample"
+      ]
+    },
+    {
+      "id": "534fa2a1fbb84b9e692faf901cc88aee7a10f6a4cd94088f60e1131632f6f4ae",
+      "path": [
+        "write",
+        "sample",
+        "witnesses"
+      ]
+    }
+  ]
+}

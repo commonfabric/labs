@@ -33,7 +33,7 @@ def image(path):
         return tuple(
             db.execute("SELECT * FROM " + table + " ORDER BY 1,2").fetchall()
             for table in (
-                "writer_meta", "rows", "receipts", "event_batches", "sessions", "spaces",
+                "writer_meta", "row_values", "receipts", "event_batches", "sessions", "spaces",
                 "crr_installed_patterns",
             )
         )

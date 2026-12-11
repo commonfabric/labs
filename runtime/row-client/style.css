@@ -24,6 +24,7 @@ textarea {
   font: inherit;
 }
 button,
+cf-button.vote::part(button),
 .action-link {
   border: 1px solid #c7cec2;
   border-radius: .5rem;
@@ -37,6 +38,7 @@ button:disabled {
   opacity: .66;
 }
 button:not(:disabled):hover,
+cf-button.vote:not([disabled]):hover::part(button),
 .action-link:hover {
   border-color: #4c7866;
 }
@@ -353,12 +355,14 @@ textarea {
   align-items: center;
   gap: .5rem;
 }
-.vote.green[aria-pressed="true"] {
+button.vote.green[aria-pressed="true"],
+cf-button.vote.green[aria-pressed="true"]::part(button) {
   background: #dbecc3;
   color: #143724;
   border-color: #639262;
 }
-.vote.red[aria-pressed="true"] {
+button.vote.red[aria-pressed="true"],
+cf-button.vote.red[aria-pressed="true"]::part(button) {
   background: #fff0e7;
   color: #842a18;
   border-color: #af5a47;
@@ -478,7 +482,8 @@ textarea {
     grid-column: 2;
   }
 }
-.vote.yellow[aria-pressed="true"] {
+button.vote.yellow[aria-pressed="true"],
+cf-button.vote.yellow[aria-pressed="true"]::part(button) {
   background: #f6edbf;
   color: #4b3b0b;
   border-color: #aa9252;

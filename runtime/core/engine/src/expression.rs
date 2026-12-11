@@ -404,6 +404,13 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
     })
 }
 
+fn trusted_time(context: &Context) -> Result<i64> {
+    context
+        .time
+        .filter(|time| (0..(1_i64 << 53)).contains(time))
+        .ok_or_else(|| failure("invalid_value", "Trusted admission time is required"))
+}
+
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
     let evaluate = |expression| eval(context, expression);
     match expression {
@@ -418,18 +425,8 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 .collect::<Result<_>>()?,
         )),
         Expr::Actor => Ok(json!(context.actor.id)),
-        Expr::Time => context
-            .time
-            .filter(|time| (0..(1_i64 << 53)).contains(time))
-            .map(|time| json!(time))
-            .ok_or_else(|| failure("invalid_value", "Trusted admission time is required")),
-        Expr::UtcDay => Ok(json!(
-            context
-                .time
-                .filter(|value| (0..(1_i64 << 53)).contains(value))
-                .unwrap_or_default()
-                / 86_400_000
-        )),
+        Expr::Time => Ok(json!(trusted_time(context)?)),
+        Expr::UtcDay => Ok(json!(trusted_time(context)? / 86_400_000)),
         Expr::EventId => context
             .id
             .map(|id| json!(id))

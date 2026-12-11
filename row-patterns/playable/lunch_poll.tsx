@@ -396,8 +396,7 @@ export default pattern<Poll, Output>((
         <section className="panel">
           <h2>Ranked lunch options</h2>
           <p className="meta">
-            Fewer rule-outs rank first. Likes break ties. Voting days follow
-            UTC.
+            Fewer rule-outs rank first. Likes break ties.
           </p>
           <ol className="ranking">
             {view.ranking.map((item, index) => (
@@ -432,7 +431,7 @@ export default pattern<Poll, Output>((
                   </p>
                 </div>
                 <div className="votes">
-                  <button
+                  <cf-button
                     type="button"
                     id={"vote-green-" + item.$key}
                     className="vote green"
@@ -446,8 +445,8 @@ export default pattern<Poll, Output>((
                       verbs.cast({ optionId: item.$key, color: "green" })}
                   >
                     Like
-                  </button>
-                  <button
+                  </cf-button>
+                  <cf-button
                     type="button"
                     id={"vote-yellow-" + item.$key}
                     className="vote yellow"
@@ -461,8 +460,8 @@ export default pattern<Poll, Output>((
                       verbs.cast({ optionId: item.$key, color: "yellow" })}
                   >
                     Neutral
-                  </button>
-                  <button
+                  </cf-button>
+                  <cf-button
                     type="button"
                     id={"vote-red-" + item.$key}
                     className="vote red"
@@ -476,7 +475,7 @@ export default pattern<Poll, Output>((
                       verbs.cast({ optionId: item.$key, color: "red" })}
                   >
                     Rule out
-                  </button>
+                  </cf-button>
                   {view.ownVotes.some((v) =>
                     v.optionId === item.$key
                   ) && (

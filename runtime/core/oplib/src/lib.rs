@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod collections;
 pub mod numeric;
 pub mod search;
 pub mod text;

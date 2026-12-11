@@ -132,7 +132,7 @@ impl Layout {
              ON CONFLICT(scope,row_key) DO UPDATE SET {assignments}",
         ))?
         .execute(params_from_iter(parameters))?;
-        super::row_storage::mark_typed(tx, super::row_storage::TYPED_SCHEMA_VERSION)?;
+        super::row_storage::mark_typed(tx, super::row_storage::TEXT_SCHEMA_VERSION)?;
         Ok(true)
     }
 

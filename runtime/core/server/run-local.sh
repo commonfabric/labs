@@ -19,7 +19,8 @@ esac
 mkdir -p "$(dirname "$destination")"
 cd "$(dirname "$0")/.."
 cargo build --locked --profile wasm-release --target-dir target --target wasm32-unknown-unknown -p commonfabric-core-wasm
-bash check-wasm-size.sh >&2
+cargo build --locked --profile wasm-release --target-dir target/search --target wasm32-unknown-unknown -p commonfabric-core-wasm --no-default-features
+bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm >&2
 cargo build --locked --release --target-dir target -p commonfabric-row-server
 if [ "$mode" = --package-release ]; then
   exec target/release/commonfabric-row-server --package-release "$destination"

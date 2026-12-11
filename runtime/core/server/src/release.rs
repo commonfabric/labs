@@ -16,10 +16,12 @@ pub(crate) type Assets = BTreeMap<String, (&'static str, Bytes)>;
 const MANIFEST: &str = "release.json";
 const BINARY: &str = "commonfabric-row-server";
 const CATALOG: &str = "demo-catalog.json";
+const CHECKLIST: &str = "fixtures/checklist.tsx";
 const TRACKER: &str = "implementation.html";
 const SHELL: &str = "index.html";
 const WASM: &str = "core.wasm";
-const FORMAT: u32 = 1;
+const SEARCH_WASM: &str = "search.wasm";
+const FORMAT: u32 = 2;
 
 const CLIENT_FILES: &[(&str, &str)] = &[
     ("app.js", "text/javascript"),
@@ -34,6 +36,10 @@ const CLIENT_FILES: &[(&str, &str)] = &[
     ("wasm-worker.js", "text/javascript"),
 ];
 const GENERATED: &[(&str, &[u8])] = &[
+    (
+        "src/bindings/cf-button.js",
+        include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-button.js")),
+    ),
     (
         "src/bindings/cf-input.js",
         include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-input.js")),
@@ -80,7 +86,7 @@ impl Inputs {
             .iter()
             .map(|(file, _)| *file)
             .chain(GENERATED.iter().map(|(file, _)| *file))
-            .chain([BINARY, CATALOG, SHELL, WASM]);
+            .chain([BINARY, CATALOG, CHECKLIST, SHELL, WASM, SEARCH_WASM]);
         if manifest.files.len() != expected.clone().count()
             || !expected
                 .into_iter()
@@ -145,6 +151,13 @@ impl Inputs {
         self.read_file(CATALOG, || self.catalog_path())
     }
 
+    pub(crate) fn checklist_source(&self) -> Result<String, Error> {
+        let bytes = self.read_file(CHECKLIST, || {
+            Self::core().join("../../row-patterns/samples/checklist.tsx")
+        })?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
     pub(crate) fn tracker(&self) -> Result<PathBuf, Error> {
         if let Some(path) = env::var_os("CF_ROW_IMPLEMENTATION").map(PathBuf::from) {
             if !path.is_absolute() {
@@ -159,7 +172,7 @@ impl Inputs {
             .join(TRACKER))
     }
 
-    fn payload(&self) -> Result<Assets, Error> {
+    fn payload(&self, packaging: bool) -> Result<Assets, Error> {
         let mut files = BTreeMap::new();
         for (file, mime) in CLIENT_FILES {
             files.insert(
@@ -186,13 +199,22 @@ impl Inputs {
             return Err("Invalid compiled host WebAssembly module".into());
         }
         files.insert(WASM.into(), ("application/wasm", wasm.into()));
+        let search = Self::core()
+            .join("target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm");
+        if self.0.is_some() || packaging || search.exists() {
+            let search = self.read_file(SEARCH_WASM, || search)?;
+            if !search.starts_with(b"\0asm\x01\0\0\0") {
+                return Err("Invalid compiled host search WebAssembly module".into());
+            }
+            files.insert(SEARCH_WASM.into(), ("application/wasm", search.into()));
+        }
         let shell = self.read_file(SHELL, || Self::client().join(SHELL))?;
         files.insert(SHELL.into(), ("text/html; charset=utf-8", shell.into()));
         Ok(files)
     }
 
     pub(crate) fn assets(&self, render: impl FnOnce(&str) -> String) -> Result<Assets, Error> {
-        let mut files = self.payload()?;
+        let mut files = self.payload(false)?;
         let (mime, shell) = files.remove(SHELL).ok_or("Missing browser shell")?;
         let mut assets: Assets = files
             .into_iter()
@@ -209,8 +231,9 @@ impl Inputs {
         if self.0.is_some() {
             return Err("Package the release from the build checkout".into());
         }
-        let payload = self.payload()?;
+        let payload = self.payload(true)?;
         let catalog = self.catalog()?;
+        let checklist = self.checklist_source()?;
         let tracker = fs::read(self.tracker()?)?;
         let executable = env::current_exe()?;
         fs::create_dir(destination)?;
@@ -227,7 +250,10 @@ impl Inputs {
         for (file, bytes) in payload
             .iter()
             .map(|(file, (_, bytes))| (file.as_str(), bytes.as_ref()))
-            .chain([(CATALOG, catalog.as_slice())])
+            .chain([
+                (CATALOG, catalog.as_slice()),
+                (CHECKLIST, checklist.as_bytes()),
+            ])
         {
             let path = destination.join(file);
             if let Some(parent) = path.parent() {

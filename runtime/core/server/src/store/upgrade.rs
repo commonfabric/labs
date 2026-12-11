@@ -266,6 +266,57 @@ impl Program {
         Ok(self)
     }
 
+    pub(super) fn checked_primitive_layouts(
+        &self,
+    ) -> Result<Vec<(String, super::locked_primitive::Layout)>> {
+        use super::locked_primitive::{Field, Kind, Layout};
+
+        if self.private_space || !self.layouts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(source) = &self.field_lock else {
+            return Ok(Vec::new());
+        };
+        let lock = check_lock(source, self)?;
+        let mut layouts = Vec::new();
+        for relation in lock.relations {
+            if relation.read != "all" || relation.name.contains('\0') {
+                continue;
+            }
+            let mut fields = Vec::new();
+            for field in relation.fields.into_iter().filter(|field| !field.retired) {
+                let kind = match field.kind.as_str() {
+                    "integer" => Kind::Integer,
+                    "boolean" => Kind::Boolean,
+                    "string" => Kind::String,
+                    _ => return Err(refused("Unknown checked field type")),
+                };
+                fields.push(Field {
+                    id: field.id,
+                    storage: field.storage,
+                    kind,
+                });
+            }
+            // The inspection projection supplies two JSON constructor arguments per column.
+            if fields.is_empty()
+                || fields.len() > 63
+                || fields.iter().any(|field| field.storage.contains('\0'))
+            {
+                continue;
+            }
+            fields.sort_by(|left, right| left.id.cmp(&right.id));
+            layouts.push((
+                relation.name,
+                Layout {
+                    relation_id: relation.id,
+                    fields,
+                },
+            ));
+        }
+        layouts.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(layouts)
+    }
+
     pub(super) fn checked_public_text_layout(
         &self,
         name: &str,
@@ -956,6 +1007,7 @@ pub(super) fn restore_programs(
                 _ => return Err(refused("A workload has conflicting installed plan digests")),
             }
         }
+        super::locked_primitive::check(db, workload, program)?;
     }
     Ok(())
 }
@@ -966,8 +1018,11 @@ fn migrate_relation(
     revision: u64,
     change: &Change,
     defaults: &Map<String, Value>,
+    typed: Option<&(
+        super::locked_primitive::Layout,
+        super::locked_primitive::Layout,
+    )>,
 ) -> Result<(u64, u64)> {
-    super::row_storage::demote_for_upgrade(tx, workload, &change.relation)?;
     let added = change
         .new
         .iter()
@@ -985,6 +1040,59 @@ fn migrate_relation(
         .iter()
         .filter(|(name, _)| !change.new.contains_key(*name))
         .collect();
+    let mut archive = tx.prepare(
+        "INSERT INTO crr_retired_columns(workload,revision,scope,relation,row_key,issuer,values_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+    )?;
+    let mut transform = |scope: &str, key: &str, mut body: Map<String, Value>| {
+        if body.len() != change.old.len()
+            || change
+                .old
+                .iter()
+                .any(|(name, field)| !body.get(name).is_some_and(|value| scalar(value, field)))
+        {
+            return Err(refused(
+                "A stored row does not match its installed field lock",
+            ));
+        }
+        let issuer = body
+            .get("issuer")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut archived = Map::new();
+        for (name, field) in &removed {
+            archived.insert(
+                field.id.clone(),
+                body.remove(*name).expect("the old row was checked"),
+            );
+        }
+        let retired = archived.len() as u64;
+        if retired != 0 {
+            archive.execute(params![
+                workload,
+                revision,
+                scope,
+                change.relation,
+                key,
+                issuer,
+                Value::Object(archived).to_string()
+            ])?;
+        }
+        for (name, value) in &added {
+            body.insert((*name).clone(), (*value).clone());
+        }
+        Ok((body, retired))
+    };
+    if let Some(layouts) = typed {
+        return super::locked_primitive::rewrite(
+            tx,
+            workload,
+            &change.relation,
+            layouts,
+            transform,
+        );
+    }
+    super::row_storage::demote_for_upgrade(tx, workload, &change.relation)?;
     let scopes = {
         let mut select = tx.prepare("SELECT scope FROM spaces WHERE workload=?1 ORDER BY scope")?;
         select
@@ -994,17 +1102,28 @@ fn migrate_relation(
     let mut updated = 0;
     let mut retained = 0;
     for scope in scopes {
-        let mut cursor = String::new();
+        let mut cursor = None;
         loop {
             let rows = {
-                let mut select = tx.prepare(
+                let boundary = if cursor.is_some() {
+                    "row_key>?4"
+                } else {
+                    "row_key>=?4"
+                };
+                let mut select = tx.prepare(&format!(
                     "SELECT row_key,body FROM rows WHERE workload=?1 AND scope=?2 AND relation=?3
-                 AND row_key>?4 ORDER BY row_key LIMIT 256",
-                )?;
+                     AND {boundary} ORDER BY row_key LIMIT 256"
+                ))?;
                 select
-                    .query_map(params![workload, scope, change.relation, cursor], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                    })?
+                    .query_map(
+                        params![
+                            workload,
+                            scope,
+                            change.relation,
+                            cursor.as_deref().unwrap_or("")
+                        ],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                    )?
                     .collect::<rusqlite::Result<Vec<_>>>()?
             };
             if rows.is_empty() {
@@ -1013,43 +1132,9 @@ fn migrate_relation(
             let mut write = tx.prepare(
             "UPDATE rows SET body=?1 WHERE workload=?2 AND scope=?3 AND relation=?4 AND row_key=?5",
         )?;
-            let mut archive = tx.prepare(
-            "INSERT INTO crr_retired_columns(workload,revision,scope,relation,row_key,issuer,values_json)
-             VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        )?;
             for (key, body) in rows {
-                let mut body: Map<String, Value> = serde_json::from_str(&body)?;
-                if body.len() != change.old.len()
-                    || change.old.iter().any(|(name, field)| {
-                        !body.get(name).is_some_and(|value| scalar(value, field))
-                    })
-                {
-                    return Err(refused(
-                        "A stored row does not match its installed field lock",
-                    ));
-                }
-                let mut archived = Map::new();
-                for (name, field) in &removed {
-                    archived.insert(
-                        field.id.clone(),
-                        body.remove(*name).expect("the old row was checked"),
-                    );
-                }
-                if !archived.is_empty() {
-                    retained += archived.len() as u64;
-                    archive.execute(params![
-                        workload,
-                        revision,
-                        scope,
-                        change.relation,
-                        key,
-                        body.get("issuer").and_then(Value::as_str),
-                        Value::Object(archived).to_string(),
-                    ])?;
-                }
-                for (name, value) in &added {
-                    body.insert((*name).clone(), (*value).clone());
-                }
+                let (body, fields) = transform(&scope, &key, serde_json::from_str(&body)?)?;
+                retained += fields;
                 write.execute(params![
                     Value::Object(body).to_string(),
                     workload,
@@ -1058,7 +1143,7 @@ fn migrate_relation(
                     key
                 ])?;
                 updated += 1;
-                cursor = key;
+                cursor = Some(key);
             }
         }
     }
@@ -1146,7 +1231,6 @@ impl Store {
         }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
-        next.windows = old.windows.clone();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1181,6 +1265,7 @@ impl Store {
                 ));
             }
         }
+        let primitive = super::locked_primitive::cutover(&tx, workload, old, &next)?;
         super::locked_text::install_program(&tx, workload, &next)?;
         let boundary: i64 = tx.query_row(
             "SELECT coalesce(max(sequence),0) FROM event_batches",
@@ -1207,11 +1292,20 @@ impl Store {
         let mut updated = 0;
         let mut retired = 0;
         for change in &changes {
-            let (rows, fields) =
-                migrate_relation(&tx, workload, next_lock.revision, change, &defaults)?;
+            let (rows, fields) = migrate_relation(
+                &tx,
+                workload,
+                next_lock.revision,
+                change,
+                &defaults,
+                primitive.rewritten.get(&change.relation),
+            )?;
             updated += rows;
             retired += fields;
         }
+        primitive.finish(&tx, workload)?;
+        super::locked_primitive::check(&tx, workload, &next)?;
+        next.install_windows(workload, &tx)?;
         let carry = carries_lunch
             .then(|| super::lunch_period::carry_undated(&tx))
             .transpose()?;

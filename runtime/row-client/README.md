@@ -215,18 +215,27 @@ inventories. Counts refer to tag names, not rendered instances.
 All four originals use cf-button, cf-input and cf-screen. The compiled Checklist
 binds cf-input on demand. Its host handle supports draft writes, reset, IME
 composition and one submit per gesture. Its authored accessible name belongs on
-the registered element. The four workload demos currently use native controls.
-Matching the original card layout can proceed independently of components that
-need host services, such as profile badges, cell links, space creation and
-authorship displays. Their binding needs the corresponding host identity,
-navigation or authorization contract.
+the registered element. The three Lunch Poll vote colors bind the original
+`cf-button` to an exported cast verb. The browser first mounts a native button,
+then transfers the current row and keyboard focus when the component loads. A
+failed component download leaves the native action usable. Each button posts one
+vote for a click, Space or Enter. A cold module contains 68,488 bytes of
+JavaScript (21,325 bytes with gzip on the local build). Matching the original
+card layout can proceed independently of components that need host services,
+such as profile badges, cell links, space creation and authorship displays.
+Their binding needs the corresponding host identity, navigation or authorization
+contract.
 
 ### Opening a screen by its address
 
 Open `/default/top/2884` to read topic 2884 from the single-space server. On a
 directory server, the first segment is the configured space name. A topic link
 opens a standalone discussion. Back to board opens the board, and browser Back
-and Forward revisit the previous screens. Existing hash links continue to open.
+and Forward revisit the previous screens. Clicking a card keeps the current
+board and its subscription alive. The card supplies a preview while the client
+reads the selected discussion. Returning to an unfiltered board reuses its
+current cards. Opening the address in a fresh tab includes the selected topic in
+the first authorized board response. Existing hash links continue to open.
 
 Installed patterns open at `/<space>/<workload-slug>`. Home generates a
 FabriChat member link for a personal or shared room. The server resolves the

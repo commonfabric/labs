@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 use crate::{Failure, Result};
 
 const BALLOT_SCHEMA_VERSION: u32 = 2;
-pub(super) const TYPED_SCHEMA_VERSION: u32 = 3;
+pub(super) const TEXT_SCHEMA_VERSION: u32 = 3;
+pub(super) const TYPED_SCHEMA_VERSION: u32 = 4;
 
 const POLL: &str = "lunch_poll";
 const STRINGS: [&str; 3] = ["issuer", "optionId", "color"];
@@ -116,6 +117,7 @@ impl Layout {
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     super::locked_text::install_schema(db)?;
+    super::locked_primitive::install_schema(db)?;
     for layout in LAYOUTS {
         // Identifiers come only from the locked layout constants above.
         let Layout {
@@ -201,6 +203,7 @@ pub(super) fn refresh_view(db: &Connection) -> Result<()> {
         .expect("write compatibility view SQL");
     }
     view.push_str(&super::locked_text::projection(db)?);
+    view.push_str(&super::locked_primitive::projection(db)?);
     let existing: Option<String> = db
         .query_row(
             "SELECT sql FROM sqlite_schema WHERE type='view' AND name='row_values'",
@@ -233,12 +236,14 @@ pub(super) enum Stored<'a> {
     Json(&'a [u8]),
     Ballot([&'a [u8]; 3], Option<[i64; 2]>),
     LockedText(Vec<(&'a str, &'a [u8])>),
+    Primitive(Vec<(&'a str, super::locked_primitive::Primitive<'a>)>),
 }
 
 impl Stored<'_> {
     pub(super) fn byte_len(&self) -> usize {
         match self {
             Self::LockedText(fields) => fields.iter().map(|(_, bytes)| bytes.len()).sum(),
+            Self::Primitive(fields) => fields.iter().map(|(_, value)| value.byte_len()).sum(),
             Self::Json(bytes) => bytes.len(),
             Self::Ballot(fields, period) => {
                 fields.iter().map(|field| field.len()).sum::<usize>()
@@ -255,6 +260,10 @@ impl Stored<'_> {
                     let text = std::str::from_utf8(bytes).map_err(Failure::internal)?;
                     Ok((name.into(), Value::String(text.into())))
                 })
+                .collect(),
+            Self::Primitive(fields) => fields
+                .into_iter()
+                .map(|(name, value)| Ok((name.into(), value.decode()?)))
                 .collect(),
             Self::Json(bytes) => Ok(serde_json::from_slice(bytes)?),
             Self::Ballot(fields, period) => {
@@ -303,6 +312,9 @@ pub(super) fn seek(
         && let Some(row) = layout.seek(db, scope, key)?
     {
         return Ok(Some(row));
+    }
+    if let Some(layout) = super::locked_primitive::lookup(db, workload, relation)? {
+        return layout.seek(db, workload, scope, key);
     }
     let body: Option<String> = db
         .prepare_cached(
@@ -360,10 +372,22 @@ pub(super) fn visit(
     if relation.is_none_or(|relation| relation == super::locked_text::REACTIONS)
         && let Some(layout) =
             super::locked_text::lookup(db, workload, super::locked_text::REACTIONS)?
-    {
-        return layout.visit(db, scope, None, |key, row| {
+        && !layout.visit(db, scope, None, |key, row| {
             read(super::locked_text::REACTIONS, key, row)
-        });
+        })?
+    {
+        return Ok(false);
+    }
+    if let Some(relation) = relation {
+        if let Some(layout) = super::locked_primitive::lookup(db, workload, relation)? {
+            return layout.visit(db, workload, scope, |key, row| read(relation, key, row));
+        }
+    } else {
+        for (name, layout) in super::locked_primitive::layouts(db, workload)? {
+            if !layout.visit(db, workload, scope, |key, row| read(&name, key, row))? {
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }
@@ -427,6 +451,12 @@ pub(super) fn write(
             return Ok(());
         }
         layout.delete(tx, scope, key)?;
+    }
+    if let Some(layout) = super::locked_primitive::lookup(tx, workload, relation)? {
+        return match row {
+            Some(row) => layout.write(tx, workload, scope, key, row),
+            None => layout.delete(tx, workload, scope, key),
+        };
     }
     if let Some(row) = row {
         write_json(tx, workload, scope, relation, key, row)?;

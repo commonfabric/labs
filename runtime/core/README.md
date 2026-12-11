@@ -15,8 +15,9 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
-node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi
-bash check-wasm-size.sh
+cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 ```
 
 The WebAssembly test command runs the Cargo test executable in Node's
@@ -150,3 +151,38 @@ atoms on each side and caps the sum of pair products at 200,000. The allocation
 export still has the workspace's general request buffer limit. The decoder
 returns a stable error code for unsupported versions, malformed or noncanonical
 frames, request limits, and unknown policy indexes.
+
+## Local value operations
+
+The native ABI binary accepts `--operation` for a local operation frame. The
+default Wasm build exports `run_operation(address, len)` through the same
+byte-buffer contract as `check_flows`.
+
+```sh
+printf '%s\n' '{"version":1,"family":"array","operation":"length","inputs":[{"kind":"array","value":[{"kind":"null"}]}],"fuel":1000}' |
+  target/debug/commonfabric-core-abi --operation
+```
+
+This returns the binary64 encoding for length 1 and the charged fuel. Version 1
+requires compact canonical JSON and bounds requests at 128 KiB, replies at 4
+MiB, and the supplied fuel at 32 Mi units. Strings carry UTF-16 code units,
+binary64 values carry 16 lowercase hexadecimal digits, and records carry ordered
+key/value entries. The entry point runs local values without an installed row
+plan or database. The ABI replay checks outputs, decoder faults, and fuel across
+both builds using the checked-in JavaScript vectors.
+
+The release also supplies a lazy `search.wasm` using the same `run_operation`
+byte contract for the `search` family. It implements tokenization, text ranking
+over caller-supplied rows, numeric vectors, and exact nearest distance. The
+native CLI accepts these operations alongside the existing families. The Topics
+worker requests this module on an explicit search and can preview zero matches
+for a token-empty query. The application opens the authenticated search
+subscription independently and uses the server's authoritative result. Topics
+startup and Lunch prediction do not request the search module.
+
+On the local release build, the default Wasm was 247,266 gzip bytes and the lazy
+search module was 106,310 gzip bytes, 353,576 bytes in total. The default module
+remains subject to the existing 250,000-byte guard. The reported aggregate
+includes both gzip assets and excludes JavaScript and transport headers. The
+source server serves the raw Wasm assets (786,643 bytes default plus 268,277
+bytes lazy in the same build).

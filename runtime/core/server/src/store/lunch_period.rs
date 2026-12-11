@@ -1,7 +1,5 @@
 //! Durable calendar for the verified Lunch Poll plan.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use crate::{Failure, Result};
 use jiff::{Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -9,16 +7,7 @@ use serde_json::{Value, json};
 
 use super::Program;
 
-pub(crate) const MILLIS_PER_DAY: i64 = 86_400_000;
-
-pub(crate) fn host_millis() -> Result<i64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(Failure::internal)?
-        .as_millis()
-        .try_into()
-        .map_err(Failure::internal)
-}
+use super::view_clock::{MILLIS_PER_DAY, host_millis};
 
 pub(super) fn supported(program: &Program) -> bool {
     program.digest == super::upgrade::LUNCH_V6

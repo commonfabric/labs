@@ -10,6 +10,22 @@ async function check(origin) {
     page.setDefaultTimeout(8000);
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
+    let allowButton;
+    const holdButton = new Promise((resolve) => {
+      allowButton = resolve;
+    });
+    await page.route("**/src/bindings/cf-button.js", async (route) => {
+      await holdButton;
+      await route.continue();
+    });
+    let casts = 0;
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/event" &&
+        request.postDataJSON()?.action === "cast"
+      ) casts++;
+    });
     const wasm = page.waitForResponse((response) =>
       new URL(response.url()).pathname === "/core.wasm"
     );
@@ -20,11 +36,88 @@ async function check(origin) {
     const result = await wasm;
     assert.ok(result.ok());
     assert.equal(result.headers()["content-type"], "application/wasm");
-    await page.getByRole("button", { name: "Like Salad", exact: true }).click();
+    const like = page.getByRole("button", { name: "Like Salad", exact: true });
+    assert.equal(await like.evaluate((el) => el.localName), "button");
+    await like.click();
     await page.getByText("1 liked", { exact: false }).first().waitFor();
     await page.locator("#content[data-wasm-evaluations]").waitFor();
+    const neutral = page.getByRole("button", {
+      name: "Neutral Salad",
+      exact: true,
+    });
+    await page.locator("#notice").filter({ hasText: /^Saved$/ }).waitFor();
+    await neutral.focus();
+    allowButton();
+    await page.locator('cf-button[aria-label="Neutral Salad"]').waitFor();
+    assert.equal(
+      await neutral.evaluate((el) => el === el.ownerDocument.activeElement),
+      true,
+    );
+    await neutral.press("Space");
+    await page.locator(
+      'cf-button[aria-label="Neutral Salad"][aria-pressed="true"]',
+    ).waitFor();
+    await page.locator("#notice").filter({ hasText: /^Saved$/ }).waitFor();
+    await like.press("Enter");
+    await page.locator(
+      'cf-button[aria-label="Like Salad"][aria-pressed="true"]',
+    ).waitFor();
+    assert.equal(casts, 3);
     await page.goto(origin + "/default/top/1");
     await page.getByRole("heading", { name: /Release launch/ }).waitFor();
+    let searchAssets = 0;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname === "/search.wasm") searchAssets++;
+    });
+    await page.goto(origin + "/#topics");
+    await page.getByRole("heading", { name: "Board" }).waitFor();
+    const input = page.getByLabel("Search topics", { exact: true });
+    await input.waitFor();
+    assert.equal(
+      searchAssets,
+      0,
+      "No search module on the Topics first screen",
+    );
+
+    let release;
+    const hold = new Promise((resolve) => {
+      release = resolve;
+    });
+    let requested;
+    const searchRequest = new Promise((resolve) => {
+      requested = resolve;
+    });
+    let routed;
+    const forwarded = new Promise((resolve) => {
+      routed = resolve;
+    });
+    await page.route("**/api/search/subscribe?**", async (request) => {
+      requested();
+      await hold;
+      await request.continue();
+      routed();
+    }, { times: 1 });
+    const lazy = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/search.wasm"
+    );
+    try {
+      await input.fill("!!!");
+      await page.getByRole("button", { name: "Search", exact: true }).click();
+      await searchRequest;
+      const sidecar = await lazy;
+      assert.ok(sidecar.ok());
+      assert.equal(sidecar.headers()["content-type"], "application/wasm");
+      // The authority response has not arrived. Only the local tokenizer can
+      // recognize this query as empty while its request is held.
+      await page.getByText("0 matches", { exact: true }).waitFor();
+    } finally {
+      release();
+    }
+    await forwarded;
+    await input.fill("release");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByText("1 match", { exact: true }).waitFor();
+    assert.equal(searchAssets, 1, "The normal query reuses the lazy worker");
     await page.goto(origin + "/source/topics");
     await page.getByRole("heading", { name: "Topics pattern source" })
       .waitFor();

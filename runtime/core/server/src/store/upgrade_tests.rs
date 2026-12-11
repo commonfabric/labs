@@ -82,21 +82,17 @@ fn populate(store: &mut Store, count: usize) {
     for name in ["", "private-room"] {
         open_space(&tx, NAME, name, program).unwrap();
     }
-    {
-        let mut statement = tx.prepare(
-            "INSERT INTO rows(workload,scope,relation,row_key,body) VALUES (?1,?2,'entries',?3,?4)",
-        ).unwrap();
-        for index in 0..count {
-            statement
-                .execute(params![
-                    NAME,
-                    if index % 2 == 0 { "" } else { "private-room" },
-                    format!("{index:06}"),
-                    json!({"title":format!("Note {index}"),"issuer":"ada","oldFlag":true})
-                        .to_string()
-                ])
-                .unwrap();
-        }
+    for index in 0..count {
+        let row = json!({"title":format!("Note {index}"),"issuer":"ada","oldFlag":true});
+        crate::store::row_storage::write(
+            &tx,
+            NAME,
+            if index % 2 == 0 { "" } else { "private-room" },
+            "entries",
+            &format!("{index:06}"),
+            row.as_object(),
+        )
+        .unwrap();
     }
     tx.commit().unwrap();
 }
@@ -114,7 +110,7 @@ fn state(store: &Store) -> (String, String, u64) {
         .db
         .query_row(
             "SELECT group_concat(body, '
-') FROM (SELECT body FROM rows WHERE workload=?1 ORDER BY scope,row_key)",
+') FROM (SELECT body FROM row_values WHERE workload=?1 ORDER BY scope,row_key)",
             [NAME],
             |row| row.get(0),
         )
@@ -132,7 +128,7 @@ fn defaults() -> Map<String, Value> {
     [(identity(5), json!(false))].into_iter().collect()
 }
 
-fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
+fn submit_event(store: &mut Store, token: &str, event: Event) -> Result<crate::store::Turn> {
     let (reply, _) = oneshot::channel();
     store
         .submit(&[Admission {
@@ -140,20 +136,27 @@ fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
             incoming: None,
             attachments: None,
             token: Some(token.to_owned()),
-            event: Event {
-                id: Uuid::new_v4(),
-                workload: "lunch_poll".into(),
-                action: action.into(),
-                args,
-                instance: None,
-            },
+            event,
             reply,
-        }])
-        .unwrap()
+        }])?
         .pop()
-        .unwrap()
-        .unwrap()
-        .status
+        .expect("one admission produces one outcome")
+}
+
+fn submit(store: &mut Store, token: &str, action: &str, args: Value) -> u16 {
+    submit_event(
+        store,
+        token,
+        Event {
+            id: Uuid::new_v4(),
+            workload: "lunch_poll".into(),
+            action: action.into(),
+            args,
+            instance: None,
+        },
+    )
+    .unwrap()
+    .status
 }
 
 #[test]
@@ -364,24 +367,138 @@ fn an_installed_pattern_upgrade_keeps_its_catalog_and_archives_its_source() {
     let directory = TempDirectory::new();
     let path = directory.0.join("catalog.sqlite");
     let mut store = Store::open(&path, BTreeMap::new()).unwrap();
+    let view = json!({"latest":{"$":"rows","table":"entries","project":["$key","title"],
+        "sort":[{"field":"$key","desc":true}],"limit":2}});
     let mut initial = artifact(true);
+    initial.plan["view"] = view.clone();
     initial.source = Some("old source".to_owned());
     initial.display = Some(json!({"title":"My pattern"}));
     store.install_pattern(NAME, initial).unwrap();
+    populate(&mut store, 4);
+    let (writer, token) = store
+        .register_session(crate::session_role::Role::Writer)
+        .unwrap();
+    let event_id = Uuid::new_v4();
+    let append = || Event {
+        id: event_id,
+        workload: NAME.into(),
+        action: "append".into(),
+        args: json!({"title":"Persisted β"}),
+        instance: None,
+    };
+    let receipt = submit_event(&mut store, &token, append()).unwrap().reply;
+    let before = state(&store);
+    let layout = crate::store::locked_primitive::lookup(&store.db, NAME, "entries")
+        .unwrap()
+        .unwrap();
+    let table = layout.table(NAME);
+    let window_indexes = |store: &Store| -> Vec<String> {
+        let mut statement = store.db.prepare(
+            "SELECT name FROM sqlite_schema WHERE tbl_name=? AND name LIKE 'window_%' ORDER BY name",
+        ).unwrap();
+        statement
+            .query_map([&table], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let indexes = window_indexes(&store);
+    assert_eq!(indexes.len(), 1);
 
     let mut candidate = artifact(false);
+    candidate.plan["view"] = view;
     assert!(matches!(
         store.upgrade_workload(NAME, candidate.clone(), defaults()),
         Err(error) if error.message == "An upgrade must include the rewritten authoring source"
     ));
     candidate.source = Some("new source".to_owned());
-    store.upgrade_workload(NAME, candidate, defaults()).unwrap();
+    assert!(matches!(
+        store.upgrade_workload(NAME, candidate.clone(), [(identity(5),json!("false"))].into_iter().collect()),
+        Err(error) if error.message == "A new field lacks a typed default"
+    ));
+
+    store
+        .db
+        .execute_batch(
+            "CREATE TRIGGER fail_typed_cutover BEFORE INSERT ON crr_plan_cutovers
+         BEGIN SELECT RAISE(ABORT,'cutover fixture fault'); END;",
+        )
+        .unwrap();
+    assert!(
+        store
+            .upgrade_workload(NAME, candidate.clone(), defaults())
+            .is_err()
+    );
+    assert_eq!(state(&store), before);
+    assert_eq!(window_indexes(&store), indexes);
+    let archived: u64 = store
+        .db
+        .query_row("SELECT count(*) FROM crr_retired_columns", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(archived, 0);
+    store
+        .db
+        .execute_batch("DROP TRIGGER fail_typed_cutover")
+        .unwrap();
+    let report = store.upgrade_workload(NAME, candidate, defaults()).unwrap();
+    assert_eq!(report["instances"], 2);
+    assert_eq!(report["rewrittenRows"], 5);
+    assert_eq!(report["retainedFields"], 5);
+    assert_eq!(window_indexes(&store), indexes);
     drop(store);
 
-    let reopened = Store::open(&path, BTreeMap::new()).unwrap();
+    let mut reopened = Store::open(&path, BTreeMap::new()).unwrap();
     let active = reopened.pattern_artifact(NAME).unwrap().unwrap();
     assert_eq!(active.source.as_deref(), Some("new source"));
     assert_eq!(active.display.unwrap()["title"], "My pattern");
+    let retry = submit_event(&mut reopened, &token, append()).unwrap();
+    assert_eq!(retry.reply, receipt);
+    assert!(retry.change.is_none());
+    assert_eq!(window_indexes(&reopened), indexes);
+    assert!(
+        reopened.programs[NAME]
+            .windows
+            .as_ref()
+            .is_some_and(|windows| windows.len() == 1)
+    );
+    assert_eq!(
+        reopened.read(NAME, &writer.id, None).unwrap().reply["view"]["latest"][0]["title"],
+        "Persisted β"
+    );
+    let (legacy, typed): (u64, u64) = reopened
+        .db
+        .query_row(
+            &format!(
+                "SELECT (SELECT count(*) FROM rows WHERE workload=?1),
+                  (SELECT count(*) FROM {table} WHERE typeof(f_{})='blob' AND f_{}=0)",
+                identity(2),
+                identity(5)
+            ),
+            [NAME],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((legacy, typed), (0, 5));
+    let scopes = reopened
+        .db
+        .prepare(
+            "SELECT scope,count(*) FROM row_values WHERE workload=?1 GROUP BY scope ORDER BY scope",
+        )
+        .unwrap()
+        .query_map([NAME], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(scopes, [("".into(), 3), ("private-room".into(), 2)]);
+    let retained: u64 = reopened.db.query_row(
+        "SELECT count(*) FROM crr_retired_columns WHERE workload=?1 AND issuer=?2 AND json_type(values_json,?3)='true'",
+        params![NAME, writer.id, format!("$.{}",identity(4))], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(retained, 1);
     let previous: String = reopened
         .db
         .query_row(

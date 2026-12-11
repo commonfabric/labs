@@ -19,7 +19,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Rows = BTreeMap<String, Item>;
 
 const PLAN: &str = "a22b1b0b4df3095d53468cfcbf66cb26bde21f3c43346c5ff8ed6d26310a33fd";
-const SOURCE: &str = include_str!("../../../../../row-patterns/samples/checklist.tsx");
+const SOURCE_DIGEST: &str = "5eb4a0d4f61bffb147deafc18c47e9412b6671d0e6b5b2b87055fcef5ebbef3a";
 const BRANCH_DATABASE: &str = "branch.sqlite";
 const FORMAT: u32 = 1;
 
@@ -169,8 +169,11 @@ fn sync_dir(path: &Path) -> Result<()> {
     Ok(fs::File::open(path)?.sync_all()?)
 }
 
-pub(crate) fn checkpoint(database: &Path, output: &Path) -> Result<PathBuf> {
+pub(crate) fn checkpoint(database: &Path, output: &Path, source: String) -> Result<PathBuf> {
     private(output)?;
+    if digest(source.as_bytes()) != SOURCE_DIGEST {
+        return Err("Unexpected Checklist rehearsal source".into());
+    }
     let mut db = read_database(database)?;
     let tx = db.transaction()?;
     let state = position(&tx, None)?;
@@ -182,7 +185,7 @@ pub(crate) fn checkpoint(database: &Path, output: &Path) -> Result<PathBuf> {
     let mut artifact: Artifact = serde_json::from_str(&encoded)?;
     verified(&artifact)?;
     // Only the known fixture source and minimal display metadata move.
-    artifact.source = Some(SOURCE.to_owned());
+    artifact.source = Some(source);
     artifact.display = Some(json!({"title":"Checklist rehearsal"}));
     let bytes = serde_json::to_vec(&Checkpoint {
         format: FORMAT,
@@ -222,7 +225,11 @@ fn load_checkpoint(path: &Path) -> Result<(String, Checkpoint)> {
         return Err("Unsupported checkpoint format".into());
     }
     verified(&point.artifact)?;
-    if point.artifact.source.as_deref() != Some(SOURCE)
+    if point
+        .artifact
+        .source
+        .as_ref()
+        .is_none_or(|source| digest(source.as_bytes()) != SOURCE_DIGEST)
         || point.artifact.display != Some(json!({"title":"Checklist rehearsal"}))
     {
         return Err("Unexpected source or display in the Checklist checkpoint".into());

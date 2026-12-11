@@ -6,11 +6,14 @@
 mod browser {
     use std::cell::RefCell;
 
+    #[cfg(feature = "engine")]
     use commonfabric_core_engine::CompiledPlan;
+    #[cfg(feature = "engine")]
     use serde_json::{Value, json};
 
     thread_local! {
         static INPUT: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
+        #[cfg(feature = "engine")]
         static PLAN: RefCell<Option<CompiledPlan>> = const { RefCell::new(None) };
         static OUTPUT: RefCell<Option<Box<[u8]>>> = const { RefCell::new(None) };
     }
@@ -37,6 +40,7 @@ mod browser {
     /// Consumes the matching input buffer and returns the reply address and length.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
+    #[cfg(feature = "engine")]
     pub extern "C" fn evaluate(address: u32, len: u32) -> u64 {
         exchange(address, len, commonfabric_core_engine::evaluate_json)
     }
@@ -44,13 +48,26 @@ mod browser {
     /// Runs the stateless, versioned flow-check entry point.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
+    #[cfg(feature = "engine")]
     pub extern "C" fn check_flows(address: u32, len: u32) -> u64 {
         exchange(address, len, commonfabric_core_abi::check_flows)
+    }
+
+    /// Runs a deterministic collection operation over a bounded local value.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn run_operation(address: u32, len: u32) -> u64 {
+        #[cfg(feature = "engine")]
+        let execute = commonfabric_core_abi::run_operation;
+        #[cfg(not(feature = "engine"))]
+        let execute = commonfabric_core_abi::run_search;
+        exchange(address, len, execute)
     }
 
     /// Installs a verified plan in this instance for subsequent prepared requests.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
+    #[cfg(feature = "engine")]
     pub extern "C" fn install(address: u32, len: u32) -> u64 {
         exchange(address, len, |input| {
             PLAN.with_borrow_mut(|slot| {
@@ -77,6 +94,7 @@ mod browser {
     /// Evaluates a request against the installed plan.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
+    #[cfg(feature = "engine")]
     pub extern "C" fn evaluate_prepared(address: u32, len: u32) -> u64 {
         exchange(address, len, |input| {
             PLAN.with_borrow(|plan| {

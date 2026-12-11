@@ -155,6 +155,18 @@ This fixture rehearsal materializes a copy. Copy-on-write overlays, protected
 workloads, live grant propagation, effect simulation, merge, undo, and in-place
 recovery are deferred.
 
+## Clock-dependent views
+
+Authored views can read the host's UTC day. The host records that day for each
+clock-dependent partition and advances its view revision when the day advances.
+Open scoped subscriptions check for this change on the host's minute clock. The
+recorded day keeps a view stable if the wall clock moves backwards.
+
+Events receive a separate trusted admission stamp. Retries reuse the recorded
+stamp, and client arguments cannot replace it. The evaluator rejects missing or
+invalid stamps when it evaluates a time expression. A stamp of zero is the Unix
+epoch and evaluates to UTC day zero.
+
 ## Lunch Poll timezone
 
 Before the first dated observation or V5 ballot carry, configure the stopped
@@ -218,7 +230,7 @@ before-images from either layout. The read-only `row_values` projection is
 available to store inspection tools.
 
 A first typed write sets database format 2 in its transaction. The server and
-backup tooling accept formats 1 through 3. Older binaries refuse formats above
+backup tooling accept formats 1 through 4. Older binaries refuse formats above
 their supported version. A schema upgrade that rewrites ballot fields can first
 move the affected relation to the JSON migration representation in the upgrade
 transaction.
@@ -249,6 +261,40 @@ can be up to 2 MiB, each message up to eight files and 8 MiB, and each room up
 to 256 files and 32 MiB. The download route checks current room admission again.
 A stopped v5→v6 upgrade preserves existing message rows, attachments, and
 receipts.
+
+## Primitive columns for new authored installations
+
+A first installation through the private operator socket can use strict SQLite
+tables for its public, compiler-locked integer, string, and boolean relations.
+The checked relation ID and installed pattern name identify the table. Stable
+field IDs identify its columns. Event admission, replay receipts, ownership
+checks, and read projection use the ordinary host path. Supported bounded public
+windows seek a visibility-leading typed index. `row_values` projects all backing
+layouts for operator inspection and backup verification.
+
+The first such installation records database format 4 in the install
+transaction. Use a format-4-capable host for that database and its backups.
+Existing independently installed patterns retain their JSON tables on reopen and
+exact install retry. Issuer-filtered or private relations and the older
+specialized collection layouts keep their existing storage.
+
+A checked upgrade keeps existing relation and field IDs. A source rename keeps
+the same column. Field addition copies existing rows with a typed default, and
+retirement preserves the old values and issuer in the retired field archive. The
+transaction replaces the typed table, rebuilds its inspection projection and
+window indexes, and publishes the cutover together. Reopening validates the
+typed descriptor against the active cutover. Receipt retries continue to return
+their original outcome.
+
+The [Typed Board sample](../../../row-patterns/samples/typed-board.ts) and
+[storage acceptance](tests/typed_installation.py) exercise signed integers,
+exact UTF-8, booleans, stable keys, an indexed five-item window, receipt replay,
+private visibility, reopening, inspection, and snapshot restore.
+
+On the local 13-row fixture, both warmed SQLite statements sought an index and
+returned the same five rows. SQLite 3.54.1 counted 64 VM steps to return three
+typed columns and 43 to return one JSON body per row. The counts cover SQLite
+execution. The typed path decodes the returned columns directly.
 
 ## Field-locked FabriChat reactions
 
@@ -363,6 +409,18 @@ installing the row client's Chromium test dependencies.
 
 The derived request scheduler remains gated on the specification ruling for a
 read that causes a durable write and exposes a viewer's demand to a sink.
+
+## Public Topics detail subscriptions
+
+The local public board indexes prose references written as `[label][#42]` by
+source and target number. The index rebuilds from local topic bodies on first
+open and updates in the filing or edit transaction. The detail read combines
+these links with the public archive's preserved mention metadata. The stored
+body and executable plan are unchanged.
+
+`GET /api/topic/subscribe?key=%5B42%5D&seen=STAMP` attaches to one admitted
+topic. A matching stamp receives a ready frame without repeating the detail. The
+feed sends changed authorized detail and closes when access is lost.
 
 ## Named spaces and peer reads
 

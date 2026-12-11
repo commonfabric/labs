@@ -28,3 +28,36 @@ pub fn same_record(left: &Map<String, Value>, right: &Map<String, Value>) -> boo
             .iter()
             .all(|(key, value)| right.get(key).is_some_and(|other| same_json(value, other)))
 }
+
+/// Static types supported by these function bodies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScalarType {
+    Bool,
+    Int,
+    Number,
+    String,
+    Unit,
+}
+
+/// Immutable scalar values. Binary64 holds its bits; strings hold UTF-16 units.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScalarValue {
+    Bool(bool),
+    Int(i64),
+    Number(u64),
+    String(Vec<u16>),
+    Unit,
+}
+
+impl ScalarValue {
+    /// Returns the value's static type.
+    pub fn ty(&self) -> ScalarType {
+        match self {
+            Self::Bool(_) => ScalarType::Bool,
+            Self::Int(_) => ScalarType::Int,
+            Self::Number(_) => ScalarType::Number,
+            Self::String(_) => ScalarType::String,
+            Self::Unit => ScalarType::Unit,
+        }
+    }
+}

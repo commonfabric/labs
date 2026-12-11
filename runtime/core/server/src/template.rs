@@ -5,8 +5,27 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 const TAGS: &[&str] = &[
-    "a", "article", "button", "cf-input", "details", "div", "form", "h2", "h3", "input", "label",
-    "li", "ol", "option", "p", "section", "select", "span", "summary", "textarea",
+    "a",
+    "article",
+    "button",
+    "cf-button",
+    "cf-input",
+    "details",
+    "div",
+    "form",
+    "h2",
+    "h3",
+    "input",
+    "label",
+    "li",
+    "ol",
+    "option",
+    "p",
+    "section",
+    "select",
+    "span",
+    "summary",
+    "textarea",
 ];
 const ATTRS: &[&str] = &[
     "class",
@@ -140,6 +159,12 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "hasWebUrl",
             "backlinks",
             "hasBacklinks",
+            "moreBacklinks",
+            "moreMentions",
+            "bodyParts",
+            "hasBodyParts",
+            "text",
+            "link",
         ],
         _ => &[],
     };
@@ -298,7 +323,7 @@ fn check_child_placement(
                 if verb != owner_verb
                     || action.get("local").is_some()
                     || action["args"].get(&binding.owner).is_some()
-                    || value["tag"] != "button"
+                    || !matches!(value["tag"].as_str(), Some("button" | "cf-button"))
                 {
                     return Err(invalid());
                 }
@@ -508,6 +533,13 @@ impl<'a> Validator<'a> {
         {
             return Err(invalid());
         }
+        if tag == "cf-button"
+            && (node["attrs"]["type"] != "button"
+                || !node["action"].is_object()
+                || node["action"].get("local").is_some())
+        {
+            return Err(invalid());
+        }
         if tag == "cf-input"
             && (!node["field"].as_str().is_some_and(|field| {
                 self.text_form.is_some_and(|verb| {
@@ -541,7 +573,7 @@ impl<'a> Validator<'a> {
                 .as_str()
                 .filter(|verb| safe_name(verb))
                 .ok_or_else(invalid)?;
-            if !matches!(tag, "button" | "form")
+            if !matches!(tag, "button" | "cf-button" | "form")
                 || (tag == "button" && node["attrs"]["type"] != "button")
                 || !only(spec, &["verb", "args", "local"])
             {

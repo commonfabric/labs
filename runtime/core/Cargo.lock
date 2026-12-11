@@ -145,6 +145,7 @@ name = "commonfabric-core-abi"
 version = "0.0.0"
 dependencies = [
  "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
  "serde",
  "serde_json",
 ]

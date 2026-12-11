@@ -42,6 +42,9 @@ let mounted;
 let subscription;
 let routeGeneration = 0;
 let searchStream;
+let searchWorker;
+let searchProbe = 0;
+let topicStream;
 let installed;
 let catalogRequest;
 let legacyTemplates;
@@ -380,6 +383,7 @@ function subscribe(name, room, recovered = false) {
         ) {
           events.close();
           closeTopicSearch();
+          closeTopicStream();
           subscription = undefined;
           actor = undefined;
           records.clear();
@@ -556,6 +560,7 @@ function linkedTopic() {
 }
 
 function showTopicScreen(key) {
+  closeTopicStream();
   const state = record("topics");
   selectedTopic = key;
   state.topicDetail = key === null
@@ -580,6 +585,7 @@ function closeTopicSearch() {
 }
 
 function clearTopicSearch() {
+  closeTopicStream();
   const state = record("topics");
   closeTopicSearch();
   state.search = undefined;
@@ -611,6 +617,7 @@ function searchTopics(query, resume = false) {
   if (!state.fresh) return;
   closeTopicSearch();
   if (!resume) {
+    closeTopicStream();
     selectedTopic = undefined;
     state.topicDetail = undefined;
   }
@@ -625,6 +632,24 @@ function searchTopics(query, resume = false) {
     loading: true,
   };
   render();
+  if (!resume && globalThis.Worker && query.length <= 512) {
+    try {
+      searchWorker ??= new Worker("./wasm-worker.js", { type: "module" });
+      const id = ++searchProbe;
+      searchWorker.onmessage = ({ data }) => {
+        if (
+          data.kind === "search-preview" && data.id === id && data.empty &&
+          active() && state.fresh && state.search.loading
+        ) {
+          state.search = { query, hits: [] };
+          render();
+        }
+      };
+      searchWorker.postMessage({ kind: "search-preview", id, query });
+    } catch {
+      // The search subscription supplies the authoritative result.
+    }
+  }
   stream.onmessage = ({ data }) => {
     if (!active()) return;
     try {
@@ -664,7 +689,7 @@ function searchTopics(query, resume = false) {
 
 // A comment can bring an off-window topic back into the first 50.
 function topicDiscussionBehind(state) {
-  if (state.topicDetail?.loading) return false;
+  if (topicStream || state.topicDetail?.loading) return false;
   const opened = state.topicDetail?.topic;
   if (!opened?.discussion || opened.key !== selectedTopic) return false;
   const visible = state.view?.topics.find((row) => row.$key === opened.key);
@@ -672,6 +697,49 @@ function topicDiscussionBehind(state) {
   return typeof seen === "number"
     ? visible?.activity?.commentRevision > seen
     : visible?.activity?.commentCount > opened.discussion.commentCount;
+}
+
+function closeTopicStream() {
+  topicStream?.events.close();
+  topicStream = undefined;
+}
+
+function watchTopic(key, initial) {
+  if (!initial?.stamp || topicStream?.key === key) return;
+  closeTopicStream();
+  const params = new URLSearchParams({ key, seen: initial.stamp });
+  const events = new EventSource("api/topic/subscribe?" + params);
+  topicStream = { key, events };
+  const active = () =>
+    topicStream?.events === events &&
+    workload === "topics" && selectedTopic === key;
+  const update = (detail) => {
+    record("topics").topicDetail = detail;
+    render();
+  };
+  events.onmessage = ({ data }) => {
+    if (!active()) return;
+    try {
+      const frame = JSON.parse(data);
+      if (frame.unavailable === true) {
+        closeTopicStream();
+        update({ key, error: "Topic unavailable" });
+      } else if (frame.ready === true && frame.stamp === initial.stamp) {
+        update(initial);
+      } else if (frame.topic?.key === key && typeof frame.stamp === "string") {
+        update(frame);
+      } else {
+        // EventSource retries with the original URL. The server either honors
+        // its stamp or sends the latest complete authorized detail.
+        update({ key, error: "Reconnecting to topic…" });
+      }
+    } catch {
+      update({ key, error: "Reconnecting to topic…" });
+    }
+  };
+  events.onerror = () => {
+    if (active()) update({ key, error: "Reconnecting to topic…" });
+  };
 }
 
 async function openTopic(key, navigate = true) {
@@ -695,7 +763,10 @@ async function openTopic(key, navigate = true) {
   try {
     const result = await request(`api/topic?${new URLSearchParams({ key })}`);
     if (state.topicDetail === pending) {
-      state.topicDetail = { topic: result.topic };
+      state.topicDetail = result;
+      if (workload === "topics" && selectedTopic === key) {
+        watchTopic(key, result);
+      }
       if (topicDiscussionBehind(state)) {
         void openTopic(key, false);
         return;
@@ -742,7 +813,10 @@ const templateHost = {
           ? clearTopicSearch
           : ["addComment", "editComment", "retractComment"].includes(verb)
           ? () => {
-            if (workload === "topics" && selectedTopic === args.topicId) {
+            if (
+              workload === "topics" && selectedTopic === args.topicId &&
+              topicStream?.key !== args.topicId
+            ) {
               void openTopic(args.topicId, false);
             }
           }
@@ -928,7 +1002,8 @@ function render() {
                 "renameTopic",
                 "editTopicBody",
               ].includes(verb) &&
-              args.topicId === selectedTopic
+              args.topicId === selectedTopic &&
+              topicStream?.key !== args.topicId
             ) void openTopic(selectedTopic, false);
           }
         }, attachments && { ...attachments, body: installed.composeChatBody });
@@ -1045,6 +1120,7 @@ function route() {
     workload = undefined;
     instance = undefined;
     closeTopicSearch();
+    closeTopicStream();
     subscription?.events?.close();
     subscription = undefined;
     showSharedChat(false);
@@ -1098,6 +1174,7 @@ function changeRoute() {
   if (!workload) {
     clearTemplate();
     closeTopicSearch();
+    closeTopicStream();
     subscription?.events?.close();
     subscription = undefined;
     void openInstalled(++routeGeneration);
@@ -1121,6 +1198,7 @@ function changeRoute() {
   reactionRoot = undefined;
   chatEditor = undefined;
   closeTopicSearch();
+  closeTopicStream();
   subscription?.events?.close();
   subscription = undefined;
   const state = record(workload, instance);
@@ -1279,7 +1357,9 @@ async function boot(name, room, generation) {
       if (name === "topics") {
         const linked = linkedTopic();
         if (linked !== undefined) {
-          if (!record(name, room).topicDetail) showTopicScreen(linked);
+          const detail = record(name, room).topicDetail;
+          if (!detail) showTopicScreen(linked);
+          else watchTopic(linked, detail);
         } else if (query !== undefined && !searchStream) {
           searchTopics(query, true);
         }
@@ -1297,6 +1377,7 @@ if (addressSpace) addEventListener("popstate", route);
 addEventListener("offline", () => {
   routeGeneration++;
   closeTopicSearch();
+  closeTopicStream();
   subscription?.events?.close();
   subscription = undefined;
   disconnected(workload, instance, "Offline");

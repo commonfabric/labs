@@ -3,6 +3,9 @@
 #![deny(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod binding;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub mod labels;
 
 #[cfg(not(target_arch = "wasm32"))]

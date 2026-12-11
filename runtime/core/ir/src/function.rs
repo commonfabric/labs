@@ -2,38 +2,7 @@
 
 pub mod codec;
 
-/// Static types supported by these function bodies.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Type {
-    Bool,
-    Int,
-    Number,
-    String,
-    Unit,
-}
-
-/// Immutable scalar values. Binary64 holds its bits; strings hold UTF-16 units.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Value {
-    Bool(bool),
-    Int(i64),
-    Number(u64),
-    String(Vec<u16>),
-    Unit,
-}
-
-impl Value {
-    /// Returns the value's static type.
-    pub fn ty(&self) -> Type {
-        match self {
-            Self::Bool(_) => Type::Bool,
-            Self::Int(_) => Type::Int,
-            Self::Number(_) => Type::Number,
-            Self::String(_) => Type::String,
-            Self::Unit => Type::Unit,
-        }
-    }
-}
+pub use commonfabric_core_oplib::value::{ScalarType as Type, ScalarValue as Value};
 
 /// A block-local value index. Parameters occupy the first slots.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

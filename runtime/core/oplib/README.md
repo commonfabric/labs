@@ -86,3 +86,39 @@ exercised through canonical typed scalar installation and the reference
 interpreter with a labeled result and fuel fault. The existing workload
 evaluator keeps its original value representation; these operations add no host
 access or authority.
+
+## Portable local operations
+
+The native `commonfabric-core-abi --operation` and default Wasm `run_operation`
+entry points execute the same bounded local operations. The ABI replay adds 100
+of the checked-in L.6 cases to the 607-case scalar baseline, bringing that tally
+to 707 of 787.
+
+| Family                   | New ABI vectors |
+| ------------------------ | --------------: |
+| Dense arrays             |              26 |
+| Local Map                |               6 |
+| Local Set                |               5 |
+| Own record fields        |               8 |
+| Detached ordered rows    |               7 |
+| Boolean operations       |              40 |
+| JSON subset              |               4 |
+| Code-point text ordering |               4 |
+
+Dense arrays use tagged scalar operands, preserve UTF-16 contents, and
+distinguish strict equality from SameValueZero. Map and Set accept scalar keys,
+retain insertion order, and normalize either sign of zero as a key. Records
+enumerate integer index names first and preserve insertion order for other own
+fields. Detached ordered rows take the identity field name explicitly, require
+distinct string identities, and refuse an edit to the identity field. They do
+not allocate identities or authorize stored edits. Boolean selectors accept
+already-evaluated values. The JSON subset parses number arrays and serializes
+inert portable data, preserving a parsed negative zero and escaping lone
+surrogates on output.
+
+The remaining array cases need verified callback and loop execution. The string
+cases still open use normalization. Regexp verification/execution remains open.
+A separate set of 22 search cases already passes the operation library's Rust
+tests, but it remains outside this tally and this ABI replay. Typed IR
+integration for structured operands, reference identity for complex keys,
+general JSON reads, and browser authoring integration also remain open.

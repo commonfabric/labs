@@ -325,3 +325,62 @@ fn stored_patch_comparison_keeps_signed_zero_without_changing_language_equality(
         assert_eq!(evaluate(turn)["patches"], json!([]));
     }
 }
+
+#[test]
+fn utc_day_requires_a_valid_host_stamp_and_accepts_the_unix_epoch() {
+    let mut source = plan();
+    source["view"]["day"] = json!({"$":"utcDay"});
+    source["events"]["write"][0]["fields"]["rank"] = json!({"$":"utcDay"});
+    let installed = std::sync::Arc::new(CompiledPlan::compile(source.clone()).unwrap());
+    assert!(installed.event_uses_admission_time("write"));
+    assert!(installed.view_inputs().time_bucket);
+
+    for (op, role) in [
+        ("initialize", "owner"),
+        ("read", "writer"),
+        ("event", "writer"),
+    ] {
+        let mut turn = request(op, source.clone(), json!({}), "ada", role);
+        if op == "event" {
+            turn["event"] = json!("write");
+            turn["id"] = json!("stamped");
+            turn["args"] = json!({"body":"clock witness","time":0});
+        }
+        for time in [
+            None,
+            Some(Value::Null),
+            Some(json!(-1)),
+            Some(json!(1_i64 << 53)),
+        ] {
+            if let Some(time) = time {
+                turn["time"] = time;
+            }
+            let reply = evaluate(turn.clone());
+            assert_eq!(reply["error"]["code"], "invalid_value", "{reply}");
+            assert!(reply.get("patches").is_none());
+        }
+        for time in [json!("0"), json!(true), json!(0.5)] {
+            turn["time"] = time;
+            assert_eq!(evaluate(turn.clone())["error"]["code"], "invalid_request");
+        }
+        for (time, day) in [(0, 0), (86_399_999, 0), (86_400_000, 1)] {
+            turn["time"] = json!(time);
+            let reply = evaluate(turn.clone());
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["view"]["day"], day);
+            if op == "event" {
+                assert_eq!(reply["patches"][0]["row"]["rank"], day);
+            }
+        }
+    }
+
+    let missing = installed.prepare_view(json!({}), "writer").unwrap();
+    assert_eq!(
+        missing.read("ada", "writer", false)["error"]["code"],
+        "invalid_value"
+    );
+    let epoch = installed
+        .prepare_timed_view(json!({}), "writer", Some(0))
+        .unwrap();
+    assert_eq!(epoch.read("ada", "writer", false)["view"]["day"], 0);
+}

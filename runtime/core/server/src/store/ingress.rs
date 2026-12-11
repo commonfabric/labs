@@ -4,7 +4,6 @@
 use std::{
     fs::{File, OpenOptions},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -265,12 +264,7 @@ impl Writer {
             tx.commit()?;
             return Ok(admitted);
         }
-        let now: i64 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(Failure::internal)?
-            .as_millis()
-            .try_into()
-            .map_err(Failure::internal)?;
+        let now = super::view_clock::host_millis()?;
         let day = poll.map(|poll| poll.admission_day(now)).transpose()?;
         tx.execute(
             "INSERT INTO admitted_times(store_id,event_key,request,time_millis,poll_day) VALUES (?1,?2,?3,?4,?5)",
@@ -315,7 +309,9 @@ fn remember_timezone(journal: &Connection, id: &str, zone: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Store, batch_tests::TempDirectory, lunch_period};
+    use crate::store::{
+        Store, batch_tests::TempDirectory, lunch_period, view_clock::MILLIS_PER_DAY,
+    };
 
     #[test]
     fn replay_of_legacy_reservation_keeps_the_civil_day_and_calendar_on_reopen() {
@@ -326,8 +322,8 @@ mod tests {
         lunch_period::configure(&tx, "America/Los_Angeles").unwrap();
         tx.commit().unwrap();
         let mut clock = lunch_period::Clock::load(&store.db).unwrap();
-        let midnight_utc = 20_000 * lunch_period::MILLIS_PER_DAY;
-        clock.day_start = midnight_utc + lunch_period::MILLIS_PER_DAY;
+        let midnight_utc = 20_000 * MILLIS_PER_DAY;
+        clock.day_start = midnight_utc + MILLIS_PER_DAY;
         let writer = &mut store.writer;
         writer
             .journal
@@ -342,7 +338,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(writer.lunch_timezone().unwrap(), None);
-        let expected = midnight_utc - lunch_period::MILLIS_PER_DAY;
+        let expected = midnight_utc - MILLIS_PER_DAY;
         assert_eq!(
             writer
                 .admission_time("vote", "original", Some(&clock))

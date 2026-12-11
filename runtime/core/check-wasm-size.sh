@@ -11,3 +11,7 @@ if (( wire_bytes > ceiling_bytes )); then
   exit 1
 fi
 printf 'WASM fits the provisional size guard (%d of %d bytes)\n' "$wire_bytes" "$ceiling_bytes"
+if (( $# >= 2 )); then
+  search_bytes=$(gzip -n -9 -c -- "$2" | wc -c)
+  printf 'Lazy search WASM is %d bytes, %d bytes combined with the default module\n' "$search_bytes" "$((wire_bytes + search_bytes))"
+fi

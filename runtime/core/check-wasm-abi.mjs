@@ -6,17 +6,17 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
-const [native, wasm, flowCli] = process.argv.slice(2);
+const [native, wasm, flowCli, searchWasm] = process.argv.slice(2);
 assert(
   native && wasm,
   "Pass the paths to the native CLI and WebAssembly module",
 );
 const { instance } = await WebAssembly.instantiate(await readFile(wasm));
-const { alloc, install, evaluate, evaluate_prepared, dealloc, memory } =
-  instance.exports;
+const { install, evaluate, evaluate_prepared } = instance.exports;
 const encoder = new TextEncoder();
 
-function exchange(method, body) {
+function exchange(method, body, core = instance.exports) {
+  const { alloc, memory, dealloc } = core;
   const bytes = encoder.encode(body);
   const pointer = alloc(bytes.length);
   assert.notEqual(pointer, 0);
@@ -354,5 +354,238 @@ if (flowCli) {
 
   console.log(
     "Canonical flow verdicts and decoder errors match across native and WebAssembly.",
+  );
+}
+
+if (flowCli) {
+  const search = searchWasm
+    ? (await WebAssembly.instantiate(await readFile(searchWasm))).instance
+      .exports
+    : undefined;
+  const units = (text) =>
+    Array.from({ length: text.length }, (_, index) => text.charCodeAt(index));
+  const encode = (value) => {
+    if (value === null) return { kind: "null" };
+    if (typeof value === "string") {
+      return { kind: "utf16", value: units(value) };
+    }
+    if (typeof value === "boolean") return { kind: "boolean", value };
+    if (Array.isArray(value)) {
+      return { kind: "array", value: value.map(encode) };
+    }
+    if (value.kind === "undefined") return { kind: "undefined" };
+    if (Object.hasOwn(value, "f64")) return { kind: "f64", value: value.f64 };
+    if (Object.hasOwn(value, "utf16")) {
+      return { kind: "utf16", value: value.utf16 };
+    }
+    if (Object.hasOwn(value, "bigint")) {
+      return { kind: "int", value: value.bigint };
+    }
+    return {
+      kind: "record",
+      value: Object.entries(value).map(([key, entry]) => [
+        units(key),
+        encode(entry),
+      ]),
+    };
+  };
+  const exchangeOperation = (family, operation, input, fuel = 2_000_000) => {
+    const body = JSON.stringify({
+      version: 1,
+      family,
+      operation,
+      inputs: input.map(encode),
+      fuel,
+    });
+    const core = family === "search" ? search : instance.exports;
+    const wasmReply = exchange(core.run_operation, body, core);
+    const cli = spawnSync(flowCli, ["--operation"], {
+      input: body + "\n",
+      encoding: "utf8",
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(cli.stdout, wasmReply + "\n", operation);
+    return JSON.parse(wasmReply);
+  };
+  const covered = new Set([
+    "index",
+    "at",
+    "includes",
+    "indexOf",
+    "lastIndexOf",
+    "literal",
+    "length",
+    "entries",
+    "keys",
+    "values",
+    "spread",
+    "destructure",
+    "reverse",
+    "toReversed",
+    "pop",
+    "shift",
+    "slice",
+    "splice",
+    "toSpliced",
+    "with",
+    "concat",
+    "push",
+    "unshift",
+    "fill",
+    "flat",
+    "join",
+  ]);
+  const counts = {};
+  for (
+    const family of [
+      "array",
+      "map",
+      "set",
+      "record",
+      "collection",
+      "boolean",
+      "json",
+      "string",
+      "search",
+    ]
+  ) {
+    const { cases } = JSON.parse(
+      await readFile(
+        new URL(`./oplib/vectors/${family}.json`, import.meta.url),
+        "utf8",
+      ),
+    );
+    counts[family] = 0;
+    if (family === "search" && !search) continue;
+    for (let { operation, inputs, output } of cases) {
+      if (family === "array" && !covered.has(operation)) continue;
+      if (family === "string") {
+        if (operation !== "sort") continue;
+        operation = "sortText";
+        inputs = [inputs];
+      }
+      if (family === "collection") inputs = ["id", ...inputs];
+      if (family === "record") {
+        if (operation === "read a") {
+          operation = "read";
+          inputs = [...inputs, "a"];
+        } else if (operation === "destructure") {
+          inputs = [...inputs, "a"];
+          output = { value: output.a, rest: output.rest };
+        }
+      }
+      const result = exchangeOperation(
+        family === "collection"
+          ? "rows"
+          : family === "string"
+          ? "array"
+          : family,
+        operation,
+        inputs,
+      );
+      if (output && Object.hasOwn(output, "fault")) {
+        assert.equal(
+          result.error.code,
+          output.fault === "RangeError" ? "range_error" : "syntax_error",
+          JSON.stringify({ family, operation, result }),
+        );
+        counts[family]++;
+        continue;
+      }
+      assert.equal(
+        result.ok,
+        true,
+        JSON.stringify({ family, operation, result }),
+      );
+      assert.deepEqual(result.output, encode(output), `${family} ${operation}`);
+      assert(result.fuelUsed > 0);
+      counts[family]++;
+    }
+  }
+  assert.deepEqual(counts, {
+    array: 26,
+    map: 6,
+    set: 5,
+    record: 8,
+    collection: 7,
+    boolean: 40,
+    json: 4,
+    string: 4,
+    search: search ? 22 : 0,
+  });
+  if (search) {
+    assert.equal(
+      search.evaluate,
+      undefined,
+      "the lazy asset has no plan executor",
+    );
+    const frame = (family, operation, inputs) =>
+      JSON.stringify({
+        version: 1,
+        family,
+        operation,
+        inputs: inputs.map(encode),
+        fuel: 1_000_000,
+      });
+    const misplaced = JSON.parse(exchange(
+      instance.exports.run_operation,
+      frame("search", "tokenize", ["words"]),
+    ));
+    assert.equal(misplaced.error.code, "unknown_operation");
+    assert.equal(
+      JSON.parse(
+        exchange(search.run_operation, frame("array", "length", [[]]), search),
+      ).error.code,
+      "unknown_operation",
+    );
+  }
+  const nan = { f64: "7ff8000000000000" };
+  const minusZero = { f64: "8000000000000000" };
+  const plusZero = { f64: "0000000000000000" };
+  const reject = (family, operation, input, code, fuel) =>
+    assert.equal(
+      exchangeOperation(family, operation, input, fuel).error.code,
+      code,
+    );
+  assert.deepEqual(
+    exchangeOperation("array", "includes", [[nan], nan]).output,
+    encode(true),
+  );
+  assert.deepEqual(
+    exchangeOperation("array", "indexOf", [[nan], nan]).output,
+    encode({ f64: "bff0000000000000" }),
+  );
+  assert.deepEqual(
+    exchangeOperation("set", "iteration", [[minusZero, plusZero, nan, nan]])
+      .output,
+    encode([plusZero, nan]),
+  );
+  assert.deepEqual(
+    exchangeOperation("map", "iteration", [[["z", false], ["a", true], [
+      "z",
+      true,
+    ]]]).output,
+    encode([["z", true], ["a", true]]),
+  );
+  reject("array", "with", [[], plusZero, true], "range_error");
+  reject("array", "filter", [[true], "fixture predicate"], "unknown_operation");
+  reject("map", "get", [[], []], "invalid_operands");
+  reject("array", "reverse", [[true]], "fuel_exhausted", 0);
+  reject(
+    "rows",
+    "push",
+    ["key", [{ key: "same" }], { key: "same" }],
+    "invalid_operands",
+  );
+  reject(
+    "rows",
+    "assign field",
+    ["key", [{ key: "a" }], "a", "key", "b"],
+    "invalid_operands",
+  );
+  console.log(
+    `Replayed ${
+      Object.values(counts).reduce((a, b) => a + b, 0)
+    } local operation vectors through native and WebAssembly byte for byte.`,
   );
 }

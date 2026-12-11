@@ -707,7 +707,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         match (command, paths.as_slice()) {
             ("--checkpoint-checklist", [database, directory]) => println!(
                 "{}",
-                store::lifecycle::checkpoint(database, directory)?.display()
+                store::lifecycle::checkpoint(database, directory, inputs.checklist_source()?)?
+                    .display()
             ),
             ("--fork-checklist", [checkpoint, directory]) => println!(
                 "{}",
@@ -899,30 +900,33 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let calendar = db.clone();
         tokio::spawn(async move {
             let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
-            let mut observed = None;
-            let change = Change {
-                workload: "lunch_poll".into(),
-                scope: String::new(),
-            };
+            let mut observed = BTreeMap::new();
             loop {
                 timer.tick().await;
                 let Some(watchers) = watchers.upgrade() else {
                     break;
                 };
-                if !watchers.watches.watching(&change) {
-                    observed = None;
+                let scopes = watchers.watches.clock_scopes();
+                if scopes.is_empty() {
+                    observed.clear();
                     continue;
                 }
                 let calendar = calendar.clone();
-                let Ok(Ok(Some(day))) =
-                    tokio::task::spawn_blocking(move || calendar.with(|store| store.lunch_day()))
-                        .await
+                let Ok(Ok(days)) = tokio::task::spawn_blocking(move || {
+                    calendar.with(|store| store.clock_days(scopes))
+                })
+                .await
                 else {
                     continue;
                 };
-                if observed.replace(day) != Some(day) {
-                    watchers.publish(change.clone());
+                let mut next = BTreeMap::new();
+                for (scope, day) in days {
+                    if observed.get(&scope) != Some(&day) {
+                        watchers.publish(scope.clone());
+                    }
+                    next.insert(scope, day);
                 }
+                observed = next;
             }
         });
         let sequencer =
@@ -1056,6 +1060,7 @@ fn routes(app: App) -> Router {
         .route("/api/chat-compose", post(chat_files::compose))
         .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))
+        .route("/api/topic/subscribe", get(subscription::topic))
         .route("/api/topics/page", post(set_topic_card_limit))
         .route("/api/search", get(search_topics))
         .route("/api/search/subscribe", get(subscription::search))

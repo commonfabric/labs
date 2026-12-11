@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-use super::{Program, topics_activity};
+use super::{Program, topics_activity, topics_mentions};
 
 const PUBLIC: u32 = 0;
 
@@ -83,6 +83,7 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     if topics_activity::supported(program) {
         topics_activity::install(&tx)?;
     }
+    topics_mentions::install(&tx)?;
     let version: Option<i64> = tx
         .query_row(
             "SELECT version FROM row_topic_fts_version WHERE singleton=1",
@@ -125,8 +126,15 @@ pub(super) fn apply(tx: &Transaction<'_>, patches: &Value) -> Result<()> {
         }
         let key = patch["key"].as_str().ok_or_else(invalid)?;
         match patch.get("row") {
-            Some(Value::Null) => search::remove(tx, key)?,
-            Some(row) if row.is_object() => search::put(tx, document(key, row)?)?,
+            Some(Value::Null) => {
+                search::remove(tx, key)?;
+                topics_mentions::remove(tx, key)?;
+            }
+            Some(row) if row.is_object() => {
+                let document = document(key, row)?;
+                search::put(tx, document)?;
+                topics_mentions::replace(tx, key, row)?;
+            }
             _ => return Err(invalid()),
         }
     }
@@ -266,7 +274,9 @@ pub(super) fn detail(
     if topics_activity::supported(program) {
         topic["discussion"] = topics_activity::discussion(connection, program, key)?;
     }
-    Ok(json!({"ok":true,"topic":topic}))
+    topics_mentions::detail(connection, &mut topic)?;
+    let stamp = super::hash(topic.to_string().as_bytes());
+    Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
 }
 
 /// Join captured public metadata only to rows already admitted to this viewer.
