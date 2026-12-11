@@ -5,8 +5,8 @@
  *
  * 1. A need for the task needs a basis before anything is searched: the main
  *    agent's context holds nothing that someone else wrote, or the consent
- *    checker assesses the need against the person's words. A run releases
- *    at most eight values to its task.
+ *    checker assesses the need against the person's words. A run counts at
+ *    most eight needs to its task that come to an outcome, none included.
  * 2. The command host searches the person's data with the need's `what`.
  * 3. A finder, a model with no tool but its answer, reads the need and the
  *    hits, and answers with the value the need names, or with none.
@@ -325,6 +325,7 @@ export const stateNeedTool: HarnessToolDefinition<
         leftOut: readonly SourceLeftOut[],
         searched: readonly CfcConfClause[] = [],
       ): Promise<StateNeedToolOutput> => {
+        if (grant?.aborted === true) return consentEnded(searched);
         reached = true;
         const named = leftOut.length === 0 ? {} : { leftOut: [...leftOut] };
         const confidentiality = outcomeLabel(searched);
@@ -359,21 +360,37 @@ export const stateNeedTool: HarnessToolDefinition<
         args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
       }, context.signal);
       // A search that gave no answer is no outcome of the need: the tool says
-      // so, under the label an outcome has, and with what was searched beside
-      // it where that is not the person's to release.
+      // so, under the label an outcome has.
       const unsearched = async (
         code: "refused" | "failed",
         reason: BrowsingNeedReason,
         message: string,
-        beside: readonly CfcConfClause[] = [],
       ): Promise<StateNeedToolOutput> => {
-        const confidentiality = [
-          { anyOf: [cfcAtom.user(person), alternative] },
-          ...beside,
-        ];
+        const confidentiality = [{
+          anyOf: [cfcAtom.user(person), alternative],
+        }];
         await record(code, confidentiality, { reason });
         return fail(code, message, confidentiality);
       };
+      // A refusal once the search read the person's sources depends on what
+      // it read, which it carries unreleased, and keeps the need's count.
+      const refusedAfterReading = async (
+        reason: BrowsingNeedReason,
+        message: string,
+        read: readonly CfcConfClause[],
+      ): Promise<StateNeedToolOutput> => {
+        reached = true;
+        const confidentiality = [
+          { anyOf: [cfcAtom.user(person), alternative] },
+          ...read,
+        ];
+        await record("refused", confidentiality, { reason });
+        return fail("refused", message, confidentiality);
+      };
+      // Each outcome rests on the standing grant the run may hold, so none
+      // comes once it has ended, whichever it would have been.
+      const consentEnded = (read: readonly CfcConfClause[]) =>
+        refusedAfterReading("consent-ended", BROWSING_GRANT_ENDED, read);
       if (answer.status !== "ok") {
         return unsearched(
           "failed",
@@ -405,8 +422,7 @@ export const stateNeedTool: HarnessToolDefinition<
         if (read === undefined) {
           // A hit that says nothing of whose it is leaves nothing to say of
           // any: the answer may depend on it, and goes nowhere.
-          return unsearched(
-            "refused",
+          return refusedAfterReading(
             "unlabeled-hit",
             "the search answered with an unlabeled hit",
             [cfcAtom.user(person)],
@@ -427,6 +443,7 @@ export const stateNeedTool: HarnessToolDefinition<
             "source-unanswered",
             "a source the search asked was not read",
           ] as const;
+        if (grant?.aborted === true) return consentEnded(searched);
         reached = true;
         const confidentiality = outcomeLabel(searched);
         await record("failed", confidentiality, { reason });
@@ -441,8 +458,7 @@ export const stateNeedTool: HarnessToolDefinition<
       // too is refused here, and the answer keeps its clauses, so no finder
       // reads it and nothing is released.
       if (personRelease(searched, person, alternative) === undefined) {
-        return unsearched(
-          "refused",
+        return refusedAfterReading(
           "not-the-persons-alone",
           "the search read data that is not the person's alone",
           searched,
@@ -473,14 +489,7 @@ export const stateNeedTool: HarnessToolDefinition<
         if (unread !== "none") return notRead(derived);
         return none(leftOut, derived);
       }
-      if (grant?.aborted === true) {
-        return unsearched(
-          "refused",
-          "consent-ended",
-          BROWSING_GRANT_ENDED,
-          derived,
-        );
-      }
+      if (grant?.aborted === true) return consentEnded(derived);
       // Nothing released to the task holds a payment card number
       // (CFC §13.13.19.15), so the value is bound to its evidence without one.
       const { value, evidence: generalized } = generalizeToLevel(

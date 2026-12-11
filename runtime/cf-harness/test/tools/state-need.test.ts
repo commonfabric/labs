@@ -485,12 +485,64 @@ describe("state_need", () => {
 
       expect(output).toMatchObject({ status: "error", code: "refused" });
       expect(JSON.stringify(output)).not.toContain("94110");
-      expect(sessions.taskNeeds).toBe(0);
+      expect(sessions.taskNeeds).toBe(1);
       expect(receipts.at(-1)).toMatchObject({
         type: "need",
         outcome: "refused",
         reason: "consent-ended",
       });
+    });
+
+    it("comes to no outcome, none and failed included, when the grant ends while the person's data is searched", async () => {
+      await using found = answering([card()]);
+      let ends = granted();
+      await using empty = startCommandHost({
+        run: () => {
+          ends.abort();
+          return Response.json({
+            ok: true,
+            outputs: { hits: [], source_status: { "source.0": "ok" } },
+          });
+        },
+      });
+
+      const outputs = [];
+      outputs.push(
+        (await state(found.url, OFFICE, {
+          found: { found: false },
+          finding: () => ends.abort(),
+        })).output,
+      );
+      ends = granted();
+      outputs.push((await state(empty.url, OFFICE)).output);
+      ends = granted();
+      await using ending = startCommandHost({
+        run: () => {
+          ends.abort();
+          return Response.json({
+            ok: true,
+            outputs: { hits: [], source_status: { "source.0": "timeout:15s" } },
+          });
+        },
+      });
+      outputs.push((await state(ending.url, OFFICE)).output);
+
+      for (const output of outputs) {
+        expect(output).toMatchObject({
+          status: "error",
+          code: "refused",
+          message: expect.stringContaining("standing"),
+        });
+        expect(JSON.stringify(output)).not.toContain(NEED_RELEASED);
+      }
+      expect(receipts.filter((receipt) => receipt.type === "need"))
+        .toEqual(outputs.map(() =>
+          expect.objectContaining({
+            outcome: "refused",
+            reason: "consent-ended",
+          })
+        ));
+      expect(JSON.stringify(receipts)).not.toContain(NEED_RELEASED);
     });
 
     it("searches nothing for a run left with no consent, and releases as before while the grant holds", async () => {
@@ -1111,16 +1163,25 @@ describe("state_need", () => {
 
   it("keeps the count of a need whose search read the person's sources, and gives back that of one whose search told nothing", async () => {
     await using unread = answeringWith([], UNREAD);
+    await using unlabeled = answering([{ ...card(), ifc: undefined }]);
+    await using others = answering([card([OWNER, OTHER])]);
     await using down = startCommandHost({
       run: () => new Response("down", { status: 500 }),
     });
 
     const notRead = await state(unread.url, OFFICE);
+    const refusals = [
+      await state(unlabeled.url, OFFICE),
+      await state(others.url, OFFICE),
+    ];
     const failed = await state(down.url, OFFICE);
 
     expect(notRead.output).toMatchObject({ status: "error", code: "failed" });
+    for (const { output } of refusals) {
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+    }
     expect(failed.output).toMatchObject({ status: "error", code: "failed" });
-    expect(sessions.taskNeeds).toBe(1);
+    expect(sessions.taskNeeds).toBe(3);
   });
 
   it("counts needs stated at once one at a time, and refuses all past the eighth", async () => {
