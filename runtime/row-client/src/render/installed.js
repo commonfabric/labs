@@ -16,6 +16,66 @@ function searchMetadata(value, kind) {
   return kind === "dateTime" ? formatTimestamp(value) || null : null;
 }
 
+function itemChildPage(state, spec, requested) {
+  const item = state.fresh ? state.item?.item : undefined;
+  const collections = spec.sources.map((source) => {
+    const projection = item && Object.hasOwn(item, source.projection)
+      ? item[source.projection]
+      : undefined;
+    const data = projection && Object.hasOwn(projection, source.collection)
+      ? projection[source.collection]
+      : undefined;
+    return Array.isArray(data) ? data : [];
+  });
+  const total = collections.reduce((count, rows) => count + rows.length, 0);
+  const last = Math.max(0, Math.ceil(total / spec.pageSize) - 1);
+  const page = Math.min(Math.max(0, requested), last);
+  let skip = page * spec.pageSize;
+  let remaining = spec.pageSize;
+  const rows = [];
+  const keys = new Set();
+  const aliases = new Set(
+    spec.sources.flatMap(({ fields }) => Object.keys(fields)),
+  );
+  for (const [index, source] of spec.sources.entries()) {
+    const collection = collections[index];
+    if (skip >= collection.length) {
+      skip -= collection.length;
+      continue;
+    }
+    const visible = collection.slice(skip, skip + remaining);
+    skip = 0;
+    remaining -= visible.length;
+    const fields = Object.entries(source.fields);
+    for (const record of visible) {
+      if (
+        !record || typeof record !== "object" || Array.isArray(record) ||
+        !Object.hasOwn(record, source.key)
+      ) continue;
+      const value = record[source.key];
+      if (typeof value !== "string" && !Number.isSafeInteger(value)) continue;
+      const key = `${source.projection}.${source.collection}:${value}`;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      const row = { $key: key };
+      for (const alias of aliases) row[alias] = null;
+      for (const [alias, [field, kind]] of fields) {
+        const value = Object.hasOwn(record, field) ? record[field] : null;
+        if (kind === "self" || kind === "manage") {
+          const own = typeof value === "string" && value === state.viewer;
+          row[alias] = kind === "self" ? own : own && state.canWrite &&
+            item.discussion?.canManageComments === true;
+        } else {
+          row[alias] = searchMetadata(value, kind);
+        }
+      }
+      rows.push(row);
+    }
+    if (!remaining) break;
+  }
+  return { rows, page, last, total };
+}
+
 function element(tag, text, className) {
   const node = document.createElement(tag);
   if (text !== undefined) node.textContent = text;
@@ -225,6 +285,7 @@ function mountAuthored(
   let searchSource;
   const selections = new Map();
   const host = {
+    itemChildren: (spec, page) => itemChildPage(state, spec, page),
     searchHits(fields) {
       const hits = state.search?.hits;
       if (hits !== searchSource) {

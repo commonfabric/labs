@@ -1,6 +1,6 @@
 //! Restricts a handler's reads to its installed workload and partition.
 
-use commonfabric_core_engine::RowSource;
+use commonfabric_core_engine::{RowSource, iteration_row_bytes};
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -42,6 +42,51 @@ impl RowSource for EventSource<'_> {
         }
         super::row_storage::seek(self.tx, self.workload, self.scope, relation, key)
             .map_err(|error| error.message.to_owned())
+    }
+
+    fn scan_for_iteration(
+        &self,
+        relation: &str,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Option<BTreeMap<String, Map<String, Value>>>, String> {
+        let mut rows = BTreeMap::new();
+        let mut bytes = 0_usize;
+        let mut keep = |key: &str, row| {
+            bytes = bytes.saturating_add(iteration_row_bytes(key, &row));
+            if bytes > max_bytes {
+                return false;
+            }
+            rows.insert(key.to_owned(), row);
+            true
+        };
+        if let Some(image) = self.image.borrow_mut().get(relation) {
+            for (index, (key, slot)) in image.keys().enumerate() {
+                if index == max_rows || !keep(key, image.row(*slot)) {
+                    return Ok(None);
+                }
+            }
+        } else {
+            let mut visited = 0;
+            let complete = super::row_storage::visit(
+                self.tx,
+                self.workload,
+                self.scope,
+                Some(relation),
+                |_, key, stored| {
+                    if visited == max_rows {
+                        return Ok(false);
+                    }
+                    visited += 1;
+                    Ok(keep(key, stored.decode()?))
+                },
+            )
+            .map_err(|error| error.message.to_owned())?;
+            if !complete {
+                return Ok(None);
+            }
+        }
+        Ok(Some(rows))
     }
 
     fn scan(&self, relation: &str) -> Result<BTreeMap<String, Map<String, Value>>, String> {

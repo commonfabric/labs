@@ -76,6 +76,21 @@ async function check(origin) {
     });
     await hit.click();
     assert.equal((await detail).status(), 200);
+    const handbook = reader.getByRole("region", { name: "Handbook entry" });
+    await handbook.getByText("Note 1", { exact: true }).waitFor();
+    await handbook.getByText("Note 2", { exact: true }).waitFor();
+    assert.equal(
+      await handbook.getByText("Note 3", { exact: true }).count(),
+      0,
+    );
+    await handbook.getByRole("button", { name: "Next records" }).click();
+    await handbook.getByText("Note 3", { exact: true }).waitFor();
+    assert.equal(
+      await handbook.getByText("Note 1", { exact: true }).count(),
+      0,
+    );
+    await handbook.getByRole("button", { name: "Previous records" }).click();
+    await handbook.getByText("Note 1", { exact: true }).waitFor();
     await reader.getByRole("link", { name: "Back to records" }).click();
     await outlet.getByText("Amber hexagonal jig", { exact: true }).waitFor();
     await mutate(primary, "put", {

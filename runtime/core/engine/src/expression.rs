@@ -90,6 +90,22 @@ impl Expr {
         }
     }
 
+    pub(super) fn iteration_scalar(&self, relation: &super::Table, first_slot: usize) -> bool {
+        let valid = |expr: &Expr| expr.iteration_scalar(relation, first_slot);
+        match self {
+            Self::Literal(value) => scalar(value),
+            Self::Arg(_) => true,
+            Self::Item(field) => relation.has_field(field),
+            Self::Local(slot) => *slot >= first_slot,
+            Self::Not(value) => valid(value),
+            Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
+                valid(left) && valid(right)
+            }
+            Self::If { test, yes, no } => valid(test) && valid(yes) && valid(no),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_explicit_effect_text(&self) -> bool {
         match self {
             Self::Literal(value) => value.is_string(),
@@ -186,8 +202,13 @@ fn scalar(value: &Value) -> bool {
     value.is_null() || value.is_boolean() || value.is_string() || safe_integer(value).is_some()
 }
 
-pub(super) fn compile(tables: &Tables, expression: &Value, locals: usize) -> Result<Expr> {
-    lower_scoped(tables, expression, false, locals)
+pub(super) fn compile(
+    tables: &Tables,
+    expression: &Value,
+    locals: usize,
+    item: bool,
+) -> Result<Expr> {
+    lower_scoped(tables, expression, item, locals)
 }
 
 pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
@@ -237,7 +258,7 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
                 .collect::<Result<_>>()?,
         ));
     }
-    compile(tables, &expression, 0)
+    compile(tables, &expression, 0, false)
 }
 
 pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
@@ -1294,6 +1315,130 @@ impl super::CompiledPlan {
     }
 }
 
+/// The exact authorized lookup that supplies a window's equality operand.
+#[derive(Clone)]
+pub struct WindowParameter {
+    pub table: String,
+    /// None selects the caller's row key.
+    pub key: Option<String>,
+    pub field: String,
+}
+
+/// A bounded equality selection over authorized source rows.
+#[derive(Clone)]
+pub struct EqualityWindow {
+    pub table: String,
+    pub field: String,
+    pub parameter: WindowParameter,
+    pub audience: super::ReadClass,
+    pub limit: u32,
+}
+
+impl super::CompiledPlan {
+    /// Recognizes entire views that can be reconstructed from bounded equality
+    /// windows and their same-snapshot point reads.
+    pub fn equality_windows(&self) -> Option<Vec<EqualityWindow>> {
+        let mut windows = Vec::new();
+        self.collect_equality_windows(&self.view, &mut windows)?;
+        (!windows.is_empty()).then_some(windows)
+    }
+
+    fn collect_equality_windows(
+        &self,
+        expr: &Expr,
+        windows: &mut Vec<EqualityWindow>,
+    ) -> Option<()> {
+        if let Expr::Object(fields) = expr {
+            for (_, field) in fields {
+                self.collect_equality_windows(field, windows)?;
+            }
+            return Some(());
+        }
+        let source = if let Expr::Map { source, value } = expr {
+            let Expr::Object(fields) = value.as_ref() else {
+                return None;
+            };
+            if !fields
+                .iter()
+                .all(|(_, value)| matches!(value, Expr::Item(_)))
+            {
+                return None;
+            }
+            source.as_ref()
+        } else {
+            expr
+        };
+        let Expr::Rows { table, query } = source else {
+            return None;
+        };
+        let [(field, filter)] = query.filters.as_slice() else {
+            return None;
+        };
+        let Expr::Get {
+            table: parameter_table,
+            key,
+            field: Some(parameter_field),
+        } = filter
+        else {
+            return None;
+        };
+        let key = match key.as_ref() {
+            Expr::Actor => None,
+            Expr::Literal(Value::String(key)) => Some(key.clone()),
+            _ => return None,
+        };
+        let parameter_schema = &self.tables[parameter_table];
+        match parameter_schema.read {
+            super::Read::All => {}
+            super::Read::SelfOnly if key.is_none() => {}
+            _ => return None,
+        }
+        let schema = &self.tables[table];
+        let kind = schema.fields.get(field)?;
+        let parameter_kind = parameter_schema.fields.get(parameter_field)?;
+        if !matches!(
+            (kind, parameter_kind),
+            (FieldType::String, FieldType::String)
+                | (FieldType::Integer, FieldType::Integer)
+                | (FieldType::Boolean, FieldType::Boolean)
+        ) {
+            return None;
+        }
+        let [order] = query.columns.as_slice() else {
+            return None;
+        };
+        if query.require_key.is_some()
+            || order.field != "$key"
+            || order.descending
+            || query.limit > 4096
+        {
+            return None;
+        }
+        let audience = match schema.read {
+            super::Read::All => super::ReadClass::Public,
+            super::Read::SelfOnly => super::ReadClass::ActorKey,
+            super::Read::Issuer
+                if matches!(schema.fields.get("issuer"), Some(FieldType::String)) =>
+            {
+                super::ReadClass::Issuer
+            }
+            _ => return None,
+        };
+        windows.push(EqualityWindow {
+            table: table.clone(),
+            field: field.clone(),
+            parameter: WindowParameter {
+                table: parameter_table.clone(),
+                key,
+                field: parameter_field.clone(),
+            },
+            audience,
+            limit: query.limit as u32,
+        });
+        Some(())
+    }
+}
+
 impl super::CompiledPlan {
     /// Describes the public projected fields of an installed row selection.
     /// Opaque JSON and private tables require richer contracts.
@@ -1475,7 +1620,7 @@ impl super::CompiledPlan {
                         && validate(else_steps, name, order_field, parent_field, found)
                 }
                 Instruction::Require { .. } | Instruction::Capture(_) => true,
-                Instruction::Schedule { .. } => false,
+                Instruction::Schedule { .. } | Instruction::Each { .. } => false,
             })
         }
         let mut found = false;

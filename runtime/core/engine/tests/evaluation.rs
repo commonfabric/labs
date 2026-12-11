@@ -717,3 +717,100 @@ fn mutation_decoder_requires_exact_operation_fields() {
         );
     }
 }
+
+#[test]
+fn iteration_processes_the_entire_bound_or_refuses_with_no_partial_patches() {
+    let plan = json!({
+        "tables": {"bins":{"fields":{"held":"integer"},"write":"writer"}},
+        "events": {"clear":[{"op":"each","table":"bins","steps":[
+            {"op":"put","table":"bins","key":{"$":"item","field":"$key"},"fields":{"held":0}}
+        ]}]},
+        "view":{}
+    });
+    let make_snapshot = |count: usize| {
+        let rows = (0..count)
+            .map(|index| (format!("{index:05}"), json!({"held":1})))
+            .collect::<serde_json::Map<_, _>>();
+        json!({"bins":rows})
+    };
+    let run = |plan, snapshot, role| {
+        let mut event = request("event", plan, snapshot, "writer-a", role);
+        event["event"] = json!("clear");
+        event["id"] = json!("batch-1");
+        evaluate(event)
+    };
+    let full = run(plan.clone(), make_snapshot(1024), "writer");
+    assert_eq!(full["ok"], true);
+    let patches = full["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1024);
+    assert!(patches.iter().all(|patch| patch["row"]["held"] == 0));
+    for size in [1025, 10_000] {
+        let refused = run(plan.clone(), make_snapshot(size), "writer");
+        assert_eq!(refused["error"]["code"], "refused");
+        assert!(refused.get("patches").is_none());
+    }
+    let denied = run(plan.clone(), make_snapshot(1), "reader");
+    assert_eq!(denied["error"]["code"], "refused");
+
+    struct Bounded;
+    impl commonfabric_core_engine::RowSource for Bounded {
+        fn seek(&self, _: &str, _: &str) -> Result<Option<serde_json::Map<String, Value>>, String> {
+            panic!("a loop must reuse its captured before-image")
+        }
+        fn scan(
+            &self,
+            _: &str,
+        ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, Value>>, String>
+        {
+            panic!("a loop must use the bounded source route")
+        }
+        fn scan_for_iteration(
+            &self,
+            table: &str,
+            max_rows: usize,
+            max_bytes: usize,
+        ) -> Result<
+            Option<std::collections::BTreeMap<String, serde_json::Map<String, Value>>>,
+            String,
+        > {
+            assert_eq!(
+                (table, max_rows, max_bytes),
+                ("bins", 1024, 8 * 1024 * 1024)
+            );
+            Ok(Some(std::collections::BTreeMap::from([(
+                "bound".to_owned(),
+                serde_json::Map::from_iter([("held".to_owned(), json!(7))]),
+            )])))
+        }
+    }
+
+    let installed = CompiledPlan::compile(plan.clone()).unwrap();
+    let reached = installed.event_on(
+        &Bounded,
+        "writer-a",
+        "writer",
+        "clear",
+        &serde_json::Map::new(),
+        commonfabric_core_engine::EventStamp {
+            allocation: "loop",
+            time: None,
+        },
+    );
+    assert_eq!(
+        reached["patches"],
+        json!([{"table":"bins","key":"bound","row":{"held":0}}])
+    );
+
+    let mut hidden = plan.clone();
+    hidden["tables"]["bins"]["read"] = json!("self");
+    assert!(CompiledPlan::compile(hidden).is_err());
+    let mut unsafe_key = plan.clone();
+    unsafe_key["events"]["clear"][0]["steps"][0]["key"] = json!("different");
+    assert!(CompiledPlan::compile(unsafe_key).is_err());
+    let mut truncated = plan.clone();
+    truncated["events"]["clear"][0]["limit"] = json!(1024);
+    assert!(CompiledPlan::compile(truncated).is_err());
+    let mut escape = plan.clone();
+    escape["view"]["invalid"] = json!({"$":"item","field":"held"});
+    assert!(CompiledPlan::compile(escape).is_err());
+}

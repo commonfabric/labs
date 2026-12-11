@@ -93,10 +93,15 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
             descriptor["authoredSearchState"] = json!(true);
         }
     }
+    if crate::template::uses_operation(&descriptor["template"], &["itemChildren"]) {
+        descriptor["authoredItemChildren"] = json!(true);
+    }
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);
-        if crate::template::uses_operation(&descriptor["template"], &["itemState", "itemValue"])
-            && let Some(projection) = program.item_projection()
+        if crate::template::uses_operation(
+            &descriptor["template"],
+            &["itemState", "itemValue", "itemChildren"],
+        ) && let Some(projection) = program.item_projection()
         {
             descriptor["authoredItemView"] = projection;
         }

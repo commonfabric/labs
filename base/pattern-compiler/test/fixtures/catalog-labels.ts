@@ -6,7 +6,9 @@ import {
 } from "@commonfabric/pattern-language";
 import {
   compareRowKeys,
+  compositeKey,
   type Integer,
+  type LocalKey,
   type LocalRelation,
   rowKey,
 } from "@commonfabric/pattern-language/prototype";
@@ -31,6 +33,7 @@ interface View {
   labels: {
     sku: string;
     units: number;
+    markerKey: LocalKey;
     markerOffset: number;
     caption: string;
     hasMarker: boolean;
@@ -57,6 +60,7 @@ export default pattern<State, View>(({ labels }) => ({
   labels: labels.toSorted(compareRowKeys).map((row) => ({
     sku: rowKey(row),
     units: row.text.length,
+    markerKey: compositeKey(row.marker, row.end),
     markerOffset: row.text.indexOf(row.marker),
     caption: `${row.text} · ${row.end} · ${row.marked}` + " / " + row.marker,
     hasMarker: row.text.includes(row.marker, 1),

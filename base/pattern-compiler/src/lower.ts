@@ -41,6 +41,7 @@ export type Instruction =
   | { op: "delete"; table: string; key: Expr; when?: Expr }
   | { op: "require"; test: Expr }
   | { op: "capture"; value: Expr }
+  | { op: "each"; table: string; steps: Instruction[] }
   | {
     op: "schedule";
     sink:
@@ -946,6 +947,11 @@ export class Lowering {
         this.publicActivityWindow !== undefined,
         this.publicItemRoute !== undefined,
         this.publicItemRoute ? this.publicRecordLookup?.fields : undefined,
+        this.publicItemArchive &&
+          {
+            output: this.publicItemArchive.output,
+            fields: this.publicItemArchive.fields,
+          },
         this.publicItemArchive?.summary
           ? {
             output: this.publicItemArchive.output,
@@ -2624,7 +2630,9 @@ export class Lowering {
       if (part.$ === "item" && typeof part.field === "string") {
         projected.add(part.field);
       }
-      if (part.$ === "textJoin" && Array.isArray(part.parts)) {
+      if (
+        (part.$ === "textJoin" || part.$ === "key") && Array.isArray(part.parts)
+      ) {
         for (const child of part.parts) collect(child, initializer);
         return;
       }
@@ -3673,6 +3681,23 @@ export class Lowering {
         }
       }
     }
+    const loops = body.body.statements.filter(ts.isForOfStatement);
+    if (loops.length) {
+      if (
+        loops.length !== 1 ||
+        body.body.statements.some((step) =>
+          !ts.isForOfStatement(step) && !ts.isVariableStatement(step) &&
+          !(ts.isExpressionStatement(step) &&
+            this.#isCall(step.expression, "require", prototype))
+        )
+      ) {
+        return refuse(
+          loops[0],
+          "Use one top-level loop with only immutable locals and guards around it",
+        );
+      }
+      return this.#steps(body.body, state, eventSymbol, 0, loops[0]);
+    }
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
     return readsAfterWrite(instructions, new Set())
@@ -3685,6 +3710,7 @@ export class Lowering {
     state: Bindings,
     event: ts.Symbol,
     nextSlot?: number,
+    loop?: ts.ForOfStatement,
   ): Instruction[] {
     if (ts.isBlock(step)) {
       const block = new Map(state);
@@ -3745,7 +3771,7 @@ export class Lowering {
           }, statement));
         } else {
           if (
-            i !== step.statements.length - 1 &&
+            i !== step.statements.length - 1 && statement !== loop &&
             (!ts.isExpressionStatement(statement) ||
               !ts.isCallExpression(statement.expression) ||
               this.#relationMethod(statement.expression, block)?.method !==
@@ -3757,13 +3783,60 @@ export class Lowering {
             );
           }
           for (
-            const instruction of this.#steps(statement, block, event, nextSlot)
+            const instruction of this.#steps(
+              statement,
+              block,
+              event,
+              nextSlot,
+              loop,
+            )
           ) {
             output.push(instruction);
           }
         }
       }
       return output;
+    }
+    if (ts.isForOfStatement(step)) {
+      const { initializer, expression } = step;
+      const binding = ts.isVariableDeclarationList(initializer) &&
+          initializer.flags & ts.NodeFlags.Const &&
+          initializer.declarations.length === 1
+        ? initializer.declarations[0].name
+        : undefined;
+      if (
+        step !== loop || step.awaitModifier || !binding ||
+        !ts.isIdentifier(binding) ||
+        !ts.isCallExpression(expression) ||
+        !this.#libraryMethod(expression, "toSorted") ||
+        !ts.isPropertyAccessExpression(expression.expression) ||
+        expression.arguments.length !== 1 ||
+        !this.#intrinsic(expression.arguments[0], "compareRowKeys", prototype)
+      ) {
+        return refuse(
+          step,
+          "Iterate one complete local relation with for (const row of relation.toSorted(compareRowKeys))",
+        );
+      }
+      const source = this.#rows(expression.expression.expression, state, event);
+      const relation = source && this.#tables[source.table];
+      if (
+        !source || source.where || source.requireKey || !relation ||
+        relation.read !== "all" || Object.hasOwn(relation.fields, "$key") ||
+        this.fieldPolicies.has(source.table) ||
+        (relation.write !== "writer" && relation.write !== "owner")
+      ) {
+        return refuse(
+          step,
+          "Iterate a complete public writable scalar relation",
+        );
+      }
+      const scope = new Map(state);
+      scope.set(this.#symbol(binding), { kind: "item", table: source.table });
+      const firstSlot = nextSlot ?? 0;
+      const steps = this.#steps(step.statement, scope, event, firstSlot);
+      checkIteration(steps, source.table, firstSlot, step);
+      return [{ op: "each", table: source.table, steps }];
     }
     if (ts.isIfStatement(step)) {
       if (
@@ -3975,6 +4048,75 @@ function splitBinary(
   return [node];
 }
 
+function checkIteration(
+  steps: readonly Instruction[],
+  source: string,
+  firstSlot: number,
+  node: ts.Node,
+) {
+  let remaining = 32;
+  const scalar = (expression: Expr): boolean => {
+    if (!expression || typeof expression !== "object") return true;
+    if (Array.isArray(expression)) return false;
+    const op = expression.$;
+    if (op === "local") {
+      return typeof expression.slot === "number" &&
+        expression.slot >= firstSlot;
+    }
+    if (op === "arg" || op === "item") return true;
+    if (op === "if") {
+      return scalar(expression.test) && scalar(expression.then) &&
+        scalar(expression.else);
+    }
+    if (op === "not") return scalar(expression.value);
+    return ["eq", "lt", "add", "sub", "mul", "rem"].includes(String(op)) &&
+      scalar(expression.left) && scalar(expression.right);
+  };
+  const check = (body: readonly Instruction[]) => {
+    let writes = 0;
+    for (const step of body) {
+      if (remaining-- === 0) {
+        return refuse(node, "Use at most 32 steps in a loop body");
+      }
+      switch (step.op) {
+        case "capture":
+          if (scalar(step.value)) continue;
+          break;
+        case "require":
+          if (scalar(step.test)) continue;
+          break;
+        case "if":
+          if (scalar(step.test)) {
+            writes += check(step.then) + check(step.else);
+            continue;
+          }
+          break;
+        case "put":
+        case "delete":
+          if (
+            step.table === source && step.key && typeof step.key === "object" &&
+            !Array.isArray(step.key) && step.key.$ === "item" &&
+            step.key.field === "$key" &&
+            (step.when === undefined || scalar(step.when)) &&
+            (step.op !== "put" || Object.values(step.fields).every(scalar))
+          ) {
+            writes++;
+            continue;
+          }
+          break;
+      }
+      return refuse(
+        node,
+        "Update only the current row using its captured scalar fields or event arguments",
+      );
+    }
+    return writes;
+  };
+  if (check(steps) !== 1) {
+    refuse(node, "Use one write site for the current row");
+  }
+}
+
 function readsAfterWrite(
   instructions: readonly Instruction[],
   written: Set<string>,
@@ -3992,6 +4134,13 @@ function readsAfterWrite(
   };
   for (const instruction of instructions) {
     switch (instruction.op) {
+      case "each":
+        if (
+          written.has(instruction.table) ||
+          readsAfterWrite(instruction.steps, new Set(written))
+        ) return true;
+        written.add(instruction.table);
+        break;
       case "capture":
         visit(instruction.value);
         break;

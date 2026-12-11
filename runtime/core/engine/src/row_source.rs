@@ -2,13 +2,35 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use super::{CompiledPlan, Context, Result, Row, failure, table};
+use super::{CompiledPlan, Context, Result, Row, failure, refused, table};
+
+pub(super) const ITERATION_ROWS: usize = 1_024;
+pub(super) const ITERATION_BYTES: usize = 8 * 1024 * 1024;
+
+/// Counts retained bytes in a scalar row using its logical fields, regardless of storage layout.
+pub fn iteration_row_bytes(key: &str, row: &Row) -> usize {
+    row.iter().fold(key.len(), |total, (field, value)| {
+        total
+            .saturating_add(field.len())
+            .saturating_add(value.as_str().map_or(8, str::len))
+    })
+}
 
 /// The host binds this reader to one transaction and one authorized instance.
 /// The evaluator still checks the row schema and enforces each row policy.
 pub trait RowSource {
     fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String>;
     fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String>;
+
+    /// Reads a complete public relation, or returns None as soon as it reaches either bound.
+    fn scan_for_iteration(
+        &self,
+        _relation: &str,
+        _max_rows: usize,
+        _max_bytes: usize,
+    ) -> std::result::Result<Option<BTreeMap<String, Row>>, String> {
+        Err("Bounded relation iteration is unavailable".into())
+    }
 
     /// Returns a trusted indexed maximum for a public collection, or requests a scan.
     /// An indexed empty collection returns zero, matching the scalar aggregate.
@@ -37,6 +59,32 @@ impl Context<'_> {
             self.plan.check_stored_row(name, key, row)?;
         }
         Ok(result.map(Cow::Owned))
+    }
+
+    pub(super) fn iteration_rows(&self, name: &str) -> Result<BTreeMap<String, Row>> {
+        let oversized = || refused("Relation exceeds the handler iteration budget");
+        let rows = if let Some((source, _)) = self.base {
+            let rows = source
+                .scan_for_iteration(name, ITERATION_ROWS, ITERATION_BYTES)
+                .map_err(|error| failure("store_read_failed", error))?
+                .ok_or_else(oversized)?;
+            for (key, row) in &rows {
+                self.plan.check_stored_row(name, key, row)?;
+            }
+            Cow::Owned(rows)
+        } else if let Some(rows) = self.snapshot.get(name) {
+            Cow::Borrowed(rows)
+        } else {
+            return Ok(BTreeMap::new());
+        };
+        if rows.len() > ITERATION_ROWS
+            || rows.iter().fold(0_usize, |bytes, (key, row)| {
+                bytes.saturating_add(iteration_row_bytes(key, row))
+            }) > ITERATION_BYTES
+        {
+            return Err(oversized());
+        }
+        Ok(rows.into_owned())
     }
 
     pub(super) fn relation(&self, name: &str) -> Result<Option<Cow<'_, BTreeMap<String, Row>>>> {

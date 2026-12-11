@@ -1,14 +1,17 @@
-//! Reads the rows sufficient for verified, public, unfiltered view windows.
+//! Reads the rows sufficient for verified view windows.
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_engine::PublicWindow;
-use rusqlite::{Connection, Row, Statement, StatementStatus, Transaction};
+use commonfabric_core_engine::{EqualityWindow, PublicWindow, ReadClass};
+use rusqlite::{
+    Connection, Row, Statement, StatementStatus, Transaction, params, types::Value as SqlValue,
+};
 use serde_json::{Map, Value};
 
 use super::{
     hash,
     locked_primitive::{Layout, literal},
+    row_storage,
 };
 use crate::Result;
 
@@ -30,48 +33,21 @@ impl WindowRead {
         if workload.contains('\0') || window.table.contains('\0') {
             return None;
         }
-        let (table, body, predicate, index_keys, index_filter) = if let Some(layout) = typed {
-            (
-                layout.table(workload),
-                layout.columns(),
-                "visibility=0".into(),
-                "visibility,scope",
-                String::new(),
-            )
-        } else {
-            let predicate = format!(
-                "workload={} AND relation={}",
-                literal(workload),
-                literal(&window.table)
-            );
-            (
-                "rows".into(),
-                "body".into(),
-                predicate.clone(),
-                "scope",
-                format!(" WHERE {predicate}"),
-            )
-        };
+        let source = WindowSource::new(workload, &window.table, typed);
+        let WindowSource {
+            table,
+            body,
+            predicate,
+            index_keys,
+            index_filter,
+        } = &source;
         let mut select =
             format!("SELECT row_key,{body} FROM {table} WHERE {predicate} AND scope=?1");
         let mut index = None;
         if let Some(limit) = window.limit {
             let mut terms = Vec::new();
             for (field, descending) in window.order {
-                let value = if let Some(layout) = typed {
-                    layout.order_column(&field)?
-                } else if field == "$key" {
-                    "row_key".to_owned()
-                } else {
-                    if field.is_empty()
-                        || !field
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    {
-                        return None;
-                    }
-                    format!("json_extract(body,'$.\"{field}\"')")
-                };
+                let value = column(typed, &field)?;
                 terms.push(format!(
                     "{value} {}",
                     if descending { "DESC" } else { "ASC" }
@@ -100,10 +76,7 @@ impl WindowRead {
     }
 
     fn read(&self, row: &Row<'_>) -> Result<Value> {
-        if let Some(layout) = &self.typed {
-            return Ok(Value::Object(layout.read(row, 1)?.decode()?));
-        }
-        Ok(serde_json::from_str(super::row_storage::text(row, 1)?)?)
+        decode(&self.typed, row)
     }
 
     fn read_rows(
@@ -137,6 +110,206 @@ pub(super) fn load(tx: &Transaction<'_>, scope: &str, windows: &[WindowRead]) ->
             &mut stmt,
             scope,
             tables.entry(&window.relation).or_default(),
+        )?;
+    }
+    Ok(serde_json::to_value(tables)?)
+}
+
+struct WindowSource {
+    table: String,
+    body: String,
+    predicate: String,
+    index_keys: &'static str,
+    index_filter: String,
+}
+
+impl WindowSource {
+    fn new(workload: &str, relation: &str, typed: Option<&Layout>) -> Self {
+        if let Some(layout) = typed {
+            return Self {
+                table: layout.table(workload),
+                body: layout.columns(),
+                predicate: "visibility=0".into(),
+                index_keys: "visibility,scope",
+                index_filter: String::new(),
+            };
+        }
+        let predicate = format!(
+            "workload={} AND relation={}",
+            literal(workload),
+            literal(relation)
+        );
+        Self {
+            table: "rows".into(),
+            body: "body".into(),
+            index_filter: format!(" WHERE {predicate}"),
+            predicate,
+            index_keys: "scope",
+        }
+    }
+}
+
+fn column(typed: Option<&Layout>, field: &str) -> Option<String> {
+    if let Some(layout) = typed {
+        return layout.order_column(field);
+    }
+    if field == "$key" {
+        return Some("row_key".into());
+    }
+    if field.is_empty()
+        || !field
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return None;
+    }
+    Some(format!(r#"json_extract(body,'$."{field}"')"#))
+}
+
+fn decode(typed: &Option<Layout>, row: &Row<'_>) -> Result<Value> {
+    if let Some(layout) = typed {
+        return Ok(Value::Object(layout.read(row, 1)?.decode()?));
+    }
+    Ok(serde_json::from_str(row_storage::text(row, 1)?)?)
+}
+
+#[derive(Clone)]
+pub(super) struct EqualityRead {
+    window: EqualityWindow,
+    index: String,
+    select: String,
+    typed: Option<Layout>,
+    bind_blob: bool,
+}
+
+impl EqualityRead {
+    pub(super) fn compile(
+        workload: &str,
+        window: EqualityWindow,
+        typed: Option<&Layout>,
+    ) -> Option<Self> {
+        if workload.contains('\0') || window.table.contains('\0') {
+            return None;
+        }
+        let WindowSource {
+            table,
+            body,
+            predicate,
+            index_keys,
+            index_filter,
+        } = WindowSource::new(workload, &window.table, typed);
+        let equality = column(typed, &window.field)?;
+        let mut order = format!("{index_keys},{equality}");
+        let admission = match window.audience {
+            ReadClass::Public => String::new(),
+            ReadClass::ActorKey => " AND row_key=?3".into(),
+            ReadClass::Issuer => {
+                let issuer = column(typed, "issuer")?;
+                // The equality field can itself be issuer. Avoid indexing it twice.
+                if equality != issuer {
+                    order.push_str(&format!(",{issuer}"));
+                }
+                format!(" AND {issuer}=?3")
+            }
+        };
+        order.push_str(",row_key");
+        let index = hash(format!("{table} {predicate} {order}").as_bytes());
+        let bind_blob = typed.is_some_and(|layout| {
+            layout.fields.iter().any(|field| {
+                field.storage == window.field && field.kind == super::locked_primitive::Kind::String
+            })
+        });
+        let select = format!(
+            "SELECT row_key,{body} FROM {table} INDEXED BY equality_{index}
+             WHERE {predicate} AND scope=?1 AND {equality}=?2{admission}
+             ORDER BY row_key LIMIT {}",
+            window.limit
+        );
+        Some(Self {
+            window,
+            index: format!(
+                "CREATE INDEX IF NOT EXISTS equality_{index} ON {table}({order}){index_filter}"
+            ),
+            select,
+            typed: typed.cloned(),
+            bind_blob,
+        })
+    }
+
+    pub(super) fn install(&self, db: &Connection) -> Result<()> {
+        db.execute(&self.index, [])?;
+        Ok(())
+    }
+
+    fn read_rows(
+        &self,
+        statement: &mut Statement<'_>,
+        scope: &str,
+        actor: &str,
+        value: &Value,
+        output: &mut Map<String, Value>,
+    ) -> Result<usize> {
+        let value = match value {
+            Value::String(value) if self.bind_blob => SqlValue::Blob(value.as_bytes().to_vec()),
+            Value::String(value) => SqlValue::Text(value.clone()),
+            Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
+            Value::Number(value) if value.is_i64() => SqlValue::Integer(value.as_i64().unwrap()),
+            _ => return Ok(0),
+        };
+        let mut rows = match self.window.audience {
+            ReadClass::Public => statement.query(params![scope, value])?,
+            ReadClass::Issuer if self.typed.is_some() => {
+                statement.query(params![scope, value, actor.as_bytes()])?
+            }
+            ReadClass::ActorKey | ReadClass::Issuer => {
+                statement.query(params![scope, value, actor])?
+            }
+        };
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            output.insert(row.get(0)?, decode(&self.typed, row)?);
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+pub(super) fn load_equalities(
+    tx: &Transaction<'_>,
+    workload: &str,
+    scope: &str,
+    actor: &str,
+    windows: &[EqualityRead],
+) -> Result<Value> {
+    let mut tables = BTreeMap::<&str, Map<String, Value>>::new();
+    let mut parameters = BTreeMap::new();
+    for read in windows {
+        let parameter = &read.window.parameter;
+        let key = parameter.key.as_deref().unwrap_or(actor);
+        let locator = (parameter.table.as_str(), key);
+        if let std::collections::btree_map::Entry::Vacant(slot) = parameters.entry(locator) {
+            let row = row_storage::seek(tx, workload, scope, &parameter.table, key)?;
+            if let Some(row) = &row {
+                tables
+                    .entry(&parameter.table)
+                    .or_default()
+                    .insert(key.to_owned(), Value::Object(row.clone()));
+            }
+            slot.insert(row);
+        }
+        let Some(value) = parameters[&locator]
+            .as_ref()
+            .and_then(|row| row.get(&parameter.field))
+        else {
+            continue;
+        };
+        let mut stmt = tx.prepare_cached(&read.select)?;
+        read.read_rows(
+            &mut stmt,
+            scope,
+            actor,
+            value,
+            tables.entry(&read.window.table).or_default(),
         )?;
     }
     Ok(serde_json::to_value(tables)?)
@@ -195,6 +368,170 @@ mod tests {
             [("topics".into(), Program::load(plan, false, false).unwrap())].into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn bounded_equality_windows_seek_only_authorized_rows() {
+        let filter = |table: &str| {
+            json!({
+                "$":"rows","table":table,"where":{"route":{
+                    "$":"get","table":"choices","key":{"$":"actor"},"field":"route"
+                }},
+                "sort":[{"field":"$key"}],"limit":2,"project":["$key","route"],
+            })
+        };
+        let plan = json!({
+            "tables":{
+                "choices":{"fields":{"route":"string"},"write":"self","read":"self"},
+                "board":{"fields":{"route":"string"},"write":"writer"},
+                "notes":{"fields":{"route":"string","issuer":"string"},"write":"issuer","read":"issuer"}
+            },
+            "events":{},
+            "view":{"board":{"rows":filter("board")},"notes":{"rows":filter("notes")}}
+        });
+        let mut costs = Vec::new();
+        for size in [100, 1_000, 10_000] {
+            let temp = TempDirectory::new();
+            let mut store = Store::open(
+                &temp.0.join("routes.sqlite"),
+                [(
+                    "routes".into(),
+                    Program::load(plan.clone(), false, false).unwrap(),
+                )]
+                .into(),
+            )
+            .unwrap();
+            store.read("routes", "ada", None).unwrap();
+            let session = crate::session_role::Session {
+                id: "ada".into(),
+                role: crate::session_role::Role::Writer,
+            };
+            assert!(
+                store
+                    .demand_view_image("routes", &session, None)
+                    .unwrap()
+                    .is_none()
+            );
+            let windows = store.programs["routes"].equality_windows.as_ref().unwrap();
+            assert_eq!(windows.len(), 2);
+            let tx = store.db.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO rows VALUES ('routes','',?,?,?)")
+                    .unwrap();
+                for (actor, route) in [("ada", "A"), ("bo", "Empty")] {
+                    insert
+                        .execute(params![
+                            "choices",
+                            actor,
+                            json!({"route":route}).to_string()
+                        ])
+                        .unwrap();
+                }
+                for n in 0..size {
+                    insert
+                        .execute(params![
+                            "board",
+                            format!("history-{n:05}"),
+                            r#"{"route":"Other"}"#
+                        ])
+                        .unwrap();
+                    let key = json!(["bo", format!("history-{n:05}")]).to_string();
+                    insert
+                        .execute(params!["notes", key, r#"{"route":"A","issuer":"bo"}"#])
+                        .unwrap();
+                }
+                for n in 0..3 {
+                    insert
+                        .execute(params![
+                            "board",
+                            format!("selected-{n}"),
+                            r#"{"route":"A"}"#
+                        ])
+                        .unwrap();
+                    let key = json!(["ada", format!("selected-{n}")]).to_string();
+                    insert
+                        .execute(params!["notes", key, r#"{"route":"A","issuer":"ada"}"#])
+                        .unwrap();
+                }
+            }
+            let full = snapshot(&tx, "routes", "").unwrap();
+            let bounded = load_equalities(&tx, "routes", "", "ada", windows).unwrap();
+            assert_eq!(bounded["board"].as_object().unwrap().len(), 2);
+            assert_eq!(bounded["notes"].as_object().unwrap().len(), 2);
+            assert_eq!(bounded["choices"].as_object().unwrap().len(), 1);
+            let output = |snapshot: Value, actor: &str| {
+                store.programs["routes"].compiled.evaluate(
+                    json!({"op":"read","snapshot":snapshot,"actor":{"id":actor,"role":"writer"}}),
+                )
+            };
+            let ada = output(bounded, "ada");
+            assert_eq!(ada["ok"], true, "{ada}");
+            assert_eq!(ada["view"], output(full.clone(), "ada")["view"]);
+            let bo = output(
+                load_equalities(&tx, "routes", "", "bo", windows).unwrap(),
+                "bo",
+            );
+            assert_eq!(bo["ok"], true, "{bo}");
+            assert_eq!(bo["view"], output(full, "bo")["view"]);
+            assert_eq!(bo["view"], json!({"board":{"rows":[]},"notes":{"rows":[]}}));
+            let mut measurement = Vec::new();
+            for window in windows {
+                let mut explain = tx
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", window.select))
+                    .unwrap();
+                let bind: &[&str] = match window.window.audience {
+                    ReadClass::Public => &["", "A"],
+                    _ => &["", "A", "ada"],
+                };
+                let plan = explain
+                    .query_map(rusqlite::params_from_iter(bind), |row| {
+                        row.get::<_, String>(3)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("SEARCH") && line.contains("equality_")),
+                    "{plan:?}"
+                );
+                let mut stmt = tx.prepare(&window.select).unwrap();
+                for (actor, selector, expected) in [("ada", "A", 2), ("bo", "Empty", 0)] {
+                    for status in [
+                        StatementStatus::VmStep,
+                        StatementStatus::FullscanStep,
+                        StatementStatus::Sort,
+                    ] {
+                        stmt.reset_status(status);
+                    }
+                    let mut result = Map::new();
+                    assert_eq!(
+                        window
+                            .read_rows(&mut stmt, "", actor, &json!(selector), &mut result)
+                            .unwrap(),
+                        expected
+                    );
+                    assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+                    assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+                    measurement.push(stmt.get_status(StatementStatus::VmStep));
+                }
+            }
+            eprintln!(
+                "{size} rows per source, public and issuer VM steps [selective, empty]: {measurement:?}"
+            );
+            costs.push(measurement);
+            tx.commit().unwrap();
+            assert_eq!(
+                store.read("routes", "ada", None).unwrap().reply["view"],
+                ada["view"]
+            );
+            assert_eq!(
+                store.read("routes", "bo", None).unwrap().reply["view"],
+                bo["view"]
+            );
+        }
+        assert!(costs.windows(2).all(|pair| pair[0] == pair[1]), "{costs:?}");
     }
 
     #[test]

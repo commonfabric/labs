@@ -19,7 +19,7 @@ pub struct ViewInputs {
 }
 
 /// These classes come from the verified relation schema, never the declared set.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReadClass {
     Public,

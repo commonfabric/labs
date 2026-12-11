@@ -235,6 +235,7 @@ function read(value, scope, candidate) {
       if (value.field === "loading") return item?.detail?.loading === true;
       if (value.field === "ready") return Boolean(item?.detail?.item);
       if (value.field === "error") return item?.detail?.error ?? "";
+      if (value.field === "key") return item?.detail?.item?.key ?? "";
       return false;
     }
     case "itemValue": {
@@ -853,6 +854,40 @@ function compileText(template) {
   };
 }
 
+function itemChildrenControls(parent, before, spec, move) {
+  const document = parent.ownerDocument;
+  const empty = document.createElement("p");
+  empty.className = "empty";
+  empty.textContent = spec.empty;
+  const pager = document.createElement("div");
+  pager.className = "actions";
+  const buttons = [-1, 1].map((step) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = step < 0 ? "Previous records" : "Next records";
+    button.addEventListener("click", () => {
+      if (button.getAttribute("aria-disabled") !== "true") move(step);
+    });
+    pager.append(button);
+    return button;
+  });
+  parent.insertBefore(empty, before);
+  parent.insertBefore(pager, before);
+  return {
+    first: empty,
+    update(page, last, total) {
+      empty.hidden = total > 0 || !spec.empty;
+      pager.hidden = last === 0;
+      buttons[0].setAttribute("aria-disabled", String(page === 0));
+      buttons[1].setAttribute("aria-disabled", String(page === last));
+    },
+    dispose() {
+      empty.remove();
+      pager.remove();
+    },
+  };
+}
+
 function compileList(template) {
   const mountItem = compile(template.item);
   const byParent = new WeakMap();
@@ -864,10 +899,31 @@ function compileList(template) {
     const items = new Map();
     const editorGroup = {};
     const identity = (row) => row[template.key ?? "key"];
+    const spec = template.rows.op === "itemChildren"
+      ? template.rows
+      : undefined;
+    let page = 0;
+    let latest = initial;
+    let selected;
+    const controls = spec && itemChildrenControls(parent, end, spec, (step) => {
+      page += step;
+      update(latest);
+    });
     function update(scope) {
-      let rows = template.rows.searchHits === true
-        ? host.searchHits?.(template.searchFields) ?? []
-        : read(template.rows, scope) ?? [];
+      latest = scope;
+      let rows;
+      if (spec) {
+        const item = (scope[rowContext]?.root ?? scope)[templateItem]?.detail
+          ?.item?.key;
+        if (item !== selected) page = 0;
+        selected = item;
+        const view = host.itemChildren(spec, page);
+        page = view.page;
+        controls.update(page, view.last, view.total);
+        rows = view.rows;
+      } else {rows = template.rows.searchHits === true
+          ? host.searchHits?.(template.searchFields) ?? []
+          : read(template.rows, scope) ?? [];}
       if (template.parentField) {
         if (!Array.isArray(rows)) rows = [];
         let groups = byParent.get(rows);
@@ -939,7 +995,7 @@ function compileList(template) {
           items.delete(key);
         }
       }
-      let anchor = end;
+      let anchor = controls?.first ?? end;
       for (let index = rows.length - 1; index >= 0; index--) {
         const row = rows[index];
         const key = identity(row);
@@ -972,6 +1028,7 @@ function compileList(template) {
       update,
       dispose() {
         for (const item of items.values()) item.dispose();
+        controls?.dispose();
         start.remove();
         end.remove();
       },

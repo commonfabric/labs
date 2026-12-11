@@ -125,6 +125,7 @@ pub(crate) struct Program {
     private_space: bool,
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
+    equality_windows: Option<Vec<windows::EqualityRead>>,
     layouts: BTreeMap<String, collection_layout::Layout>,
     collection_inputs: collection_inputs::Inputs,
     attachment_view: Option<Box<chat_files::Projection>>,
@@ -251,6 +252,7 @@ impl Program {
             private_space,
             predict,
             windows: None,
+            equality_windows: None,
             layouts: BTreeMap::new(),
             collection_inputs: BTreeMap::new(),
             attachment_view: None,
@@ -436,6 +438,7 @@ impl Store {
         scope.is_empty()
             && !program.private_space
             && program.compiled.all_rows_visible()
+            && program.equality_windows.is_none()
             && (role == Role::Writer || view_positions::selective(program, scope))
     }
 
@@ -1032,6 +1035,7 @@ impl Store {
             || program.compiled.kept_flat_map().is_some()
             || !program.layouts.is_empty()
             || program.windows.is_some()
+            || program.equality_windows.is_some()
             || instance.is_some()
         {
             return Ok(None);
@@ -1395,6 +1399,9 @@ fn read_view(
             )?;
             return Ok(selected);
         }
+        if let Some(windows) = &program.equality_windows {
+            return windows::load_equalities(tx, name, scope, &actor.id, windows);
+        }
         match &program.windows {
             Some(windows) => windows::load(tx, scope, windows),
             None => match (prefetched, image) {
@@ -1469,6 +1476,7 @@ fn read_view(
         && program.source.is_some()
         && program.layouts.is_empty()
         && program.windows.is_none()
+        && program.equality_windows.is_none()
         && program.child_bindings.is_empty()
         && let Some(held) = program.compiled.held_row_prediction()
         && reply["view"][&held.output]
@@ -1801,6 +1809,14 @@ fn apply_event(
     });
     let event = canonical.as_ref().unwrap_or(raw);
     let name = event.workload.as_str();
+    if program.compiled.event_uses_iteration(&event.action)
+        && (program.observation.is_some() || has_cfc_metadata(tx)?)
+    {
+        return Err(Failure::new(
+            422,
+            "Handler iteration requires a public unlabeled space",
+        ));
+    }
     if let Some(observation) = &program.observation {
         observation.admit(tx, event, actor)?;
     }

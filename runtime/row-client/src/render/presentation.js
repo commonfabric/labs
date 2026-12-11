@@ -140,6 +140,7 @@ export function topicModel(
     topicDetail,
     fresh,
     authoredItemView,
+    authoredItemChildren,
   },
 ) {
   const all = view.topics;
@@ -282,30 +283,32 @@ export function topicModel(
       hasDiscussion: Boolean(current.discussion) ||
         Array.isArray(current.archive?.comments),
       canComment: canWrite && Boolean(current.discussion),
-      comments: [
-        ...(current.archive?.comments ?? []).map((comment) => ({
-          $key: "archive:" + comment.id,
-          commentBody: comment.body,
-          commentAuthor: comment.authorName || "",
-          canManage: false,
-          commentId: "",
-          commentTopicId: key,
-          commentTime: formatTimestamp(comment.createdAt),
-        })),
-        ...(current.discussion?.comments ?? []).map((comment) => ({
-          $key: "local:" + comment.id,
-          commentBody: comment.body,
-          commentAuthor: comment.issuer === actor ? "You" : "Local member",
-          commentId: comment.id,
-          commentTopicId: key,
-          canManage: canWrite && comment.issuer === actor &&
-            current.discussion.canManageComments,
-          editLabel: comment.editedAt
-            ? "Edited " + formatTimestamp(comment.editedAt)
-            : "",
-          commentTime: formatTimestamp(comment.createdAt),
-        })),
-      ],
+      ...(!authoredItemChildren && {
+        comments: [
+          ...(current.archive?.comments ?? []).map((comment) => ({
+            $key: "archive:" + comment.id,
+            commentBody: comment.body,
+            commentAuthor: comment.authorName || "",
+            canManage: false,
+            commentId: "",
+            commentTopicId: key,
+            commentTime: formatTimestamp(comment.createdAt),
+          })),
+          ...(current.discussion?.comments ?? []).map((comment) => ({
+            $key: "local:" + comment.id,
+            commentBody: comment.body,
+            commentAuthor: comment.issuer === actor ? "You" : "Local member",
+            commentId: comment.id,
+            commentTopicId: key,
+            canManage: canWrite && comment.issuer === actor &&
+              current.discussion.canManageComments,
+            editLabel: comment.editedAt
+              ? "Edited " + formatTimestamp(comment.editedAt)
+              : "",
+            commentTime: formatTimestamp(comment.createdAt),
+          })),
+        ],
+      }),
       archiveLinks: [
         ...(current.archive?.links ?? []).map(archivalLink),
         ...(current.webLinks?.links ?? []).map((link) => ({

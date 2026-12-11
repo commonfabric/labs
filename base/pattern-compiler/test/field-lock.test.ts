@@ -195,6 +195,41 @@ describe("field lock", () => {
     }
   });
 
+  it("keeps both sides of a grouped summary bound to stored field names", async () => {
+    const source = new URL(
+      "../../../row-patterns/samples/room-utilization.tsx",
+      import.meta.url,
+    );
+    const baseline = compilePattern(fromFileUrl(source));
+    assert(baseline.ok, JSON.stringify(baseline));
+    const lock = await createFieldLock(baseline.plan, "grouped-summary");
+    const renames = [
+      { relation: "rooms", from: "code", to: "identifier" },
+      { relation: "rooms", from: "name", to: "caption" },
+      { relation: "reservations", from: "roomCode", to: "roomId" },
+      { relation: "reservations", from: "seats", to: "places" },
+    ] as const;
+    const evolved = await evolveFieldLock(
+      lock,
+      renames.map((rename) => ({ kind: "rename", ...rename })),
+    );
+    let text = await Deno.readTextFile(source);
+    for (const { from, to } of renames) {
+      text = text.replaceAll(new RegExp(`\\b${from}\\b`, "g"), to);
+    }
+    // JSX names are part of the form contract, separate from the renamed row fields.
+    text = text.replaceAll("caption=", "name=");
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await Deno.writeTextFile(file, text);
+      const result = compilePattern(file, evolved);
+      assert(result.ok, JSON.stringify(result));
+      assertEquals(result.plan.view, baseline.plan.view);
+    } finally {
+      await Deno.remove(file);
+    }
+  });
+
   it("adds a typed default, retires values, and never reissues a retired identity", async () => {
     const base = compilePattern(fromFileUrl(chat));
     assert(base.ok, JSON.stringify(base));

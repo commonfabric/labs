@@ -616,6 +616,18 @@ const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/warehouse-reset.ts", import.meta.url),
+    tables: { bins: "public" },
+    events: [
+      ["ada", "putBin", { key: "a", aisle: "north", held: 14 }],
+      ["bea", "putBin", { key: "b", aisle: "south", held: 20 }],
+      ["ada", "putBin", { key: "z", aisle: "north", held: -1 }],
+      ["bea", "clearHolds", { aisle: "north" }],
+      ["bea", "putBin", { key: "z", aisle: "north", held: 5 }],
+      ["ada", "clearHolds", { aisle: "north" }],
+    ],
+  },
+  {
     source: new URL("./fixtures/stock-adjustment.ts", import.meta.url),
     tables: { stock: "public", history: "public" },
     events: [

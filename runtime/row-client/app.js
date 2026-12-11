@@ -1337,6 +1337,7 @@ function render() {
       ? undefined
       : state.search,
     authoredItemView,
+    authoredItemChildren: installed?.descriptor.authoredItemChildren === true,
     topicDetail: items.detail && {
       ...items.detail,
       error: topicError,

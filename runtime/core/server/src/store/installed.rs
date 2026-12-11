@@ -100,29 +100,55 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
 
 impl Program {
     pub(super) fn install_windows(&mut self, name: &str, db: &Connection) -> Result<()> {
-        if !self.predict
-            && let Some(windows) = self.compiled.public_windows()
-        {
-            let primitive: BTreeMap<_, _> = super::locked_primitive::layouts(db, name)?
-                .into_iter()
-                .collect();
-            let text = super::locked_text::layouts(db, name)?;
-            let mixed = super::mixed_rows::layouts(db, name)?;
-            self.windows = windows
+        if self.predict {
+            return Ok(());
+        }
+        let public = self.compiled.public_windows();
+        let equality = self
+            .layouts
+            .is_empty()
+            .then(|| self.compiled.equality_windows())
+            .flatten();
+        if public.is_none() && equality.is_none() {
+            return Ok(());
+        }
+        let primitive: BTreeMap<_, _> = super::locked_primitive::layouts(db, name)?
+            .into_iter()
+            .collect();
+        let text = super::locked_text::layouts(db, name)?;
+        let mixed = super::mixed_rows::layouts(db, name)?;
+        let supported = |relation: &str| {
+            !mixed.contains_key(relation) && !text.iter().any(|(name, _)| name == relation)
+        };
+        self.windows = public.and_then(|windows| {
+            windows
                 .into_iter()
                 .map(|window| {
-                    if mixed.contains_key(&window.table)
-                        || text.iter().any(|(relation, _)| relation == &window.table)
-                    {
+                    if !supported(&window.table) {
                         return None;
                     }
                     let layout = primitive.get(&window.table);
                     windows::WindowRead::compile(name, window, layout)
                 })
-                .collect();
-            for window in self.windows.iter().flatten() {
-                window.install(db)?;
-            }
+                .collect()
+        });
+        self.equality_windows = equality.and_then(|windows| {
+            windows
+                .into_iter()
+                .map(|window| {
+                    if !supported(&window.table) {
+                        return None;
+                    }
+                    let layout = primitive.get(&window.table);
+                    windows::EqualityRead::compile(name, window, layout)
+                })
+                .collect()
+        });
+        for window in self.windows.iter().flatten() {
+            window.install(db)?;
+        }
+        for window in self.equality_windows.iter().flatten() {
+            window.install(db)?;
         }
         Ok(())
     }

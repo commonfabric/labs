@@ -34,7 +34,7 @@ type Value =
   }
   | { op: "some"; array: Value; test: Value }
   | { op: "sumRows"; array: Value; fields: string[] }
-  | { op: "itemState"; field: "active" | "loading" | "ready" | "error" }
+  | { op: "itemState"; field: "active" | "loading" | "ready" | "error" | "key" }
   | { op: "itemValue"; field: string; type: "text" | "integer" | "boolean" }
   | { op: "searchState"; field: "query" | "active" | "ready" | "hasMatches" }
   | { op: "calendarField"; field: "date" | "timezone" }
@@ -55,7 +55,11 @@ export type TemplateNode =
     field?: string;
   }
   | {
-    rows: { slot: string } | { root: string } | { searchHits: true };
+    rows:
+      | { slot: string }
+      | { root: string }
+      | { searchHits: true }
+      | ItemChildren;
     searchFields?: Record<string, SearchField>;
     parentField?: string;
     placementField?: string;
@@ -98,6 +102,19 @@ function localLink(value: Value): boolean {
 }
 
 type Input = { type: string; required: boolean };
+type ItemChildKind = "text" | "dateTime" | "self" | "manage";
+type ItemChildSource = {
+  projection: string;
+  collection: string;
+  key: string;
+  fields: Record<string, readonly [string, ItemChildKind]>;
+};
+type ItemChildren = {
+  op: "itemChildren";
+  sources: ItemChildSource[];
+  pageSize: number;
+  empty: string;
+};
 type SearchField = readonly [string, string, "text" | "count" | "dateTime"];
 const baseSearchFields = [
   "$key",
@@ -234,6 +251,7 @@ export function lowerTemplate(
   activityPaging: boolean,
   itemRoute: boolean,
   itemFields: readonly string[] | undefined,
+  itemArchive: { output: string; fields: string[] } | undefined,
   searchArchive: { output: string; fields: string[] } | undefined,
   discussionActivity: string | undefined,
 ): TemplateNode[] {
@@ -343,6 +361,7 @@ export function lowerTemplate(
     textForm?: string;
     collection?: string;
     searchHit?: Readonly<Record<string, SearchField>>;
+    itemChildren?: ReadonlySet<string>;
     child?: {
       verbs: ts.Symbol;
       methods: Map<string, string>;
@@ -518,7 +537,8 @@ export function lowerTemplate(
         if (
           !itemFields || args.length !== 1 || !ts.isStringLiteral(first) ||
           (first.text !== "active" && first.text !== "loading" &&
-            first.text !== "ready" && first.text !== "error")
+            first.text !== "ready" && first.text !== "error" &&
+            first.text !== "key")
         ) {
           return refuse(
             expression,
@@ -729,6 +749,11 @@ export function lowerTemplate(
         !Object.hasOwn(scope.searchHit, name)
       ) {
         return refuse(expression, "Bind a declared public search hit field");
+      }
+      if (
+        scope.itemChildren && name !== "$key" && !scope.itemChildren.has(name)
+      ) {
+        return refuse(expression, "Bind a declared item child field");
       }
       return { slot: name };
     }
@@ -1254,6 +1279,113 @@ export function lowerTemplate(
       fields[name] = [projection.text, field.text, kind.text];
     }
     return fields;
+  }
+
+  function itemChildren(call: ts.CallExpression): ItemChildren {
+    const [sources, size, empty] = call.arguments;
+    const invalid = () =>
+      refuse(
+        call,
+        "Bind one or two admitted item child collections and a page size from 1 to 100",
+      );
+    if (
+      !itemFields || call.arguments.length !== 3 ||
+      !ts.isArrayLiteralExpression(sources) || sources.elements.length < 1 ||
+      sources.elements.length > 2 ||
+      !ts.isNumericLiteral(size) || !Number.isInteger(Number(size.text)) ||
+      Number(size.text) < 1 || Number(size.text) > 100 ||
+      !ts.isStringLiteral(empty) || empty.text.length > 120
+    ) return invalid();
+    const name = (node: ts.PropertyName) =>
+      ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : "";
+    const safe = (identifier: string) =>
+      /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(identifier) &&
+      identifier !== "constructor" && identifier !== "prototype";
+    const used = new Set<string>();
+    const aliasTypes = new Map<string, boolean>();
+    const selected = sources.elements.map((source): ItemChildSource => {
+      if (
+        !ts.isObjectLiteralExpression(source) || source.properties.length !== 4
+      ) {
+        return invalid();
+      }
+      const config = Object.fromEntries(
+        source.properties.map((property) =>
+          ts.isPropertyAssignment(property)
+            ? [name(property.name), property.initializer]
+            : invalid()
+        ),
+      );
+      const { projection, collection, key, fields } = config;
+      if (
+        !projection || !ts.isStringLiteral(projection) ||
+        !safe(projection.text) ||
+        !collection || !ts.isStringLiteral(collection) ||
+        !safe(collection.text) ||
+        !key || !ts.isStringLiteral(key) || !safe(key.text) ||
+        !fields || !ts.isObjectLiteralExpression(fields) ||
+        fields.properties.length < 1 || fields.properties.length > 8
+      ) return invalid();
+      const identity = projection.text + "." + collection.text;
+      if (used.has(identity)) return invalid();
+      used.add(identity);
+      const retainedDiscussion = presentation === "topics" &&
+        identity === "discussion.comments" && key.text === "id";
+      if (
+        !retainedDiscussion &&
+        !(itemArchive?.output === projection.text &&
+          itemArchive.fields.includes(collection.text))
+      ) {
+        return invalid();
+      }
+      const aliases: ItemChildSource["fields"] = Object.create(null);
+      for (const property of fields.properties) {
+        if (
+          !ts.isPropertyAssignment(property) || !safe(name(property.name)) ||
+          Object.hasOwn(aliases, name(property.name)) ||
+          !ts.isArrayLiteralExpression(property.initializer) ||
+          property.initializer.elements.length !== 2
+        ) return invalid();
+        const [field, kind] = property.initializer.elements;
+        if (
+          !ts.isStringLiteral(field) || !safe(field.text) ||
+          !ts.isStringLiteral(kind)
+        ) {
+          return invalid();
+        }
+        if (
+          retainedDiscussion
+            ? !(
+              (field.text === "id" || field.text === "body") &&
+                kind.text === "text" ||
+              (field.text === "createdAt" || field.text === "editedAt") &&
+                kind.text === "dateTime" ||
+              field.text === "issuer" &&
+                (kind.text === "self" || kind.text === "manage")
+            )
+            : kind.text !== "text" && kind.text !== "dateTime"
+        ) return invalid();
+        const alias = name(property.name);
+        const boolean = kind.text === "self" || kind.text === "manage";
+        if (aliasTypes.has(alias) && aliasTypes.get(alias) !== boolean) {
+          return invalid();
+        }
+        aliasTypes.set(alias, boolean);
+        aliases[alias] = [field.text, kind.text as ItemChildKind];
+      }
+      return {
+        projection: projection.text,
+        collection: collection.text,
+        key: key.text,
+        fields: aliases,
+      };
+    });
+    return {
+      op: "itemChildren",
+      sources: selected,
+      pageSize: Number(size.text),
+      empty: empty.text,
+    };
   }
 
   function node(
@@ -1826,6 +1958,21 @@ export function lowerTemplate(
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
           const list = hole.expression.expression;
+          const childrenWindow =
+            ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
+              intrinsic(list.expression, "selectedItemRows")
+              ? itemChildren(list)
+              : undefined;
+          if (
+            childrenWindow &&
+            (scope.child || scope.searchHit || scope.itemChildren ||
+              (scope.current !== model && presentation !== "topics"))
+          ) {
+            return refuse(
+              list,
+              "Place selected children in the authored item screen",
+            );
+          }
           const searchHits = ts.isCallExpression(list) &&
             ts.isIdentifier(list.expression) &&
             intrinsic(list.expression, "publicSearchHits");
@@ -1905,11 +2052,13 @@ export function lowerTemplate(
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }
-          const rows = searchHits ? undefined : scalar(
+          const rows = searchHits || childrenWindow ? undefined : scalar(
             ranked || text || nested ? list.arguments[0] : list,
             scope,
           );
-          const collection = searchHits
+          const collection = childrenWindow
+            ? "$itemChildren"
+            : searchHits
             ? "$searchHits"
             : rows && typeof rows === "object"
             ? ("slot" in rows
@@ -1947,7 +2096,17 @@ export function lowerTemplate(
             {
               current: symbol(mapper.parameters[0].name),
               ...(nested ? { parent: scope.current } : {}),
-              ...(!searchHits && !nested && scope.current === model
+              ...(childrenWindow
+                ? {
+                  itemChildren: new Set(
+                    childrenWindow.sources.flatMap(({ fields }) =>
+                      Object.keys(fields)
+                    ),
+                  ),
+                }
+                : {}),
+              ...(!childrenWindow && !searchHits && !nested &&
+                  scope.current === model
                 ? { collection }
                 : {}),
               ...(searchFields ? { searchHit: searchFields } : {}),
@@ -1956,7 +2115,7 @@ export function lowerTemplate(
                 : {}),
             },
             true,
-            searchHits ? undefined : collection,
+            searchHits || childrenWindow ? undefined : collection,
           );
           if (
             text && textField && ts.isStringLiteral(textField) &&
@@ -1976,11 +2135,12 @@ export function lowerTemplate(
             );
           }
           children.push({
-            rows: searchHits
-              ? { searchHits: true }
-              : nested
-              ? { root: collection }
-              : { slot: collection },
+            rows: childrenWindow ??
+              (searchHits
+                ? { searchHits: true }
+                : nested
+                ? { root: collection }
+                : { slot: collection }),
             ...(searchFields && Object.keys(searchFields).length
               ? { searchFields }
               : {}),

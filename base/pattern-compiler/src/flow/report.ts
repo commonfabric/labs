@@ -164,12 +164,25 @@ export function flowReport(
     declared: Term[],
     influences: Influence[],
     locals: readonly Expr[],
+    iteration?: string,
   ) {
     if (!expr || typeof expr !== "object") return;
     if (!Array.isArray(expr) && typeof expr.$ === "string") {
       if (expr.$ === "local" && typeof expr.slot === "number") {
         inspect(
           locals[expr.slot],
+          kind,
+          fallback,
+          declared,
+          influences,
+          locals,
+          iteration,
+        );
+        return;
+      }
+      if (expr.$ === "item" && iteration && typeof expr.field === "string") {
+        inspect(
+          { $: "get", table: iteration, field: expr.field },
           kind,
           fallback,
           declared,
@@ -193,6 +206,7 @@ export function flowReport(
         case "sub":
         case "mul":
         case "rem":
+        case "lt":
         case "eq":
         case "not":
         case "if":
@@ -224,7 +238,7 @@ export function flowReport(
       }
     }
     for (const value of Object.values(expr)) {
-      inspect(value, kind, fallback, declared, influences, locals);
+      inspect(value, kind, fallback, declared, influences, locals, iteration);
     }
   }
 
@@ -234,11 +248,25 @@ export function flowReport(
     inherited: Expr[],
     path: string,
     outerLocals: readonly Expr[] = [],
+    iteration?: string,
   ) {
     const guards = [...inherited];
     const locals = [...outerLocals];
     for (const [index, instruction] of instructions.entries()) {
       const id = `${path}${index}`;
+      if (instruction.op === "each") {
+        const source = { $: "rows", table: instruction.table };
+        stepList(
+          event,
+          instruction.steps,
+          [...guards, source],
+          `${id}/each/`,
+          locals,
+          instruction.table,
+        );
+        guards.push(source);
+        continue;
+      }
       if (instruction.op === "capture") {
         // Reaching a later write also observes that this initializer succeeded.
         guards.push(instruction.value);
@@ -251,8 +279,22 @@ export function flowReport(
       }
       if (instruction.op === "if") {
         const nested = [...guards, instruction.test];
-        stepList(event, instruction.then, nested, `${id}/then/`, locals);
-        stepList(event, instruction.else, nested, `${id}/else/`, locals);
+        stepList(
+          event,
+          instruction.then,
+          nested,
+          `${id}/then/`,
+          locals,
+          iteration,
+        );
+        stepList(
+          event,
+          instruction.else,
+          nested,
+          `${id}/else/`,
+          locals,
+          iteration,
+        );
         // A branch can refuse before control reaches a later statement.
         guards.push(instruction.test);
         continue;
@@ -269,7 +311,17 @@ export function flowReport(
           ? instruction.sink
           : instruction.table;
         const target = field ? `${table}.${field}` : table;
-        if (write) inspect(value, "value", node, declared, influences, locals);
+        if (write) {
+          inspect(
+            value,
+            "value",
+            node,
+            declared,
+            influences,
+            locals,
+            iteration,
+          );
+        }
         if (instruction.op === "schedule") {
           inspect(
             instruction.payload,
@@ -278,6 +330,7 @@ export function flowReport(
             declared,
             influences,
             locals,
+            iteration,
           );
         } else {
           inspect(
@@ -287,6 +340,7 @@ export function flowReport(
             declared,
             influences,
             locals,
+            iteration,
           );
           if (instruction.when !== undefined) {
             inspect(
@@ -296,11 +350,20 @@ export function flowReport(
               declared,
               influences,
               locals,
+              iteration,
             );
           }
         }
         for (const guard of guards) {
-          inspect(guard, "control", node, declared, influences, locals);
+          inspect(
+            guard,
+            "control",
+            node,
+            declared,
+            influences,
+            locals,
+            iteration,
+          );
         }
         const policy = write
           ? compiler.fieldPolicies.get(table)?.get(field)

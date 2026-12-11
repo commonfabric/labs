@@ -55,10 +55,11 @@ select the same route and see different reminders.
 
 The compiler accepts a statically resolved provider relation and one declared
 scalar equality in these bindings. Consumers call them inside an explicit sorted
-window of at most 4096 rows. Each result has that output bound. The current
-installed host still scans the visible input relation for this dynamic equality.
-Persisted, independently installed or cross-space callbacks and protected field
-policies are outside this subset.
+window of at most 4096 rows. The installed host recognizes views composed of
+these windows when they sort by ascending row key and obtain the equality value
+from an authorized point read. The host seeks the parameter and reads only each
+authorized window through SQLite indexes. Persisted, independently installed or
+cross-space callbacks and protected field policies are outside this subset.
 
 ## Scalar helpers
 
@@ -85,6 +86,21 @@ declaration order. Local slots are confined to the handler and branch where they
 are bound. The evaluator permits up to 32 active slots. Use scalar fields for
 captures that cross a write. A whole row or collection is outside this subset.
 Handlers whose reads can be inlined keep their existing plans.
+
+## Handler iteration
+
+A handler can use `for (const row of relation.toSorted(compareRowKeys))` over
+one complete public writable relation of scalar rows. Each iteration reads its
+row as it was at loop entry. The body can select rows with conditions and write
+or delete the current row at most once on a path. Use scalar row fields,
+immutable locals declared in the loop, or event arguments inside the body.
+
+The host refuses the whole event before writing if the complete relation exceeds
+1,024 rows or 8 MiB of logical row data. The body has a 32-step limit and
+another 8 MiB budget for staged row output. A late refusal discards earlier
+writes in the loop. Iteration is available in public unlabeled spaces, with
+ordinary writer and owner checks. Filtered or truncated loops, general
+iterators, and resumable cursors remain outside this subset.
 
 ## String scalars
 

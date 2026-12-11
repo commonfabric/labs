@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><span>Build 39 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><span>Build 40 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 39. <strong>All four apps have some custom code</strong> when older-store compatibility is included. Two use a named presentation adapter on the current screen.</p>
+          class="section-note">Serving Build 40. <strong>All four apps have some custom code</strong> when older-store compatibility is included. Two use a named presentation adapter on the current screen.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -542,7 +542,7 @@
             </tr>
             <tr>
               <th scope="row">Topics</th>
-              <td><strong>Named adapter.</strong> Discussion, links and permission controls. The pattern renders search state, result cards, paging, and the selected title, body and editor.</td>
+              <td><strong>Named adapter.</strong> Link presentation, thread context and permissions. The pattern renders search, selected fields and both archived and live comment rows, including edit controls.</td>
               <td>Snapshot import, discussion and search enrichment, mentions, backlinks and web links. Activity rank and numeric item lookup use declarations.</td>
             </tr>
             <tr>
@@ -565,24 +565,30 @@
       <section id="performance">
         <h2>Performance at a glance</h2>
         <p
-          class="section-note">Local Build 37 medians. The workload and measurement boundary are shown for each number.</p>
+          class="section-note">Local measurements. The Topics and Line Prices medians are from Build 37. The Route Board comparison uses the Build 40 release on the same machine as its baseline.</p>
         <dl class="timings">
           <div><dt>Topics board · 50 of 4,222 rows</dt><dd>2.04 <small>ms</small></dd><span>Warm server read</span></div>
           <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
-          <div><dt>Room join · 10,000 rows per side</dt><dd>19.93 <small>ms</small></dd><span>Native IPC, two matches · Wasm 40.13 ms</span></div>
+          <div><dt>Route Board · 10,000 unrelated rows per provider</dt><dd>2.47 <small>ms</small></dd><span>Warm HTTP read for two matches, down from 54.27 ms</span></div>
         </dl>
         <a href="#language-progress">Feature details and other timings</a>
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>Build 39 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <p>Build 40 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 39</h3>
+        <h3>New in Build 40</h3>
+        <ul>
+          <li><strong>Reset all matching warehouse bins.</strong> A handler can iterate a public relation in stable key order and update each matching row atomically. A local 1,024-row request changed 1,021 bins in 20.83 ms. At 1,025 rows it refused the event before changing a bin.</li>
+          <li><strong>Read the selected route.</strong> The installed host seeks directly to each provider’s matching rows. With 10,000 unrelated rows per provider, a two-match read took 2.47 ms and an empty read took 1.14 ms. The caller’s private reminders remain separate.</li>
+          <li><strong>Read and edit comments.</strong> Topics authors both archived and live rows with the same selected-item collection binding used by an independent Workshop. It renders 50 comments per page. The host still transfers the full selected discussion. <a href="/default/topics">Try Topics</a>.</li>
+        </ul>
+        <h3>Build 39</h3>
         <ul>
           <li><strong>Adjust stock and record the previous count.</strong> A handler can save a scalar in a local variable, write the new quantity and use the saved value later in the same event. The installed Stock Audit fixture verifies a refused adjustment and a retry after restart.</li>
           <li><strong>Pass data to a child pattern.</strong> A child can receive a typed scalar or a query parameterized by a route. The child reads the matching rows with the caller’s authority.</li>
@@ -597,7 +603,7 @@
           <li><strong>Destructure a verb input.</strong> Lunch Poll’s cast handler now names its option and color directly in the parameter and uses shorthand fields when it writes. Its compiled event instructions match the serving version exactly.</li>
           <li><strong>Render search hits.</strong> An installed Workshop template iterates over authorized typed hits, shows selected fields and opens a result by its declared item key. The browser test opened a result and navigated back. Topics now renders result cards in its pattern, retaining archived bylines, comment counts and dates.</li>
         </ul>
-        <p>In development: bounded handler iteration, indexed parameterized reads and pattern-authored discussion rows. Cross-installation bindings and removal of both named adapters remain open.</p>
+        <p>Current work includes persisted bindings between separately installed patterns, updating a field through a held row, and fetching discussion pages from storage. Both named UI adapters still have retirement work.</p>
       </section>
       <section id="try">
         <h2>Try it now</h2>
@@ -799,7 +805,7 @@
           <!-- package assessment -->
           <ol class="package-list" aria-label="M4 work packages">
             <li><span class="package-id">M4.1</span><span class="package-copy"><b>The harness covers views</b> A generated 101-topic board agrees with a separate calculation across the 50- and 100-card boundaries, off-screen references, retractions and a history-floor rebuild. Other join shapes remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M4.2</span><span class="package-copy"><b>Windows from indexes</b> Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.2</span><span class="package-copy"><b>Windows from indexes</b> Indexed reads bound the topic list and thread windows. Route Board seeks into public and issuer-scoped equality windows using the viewer’s selected parameter. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.3</span><span class="package-copy"><b>Derived relations</b> Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.4</span><span class="package-copy"><b>A view&#x27;s inputs</b> The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.5</span><span class="package-copy"><b>Demand</b> Readers of an installed public view share one preparation. Writers have their own. When its last subscriber leaves, each class parks independently and checks its input positions on return. Rule and downstream demand remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -895,7 +901,7 @@
             <li><span class="package-id">M7.1</span><span class="package-copy"><b>The lowering harness</b> The compiler harness compares trusted TypeScript fixtures with native and Wasm. The plain lane compares the declared item route and archived field selection with the compiled artifact.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M7.2</span><span class="package-copy"><b>Declarations</b> A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.3</span><span class="package-copy"><b>Expressions and derived values</b> An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> Full static label-derivation verification remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>

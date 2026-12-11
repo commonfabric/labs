@@ -41,7 +41,8 @@ def read_frame(response):
 
 def artifact(directory):
     source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  selectedItemState,\n  selectedItemValue,\n  template,")
+    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  selectedItemRows,\n  selectedItemState,\n  selectedItemValue,\n  template,")
+    source = source.replace('["edition", "notes"],', '["edition", "notes", "annotations"],', 1)
     source = source.replace("pattern<Ledger, Visible>", "pattern<Ledger, Visible & { [UI]: unknown }>")
     display = """
     [UI]: template(
@@ -57,6 +58,14 @@ def artifact(directory):
             {selectedItemState("loading") && !selectedItemValue("title", "text") && <p role="status">Opening entry…</p>}
             {selectedItemValue("title", "text") && <h2>{selectedItemValue("title", "text")}</h2>}
             {selectedItemValue("content", "text") && <p>{selectedItemValue("content", "text")}</p>}
+            {selectedItemRows([{
+              projection: "provenance",
+              collection: "annotations",
+              key: "identifier",
+              fields: { annotation: ["content", "text"] },
+            }], 2, "No annotations.").map((annotation) => (
+              <p key={annotation.$key}>{annotation.annotation}</p>
+            ))}
           </section>
         ) : (
         <section aria-label="Workshop handbook" data-item-list="">
@@ -130,7 +139,10 @@ def browser(binary, directory, compiled):
         with closing(sqlite3.connect(directory / "browser.sqlite")) as db, db:
             db.execute("INSERT INTO row_item_archive VALUES(?,?,?,?)", (
                 NAMES[0], "customer-tool", json.dumps({"edition": "Paper catalog"}),
-                json.dumps({"edition": "Paper catalog", "notes": "Detail only"}),
+                json.dumps({"edition": "Paper catalog", "notes": "Detail only", "annotations": [
+                    {"identifier": number, "content": f"Note {number}"}
+                    for number in range(1, 4)
+                ]}),
             ))
         subprocess.run(
             ["node", "runtime/row-client/test/public-search.cjs", f"http://127.0.0.1:{port}/"],
@@ -161,6 +173,15 @@ def exercise(binary, directory, compiled):
             assert "template" in str(error)
         else:
             raise AssertionError("A detail-only archive field appeared in search")
+        invalid_children = json.loads(compiled)
+        [children] = binding_nodes(invalid_children["display"]["template"], lambda node: node.get("op") == "itemChildren")
+        children["sources"][0]["fields"]["annotation"] = ["identifier", "manage"]
+        try:
+            loader.install(operator, "default", "unchecked-child-permission", json.dumps(invalid_children))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("An archived item supplied live management evidence")
         private_field = json.loads(compiled)
         item_field = next(binding_nodes(private_field["display"]["template"], lambda node: node.get("op") == "itemValue"))
         item_field["field"] = "issuer"

@@ -179,6 +179,12 @@ fn declared_paths(
                             .ok_or_else(|| refused("An effect has no site ID"))?,
                     ),
                 ),
+                Some("each") => {
+                    if let Some(steps) = action["steps"].as_array() {
+                        sites(steps, verb, paths, include_writes)?;
+                    }
+                    continue;
+                }
                 Some("if") => {
                     for branch in ["then", "else"] {
                         if let Some(steps) = action[branch].as_array() {

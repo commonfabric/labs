@@ -24,6 +24,7 @@ import {
   require,
   rowKey,
   seedRows,
+  selectedItemRows,
   selectedItemState,
   selectedItemValue,
   submit,
@@ -606,74 +607,101 @@ export default pattern<Board, Output>((
                   {topic.hasDiscussion && (
                     <section className="topic-section">
                       <h3>Thread</h3>
-                      {topic.comments.length
-                        ? (
-                          <div className="topic-comments">
-                            {topic.comments.map((comment) => (
-                              <article
-                                key={comment.$key}
-                                className="topic-comment"
-                              >
-                                <div className="topic-comment-meta">
-                                  {comment.commentAuthor && (
-                                    <span className="topic-comment-author">
-                                      {comment.commentAuthor}
-                                    </span>
-                                  )}
-                                  {comment.commentTime && (
-                                    <span className="topic-caption">
-                                      {comment.commentTime}
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="message-text">
-                                  {comment.commentBody}
-                                </p>
-                                {comment.editLabel && (
-                                  <span className="topic-caption">
-                                    {comment.editLabel}
-                                  </span>
-                                )}
-                                {comment.canManage && (
-                                  <details>
-                                    <summary>Manage comment</summary>
-                                    <form
-                                      className="form"
-                                      onSubmit={submit(verbs.editComment, {
-                                        topicId: comment.commentTopicId,
-                                        commentId: comment.commentId,
-                                      })}
-                                    >
-                                      <label className="field">
-                                        Edit comment<textarea
-                                          aria-label="Edit comment"
-                                          name="body"
-                                          value={comment.commentBody}
-                                          required
-                                        />
-                                      </label>
-                                      <button type="submit">
-                                        Save comment
-                                      </button>
-                                    </form>
-                                    <button
-                                      type="button"
-                                      data-browser-activation=""
-                                      onClick={() =>
-                                        verbs.retractComment({
-                                          topicId: comment.commentTopicId,
-                                          commentId: comment.commentId,
-                                        })}
-                                    >
-                                      Retract comment
-                                    </button>
-                                  </details>
-                                )}
-                              </article>
-                            ))}
-                          </div>
-                        )
-                        : <p className="empty">No comments yet.</p>}
+                      <div className="topic-comments">
+                        {selectedItemRows(
+                          [
+                            {
+                              projection: "archive",
+                              collection: "comments",
+                              key: "id",
+                              fields: {
+                                commentBody: ["body", "text"],
+                                commentAuthor: ["authorName", "text"],
+                                commentTime: ["createdAt", "dateTime"],
+                              },
+                            },
+                            {
+                              projection: "discussion",
+                              collection: "comments",
+                              key: "id",
+                              fields: {
+                                commentBody: ["body", "text"],
+                                commentTime: ["createdAt", "dateTime"],
+                                editedAt: ["editedAt", "dateTime"],
+                                commentId: ["id", "text"],
+                                mine: ["issuer", "self"],
+                                canManage: ["issuer", "manage"],
+                              },
+                            },
+                          ],
+                          50,
+                          "No comments yet.",
+                        ).map((comment) => (
+                          <article
+                            key={comment.$key}
+                            className="topic-comment"
+                          >
+                            <div className="topic-comment-meta">
+                              {(comment.commentAuthor
+                                ? true
+                                : !(comment.mine === null)) && (
+                                <span className="topic-comment-author">
+                                  {comment.commentAuthor ??
+                                    (comment.mine ? "You" : "Local member")}
+                                </span>
+                              )}
+                              {comment.commentTime && (
+                                <span className="topic-caption">
+                                  {comment.commentTime}
+                                </span>
+                              )}
+                            </div>
+                            <p className="message-text">
+                              {comment.commentBody}
+                            </p>
+                            {comment.editedAt && (
+                              <span className="topic-caption">
+                                {"Edited " + comment.editedAt}
+                              </span>
+                            )}
+                            {comment.canManage && (
+                              <details>
+                                <summary>Manage comment</summary>
+                                <form
+                                  className="form"
+                                  onSubmit={submit(verbs.editComment, {
+                                    topicId: selectedItemState("key"),
+                                    commentId: comment.commentId ?? "",
+                                  })}
+                                >
+                                  <label className="field">
+                                    Edit comment<textarea
+                                      aria-label="Edit comment"
+                                      name="body"
+                                      value={comment.commentBody ?? ""}
+                                      required
+                                    />
+                                  </label>
+                                  <button type="submit">
+                                    Save comment
+                                  </button>
+                                </form>
+                                <button
+                                  type="button"
+                                  data-browser-activation=""
+                                  onClick={() =>
+                                    verbs.retractComment({
+                                      topicId: selectedItemState("key"),
+                                      commentId: comment.commentId ?? "",
+                                    })}
+                                >
+                                  Retract comment
+                                </button>
+                              </details>
+                            )}
+                          </article>
+                        ))}
+                      </div>
                       {topic.canComment && (
                         <form
                           className="form"

@@ -56,7 +56,7 @@ P A three-browser relay trial measured voting; the complete target table remains
 """,
     "m4": """
 P A generated 101-topic board agrees with a separate calculation across the 50- and 100-card boundaries, off-screen references, retractions and a history-floor rebuild. Other join shapes remain open.
-P Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
+P Indexed reads bound the topic list and thread windows. Route Board seeks into public and issuer-scoped equality windows using the viewer’s selected parameter. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
 P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Readers of an installed public view share one preparation. Writers have their own. When its last subscriber leaves, each class parks independently and checks its input positions on return. Rule and downstream demand remain open.
@@ -89,7 +89,7 @@ P Matched storage trials exist; Gate A still needs the complete figures.
 D The compiler harness compares trusted TypeScript fixtures with native and Wasm. The plain lane compares the declared item route and archived field selection with the compiled artifact.
 P A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
-P Checked handlers lower to mutations and selected effects.
+P Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
 P Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.

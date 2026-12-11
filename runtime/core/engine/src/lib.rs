@@ -20,9 +20,9 @@ mod join;
 #[cfg(feature = "flat-map")]
 pub use flat_map::KeptFlatMap;
 mod row_source;
+pub use expression::{EqualityWindow, HeldRowPrediction, PublicWindow, WindowParameter};
 use expression::{Expr, compile as compile_expr, eval};
-pub use expression::{HeldRowPrediction, PublicWindow};
-pub use row_source::RowSource;
+pub use row_source::{RowSource, iteration_row_bytes};
 mod prepared_view;
 use prepared_view::evaluate_view;
 pub use prepared_view::{ParkedView, PreparedView};
@@ -319,7 +319,12 @@ impl CompiledPlan {
         let public = tables.values().all(|table| matches!(table.read, Read::All));
         let events = events
             .into_iter()
-            .map(|(event, mutations)| Ok((event, compile_steps(&tables, &mutations, public, 0)?)))
+            .map(|(event, mutations)| {
+                Ok((
+                    event,
+                    compile_steps(&tables, &mutations, public, 0, None, true)?,
+                ))
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             tables,
@@ -339,6 +344,10 @@ struct Mutation {
 }
 
 enum Instruction {
+    Each {
+        table: String,
+        steps: Vec<Mutation>,
+    },
     Capture(Expr),
     Schedule {
         sink: ScheduledSink,
@@ -371,17 +380,70 @@ fn compile_steps(
     steps: &[Value],
     allow_schedule: bool,
     mut locals: usize,
+    item: Option<(&str, usize)>,
+    outer: bool,
 ) -> Result<Vec<Mutation>> {
     use expression::{array, field, record, string, verify_keys};
 
     let mut can_schedule = allow_schedule;
+    let mut can_iterate = outer
+        && steps
+            .iter()
+            .all(|step| matches!(step["op"].as_str(), Some("require" | "capture" | "each")));
     steps
         .iter()
         .map(|step| {
             let object = record(step)?;
-            let compile = |expression| compile_expr(tables, expression, locals);
+            let compile = |expression| {
+                let result = compile_expr(tables, expression, locals, item.is_some())?;
+                if let Some((name, first_slot)) = item
+                    && !result.iteration_scalar(&tables[name], first_slot)
+                {
+                    return Err(invalid(
+                        "Loop expressions must use scalar input or captured row fields",
+                    ));
+                }
+                Ok(result)
+            };
             let operand = |name| compile(field(object, name)?);
             let operation = match string(object, "op")? {
+                "each" => {
+                    verify_keys(object, &["op", "table", "steps"])?;
+                    let name = string(object, "table")?;
+                    let relation = table(tables, name)?;
+                    if !can_iterate
+                        || !matches!(relation.read, Read::All)
+                        || !matches!(relation.write, Write::Owner | Write::Writer)
+                        || relation.fields.contains_key("$key")
+                        || relation
+                            .fields
+                            .values()
+                            .any(|field| matches!(field, FieldType::Json))
+                    {
+                        return Err(invalid(
+                            "Iterate one complete public scalar relation per handler",
+                        ));
+                    }
+                    can_iterate = false;
+                    let body = compile_steps(
+                        tables,
+                        array(object, "steps")?,
+                        false,
+                        locals,
+                        Some((name, locals)),
+                        false,
+                    )?;
+                    let mut budget = 32;
+                    if count_loop_writes(&body, name, &mut budget) != Some(1) {
+                        return Err(invalid(
+                            "Loop body needs one current-row write site within 32 steps",
+                        ));
+                    }
+                    Instruction::Each {
+                        table: name.to_owned(),
+                        steps: body,
+                    }
+                }
                 "capture" => {
                     verify_keys(object, &["op", "value"])?;
                     if locals == MAX_HANDLER_LOCALS {
@@ -490,8 +552,22 @@ fn compile_steps(
                     verify_keys(object, &["op", "test", "then", "else", "when"])?;
                     Instruction::If {
                         test: operand("test")?,
-                        then_steps: compile_steps(tables, array(object, "then")?, false, locals)?,
-                        else_steps: compile_steps(tables, array(object, "else")?, false, locals)?,
+                        then_steps: compile_steps(
+                            tables,
+                            array(object, "then")?,
+                            false,
+                            locals,
+                            item,
+                            false,
+                        )?,
+                        else_steps: compile_steps(
+                            tables,
+                            array(object, "else")?,
+                            false,
+                            locals,
+                            item,
+                            false,
+                        )?,
                     }
                 }
                 "require" => {
@@ -512,6 +588,29 @@ fn compile_steps(
             })
         })
         .collect()
+}
+
+fn count_loop_writes(steps: &[Mutation], relation: &str, budget: &mut usize) -> Option<usize> {
+    let mut writes = 0;
+    for step in steps {
+        *budget = budget.checked_sub(1)?;
+        writes += match &step.operation {
+            Instruction::Put { table, key, .. } | Instruction::Delete { table, key }
+                if table == relation && matches!(key, Expr::Item(field) if field == "$key") =>
+            {
+                1
+            }
+            Instruction::If {
+                then_steps,
+                else_steps,
+                ..
+            } => count_loop_writes(then_steps, relation, budget)?
+                .max(count_loop_writes(else_steps, relation, budget)?),
+            Instruction::Require { .. } | Instruction::Capture(_) => 0,
+            _ => return None,
+        };
+    }
+    Some(writes)
 }
 
 /// A public fixture intent emitted by one verified handler site.
@@ -585,6 +684,7 @@ impl Mutation {
         touched: &mut TouchedRows,
         scheduled: &mut Option<ScheduledEffect>,
         locals: &mut Vec<Value>,
+        item: Option<(&Value, &Row)>,
     ) -> Result<()> {
         let plan = inputs.plan;
         let actor = inputs.actor;
@@ -595,7 +695,7 @@ impl Mutation {
             args: inputs.args,
             id: inputs.id,
             time: inputs.time,
-            item: None,
+            item: item.map(|(projected, _)| projected),
             base: inputs.source.map(|s| (s, &*touched)),
             fold_fuel: Some(inputs.fold_fuel),
             locals,
@@ -606,6 +706,37 @@ impl Mutation {
             return Ok(());
         }
         let (name, key, fields) = match &self.operation {
+            Instruction::Each { table, steps } => {
+                let rows = context.iteration_rows(table)?;
+                let outer = locals.len();
+                let mut output_bytes = 0_usize;
+                for (key, before) in rows {
+                    let mut projected = before.clone();
+                    projected.insert("$key".to_owned(), Value::String(key.clone()));
+                    let item = Value::Object(projected);
+                    let prior_writes = touched.len();
+                    for step in steps {
+                        step.apply(
+                            inputs,
+                            snapshot,
+                            touched,
+                            scheduled,
+                            locals,
+                            Some((&item, &before)),
+                        )?;
+                    }
+                    if touched.len() != prior_writes
+                        && let Some(row) = snapshot.get(table).and_then(|rows| rows.get(&key))
+                    {
+                        output_bytes = output_bytes.saturating_add(iteration_row_bytes(&key, row));
+                        if output_bytes > row_source::ITERATION_BYTES {
+                            return Err(refused("Rows exceed the handler iteration output budget"));
+                        }
+                    }
+                    locals.truncate(outer);
+                }
+                return Ok(());
+            }
             Instruction::Capture(value) => {
                 let value = eval(&context, value)?;
                 if value.is_array() || value.is_object() {
@@ -642,7 +773,7 @@ impl Mutation {
                 };
                 let outer = locals.len();
                 for step in steps {
-                    step.apply(inputs, snapshot, touched, scheduled, locals)?;
+                    step.apply(inputs, snapshot, touched, scheduled, locals, item)?;
                 }
                 locals.truncate(outer);
                 return Ok(());
@@ -687,7 +818,13 @@ impl Mutation {
         let schema = table(&plan.tables, name)?;
         let address = (name.clone(), key.to_owned());
         let first_write = !touched.contains_key(&address);
-        let stored = context.row(name, key)?;
+        // The verifier limits an iteration write to its captured existing row,
+        // once per path, so its before-image is still the row seen at loop entry.
+        let stored = if let Some((_, before)) = item {
+            Some(std::borrow::Cow::Borrowed(before))
+        } else {
+            context.row(name, key)?
+        };
         let existing = stored.as_deref();
         if !schema.allows_write(actor, key, existing) {
             return Err(refused("Actor may not write this row"));
@@ -888,7 +1025,9 @@ impl CompiledPlan {
             .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
         let mut locals = Vec::new();
         for (index, step) in steps.iter().enumerate() {
-            if let Err(mut error) = step.apply(inputs, snapshot, touched, scheduled, &mut locals) {
+            if let Err(mut error) =
+                step.apply(inputs, snapshot, touched, scheduled, &mut locals, None)
+            {
                 if error.code == "refused" && steps[..=index].iter().all(|earlier| {
                     earlier.condition.is_none()
                         && matches!(&earlier.operation, Instruction::Require { test } if test.only_request_scalars())
@@ -915,6 +1054,15 @@ impl CompiledPlan {
             steps
                 .iter()
                 .all(|step| !matches!(step.operation, Instruction::Schedule { .. }))
+        })
+    }
+
+    /// Reports a verified whole-relation iteration in this handler.
+    pub fn event_uses_iteration(&self, event: &str) -> bool {
+        self.events.get(event).is_some_and(|steps| {
+            steps
+                .iter()
+                .any(|step| matches!(step.operation, Instruction::Each { .. }))
         })
     }
 

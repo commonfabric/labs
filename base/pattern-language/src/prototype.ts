@@ -151,7 +151,7 @@ export declare function publicSearchState(
 ): boolean;
 
 /** Reads local selection state for the template's checked item route. */
-export declare function selectedItemState(field: "error"): string;
+export declare function selectedItemState(field: "error" | "key"): string;
 export declare function selectedItemState(
   field: "active" | "loading" | "ready",
 ): boolean;
@@ -169,6 +169,36 @@ export declare function selectedItemValue(
   field: string,
   type: "boolean",
 ): boolean | null;
+
+type ItemChildKind = "text" | "dateTime" | "self" | "manage";
+type ItemChildSource = {
+  projection: string;
+  collection: string;
+  key: string;
+  fields: Readonly<Record<string, readonly [string, ItemChildKind]>>;
+};
+type ItemChildFieldName<Fields> = Fields extends object ? keyof Fields : never;
+type ItemChildFieldKind<Fields, Name extends PropertyKey> = Fields extends
+  Record<Name, readonly [string, infer Kind]> ? Kind : never;
+
+/** Renders a bounded local page over checked collections of the selected item. */
+export declare function selectedItemRows<
+  const Sources extends readonly ItemChildSource[],
+>(
+  sources: Sources,
+  pageSize: number,
+  empty: string,
+): readonly (
+  & {
+    $key: string;
+  }
+  & {
+    [Name in ItemChildFieldName<Sources[number]["fields"]>]:
+      ItemChildFieldKind<Sources[number]["fields"], Name> extends
+        "self" | "manage" ? boolean | null
+        : string | null;
+  }
+)[];
 
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
@@ -199,11 +229,15 @@ export declare function joinRows<
   project: (left: Left, right: Right) => Result,
 ): (Result & { readonly $key: string })[];
 
+type IntegerField<Row> = {
+  [Field in keyof Row]-?: Row[Field] extends Integer ? Field : never;
+}[keyof Row];
+
 export interface RowSummary<Row> {
   readonly count: Integer;
-  sum(field: keyof Row): Integer;
-  min(field: keyof Row): Integer | null;
-  max(field: keyof Row): Integer | null;
+  sum(field: IntegerField<Row>): Integer;
+  min(field: IntegerField<Row>): Integer | null;
+  max(field: IntegerField<Row>): Integer | null;
 }
 
 /** Summarizes matching public rows for each row in a bounded left window. */

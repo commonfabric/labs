@@ -220,6 +220,7 @@ struct Validator<'a> {
     children: BTreeMap<String, ChildBinding>,
     root_collection: Option<&'a str>,
     search_hit: bool,
+    item_child_fields: Option<BTreeSet<&'a str>>,
     search_fields: Option<&'a Map<String, Value>>,
     child_inputs: Option<&'a Map<String, Value>>,
 }
@@ -318,6 +319,7 @@ fn states_written(steps: &Value, relation: &str) -> bool {
         .flatten()
         .any(|step| match step["op"].as_str() {
             Some("put" | "delete") => step["table"] == relation,
+            Some("each") => states_written(&step["steps"], relation),
             Some("if") => {
                 states_written(&step["then"], relation) || states_written(&step["else"], relation)
             }
@@ -383,6 +385,9 @@ fn placement_writes(steps: &Value, table: &str, field: &str, placement: &str) ->
             return placement_writes(&step["then"], table, field, placement)
                 && placement_writes(&step["else"], table, field, placement);
         }
+        if step["op"] == "each" {
+            return !states_written(&step["steps"], table);
+        }
         if step["op"] != "put" || step["table"] != table {
             return true;
         }
@@ -401,8 +406,9 @@ fn parent_lifetime(steps: &Value, table: &str) -> bool {
     let mut written = false;
     let mut existing = Vec::new();
     for step in steps.as_array().into_iter().flatten() {
-        if step["op"] == "if"
-            && (states_written(&step["then"], table) || states_written(&step["else"], table))
+        if (step["op"] == "if"
+            && (states_written(&step["then"], table) || states_written(&step["else"], table)))
+            || (step["op"] == "each" && states_written(&step["steps"], table))
         {
             return false;
         }
@@ -770,6 +776,15 @@ fn check_child_placement(
     Ok(())
 }
 
+fn child_field_name(field: &str) -> bool {
+    safe_name(field)
+        && field.len() <= 64
+        && field.as_bytes()[0].is_ascii_alphabetic()
+        && field
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 fn base_search_field(field: &str) -> bool {
     matches!(
         field,
@@ -814,7 +829,79 @@ impl<'a> Validator<'a> {
             .map(Vec::as_slice)
     }
 
+    fn checked_item_children(&self, spec: &'a Value) -> Result<BTreeSet<&'a str>> {
+        let archive = &self.display["publicItemArchive"];
+        let object = spec.as_object().ok_or_else(invalid)?;
+        let sources = spec["sources"].as_array().ok_or_else(invalid)?;
+        if self.item_fields().is_none()
+            || !only(object, &["op", "sources", "pageSize", "empty"])
+            || !(1..=2).contains(&sources.len())
+            || !spec["pageSize"]
+                .as_u64()
+                .is_some_and(|size| (1..=100).contains(&size))
+            || spec["empty"].as_str().is_none_or(|text| text.len() > 480)
+        {
+            return Err(invalid());
+        }
+        let identifier = |value: &'a Value| value.as_str().filter(|name| child_field_name(name));
+        let mut used = BTreeSet::new();
+        let mut aliases = BTreeMap::new();
+        for source in sources {
+            let shape = source.as_object().ok_or_else(invalid)?;
+            let projection = identifier(&source["projection"]).ok_or_else(invalid)?;
+            let collection = identifier(&source["collection"]).ok_or_else(invalid)?;
+            let key = identifier(&source["key"]).ok_or_else(invalid)?;
+            let fields = source["fields"].as_object().ok_or_else(invalid)?;
+            let discussion = self.presentation == Some("topics")
+                && projection == "discussion"
+                && collection == "comments"
+                && key == "id";
+            if !only(shape, &["projection", "collection", "key", "fields"])
+                || !used.insert((projection, collection))
+                || !(1..=8).contains(&fields.len())
+                || !(discussion
+                    || archive["output"] == projection
+                        && archive["fields"]
+                            .as_array()
+                            .is_some_and(|fields| fields.iter().any(|field| field == collection)))
+            {
+                return Err(invalid());
+            }
+            for (name, field) in fields {
+                let Some([field, kind]) = field.as_array().map(Vec::as_slice) else {
+                    return Err(invalid());
+                };
+                if !child_field_name(name)
+                    || identifier(field).is_none()
+                    || !if discussion {
+                        matches!(
+                            (field.as_str(), kind.as_str()),
+                            (Some("id" | "body"), Some("text"))
+                                | (Some("createdAt" | "editedAt"), Some("dateTime"))
+                                | (Some("issuer"), Some("self" | "manage"))
+                        )
+                    } else {
+                        matches!(kind.as_str(), Some("text" | "dateTime"))
+                    }
+                {
+                    return Err(invalid());
+                }
+                let boolean = matches!(kind.as_str(), Some("self" | "manage"));
+                if aliases
+                    .insert(name.as_str(), boolean)
+                    .is_some_and(|prior| prior != boolean)
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(aliases.into_keys().collect())
+    }
+
     fn projected(&self, field: &str, row: bool) -> bool {
+        if row && let Some(fields) = &self.item_child_fields {
+            return field == "$key" || fields.contains(field);
+        }
         if self.search_hit && row {
             return base_search_field(field)
                 || self
@@ -926,7 +1013,7 @@ impl<'a> Validator<'a> {
                             && only(object, &["op", "field"])
                             && matches!(
                                 value["field"].as_str(),
-                                Some("active" | "loading" | "ready" | "error")
+                                Some("active" | "loading" | "ready" | "error" | "key")
                             ) =>
                     {
                         return Ok(());
@@ -1183,6 +1270,24 @@ impl<'a> Validator<'a> {
             return Ok(());
         }
         if let Some(rows) = object.get("rows") {
+            if self.item_child_fields.is_some() {
+                return Err(invalid());
+            }
+            if rows["op"] == "itemChildren" {
+                if self.search_hit
+                    || self.record.is_some()
+                    || row_depth > 1
+                    || (row && self.presentation != Some("topics"))
+                    || !only(object, &["rows", "key", "item"])
+                    || node["key"] != "$key"
+                {
+                    return Err(invalid());
+                }
+                self.item_child_fields = Some(self.checked_item_children(rows)?);
+                let result = self.node(&node["item"], depth + 1, row_depth + 1);
+                self.item_child_fields = None;
+                return result;
+            }
             if rows == &serde_json::json!({"searchHits":true}) {
                 if row
                     || self.record.is_some()
@@ -1770,6 +1875,7 @@ pub(crate) fn check_display(
         children: BTreeMap::new(),
         root_collection: None,
         search_hit: false,
+        item_child_fields: None,
         search_fields: None,
         child_inputs: None,
     };

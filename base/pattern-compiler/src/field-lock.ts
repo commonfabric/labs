@@ -263,7 +263,9 @@ function declarationPaths(plan: Plan): string[][] {
     const sinks = new Set<string>();
     const walk = (steps: Instruction[]) => {
       for (const step of steps) {
-        if (step.op === "if") {
+        if (step.op === "each") {
+          walk(step.steps);
+        } else if (step.op === "if") {
           walk(step.then);
           walk(step.else);
         } else if (step.op === "put") {
@@ -744,11 +746,18 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
   const field = (table: string) => (name: string) =>
     storedField(aliases, table, name);
   const expr = (value: Expr) => rewriteExpression(value, aliases);
-  const steps = (items: Instruction[]): Instruction[] =>
-    items.map((item) => {
+  const steps = (items: Instruction[], itemTable?: string): Instruction[] => {
+    const expr = (value: Expr) => rewriteExpression(value, aliases, itemTable);
+    const write = (item: { key: Expr; when?: Expr }) => ({
+      key: expr(item.key),
+      ...(item.when === undefined ? {} : { when: expr(item.when) }),
+    });
+    return items.map((item) => {
       switch (item.op) {
         case "capture":
           return { ...item, value: expr(item.value) };
+        case "each":
+          return { ...item, steps: steps(item.steps, item.table) };
         case "require":
           return { ...item, test: expr(item.test) };
         case "schedule":
@@ -757,27 +766,25 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
           return {
             ...item,
             test: expr(item.test),
-            then: steps(item.then),
-            else: steps(item.else),
+            then: steps(item.then, itemTable),
+            else: steps(item.else, itemTable),
           };
         case "put":
           return {
             ...item,
             ...write(item),
-            fields: renameRecord(expressions(item.fields), field(item.table)),
+            fields: Object.fromEntries(
+              Object.entries(item.fields).map(([name, value]) => [
+                field(item.table)(name),
+                expr(value),
+              ]),
+            ),
           };
         case "delete":
           return { ...item, ...write(item) };
       }
     });
-  const write = (item: { key: Expr; when?: Expr }) => ({
-    key: expr(item.key),
-    ...(item.when === undefined ? {} : { when: expr(item.when) }),
-  });
-  const expressions = (values: Record<string, Expr>) =>
-    Object.fromEntries(
-      Object.entries(values).map(([key, value]) => [key, expr(value)]),
-    );
+  };
   return {
     tables: Object.fromEntries(
       Object.entries(plan.tables).map((
@@ -799,7 +806,9 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
     events: Object.fromEntries(
       Object.entries(plan.events).map(([name, items]) => [name, steps(items)]),
     ),
-    view: expressions(plan.view),
+    view: Object.fromEntries(
+      Object.entries(plan.view).map(([name, value]) => [name, expr(value)]),
+    ),
   };
 }
 

@@ -815,6 +815,37 @@ describe("compilePattern", () => {
     });
   });
 
+  it("lowers whole relation loops and refuses truncated iteration sources", async () => {
+    const source = new URL("./fixtures/warehouse-reset.ts", import.meta.url);
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    const loop = result.plan.events.clearHolds[0];
+    assert(loop.op === "each");
+    assertEquals(loop.table, "bins");
+    const branch = loop.steps[0];
+    assert(branch.op === "if");
+    const rowWrite = branch.then.at(-1);
+    assert(rowWrite?.op === "put");
+    assertEquals(rowWrite.key, { $: "item", field: "$key" });
+    await withSource(
+      (text) =>
+        text.replace(
+          "of bins.toSorted(compareRowKeys)",
+          "of bins.toSorted(compareRowKeys).slice(0, 1)",
+        ),
+      (path) => {
+        const invalid = compilePattern(path);
+        assert(!invalid.ok);
+        assert(
+          JSON.stringify(invalid).includes(
+            "Iterate one complete local relation",
+          ),
+        );
+      },
+      source,
+    );
+  });
+
   it("reports a TypeScript error before running the lowering", async () => {
     await withSource(
       (source) => source.replace("count: messages.length,", 'count: "bad",'),

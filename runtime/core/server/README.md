@@ -272,6 +272,15 @@ these fields from the matching public board row, approved search aliases or a
 declared public reference summary. An anchor with `href="#"` and
 `data-item-board=""` returns to this workload's board.
 
+An authored detail template can render a page of selected children with
+`selectedItemRows(sources, pageSize, emptyMessage).map(...)`. Each source
+specifies a checked archive projection, its declared collection, a stable id
+field, and scalar field aliases. The page holds up to 100 children. The browser
+pages in source order and preserves each record's source-qualified key. The
+retained Topics discussion also supplies its already authorized comment
+collection and existing owner/management evidence to this binding. The checked
+item endpoint continues to send its existing detail payload.
+
 Use `publicSearchState("query")` for the current input value and
 `publicSearchState("active")`, `"ready"`, or `"hasMatches"` to select authored
 content. A form with `data-clear-public-search=""` clears the local search after
