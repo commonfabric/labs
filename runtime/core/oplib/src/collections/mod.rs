@@ -134,7 +134,7 @@ pub fn run_text(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
             ("normalize", [source, form]) => normalization::run(source, form, fuel),
             ("normalize", _) => Err(Error::InvalidOperands),
             ("test" | "exec" | "match" | "search" | "split" | "matchAll", [_, _, _])
-            | ("replace" | "replaceAll", [_, _, _, _]) => regexp::run(op, &args, fuel),
+            | ("split" | "replace" | "replaceAll", [_, _, _, _]) => regexp::run(op, &args, fuel),
             (
                 "test" | "exec" | "match" | "search" | "split" | "matchAll" | "replace"
                 | "replaceAll",

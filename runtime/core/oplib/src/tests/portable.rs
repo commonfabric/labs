@@ -183,7 +183,7 @@ fn local_operations_match_reference_vectors() {
 #[test]
 fn regular_expressions_match_reference_vectors() {
     let vectors = cases(include_str!("../../vectors/regexp.json"));
-    assert_eq!(vectors.len(), 93);
+    assert_eq!(vectors.len(), 107);
     for case in vectors {
         let op = case["operation"].as_str().unwrap();
         let inputs = case["inputs"].as_array().unwrap();
@@ -225,6 +225,21 @@ fn regular_expressions_match_reference_vectors() {
         );
         assert!(fuel.remaining() < 1_000_000);
     }
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regexp_split_stops_when_a_capture_fills_the_limit() {
+    let args = vec![
+        Data::text("()"),
+        Data::text(""),
+        Data::text(&"a".repeat(collections::MAX_ELEMENTS)),
+        Data::number(2.0),
+    ];
+    assert_eq!(
+        collections::run_text("split", args, &mut Fuel::new(1_000_000)),
+        Ok(Data::Array(vec![Data::text("a"), Data::text("")]))
+    );
 }
 
 #[cfg(feature = "text")]
@@ -285,6 +300,26 @@ fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
         collections::parse_json(&input, &mut Fuel::new(1), |_, _| panic!("ran validator")),
         Err(Error::Fault(Fault::Fuel))
     );
+}
+
+#[test]
+fn search_all_distinguishes_a_repeated_final_prefix_from_the_exact_term() {
+    let rows = vec![vec![Text::from("teapot")], vec![Text::from("tea teapot")]];
+    let options = crate::search::Options {
+        prefix: true,
+        any: false,
+        weights: None,
+    };
+    let hits = crate::search::search_text(
+        &rows,
+        &Text::from("tea tea"),
+        &options,
+        &mut Fuel::new(1_000),
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].position, 1);
+    assert_eq!(hits[0].spans.len(), 2);
 }
 
 fn numeric_parse_with_fuel(input: &Text, fuel: u64) -> Result<f64, Fault> {

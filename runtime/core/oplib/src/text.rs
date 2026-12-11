@@ -5,7 +5,64 @@ use std::cmp::Ordering;
 use super::{Fault, Fuel};
 
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
-type AppendUnits<'a> = dyn FnMut(&[u16], &mut Fuel) -> Result<(), Fault> + 'a;
+
+struct ReplacementOutput {
+    units: Vec<u16>,
+    limit: usize,
+    width: usize,
+}
+
+impl ReplacementOutput {
+    fn append_slice(&mut self, units: &[u16], fuel: &mut Fuel) -> Result<(), Fault> {
+        self.append(units.len(), units.iter().copied(), fuel)
+    }
+
+    /// Checks capacity and charges fuel before consuming the code units.
+    fn append(
+        &mut self,
+        length: usize,
+        units: impl Iterator<Item = u16>,
+        fuel: &mut Fuel,
+    ) -> Result<(), Fault> {
+        if length > self.limit - self.units.len() {
+            return Err(Fault::Range);
+        }
+        fuel.charge((length * self.width) as u64)?;
+        self.units.extend(units);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_callback_result_exceeds_capacity_remaining_after_the_prefix() {
+        let mut replacement = Some(Text::from("x".repeat(MAX_OUTPUT / 3).as_str()));
+        let result = Text::from("ab").replace_with(
+            &Text::from("b"),
+            false,
+            &mut Fuel::new(MAX_OUTPUT as u64 * 2),
+            |_, _, _, _| Ok(replacement.take().unwrap()),
+        );
+        assert_eq!(result, Err(Fault::Range));
+    }
+
+    #[test]
+    fn oversized_replacement_code_units_are_never_consumed() {
+        let mut output = ReplacementOutput {
+            units: vec![u16::from(b'a')],
+            limit: 2,
+            width: 3,
+        };
+        let units = std::iter::from_fn(|| panic!("expanded an oversized replacement"));
+        assert_eq!(
+            output.append(2, units, &mut Fuel::new(10)),
+            Err(Fault::Range)
+        );
+    }
+}
 
 /// A JavaScript string, including unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -248,6 +305,10 @@ impl Text {
         if self.ascii {
             return self.bytes.iter().map(|&byte| u16::from(byte)).collect();
         }
+        self.utf16_units().collect()
+    }
+
+    fn utf16_units(&self) -> impl Iterator<Item = u16> + '_ {
         self.points()
             .flat_map(|(point, _)| {
                 if point <= 0xffff {
@@ -261,7 +322,6 @@ impl Text {
                 }
             })
             .flatten()
-            .collect()
     }
 
     /// Returns the number of UTF-16 code units.
@@ -646,7 +706,7 @@ impl Text {
             output_limit,
             width,
             fuel,
-            |source, index, end, append, fuel| {
+            |source, index, end, output, fuel| {
                 let mut rest = substitution.as_slice();
                 while let Some((unit, tail)) = rest.split_first() {
                     // Even empty substitutions consume template processing fuel.
@@ -668,10 +728,10 @@ impl Text {
                         None
                     };
                     if let Some(resolved) = resolved {
-                        append(resolved, fuel)?;
+                        output.append_slice(resolved, fuel)?;
                         rest = &rest[1..];
                     } else {
-                        append(std::slice::from_ref(unit), fuel)?;
+                        output.append_slice(std::slice::from_ref(unit), fuel)?;
                     }
                 }
                 Ok(())
@@ -698,11 +758,11 @@ impl Text {
             MAX_OUTPUT / 3,
             3,
             fuel,
-            |source, index, end, append, fuel| {
+            |source, index, end, output, fuel| {
                 fuel.charge(1)?;
                 let result = replace(&source[index..end], index, source, fuel)?;
-                result.charge(fuel)?;
-                append(&result.to_utf16(), fuel)
+                let length = result.length(fuel)?;
+                output.append(length, result.utf16_units(), fuel)
             },
         )
     }
@@ -718,30 +778,26 @@ impl Text {
             &[u16],
             usize,
             usize,
-            &mut AppendUnits<'_>,
+            &mut ReplacementOutput,
             &mut Fuel,
         ) -> Result<(), Fault>,
     ) -> Result<Self, Fault> {
         let source = self.to_utf16();
-        let mut output = Vec::new();
-        let mut append = |units: &[u16], fuel: &mut Fuel| {
-            if output.len().saturating_add(units.len()) > output_limit {
-                return Err(Fault::Range);
-            }
-            fuel.charge((units.len() * width) as u64)?;
-            output.extend_from_slice(units);
-            Ok(())
+        let mut output = ReplacementOutput {
+            units: Vec::new(),
+            limit: output_limit,
+            width,
         };
         let mut previous = 0;
         nonoverlapping_matches(&source, needle, |index| {
-            append(&source[previous..index], fuel)?;
+            output.append_slice(&source[previous..index], fuel)?;
             let end = index + needle.len();
-            replace(&source, index, end, &mut append, fuel)?;
+            replace(&source, index, end, &mut output, fuel)?;
             previous = end;
             Ok(all)
         })?;
-        append(&source[previous..], fuel)?;
-        Ok(Self::from_utf16(&output))
+        output.append_slice(&source[previous..], fuel)?;
+        Ok(Self::from_utf16(&output.units))
     }
 
     /// Applies default Unicode casing, preserving unpaired surrogates.

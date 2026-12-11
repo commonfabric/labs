@@ -27,6 +27,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "A𝄞",
         "groups": {
           "letter": "A"
         }
@@ -48,6 +49,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "A𝄞",
         "groups": {
           "letter": "A"
         }
@@ -111,6 +113,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "one TWO",
         "groups": {
           "kind": "undefined"
         }
@@ -189,6 +192,7 @@
           "index": {
             "f64": "0000000000000000"
           },
+          "input": "one TWO",
           "groups": {
             "kind": "undefined"
           }
@@ -200,6 +204,7 @@
           "index": {
             "f64": "3ff0000000000000"
           },
+          "input": "one TWO",
           "groups": {
             "kind": "undefined"
           }
@@ -211,6 +216,7 @@
           "index": {
             "f64": "4000000000000000"
           },
+          "input": "one TWO",
           "groups": {
             "kind": "undefined"
           }
@@ -240,6 +246,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "a\n𝄞\nb",
         "groups": {
           "kind": "undefined"
         }
@@ -259,6 +266,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "a\n𝄞\nb",
         "groups": {
           "kind": "undefined"
         }
@@ -322,6 +330,7 @@
         "index": {
           "f64": "4020000000000000"
         },
+        "input": "scatter cat",
         "groups": {
           "kind": "undefined"
         }
@@ -341,6 +350,7 @@
         "index": {
           "f64": "4020000000000000"
         },
+        "input": "scatter cat",
         "groups": {
           "kind": "undefined"
         }
@@ -403,6 +413,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "ab",
         "groups": {
           "kind": "undefined"
         }
@@ -423,6 +434,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "ab",
         "groups": {
           "kind": "undefined"
         }
@@ -544,6 +556,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "K3 abcd",
         "groups": {
           "kind": "undefined"
         }
@@ -622,6 +635,7 @@
           "index": {
             "f64": "0000000000000000"
           },
+          "input": "K3 abcd",
           "groups": {
             "kind": "undefined"
           }
@@ -633,6 +647,7 @@
           "index": {
             "f64": "4008000000000000"
           },
+          "input": "K3 abcd",
           "groups": {
             "kind": "undefined"
           }
@@ -644,6 +659,7 @@
           "index": {
             "f64": "4014000000000000"
           },
+          "input": "K3 abcd",
           "groups": {
             "kind": "undefined"
           }
@@ -673,6 +689,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "f x",
         "groups": {
           "kind": "undefined"
         }
@@ -692,6 +709,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "f x",
         "groups": {
           "kind": "undefined"
         }
@@ -753,6 +771,7 @@
         "index": {
           "f64": "3ff0000000000000"
         },
+        "input": "x𝄞😀",
         "groups": {
           "kind": "undefined"
         }
@@ -829,6 +848,7 @@
           "index": {
             "f64": "3ff0000000000000"
           },
+          "input": "x𝄞😀",
           "groups": {
             "kind": "undefined"
           }
@@ -840,6 +860,7 @@
           "index": {
             "f64": "4008000000000000"
           },
+          "input": "x𝄞😀",
           "groups": {
             "kind": "undefined"
           }
@@ -869,6 +890,7 @@
         "index": {
           "f64": "3ff0000000000000"
         },
+        "input": "xAß𝄞!",
         "groups": {
           "kind": "undefined"
         }
@@ -943,6 +965,7 @@
           "index": {
             "f64": "3ff0000000000000"
           },
+          "input": "xAß𝄞!",
           "groups": {
             "kind": "undefined"
           }
@@ -972,6 +995,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "𝄞",
         "groups": {
           "kind": "undefined"
         }
@@ -1046,6 +1070,7 @@
           "index": {
             "f64": "0000000000000000"
           },
+          "input": "𝄞",
           "groups": {
             "kind": "undefined"
           }
@@ -1057,6 +1082,7 @@
           "index": {
             "f64": "4000000000000000"
           },
+          "input": "𝄞",
           "groups": {
             "kind": "undefined"
           }
@@ -1086,6 +1112,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "abab",
         "groups": {
           "kind": "undefined"
         }
@@ -1162,6 +1189,7 @@
           "index": {
             "f64": "0000000000000000"
           },
+          "input": "abab",
           "groups": {
             "kind": "undefined"
           }
@@ -1173,6 +1201,7 @@
           "index": {
             "f64": "4000000000000000"
           },
+          "input": "abab",
           "groups": {
             "kind": "undefined"
           }
@@ -1207,6 +1236,7 @@
         "index": {
           "f64": "0000000000000000"
         },
+        "input": "ab",
         "groups": {
           "kind": "undefined"
         }
@@ -1291,11 +1321,279 @@
           "index": {
             "f64": "0000000000000000"
           },
+          "input": "ab",
           "groups": {
             "kind": "undefined"
           }
         }
       ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        }
+      ],
+      "output": {
+        "match": [
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "input": {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        }
+      ],
+      "output": {
+        "match": [
+          "a"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "input": {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        }
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        }
+      ],
+      "output": [
+        "",
+        {
+          "utf16": [
+            55296,
+            98,
+            99
+          ]
+        }
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "a",
+        "",
+        {
+          "utf16": [
+            97,
+            55296,
+            98,
+            99
+          ]
+        },
+        "<$&>"
+      ],
+      "output": {
+        "utf16": [
+          60,
+          97,
+          62,
+          55296,
+          98,
+          99
+        ]
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "0000000000000000"
+        }
+      ],
+      "output": []
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "3ff0000000000000"
+        }
+      ],
+      "output": [
+        "a"
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "(,)(b)",
+        "",
+        "a,bc",
+        {
+          "f64": "4000000000000000"
+        }
+      ],
+      "output": [
+        "a",
+        ","
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "4024000000000000"
+        }
+      ],
+      "output": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "kind": "undefined"
+        }
+      ],
+      "output": [
+        "a",
+        "b",
+        "c"
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "4007333333333333"
+        }
+      ],
+      "output": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "41f0000000100000"
+        }
+      ],
+      "output": [
+        "a"
+      ]
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        ",",
+        "",
+        "a,b,c",
+        {
+          "f64": "7ff8000000000000"
+        }
+      ],
+      "output": []
     },
     {
       "operation": "replacement callback",

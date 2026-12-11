@@ -146,11 +146,17 @@ for (
     ["(?:)", "gu", "𝄞"],
     ["(?:ab){1,2}?", "g", "abab"],
     ["((a)|(b))+", "g", "ab"],
+    ["a", "", "a\ud800bc"],
   ]
 ) {
   const expression = () => new RegExp(source, flags);
   const matches = (match: RegExpMatchArray | null) =>
-    match && { match: [...match], index: match.index, groups: match.groups };
+    match && {
+      match: [...match],
+      index: match.index,
+      input: match.input,
+      groups: match.groups,
+    };
   operators("regexp", [source, flags, input], {
     test: () => expression().test(input),
     exec: () => matches(expression().exec(input)),
@@ -181,6 +187,26 @@ for (
       () => [...input.matchAll(expression())].map(matches),
     );
   }
+}
+
+for (
+  const [source, input, limit] of [
+    [",", "a,b,c", 0],
+    [",", "a,b,c", 1],
+    ["(,)(b)", "a,bc", 2],
+    [",", "a,b,c", 10],
+    [",", "a,b,c", undefined],
+    [",", "a,b,c", 2.9],
+    [",", "a,b,c", 2 ** 32 + 1],
+    [",", "a,b,c", NaN],
+  ] as const
+) {
+  add(
+    "regexp",
+    "split",
+    [source, "", input, limit],
+    () => input.split(new RegExp(source), limit),
+  );
 }
 
 const callbackSource = "𝄞a";

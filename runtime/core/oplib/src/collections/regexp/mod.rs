@@ -2,7 +2,7 @@
 
 use crate::{Fault, Fuel, text::Text, value::ScalarValue};
 
-use super::{Data, Error, Result, UNDEFINED, elements, text};
+use super::{Data, Error, Result, UNDEFINED, elements, number, record, text};
 
 mod machine;
 mod parser;
@@ -32,9 +32,16 @@ fn parse(source: &[u16], flags: &[u16]) -> Result<(Node, Flags, Captures)> {
 }
 
 pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
-    let (pattern, flags, input, replacement) = match args {
-        [pattern, flags, input] => (pattern, flags, input, None),
-        [pattern, flags, input, replacement] => (pattern, flags, input, Some(text(replacement)?)),
+    let [pattern, flags, input, extra @ ..] = args else {
+        return Err(Error::InvalidOperands);
+    };
+    let (limit, replacement) = match (operation, extra) {
+        ("split", [limit]) if *limit != UNDEFINED => {
+            let limit = number(limit)?.trunc().rem_euclid(4_294_967_296.0) as u32;
+            (limit, None)
+        }
+        ("split", [UNDEFINED]) | (_, []) => (u32::MAX, None),
+        ("replace" | "replaceAll", [replacement]) => (u32::MAX, Some(text(replacement)?)),
         _ => return Err(Error::InvalidOperands),
     };
     let input = text(input)?;
@@ -43,6 +50,7 @@ pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Dat
         text(pattern)?,
         text(flags)?,
         input,
+        limit as usize,
         fuel,
         |entry, names, output, fuel| {
             let replacement = replacement.ok_or(Error::InvalidOperands)?;
@@ -81,6 +89,7 @@ pub fn replace_regexp_with(
         source,
         flags,
         input,
+        u32::MAX as usize,
         fuel,
         |entry, names, output, fuel| {
             fuel.charge(1)?;
@@ -110,12 +119,16 @@ fn execute(
     source: &[u16],
     flags: &[u16],
     input: &[u16],
+    split_limit: usize,
     fuel: &mut Fuel,
     mut replace: impl FnMut(&Match, &[Option<Vec<u16>>], &mut Vec<u16>, &mut Fuel) -> Result<()>,
 ) -> Result<Data> {
     let (node, flags, names) = parse(source, flags)?;
     if matches!(operation, "replaceAll" | "matchAll") && !flags.global {
         return Err(Error::InvalidOperands);
+    }
+    if operation == "split" && split_limit == 0 {
+        return Ok(Data::Array(Vec::new()));
     }
     fuel.charge((node.instructions() * source.len().max(1)) as u64)?;
     let machine = Machine::new(node, &flags, input, names.len(), fuel)?;
@@ -127,9 +140,9 @@ fn execute(
         return Ok(Data::number(first.map_or(-1., |found| found.start as f64)));
     }
     if operation == "exec" || (operation == "match" && !flags.global) {
-        return first
-            .as_ref()
-            .map_or(Ok(Data::Null), |found| record(input, found, &names, fuel));
+        return first.as_ref().map_or(Ok(Data::Null), |found| {
+            match_record(input, found, &names, fuel)
+        });
     }
     let mut cursor = 0;
     let mut found = first;
@@ -138,7 +151,7 @@ fn execute(
     while let Some(entry) = found {
         match operation {
             "match" => push(&mut values, slice(input, entry.start, entry.end, fuel)?)?,
-            "matchAll" => push(&mut values, record(input, &entry, &names, fuel)?)?,
+            "matchAll" => push(&mut values, match_record(input, &entry, &names, fuel)?)?,
             "split" => {
                 if entry.start == input.len() {
                     if input.is_empty() {
@@ -148,8 +161,14 @@ fn execute(
                 }
                 if entry.end != cursor {
                     push(&mut values, slice(input, cursor, entry.start, fuel)?)?;
+                    if values.len() == split_limit {
+                        return Ok(Data::Array(values));
+                    }
                     for part in &entry.captures {
                         push(&mut values, captured(input, *part, fuel)?)?;
+                        if values.len() == split_limit {
+                            return Ok(Data::Array(values));
+                        }
                     }
                     cursor = entry.end;
                 }
@@ -205,7 +224,7 @@ fn captured(input: &[u16], bounds: Option<(usize, usize)>, fuel: &mut Fuel) -> R
     })
 }
 
-fn record(
+fn match_record(
     input: &[u16],
     entry: &Match,
     names: &[Option<Vec<u16>>],
@@ -221,14 +240,12 @@ fn record(
         }
         captures.push(value);
     }
-    Ok(Data::Record(vec![
-        ("match".encode_utf16().collect(), Data::Array(captures)),
+    Ok(record([
+        ("match", Data::Array(captures)),
+        ("index", Data::number(entry.start as f64)),
+        ("input", slice(input, 0, input.len(), fuel)?),
         (
-            "index".encode_utf16().collect(),
-            Data::number(entry.start as f64),
-        ),
-        (
-            "groups".encode_utf16().collect(),
+            "groups",
             if named.is_empty() {
                 UNDEFINED
             } else {

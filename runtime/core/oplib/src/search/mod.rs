@@ -108,20 +108,23 @@ pub fn search_text(
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
     }
-    let prefix = options.prefix.then(|| query.last().unwrap().term.as_str());
     let mut terms = Vec::new();
-    for token in &query {
+    for (index, token) in query.iter().enumerate() {
+        let term = (
+            token.term.as_str(),
+            options.prefix && index == query.len() - 1,
+        );
         let mut seen = false;
-        for term in &terms {
+        for existing in &terms {
             fuel.charge(token.term.len().max(1) as u64)?;
-            if token.term == *term {
+            if term == *existing {
                 seen = true;
                 break;
             }
         }
         if !seen {
             fuel.charge(1)?;
-            terms.push(token.term.as_str());
+            terms.push(term);
         }
     }
     let fields = rows[0].len();
@@ -161,12 +164,12 @@ pub fn search_text(
             totals[field] += count;
             for token in tokens {
                 let mut matched = false;
-                for (index, term) in terms.iter().enumerate() {
+                for (index, (term, prefix)) in terms.iter().copied().enumerate() {
                     fuel.charge((term.len() as u64).saturating_mul(2).max(1))?;
-                    let found = if Some(*term) == prefix {
+                    let found = if prefix {
                         token.term.starts_with(term)
                     } else {
-                        token.term == *term
+                        token.term == term
                     };
                     if found {
                         counts[index][field] += 1;
