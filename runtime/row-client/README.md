@@ -135,9 +135,21 @@ authority. Each consumer keeps its own scoped state.
 
 The [composition acceptance](../core/tests/composition/child_occurrences.py)
 exercises defaults, scope and field checks, browser reorder and filtering,
-restart, and owner deletion. This slice binds static code over an issuer-owned
-relation. Shared-row per-user state, nested and dynamically installed child
-instances, reference or query inputs, and writes through granted references
+restart, and owner deletion.
+
+The [shared card](../../row-patterns/samples/shared-occurrences.tsx) binds a
+public row to a separate sparse state row for each viewer. Its handler can read
+the public title at the current bound key and store it in that viewer's state.
+Only the parent issuer manages the shared row. Each writer receives a scoped
+child handle, and readers receive the public card with defaults. A new viewer
+write changes that viewer's view position. Removing the shared row retires its
+child state for every viewer.
+
+The
+[shared occurrence acceptance](../core/tests/composition/shared_occurrences.py)
+checks the bound input, two writer sessions, reader defaults, live subscription
+isolation, and replay after restart. Nested and dynamically installed child
+instances, independent query and reference inputs, and D6 reference writes
 remain open.
 
 ## Templates and Topics search
@@ -170,14 +182,16 @@ treats the last term as a prefix. Starting or clearing a search clears the
 selected topic, and Clear search returns to the board.
 
 `test/first-screen-probe.cjs` records JavaScript response bodies and encoded
-bytes from Chromium's network events for each workload in a cold profile. It
-asserts one authenticated `/api/first` response before the first authoritative
-layout of each workload. That response establishes or finds the session,
-includes the authorized view and any prediction input, and includes a personal
-room's title when allowed. Scoped updates begin after the first render. A
-browser that loses the stream marks a retained public screen stale and disables
-submission until a fresh authoritative snapshot arrives. Private screens clear
-while disconnected. Drafts are held in the current tab.
+bytes from Chromium's network events for each workload in a cold profile. The
+packaged check verifies gzip delivery and records the HTTP body length, decoded
+source length, and encoded transfer including response headers. It asserts one
+authenticated `/api/first` response before the first authoritative layout of
+each workload. That response establishes or finds the session, includes the
+authorized view and any prediction input, and includes a personal room's title
+when allowed. Scoped updates begin after the first render. A browser that loses
+the stream marks a retained public screen stale and disables submission until a
+fresh authoritative snapshot arrives. Private screens clear while disconnected.
+Drafts are held in the current tab.
 
 The Wasm worker starts on the first predictable gesture. The probe reports
 browser-observed JavaScript bytes and the local layout endpoint. The approved

@@ -15,6 +15,7 @@ mod rules;
 mod sequencer;
 mod session_role;
 mod source;
+mod static_asset;
 mod store;
 mod subscription;
 mod template;
@@ -561,16 +562,16 @@ async fn implementation_status(State(app): State<App>) -> Result<Response> {
 
 async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     let key = request.uri().path();
-    let (mime, body) = app
+    let file = app
         .assets
         .get(key)
         .ok_or_else(|| Failure::new(404, "Unknown asset"))?;
-    Ok(([(header::CONTENT_TYPE, *mime)], body.clone()).into_response())
+    Ok(file.response(request.headers()))
 }
 
 async fn address_shell(State(app): State<App>) -> Result<Response> {
-    let (mime, body) = &app.assets["/"];
-    let shell = std::str::from_utf8(body).map_err(Failure::internal)?;
+    let page = &app.assets["/"];
+    let shell = std::str::from_utf8(&page.body).map_err(Failure::internal)?;
     let space = if app.space_name.is_empty() {
         "default"
     } else {
@@ -586,7 +587,7 @@ async fn address_shell(State(app): State<App>) -> Result<Response> {
             .map_err(Failure::internal)?;
     Ok((
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (header::CONTENT_TYPE, HeaderValue::from_static(page.mime)),
             (header::CONTENT_SECURITY_POLICY, policy),
         ],
         shell.replacen("<head>", &head, 1),

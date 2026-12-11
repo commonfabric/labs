@@ -67,6 +67,30 @@ explicit upgrade, refusal, search, link preservation and receipt replay across
 restart. The same rehearsal ran against SQLite backup copies of the 4,222-topic
 public archive and its restore journal, with archive rows unchanged.
 
+## Title controls and filing drafts
+
+The detail Rename form uses the original registered `cf-input`. The browser
+loads the component when the writer opens Rename. The board, the numbered detail
+route with Rename closed, and the reader view make no request for the input
+module. The field keeps its accessible name and uses the latest authorized title
+when it initializes. Once a draft is entered, live detail updates keep it until
+Save or Cancel.
+
+The board's native filing fields keep their drafts during same-tab navigation
+between the board and a topic. Successful filing clears them. The original
+filing title uses `cf-input` and per-session storage. The compiled filing form
+and its board-specific search use native inputs, and filing drafts are scoped to
+the current tab's mounted board. The original board has no corresponding
+board-level search field.
+
+The [Chromium acceptance](../runtime/row-client/test/topics-title.cjs) holds the
+component download open across a live title update and exercises rename, Cancel,
+Enter, reader convergence, and filing draft restoration. Source lock revision 8
+changes presentation only. A database with a persisted Topics cutover uses the
+stopped `--upgrade-workload DATABASE topics` command to adopt that presentation.
+The rehearsal retained the executable digest and every captured row, local row,
+and receipt.
+
 ## Prose mentions and backlinks
 
 A local topic links to another topic in the current public board with

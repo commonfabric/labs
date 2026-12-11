@@ -1,7 +1,8 @@
 """Run a packaged compiled host with a different working directory."""
 
 import argparse
-from contextlib import contextmanager
+import gzip
+from contextlib import closing, contextmanager
 import http.client
 import json
 import os
@@ -46,6 +47,25 @@ def get(port, path):
         client.close()
 
 
+def check_encoding(port, release):
+    original = (release / "core.wasm").read_bytes()
+    compressed = (release / "core.wasm.gz").read_bytes()
+    assert len(compressed) < len(original) and gzip.decompress(compressed) == original
+    for accept, encoding, status in [
+        ("gzip, br", "gzip", 200), ("*", "gzip", 200),
+        ("gzip;q=0, *;q=1", None, 200), ("identity;q=0.9, gzip;q=0.1", None, 200),
+        ("*;q=0, gzip;q=1", "gzip", 200), ("identity;q=0, br", None, 406),
+    ]:
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+            client.request("GET", "/core.wasm", headers={"Accept-Encoding": accept})
+            with client.getresponse() as reply:
+                assert reply.status == status and reply.getheader("Content-Encoding") == encoding
+                assert reply.getheader("Vary") == "Accept-Encoding"
+                if status == 200:
+                    assert reply.getheader("Content-Type") == "application/wasm"
+                    assert reply.read() == (compressed if encoding else original)
+
+
 def refused(binary, cwd, env, message):
     database = cwd / "refused.sqlite"
     attempted = subprocess.run([binary, database, "0"], cwd=cwd, env=env, capture_output=True, text=True)
@@ -73,6 +93,7 @@ def check(binary, browser=False):
 
         database = base / "runtime.sqlite"
         with host(executable, database, start, env) as port:
+            check_encoding(port, moved)
             client = Actor(port)
             client.event("topics", "file", {"title": "Release launch", "body": "Built away from the checkout"})
             source = get(port, "/source/topics")
@@ -87,15 +108,29 @@ def check(binary, browser=False):
             replacement.replace(moved / "implementation.html")
             assert b"Changed without restart" in get(port, "/implementation")
             if browser:
+                compiler = ROOT / "base/pattern-compiler"
+                kernel = subprocess.check_output([
+                    "deno", "run", "--frozen", "--allow-read", "--allow-env",
+                    "src/cli.ts", "--array-kernel",
+                    "test/fixtures/array-flat-map-conditional.ts",
+                ], cwd=compiler, text=True).strip()
                 subprocess.run([
                     "node", ROOT / "runtime/row-client/test/release-bundle.cjs",
-                    f"http://127.0.0.1:{port}",
+                    f"http://127.0.0.1:{port}", kernel,
                 ], cwd=start, check=True)
+                subprocess.run(["node", ROOT / "runtime/row-client/test/first-screen-probe.cjs"],
+                               cwd=start, env={**os.environ, "ROW_SMOKE_PORT": str(port), "ROW_REQUIRE_GZIP": "1"},
+                               check=True)
         external = base / "external-tracker.html"
         external.write_text("<!doctype html><title>External tracker</title>")
         with host(executable, database, start, {**env, "CF_ROW_IMPLEMENTATION": str(external)}, port):
             assert client.view("topics")["topics"][0]["title"] == "Release launch"
             assert b"External tracker" in get(port, "/implementation")
+        zipped = moved / "core.wasm.gz"
+        compressed = zipped.read_bytes()
+        zipped.write_bytes(compressed + b"unexpected")
+        refused(executable, start, env, "checksum mismatch: core.wasm.gz")
+        zipped.write_bytes(compressed)
         asset = moved / "src" / "address.js"
         original = asset.read_bytes()
         asset.write_bytes(original + b"\n// unexpected")

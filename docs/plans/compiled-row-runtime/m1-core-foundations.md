@@ -109,6 +109,26 @@ Unicode properties, full Unicode-insensitive pattern literals, unsupported flags
 and repeated nullable or capturing terms remain outside the subset. The
 installed row-plan verifier does not expose regexp opcodes.
 
+Thirteen more dense array cases replay through verified scalar callback
+functions from the native and lazy Wasm operation ABI, raising replay coverage
+to 784 of 787. A detached call verifies its canonical module once, checks the
+selected scalar signature, and meters all invocations with one fuel budget. The
+detached array-kernel compiler lowers the remaining three numeric-array
+vector programs from TypeScript into a structured artifact. It carries
+loop and callback accumulator updates as typed scalar functions and admits
+conditional numeric array results from flatMap. The scalar verifier checks
+each edge before the portable interpreter executes it. Replay reaches
+787 of 787 under the recorded counting convention. The numeric array lane
+operates on detached values. General structured IR and installed row-plan
+lowering remain open.
+
+The installed private totals sample lowers an ordered Integer field projection
+and Number addition reducer to the same typed fold runner as the detached
+array kernels. The ordinary relation read applies issuer visibility before the
+fold. The reducer refuses above 4,096 visible inputs. The source compiler,
+prepared native and Wasm reads, two issuer sessions, and SQLite reopen are
+covered. Selection and ordering still use the existing query path.
+
 ### M1.4 The reference interpreter
 
 - [ ] **Goal.** The `reference` crate runs a function of the representation

@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 
-async function check(origin) {
+async function check(origin, arrayKernel) {
   const browser = await chromium.launch({
     args: ["--use-mock-keychain", "--password-store=basic"],
   });
@@ -122,36 +122,77 @@ async function check(origin) {
     await page.getByText("1 match", { exact: true }).waitFor();
     assert.equal(searchAssets, 1, "The normal query reuses the lazy worker");
     assert.equal(textAssets, 0, "Ordinary search needs no normalization data");
-    const normalized = await page.evaluate(() =>
-      new Promise((resolve, reject) => {
-        const worker = new Worker("/wasm-worker.js", { type: "module" });
-        worker.onerror = (error) => {
-          worker.terminate();
-          reject(error.message);
-        };
-        worker.onmessage = ({ data }) => {
-          worker.terminate();
-          resolve(data.reply);
-        };
-        worker.postMessage({
-          kind: "operation",
-          id: "normalize",
-          request: {
-            version: 1,
-            family: "text",
-            operation: "normalize",
-            inputs: [
-              { kind: "utf16", value: [0x65, 0x0301, 0xd800] },
-              { kind: "utf16", value: [78, 70, 67] },
-            ],
-            fuel: 4096,
-          },
-        });
-      })
+    const [normalized, summed, selected] = await page.evaluate(
+      (kernel) =>
+        new Promise((resolve, reject) => {
+          const worker = new Worker("/wasm-worker.js", { type: "module" });
+          const replies = new Map();
+          const onFailure = (error) => {
+            clearTimeout(timeout);
+            worker.terminate();
+            reject(error);
+          };
+          const timeout = setTimeout(
+            () => onFailure("Operation worker timed out"),
+            5000,
+          );
+          worker.onerror = (error) => onFailure(error.message);
+          worker.onmessage = ({ data }) => {
+            replies.set(data.id, data.reply);
+            if (replies.size === 3) {
+              clearTimeout(timeout);
+              worker.terminate();
+              resolve([
+                replies.get("normalize"),
+                replies.get("sum"),
+                replies.get("select"),
+              ]);
+            }
+          };
+          const send = (id, family, operation, inputs) =>
+            worker.postMessage({
+              kind: "operation",
+              id,
+              request: { version: 1, family, operation, inputs, fuel: 32768 },
+            });
+          const utf16 = (value) => ({ kind: "utf16", value });
+          const number = (value) => ({ kind: "f64", value });
+          send("normalize", "text", "normalize", [
+            utf16([0x65, 0x0301, 0xd800]),
+            utf16([78, 70, 67]),
+          ]);
+          // CRSF for a closed verified Number × Number → Number add function.
+          const module = "435253460101020202020202020102030000010302";
+          send("sum", "callback", "reduce", [
+            {
+              kind: "array",
+              value: [number("3ff0000000000000"), number("4000000000000000")],
+            },
+            utf16(Array.from(module, (digit) => digit.charCodeAt(0))),
+            { kind: "int", value: "0" },
+            number("0000000000000000"),
+          ]);
+          send("select", "callback", "structured", [
+            {
+              kind: "array",
+              value: [number("3ff0000000000000"), number("4008000000000000")],
+            },
+            utf16(Array.from(kernel, (unit) => unit.charCodeAt(0))),
+          ]);
+        }),
+      arrayKernel,
     );
     assert.deepEqual(normalized.output, {
       kind: "utf16",
       value: [0xe9, 0xd800],
+    });
+    assert.deepEqual(summed.output, { kind: "f64", value: "4008000000000000" });
+    assert.deepEqual(selected.output, {
+      kind: "array",
+      value: [
+        { kind: "f64", value: "3ff0000000000000" },
+        { kind: "f64", value: "4008000000000000" },
+      ],
     });
     assert.equal(textAssets, 1);
     assert.equal(searchAssets, 1);
@@ -167,7 +208,7 @@ async function check(origin) {
   }
 }
 
-check(process.argv[2]).catch((error) => {
+check(process.argv[2], process.argv[3]).catch((error) => {
   console.error(error);
   process.exitCode = 1;
 });

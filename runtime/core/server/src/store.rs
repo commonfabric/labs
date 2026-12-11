@@ -1,6 +1,7 @@
 //! SQLite-backed turns. The evaluator alone constructs row patches and views.
 
 mod batch_log;
+mod child_viewers;
 mod view_cache;
 mod view_clock;
 mod view_positions;
@@ -31,6 +32,9 @@ mod topics_mentions;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
+pub(crate) mod wal;
+#[cfg(test)]
+mod wal_tests;
 mod windows;
 use commonfabric_core_ir::identity::{Cause, Derivation, Id, IdentityKey, SiteId, SpaceIdentity};
 use ingress::Writer;
@@ -271,12 +275,6 @@ impl Store {
         self.shared_views.has_consumers()
     }
 
-    pub(crate) fn checkpoint(&self) -> Result<()> {
-        self.db
-            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
-        Ok(())
-    }
-
     pub(crate) fn observe_peer_generation(
         &mut self,
         source: &str,
@@ -301,7 +299,9 @@ impl Store {
         let program = self
             .programs
             .get(workload)
-            .filter(|p| !p.private_space && p.digest == expected_digest)
+            .filter(|p| {
+                !p.private_space && p.digest == expected_digest && !child_viewers::enabled(p)
+            })
             .ok_or_else(|| Failure::new(404, "Unavailable export"))?;
         let window = program
             .windows
@@ -350,7 +350,11 @@ impl Store {
         let program = self
             .programs
             .get(name)
-            .filter(|program| !program.private_space && program.layouts.contains_key(relation))
+            .filter(|program| {
+                !program.private_space
+                    && !child_viewers::enabled(program)
+                    && program.layouts.contains_key(relation)
+            })
             .ok_or_else(|| Failure::new(404, "Unavailable collection"))?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
@@ -466,6 +470,7 @@ impl Store {
 
     fn connection(path: &Path) -> Result<Connection> {
         let mut db = Connection::open(path)?;
+        wal::configure_writer(&db)?;
         commonfabric_core_store::search::register(&db)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -549,6 +554,7 @@ impl Store {
         peer_generation::install(&db)?;
         public_rules::install(&db)?;
         row_storage::install(&db)?;
+        child_viewers::install(&db)?;
         view_positions::install(&db)?;
         let tx = db.unchecked_transaction()?;
         nearest::install(&tx)?;
@@ -992,6 +998,7 @@ fn read_view(
         }
         topics_search::reference_titles(tx, &mut view)?;
     }
+    let revision = child_viewers::revision(tx, program, name, scope, actor, revision)?;
     let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
     if predict {
         reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
@@ -1029,7 +1036,7 @@ fn child_site(binding: &crate::template::ChildBinding, action: &str) -> SiteId {
 }
 
 fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
-    json!([actor.id, key]).to_string().encode_utf16().collect()
+    child_viewers::key(&actor.id, key).encode_utf16().collect()
 }
 
 fn attach_child_bindings(
@@ -1063,6 +1070,7 @@ fn attach_child_bindings(
             })
             .collect::<Result<Vec<_>>>()?;
         let mut values = BTreeMap::<String, Map<String, Value>>::new();
+        let per_user = binding.state.as_ref().is_some_and(|state| state.per_user);
         if let Some(state) = &binding.state {
             let mut read = tx.prepare_cached(
                 "SELECT row_key,body FROM row_values
@@ -1074,7 +1082,16 @@ fn attach_child_bindings(
                 name,
                 scope,
                 state.relation,
-                serde_json::to_string(&keys)?,
+                if per_user {
+                    serde_json::to_string(
+                        &keys
+                            .iter()
+                            .map(|key| child_viewers::key(&actor.id, key))
+                            .collect::<Vec<_>>(),
+                    )?
+                } else {
+                    serde_json::to_string(&keys)?
+                },
                 actor.id
             ])?;
             while let Some(row) = selected.next()? {
@@ -1088,7 +1105,11 @@ fn attach_child_bindings(
             let key = row["$key"]
                 .as_str()
                 .ok_or_else(|| Failure::internal("Missing child row key"))?;
-            let saved = values.remove(key);
+            let saved = if per_user {
+                values.remove(&child_viewers::key(&actor.id, key))
+            } else {
+                values.remove(key)
+            };
             let token = if let Some(mint) = &mint {
                 let cause_key = child_cause_key(actor, key);
                 Some(mint.mint(&Cause::Derived {
@@ -1144,10 +1165,14 @@ fn retire_children(
             .values()
             .filter(|binding| patch["table"] == binding.table)
         {
-            if let Some(state) = &binding.state
-                && row_storage::seek(tx, name, scope, &state.relation, key)?.is_some()
-            {
-                owned.push(json!({"table":state.relation,"key":key,"row":null}));
+            if let Some(state) = &binding.state {
+                if state.per_user {
+                    for state_key in child_viewers::owned(tx, name, scope, &state.relation, key)? {
+                        owned.push(json!({"table":state.relation,"key":state_key,"row":null}));
+                    }
+                } else if row_storage::seek(tx, name, scope, &state.relation, key)?.is_some() {
+                    owned.push(json!({"table":state.relation,"key":key,"row":null}));
+                }
             }
         }
     }
@@ -1204,8 +1229,10 @@ fn bind_child_args<'a>(
         return Err(refused());
     }
     let permitted = row_storage::seek(tx, name, scope, &binding.table, key)?.is_some_and(|row| {
-        row.get("issuer")
-            .is_some_and(|issuer| issuer == actor.id.as_str())
+        (binding.state.as_ref().is_some_and(|state| state.per_user)
+            || row
+                .get("issuer")
+                .is_some_and(|issuer| issuer == actor.id.as_str()))
             && binding
                 .filter
                 .iter()
@@ -1379,6 +1406,7 @@ fn apply_event(
         crash_tests::point("patched");
         if changed {
             revision += 1;
+            child_viewers::advance(tx, program, name, scope, actor, &event.action)?;
             view_positions::advance(tx, program, name, scope, revision, &output["patches"])?;
             log.image.get_mut().revision = revision;
             tx.execute(
@@ -1413,6 +1441,11 @@ fn apply_event(
     if program.compiled.direct_nearest().is_some() {
         reply["revision"] = json!(nearest::visible_revision(
             tx, name, scope, program, &actor.id, revision
+        )?);
+    }
+    if child_viewers::enabled(program) {
+        reply["revision"] = json!(child_viewers::revision(
+            tx, program, name, scope, actor, revision
         )?);
     }
     if let Some(effect_id) = effect_id {

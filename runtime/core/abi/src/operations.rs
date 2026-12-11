@@ -25,6 +25,7 @@ enum Domain {
     Json,
     Search,
     Text,
+    Callback,
     Array,
     Map,
     Set,
@@ -53,21 +54,33 @@ struct Reply {
 
 /// Executes the native operation suite or the browser's eager local operations.
 pub fn run_operation(bytes: &[u8]) -> Vec<u8> {
-    exchange::<true, { !cfg!(target_arch = "wasm32") }, { !cfg!(target_arch = "wasm32") }>(bytes)
+    exchange::<
+        true,
+        { !cfg!(target_arch = "wasm32") },
+        { !cfg!(target_arch = "wasm32") },
+        { !cfg!(target_arch = "wasm32") },
+    >(bytes)
 }
 
 /// Executes the lazy browser search operations using the same canonical frame.
 pub fn run_search(bytes: &[u8]) -> Vec<u8> {
-    exchange::<false, true, false>(bytes)
+    exchange::<false, true, false, false>(bytes)
 }
 
 #[cfg(feature = "text")]
 pub fn run_text(bytes: &[u8]) -> Vec<u8> {
-    exchange::<false, false, true>(bytes)
+    exchange::<false, false, true, { cfg!(feature = "callback") }>(bytes)
 }
 
-fn exchange<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(bytes: &[u8]) -> Vec<u8> {
-    let result = run::<LOCAL, SEARCH, TEXT>(bytes).and_then(|reply| {
+#[cfg(feature = "callback")]
+pub fn run_callback(bytes: &[u8]) -> Vec<u8> {
+    exchange::<false, false, false, true>(bytes)
+}
+
+fn exchange<const LOCAL: bool, const SEARCH: bool, const TEXT: bool, const CALLBACK: bool>(
+    bytes: &[u8],
+) -> Vec<u8> {
+    let result = run::<LOCAL, SEARCH, TEXT, CALLBACK>(bytes).and_then(|reply| {
         let mut output = Limited(Vec::new());
         serde_json::to_writer(&mut output, &reply).map_err(|_| "output_too_large")?;
         Ok(output.0)
@@ -79,7 +92,7 @@ fn exchange<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(bytes: &[u8
     })
 }
 
-fn run<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(
+fn run<const LOCAL: bool, const SEARCH: bool, const TEXT: bool, const CALLBACK: bool>(
     bytes: &[u8],
 ) -> Result<Reply, &'static str> {
     if bytes.len() > MAX_OPERATION_REQUEST_BYTES {
@@ -104,6 +117,27 @@ fn run<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(
         .map(|value| data(value, 0))
         .collect::<Result<_, _>>()?;
     let mut fuel = Fuel::new(request.fuel);
+    if matches!(request.family, Domain::Callback) {
+        #[cfg(feature = "callback")]
+        {
+            if !CALLBACK {
+                return Err("unknown_operation");
+            }
+            let value = if request.operation == "structured" {
+                crate::structured::run(inputs, &mut fuel)?
+            } else {
+                crate::callback::run(&request.operation, inputs, &mut fuel)?
+            };
+            value.weight().map_err(|_| "range_error")?;
+            return Ok(Reply {
+                ok: true,
+                output: value,
+                fuel_used: request.fuel - fuel.remaining(),
+            });
+        }
+        #[cfg(not(feature = "callback"))]
+        return Err("unknown_operation");
+    }
     let result = if matches!(request.family, Domain::Search) {
         if !SEARCH {
             return Err("unknown_operation");
@@ -131,7 +165,7 @@ fn run<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(
             Domain::Set => Family::Set,
             Domain::Record => Family::Record,
             Domain::Rows => Family::Rows,
-            Domain::Search | Domain::Text => unreachable!(),
+            Domain::Search | Domain::Text | Domain::Callback => unreachable!(),
         };
         collections::run(family, &request.operation, inputs, &mut fuel)
     };

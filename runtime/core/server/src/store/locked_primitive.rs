@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{
-    Connection, Row, Transaction, params,
+    Connection, OptionalExtension, Row, Transaction, params,
     types::{ToSql, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
@@ -342,6 +342,9 @@ pub(super) fn install_schema(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS crr_primitive_layout(
             workload TEXT NOT NULL, relation TEXT NOT NULL, descriptor TEXT NOT NULL,
             PRIMARY KEY(workload,relation)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_primitive_legacy(
+            workload TEXT PRIMARY KEY, relations TEXT NOT NULL CHECK(json_valid(relations))
          ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
@@ -384,6 +387,17 @@ fn eligible_layouts(workload: &str, program: &Program) -> Result<Vec<(String, La
     Ok(layouts)
 }
 
+fn legacy_relations(db: &Connection, workload: &str) -> Result<Option<BTreeSet<String>>> {
+    db.query_row(
+        "SELECT relations FROM crr_primitive_legacy WHERE workload=?",
+        [workload],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|encoded| serde_json::from_str(&encoded).map_err(Failure::from))
+    .transpose()
+}
+
 pub(super) fn install(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<()> {
     let next = eligible_layouts(workload, program)?;
     if next.is_empty() {
@@ -413,10 +427,21 @@ pub(super) fn install(tx: &Transaction<'_>, workload: &str, program: &Program) -
 
 pub(super) fn check(db: &Connection, workload: &str, program: &Program) -> Result<()> {
     let saved = layouts(db, workload)?;
-    if saved.is_empty() {
+    let legacy = legacy_relations(db, workload)?;
+    if saved.is_empty() && legacy.is_none() {
         return Ok(());
     }
-    if saved != eligible_layouts(workload, program)? {
+    let mut expected = eligible_layouts(workload, program)?;
+    if let Some(legacy) = legacy {
+        if legacy
+            .iter()
+            .any(|relation| program.plan["tables"].get(relation).is_none())
+        {
+            return Err(invalid());
+        }
+        expected.retain(|(name, _)| !legacy.contains(name));
+    }
+    if saved != expected {
         return Err(Failure::new(
             409,
             "A primitive layout change requires a checked migration",
@@ -444,6 +469,7 @@ pub(super) fn check(db: &Connection, workload: &str, program: &Program) -> Resul
 pub(super) struct Cutover {
     pub(super) rewritten: BTreeMap<String, (Layout, Layout)>,
     added: Vec<(String, Layout)>,
+    legacy: Option<BTreeSet<String>>,
 }
 
 pub(super) fn cutover(
@@ -454,13 +480,20 @@ pub(super) fn cutover(
 ) -> Result<Cutover> {
     check(tx, workload, current)?;
     let old = layouts(tx, workload)?;
+    let operator_installed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM crr_installed_patterns WHERE name=?)",
+        [workload],
+        |row| row.get(0),
+    )?;
     let mut result = Cutover {
         rewritten: BTreeMap::new(),
         added: Vec::new(),
+        legacy: None,
     };
-    if old.is_empty() {
+    if old.is_empty() && !operator_installed {
         return Ok(result);
     }
+    let mut legacy = legacy_relations(tx, workload)?.unwrap_or_default();
     let mut next: BTreeMap<_, _> = eligible_layouts(workload, candidate)?.into_iter().collect();
     for (relation, before) in old {
         let after = next.remove(&relation).ok_or_else(invalid)?;
@@ -474,9 +507,16 @@ pub(super) fn cutover(
     for (relation, layout) in next {
         // An existing untyped relation belongs to its original representation.
         if current.plan["tables"].get(&relation).is_some() {
-            return Err(invalid());
+            if !operator_installed {
+                return Err(invalid());
+            }
+            legacy.insert(relation);
+        } else {
+            result.added.push((relation, layout));
         }
-        result.added.push((relation, layout));
+    }
+    if operator_installed && (!result.added.is_empty() || !legacy.is_empty()) {
+        result.legacy = Some(legacy);
     }
     let count: usize = tx.query_row("SELECT count(*) FROM crr_primitive_layout", [], |row| {
         row.get(0)
@@ -492,6 +532,13 @@ pub(super) fn cutover(
 
 impl Cutover {
     pub(super) fn finish(self, tx: &Transaction<'_>, workload: &str) -> Result<()> {
+        if let Some(legacy) = self.legacy {
+            tx.execute(
+                "INSERT INTO crr_primitive_legacy VALUES(?,?)
+                 ON CONFLICT(workload) DO UPDATE SET relations=excluded.relations",
+                params![workload, serde_json::to_string(&legacy)?],
+            )?;
+        }
         if self.rewritten.is_empty() && self.added.is_empty() {
             return Ok(());
         }
@@ -502,7 +549,8 @@ impl Cutover {
                 params![workload, relation, serde_json::to_string(&layout)?],
             )?;
         }
-        super::row_storage::refresh_view(tx)
+        super::row_storage::refresh_view(tx)?;
+        super::row_storage::mark_typed(tx, super::row_storage::TYPED_SCHEMA_VERSION)
     }
 }
 

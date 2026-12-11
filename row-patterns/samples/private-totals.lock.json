@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "lineage": "private-totals-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "f375588a6c540c4e63d1ed3de887df4837000ea49fd2500717e44f0c0ed1a0ac",
+      "name": "scores",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "6443a29c911de2392cb92b0404cad75dd84e70c15397f20dc7e05d3951040d89",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "e11424ac0b9d2675928e41726c677ee21591153ab951ebd44d9c78f0ad73d5ab",
+          "name": "value",
+          "storage": "value",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "359fa549c70071ccdaa8818b2951eb2f4ce753204e27883b27c4cbae9c79814f",
+      "path": [
+        "output",
+        "total"
+      ]
+    },
+    {
+      "id": "f15604bb9fa1d35a988126ada1248bea827406e9e5fe79dbcf453a8aaeb567f7",
+      "path": [
+        "verb",
+        "set"
+      ]
+    },
+    {
+      "id": "961d624488a35d7a3ab385f9e2eb3a7963b458e29729b02b262dd75807496dd2",
+      "path": [
+        "write",
+        "set",
+        "scores"
+      ]
+    }
+  ]
+}

@@ -32,7 +32,11 @@ export type TemplateNode =
       collection: string;
       verb: string;
       owner: string;
-      state?: { relation: string; defaults: Record<string, Scalar> };
+      state?: {
+        relation: string;
+        defaults: Record<string, Scalar>;
+        perUser?: true;
+      };
     };
     item: TemplateNode;
   }
@@ -479,14 +483,14 @@ export function lowerTemplate(
       return refuse(opening, "Supply the kept item and its key");
     }
     let owned:
-      | { relation: string; defaults: Record<string, Scalar> }
+      | { relation: string; defaults: Record<string, Scalar>; perUser?: true }
       | undefined;
     if (state) {
       const definitions = ts.isObjectLiteralExpression(state)
         ? state.properties
         : [];
       if (
-        definitions.length !== 2 ||
+        (definitions.length !== 2 && definitions.length !== 3) ||
         definitions.some((entry) =>
           !ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name)
         )
@@ -504,6 +508,15 @@ export function lowerTemplate(
       );
       const relation = properties.get("relation");
       const defaults = properties.get("defaults");
+      const perUser = properties.get("perUser");
+      if (
+        properties.size === 3 && perUser?.kind !== ts.SyntaxKind.TrueKeyword
+      ) {
+        return refuse(state, "Use perUser: true to declare viewer-owned state");
+      }
+      if (properties.size !== definitions.length) {
+        return refuse(state, "Declare each child state option once");
+      }
       if (
         !relation || !ts.isStringLiteral(relation) || !defaults ||
         !ts.isObjectLiteralExpression(defaults)
@@ -530,7 +543,11 @@ export function lowerTemplate(
         }
         values[entry.name.text] = value;
       }
-      owned = { relation: relation.text, defaults: values };
+      owned = {
+        relation: relation.text,
+        defaults: values,
+        ...(perUser ? { perUser: true } : {}),
+      };
     }
     useChild(child);
     return {
@@ -733,10 +750,16 @@ export function lowerTemplate(
       (!scope.textForm || typeof attrs.name !== "string" ||
         actions[scope.textForm].args[attrs.name]?.type !== "string" ||
         Object.entries(attrs).some(([name, value]) =>
-          !/^(?:name|type|required|disabled|class|id|aria-[a-z-]+)$/.test(
-            name,
-          ) ||
-          (name === "type" ? value !== "text" : typeof value === "object")
+          !/^(?:name|type|required|disabled|class|id|value|data-draft-key|aria-[a-z-]+)$/
+            .test(
+              name,
+            ) ||
+          (name === "type"
+            ? value !== "text"
+            : name === "value"
+            ? typeof value !== "string" &&
+              (typeof value !== "object" || !value || !("slot" in value))
+            : name !== "data-draft-key" && typeof value === "object")
         ) || ts.isJsxElement(expression))
     ) {
       return refuse(

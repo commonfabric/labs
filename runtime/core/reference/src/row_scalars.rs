@@ -6,9 +6,10 @@ use commonfabric_core_ir::function::{
     Arithmetic, Block, Exit, Function, FunctionId, Instruction, Operation, Program, Type, Value,
     ValueId, codec,
 };
-use commonfabric_core_verify::InstalledProgram;
+use commonfabric_core_oplib::{Fuel, collections::MAX_ELEMENTS};
+use commonfabric_core_verify::{InstalledProgram, VerifiedFunction};
 
-use super::{ConfidentialityKernel, Labeled, interpret};
+use super::{ConfidentialityKernel, Labeled, RunFault, interpret};
 
 struct Operator {
     program: InstalledProgram,
@@ -81,6 +82,69 @@ pub fn add_integer(left: i64, right: i64) -> Option<i64> {
     Some(result)
 }
 
+/// Failure of a verified binary64 array fold.
+#[derive(Debug, Eq, PartialEq)]
+pub enum FoldError {
+    Fuel,
+    Size,
+    Step,
+}
+
+static NUMBER_ADD: LazyLock<Operator> = LazyLock::new(|| {
+    Operator::install(single(
+        vec![Type::Number, Type::Number, Type::Number],
+        Type::Number,
+        Operation::NumberArithmetic(Arithmetic::Add, ValueId(0), ValueId(1)),
+    ))
+});
+
+/// Runs the installed direct addition reducer in input order.
+pub fn sum_numbers(
+    values: impl IntoIterator<Item = f64>,
+    fuel: &mut Fuel,
+) -> Result<f64, FoldError> {
+    fold_numbers(
+        &NUMBER_ADD
+            .program
+            .entry(FunctionId(0))
+            .expect("verified addition entry"),
+        values,
+        0.0,
+        fuel,
+    )
+}
+
+/// Folds with the verified numeric accumulator, input, and index function.
+pub fn fold_numbers(
+    step: &VerifiedFunction<'_>,
+    values: impl IntoIterator<Item = f64>,
+    mut state: f64,
+    fuel: &mut Fuel,
+) -> Result<f64, FoldError> {
+    for (index, value) in values.into_iter().enumerate() {
+        if index >= MAX_ELEMENTS {
+            return Err(FoldError::Size);
+        }
+        fuel.charge(1).map_err(|_| FoldError::Fuel)?;
+        let args = [state, value, index as f64].map(|value| Labeled {
+            value: Value::Number(value.to_bits()),
+            label: Vec::new(),
+        });
+        let run = interpret(step, &args, fuel.remaining(), &ConfidentialityKernel)
+            .map_err(|_| FoldError::Step)?;
+        fuel.charge(run.fuel.value).map_err(|_| FoldError::Fuel)?;
+        let result = run.result.map_err(|fault| match fault.value {
+            RunFault::FuelExhausted => FoldError::Fuel,
+            _ => FoldError::Step,
+        })?;
+        let Value::Number(bits) = result.value else {
+            return Err(FoldError::Step);
+        };
+        state = f64::from_bits(bits);
+    }
+    Ok(state)
+}
+
 /// Evaluates boolean negation for the row expression adapter.
 pub fn negate_bool(input: bool) -> bool {
     match NOT.run([Value::Bool(input)]) {
@@ -92,6 +156,18 @@ pub fn negate_bool(input: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_fold_preserves_left_to_right_rounding_and_charges_steps() {
+        let samples = [9_007_199_254_740_991.0, 2.0, -9_007_199_254_740_991.0];
+        let mut fuel = Fuel::new(128);
+        assert_eq!(sum_numbers(samples, &mut fuel), Ok(1.0));
+        assert!(fuel.remaining() < 128);
+        assert_eq!(
+            sum_numbers(samples, &mut Fuel::new(1)),
+            Err(FoldError::Fuel)
+        );
+    }
 
     #[test]
     fn verified_builtin_fuel_covers_addition_and_negation() {

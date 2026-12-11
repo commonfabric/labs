@@ -216,6 +216,7 @@ pub(crate) struct ChildBinding {
 pub(crate) struct ChildState {
     pub(crate) relation: String,
     pub(crate) defaults: Map<String, Value>,
+    pub(crate) per_user: bool,
 }
 
 fn primitive_field(value: &Value, field: &Value) -> bool {
@@ -241,6 +242,15 @@ fn states_written(steps: &Value, relation: &str) -> bool {
             }
             _ => false,
         })
+}
+
+fn uses_relation(node: &Value, relation: &str) -> bool {
+    if let Some(fields) = node.as_object() {
+        node["table"] == relation || fields.values().any(|value| uses_relation(value, relation))
+    } else {
+        node.as_array()
+            .is_some_and(|items| items.iter().any(|value| uses_relation(value, relation)))
+    }
 }
 
 fn child_binding(
@@ -283,16 +293,23 @@ fn child_binding(
             .filter(|name| safe_name(name) && *name != table)
             .ok_or_else(invalid)?;
         let defaults = state["defaults"].as_object().ok_or_else(invalid)?;
+        let per_user = match state.get("perUser") {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => return Err(invalid()),
+        };
         let spec = &plan["tables"][relation];
         let fields = spec["fields"].as_object().ok_or_else(invalid)?;
-        if !only(object, &["relation", "defaults"])
+        if !only(object, &["relation", "defaults", "perUser"])
             || defaults.is_empty()
             || defaults.len() > 32
-            || fields.len() != defaults.len() + 1
+            || fields.len() != defaults.len() + 1 + usize::from(per_user)
             || fields.get("issuer") != Some(&Value::from("string"))
+            || per_user && (fields["ownerId"] != "string" || defaults.contains_key("ownerId"))
             || spec["read"] != "issuer"
             || spec["write"] != "issuer"
             || plan["initial"].get(relation).is_some()
+            || per_user && uses_relation(&plan["view"], relation)
             || defaults.iter().any(|(field, value)| {
                 !safe_name(field)
                     || field.starts_with('$')
@@ -304,13 +321,21 @@ fn child_binding(
                 .as_object()
                 .ok_or_else(invalid)?
                 .iter()
-                .any(|(name, steps)| name != verb && states_written(steps, relation))
+                .any(|(name, steps)| {
+                    name != verb
+                        && if per_user {
+                            uses_relation(steps, relation)
+                        } else {
+                            states_written(steps, relation)
+                        }
+                })
         {
             return Err(invalid());
         }
         Some(ChildState {
             relation: relation.into(),
             defaults: defaults.clone(),
+            per_user,
         })
     } else {
         None
@@ -324,6 +349,13 @@ fn child_binding(
         return Err(invalid());
     };
     let key = serde_json::json!({"$":"arg","name":owner});
+    let per_user = state.as_ref().is_some_and(|state| state.per_user);
+    let state_key = if per_user {
+        serde_json::json!({"$":"key","parts":[{"$":"actor"},key]})
+    } else {
+        key.clone()
+    };
+    let expected_read = if per_user { "all" } else { "issuer" };
     let signature = display["verbs"][verb]["args"]
         .as_object()
         .ok_or_else(invalid)?;
@@ -337,14 +369,14 @@ fn child_binding(
             fields.iter().any(|field| field == "$key")
                 && !fields.iter().any(|field| field == "$childBindings")
         })
-        || plan["tables"][table]["read"] != "issuer"
+        || plan["tables"][table]["read"] != expected_read
         || plan["tables"][table]["write"] != "issuer"
         || signature
             .get(owner)
             .is_none_or(|arg| arg["type"] != "string" || arg["required"] != true)
         || write["op"] != "put"
         || write["table"] != destination
-        || write["key"] != key
+        || write["key"] != state_key
         || !write
             .as_object()
             .is_some_and(|put| only(put, &["op", "table", "key", "fields"]))
@@ -353,14 +385,18 @@ fn child_binding(
     }
     let fields = write["fields"].as_object().ok_or_else(invalid)?;
     if state.as_ref().is_some_and(|state| {
-        fields.len() != state.defaults.len()
-            || fields
-                .keys()
-                .any(|field| !state.defaults.contains_key(field))
+        fields.len() != state.defaults.len() + usize::from(per_user)
+            || fields.keys().any(|field| {
+                !(state.defaults.contains_key(field) || per_user && field == "ownerId")
+            })
+            || per_user && fields.get("ownerId") != Some(&key)
     }) {
         return Err(invalid());
     }
-    for value in fields.values() {
+    for (field, value) in fields {
+        if per_user && field == "ownerId" {
+            continue;
+        }
         if let Some(expression) = value.as_object() {
             match value["$"].as_str() {
                 Some("arg")
@@ -368,14 +404,26 @@ fn child_binding(
                         && value["name"]
                             .as_str()
                             .is_some_and(|arg| arg != owner && signature.contains_key(arg)) => {}
-                Some("get")
-                    if only(expression, &["$", "table", "key", "field"])
-                        && value["table"] == destination
+                Some("get") if only(expression, &["$", "table", "key", "field"]) => {
+                    let source = value["table"].as_str().ok_or_else(invalid)?;
+                    let column = value["field"]
+                        .as_str()
+                        .filter(|field| *field != "issuer")
+                        .ok_or_else(invalid)?;
+                    let current_state = source == destination && value["key"] == state_key;
+                    let bound_input = per_user
+                        && source == table
                         && value["key"] == key
-                        && value["field"].as_str().is_some_and(|field| {
-                            field != "issuer"
-                                && plan["tables"][destination]["fields"].get(field).is_some()
-                        }) => {}
+                        && projected.iter().any(|field| field == column);
+                    if !(current_state || bound_input)
+                        || plan["tables"][source]["fields"].get(column).is_none()
+                        || per_user
+                            && plan["tables"][source]["fields"][column]
+                                != plan["tables"][destination]["fields"][field]
+                    {
+                        return Err(invalid());
+                    }
+                }
                 _ => return Err(invalid()),
             }
         } else if value.is_array() {
@@ -644,12 +692,20 @@ impl<'a> Validator<'a> {
                 || attrs.iter().any(|(name, value)| {
                     !(matches!(
                         name.as_str(),
-                        "name" | "type" | "required" | "disabled" | "class" | "id"
+                        "name"
+                            | "type"
+                            | "required"
+                            | "disabled"
+                            | "class"
+                            | "id"
+                            | "value"
+                            | "data-draft-key"
                     ) || name.starts_with("aria-"))
-                        || if name == "type" {
-                            value != "text"
-                        } else {
-                            !value.is_boolean() && !value.is_string()
+                        || match name.as_str() {
+                            "type" => value != "text",
+                            "value" => !value.is_string() && slot(value).is_none(),
+                            "data-draft-key" => false,
+                            _ => !value.is_boolean() && !value.is_string(),
                         }
                 }))
         {
@@ -852,6 +908,10 @@ mod tests {
         assert!(check_display(&display(true, input.clone(), "int"), &plan, None).is_err());
         let mut data_bound = input;
         data_bound["attrs"]["value"] = json!({"slot":"text"});
+        assert!(check_display(&display(true, data_bound.clone(), "string"), &plan, None).is_ok());
+        data_bound["attrs"]["value"] = json!({"slot":"missing"});
+        assert!(check_display(&display(true, data_bound.clone(), "string"), &plan, None).is_err());
+        data_bound["attrs"]["value"] = json!({"op":"add","args":[{"slot":"text"},"!"]});
         assert!(check_display(&display(true, data_bound, "string"), &plan, None).is_err());
     }
 

@@ -139,10 +139,21 @@ the same number of rows to open as a room with 120.
   sparse state, removal retires it, and reused cross-owner or hidden-row
   handles are refused. The installer checks permanent field IDs independent of
   their order before linking child code.
-- **Open.** The local code link does not install arbitrary input-binding rows
-  or dereference values in the provider. Shared-row per-user child state,
-  joins and groups as owners, dynamic instance collections, query inputs,
-  and D6-governed references still need executable evidence.
+- **Local shared-row evidence.** The
+  [shared occurrence acceptance](../../../runtime/core/tests/composition/shared_occurrences.py)
+  installs authored public issuer rows with viewer-owned sparse child state.
+  The child correlates a declared public projection field at the current bound
+  owner key. The verifier restricts its write to the actor-and-owner state key
+  and refuses unrelated reads and access to that state from other verbs.
+  Chromium, HTTP and SSE check defaults, two actors, replay after restart, and
+  owner deletion. A view's position counts public and that actor's private
+  changes, so another viewer's write generates no visible change or position
+  increment. Deletion visits child states by their indexed owner field.
+- **Open.** Independent value, query, and reference bindings, joins and groups
+  as owners, dynamic instance collections, and D6-governed reference writes
+  still need executable evidence. The local public input requires neither
+  delegated authority nor transfer across spaces. Shared-resource timing was
+  outside this evidence.
 
 ### M5.4 Collections of instances
 

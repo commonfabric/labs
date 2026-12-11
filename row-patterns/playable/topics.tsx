@@ -274,8 +274,10 @@ export default pattern<Board, Output>((
                         })}
                       >
                         <label className="field">
-                          Topic title<input
+                          Topic title<cf-input
                             name="title"
+                            aria-label="Topic title"
+                            data-draft-key={"topic-title-" + topic.$key}
                             value={topic.heading}
                             required
                           />
@@ -608,10 +610,19 @@ export default pattern<Board, Output>((
                 <h3>File a topic</h3>
                 <form className="form" onSubmit={submit(verbs.file)}>
                   <label className="field">
-                    Title<input name="title" maxLength={120} required />
+                    Title<input
+                      name="title"
+                      data-draft-key="topics-file"
+                      maxLength={120}
+                      required
+                    />
                   </label>
                   <label className="field">
-                    Description<textarea name="body" maxLength={4000} />
+                    Description<textarea
+                      name="body"
+                      data-draft-key="topics-file"
+                      maxLength={4000}
+                    />
                     <span className="meta">
                       Link a topic with [label][#42].
                     </span>

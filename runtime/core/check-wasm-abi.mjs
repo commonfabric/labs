@@ -5,8 +5,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
-const [native, wasm, flowCli, searchWasm, textWasm] = process.argv.slice(2);
+const [native, wasm, flowCli, searchWasm, textWasm, callbackWasm] = process.argv
+  .slice(2);
 assert(
   native && wasm,
   "Pass the paths to the native CLI and WebAssembly module",
@@ -365,6 +367,10 @@ if (flowCli) {
   const text = textWasm
     ? (await WebAssembly.instantiate(await readFile(textWasm))).instance.exports
     : undefined;
+  const callback = callbackWasm
+    ? (await WebAssembly.instantiate(await readFile(callbackWasm))).instance
+      .exports
+    : text;
   const units = (text) =>
     Array.from({ length: text.length }, (_, index) => text.charCodeAt(index));
   const encode = (value) => {
@@ -406,6 +412,8 @@ if (flowCli) {
       ? search
       : family === "text"
       ? text
+      : family === "callback"
+      ? callback
       : instance.exports;
     const wasmReply = exchange(core.run_operation, body, core);
     const cli = spawnSync(flowCli, ["--operation"], {
@@ -416,6 +424,78 @@ if (flowCli) {
     assert.equal(cli.stdout, wasmReply + "\n", operation);
     return JSON.parse(wasmReply);
   };
+  // Canonical CRSF, with one typed function per module for these fixtures.
+  // The vector's descriptive callback name only selects test bytecode.
+  const scalarModule = (arity, result, instructions, returnSlot) =>
+    Buffer.from([
+      67,
+      82,
+      83,
+      70,
+      1,
+      1,
+      arity,
+      ...Array(arity).fill(2),
+      result,
+      arity,
+      ...Array(arity).fill(2),
+      instructions.length,
+      ...instructions.flat(),
+      3,
+      returnSlot,
+    ]).toString("hex");
+  const callbacks = new Map([
+    [
+      "even",
+      scalarModule(1, 0, [
+        [2, 0, 2, 0x40, 0, 0, 0, 0, 0, 0, 0], // constant Number 2
+        [2, 3, 4, 0, 1], // remainder
+        [2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0], // constant Number 0
+        [0, 5, 0, 2, 3], // equal
+      ], 4),
+    ],
+    ["times two", scalarModule(1, 2, [[2, 3, 0, 0, 0]], 1)],
+    ["sum", scalarModule(2, 2, [[2, 3, 0, 0, 1]], 2)],
+    ["ascending numbers", scalarModule(2, 2, [[2, 3, 1, 0, 1]], 2)],
+  ]);
+  const coveredCallbacks = new Set([
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "some",
+    "every",
+    "filter",
+    "sort",
+    "toSorted",
+    "map",
+    "Array.from",
+    "reduce",
+    "reduceRight",
+  ]);
+  const kernelSources = new Map([
+    ["for of", "array-for-of.ts"],
+    ["forEach", "array-for-each.ts"],
+    ["flatMap", "array-flat-map.ts"],
+  ]);
+  const compileKernel = (file) => {
+    const compiler = new URL("../../base/pattern-compiler/", import.meta.url);
+    const result = spawnSync("deno", [
+      "run",
+      "--frozen",
+      "--allow-read",
+      "--allow-env",
+
+      "./src/cli.ts",
+      "--array-kernel",
+      "./test/fixtures/" + file,
+    ], { cwd: fileURLToPath(compiler), encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const output = result.stdout.trimEnd();
+    assert.equal(JSON.stringify(JSON.parse(output)), output);
+    return output;
+  };
+  const entry = { bigint: "0" };
   const covered = new Set([
     "index",
     "at",
@@ -470,7 +550,20 @@ if (flowCli) {
     if (family === "regexp" && !text) continue;
     for (let { operation, inputs, output } of cases) {
       let destination = family === "regexp" ? "text" : family;
-      if (family === "array" && !covered.has(operation)) continue;
+      if (family === "array" && !covered.has(operation)) {
+        if (!callback) continue;
+        const kernel = kernelSources.get(operation);
+        if (kernel) {
+          inputs = [inputs[0], compileKernel(kernel)];
+          operation = "structured";
+        } else {
+          if (!coveredCallbacks.has(operation)) continue;
+          const [array, name, ...tail] = inputs;
+          assert(callbacks.has(name));
+          inputs = [array, callbacks.get(name), entry, ...tail];
+        }
+        destination = "callback";
+      }
       if (family === "string") {
         if (operation === "sort") {
           destination = "array";
@@ -515,7 +608,7 @@ if (flowCli) {
     }
   }
   assert.deepEqual(counts, {
-    array: 26,
+    array: callback ? 42 : 26,
     map: 6,
     set: 5,
     record: 8,
@@ -645,6 +738,73 @@ if (flowCli) {
       512,
     );
   }
+  if (callback) {
+    const numeric = (number) => {
+      const bits = new DataView(new ArrayBuffer(8));
+      bits.setFloat64(0, number);
+      return { f64: bits.getBigUint64(0).toString(16).padStart(16, "0") };
+    };
+    const samples = [9, 4, 1, 4].map(numeric);
+    const first = callbacks.get("even");
+    const sorted = callbacks.get("ascending numbers");
+    assert.deepEqual(
+      exchangeOperation("callback", "structured", [
+        samples,
+        compileKernel("array-flat-map-conditional.ts"),
+      ]).output,
+      encode([0, 9, 1, 4, 3, 4].map(numeric)),
+    );
+    assert.deepEqual(
+      exchangeOperation("callback", "structured", [
+        samples,
+        compileKernel("array-for-each-index.ts"),
+      ]).output,
+      encode(numeric(18)),
+    );
+    const invalid = JSON.stringify({
+      kind: "flat_map",
+      body: { kind: "literal", values: [{ kind: "arg", index: 3 }] },
+    });
+    reject("callback", "structured", [samples, invalid], "invalid_kernel");
+    const empty = '{"kind":"flat_map","body":{"kind":"literal","values":[]}}';
+    assert.deepEqual(
+      exchangeOperation("callback", "structured", [samples, empty]).output,
+      encode([]),
+    );
+    reject("callback", "structured", [samples, empty + " "], "invalid_kernel");
+
+    assert.deepEqual(
+      exchangeOperation("callback", "sort", [samples, sorted, entry]).output,
+      encode([1, 4, 4, 9].map(numeric)),
+    );
+    const indexAsValue = scalarModule(2, 2, [], 1);
+    assert.deepEqual(
+      exchangeOperation("callback", "map", [samples, indexAsValue, entry])
+        .output,
+      encode([0, 1, 2, 3].map(numeric)),
+    );
+    reject(
+      "callback",
+      "find",
+      [samples, "fixture name", entry],
+      "invalid_callback",
+    );
+    reject(
+      "callback",
+      "find",
+      [samples, first + "00", entry],
+      "invalid_callback",
+    );
+    reject(
+      "callback",
+      "find",
+      [samples, first, { bigint: "1" }],
+      "invalid_callback",
+    );
+    reject("callback", "find", [samples, sorted, entry], "invalid_callback");
+    reject("callback", "find", [[true], first, entry], "invalid_operands");
+    reject("callback", "find", [samples, first, entry], "fuel_exhausted", 700);
+  }
   reject("array", "with", [[], plusZero, true], "range_error");
   reject("array", "filter", [[true], "fixture predicate"], "unknown_operation");
   reject("map", "get", [[], []], "invalid_operands");
@@ -665,5 +825,91 @@ if (flowCli) {
     `Replayed ${
       Object.values(counts).reduce((a, b) => a + b, 0)
     } local operation vectors through native and WebAssembly byte for byte.`,
+  );
+}
+
+if (flowCli) {
+  const repository = fileURLToPath(new URL("../../", import.meta.url));
+  const source = "row-patterns/samples/private-totals";
+  const authored = spawnSync("deno", [
+    "run",
+    "--frozen",
+    "--allow-read",
+    "--allow-env",
+    "base/pattern-compiler/src/cli.ts",
+    "--artifact-view-inputs",
+    source + ".ts",
+    source + ".lock.json",
+    "Private totals",
+  ], { cwd: repository, encoding: "utf8" });
+  assert.equal(authored.status, 0, authored.stderr);
+  const { plan: installed } = JSON.parse(authored.stdout);
+  assert.deepEqual(installed.viewInputs.relations, { scores: "issuer" });
+  const input = {
+    c: { issuer: "ada", value: -Number.MAX_SAFE_INTEGER },
+    b: { issuer: "ada", value: 2 },
+    hidden: { issuer: "ben", value: 91 },
+    a: { issuer: "ada", value: Number.MAX_SAFE_INTEGER },
+  };
+  const oracle = (viewer) =>
+    Object.keys(input).sort()
+      .map((key) => input[key])
+      .filter((row) => row.issuer === viewer)
+      .map((row) => row.value)
+      .reduce((total, value) => total + value, 0);
+  const read = (viewer, snapshots) => ({
+    op: "read",
+    actor: { id: viewer, role: "writer" },
+    snapshot: {
+      scores: Object.fromEntries(
+        Object.entries(snapshots).map(([key, row]) => [
+          JSON.stringify([row.issuer, key]),
+          row,
+        ]),
+      ),
+    },
+  });
+  assert.equal(
+    JSON.parse(exchange(install, JSON.stringify(installed))).ok,
+    true,
+  );
+  for (const viewer of ["ada", "ben", "cy"]) {
+    const turn = read(viewer, input);
+    const result = roundTrip(JSON.stringify({ ...turn, plan: installed }));
+    assert.equal(result.ok, true, JSON.stringify(result));
+
+    assert.equal(result.view.total, oracle(viewer));
+    assert.deepEqual(runPrepared(turn), result);
+  }
+  assert.equal(oracle("ada"), 1, "rounding depends on row-key order");
+  const visibleAtBound = Object.fromEntries(
+    Array.from(
+      { length: 4096 },
+      (_, index) => [`row-${index}`, { issuer: "ada", value: 1 }],
+    ),
+  );
+  const bounded = read("ada", { ...visibleAtBound, hidden: input.hidden });
+  const atBound = roundTrip(JSON.stringify({ ...bounded, plan: installed }));
+  assert.equal(atBound.view.total, 4096);
+  assert.deepEqual(runPrepared(bounded), atBound);
+  const overflow = read("ada", {
+    ...visibleAtBound,
+    extra: { issuer: "ada", value: 1 },
+  });
+  const refused = roundTrip(JSON.stringify({ ...overflow, plan: installed }));
+  assert.equal(refused.error.code, "range_error");
+  assert.deepEqual(runPrepared(overflow), refused);
+  const invalid = structuredClone(installed);
+  invalid.view.total.field = "issuer";
+  assert.equal(
+    JSON.parse(exchange(install, JSON.stringify(invalid))).error.code,
+    "invalid_plan",
+  );
+  assert.equal(
+    roundTrip(JSON.stringify({ ...bounded, plan: invalid })).error.code,
+    "invalid_plan",
+  );
+  console.log(
+    "Authored installed Number reduction matches JavaScript, native and WebAssembly.",
   );
 }

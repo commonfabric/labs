@@ -20,7 +20,7 @@ mkdir -p "$(dirname "$destination")"
 cd "$(dirname "$0")/.."
 cargo build --locked --profile wasm-release --target-dir target --target wasm32-unknown-unknown -p commonfabric-core-wasm
 cargo build --locked --profile wasm-release --target-dir target/search --target wasm32-unknown-unknown -p commonfabric-core-wasm --no-default-features
-cargo build --locked --profile wasm-release --target-dir target/text --target wasm32-unknown-unknown -p commonfabric-core-wasm --no-default-features --features text
+cargo build --locked --profile wasm-release --target-dir target/text --target wasm32-unknown-unknown -p commonfabric-core-wasm --no-default-features --features text,callback
 bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm >&2
 cargo build --locked --release --target-dir target -p commonfabric-row-server
 if [ "$mode" = --package-release ]; then

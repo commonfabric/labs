@@ -1,0 +1,120 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/shared-occurrences",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "9ea5e2139f6963d4cd728cec7860a079a769873e0232398f4c8ac96f67763c7b",
+      "name": "items",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e17f5edb2579445947d1bdb702bd61d73ee5e77c10669e27da74755f599269a8",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "239cae6e84a2a4cb13c3fe7506ae585c2435823424466d17e4a714836ea08dc1",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "c57d73eab4b526d006c378b58280f5e78427e6994a24b3d9420508d220199bbf",
+      "name": "progress",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "5ea6bcd670c7a8b2af3d4fff468548b666cbc822cb613d6aea05d2da891cab57",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "1dafcae8af357dd25aa0d4c7d1792a68bb9e38fae875cd6b02ac09598f712ee5",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "f85cdf75cb1c530585b24b143ef11f89a7c1d589250a8abe09c8ea3043a93f46",
+          "name": "ownerId",
+          "storage": "ownerId",
+          "type": "string"
+        },
+        {
+          "id": "30126b4529be278def50f5c7ccb308721065663065aa2cb835ea616eada1afbf",
+          "name": "seenTitle",
+          "storage": "seenTitle",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0093fe7f6b98fabd49602a438d58d7e69ad41278b3a98d7f149c5e159d6034ae",
+      "path": [
+        "output",
+        "shown"
+      ]
+    },
+    {
+      "id": "0dcc2369b7270f69042f27580df03661735778d2800c491258b9a3224f14b0a2",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "892b0a4506359bd53aa67bd0e75e745633cb8f00a1c3c5544fdc8f62e7b71ee5",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "e71f25227e1a7ea3fb6c7a05896f706bfe8fbf61670cb48bb043555956c0639b",
+      "path": [
+        "verb",
+        "rename"
+      ]
+    },
+    {
+      "id": "97f8396b5338bfcaf2231d5be5791c01a9b2587db6f795cfe181223668ec7725",
+      "path": [
+        "verb",
+        "setDone"
+      ]
+    },
+    {
+      "id": "a747dee46f14c06a69bc63926aa7169acff4b55ecdfc0cea259b3d26c6658c6b",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "f3adbecdd0174be5d4a386cee9a6f0c5179b876e48e9d42dfe90148060c9fdd7",
+      "path": [
+        "write",
+        "rename",
+        "items"
+      ]
+    },
+    {
+      "id": "1a161c4d5f593c425953aea8acb4e5f404be2625b2f3368f90ea96a128a2c474",
+      "path": [
+        "write",
+        "setDone",
+        "progress"
+      ]
+    }
+  ]
+}

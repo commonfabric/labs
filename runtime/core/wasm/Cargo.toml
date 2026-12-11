@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["engine"]
+callback = ["commonfabric-core-abi/callback"]
 text = ["commonfabric-core-abi/text"]
 engine = ["dep:commonfabric-core-engine", "dep:serde_json"]
 

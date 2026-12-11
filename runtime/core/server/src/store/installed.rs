@@ -248,6 +248,9 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
+        if super::child_viewers::enabled(&program) {
+            super::child_viewers::install_owner_index(&tx)?;
+        }
         let prior: Option<String> = tx
             .query_row(
                 "SELECT artifact FROM crr_installed_patterns WHERE name=?",

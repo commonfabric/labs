@@ -152,7 +152,9 @@ function compileElement(template) {
   }
   const mountChildren = children.map(compile);
   const prototypes = new WeakMap();
-  const entries = Object.entries(attrs);
+  const entries = Object.entries(attrs).filter(([name]) =>
+    tag !== "cf-input" || name !== "value"
+  );
   const bound = Object.fromEntries(
     entries.filter(([, value]) => isBinding(value)),
   );
@@ -174,8 +176,10 @@ function compileElement(template) {
     let scope = initial;
     const draftKey = () =>
       host.permitsAction ? read(attrs["data-draft-key"], scope) : scope.formKey;
-    const defaultValue = () =>
-      scope.defaults?.[field] ?? read(attrs.value, scope) ?? "";
+    const defaultValue = () => {
+      const value = scope.defaults?.[field] ?? read(attrs.value, scope) ?? "";
+      return tag === "cf-input" && typeof value !== "string" ? "" : value;
+    };
     let composing = false;
     let previousDefault;
     let previousDraft;
@@ -185,8 +189,15 @@ function compileElement(template) {
     let textPort;
     let pendingValue = "";
     let disposed = false;
-    if (tag === "cf-input") {
-      element.dataset.textInput = "loading";
+    let closedDisclosure;
+    const activateText = () => {
+      closedDisclosure?.removeEventListener("toggle", activateText);
+      if (disposed) return;
+      closedDisclosure = element.closest("details:not([open])");
+      if (closedDisclosure) {
+        closedDisclosure.addEventListener("toggle", activateText);
+        return;
+      }
       textAdapter ??= loadTextAdapter();
       textAdapter.then(async ({ bindTextField }) => {
         if (disposed) return;
@@ -208,6 +219,11 @@ function compileElement(template) {
         console.error(inputUnavailable, error);
         host.reportUnavailable?.(inputUnavailable);
       });
+    };
+    if (tag === "cf-input") {
+      element.dataset.textInput = "loading";
+      // A disclosure is mounted around its field after the field is created.
+      queueMicrotask(activateText);
     } else if (field) {
       element.addEventListener("compositionstart", () => {
         composing = true;
@@ -318,7 +334,10 @@ function compileElement(template) {
             host.saving();
         }
       }
-      if (field && !composing && draftKey() !== undefined) {
+      if (
+        field && !composing &&
+        (draftKey() !== undefined || tag === "cf-input")
+      ) {
         const fallback = defaultValue();
         const draft = host.getDraft(draftKey(), field);
         if (draft !== previousDraft || fallback !== previousDefault) {
@@ -341,6 +360,7 @@ function compileElement(template) {
       update,
       dispose() {
         disposed = true;
+        closedDisclosure?.removeEventListener("toggle", activateText);
         textPort?.dispose();
         releaseForm?.();
         for (const child of childMounts) child.dispose();

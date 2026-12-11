@@ -1,3 +1,4 @@
+import { compileArrayKernel } from "./array-kernel.ts";
 import { viewInputs } from "./view-inputs.ts";
 import { compilePattern, type CompileResult } from "./compile.ts";
 import {
@@ -31,7 +32,11 @@ function checked(result: CompileResult): Extract<CompileResult, { ok: true }> {
 
 const artifact = source === "--artifact" || source === "--artifact-view-inputs";
 
-if (source === "--view-inputs" && option && !extra.length) {
+if (source === "--array-kernel" && option && value === undefined) {
+  console.log(
+    JSON.stringify(compileArrayKernel(await Deno.readTextFile(option))),
+  );
+} else if (source === "--view-inputs" && option && !extra.length) {
   const fieldLock = value ? await readLock(value) : undefined;
   const { plan } = checked(compilePattern(option, fieldLock));
   emit({ ...plan, viewInputs: viewInputs(plan) });

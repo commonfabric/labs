@@ -103,7 +103,7 @@ jobs:
           cargo test --locked --package commonfabric-core-store --target wasm32-unknown-unknown --lib
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
-          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text
+          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 
@@ -140,6 +140,7 @@ jobs:
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
+          python3 -B server/tests/private_totals.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_edit.py target/debug/commonfabric-row-server
@@ -168,6 +169,7 @@ jobs:
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_title.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
@@ -176,6 +178,7 @@ jobs:
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &

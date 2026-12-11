@@ -6,12 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::static_asset::Asset;
 use axum::body::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 type Error = Box<dyn std::error::Error>;
-pub(crate) type Assets = BTreeMap<String, (&'static str, Bytes)>;
+type Files = BTreeMap<String, (&'static str, Bytes)>;
+pub(crate) type Assets = BTreeMap<String, Asset>;
 
 const MANIFEST: &str = "release.json";
 const BINARY: &str = "commonfabric-row-server";
@@ -21,7 +23,7 @@ const TRACKER: &str = "implementation.html";
 const SHELL: &str = "index.html";
 const WASM: &str = "core.wasm";
 const LAZY_WASM: &[(&str, &str)] = &[("search", "search.wasm"), ("text", "text.wasm")];
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 const CLIENT_FILES: &[(&str, &str)] = &[
     ("app.js", "text/javascript"),
@@ -82,17 +84,17 @@ impl Inputs {
         if manifest.format != FORMAT || manifest.version != env!("CARGO_PKG_VERSION") {
             return Err("Incompatible compiled host release version".into());
         }
-        let expected = CLIENT_FILES
+        let compressed = CLIENT_FILES
             .iter()
             .map(|(file, _)| *file)
             .chain(GENERATED.iter().map(|(file, _)| *file))
-            .chain([BINARY, CATALOG, CHECKLIST, SHELL, WASM])
+            .chain([WASM])
             .chain(LAZY_WASM.iter().map(|(_, file)| *file));
-        if manifest.files.len() != expected.clone().count()
-            || !expected
-                .into_iter()
-                .all(|file| manifest.files.contains_key(file))
-        {
+        let expected = compressed
+            .flat_map(|file| [file.to_owned(), format!("{file}.gz")])
+            .chain([BINARY, CATALOG, CHECKLIST, SHELL].map(str::to_owned))
+            .collect::<std::collections::BTreeSet<_>>();
+        if !manifest.files.keys().eq(expected.iter()) {
             return Err("Unexpected compiled host release inventory".into());
         }
         let executable = env::current_exe()?.canonicalize()?;
@@ -173,7 +175,7 @@ impl Inputs {
             .join(TRACKER))
     }
 
-    fn payload(&self, packaging: bool) -> Result<Assets, Error> {
+    fn payload(&self, packaging: bool) -> Result<Files, Error> {
         let mut files = BTreeMap::new();
         for (file, mime) in CLIENT_FILES {
             files.insert(
@@ -220,13 +222,22 @@ impl Inputs {
     pub(crate) fn assets(&self, render: impl FnOnce(&str) -> String) -> Result<Assets, Error> {
         let mut files = self.payload(false)?;
         let (mime, shell) = files.remove(SHELL).ok_or("Missing browser shell")?;
-        let mut assets: Assets = files
-            .into_iter()
-            .map(|(file, asset)| (format!("/{file}"), asset))
-            .collect();
+        let mut assets = Assets::new();
+        for (file, (mime, body)) in files {
+            let gzip = if self.0.is_some() {
+                Some(self.read_file(&format!("{file}.gz"), PathBuf::new)?.into())
+            } else {
+                None
+            };
+            assets.insert(format!("/{file}"), Asset { mime, body, gzip });
+        }
         assets.insert(
             "/".into(),
-            (mime, render(std::str::from_utf8(&shell)?).into()),
+            Asset {
+                mime,
+                body: render(std::str::from_utf8(&shell)?).into(),
+                gzip: None,
+            },
         );
         Ok(assets)
     }
@@ -263,7 +274,20 @@ impl Inputs {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::write(path, bytes)?;
+            fs::write(&path, bytes)?;
+            if file != SHELL && payload.contains_key(file) {
+                // Match the compressor and flags used by the Wasm size gate.
+                let encoded = std::process::Command::new("gzip")
+                    .args(["-n", "-9", "-c", "--"])
+                    .arg(&path)
+                    .output()?;
+                if !encoded.status.success() {
+                    return Err(format!("Cannot gzip compiled host file {file}").into());
+                }
+                let name = format!("{file}.gz");
+                fs::write(destination.join(&name), &encoded.stdout)?;
+                manifest.files.insert(name, checksum(&encoded.stdout));
+            }
             manifest.files.insert(file.into(), checksum(bytes));
         }
         fs::write(destination.join(TRACKER), tracker)?;

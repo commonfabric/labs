@@ -572,7 +572,7 @@ function rewriteExpression(
     const table = expression.rows.table;
     if (
       expression.$ === "map" ||
-      ["groupCount", "sum", "max"].includes(String(expression.$))
+      ["groupCount", "sum", "max", "numberSum"].includes(String(expression.$))
     ) {
       record.rows = rewriteExpression(
         expression.rows,

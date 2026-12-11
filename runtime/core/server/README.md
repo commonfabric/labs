@@ -75,6 +75,10 @@ CF_ROW_RELEASE="$release" "$release/commonfabric-row-server" /srv/compiled/state
 The package command prints a SHA-256 release ID derived from `release.json`. The
 manifest records the release format and hashes. Startup verifies the pinned
 executable, catalog and browser assets before opening a listener or database.
+The package command uses gzip to create compressed representations of each
+JavaScript, CSS, and Wasm file. The manifest pins both representations. The host
+negotiates the encoding of these static responses and sends
+`Vary: Accept-Encoding`. Startup consumes only the verified package files.
 Transfer the manifest through the same trusted channel as the executable and
 keep immutable release files writable only by the deployment operator. A
 standalone `CF_ROW_CATALOG` override remains available in developer mode. Select
@@ -117,6 +121,59 @@ python3 -B runtime/core/server/tests/observer_session.py
 
 The [browser test](../../row-client/README.md) drives all four workloads from
 three independent browser sessions.
+
+## Main database WAL
+
+The writer uses SQLite WAL with `synchronous=FULL`, `fullfsync=ON`, and
+`checkpoint_fullfsync=ON`. Its automatic checkpoint and close checkpoint are
+disabled. A shared directory task probes active databases every 250 ms plus the
+time spent on a previous pass. It runs a passive checkpoint on a separate
+short-lived connection when the allocated WAL file reaches 4 MiB. It also runs a
+passive checkpoint after a space parks, even below 4 MiB. The same task retries
+an incomplete pass on a parked space until the reader releases its snapshot.
+
+The writer asks SQLite to retain up to 2 MiB of the WAL allocation when reusing
+it. The trigger and retained allocation settings are distinct from the peak file
+size. An in-flight writer or a reader that pins frames can keep the file above
+either setting.
+
+The maintenance task briefly closes admission to cold snapshot loads while it
+gives SQLite a chance to reuse a backfilled WAL. It retries passive backfill
+within a 24 ms window. The window excludes the time for the current snapshot to
+finish and can end after its final SQLite call returns. Ordinary writer
+admission and warm reads proceed independently. Per-space cold snapshot
+admission remains serialized, and its reads share the existing four-worker
+limit. External SQLite readers can retain a WAL beyond the tested size.
+
+Run the local 100,000-commit qualification with two SQLite reader connections
+that continuously offer bounded snapshot requests. The workload offers bursts of
+512 single-event commits with a 400 ms gap between bursts.
+
+On an Apple M5 Max with APFS, this workload completed in 685.25 s. The highest
+allocated WAL size sampled after a commit was 16,772,552 bytes, under the
+fixture's 64 MiB bound. The final passive checkpoint backfilled all 1,224
+frames. The database retained 100,000 event receipts and batch records. The
+writer commit hook counted 24 additional transactions for ingress reservations.
+
+The two connections completed 385,338 requests. The longest held snapshot was
+111.65 ms. The maximum wait to acquire the cold-read gate was 568.70 ms, and the
+longest request including that wait was 571.81 ms. Time in the writer's event
+submission was 4.28 ms at p50, 11.89 ms at p95, and 558.80 ms at maximum. These
+timings include database execution and host scheduling. The checkpoint and
+writer share storage I/O, and reader waits can outlast the maintenance attempt
+window. The fixture measures native requests without HTTP transport.
+
+In a local negative control, overlapping raw SQLite readers kept a snapshot open
+throughout a saturated sequence of commits. The WAL reached 316,362,472 bytes by
+commit 10,000. A saturated writer also exceeded 64 MiB with the host reader gate
+enabled. A saturated writer or external readers can delay reuse even while the
+checkpoint connection backfills.
+
+```sh
+cd runtime/core
+cargo test --locked -p commonfabric-row-server \
+  bounds_main_wal_across_one_hundred_thousand_durable_commits -- --ignored --nocapture
+```
 
 ## Rehearse a Checklist branch
 
@@ -285,6 +342,12 @@ transaction replaces the typed table, rebuilds its inspection projection and
 window indexes, and publishes the cutover together. Reopening validates the
 typed descriptor against the active cutover. Receipt retries continue to return
 their original outcome.
+
+An operator-installed pattern can gain its first typed relation through a
+checked upgrade with a new issuer append verb. The new relation starts empty.
+The cutover records the format fence and keeps existing JSON relations in their
+original storage, including public relations installed before primitive columns
+were available.
 
 The [Typed Board sample](../../../row-patterns/samples/typed-board.ts) and
 [storage acceptance](tests/typed_installation.py) exercise signed integers,

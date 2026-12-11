@@ -70,6 +70,7 @@ pub(super) enum Aggregate {
     GroupCount,
     Max,
     Sum,
+    NumberSum,
 }
 
 pub(super) struct Query {
@@ -330,10 +331,10 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
             verify_keys(object, &["$", "rows"])?;
             Expr::Count(member("rows")?)
         }
-        "groupCount" | "max" | "sum" => {
+        "groupCount" | "max" | "sum" | "numberSum" => {
             verify_keys(object, &["$", "rows", "field"])?;
-            let source = member("rows")?;
-            let Expr::Rows { table: name, query } = source.as_ref() else {
+            let mut source = member("rows")?;
+            let Expr::Rows { table: name, query } = source.as_mut() else {
                 return Err(invalid("Aggregate requires a rows expression"));
             };
             let name_field = string(object, "field")?;
@@ -350,6 +351,12 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
                 }
                 "sum" if matches!(table.fields.get(name_field), Some(FieldType::Integer)) => {
                     Aggregate::Sum
+                }
+                "numberSum" if matches!(table.fields.get(name_field), Some(FieldType::Integer)) => {
+                    query.limit = query
+                        .limit
+                        .min(commonfabric_core_oplib::collections::MAX_ELEMENTS + 1);
+                    Aggregate::NumberSum
                 }
                 _ => return Err(invalid("Unknown or incompatible aggregate field")),
             };
@@ -571,6 +578,24 @@ fn integer_result(value: Option<i64>) -> Result<Value> {
 }
 
 fn aggregate(kind: &Aggregate, values: &[&Value]) -> Result<Value> {
+    if matches!(kind, Aggregate::NumberSum) {
+        use commonfabric_core_reference::row_scalars::{FoldError, sum_numbers};
+        if values.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
+            return Err(failure("range_error", "Number fold exceeds its row bound"));
+        }
+        let input = values
+            .iter()
+            .map(|value| integer(value).map(|value| value as f64))
+            .collect::<Result<Vec<_>>>()?;
+        let mut fuel = commonfabric_core_oplib::Fuel::new(131_072);
+        let total = sum_numbers(input, &mut fuel).map_err(|error| match error {
+            FoldError::Fuel => failure("fuel_exhausted", "Number fold exceeds its fuel bound"),
+            FoldError::Size => failure("range_error", "Number fold exceeds its row bound"),
+            FoldError::Step => failure("invalid_value", "Invalid Number fold step"),
+        })?;
+        return Ok(json!(total));
+    }
+
     if matches!(kind, Aggregate::GroupCount) {
         let mut counts = BTreeMap::new();
         for value in values {

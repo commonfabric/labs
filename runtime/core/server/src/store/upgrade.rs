@@ -769,6 +769,13 @@ impl Artifact {
         if let Some(display) = &self.display {
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
+            if super::child_viewers::enabled(&program)
+                && (program.private_space
+                    || program.predict
+                    || program.compiled.direct_nearest().is_some())
+            {
+                return Err(refused("Viewer-owned children require a shared local view"));
+            }
         }
         program.source = self.source.as_deref().map(Into::into);
         program.display = self.display.clone().unwrap_or_default().into();

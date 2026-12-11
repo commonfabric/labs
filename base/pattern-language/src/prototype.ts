@@ -204,7 +204,7 @@ export declare function childPattern<Row, State extends object, Verbs, Element>(
   verb: string | ((state: never) => Verb<never>),
   ownerArgument: string,
   render: (item: Row, verbs: Verbs) => Element,
-  state: { relation: string; defaults: State },
+  state: { relation: string; defaults: State; perUser?: true },
 ): (input: { item: Omit<Row, keyof State>; key?: string }) => Element;
 
 /** Schedules the opt-in local fixture connector at the handler's locked site. */

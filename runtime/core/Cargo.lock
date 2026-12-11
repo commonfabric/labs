@@ -144,8 +144,11 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "commonfabric-core-abi"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-ir",
  "commonfabric-core-kernel",
  "commonfabric-core-oplib",
+ "commonfabric-core-reference",
+ "commonfabric-core-verify",
  "serde",
  "serde_json",
 ]

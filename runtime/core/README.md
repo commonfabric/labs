@@ -16,7 +16,7 @@ cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
-cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text
+cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
 node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 ```
@@ -186,9 +186,33 @@ lazily. NFC, NFD, NFKC and NFKD use pinned Unicode 17 data and preserve lone
 UTF-16 surrogates. The text module also provides the bounded regexp subset. A
 Topics query does not load this module.
 
-The local gzip build measured 247,253 bytes for the default module, 106,360 for
-search, and 130,454 for text, totaling 484,067 bytes. In the normalization-only
-comparison, a combined lazy module measured 167,298 bytes versus 106,360 for a
-search-only request with separate modules. The default module remains subject to
-the existing 250,000-byte guard. These measurements exclude JavaScript and
+The same lazy module accepts verified scalar callbacks for dense local arrays.
+Callback operation frames carry the tagged array, lowercase-hex canonical CRSF
+module and tagged integer entry index. Reductions may also carry an initial
+accumulator. Every callback uses the pure interpreter and shares one call
+budget. Callbacks accept scalar elements, with an optional numeric index for
+maps, filters, finds and reductions, and run entirely on the detached input.
+
+To compile a detached numeric array function, run
+`deno run --frozen --allow-read --allow-env base/pattern-compiler/src/cli.ts --array-kernel path/to/function.ts`
+from the repository root. Invoke operation `structured` in the `callback` family
+with the numeric array and compiler output as a UTF-16 value. The compiler
+lowers a local numeric accumulator updated by `for … of` or `forEach`, and
+`flatMap` with numeric array literals and conditional branches. The runtime
+checks every scalar edge with the function verifier before execution, and all
+iterations share one fuel budget. These kernels run on detached arrays.
+Installed row plans also admit the direct Number addition reducer over a
+declared Integer field in row-key order. The source is
+`rows.toSorted(compareRowKeys).map(row => row.value).reduce((total, value) => total + value, 0)`.
+It folds only rows already admitted by the relation read policy. The shared
+numeric interpreter spends one fuel budget over at most 4,096 visible rows. The
+ordinary store still constructs the query image and orders matching rows.
+General authored loops and flatMap are detached-only.
+
+The local gzip build measured 248,308 bytes for the default module, 106,809 for
+search, and 176,871 for text with callbacks and structured kernels, totaling
+531,988 bytes. In the split comparison before the search projection accounting
+change, separate text and callback assets measured 130,454 and 84,773 bytes,
+respectively, yielding 568,840 bytes in total. The default module remains
+subject to the 250,000-byte guard. These measurements exclude JavaScript and
 headers.

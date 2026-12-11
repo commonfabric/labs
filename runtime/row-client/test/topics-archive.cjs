@@ -224,7 +224,9 @@ async function run(origin) {
 
     const rename = page.getByText("Rename", { exact: true });
     await rename.click();
-    const title = page.getByRole("textbox", { name: "Topic title" });
+    const title = page.getByRole("textbox", { name: "Topic title" }).locator(
+      "input",
+    );
     assert.equal(await title.inputValue(), "Local cedar");
     await title.fill("Unsaved title");
     await page.getByRole("button", { name: "Cancel", exact: true }).click();

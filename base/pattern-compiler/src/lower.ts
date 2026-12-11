@@ -943,6 +943,68 @@ export class Lowering {
     };
   }
 
+  #numberFold(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "reduce") || node.arguments.length !== 2 ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) return undefined;
+    const map = node.expression.expression;
+    if (
+      !ts.isCallExpression(map) || !this.#libraryMethod(map, "map") ||
+      map.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(map.expression)
+    ) return undefined;
+    const sorted = map.expression.expression;
+    if (
+      !ts.isCallExpression(sorted) ||
+      !this.#libraryMethod(sorted, "toSorted") ||
+      sorted.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(sorted.expression)
+    ) return undefined;
+    const rows = this.#rows(sorted.expression.expression, bindings);
+    if (!rows) return undefined;
+    const order = sorted.arguments[0];
+    if (
+      !ts.isIdentifier(order) ||
+      !this.#intrinsic(order, "compareRowKeys", prototype)
+    ) return refuse(order, "Order numeric fold rows with compareRowKeys");
+    const project = callback(map.arguments[0]);
+    const [row] = project.parameters;
+    if (
+      project.parameters.length !== 1 || !ts.isIdentifier(row.name) ||
+      !ts.isPropertyAccessExpression(project.body) ||
+      !ts.isIdentifier(project.body.expression) ||
+      this.#symbol(project.body.expression) !== this.#symbol(row.name) ||
+      this.#tables[rows.table].fields[project.body.name.text] !== "integer"
+    ) return refuse(project, "Project one declared Integer field");
+    const field = project.body.name.text;
+    const fold = callback(node.arguments[0]);
+    const [total, value] = fold.parameters;
+    const zero = node.arguments[1];
+    if (
+      fold.parameters.length !== 2 || !ts.isIdentifier(total.name) ||
+      !ts.isIdentifier(value.name) || !ts.isBinaryExpression(fold.body) ||
+      fold.body.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
+      !ts.isIdentifier(fold.body.left) || !ts.isIdentifier(fold.body.right) ||
+      this.#symbol(fold.body.left) !== this.#symbol(total.name) ||
+      this.#symbol(fold.body.right) !== this.#symbol(value.name) ||
+      !ts.isNumericLiteral(zero) || Number(zero.text) !== 0
+    ) {
+      return refuse(
+        fold,
+        "Reduce numeric rows with (total, value) => total + value and zero",
+      );
+    }
+    return {
+      $: "numberSum",
+      rows: this.#readAt(
+        { ...rows, sort: [{ field: "$key" }], project: [field] },
+        sorted,
+      ),
+      field,
+    };
+  }
+
   #max(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
     if (
       !this.#libraryMethod(node, "reduce") ||
@@ -1390,6 +1452,8 @@ export class Lowering {
     if (!event && ts.isCallExpression(node)) {
       const nearest = this.#nearest(node, bindings);
       if (nearest) return nearest;
+      const fold = this.#numberFold(node, bindings);
+      if (fold) return fold;
     }
     if (allowRows) {
       const rows = this.#rows(node, bindings);

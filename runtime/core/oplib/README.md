@@ -125,6 +125,10 @@ anchors, word boundaries, and nonempty repetition. It refuses unsupported flags
 and escapes, properties, lookaround, backreferences, and repeated nullable or
 capturing terms. Input length and pattern length bound a shared decision table,
 fuel bounds search and capture replay, and output bounds expansion. The
-remaining array cases need verified callback and loop execution. Typed IR
-integration for structured operands, reference identity for complex keys,
-general JSON reads, and browser authoring integration also remain open.
+canonical operation ABI also runs 13 dense array cases through verified scalar
+callbacks. The detached array-kernel compiler lowers the three additional
+numeric-array fixtures for `for ... of`, `forEach` accumulator updates, and
+`flatMap`. All 787 checked-in JavaScript vector results are covered under the
+recorded counting convention. General structured typed IR, reference identity
+for complex keys, JSON reads beyond the subset, and installed row-plan
+integration remain open.

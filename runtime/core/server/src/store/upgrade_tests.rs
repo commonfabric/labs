@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     Event,
     sequencer::Admission,
-    store::{batch_tests::TempDirectory, open_space},
+    store::{batch_tests::TempDirectory, locked_primitive, open_space, row_storage},
 };
 
 const NAME: &str = "upgrade-fixture";
@@ -547,4 +547,178 @@ fn presentation_upgrade_preserves_the_executable_digest_and_populated_store() {
     assert!(active.source.unwrap().contains("with template"));
     let (_, rows, _) = state(&reopened);
     assert_eq!(rows.matches("oldFlag").count(), 4);
+}
+
+#[test]
+fn first_primitive_upgrade_keeps_the_prior_json_relation_and_installs_the_schema_fence() {
+    for prior_read in ["issuer", "all"] {
+        let directory = TempDirectory::new();
+        let path = directory.0.join("first-typed.sqlite");
+        let mut store = Store::open(&path, BTreeMap::new()).unwrap();
+        let mut initial = artifact(true);
+        initial.plan["tables"]["entries"]["read"] = json!(prior_read);
+        initial.field_lock["relations"][0]["read"] = json!(prior_read);
+        initial.plan["view"] = json!({"count":{"$":"count","rows":{"$":"rows","table":"entries"}}});
+        initial.source = Some("original source".into());
+        initial.display = Some(json!({"title":"First typed relation"}));
+        if prior_read == "issuer" {
+            store.install_pattern(NAME, initial.clone()).unwrap();
+        } else {
+            // Recreate an operator installation made before primitive layouts were assigned.
+            let program = initial.verified_program(false, false).unwrap();
+            let tx = store.db.transaction().unwrap();
+            open_space(&tx, NAME, "", &program).unwrap();
+            tx.execute(
+                "INSERT INTO crr_installed_patterns VALUES(?,?,?)",
+                params![
+                    NAME,
+                    program.digest,
+                    serde_json::to_string(&initial).unwrap()
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            drop(store);
+            store = Store::open(&path, BTreeMap::new()).unwrap();
+        }
+        assert!(
+            locked_primitive::layouts(&store.db, NAME)
+                .unwrap()
+                .is_empty()
+        );
+        let (writer, token) = store
+            .register_session(crate::session_role::Role::Writer)
+            .unwrap();
+        let (observer, _) = store
+            .register_session(crate::session_role::Role::Reader)
+            .unwrap();
+        let add = |action: &str, args| Event {
+            id: Uuid::new_v4(),
+            workload: NAME.into(),
+            action: action.into(),
+            args,
+            instance: None,
+        };
+        assert_eq!(
+            submit_event(
+                &mut store,
+                &token,
+                add("append", json!({"title":"Original"}))
+            )
+            .unwrap()
+            .status,
+            200
+        );
+
+        let mut next = initial;
+        next.source = Some("successor source".into());
+        next.field_lock["revision"] = json!(2);
+        next.plan["tables"]["labels"] = json!({
+            "fields":{"issuer":"string","name":"string","priority":"integer","flagged":"boolean"},
+            "read":"all","write":"issuer"
+        });
+        next.plan["events"]["label"] = json!([{
+            "op":"put","table":"labels","key":{"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]},
+            "fields":{"name":{"$":"arg","name":"name"},"priority":7,"flagged":true}
+        }]);
+        next.field_lock["relations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":identity(10),"name":"labels","read":"all","write":"issuer","fields":[
+                    {"id":identity(11),"name":"issuer","storage":"issuer","type":"string"},
+                    {"id":identity(12),"name":"name","storage":"name","type":"string"},
+                    {"id":identity(13),"name":"priority","storage":"priority","type":"integer"},
+                    {"id":identity(14),"name":"flagged","storage":"flagged","type":"boolean"}
+                ]
+            }));
+
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER abort_first_typed_upgrade BEFORE INSERT ON crr_plan_cutovers
+              BEGIN SELECT RAISE(ABORT,'cutover rollback fixture'); END;",
+            )
+            .unwrap();
+        assert!(
+            store
+                .upgrade_workload(NAME, next.clone(), Map::new())
+                .is_err()
+        );
+        assert!(
+            locked_primitive::layouts(&store.db, NAME)
+                .unwrap()
+                .is_empty()
+        );
+        let schema_version = |db: &Connection| {
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap()
+        };
+        assert!(schema_version(&store.db) < row_storage::TYPED_SCHEMA_VERSION);
+        store
+            .db
+            .execute_batch("DROP TRIGGER abort_first_typed_upgrade")
+            .unwrap();
+        assert_eq!(
+            store.upgrade_workload(NAME, next, Map::new()).unwrap()["addedEvents"],
+            json!(["label"])
+        );
+        assert_eq!(schema_version(&store.db), row_storage::TYPED_SCHEMA_VERSION);
+        assert!(
+            locked_primitive::lookup(&store.db, NAME, "entries")
+                .unwrap()
+                .is_none()
+        );
+        let table = locked_primitive::lookup(&store.db, NAME, "labels")
+            .unwrap()
+            .unwrap()
+            .table(NAME);
+        let event = add("label", json!({"name":"β"}));
+        let event_id = event.id;
+        let receipt = submit_event(&mut store, &token, event).unwrap().reply;
+        assert_eq!(receipt["ok"], true);
+        drop(store);
+
+        let mut reopened = Store::open(&path, BTreeMap::new()).unwrap();
+        let mut replay = add("label", json!({"name":"β"}));
+        replay.id = event_id;
+        assert_eq!(
+            submit_event(&mut reopened, &token, replay).unwrap().reply,
+            receipt
+        );
+        assert_eq!(
+            reopened.read(NAME, &writer.id, None).unwrap().reply["view"]["count"],
+            1
+        );
+        assert_eq!(
+            reopened.read(NAME, &observer.id, None).unwrap().reply["view"]["count"],
+            if prior_read == "issuer" { 0 } else { 1 }
+        );
+        let (legacy, typed): (u64, u64) =
+            reopened
+                .db
+                .query_row(
+                    &format!(
+                "SELECT (SELECT count(*) FROM rows WHERE workload=? AND relation='entries'),
+                   (SELECT count(*) FROM {table} WHERE typeof(f_{})='blob' AND f_{}=7 AND f_{}=1)",
+                identity(12), identity(13), identity(14)
+            ),
+                    [NAME],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+        assert_eq!((legacy, typed), (1, 1));
+        reopened
+            .db
+            .execute(
+                "DELETE FROM crr_primitive_layout WHERE workload=? AND relation='labels'",
+                [NAME],
+            )
+            .unwrap();
+        drop(reopened);
+        assert!(matches!(
+            Store::open(&path, BTreeMap::new()),
+            Err(error) if error.message == "A primitive layout change requires a checked migration"
+        ));
+    }
 }

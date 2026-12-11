@@ -61,7 +61,9 @@ mod browser {
         let execute = commonfabric_core_abi::run_operation;
         #[cfg(all(not(feature = "engine"), feature = "text"))]
         let execute = commonfabric_core_abi::run_text;
-        #[cfg(not(any(feature = "engine", feature = "text")))]
+        #[cfg(all(not(any(feature = "engine", feature = "text")), feature = "callback"))]
+        let execute = commonfabric_core_abi::run_callback;
+        #[cfg(not(any(feature = "engine", feature = "text", feature = "callback")))]
         let execute = commonfabric_core_abi::run_search;
         exchange(address, len, execute)
     }

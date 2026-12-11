@@ -4,6 +4,7 @@ let engine;
 const operationAssets = new Map([
   ["search", "./search.wasm"],
   ["text", "./text.wasm"],
+  ["callback", "./text.wasm"],
 ]);
 const operationModules = new Map();
 
@@ -11,17 +12,17 @@ async function runOperation(request) {
   const { family } = request;
   const asset = operationAssets.get(family);
   if (!asset) throw new Error("Unknown operation family");
-  let pending = operationModules.get(family);
+  let pending = operationModules.get(asset);
   if (!pending) {
     pending = loadCore(asset);
-    operationModules.set(family, pending);
+    operationModules.set(asset, pending);
   }
   try {
     const core = await pending;
     return invoke(core, core.run_operation, JSON.stringify(request));
   } catch (error) {
-    if (operationModules.get(family) === pending) {
-      operationModules.delete(family);
+    if (operationModules.get(asset) === pending) {
+      operationModules.delete(asset);
     }
     throw error;
   }
@@ -91,7 +92,7 @@ async function checkSearchTerms(id, query) {
           (_, index) => query.charCodeAt(index),
         ),
       }],
-      fuel: 32768,
+      fuel: 262144,
     };
     const result = await runOperation(input);
     if (result.ok && result.output?.kind === "array") {

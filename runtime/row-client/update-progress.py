@@ -26,7 +26,7 @@ P The results script and performance records cover a subset of the target table.
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
-P The operation library covers 771 of 787 vectors, including Unicode normalization and the bounded regular-expression dialect.
+P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. Other callback forms still require the detached evaluator.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
@@ -38,7 +38,7 @@ D CI builds both engines and compares their serialized results on the ABI corpus
 P Ballots, reactions and newly installed public relations with locked integer, Boolean or string fields use typed SQLite columns. Existing JSON and protected relations keep their storage.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
-P Column chunks share old roots; bounded reads can load images off the writer thread.
+P Bounded reads load images off the writer thread. A paced 100,000-commit test retained at most 16.8 MB of WAL. Saturated writers can exceed 64 MiB.
 D A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.
 P Named spaces park and wake. Bounded cold reads cover selected workloads.
 P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
@@ -71,7 +71,7 @@ P Kept rows have stable keys and grouped reads; the complete collection contract
 P A child reads its default without allocating a row. Saved state follows the owner through reorder, filter and restart, and is removed on owner deletion.
 P The operator can link a child from a separately compiled, installed provider by digest and field IDs. General input bindings remain open.
 D An item keeps its bound action across reordering and refuses another actor.
-P Shared rows and child occurrence keys work for selected collections.
+P Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
 P The child verb can write to an authorized row; general writes through references remain open.
 P FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.
@@ -99,9 +99,9 @@ P Four workloads compile from source; full census and target qualification remai
     "m8": """
 D Chromium exercises the four workloads, independent users and browser recovery.
 D The template renderer mounts keyed controls and updates them from authorized views.
-P Lunch Poll uses the registered cf-button for colored votes and Checklist uses cf-input. Other component bindings remain open.
+P Lunch Poll uses cf-button for votes. Checklist and Topics Rename use cf-input. The Topics field loads when its editor opens.
 P Lunch predicts eligible gestures and reconciles with the host; general offline replay remains open.
-P Compiled first screens are measured on selected patterns.
+P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 O General trusted gesture evidence and guest-frame policy remain open.
 P Cold payloads and selected interactions have measurements through the browser.
 P The address grammar is shared with the shell. Full UI package dependency removal remains open.

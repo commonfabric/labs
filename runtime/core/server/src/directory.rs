@@ -3,13 +3,18 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use crate::{
-    Failure, Program, Result, Store, ViewQuery, authenticated, session_role::Session,
-    store::ImageCandidate, with_open_store,
+    Failure, Program, Result, Store, ViewQuery, authenticated,
+    session_role::Session,
+    store::{ImageCandidate, wal},
+    with_open_store,
 };
 use serde::Deserialize;
 
@@ -91,7 +96,9 @@ pub(crate) struct Space {
     public_changes: tokio::sync::broadcast::Sender<()>,
     changes: Mutex<BTreeMap<String, tokio::sync::broadcast::Sender<()>>>,
     slot: Mutex<Slot>,
+    writer_open: AtomicBool,
     image_demand: Arc<tokio::sync::Mutex<()>>,
+    wal_readers: tokio::sync::RwLock<()>,
 }
 
 impl Space {
@@ -115,7 +122,9 @@ impl Space {
             rules: Arc::new([]),
             public_changes: tokio::sync::broadcast::channel(64).0,
             changes: Mutex::new(BTreeMap::new()),
+            writer_open: AtomicBool::new(false),
             image_demand: Arc::new(tokio::sync::Mutex::new(())),
+            wal_readers: tokio::sync::RwLock::new(()),
             slot: Mutex::new(Slot {
                 open: None,
                 touched: Instant::now(),
@@ -163,10 +172,16 @@ impl Space {
             store.configure_effects(self.effect_fixture.clone());
             store.configure_rules(self.rules.clone());
             slot.open = Some(store);
+            self.writer_open.store(true, Ordering::Release);
         }
         let result = with_open_store(slot.open.as_mut().expect("opened the space"), run);
         slot.touched = Instant::now();
         result
+    }
+
+    pub(crate) fn with_wal_snapshot<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _snapshot = self.wal_readers.blocking_read();
+        read()
     }
 
     /// Warm reads use one task. On a cold established partition, release the
@@ -216,7 +231,9 @@ impl Space {
                 let actor = authenticated(store, token.as_deref())?;
                 store.demand_view_image(&query.workload, &actor, query.instance)
             })?;
-            let candidate = demand.and_then(|demand| demand.load(&space.path).ok().flatten());
+            let candidate = demand.and_then(|demand| {
+                space.with_wal_snapshot(|| demand.load(&space.path).ok().flatten())
+            });
             drop(permit);
             space.with(|store| {
                 let actor = authenticated(store, token.as_deref())?;
@@ -232,7 +249,7 @@ impl Space {
         Ok(slot.open.as_ref().map(Store::view_cache_metrics))
     }
 
-    fn park_if_idle(&self, idle: Option<Duration>) -> Result<()> {
+    fn park_if_idle(&self, idle: Option<Duration>) -> bool {
         if let Ok(_image) = self.image_demand.try_lock()
             && let Ok(mut slot) = self.slot.try_lock()
             && let Some(store) = slot.open.as_ref()
@@ -241,8 +258,37 @@ impl Space {
             if idle.is_some_and(|limit| slot.touched.elapsed() >= limit)
                 && !store.has_shared_view_consumers()
             {
-                store.checkpoint()?;
                 slot.open.take();
+                self.writer_open.store(false, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn maintain(
+        &self,
+        park: bool,
+        idle: Option<Duration>,
+        parked_checkpoint: &mut bool,
+    ) -> Result<()> {
+        if park && self.park_if_idle(idle) {
+            *parked_checkpoint = true;
+        }
+        if !*parked_checkpoint && !self.writer_open.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let path = self.path.canonicalize().map_err(Failure::internal)?;
+        if *parked_checkpoint || wal::above_threshold(&path)? {
+            // No writer slot or read-image lock is held while this handle runs.
+            // A queued checkpoint stops admitting new cold snapshots while the
+            // current one finishes. The sequencer never takes this gate.
+            let _readers = self.wal_readers.blocking_write();
+            if *parked_checkpoint {
+                // A reader can pin an otherwise parked file, so retry its partial pass.
+                *parked_checkpoint = !wal::passive(&path)?.complete();
+            } else {
+                wal::backfill_for_reuse(&path)?;
             }
         }
         Ok(())
@@ -250,24 +296,35 @@ impl Space {
 }
 
 pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Option<Duration>) {
+    let spaces = Arc::new(spaces);
+    let mut parked_checkpoints = vec![false; spaces.len()];
+    let idle_period = idle
+        .unwrap_or(Duration::from_secs(5))
+        .min(Duration::from_secs(5));
+    let mut last_park = Instant::now();
     loop {
-        tokio::time::sleep(
-            idle.unwrap_or(Duration::from_secs(5))
-                .min(Duration::from_secs(5)),
-        )
-        .await;
-        let spaces = spaces.clone();
+        tokio::time::sleep(wal::CHECK_INTERVAL).await;
+        let park = last_park.elapsed() >= idle_period;
+        if park {
+            last_park = Instant::now();
+        }
+        let entries = spaces.clone();
         let result = tokio::task::spawn_blocking(move || {
-            for entry in spaces {
-                if let Err(e) = entry.park_if_idle(idle) {
-                    eprintln!("Unable to park compiled row space: {}", e.message);
+            for (entry, pending) in entries.iter().zip(&mut parked_checkpoints) {
+                if let Err(e) = entry.maintain(park, idle, pending) {
+                    eprintln!("Unable to maintain compiled row space: {}", e.message);
                 }
             }
+            parked_checkpoints
         })
         .await;
-        if let Err(e) = result {
-            Failure::internal(e);
-        }
+        parked_checkpoints = match result {
+            Ok(parked_checkpoints) => parked_checkpoints,
+            Err(e) => {
+                Failure::internal(e);
+                vec![false; spaces.len()]
+            }
+        };
     }
 }
 
@@ -276,6 +333,90 @@ mod tests {
     use super::*;
     use crate::store::Change;
     use tokio::sync::broadcast::error::TryRecvError;
+
+    #[test]
+    fn park_retries_a_partial_checkpoint_before_the_next_open() {
+        use rusqlite::{Connection, OpenFlags};
+        let directory = std::env::temp_dir().join(format!("row-wal-park-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("rows.sqlite");
+        {
+            let space = Space::parked(path.clone(), Arc::new(BTreeMap::new()));
+            let (_, first) = space.with(|store| store.register()).unwrap();
+            let mut reader =
+                Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            reader.busy_timeout(Duration::from_secs(5)).unwrap();
+            let pin = reader.transaction().unwrap();
+            let count: u64 = pin
+                .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+            let (_, second) = space.with(|store| store.register()).unwrap();
+            assert!(!wal::above_threshold(&path).unwrap());
+
+            let mut pending = false;
+            space
+                .maintain(true, Some(Duration::ZERO), &mut pending)
+                .unwrap();
+            assert!(pending, "the reader still pins older frames");
+            assert!(!space.writer_open.load(Ordering::Acquire));
+            assert!(space.slot.lock().unwrap().open.is_none());
+            assert_eq!(
+                pin.query_row("SELECT count(*) FROM sessions", [], |row| row
+                    .get::<_, u64>(0))
+                    .unwrap(),
+                1
+            );
+
+            pin.commit().unwrap();
+            drop(reader);
+            space.maintain(false, None, &mut pending).unwrap();
+            assert!(!pending);
+            assert!(!space.writer_open.load(Ordering::Acquire));
+            assert!(wal::passive(&path).unwrap().complete());
+            space
+                .with(|store| {
+                    assert!(store.principal(Some(&first))?.is_some());
+                    assert!(store.principal(Some(&second))?.is_some());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_gate_delays_cold_snapshots_but_not_writer_admission() {
+        let directory = std::env::temp_dir().join(format!("row-wal-gate-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let space = Arc::new(Space::parked(
+            directory.join("rows.sqlite"),
+            Arc::new(BTreeMap::new()),
+        ));
+        let gate = space.wal_readers.blocking_write();
+        let (entered, reader) = std::sync::mpsc::channel();
+        let cold = space.clone();
+        let read = std::thread::spawn(move || {
+            cold.with_wal_snapshot(|| entered.send(()).unwrap());
+        });
+        let (written, writer) = std::sync::mpsc::channel();
+        let durable = space.clone();
+        let write = std::thread::spawn(move || {
+            written
+                .send(durable.with(|store| store.register()))
+                .unwrap();
+        });
+        let result = writer.recv_timeout(Duration::from_secs(5));
+        let reader_was_waiting = reader.try_recv().is_err();
+        drop(gate);
+        read.join().unwrap();
+        write.join().unwrap();
+        assert!(result.unwrap().is_ok());
+        assert!(reader_was_waiting);
+        assert!(reader.try_recv().is_ok());
+        drop(space);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn lag_is_specific_to_the_public_workload() {

@@ -176,6 +176,7 @@ export function flowReport(
       switch (expr.$) {
         case "count":
         case "groupCount":
+        case "numberSum":
         case "add":
         case "eq":
         case "not":
