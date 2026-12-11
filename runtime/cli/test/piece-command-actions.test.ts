@@ -339,7 +339,7 @@ describe("piece-command-actions", () => {
     const head = (card: PieceController) =>
       getPieceSourceSnapshot(card.getCell())!.revisionId;
 
-    it("prints a receipt naming the caller's revision id, and ends a second writer on the revision both read with exit status 3, naming that id", async () => {
+    it("prints a receipt naming the caller's revision id, and ends a second writer on the revision both read with exit status 3 and `source-moved`, naming that id", async () => {
       const card = await create(CARD, { title: "Pinned" });
       const read = head(card) ?? "none";
 
@@ -356,7 +356,10 @@ describe("piece-command-actions", () => {
         revisionId: "cfs-second",
       });
       expect(second.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
-      expect(second.out).toEqual([]);
+      expect(second.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "source-moved",
+        message: expect.stringContaining("cfs-first"),
+      }]);
       expect(second.errors).toHaveLength(1);
       expect(second.errors[0]).toContain("cfs-first");
       expect(head(card)).toBe("cfs-first");
@@ -376,7 +379,7 @@ describe("piece-command-actions", () => {
         expectRevision: read,
       });
       expect(pinned.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
-      expect(pinned.out).toEqual([]);
+      expect(JSON.parse(pinned.out[0]).code).toBe("source-moved");
 
       const patternOnly = await setsrc(card.id, revised("mine"), {
         expect: pin,
@@ -385,7 +388,7 @@ describe("piece-command-actions", () => {
       expect(patternOnly.out).toHaveLength(1);
     });
 
-    it("ends with exit status 3 a write whose revision id the log already holds, writing nothing", async () => {
+    it("ends with exit status 3 and `revision-exists` a write whose revision id the log already holds, writing nothing", async () => {
       const card = await create(CARD, { title: "Duplicate" });
       await setsrc(card.id, revised("first"), { revisionId: "cfs-once" });
 
@@ -394,6 +397,10 @@ describe("piece-command-actions", () => {
       });
 
       expect(again.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(again.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "revision-exists",
+        message: expect.stringContaining("already holds revision"),
+      }]);
       expect(again.errors[0]).toContain("already holds revision");
       expect(head(card)).toBe("cfs-once");
     });

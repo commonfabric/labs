@@ -17,6 +17,7 @@ import {
   type PiecePlan,
   type PieceSelector,
   PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
   type PlanDiff,
   type RepairReport,
   type RepairRow,
@@ -53,6 +54,7 @@ import {
   runSurvey,
 } from "../lib/bulk.ts";
 import { addressArgument, VerbInputValidationError } from "../lib/callable.ts";
+import { ServedLifecycleError } from "../lib/pattern-lifecycle.ts";
 import { refuseSectionMarker } from "../lib/section-marker.ts";
 import { suppressDeferredSkewNote } from "../lib/version-check.ts";
 import {
@@ -2798,8 +2800,10 @@ ends at ('getsrc --json' reports it as revisionId; none for an empty log),
 which also catches a piece moved off a pattern and back. --revision-id gives
 the revision the update appends the caller's id; a log that already holds it
 is refused with exit status 3. A serving deployment that does not take these
-two is sent nothing, and the command exits 1. --json prints the update's
-receipt as JSON.`),
+two is sent nothing, and the command exits 5. --json prints the update's
+receipt as JSON, or in its place an object whose code says why there is none:
+source-moved or revision-exists (exit 3), revision-unsupported (exit 5), or
+outcome-unknown.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2880,7 +2884,7 @@ receipt as JSON.`),
   )
   .option(
     "--json",
-    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status.",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported or outcome-unknown.",
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
@@ -6172,6 +6176,83 @@ export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
  */
 export const PIN_REFUSED_EXIT_CODE = 3;
 
+/**
+ * Exit status of a `setsrc` refused as `revision-unsupported`: it carried
+ * `--expect-revision` or `--revision-id` to a serving deployment that takes
+ * neither, so nothing was sent, and every retry against that deployment is
+ * refused the same way. Its own status so that a script can stop retrying
+ * without reading the message; `cf` ends a usage error with 2, a pin refusal
+ * with 3 and a `profile repair-root` refusal over server execution with 4.
+ */
+export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
+
+/**
+ * The `code` `piece setsrc --json` prints on stdout in place of a receipt.
+ * `source-moved`: a pin (`--expect`, `--expect-revision`) did not hold, or
+ * another write changed the source inside the update's window.
+ * `revision-exists`: the source log holds the `--revision-id`.
+ * `revision-unsupported`: the deployment takes neither revision flag. Those
+ * three wrote nothing. `outcome-unknown`: any other failure, after which the
+ * command does not say whether the source changed.
+ */
+export type SetsrcFailureCode =
+  | "source-moved"
+  | "revision-exists"
+  | "revision-unsupported"
+  | "outcome-unknown";
+
+/**
+ * What `piece setsrc --json` prints on stdout for an update that printed no
+ * receipt: the failure's {@link SetsrcFailureCode} and its message.
+ */
+export function setsrcFailureJson(
+  code: SetsrcFailureCode,
+  message: string,
+): { code: SetsrcFailureCode; message: string } {
+  return { code, message };
+}
+
+/**
+ * The refusal a failed `setsrc` ends with, with its code and exit status;
+ * `undefined` for a failure that leaves the outcome unknown. A pinned served
+ * update's `source-moved` and `revision-exists` arrive here already as the
+ * in-process errors (`updateOnServer`), so an unpinned `source-moved`, a
+ * lost race, stays a failure.
+ */
+function setsrcRefusal(error: unknown):
+  | {
+    code: Exclude<SetsrcFailureCode, "outcome-unknown">;
+    message: string;
+    exitCode: number;
+  }
+  | undefined {
+  if (error instanceof PieceSourceRevisionExistsError) {
+    return {
+      code: "revision-exists",
+      message: error.message,
+      exitCode: PIN_REFUSED_EXIT_CODE,
+    };
+  }
+  if (error instanceof PieceSourceChangedError) {
+    return {
+      code: "source-moved",
+      message: error.message,
+      exitCode: PIN_REFUSED_EXIT_CODE,
+    };
+  }
+  if (
+    error instanceof ServedLifecycleError &&
+    error.code === "revision-unsupported"
+  ) {
+    return {
+      code: "revision-unsupported",
+      message: error.message,
+      exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
+    };
+  }
+  return undefined;
+}
+
 /** Injectable effects for {@link followPieceSourceAction}. */
 export interface FollowPieceSourceCommandDependencies {
   followPieceSource?: typeof followPieceSource;
@@ -6377,13 +6458,23 @@ export async function applyPieceSourceCommandAction(
       deps.setPieceSourceFromCommand ?? setPieceSourceFromCommand
     )(options, mainPath, { onDeployed: version.onDeployed });
   } catch (error) {
-    if (!(error instanceof PieceSourceChangedError)) throw error;
-    // A refusal the caller asked for rather than a failure, as `follow`'s.
+    const refusal = setsrcRefusal(error);
+    if (options.json) {
+      // Without a receipt, a script reads what happened from this object's
+      // `code` rather than from the prose on stderr.
+      (deps.render ?? render)(safeStringify(setsrcFailureJson(
+        refusal?.code ?? "outcome-unknown",
+        error instanceof Error ? error.message : String(error),
+      )));
+    }
+    if (refusal === undefined) throw error;
+    // A refusal the caller asked for, or one no retry against this
+    // deployment escapes, rather than a failure: nothing was written.
     (deps.printError ?? console.error)(
       `${parsePieceOptions(options).piece} was not set to ${mainPath}: ` +
-        error.message,
+        refusal.message,
     );
-    setExitCode(PIN_REFUSED_EXIT_CODE);
+    setExitCode(refusal.exitCode);
     return;
   }
   const { config, update } = applied;

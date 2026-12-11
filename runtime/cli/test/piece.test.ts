@@ -51,6 +51,7 @@ import {
   PIN_REFUSED_EXIT_CODE,
   readCallTarget,
   readTargetPositionals,
+  REVISION_UNSUPPORTED_EXIT_CODE,
   setCellValueFromCommand,
   setPieceSourceFromCommand,
   setsrcSuccessLine,
@@ -3712,6 +3713,129 @@ describe("cli piece parsing", () => {
     ]);
     expect(rendered).toEqual([]);
     expect(hinted).toEqual([]);
+  });
+
+  describe("setsrc `json` without a receipt", () => {
+    /**
+     * Applies an update whose apply rejects with `error`, with `json` unless
+     * `json` is false; returns what went to stdout and stderr, the exit codes
+     * set, and what the action threw.
+     */
+    async function applyFailing(error: Error, json = true) {
+      const rendered: string[] = [];
+      const errors: string[] = [];
+      const exitCodes: number[] = [];
+      let thrown: unknown;
+      try {
+        await applyPieceSourceCommandAction(
+          {
+            apiUrl: API_URL,
+            space: SPACE,
+            identity: "/tmp/test.key",
+            cell: PIECE,
+            json,
+            revisionId: "cfs-mine",
+          },
+          "/repo/pattern.tsx",
+          {
+            setPieceSourceFromCommand: () => Promise.reject(error),
+            render: (message) => rendered.push(message),
+            printError: (message) => errors.push(message),
+            hint: () => {},
+            warn: () => {},
+            setExitCode: (code) => exitCodes.push(code),
+          },
+        );
+      } catch (caught) {
+        thrown = caught;
+      }
+      return { rendered, errors, exitCodes, thrown };
+    }
+
+    it("prints `source-moved` on stdout for a refused pin, and exits 3", async () => {
+      const result = await applyFailing(
+        new PieceSourceChangedError("The piece moved."),
+      );
+
+      expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+        code: "source-moved",
+        message: "The piece moved.",
+      }]);
+      expect(result.exitCodes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(result.errors).toEqual([
+        `${PIECE} was not set to /repo/pattern.tsx: The piece moved.`,
+      ]);
+      expect(result.thrown).toBeUndefined();
+    });
+
+    it("prints `revision-exists` on stdout for a held revision id, and exits 3", async () => {
+      const result = await applyFailing(
+        new PieceSourceRevisionExistsError("Revision cfs-mine is held."),
+      );
+
+      expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+        code: "revision-exists",
+        message: "Revision cfs-mine is held.",
+      }]);
+      expect(result.exitCodes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(result.thrown).toBeUndefined();
+    });
+
+    it("prints `revision-unsupported` on stdout for a deployment that takes no revision flags, and exits with a status of its own", async () => {
+      const result = await applyFailing(
+        new ServedLifecycleError("revision-unsupported", "Not sent."),
+      );
+
+      expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+        code: "revision-unsupported",
+        message: "Not sent.",
+      }]);
+      expect(result.exitCodes).toEqual([REVISION_UNSUPPORTED_EXIT_CODE]);
+      expect(REVISION_UNSUPPORTED_EXIT_CODE).toBe(5);
+      expect(result.errors).toEqual([
+        `${PIECE} was not set to /repo/pattern.tsx: Not sent.`,
+      ]);
+      expect(result.thrown).toBeUndefined();
+    });
+
+    it("ends a `revision-unsupported` refusal with its own status without `json` too, printing nothing on stdout", async () => {
+      const result = await applyFailing(
+        new ServedLifecycleError("revision-unsupported", "Not sent."),
+        false,
+      );
+
+      expect(result.rendered).toEqual([]);
+      expect(result.exitCodes).toEqual([REVISION_UNSUPPORTED_EXIT_CODE]);
+      expect(result.errors).toHaveLength(1);
+      expect(result.thrown).toBeUndefined();
+    });
+
+    it("prints `outcome-unknown` on stdout for any other failure, and lets the failure out", async () => {
+      for (
+        const failure of [
+          new Error("connection lost"),
+          new ServedLifecycleError("internal", "connection lost"),
+          new ServedLifecycleError("source-moved", "connection lost"),
+        ]
+      ) {
+        const result = await applyFailing(failure);
+
+        expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+          code: "outcome-unknown",
+          message: "connection lost",
+        }]);
+        expect(result.exitCodes).toEqual([]);
+        expect(result.thrown).toBe(failure);
+      }
+    });
+
+    it("prints nothing on stdout for a failure without `json`", async () => {
+      const failure = new Error("connection lost");
+      const result = await applyFailing(failure, false);
+
+      expect(result.rendered).toEqual([]);
+      expect(result.thrown).toBe(failure);
+    });
   });
 
   describe("setsrc `json` receipt", () => {

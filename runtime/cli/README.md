@@ -1862,7 +1862,8 @@ On a serving deployment both flags travel with the `setsrc` verb, and the
 serving runtime checks them as this process does. A deployment whose memory
 server does not advertise `patternLifecycleRevisions` would drop both, so the
 command sends nothing to it, refuses as `revision-unsupported`, and ends with
-exit status 1.
+exit status 5, which no other `cf` refusal uses: every retry against that
+deployment is refused the same way.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,
@@ -1870,7 +1871,19 @@ exit status 1.
 `{ "status": "completed" }`, or `{ "status": "failed", "warning": … }` when the
 piece did not start after the commit. A receipt on stdout means the source was
 committed, whatever the exit status: a failed refresh exits 1 over a durable
-commit, so a caller that retries on a non-zero exit reads the receipt first.
+commit, so a caller that retries on a non-zero exit reads the receipt first. An
+update that prints no receipt prints, under `--json`, one object on stdout in
+its place, `{ "code": …, "message": … }`, beside the line on stderr. `code` is
+stable, and a script branches on it and the exit status rather than on the
+message:
+
+| `code`                 | Exit status               | What happened                                                                                                                              |
+| ---------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `source-moved`         | 3                         | A pin (`--expect`, `--expect-revision`) did not hold, or another write changed the source inside the update's window. Nothing was written. |
+| `revision-exists`      | 3                         | The source log already holds the `--revision-id`. Nothing was written.                                                                     |
+| `revision-unsupported` | 5                         | The serving deployment takes neither revision flag. Nothing was sent.                                                                      |
+| `outcome-unknown`      | 1, or a usage error's own | Any other failure. The command does not say whether the source changed: read the log (`cf piece restore --json`) for the `--revision-id`.  |
+
 `cf piece getsrc --json` prints the source state the saved files were read at
 under the same names, without `revisionId` for a piece that keeps no source log
 and without `origin` for a detached one. The state is read once and the files
