@@ -741,12 +741,12 @@ one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
 owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
 rules did under the direction recorded above. `none` is answered only where
 the search read every source it asked; otherwise nothing found is `failed`. The
-section has two outcomes and does not say what a search that read less than it asked answers; the owner ruled
-on 2026-12-08 for the "stricter reading", and which `source_status` rows count
-as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
-this implementation's reading of it. The owner ruled on 2026-12-09 that a
-source the person switched off or never connected is "Not asked", so it does not
-prevent `none`; the `none` answer and its receipt name those sources
+section has two outcomes and does not say what a search that read less than it
+asked answers; the owner ruled on 2026-12-08 for the "stricter reading", and
+which `source_status` rows count as read (`sourceReading` in `state-need.ts`,
+listed in the harness README) is this implementation's reading of it. The owner
+ruled on 2026-12-09 that a source the person switched off or never connected
+is "Not asked", so it does not prevent `none`; the `none` answer and its receipt name those sources
 (`leftOut`), which the section does not have and which is the coordinating
 session's addition, under the label an outcome has. The tool sees only the sources that have a
 row, so that `none` rests on CFS sending a row for every source it asked. No
