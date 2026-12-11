@@ -32,6 +32,9 @@ export const LOCAL_JOB_ROUTES = [
   { method: "GET", path: "/jobs/:id/events" },
   { method: "GET", path: "/jobs/:id/browser/stream" },
   { method: "POST", path: "/jobs/:id/browser/result" },
+  { method: "POST", path: "/jobs/:id/browser/detach" },
+  { method: "POST", path: "/wants/:id/changed" },
+  { method: "POST", path: "/wants/delivered" },
 ];
 
 /** Keeps the timestamp stable until a lane's state or reason changes. */

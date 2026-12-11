@@ -182,6 +182,17 @@ const answerResolvers = (
   const read = context.toolInputCfcLabel?.confidentiality ?? [];
   return {
     site: (site) => answer.sawSite(site),
+    // A passage is text a page showed the agent, shown beside that page's
+    // site, and carries what the agent had read and that page's label.
+    passage: (text) => {
+      const source = answer.passageSource(text);
+      return source === undefined ? undefined : sessions.mintRef({
+        kind: "passage",
+        text,
+        site: source.site,
+        confidentiality: [...read, ...source.confidentiality],
+      });
+    },
     urlRef: (written) => answer.holdsUrlToken(written) ? written : undefined,
     nodeRef: async (written) => {
       if (

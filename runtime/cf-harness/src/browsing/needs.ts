@@ -18,7 +18,8 @@
  * - The basis. A need for the task rests on a stating agent whose context
  *   holds nothing that someone else wrote, or on the consent checker's
  *   assessment.
- * - The count. A run releases at most eight values to the task.
+ * - The count. A run counts at most eight needs to the task, each that comes
+ *   to an outcome, a value or none.
  *
  * Which value a need names, and whether a need suits the task, are judged by
  * models; `state_need` puts those judgments around the rules here.
@@ -30,7 +31,6 @@ import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
 import {
   type CfcConfClause,
   clauseAlternatives,
-  clausesEqual,
 } from "@commonfabric/runner/cfc";
 import { sha256 } from "@commonfabric/content-hash";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
@@ -38,10 +38,17 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   browserTaskAtom,
   type BrowsingTask,
+  isResourceOf,
   releasedToSiteAtom,
+  WEB_ACCOUNT_DATA_CLASS,
 } from "../cfc-browsing.ts";
 import { isHttpsSite } from "../contracts/browser-host.ts";
-import { RELEASE_DECIDED, type ReleaseDecided } from "./declassifiers.ts";
+import {
+  personRelease,
+  RELEASE_DECIDED,
+  type ReleaseDecided,
+} from "./declassifiers.ts";
+import { replaceCardNumbers } from "./card-numbers.ts";
 import { type NeedPattern, parseNeedPattern } from "./need-pattern.ts";
 import { isTypedDate } from "./typed-answer.ts";
 
@@ -122,8 +129,9 @@ export const NEED_CONSENTED =
 export const STATED_NEED = "stated-need";
 
 /**
- * How many values a run releases to its task at most. The count stands in for
- * a tally of what each audience has received, and has no other reason.
+ * How many needs to its task a run counts at most, each with its outcome, a
+ * value or none. The count stands in for a tally of what each audience has
+ * received, and has no other reason.
  */
 export const MAX_TASK_RELEASES = 8;
 
@@ -647,12 +655,15 @@ export const validateNeedValue = (
 /**
  * `value`, which validated against `schema`, as its stating agent holds it:
  * each closed form as it is, and each other string replaced by the token
- * `mint` gives for it, an opaque reference.
+ * `mint` gives for it, an opaque reference. A value released to one site is
+ * held `blind`, every closed form by reference too, since the agent enters it
+ * there without reading it.
  */
 export const heldNeedValue = (
   schema: NeedSchema,
   value: unknown,
   mint: (text: string) => string,
+  blind = false,
 ): unknown => {
   switch (schema.type) {
     case "string":
@@ -664,16 +675,16 @@ export const heldNeedValue = (
           Object.hasOwn(record, name)
         ).map((name) => [
           name,
-          heldNeedValue(schema.properties[name], record[name], mint),
+          heldNeedValue(schema.properties[name], record[name], mint, blind),
         ]),
       );
     }
     case "array":
       return (Array.isArray(value) ? value : []).map((entry) =>
-        heldNeedValue(schema.items, entry, mint)
+        heldNeedValue(schema.items, entry, mint, blind)
       );
     default:
-      return value;
+      return blind ? mint(String(value)) : value;
   }
 };
 
@@ -751,8 +762,8 @@ export interface TaskRelease {
   intentId: string;
   basis: NeedBasis | undefined;
 
-  /** How many values the run has released to the task. */
-  released: number;
+  /** How many needs to the task the run counted before this one. */
+  counted: number;
 }
 
 /**
@@ -760,10 +771,12 @@ export interface TaskRelease {
  * `undefined` when it is not released. The value's label gains the task's
  * `browser-task` beside the person in each clause that names them, and keeps
  * every caveat; the evidence holds the need, its basis and the value's
- * digest. All of these must hold: the need goes to the task and names neither
- * `from` nor `at`, it has a basis, the run has released fewer than {@link MAX_TASK_RELEASES} values, the value
- * validates against the schema and is the one its `Generalized` evidence is
- * bound to, and every clause of its label is the person's to add to.
+ * digest. All of these must hold: the need goes to the task and names no
+ * `at`, it has a basis, the run counted fewer than
+ * {@link MAX_TASK_RELEASES} needs to the task before it, the value validates
+ * against the schema, holds no payment card number (CFC §13.13.19.15) and is
+ * the one its `Generalized` evidence is bound to, it was not read in a
+ * signed-in session, and every clause of its label is the person's to add to.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/125
 export const releaseNeedToTask = (
@@ -775,11 +788,11 @@ export const releaseNeedToTask = (
     integrity: [NeedReleased, Generalized, ...NeedConsented[]];
   }
   | undefined => {
-  const { need, task, basis, generalized, released } = release;
+  const { need, task, basis, generalized, counted } = release;
   if (
     need.to !== "task" || isElsewhere(need) || basis === undefined ||
-    !Number.isInteger(released) || released < 0 ||
-    released >= MAX_TASK_RELEASES
+    !Number.isInteger(counted) || counted < 0 ||
+    counted >= MAX_TASK_RELEASES || readInSession(release.confidentiality)
   ) {
     return undefined;
   }
@@ -798,7 +811,11 @@ export const releaseNeedToTask = (
   const checked = schema === undefined
     ? { error: "no schema" }
     : validateNeedValue(schema, release.value);
-  if (checked.error !== undefined) {
+  if (
+    checked.error !== undefined ||
+    digestOfValue(withoutCardNumbers(checked.value)) !==
+      digestOfValue(checked.value)
+  ) {
     return undefined;
   }
   const valueDigest = digestOfValue(checked.value);
@@ -815,23 +832,97 @@ export const releaseNeedToTask = (
   if (confidentiality === undefined) {
     return undefined;
   }
+  const [released, ...consented] = needReleased(
+    need,
+    task,
+    release.intentId,
+    basis,
+    valueDigest,
+  );
   return {
     value: checked.value,
     confidentiality,
-    integrity: [
-      {
-        type: NEED_RELEASED,
-        need,
-        browsingScope: task.browsingScope,
-        intentId: release.intentId,
-        basis: basis === "uninfluenced" ? basis : digestOfValue(basis),
-        valueDigest,
-      },
-      generalized,
-      ...(basis === "uninfluenced" ? [] : [basis]),
-    ],
+    integrity: [released, generalized, ...consented],
   };
 };
+
+/**
+ * The evidence of a need's outcome released to the task: `NeedReleased`, bound
+ * to `valueDigest`, the digest of the value or {@link NONE_DIGEST}, beside the
+ * assessment that is its basis where it has one.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+export const needReleased = (
+  need: Need,
+  task: BrowsingTask,
+  intentId: string,
+  basis: NeedBasis,
+  valueDigest: string,
+): [NeedReleased, ...NeedConsented[]] => [
+  {
+    type: NEED_RELEASED,
+    need,
+    browsingScope: task.browsingScope,
+    intentId,
+    basis: basis === "uninfluenced" ? basis : digestOfValue(basis),
+    valueDigest,
+  },
+  ...(basis === "uninfluenced" ? [] : [basis]),
+];
+
+/**
+ * The evidence of a need's outcome released to one site: `ReleaseDecided` by
+ * the `stated-need` declassifier, bound to `valueDigest`, the digest of the
+ * value or {@link NONE_DIGEST}.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+export const needDecided = (
+  site: string,
+  intentId: string,
+  valueDigest: string,
+): ReleaseDecided => ({
+  type: RELEASE_DECIDED,
+  declassifier: STATED_NEED,
+  site,
+  valueDigest,
+  intentId,
+});
+
+/**
+ * Whether `confidentiality` labels a value read in a signed-in session, which
+ * a clause marks by holding a site's account data beside the person. Only a
+ * need that names the site releases such a value (CFC §13.13.19.8, BD36).
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+const readInSession = (confidentiality: readonly CfcConfClause[]): boolean =>
+  confidentiality.some((clause) =>
+    clauseAlternatives(clause).some((atom) =>
+      isResourceOf(atom, WEB_ACCOUNT_DATA_CLASS)
+    )
+  );
+
+/**
+ * `value` with each payment card number in its strings replaced by words that
+ * say one was there, as everything R-need releases to the task is
+ * (CFC §13.13.19.15).
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+export const withoutCardNumbers = (value: unknown): unknown =>
+  typeof value === "string"
+    ? replaceCardNumbers(value, () => CARD_NUMBER_REMOVED)
+    : Array.isArray(value)
+    ? value.map(withoutCardNumbers)
+    : isObjectNotArray(value)
+    ? Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        withoutCardNumbers(entry),
+      ]),
+    )
+    : value;
+
+/** What stands in a released string for a payment card number. */
+export const CARD_NUMBER_REMOVED = "[a card number was here]";
 
 /** What a release to one site decides from. */
 export interface SiteRelease {
@@ -846,9 +937,10 @@ export interface SiteRelease {
 /**
  * R-declassify for a stated need (CFC §13.13.19.13): the release of a need's
  * value to the one `https` site the need names, or `undefined` when it is not
- * released. The label gains that site's `released-to-site`, as a hit that the
- * `called-for` declassifier releases does, and the value then reaches the
- * site only in an assessed action on a locked-down session bound to it.
+ * released, as a value read in a signed-in session is not. The label gains
+ * that site's `released-to-site`, as a hit that the `called-for` declassifier
+ * releases does, and the value then reaches the site only in an assessed
+ * action on a locked-down session bound to it.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/125
 export const releaseNeedToSite = (
@@ -863,7 +955,8 @@ export const releaseNeedToSite = (
   | undefined => {
   const { need, generalized } = release;
   if (
-    need.to === "task" || isElsewhere(need) || !isHttpsSite(need.to.site)
+    need.to === "task" || isElsewhere(need) || !isHttpsSite(need.to.site) ||
+    readInSession(release.confidentiality)
   ) {
     return undefined;
   }
@@ -893,72 +986,20 @@ export const releaseNeedToSite = (
     value: checked.value,
     site,
     confidentiality,
-    integrity: [
-      {
-        type: RELEASE_DECIDED,
-        declassifier: STATED_NEED,
-        site,
-        valueDigest,
-        intentId: release.intentId,
-      },
-      generalized,
-    ],
+    integrity: [needDecided(site, release.intentId, valueDigest), generalized],
   };
 };
 
 /**
- * Whether `need` names where its value is: a value its run's starter holds
- * (`from`), or a site whose signed-in session shows it (`at`). Such a value is
- * not found by a search, and one read at a site goes by reference with that
- * site's account data on its label, whatever its form (BD33, BD36). Neither
- * rule is built here, so neither release function releases such a need: by
- * the rules for a searched value it would be released more widely.
+ * Whether `need` names a site whose signed-in session shows its value (`at`).
+ * Such a value is not found by a search, and goes by reference with that
+ * site's account data on its label, whatever its form (BD36). That rule is not
+ * built here, so neither release function releases such a need: by the rules
+ * for a searched value it would be released more widely. A value the run's
+ * starter holds (`from`, BD33) is released as a searched one is, with the
+ * label of what the starter had read.
  */
-const isElsewhere = (need: Need): boolean =>
-  need.from !== undefined || need.at !== undefined;
-
-/**
- * What a release in `person`'s name makes of `confidentiality`, by the exchange
- * rule on their `User` atom (CFC §13.13.19.8): R-declassify, which adds a
- * site's `released-to-site`, and R-need, which adds a browsing scope's
- * `browser-task`. A clause made up of caveats alone is kept as it is. A clause
- * that has the person among its alternatives gains `alternative`, unless it
- * holds it. Any other clause is not the person's to add to, and nothing is
- * released (`undefined`); neither is a label none of whose clauses names the
- * person. `person` is the run's, compared exactly, and is never learned from
- * the label.
- */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/125
-export const personRelease = (
-  confidentiality: readonly CfcConfClause[],
-  person: string,
-  alternative: CfcConfClause,
-): CfcConfClause[] | undefined => {
-  const released: CfcConfClause[] = [];
-  let persons = false;
-  for (const clause of confidentiality) {
-    const alternatives = clauseAlternatives(clause);
-    if (alternatives.length > 0 && alternatives.every(isCaveat)) {
-      released.push(clause);
-      continue;
-    }
-    if (
-      !alternatives.some((atom) =>
-        isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.User &&
-        atom.subject === person
-      )
-    ) {
-      return undefined;
-    }
-    persons = true;
-    released.push(
-      alternatives.some((atom) => clausesEqual(atom, alternative))
-        ? clause
-        : { anyOf: [...alternatives, alternative] },
-    );
-  }
-  return persons ? released : undefined;
-};
+const isElsewhere = (need: Need): boolean => need.at !== undefined;
 
 /**
  * Helper for {@link needBasisOf}: whether `confidentiality` holds a caveat in
@@ -992,3 +1033,9 @@ const canonical = (value: unknown): unknown =>
     : value instanceof RegExp
     ? value.source
     : value;
+
+/**
+ * The digest that evidence of the outcome none is bound to: that of `null`,
+ * which no need's schema admits, so that no value has it.
+ */
+export const NONE_DIGEST = digestOfValue(null);

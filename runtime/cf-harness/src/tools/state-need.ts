@@ -34,6 +34,7 @@ import {
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { finderQuestion, needConsentQuestion } from "../browsing/agents.ts";
+import { personRelease } from "../browsing/declassifiers.ts";
 import {
   generalizeToLevel,
   heldNeedValue,
@@ -41,12 +42,19 @@ import {
   type NeedBasis,
   needBasisOf,
   needConsented,
+  needDecided,
+  needReleased,
+  NONE_DIGEST,
   parseNeed,
-  personRelease,
   releaseNeedToSite,
   releaseNeedToTask,
   STATED_NEED,
+  withoutCardNumbers,
 } from "../browsing/needs.ts";
+import {
+  BROWSING_CONSENT_ENDED,
+  BROWSING_GRANT_ENDED,
+} from "../browsing/sessions.ts";
 import {
   browserTaskAtom,
   browsingInertLabel,
@@ -176,6 +184,12 @@ export const stateNeedTool: HarnessToolDefinition<
     if (access?.role !== "main") {
       return fail("not_allowed", "state_need belongs to the main agent");
     }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return fail(
+        "not_allowed",
+        "a passage reference goes only into your answer to the person",
+      );
+    }
     const config = context.loomCommands;
     if (config === undefined || context.runBrowsingAgent === undefined) {
       return fail(
@@ -185,6 +199,12 @@ export const stateNeedTool: HarnessToolDefinition<
     }
     const { sessions } = access;
     const { person, task, consent } = sessions;
+    // A need rests on the consent the run holds as it is stated, so a
+    // standing grant among it that ends before the release releases nothing.
+    const grant = sessions.standingGrantEnds;
+    if (!sessions.consented) {
+      return fail("refused", BROWSING_CONSENT_ENDED);
+    }
     let to: "task" | { site: string } = "task";
     if (input.to !== "task") {
       const session = typeof input.to === "string"
@@ -210,14 +230,20 @@ export const stateNeedTool: HarnessToolDefinition<
     }
     const { need, schema } = parsed;
     const site = need.to === "task" ? null : need.to.site;
-    const intentId = consent.intents[0]?.authorizedBy ??
-      `want:${consent.standingGrants[0]?.want}`;
+    // A release made while the run holds a standing grant may rest on it, and
+    // so ends with it.
+    const [standing] = consent.standingGrants;
+    const intentId = standing !== undefined
+      ? `want:${standing.want}`
+      : consent.intents[0].authorizedBy;
     const pc = context.toolInputCfcLabel?.confidentiality ?? [];
     // A need for the task that has no basis is refused before anything is
     // searched, so the refusal tells only of the need and of what its agent
-    // had read.
+    // had read. A receipt carries the label of what the tool tells the agent,
+    // since it records the same outcome.
     const record = (
       outcome: BrowsingNeedReceipt["outcome"],
+      confidentiality: readonly CfcConfClause[],
       detail: {
         evidence?: unknown[];
         reason?: BrowsingNeedReason;
@@ -231,16 +257,22 @@ export const stateNeedTool: HarnessToolDefinition<
         need,
         outcome,
         ...detail,
+        label: { confidentiality: [...confidentiality] },
       });
+    const uncounted = async (): Promise<StateNeedToolOutput> => {
+      await record("refused", [], { reason: "count" });
+      return fail(
+        "refused",
+        `this run has counted ${MAX_TASK_RELEASES} needs to its task, and counts no more`,
+      );
+    };
     let basis: NeedBasis | undefined;
+    // Every need to the task that comes to an outcome counts, none included.
+    // It is counted once its basis is settled and before anything is
+    // searched, and the count is given back where no outcome comes of it.
+    let counted: number | undefined;
     if (site === null) {
-      if (sessions.releasedToTask >= MAX_TASK_RELEASES) {
-        await record("refused", { reason: "count" });
-        return fail(
-          "refused",
-          `this run has released ${MAX_TASK_RELEASES} values to its task, and releases no more`,
-        );
-      }
+      if (sessions.taskNeeds >= MAX_TASK_RELEASES) return uncounted();
       basis = needBasisOf(pc);
       if (basis === undefined) {
         const verdict = await context.runBrowsingAgent({
@@ -249,7 +281,9 @@ export const stateNeedTool: HarnessToolDefinition<
           question: needConsentQuestion(consent, need),
         }, context.signal);
         if (verdict.status !== "answered" || verdict.value !== true) {
-          await record("refused", { reason: "no-basis" });
+          await record("refused", verdict.confidentiality, {
+            reason: "no-basis",
+          });
           return fail(
             "refused",
             "you hold what pages or other people wrote, and the consent checker did not find this need within what the person asked for",
@@ -258,210 +292,273 @@ export const stateNeedTool: HarnessToolDefinition<
         }
         basis = needConsented(need, intentId, verdict.id);
       }
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+      counted = sessions.claimTaskNeed();
+      if (counted === undefined) return uncounted();
     }
-    const alternative = site === null
-      ? browserTaskAtom(task)
-      : releasedToSiteAtom(person, site);
-    // Whether a value was released is a fact about the person's data, which
-    // the rule that releases the value releases too. Where a searched clause
-    // is not the person's to add to, the outcome keeps it, and goes nowhere.
-    const outcomeLabel = (
-      searched: readonly CfcConfClause[],
-    ): CfcConfClause[] => {
-      const whole: CfcConfClause[] = [cfcAtom.user(person)];
-      join(whole, searched);
-      return personRelease(whole, person, alternative) ?? whole;
-    };
-    // Nothing released says the person has no such data in the sources the
-    // search asked, so the answer and its receipt name those it did not.
-    const none = async (
-      leftOut: readonly SourceLeftOut[],
-      searched: readonly CfcConfClause[] = [],
-    ): Promise<StateNeedToolOutput> => {
-      const named = leftOut.length === 0 ? {} : { leftOut: [...leftOut] };
-      await record("none", named);
-      return {
-        outputId,
-        status: "none",
-        ...named,
-        cfc: { observedLabel: browsingInertLabel(outcomeLabel(searched)) },
+    // A need keeps its count once its search reaches anything that depends
+    // on the person's data, an outcome or an error after the search read
+    // their sources, since either tells the agent something of that data. A
+    // search that told nothing, or a step that threw, gives the count back.
+    let reached = false;
+    try {
+      const alternative = site === null
+        ? browserTaskAtom(task)
+        : releasedToSiteAtom(person, site);
+      // Whether a value was released is a fact about the person's data, which
+      // the rule that releases the value releases too. Where a searched clause
+      // is not the person's to add to, the outcome keeps it, and goes nowhere.
+      // The stating agent's context is carried as it is, never released.
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+      const outcomeLabel = (
+        searched: readonly CfcConfClause[],
+      ): CfcConfClause[] => {
+        const whole: CfcConfClause[] = [cfcAtom.user(person)];
+        join(whole, searched);
+        const outcome = personRelease(whole, person, alternative) ?? whole;
+        join(outcome, pc);
+        return outcome;
       };
-    };
-    const answer = await runLoomCommand(config, {
-      command: LOOM_SEARCH_COMMAND,
-      args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
-    }, context.signal);
-    // A search that gave no answer is no outcome of the need: the tool says
-    // so, under the label an outcome has, and with what was searched beside
-    // it where that is not the person's to release.
-    const unsearched = async (
-      code: "refused" | "failed",
-      reason: BrowsingNeedReason,
-      message: string,
-      beside: readonly CfcConfClause[] = [],
-    ): Promise<StateNeedToolOutput> => {
-      await record(code, { reason });
-      return fail(code, message, [
-        { anyOf: [cfcAtom.user(person), alternative] },
-        ...beside,
-      ]);
-    };
-    if (answer.status !== "ok") {
-      return unsearched(
-        "failed",
-        "search-failed",
-        "the search did not complete",
-      );
-    }
-    // A host that says it refused is believed, and one that sends no hits has
-    // answered nothing.
-    const { body } = answer;
-    const outputs = isObjectNotArray(body.outputs) ? body.outputs : {};
-    if (body.ok === false || !Array.isArray(outputs.hits)) {
-      return body.code === NO_SOURCE_CODE
-        ? unsearched(
-          "refused",
-          "no-source",
-          "no connected source can be searched",
-        )
-        : unsearched(
-          "refused",
-          "search-refused",
-          "the command host refused the search",
+      // Nothing released says the person has no such data in the sources the
+      // search asked, so the answer and its receipt name those it did not.
+      const none = async (
+        leftOut: readonly SourceLeftOut[],
+        searched: readonly CfcConfClause[] = [],
+      ): Promise<StateNeedToolOutput> => {
+        reached = true;
+        const named = leftOut.length === 0 ? {} : { leftOut: [...leftOut] };
+        const confidentiality = outcomeLabel(searched);
+        // The outcome none is released by evidence as a value is, bound to the
+        // digest that no value has.
+        const evidence = site !== null
+          ? [needDecided(site, intentId, NONE_DIGEST)]
+          : basis === undefined
+          ? []
+          : needReleased(need, task, intentId, basis, NONE_DIGEST);
+        await record("none", confidentiality, { ...named, evidence });
+        const { integrity = [], ...observed } = browsingInertLabel(
+          confidentiality,
         );
-    }
-    const hits: unknown[] = [];
-    const searched: CfcConfClause[] = [];
-    for (const hit of outputs.hits) {
-      const read = hitOf(hit);
-      if (read === undefined) {
-        // A hit that says nothing of whose it is leaves nothing to say of
-        // any: the answer may depend on it, and goes nowhere.
+        return {
+          outputId,
+          status: "none",
+          ...named,
+          cfc: {
+            observedLabel: {
+              ...observed,
+              integrity: [
+                ...integrity,
+                ...evidence.map((atom) => ({ ...atom })),
+              ],
+            },
+          },
+        };
+      };
+      const answer = await runLoomCommand(config, {
+        command: LOOM_SEARCH_COMMAND,
+        args: { query: need.what, peek: true, limit: SEARCH_MAX_HITS },
+      }, context.signal);
+      // A search that gave no answer is no outcome of the need: the tool says
+      // so, under the label an outcome has, and with what was searched beside
+      // it where that is not the person's to release.
+      const unsearched = async (
+        code: "refused" | "failed",
+        reason: BrowsingNeedReason,
+        message: string,
+        beside: readonly CfcConfClause[] = [],
+      ): Promise<StateNeedToolOutput> => {
+        const confidentiality = [
+          { anyOf: [cfcAtom.user(person), alternative] },
+          ...beside,
+        ];
+        await record(code, confidentiality, { reason });
+        return fail(code, message, confidentiality);
+      };
+      if (answer.status !== "ok") {
         return unsearched(
-          "refused",
-          "unlabeled-hit",
-          "the search answered with an unlabeled hit",
-          [cfcAtom.user(person)],
+          "failed",
+          "search-failed",
+          "the search did not complete",
         );
       }
-      hits.push(read.shown);
-      join(searched, read.confidentiality);
-    }
-    // Nothing found says the person has no such data only where every source
-    // the search asked was read: the value may be in one that was not.
-    const { unread, leftOut } = sourcesOf(outputs);
-    const notRead = async (
-      searched: readonly CfcConfClause[] = [],
-    ): Promise<StateNeedToolOutput> => {
-      const [reason, message] = unread === "all"
-        ? ["source-unread", "no source the search asked was read"] as const
-        : [
-          "source-unanswered",
-          "a source the search asked was not read",
-        ] as const;
-      await record("failed", { reason });
-      return fail("failed", message, outcomeLabel(searched));
-    };
-    if (hits.length === 0) {
-      if (unread !== "none") return notRead();
-      return none(leftOut);
-    }
-    // The command host searches only the person's own sources for a browsing
-    // run. The harness does not rest on that: a hit that is someone else's
-    // too is refused here, and the answer keeps its clauses, so no finder
-    // reads it and nothing is released.
-    if (personRelease(searched, person, alternative) === undefined) {
-      return unsearched(
-        "refused",
-        "not-the-persons-alone",
-        "the search read data that is not the person's alone",
-        searched,
+      // A host that says it refused is believed, and one that sends no hits has
+      // answered nothing.
+      const { body } = answer;
+      const outputs = isObjectNotArray(body.outputs) ? body.outputs : {};
+      if (body.ok === false || !Array.isArray(outputs.hits)) {
+        return body.code === NO_SOURCE_CODE
+          ? unsearched(
+            "refused",
+            "no-source",
+            "no connected source can be searched",
+          )
+          : unsearched(
+            "refused",
+            "search-refused",
+            "the command host refused the search",
+          );
+      }
+      const hits: unknown[] = [];
+      const searched: CfcConfClause[] = [];
+      for (const hit of outputs.hits) {
+        const read = hitOf(hit);
+        if (read === undefined) {
+          // A hit that says nothing of whose it is leaves nothing to say of
+          // any: the answer may depend on it, and goes nowhere.
+          return unsearched(
+            "refused",
+            "unlabeled-hit",
+            "the search answered with an unlabeled hit",
+            [cfcAtom.user(person)],
+          );
+        }
+        hits.push(read.shown);
+        join(searched, read.confidentiality);
+      }
+      // Nothing found says the person has no such data only where every source
+      // the search asked was read: the value may be in one that was not.
+      const { unread, leftOut } = sourcesOf(outputs);
+      const notRead = async (
+        searched: readonly CfcConfClause[] = [],
+      ): Promise<StateNeedToolOutput> => {
+        const [reason, message] = unread === "all"
+          ? ["source-unread", "no source the search asked was read"] as const
+          : [
+            "source-unanswered",
+            "a source the search asked was not read",
+          ] as const;
+        reached = true;
+        const confidentiality = outcomeLabel(searched);
+        await record("failed", confidentiality, { reason });
+        return fail("failed", message, confidentiality);
+      };
+      if (hits.length === 0) {
+        if (unread !== "none") return notRead();
+        return none(leftOut);
+      }
+      // The command host searches only the person's own sources for a browsing
+      // run. The harness does not rest on that: a hit that is someone else's
+      // too is refused here, and the answer keeps its clauses, so no finder
+      // reads it and nothing is released.
+      if (personRelease(searched, person, alternative) === undefined) {
+        return unsearched(
+          "refused",
+          "not-the-persons-alone",
+          "the search read data that is not the person's alone",
+          searched,
+        );
+      }
+      const finder = await context.runBrowsingAgent({
+        role: "finder",
+        question: finderQuestion(need, hits),
+        shown: searched,
+        need,
+        schema,
+      }, context.signal);
+      // The finder starts from the main agent's context, which is carried as
+      // it is and released by nothing: only what was searched, and what the
+      // finder read beyond that context, goes to the release.
+      const derived = [...searched];
+      join(
+        derived,
+        finder.confidentiality.filter((clause) =>
+          !pc.some((held) => clausesEqual(held, clause))
+        ),
       );
-    }
-    const finder = await context.runBrowsingAgent({
-      role: "finder",
-      question: finderQuestion(need, hits),
-      shown: searched,
-      need,
-      schema,
-    }, context.signal);
-    const derived = [...searched];
-    join(derived, finder.confidentiality);
-    const candidate = finder.status === "answered" &&
-        isObjectNotArray(finder.value) && finder.value.found === true
-      ? { value: finder.value.value }
-      : undefined;
-    if (candidate === undefined) {
-      if (unread !== "none") return notRead(derived);
-      return none(leftOut, derived);
-    }
-    const { value, evidence: generalized } = generalizeToLevel(
-      candidate.value,
-      need.level,
-      finder.id,
-      hits,
-    );
-    const released = site === null
-      ? releaseNeedToTask({
-        need,
-        value,
-        generalized,
-        confidentiality: derived,
-        task,
-        intentId,
-        basis,
-        released: sessions.releasedToTask,
-      })
-      : releaseNeedToSite({
-        need,
-        value,
-        generalized,
-        confidentiality: derived,
-        person,
-        intentId,
-      });
-    // A value the release does not take is no value found, as above.
-    if (released === undefined) {
-      return unread === "none" ? none(leftOut, derived) : notRead(derived);
-    }
-    if (site === null) sessions.noteReleasedToTask();
-    await record("released", { evidence: [...released.integrity] });
-    const held = heldNeedValue(
-      schema,
-      released.value,
-      (text) =>
-        sessions.mintRef({
-          kind: "value",
-          value: text,
-          content: JSON.stringify(text),
-          description: `the person's data for a stated need, released for ${
-            site ?? "this task"
-          }`,
-          confidentiality: released.confidentiality,
-          release: { site, by: STATED_NEED, intentId },
-        }),
-    );
-    // The closed forms are from sets code checked, and every other string
-    // stays behind its reference, so what the main agent reads is inert.
-    const whole: CfcConfClause[] = [
-      { anyOf: [cfcAtom.user(person), alternative] },
-    ];
-    join(whole, released.confidentiality);
-    const { integrity = [], ...observed } = browsingInertLabel(whole);
-    return {
-      outputId,
-      status: "released",
-      value: held,
-      cfc: {
-        observedLabel: {
-          ...observed,
-          integrity: [
-            ...integrity,
-            ...released.integrity.map((atom) => ({ ...atom })),
-          ],
+      const candidate = finder.status === "answered" &&
+          isObjectNotArray(finder.value) && finder.value.found === true
+        ? { value: finder.value.value }
+        : undefined;
+      if (candidate === undefined) {
+        if (unread !== "none") return notRead(derived);
+        return none(leftOut, derived);
+      }
+      if (grant?.aborted === true) {
+        return unsearched(
+          "refused",
+          "consent-ended",
+          BROWSING_GRANT_ENDED,
+          derived,
+        );
+      }
+      // Nothing released to the task holds a payment card number
+      // (CFC §13.13.19.15), so the value is bound to its evidence without one.
+      const { value, evidence: generalized } = generalizeToLevel(
+        site === null ? withoutCardNumbers(candidate.value) : candidate.value,
+        need.level,
+        finder.id,
+        hits,
+      );
+      const released = site === null
+        ? releaseNeedToTask({
+          need,
+          value,
+          generalized,
+          confidentiality: derived,
+          task,
+          intentId,
+          basis,
+          counted: counted ?? MAX_TASK_RELEASES,
+        })
+        : releaseNeedToSite({
+          need,
+          value,
+          generalized,
+          confidentiality: derived,
+          person,
+          intentId,
+        });
+      // A value the release does not take is no value found, as above.
+      if (released === undefined) {
+        return unread === "none" ? none(leftOut, derived) : notRead(derived);
+      }
+      const whole: CfcConfClause[] = [
+        { anyOf: [cfcAtom.user(person), alternative] },
+      ];
+      join(whole, released.confidentiality);
+      join(whole, pc);
+      const referenced = [...released.confidentiality];
+      join(referenced, pc);
+      reached = true;
+      await record("released", whole, { evidence: [...released.integrity] });
+      const held = heldNeedValue(
+        schema,
+        released.value,
+        (text) =>
+          sessions.mintRef({
+            kind: "value",
+            value: text,
+            content: JSON.stringify(text),
+            description: `the person's data for a stated need, released for ${
+              site ?? "this task"
+            }`,
+            confidentiality: referenced,
+            release: { site, by: STATED_NEED, intentId },
+          }),
+        // The main agent enters a value released to one site blind.
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+        site !== null,
+      );
+      // The closed forms are from sets code checked, and every other string
+      // stays behind its reference, so what the main agent reads is inert.
+      const { integrity = [], ...observed } = browsingInertLabel(whole);
+      return {
+        outputId,
+        status: "released",
+        value: held,
+        cfc: {
+          observedLabel: {
+            ...observed,
+            integrity: [
+              ...integrity,
+              ...released.integrity.map((atom) => ({ ...atom })),
+            ],
+          },
         },
-      },
-    };
+      };
+    } finally {
+      if (counted !== undefined && !reached) sessions.releaseTaskNeed();
+    }
   },
 };
 

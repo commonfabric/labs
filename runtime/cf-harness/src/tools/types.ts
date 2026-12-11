@@ -27,6 +27,7 @@ import type { HarnessBrowserAccessLease } from "../contracts/browser-access.ts";
 import type { HarnessBrowserHost } from "../contracts/browser-host.ts";
 import type { BrowsingAccess } from "../browsing/access.ts";
 import type { RunBrowsingAgent } from "../browsing/agents.ts";
+import type { BrowsingStartContext } from "../browsing/starter.ts";
 import type { TypedAnswerSchema } from "../browsing/typed-answer.ts";
 import type { HarnessSubagentProfile } from "../contracts/subagent.ts";
 import type { HarnessClientActionRequester } from "../client-actions/coordinator.ts";
@@ -104,6 +105,12 @@ export interface HarnessToolContext {
    * invocation outside a prompt loop, which has no model to spend.
    */
   runBrowsingAgent?: RunBrowsingAgent;
+
+  /**
+   * How a job's agent starts browsing runs (CFC BD33), when its job may: the
+   * job's browsing scope and the prompt loop's means of running one.
+   */
+  browsingStart?: BrowsingStartContext;
 
   /**
    * The models the checker agents of a blind action may run on, one for each

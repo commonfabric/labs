@@ -26,7 +26,8 @@ export type TypedLeafSchema =
   | { type: "enum"; values: readonly string[] }
   | { type: "site" }
   | { type: "url-ref" }
-  | { type: "node-ref" };
+  | { type: "node-ref" }
+  | { type: "passage" };
 
 /** A record of named leaves. */
 export interface TypedRecordSchema {
@@ -53,7 +54,14 @@ const LEAF_TYPES = [
   "site",
   "url-ref",
   "node-ref",
+  "passage",
 ] as const;
+
+/** The most characters of page text one passage holds (CFC BD34). */
+export const MAX_PASSAGE_LENGTH = 500;
+
+/** The most passages one answer holds (CFC BD34). */
+export const MAX_TYPED_ANSWER_PASSAGES = 50;
 
 /** The longest enumeration a schema may give, and its longest member. */
 const MAX_ENUM_VALUES = 100;
@@ -146,6 +154,13 @@ export interface TypedAnswerResolvers {
 
   /** A ref of an element of the agent's own session. */
   nodeRef(written: string): Promise<string | undefined>;
+
+  /**
+   * A run of text the agent selected from its session's page, which becomes
+   * a passage reference, or `undefined` when the agent has no page to have
+   * selected it from.
+   */
+  passage(text: string): string | undefined;
 }
 
 /** A checked answer, or why the value does not match. */
@@ -176,6 +191,14 @@ export const checkTypedAnswer = async (
     return {
       error:
         `the answer holds at most ${MAX_TYPED_ANSWER_SITES} sites and URL references`,
+    };
+  }
+  if (
+    leavesOf(read).filter(({ leaf }) => leaf.type === "passage").length >
+      MAX_TYPED_ANSWER_PASSAGES
+  ) {
+    return {
+      error: `the answer holds at most ${MAX_TYPED_ANSWER_PASSAGES} passages`,
     };
   }
   const resolveRecord = async (
@@ -325,6 +348,11 @@ const readLeaf = (
       return typeof value === "string" && value !== ""
         ? read(value)
         : `${where} is a non-empty string`;
+    case "passage":
+      return typeof value === "string" && value.trim() !== "" &&
+          [...value].length <= MAX_PASSAGE_LENGTH
+        ? read(value)
+        : `${where} is text of at most ${MAX_PASSAGE_LENGTH} characters, copied from your page`;
   }
 };
 
@@ -357,6 +385,13 @@ const resolveLeaf = async (
       return token !== undefined ? { value: token } : {
         error:
           `${where} names no element of your session's current page; take a snapshot and give one of its refs`,
+      };
+    }
+    case "passage": {
+      const token = resolve.passage(text);
+      return token !== undefined ? { value: token } : {
+        error:
+          `${where} is a passage, text copied exactly from what a page you read showed you`,
       };
     }
     case "enum":
@@ -497,6 +532,13 @@ const leafJsonSchema = (leaf: TypedLeafSchema): JSONSchema => {
         type: "string",
         description:
           "A ref of an element of your session's current page, from your latest snapshot, such as @e12.",
+      };
+    case "passage":
+      return {
+        type: "string",
+        maxLength: MAX_PASSAGE_LENGTH,
+        description:
+          "A run of text copied exactly from your session's page, such as a name and an address, which the person will be shown beside the page's site. Nobody else reads it.",
       };
   }
 };

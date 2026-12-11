@@ -442,10 +442,18 @@ export const performOnSession = async (
     : lockedDown && urlRef !== undefined
     ? "the address, as the URL reference urlRef"
     : result.text ?? "done";
+  const output = truncate(text, "output");
+  // What a page's content read showed the agent is what a passage may quote.
+  if (
+    operation.action === "snapshot" ||
+    (operation.action === "get" && operation.kind !== "url")
+  ) {
+    slot.notePageText(result.page, output, confidentiality);
+  }
   return {
     outputId,
     status: "ok",
-    output: truncate(text, "output"),
+    output,
     page: reportedPage(result.page, lockedDown),
     ...(urlRef !== undefined ? { urlRef } : {}),
     ...(imageAttachment !== undefined ? { imageAttachment } : {}),

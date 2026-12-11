@@ -175,7 +175,12 @@ export {
   createTxCfcModulePolicyResolver,
   type RenderModulePolicyResolver,
 } from "./policy-resolver.ts";
-export { clausesEqual, clauseSubsumes, normalizeClause } from "./clause.ts";
+export {
+  clausesEqual,
+  clauseSubsumes,
+  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES,
+  normalizeClause,
+} from "./clause.ts";
 export type { AtomPattern, AtomPatternBindings } from "./atom-pattern.ts";
 export {
   atomEntails,

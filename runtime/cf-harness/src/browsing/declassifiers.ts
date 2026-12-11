@@ -25,9 +25,12 @@
  *
  * A released hit holds only what the site may have: a code, identifier or
  * detail alone as `value`, and of a mail message its subject and text. Each
- * clause of the person's data in its label gains the alternative that the
- * site may hold it, and caveat clauses are kept as they are (CFC
- * §13.13.19.8); a hit with any other clause is withheld.
+ * clause of its label that has the person among its alternatives gains the
+ * alternative that the site may hold it and keeps the others, and caveat
+ * clauses are kept as they are (CFC §13.13.19.8); a hit with any other clause
+ * is withheld. That label test only says the hit is the person's to release:
+ * what is released is what the rules above cover, and none of them covers a
+ * value read in a signed-in session.
  */
 
 import { encodeHex } from "@std/encoding/hex";
@@ -39,13 +42,19 @@ import {
 import {
   type CfcConfClause,
   clauseAlternatives,
+  FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES,
   isOrClause,
   parseIfcLabel,
 } from "@commonfabric/runner/cfc";
+import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import { sha256 } from "@commonfabric/content-hash";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
-import { releasedToSiteAtom } from "../cfc-browsing.ts";
+import {
+  isResourceOf,
+  releasedToSiteAtom,
+  WEB_ACCOUNT_DATA_CLASS,
+} from "../cfc-browsing.ts";
 import { isHttpsSite } from "../contracts/browser-host.ts";
 import {
   FREE_MAIL_DOMAINS,
@@ -216,7 +225,7 @@ const CONCEPTS = "https://commonfabric.org/cfc/concepts/";
  * release, and its integrity holds the evidence. A hit no declassifier
  * releases, or whose label is not the person's to release, is withheld.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 export const releasedHits = async (
   release: Release,
   hits: readonly DeclassifierHit[],
@@ -363,10 +372,14 @@ export const answerReleased = (
 
 /**
  * What an answer's structure carries of the hits searched beside what released
- * it: every clause of theirs that is not the person's alone, caveats among
- * them, or `undefined` when a hit has no label that says whose it is.
+ * it, or `undefined` when a hit has no label that says whose it is. A
+ * well-formed clause that has the person among its alternatives gains the
+ * release to the site and keeps its others, so the answer's own clause, the
+ * person or the site, implies it and it adds nothing; every other clause,
+ * caveats among them, is carried as it is (CFC §13.13.19.8). Only a source
+ * whose clauses are all the person's or caveats is searched there, so an
+ * answer that carries anything but caveats is not released at all.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const searchedConfidentiality = (
   hits: readonly DeclassifierHit[],
   person: string,
@@ -378,7 +391,7 @@ export const searchedConfidentiality = (
       return undefined;
     }
     for (const clause of clauses) {
-      if (!isPersons(clause, person)) searched.push(clause);
+      if (!namesPerson(clause, person)) searched.push(clause);
     }
   }
   return searched;
@@ -396,15 +409,15 @@ const labelOf = (
 };
 
 /**
- * A released hit's confidentiality: each clause that is the person's alone
- * gains the alternative `site`, and every caveat clause is kept unchanged (CFC
- * §13.13.19.8). A hit with no label, a malformed one, a clause of anything
- * else, the person's account data among them, or none of the person's is not
- * a declassifier's to release (`undefined`). Text another party wrote has both
- * caveats on it, whichever its label lacks. The hit's own integrity describes
- * the whole hit, not what is released of it, so none is carried.
+ * A released hit's confidentiality: what {@link personRelease} makes of its
+ * label with the alternative `site`. A hit with no label, a malformed one, or
+ * a value read in a signed-in session, which no declassifier's rule covers and
+ * which its label marks with a clause that holds a site's account data beside
+ * the person, is not a declassifier's to release (`undefined`). Text another
+ * party wrote has both caveats on it, whichever its label lacks. The hit's own
+ * integrity describes the whole hit, not what is released of it, so none is
+ * carried.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
 export const releasedConfidentiality = (
   hit: DeclassifierHit,
   person: string,
@@ -412,31 +425,70 @@ export const releasedConfidentiality = (
   writtenByAnother: boolean,
 ): CfcConfClause[] | undefined => {
   const clauses = labelOf(hit) ?? [];
-  const kept: CfcConfClause[] = [];
-  let persons = false;
-  for (const clause of clauses) {
-    const alternatives = clauseAlternatives(clause);
-    const kinds = alternatives.map(caveatKind);
-    if (alternatives.length > 0 && kinds.every((kind) => kind !== undefined)) {
-      // A caveat clause, such as one whose alternatives are tiers of one
-      // risk (CFC §10.1), is kept as it is; a short spelling of a caveat's
-      // kind is refused (CFC §5.6.1).
-      if (!kinds.every((kind) => kind?.startsWith(CONCEPTS))) {
-        return undefined;
-      }
-      kept.push(clause);
-      continue;
-    }
-    if (!isPersons(clause, person)) {
-      return undefined;
-    }
-    persons = true;
-    kept.push({ anyOf: [...alternatives, site] });
+  if (
+    clauses.some((clause) =>
+      clauseAlternatives(clause).some((alternative) =>
+        isResourceOf(alternative, WEB_ACCOUNT_DATA_CLASS)
+      )
+    )
+  ) {
+    return undefined;
   }
-  if (!persons) {
+  const kept = personRelease(clauses, person, site);
+  if (kept === undefined) {
     return undefined;
   }
   return writtenByAnother ? [...kept, ...caveatsOf(hit, kept)] : kept;
+};
+
+/**
+ * What a release in `person`'s name makes of `confidentiality`, by the
+ * exchange rule on their `User` atom (CFC §13.13.19.8): R-declassify adds a
+ * site's `released-to-site`, and R-need a browsing scope's `browser-task`, as
+ * `alternative`. A clause made up of caveats alone is kept as it is. A
+ * well-formed clause that has the person among its alternatives gains
+ * `alternative`, unless it holds it, and keeps its others. Any other clause is
+ * not the person's to add to, and nothing is released (`undefined`); neither
+ * is a label none of whose clauses names the person. `person` is the run's,
+ * compared exactly, and is never learned from the label.
+ */
+export const personRelease = (
+  confidentiality: readonly CfcConfClause[],
+  person: string,
+  alternative: CfcConfClause,
+): CfcConfClause[] | undefined => {
+  const released: CfcConfClause[] = [];
+  let persons = false;
+  for (const clause of confidentiality) {
+    const alternatives = clauseAlternatives(clause);
+    if (alternatives.length > 0 && alternatives.every(isCaveat)) {
+      // A caveat clause, such as one whose alternatives are tiers of one
+      // risk (CFC §10.1), is kept as it is; a short spelling of a caveat's
+      // kind is refused (CFC §5.6.1).
+      if (!caveatsAlone(clause)) {
+        return undefined;
+      }
+      released.push(clause);
+      continue;
+    }
+    if (!namesPerson(clause, person)) {
+      return undefined;
+    }
+    persons = true;
+    released.push(
+      alternatives.some((held) => deepEqual(held, alternative))
+        ? clause
+        : { anyOf: [...alternatives, alternative] },
+    );
+  }
+  return persons ? released : undefined;
+};
+
+/** Whether `clause` is made up of caveats alone, written as CFC spells them. */
+export const caveatsAlone = (clause: CfcConfClause): boolean => {
+  const kinds = clauseAlternatives(clause).map(caveatKind);
+  return kinds.length > 0 &&
+    kinds.every((kind) => kind?.startsWith(CONCEPTS) === true);
 };
 
 /** What one declassifier releases of a hit, and how. */
@@ -670,6 +722,9 @@ const asks = (pattern: RegExp, text: string): boolean => {
   });
 };
 
+/** Whether `atom` is a caveat, of whatever kind. */
+const isCaveat = (atom: unknown): boolean => caveatKind(atom) !== undefined;
+
 /** The kind of `atom` when it is a caveat, or `undefined`. */
 const caveatKind = (atom: unknown): string | undefined =>
   isObjectNotArray(atom) && atom.type === CFC_ATOM_TYPE.Caveat &&
@@ -677,10 +732,22 @@ const caveatKind = (atom: unknown): string | undefined =>
     ? atom.kind
     : undefined;
 
-/** Whether `clause` is the person's alone: their principal, and nothing else. */
-const isPersons = (clause: CfcConfClause, person: string): boolean =>
-  !isOrClause(clause) && isObjectNotArray(clause) &&
-  clause.type === CFC_ATOM_TYPE.User && clause.subject === person;
+/**
+ * Whether the person's principal is among the alternatives of `clause`, and
+ * the clause is well-formed: no alternative is one that no clause may hold, a
+ * caveat or an expiry (CFC §3.1.8).
+ */
+const namesPerson = (clause: CfcConfClause, person: string): boolean => {
+  const alternatives = clauseAlternatives(clause);
+  return alternatives.some((alternative) =>
+    isObjectNotArray(alternative) &&
+    alternative.type === CFC_ATOM_TYPE.User && alternative.subject === person
+  ) &&
+    alternatives.every((alternative) =>
+      isObjectNotArray(alternative) && typeof alternative.type === "string" &&
+      !FORBIDDEN_OR_CLAUSE_ALTERNATIVE_TYPES.has(alternative.type)
+    );
+};
 
 /**
  * The caveats free text another party wrote carries (CFC §5.6.1), of each

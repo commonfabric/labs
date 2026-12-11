@@ -65,7 +65,7 @@ export type AskAgentToolOutput =
 const MAIN_CEILING = browsingCeilingOf("main");
 
 const LEAF_SCHEMA_DESCRIPTION =
-  'One of {"type":"boolean"}, {"type":"number"}, {"type":"date"}, {"type":"enum","values":[...]}, {"type":"site"}, {"type":"url-ref"}, or {"type":"node-ref"}.';
+  'One of {"type":"boolean"}, {"type":"number"}, {"type":"date"}, {"type":"enum","values":[...]}, {"type":"site"}, {"type":"url-ref"}, {"type":"node-ref"}, or {"type":"passage"}.';
 
 const INPUT_SCHEMA: JSONSchema = {
   type: "object",
@@ -89,7 +89,7 @@ const INPUT_SCHEMA: JSONSchema = {
     answer: {
       type: "object",
       description:
-        `The schema of the answer. A value: ${LEAF_SCHEMA_DESCRIPTION} Or {"type":"record","fields":{name: value, ...}}, or {"type":"list","items": value or record,"maxItems": up to 50}. Only a logged-in agent may answer with a node-ref, which names an element you can act on with browser_act. There is no free text.`,
+        `The schema of the answer. A value: ${LEAF_SCHEMA_DESCRIPTION} Or {"type":"record","fields":{name: value, ...}}, or {"type":"list","items": value or record,"maxItems": up to 50}. Only a logged-in agent may answer with a node-ref, which names an element you can act on with browser_act. A passage is up to 500 characters of the page's own text, such as a name and an address, which you receive as a passage- token you cite in your answer to the person; you never read it. There is no other free text.`,
     },
     values: {
       type: "array",
@@ -124,6 +124,12 @@ export const askAgentTool: HarnessToolDefinition<
     const access = context.browsing;
     if (access?.role !== "main") {
       return refuse("ask_agent belongs to the main agent", "not_allowed");
+    }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return refuse(
+        "a passage reference goes only into your answer to the person",
+        "not_allowed",
+      );
     }
     if (context.runBrowsingAgent === undefined) {
       return refuse("this run cannot start agents", "not_allowed");
@@ -300,6 +306,7 @@ export const askAgentTool: HarnessToolDefinition<
       ...(outcome.status === "answered" && fits
         ? { value: outcome.value }
         : {}),
+      label: { confidentiality: [...outcome.confidentiality] },
     });
     if (!fits) {
       return {

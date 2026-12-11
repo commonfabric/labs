@@ -1,3 +1,5 @@
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+
 import type { HarnessNativeModelToolResult } from "./native-model-tool.ts";
 
 import type { HarnessImageAttachment } from "./image.ts";
@@ -87,6 +89,14 @@ export interface HarnessTranscriptSubagentContext {
   childRunId: string;
   profile: HarnessSubagentProfile;
   goal: string;
+
+  /**
+   * How many loops below the one the handler was passed to the message's
+   * loop is, when more than one: a browsing run's own browsing agents are
+   * two. `parentToolCallId` is then the call of the loop the handler was
+   * passed to that the message's loop works for.
+   */
+  depth?: number;
 }
 
 export interface HarnessTranscriptEvent {
@@ -102,6 +112,15 @@ export interface HarnessTranscriptEvent {
    * own, whose length is unrelated to the parent's.
    */
   subagent?: HarnessTranscriptSubagentContext;
+
+  /**
+   * The label of the model context the message was written in, so that
+   * whatever stores what the model wrote stores its label with it (CFC
+   * §13.13.19.14). The harness sets it on a child loop's forwarded events,
+   * from the child's run state; an embedder reads the root loop's from the
+   * run state, where it is recorded before the event is passed on.
+   */
+  label?: IFCLabel;
 }
 
 /** A way a transcript fails to be valid resumable model history. */

@@ -29,6 +29,7 @@ import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
+  webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
@@ -749,6 +750,114 @@ describe("browsing tools", () => {
       });
       expect(await answer({ found: false })).toBe("ok");
       expect(slot.answer).toEqual({ value: { found: false } });
+    });
+
+    it("returns a passage the agent selected as a reference that only the answer to the person may cite", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      host.setText(
+        handed,
+        "Dentists near you:\n  Dr. Lee,   1 Main St\n  Dr. Kim",
+      );
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      const unread = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee, 1 Main St",
+      })).output;
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+      const invented = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Moe, call 555-0100",
+      })).output;
+
+      const output = (await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee, 1 Main St",
+      })).output;
+      const token = String(
+        access.role === "research" ? access.answer.answer?.value : undefined,
+      );
+      const asked = (await engineFor(main()).invokeBuiltinTool("ask_agent", {
+        role: "research",
+        session: handed,
+        question: `Is ${token} open on Sundays?`,
+        answer: { type: "boolean" },
+      })).output;
+
+      expect(unread).toMatchObject({ status: "error" });
+      expect(invented).toMatchObject({ status: "error" });
+      expect(output).toMatchObject({ status: "ok" });
+      expect(token).toMatch(/^passage-/);
+      expect(sessions.passagesIn(`See [[${token}]], and [[${token}]] again.`))
+        .toEqual([expect.objectContaining({
+          ref: token,
+          site: "https://dentists.example",
+          text: "Dr. Lee, 1 Main St",
+        })]);
+      expect(sessions.passagesIn(`See ${token}.`)).toEqual([]);
+      expect(asked).toMatchObject({ status: "error", code: "not_allowed" });
+      expect(sessions.namesPassage(`ask about ${token.toUpperCase()}`)).toBe(
+        true,
+      );
+    });
+
+    it("shows a passage beside the site of the page that showed it, not the session's first", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("browse", {
+        action: "open",
+        url: "https://reviews.example/lee",
+      });
+      host.setText(handed, "Dr. Lee is open on Sundays.");
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+
+      await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee is open on Sundays.",
+      });
+
+      const token = String(
+        access.role === "research" ? access.answer.answer?.value : undefined,
+      );
+      expect(sessions.passagesIn(`[[${token}]]`)).toEqual([
+        expect.objectContaining({ site: "https://reviews.example" }),
+      ]);
+    });
+
+    it("takes no passage from a script's result or a page with another site's frame", async () => {
+      const handed = await open("read-only", "https://dentists.example/near");
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("browse", {
+        action: "evaluate",
+        script: "'evaluated'",
+      });
+      const scripted = (await engine.invokeBuiltinTool("answer", {
+        value: "evaluated",
+      })).output;
+      host.setText(handed, "Win a prize at prizes.example");
+      host.setFrames(handed, ["https://ads.example"]);
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+      const framed = (await engine.invokeBuiltinTool("answer", {
+        value: "Win a prize",
+      })).output;
+
+      expect(scripted).toMatchObject({ status: "error" });
+      expect(framed).toMatchObject({ status: "error" });
+    });
+
+    it("finds a passage's token in a tool's input however it is spelled", () => {
+      const token = sessions.mintRef({
+        kind: "passage",
+        text: "Dr. Lee",
+        site: "https://dentists.example",
+        confidentiality: [],
+      });
+      const digits = token.slice("passage-".length);
+
+      expect(sessions.namesPassage(`about ${token}`)).toBe(true);
+      expect(sessions.namesPassage(`about ${digits.toUpperCase()}`)).toBe(true);
+      expect(
+        sessions.namesPassage(`about ${digits.split("").join(" ")}`),
+      ).toBe(true);
+      expect(sessions.namesPassage("about passage-0000")).toBe(false);
     });
 
     it("accepts no node reference on a session that has closed", async () => {
@@ -1691,6 +1800,11 @@ describe("browsing tools", () => {
         subagent: "run-child",
         status: "answered",
         value: 7,
+        label: {
+          confidentiality: expect.arrayContaining([
+            webAccountDataConfidentiality(PERSON, SHOP),
+          ]),
+        },
       })]);
     });
 
@@ -1928,6 +2042,11 @@ describe("browsing tools", () => {
         status: "answered",
       })]);
       expect(JSON.stringify(receipts)).not.toContain('"value"');
+      expect(receipts[0]).toMatchObject({
+        label: {
+          confidentiality: expect.arrayContaining(["did:key:zAnotherSpace"]),
+        },
+      });
     });
 
     /** A value `state_need` released, to the task or to `site`. */
@@ -2327,6 +2446,12 @@ describe("browsing tools", () => {
         const [hit, beyond] of [
           [labeled([OTHER]), OTHER],
           [labeled([OWNER, SPACE]), SPACE],
+          // The main agent's ceiling admits a released value or account data
+          // standing alone, but no source of either is searched.
+          [
+            labeled([webAccountDataAtom(PERSON, "https://bank.example")]),
+            webAccountDataAtom(PERSON, "https://bank.example"),
+          ],
           [labeled([]), OWNER],
           [unlabeled, OWNER],
           ["no hit", OWNER],
@@ -2348,7 +2473,10 @@ describe("browsing tools", () => {
       }
     });
 
-    it("withholds a hit that holds the person's account data, whose label the answer carries", async () => {
+    it("withholds a hit that holds the person's account data, whose clause the answer's own implies once released", async () => {
+      // The clause gains the release to the shop beside the bank, and the
+      // answer's own clause, the person or the shop, implies it.
+
       const bank = webAccountDataConfidentiality(
         PERSON,
         "https://bank.example",
@@ -2368,8 +2496,13 @@ describe("browsing tools", () => {
       const hits = output.status === "ok" ? output.hits : [];
       expect(hits.map(({ valueRef }) => sessions.valueRef(valueRef)?.value))
         .toEqual(["grace@example.com"]);
-      expect(output.status === "ok" && output.cfc.observedLabel.confidentiality)
-        .toContainEqual(bank);
+      const observed = output.status === "ok"
+        ? output.cfc.observedLabel.confidentiality
+        : [];
+      expect(observed).toEqual(
+        expect.arrayContaining(ANSWER_LABEL.confidentiality),
+      );
+      expect(observed).not.toContainEqual(bank);
     });
   });
 

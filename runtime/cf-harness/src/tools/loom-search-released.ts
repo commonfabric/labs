@@ -22,6 +22,7 @@ import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import {
   answerReleased,
+  caveatsAlone,
   type DeclassifierHit,
   DETAIL_KINDS,
   type HitFacts,
@@ -31,6 +32,10 @@ import {
   releasedHits,
   searchedConfidentiality,
 } from "../browsing/declassifiers.ts";
+import {
+  BROWSING_CONSENT_ENDED,
+  BROWSING_GRANT_ENDED,
+} from "../browsing/sessions.ts";
 import {
   browsingCeilingOf,
   browsingInertLabel,
@@ -172,9 +177,18 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
         "loom_search_released belongs to the main agent",
       );
     }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return fail(
+        "not_allowed",
+        "a passage reference goes only into your answer to the person",
+      );
+    }
     const config = context.loomCommands;
     if (config === undefined) {
       return fail("not_allowed", "this run has no command host to search");
+    }
+    if (!access.sessions.consented) {
+      return fail("not_allowed", BROWSING_CONSENT_ENDED);
     }
     const { query, session: name, limit } = input;
     if (typeof query !== "string" || query.trim() === "") {
@@ -198,23 +212,28 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
         `limit is a whole number from 1 to ${MAX_RELEASED_HITS}`,
       );
     }
-    const { person } = access.sessions;
+    const { person, consent } = access.sessions;
+    // What is released rests on the consent the run holds as it searches, so
+    // a standing grant among it that ends before the release releases nothing.
+    const grant = access.sessions.standingGrantEnds;
     const site = session.site;
-    const { consent } = access.sessions;
     const release: Release = {
       site,
+      // A release the declassifiers do not tie to one request's words cites
+      // the first, so a release made while the run holds a standing grant
+      // rests on it, and ends with it.
       consents: [
-        ...consent.intents.map((intent) => ({
-          reference: intent.authorizedBy,
-          words: intent.prompt,
-        })),
         ...consent.standingGrants.map((grant) => ({
           reference: `want:${grant.want}`,
           words: grant.text,
         })),
+        ...consent.intents.map((intent) => ({
+          reference: intent.authorizedBy,
+          words: intent.prompt,
+        })),
       ],
     };
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
     // Which hits there are, whether there are any, and which sources are
     // missing is the person's data that the declassifiers decided on for the
     // site, so every answer carries a clause released to the site.
@@ -256,9 +275,9 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
       );
     }
     // Which hits there are depends on all that were searched, so the answer
-    // carries what their labels hold beside the person. A hit that cannot be
-    // read, or says nothing of whose it is, leaves nothing to say of any, and
-    // an answer that may depend on it goes to no site.
+    // carries what their labels hold that the person may not release. A hit
+    // that cannot be read, or says nothing of whose it is, leaves nothing to
+    // say of any, and an answer that may depend on it goes to no site.
     const hits: DeclassifierHit[] = [];
     for (const hit of outputs.hits) {
       const read = declassifierHitOf(hit);
@@ -271,11 +290,17 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
     if (searchedLabel === undefined) {
       return searched("refused", UNLABELED, [cfcAtom.user(person)]);
     }
+    // Search reads only sources whose clauses are the person's or caveats
+    // (CFC §13.13.19.8); an answer one of any other kind took part in is
+    // released to no one.
     const confidentiality = [...answerLabel, ...searchedLabel];
-    if (!access.sessions.admits(MAIN_CEILING, confidentiality)) {
+    if (
+      !searchedLabel.every(caveatsAlone) ||
+      !access.sessions.admits(MAIN_CEILING, confidentiality)
+    ) {
       return searched(
         "refused",
-        "the search read data that is not the person's alone",
+        "the search read data that is not the person's to release",
         searchedLabel,
       );
     }
@@ -286,6 +311,9 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
       (hosts) => access.sessions.siteOf(hosts, context.signal),
     )).slice(0, limit ?? MAX_RELEASED_HITS);
     context.signal?.throwIfAborted();
+    if (grant?.aborted === true) {
+      return searched("refused", BROWSING_GRANT_ENDED, searchedLabel);
+    }
     const statuses = isObjectNotArray(outputs.source_status)
       ? outputs.source_status
       : {};

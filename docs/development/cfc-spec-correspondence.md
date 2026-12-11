@@ -673,9 +673,13 @@ The labels and release rules of agent browsing in separate sessions
 (`runtime/cf-harness/src/cfc-browsing.ts`, `runtime/cf-harness/src/browsing/`,
 and the agent runner's `runtime/agent-runner/src/local-jobs/`) implement
 §13.13.19 as [specs#113](https://github.com/commonfabric/specs/pull/113) merged
-it, at `ce9ff248`. Where specs#118 and specs#125 have since changed it, the code
-does not yet follow, and those points are departures too. The sites where the code departs from it carry the
-`SPEC-PENDING` marker naming specs#113, and the conformance statement's §12 and
+it, at `ce9ff248`, and as
+[specs#118](https://github.com/commonfabric/specs/pull/118) changed it. Where
+[specs#125](https://github.com/commonfabric/specs/pull/125) has since changed
+it, the code does not yet follow, and those points are departures too. The sites
+where the code departs from it carry the `SPEC-PENDING` marker naming
+[specs#126](https://github.com/commonfabric/specs/pull/126), the pending change
+to §13.13.19 that takes these points up, and the conformance statement's §12 and
 the design document list each departure. One of them admits more than
 §13.13.19: an input that enters a value into a field of a form with a card field
 is judged by checkers where step 3 of §13.13.19.9 has code refuse it. That
@@ -697,7 +701,15 @@ a value are held by reference, brings a value to the need's level with
 the rule on the person's `User` atom (§13.13.19.8). The two release functions,
 `releaseNeedToTask()` and `releaseNeedToSite()`, refuse unless every condition
 the section names holds, and read the need's own schema again to do so, so each
-is fail-closed at the strict default. The other functions are helpers that
+is fail-closed at the strict default. As the pending
+[specs#126](https://github.com/commonfabric/specs/pull/126) has it, each also
+refuses a value read in a signed-in session, which only a need with `at` would
+release, and `releaseNeedToTask()` one that holds a payment card number, which
+the tool replaces with words before it binds the value to its evidence; every
+need to the task that comes to an outcome, `none` included, is counted before
+its search; and `none` is released with the same evidence as a value, bound to
+the digest of `null`, under a label that carries the stating agent's context
+unchanged. The other functions are helpers that
 decide nothing by themselves. A string's `pattern` is checked by
 `need-pattern.ts` in time linear in the string, and a schema whose patterns
 would cost more than a fixed amount of work to check is refused when the need is
@@ -716,7 +728,7 @@ that agent holds only `answer`. CFS searches only the person's own connector
 sources for a browsing run (§13.13.19.8). The tool does not rest on that: it
 refuses a need whose search answered with a hit that is not the person's alone,
 and the refusal keeps that hit's clauses.
-The count of releases to the task, the released values and their references are
+The count of needs to the task, the released values and their references are
 held in memory by the run's `BrowsingSessions`; a run resumed in a new process
 starts a new count, so the limit of eight holds for each process of a run and
 not across a resumption. That admission carries no `SPEC-PENDING` marker

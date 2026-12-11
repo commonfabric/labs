@@ -65,6 +65,7 @@ describe("local-job host mounts", () => {
       token: "token",
       kick: () => {},
       cancel: (id) => store.requestCancel(id),
+      wantChanged: (change) => store.wantChanged(change),
     });
     const post = (body: Record<string, unknown>) =>
       handle(

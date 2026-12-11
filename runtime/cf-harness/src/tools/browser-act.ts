@@ -152,6 +152,12 @@ export const browserActTool: HarnessToolDefinition<
     if (access?.role !== "main") {
       return refuse("browser_act belongs to the main agent", "not_allowed");
     }
+    if (access.sessions.namesPassage(JSON.stringify(input))) {
+      return refuse(
+        "a passage reference goes only into your answer to the person",
+        "not_allowed",
+      );
+    }
     const request = parseRequest(input);
     if (request.error !== undefined) {
       return refuse(request.error);

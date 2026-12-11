@@ -27,6 +27,7 @@ import {
   MAX_TASK_RELEASES,
   NEED_CONSENTED,
   NEED_RELEASED,
+  NONE_DIGEST,
   parseNeed,
 } from "../../src/browsing/needs.ts";
 import { BrowsingSessions } from "../../src/browsing/sessions.ts";
@@ -34,6 +35,7 @@ import {
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
+  webAccountDataAtom,
 } from "../../src/cfc-browsing.ts";
 import type { BrowsingReceipt } from "../../src/contracts/browsing-receipt.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
@@ -50,6 +52,10 @@ const CLINIC = "https://clinic.example";
 
 /** The owner clause CFS puts on the person's data. */
 const OWNER = { type: CFC_ATOM_TYPE.User, subject: PERSON };
+/** What an agent holds once it has read the clinic's signed-in pages. */
+const SIGNED_IN: CfcConfClause = {
+  anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
+};
 const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
 
 /** The consent of a run the person started with a direct command. */
@@ -293,6 +299,14 @@ describe("state_need", () => {
     artifactRoot = await Deno.makeTempDir({ prefix: "cf-harness-need-" });
     host = new FakeBrowserHost();
     counter = 0;
+    newRun();
+  });
+
+  /**
+   * Starts another run, with sessions and receipts of its own, so that the
+   * needs it states are counted afresh.
+   */
+  const newRun = () => {
     receipts = [];
     sessions = new BrowsingSessions(host, {
       person: PERSON,
@@ -303,7 +317,7 @@ describe("state_need", () => {
       },
       mintNameSuffix: () => `${++counter}`,
     });
-  });
+  };
 
   afterEach(async () => {
     await Deno.remove(artifactRoot, { recursive: true });
@@ -321,6 +335,9 @@ describe("state_need", () => {
       holding?: CfcConfClause[];
       found?: unknown;
       consents?: boolean;
+
+      /** Called as the finder is asked. */
+      finding?: () => void;
     } = {},
   ) => {
     const engine = new CfHarnessEngine({
@@ -349,6 +366,7 @@ describe("state_need", () => {
     const asked: BrowsingAgentSpec[] = [];
     engine.setBrowsingAgentRunner((spec): Promise<BrowsingAgentOutcome> => {
       asked.push(spec);
+      if (spec.role === "finder") options.finding?.();
       return Promise.resolve(
         spec.role === "finder"
           ? {
@@ -432,9 +450,62 @@ describe("state_need", () => {
       type: "need",
       outcome: "released",
       need: { ...OFFICE },
+      label: { confidentiality: output.cfc.observedLabel.confidentiality },
     }));
     expect(JSON.stringify(receipts)).not.toContain("94110");
-    expect(sessions.releasedToTask).toBe(1);
+    expect(sessions.taskNeeds).toBe(1);
+  });
+
+  describe("a run whose standing grant ends", () => {
+    /** Gives the run the want's grant beside `intents`, and returns its end. */
+    const granted = (intents: BrowsingConsent["intents"] = []) => {
+      const ends = new AbortController();
+      sessions = new BrowsingSessions(host, {
+        person: PERSON,
+        browsingScope: "scope-1",
+        consent: {
+          intents,
+          standingGrants: [{ want: "want-1", text: "keep my teeth seen to" }],
+        },
+        standingGrantEnds: ends.signal,
+        onReceipt: (receipt) => {
+          receipts.push(receipt);
+        },
+      });
+      return ends;
+    };
+
+    it("releases nothing when the grant the need rested on ends before the release", async () => {
+      await using commandHost = answering([card()]);
+      const ends = granted();
+
+      const { output } = await state(commandHost.url, OFFICE, {
+        finding: () => ends.abort(),
+      });
+
+      expect(output).toMatchObject({ status: "error", code: "refused" });
+      expect(JSON.stringify(output)).not.toContain("94110");
+      expect(sessions.taskNeeds).toBe(0);
+      expect(receipts.at(-1)).toMatchObject({
+        type: "need",
+        outcome: "refused",
+        reason: "consent-ended",
+      });
+    });
+
+    it("searches nothing for a run left with no consent, and releases as before while the grant holds", async () => {
+      await using commandHost = answering([card()]);
+      const ends = granted();
+
+      const before = await state(commandHost.url, OFFICE);
+      ends.abort();
+      const searched = commandHost.requests.length;
+      const after = await state(commandHost.url, OFFICE);
+
+      expect(before.output.status).toBe("released");
+      expect(after.output).toMatchObject({ status: "error", code: "refused" });
+      expect(commandHost.requests.length).toBe(searched);
+    });
   });
 
   it("lets the main agent read the closed forms of a value and holds its other strings by reference", async () => {
@@ -501,7 +572,7 @@ describe("state_need", () => {
     expect(asked[0].question).toContain("the place where the person works");
     expect(asked[0].question).toContain("every website the task visits");
     expect(commandHost.requests).toEqual([]);
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
     // The record of the run shows the need that was refused.
     expect(receipts.at(-1)).toMatchObject({
       type: "need",
@@ -588,27 +659,10 @@ describe("state_need", () => {
       .toContainEqual(READ_A_PAGE[0]);
   });
 
-  it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
-    await using empty = answering([]);
-    await using read = answeringWith([], [...READ, ...UNASKED]);
-    await using full = answering([card()]);
-    await using fullRead = answeringWith([card()], [...READ, ...UNASKED]);
-    const outcomes = [
-      await state(empty.url, OFFICE),
-      await state(read.url, OFFICE),
-      await state(fullRead.url, OFFICE, { found: { found: false } }),
-      await state(full.url, OFFICE, { found: { found: false } }),
-      await state(full.url, OFFICE, {
-        found: { found: true, value: "1 Main St, 94110 San Francisco" },
-      }),
-      await state(full.url, OFFICE, { found: "94110" }),
-    ];
-    // Each form of a row that was read, beside no other.
-    for (const row of READ) {
-      await using alone = answeringWith([], [row]);
-      outcomes.push(await state(alone.url, OFFICE));
-    }
-
+  /** What a need to the task answers when it is released with no value. */
+  const expectNone = (
+    outcomes: readonly { output: StateNeedToolOutput }[],
+  ) => {
     for (const { output } of outcomes) {
       const { outputId: _, ...rest } = output;
       expect(rest).toEqual({
@@ -621,18 +675,74 @@ describe("state_need", () => {
                 browserTaskAtom({ person: PERSON, browsingScope: "scope-1" }),
               ],
             }],
-            integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }],
+            integrity: [{ type: CFC_ATOM_TYPE.InjectionSafe }, {
+              type: NEED_RELEASED,
+              need: { ...OFFICE },
+              browsingScope: "scope-1",
+              intentId: "intent-1",
+              basis: "uninfluenced",
+              valueDigest: NONE_DIGEST,
+            }],
           },
         },
       });
     }
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(outcomes.length);
     expect(receipts.filter((receipt) => receipt.type === "need")).toEqual(
-      outcomes.map(() => expect.objectContaining({ outcome: "none" })),
+      outcomes.map(({ output }) =>
+        expect.objectContaining({
+          outcome: "none",
+          evidence: output.cfc?.observedLabel.integrity?.slice(1),
+          label: { confidentiality: output.cfc?.observedLabel.confidentiality },
+        })
+      ),
     );
     expect(receipts).not.toContainEqual(
       expect.objectContaining({ reason: expect.anything() }),
     );
+  };
+
+  it("answers none, and nothing else, whether the search held nothing, the finder found nothing, or the value did not fit the schema", async () => {
+    await using empty = answering([]);
+    await using read = answeringWith([], [...READ, ...UNASKED]);
+    await using full = answering([card()]);
+    await using fullRead = answeringWith([card()], [...READ, ...UNASKED]);
+    expectNone([
+      await state(empty.url, OFFICE),
+      await state(read.url, OFFICE),
+      await state(fullRead.url, OFFICE, { found: { found: false } }),
+      await state(full.url, OFFICE, { found: { found: false } }),
+      await state(full.url, OFFICE, {
+        found: { found: true, value: "1 Main St, 94110 San Francisco" },
+      }),
+      await state(full.url, OFFICE, { found: "94110" }),
+    ]);
+  });
+
+  it("answers none for each form of a row of a source that was read", async () => {
+    for (const row of READ) {
+      newRun();
+      await using alone = answeringWith([], [row]);
+      expectNone([await state(alone.url, OFFICE)]);
+    }
+  });
+
+  it("counts every need to the task that has an outcome, none included, and refuses the next before anything is searched", async () => {
+    await using empty = answering([]);
+    for (let need = 0; need < MAX_TASK_RELEASES; need++) {
+      expect((await state(empty.url, OFFICE)).output.status).toBe("none");
+    }
+    const searches = empty.requests.length;
+
+    const refused = await state(empty.url, OFFICE);
+
+    expect(refused.output).toMatchObject({ status: "error", code: "refused" });
+    expect(empty.requests.length).toBe(searches);
+    expect(receipts.at(-1)).toMatchObject({
+      outcome: "refused",
+      reason: "count",
+    });
+    expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
   });
 
   /** What a need that failed for a source answers, whatever the source. */
@@ -679,8 +789,9 @@ describe("state_need", () => {
         leftOut,
       });
     }
-    // Each alone, beside one source that was read.
+    // Each alone, beside one source that was read, each in a run of its own.
     for (const [row, source, reason] of LEFT_OUT) {
+      newRun();
       await using one = answeringWith([], ["ok", row]);
       expect((await state(one.url, OFFICE)).output).toMatchObject({
         status: "none",
@@ -688,6 +799,7 @@ describe("state_need", () => {
       });
     }
     // A search that left none out names none.
+    newRun();
     await using whole = answeringWith([], READ);
     expect((await state(whole.url, OFFICE)).output).not.toHaveProperty(
       "leftOut",
@@ -721,7 +833,9 @@ describe("state_need", () => {
 
   it("answers failed, and not none, when nothing was found and a source that was asked was not read", async () => {
     for (const row of UNREAD) {
-      // Beside rows of sources that were read or were not asked.
+      // Beside rows of sources that were read or were not asked, in a run of
+      // its own, since each such need keeps its count.
+      newRun();
       const rows = [...READ, ...UNASKED, row];
       await using hitless = answeringWith([], rows);
       await using full = answeringWith([card()], rows);
@@ -796,6 +910,7 @@ describe("state_need", () => {
     ];
 
     for (const [index, search] of searches.entries()) {
+      newRun();
       await using hitless = search([]);
       await using full = search([card()]);
       const outcomes = [
@@ -871,7 +986,7 @@ describe("state_need", () => {
         reason,
       });
     }
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
   });
 
   it("starts no finder over a hit that is another person's or unlabeled, refuses the need by name, and its answer then goes nowhere", async () => {
@@ -954,7 +1069,112 @@ describe("state_need", () => {
       valueDigest: digestOfValue("M-123456"),
       intentId: "intent-1",
     });
-    expect(sessions.releasedToTask).toBe(0);
+    expect(sessions.taskNeeds).toBe(0);
+  });
+
+  it("holds every form of a value released to one site by reference, and carries what the stating agent read on it", async () => {
+    await using commandHost = answering([card()]);
+    const clinic = await openClinic();
+
+    const { output } = await state(commandHost.url, {
+      what: "whether the person has dental insurance",
+      level: "exact",
+      schema: { type: "boolean" },
+      why: "to answer the clinic's intake form",
+      to: clinic,
+    }, { holding: READ_A_PAGE, found: { found: true, value: true } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    expect(output.value).not.toBe(true);
+    const ref = sessions.valueRef(String(output.value));
+    expect(ref).toMatchObject({ value: "true" });
+    expect(ref?.confidentiality).toContainEqual(READ_A_PAGE[0]);
+    expect(output.cfc.observedLabel.confidentiality).toContainEqual(
+      READ_A_PAGE[0],
+    );
+  });
+
+  it("carries what the stating agent read on an outcome of none, unreleased", async () => {
+    await using empty = answering([]);
+
+    const { output } = await state(empty.url, OFFICE, {
+      holding: [SIGNED_IN, ...READ_A_PAGE],
+      consents: true,
+    });
+
+    expect(output).toMatchObject({ status: "none" });
+    expect(output.cfc?.observedLabel.confidentiality).toContainEqual(SIGNED_IN);
+    expect(output.cfc?.observedLabel.confidentiality).toContainEqual(
+      READ_A_PAGE[0],
+    );
+  });
+
+  it("keeps the count of a need whose search read the person's sources, and gives back that of one whose search told nothing", async () => {
+    await using unread = answeringWith([], UNREAD);
+    await using down = startCommandHost({
+      run: () => new Response("down", { status: 500 }),
+    });
+
+    const notRead = await state(unread.url, OFFICE);
+    const failed = await state(down.url, OFFICE);
+
+    expect(notRead.output).toMatchObject({ status: "error", code: "failed" });
+    expect(failed.output).toMatchObject({ status: "error", code: "failed" });
+    expect(sessions.taskNeeds).toBe(1);
+  });
+
+  it("counts needs stated at once one at a time, and refuses all past the eighth", async () => {
+    await using empty = answering([]);
+
+    const outcomes = await Promise.all(
+      Array.from(
+        { length: MAX_TASK_RELEASES + 1 },
+        () =>
+          state(empty.url, OFFICE, { holding: READ_A_PAGE, consents: true }),
+      ),
+    );
+
+    expect(outcomes.map(({ output }) => output.status).sort()).toEqual([
+      "error",
+      ...Array(MAX_TASK_RELEASES).fill("none"),
+    ]);
+    expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
+  });
+
+  it("releases a value to the task with words in place of a payment card number", async () => {
+    await using commandHost = answering([card()]);
+    const card4 = "4111 1111 1111 1111";
+
+    const { output } = await state(commandHost.url, {
+      ...OFFICE,
+      schema: { type: "string", maxLength: 80 },
+    }, { found: { found: true, value: `paid with ${card4}` } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    const value = sessions.valueRef(String(output.value))?.value;
+    expect(value).toMatch(/^paid with \S/);
+    expect(value).not.toContain(card4);
+    expect(value).not.toContain("1111");
+  });
+
+  it("releases a value to a site though the stating agent holds that site's account data, which stays unreleased", async () => {
+    await using commandHost = answering([card()]);
+    const clinic = await openClinic();
+
+    const { output } = await state(commandHost.url, {
+      what: "the person's insurance membership number",
+      level: "exact",
+      schema: { type: "string", maxLength: 40 },
+      why: "to enter it in the profile at the clinic",
+      to: clinic,
+    }, { holding: [SIGNED_IN], found: { found: true, value: "M-123456" } });
+
+    if (output.status !== "released") throw new Error(output.status);
+    const ref = sessions.valueRef(String(output.value));
+    expect(ref?.confidentiality).toContainEqual(SIGNED_IN);
+    expect(ref?.confidentiality).toContainEqual({
+      anyOf: [OWNER, releasedToSiteAtom(PERSON, CLINIC)],
+    });
   });
 
   it("refuses a need whose shape or schema code cannot check, before anything is searched", async () => {

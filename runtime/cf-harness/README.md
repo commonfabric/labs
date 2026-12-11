@@ -4029,55 +4029,72 @@ and the runner refuses a message `context` of any other shape. A message
 delivered to a running job adds its intent to the run's consent from the turn it
 arrives, and one that opens a follow-up job is that job's intent. The follow-up
 job inherits neither the earlier job's intent nor its grant. The consent checker
-is shown each request, in order, and the grant's text.
+is shown each request, in order, and the grant's text. When the command host
+says that the grant has ended, the embedder aborts the run's
+`standingGrantEnds`: the grant leaves the run's consent, and the harness
+withdraws each request to the person made while the run held it that the person
+has not answered, and sends no action allowed by a verdict given then. A run
+left with no consent sends the host nothing more. When the browsing scope ends
+while the run goes on, the embedder aborts `scopeEnds`, and the run lists, finds
+and reaches none of the scope's locked-down sessions from then on.
 
-Whether a run browses is decided once, before it starts, from the person's words
-and nothing else of theirs (`isBrowsingTask` in `src/browsing/browsing-task.ts`,
-a strict rule apart from the ones that orient a run). A run with a browser host
-browses when the person consented to its words, the words hold a sign that they
-ask for the web (an address, a domain, a site's name, a word such as "online",
-or a request that opens with an act such as "buy"), and they hold no sign of the
-person's own: themself, their data on this device, or what others told them.
-What a site they name keeps for them, such as their orders, is not such a sign.
-When the rule is unsure, the run is ordinary: it holds no browsing tool, and is
-as a run without a host. A job that browses is given its task and the harness's
-own instructions, and none of the job's instructions, context, pieces,
-attachments, result schema, tags, domains or depth, nor an ordinary run's
-transcript, since nothing labels them. Its tools are the same for every job, its
-result is its final answer's text, and its workspace is shared with no job that
-does not browse. A message to it is delivered only when the person consented to
-it and the rule lets it follow; otherwise it waits and opens a follow-up job.
+Nothing decides, before a job starts, whether it browses (CFC BD33). A run with
+a browser host and the person's consent to its words has a `BrowsingStarter`
+(`src/browsing/starter.ts`) and the tool `start_browsing`
+(`src/tools/start-browsing.ts`). Its agent works as any agent does, looks in the
+person's data first where the answer may be there, and starts a browsing run
+where it judges the web would help, under fixed guidance. A run without that
+consent starts none, and has no browser.
 
-A follow-up to a job that browsed inherits its sign of the web. When its words
-would not browse without that, it holds the job's transcript and labels, if the
-two are for the same person in the same browsing scope and the transcript is all
-labeled. Otherwise it starts with the earlier prompts of the conversation's jobs
-that browsed in the scope. An ordinary job after one that browsed goes on from
-the nearest ordinary job before it. The run state records whose browsing a run
-does and in which scope (`browses`), and the harness refuses to continue a run
-across that, or to resume one that browsed. A browsing job's report keeps the
-label of all its run read, as `resultLabel`.
+`start_browsing` runs a browsing run's main agent as the agent's child, in an
+engine of its own with the `browsing-run` profile: the browsing tools, a model
+context of its own, and the job's one `BrowsingSessions`. The start releases its
+task text. R-prompt covers it when the agent has observed only the person's
+consented words, having called no tool and been given nothing else; otherwise
+the start is a need to the task that R-need releases on a basis, the agent's
+context having no caveat or the consent checker having judged the start and its
+needs together. What the agent was given beyond the person's words, which
+nothing labels, counts as their data with both caveats of text someone else
+wrote. A clause that is not the person's to add to refuses the start; a clause
+scoped to one site, account data or a value released there, stays as it is and
+confines the main agent to that site; and an agent whose released context holds
+the material-risk caveat gives `request: true`, so that code copies the person's
+latest consented words as the task. Values the agent found and supplies as needs
+are released to the task, counted, into the main agent's first message, or to
+one site, held until the main agent opens a locked-down session there. Each
+start, refused or not, is recorded in a `start` receipt. The run's answer, the
+main agent's final text, returns with the label of everything it read, and the
+agent observes it only where its read ceiling admits that label. A message to
+the job reaches its agent: one that arrives while a run works stops the run, and
+the agent may give it to the run by starting it again with `continues: true`;
+the run state records where the latest run is (`browsingRun`), and a follow-up
+carries that, so a later job's agent goes on from it too, when it browsed for
+the same person in the same browsing scope and its transcript is all labeled.
+The run state of a browsing run records whose browsing it does and in which
+scope (`browses`), and the harness refuses to continue or resume such a run as a
+job. A job's report keeps the label of all its run read, as `resultLabel`, and
+the runner stores each turn's text and each receipt with its label.
 
-A run that browses holds each payment card number the person wrote as a
+A job that may browse holds each payment card number the person wrote as a
 reference that no model reads (`src/browsing/card-numbers.ts`): 13 to 19 digits
 that start with 2 to 9, pass the Luhn check, and are grouped as cards print
 them, with one kind of separator; a number written otherwise is not found. In
-the prompt, the standing grant's words, each delivered message, the earlier
-prompts the instructions quote, and a continued run's prompt, the harness
-replaces each number with a reference that names its last four digits; a number
-in words no consent of the run covers becomes words that say what it was. Only
-`browser_act` on a locked-down session enters it, into a card form, under the
-label of the person's words, as an elevated input on a page that code checks
-loaded over verified TLS, before the checkers run and again after. No reader
-agent is handed one.
+the prompt, the standing grant's words, each delivered message, the
+instructions, and a continued run's prompt, the harness replaces each number
+with a reference that names its last four digits; a number in words no consent
+of the run covers becomes words that say what it was. Only `browser_act` on a
+locked-down session enters it, into a card form, under the label of the person's
+words, as an elevated input on a page that code checks loaded over verified TLS,
+before the checkers run and again after. No reader agent is handed one.
 
 The words the person gives a run are theirs: the run's model context holds each
 prompt and message, from before the model reads it, as `User(<person>)` with the
 alternative
 `Resource{class="browser-task", subject=<person>, scope.browsingScope}`, which
 every site a session of that browsing scope contacts may receive. The browsing
-scope is the want the job runs, or else its conversation's first job, and every
-agent of the run may observe the task's words.
+scope is the conversation the command host names, or else the want the job runs,
+or else its conversation's first job, and every agent of the run may observe the
+task's words.
 
 Every result carries CFC labels (`src/cfc-browsing.ts`), as the CFC
 specification's §13.13.19 rules. For each site of the page, a result carries the
@@ -4095,23 +4112,21 @@ session shows what a stranger would see. Page content with a frame of another
 site where the person's state may be, by the host's report, carries that site's
 account data too, so no agent of the session's site reads it. The agent runner
 keeps the record of a browsing scope, its open locked-down sessions and their
-labels, for the scope's later jobs. It keeps 100 of a person's records, and any
-more that jobs hold, those with an open session first and then those last
-written, each up to 2^20 characters of JSON; a later job of a scope whose record
-was dropped starts with no session. A typed answer carries the label of
-everything its agent read; an answer whose every path is inert, which is every
-answer without a site or a URL reference (whose holder learns its site), drops
-the injection caveat and is marked `InjectionSafe`, and keeps the influence
-caveat. Beyond page caveats, which answer to what an agent may read rather than
-to its ceiling, each agent's ceiling admits the task's words, and the person's
-account data and released values on its own sites, and nothing else of the
-person's. The main agent's sites, for both, are all sites; a logged-in agent's
-are its own session's, for account data; a reader's, a checker's and a consent
-checker's are their own, for both; and a research agent has none. A finder's
-ceiling alone also admits the person's own data that nothing has released, which
-is what a search for a stated need returns; a finder holds only `answer`. A
-result the agent may not observe is reported as having run, with nothing of the
-page.
+labels, for the scope's later jobs, until the command host says that the want of
+the scope's latest job is no longer live; a later job of a scope that has ended
+starts with no session. A typed answer carries the label of everything its agent
+read; an answer whose every path is inert, which is every answer without a site
+or a URL reference (whose holder learns its site), drops the injection caveat
+and is marked `InjectionSafe`, and keeps the influence caveat. Beyond page
+caveats, which answer to what an agent may read rather than to its ceiling, each
+agent's ceiling admits the task's words, and the person's account data and
+released values on its own sites, and nothing else of the person's. The main
+agent's sites, for both, are all sites; a logged-in agent's are its own
+session's, for account data; a reader's, a checker's and a consent checker's are
+their own, for both; and a research agent has none. A finder's ceiling alone
+also admits the person's own data that nothing has released, which is what a
+search for a stated need returns; a finder holds only `answer`. A result the
+agent may not observe is reported as having run, with nothing of the page.
 
 `loom_search_released` searches the person's data for something to enter on one
 locked-down session's site. `loom search` returns each hit with its label and
@@ -4132,24 +4147,26 @@ as trusted code, under that consent:
 
 A sender's site comes only from the browser host's `site-of`, asked only about
 hits that could be released. When the host cannot answer, those hits are
-withheld. A released hit keeps each clause that is the person's alone with
-released-to-site as one more alternative, and keeps its caveats. Text another
-party wrote also gains both page caveats. Its integrity holds `ReleaseDecided`,
-which names the declassifier, the site, a digest of what was released, and the
-consent: an intent, or `want:<id>` for a standing grant. A hit with any other
-clause, with no label, or with no clause of the person's data is withheld.
-Withheld hits leave no trace in the result, except that they can take places
-among the hundred hits search gives. A hit's value is entered, or handed to a
-reader, only in a run that holds that consent. Only a reader reads a hit's text.
-Each hit reaches the main agent as a value reference, with its kind and
-declassifier, which are words the harness fixes. The harness reports as missing
-each source a declassifier reads that the search's per-source status does not
-show as answering. That status never reaches the main agent, nor do the command
-host's words when a search fails. Every answer, a failure included, carries a
-clause released to the site for what it tells, and every clause of the hits
-searched that is not the person's alone, so a main agent that has searched for a
-site acts only on that site from then on, and an answer with someone else's data
-in it, or an unlabeled hit, is withheld whole.
+withheld. A released hit keeps each clause that has the person among its
+alternatives, with its other alternatives and released-to-site as one more, and
+keeps its caveats. Text another party wrote also gains both page caveats. Its
+integrity holds `ReleaseDecided`, which names the declassifier, the site, a
+digest of what was released, and the consent: an intent, or `want:<id>` for a
+standing grant. A hit with any other clause, with no label, or with no clause of
+the person's data is withheld, and so is a value read in a signed-in session,
+which no declassifier's rule covers. Withheld hits leave no trace in the result,
+except that they can take places among the hundred hits search gives. A hit's
+value is entered, or handed to a reader, only in a run that holds that consent.
+Only a reader reads a hit's text. Each hit reaches the main agent as a value
+reference, with its kind and declassifier, which are words the harness fixes.
+The harness reports as missing each source a declassifier reads that the
+search's per-source status does not show as answering. That status never reaches
+the main agent, nor do the command host's words when a search fails. Every
+answer, a failure included, carries a clause released to the site for what it
+tells, and the caveats of the hits searched, so a main agent that has searched
+for a site acts only on that site from then on. An answer that a hit with any
+other clause took part in, someone else's data among them, or an unlabeled hit,
+is withheld whole.
 
 `state_need` releases what the task needs of the person's data (CFC
 §13.13.19.13, merged with specs#125 after the pinned snapshot, so its deciding
@@ -4173,10 +4190,14 @@ applies them in this order:
    label of the main agent's context holds no caveat. Otherwise the consent
    checker is asked whether the person's request covers the need, and its `true`
    is recorded as `NeedConsented`. With neither, the tool answers with the error
-   `refused` before any search, and so does a ninth need for the task: a run
-   releases to the task at most eight times. A refusal tells only of the need
-   and of what its agent had read, and nothing of the person's data. A need to a
-   site takes no basis: R-declassify decides it.
+   `refused` before any search. Once its basis is settled, a need for the task
+   is counted before anything is searched, and a run counts at most eight; the
+   ninth is `refused` too. A need keeps its count once its search has read the
+   person's sources, whether it comes to a value, to `none` or to `failed`,
+   since each says something of their data; one whose search told nothing, or
+   that stopped with an exception, gives it back. A refusal tells only of the
+   need and of what its agent had read, and nothing of the person's data. A need
+   to a site takes no basis: R-declassify decides it.
 3. **The search.** `loom search` runs with `what` as its query. A search that
    finds nothing answers `none`. A search that gave no answer is an error and
    not an outcome, as it is for `loom_search_released`: `failed` when the search
@@ -4260,27 +4281,43 @@ applies them in this order:
    tool. Code brings its value to the need's level (a date to a month or a year
    by code; otherwise the finder's answer is taken as at the level, with
    `Generalized` evidence naming the finder) and validates it against the
-   schema.
+   schema. For the task, each payment card number in a string of the value is
+   first replaced by words that say one was there (CFC §13.13.19.15), and the
+   release refuses a value that still holds one.
 5. **The release.** For the task, R-need adds the `browser-task` alternative to
    every clause that holds the person's `User` atom, with `NeedReleased`
    evidence. For a site, R-declassify adds `released-to-site`, with
    `ReleaseDecided` evidence whose `declassifier` is `stated-need`. Caveat
-   clauses are kept unchanged.
+   clauses are kept unchanged. A value whose label holds a site's account data,
+   which was read in a signed-in session, is released by neither: only a need
+   that names that site would release it (BD36). The outcome `none` is released
+   in the same way and carries the same evidence, bound to the digest of `null`,
+   which no need's schema admits. The outcome, and a released value's
+   references, also carry the label of the main agent's context unchanged.
 
 A need whose search answered with the person's own data has one of two outcomes,
-`released` and `none`, and `none` does not say which step refused. Of a released
-value, the main agent reads the closed forms (booleans, numbers, dates,
-enumeration members) and receives every other string as an opaque value
-reference. A value released to the task may be quoted to a research agent
-through `ask_agent`'s `values`, and entered on a locked-down session with
-`browser_act`; one released to a site is entered only on that site. Each need
-leaves a `need` receipt with the need as code checked it and its outcome,
-`released`, `none`, `refused` or `failed`, and for the last two a `reason`. The
-count of releases to the task, the released values and their references are held
-in memory by the run's `BrowsingSessions`, so a run that is resumed in a new
-process starts a new count and holds none of the earlier references. A question
-to a research agent that quotes a value released to the task leaves fixed words
-in its receipt.
+`released` and `none`, and `none` does not say which step refused. Of a value
+released to the task, the main agent reads the closed forms (booleans, numbers,
+dates, enumeration members) and receives every other string as an opaque value
+reference. Of a value released to a site it reads nothing: every part of it is a
+reference, since it enters the value there blind. A value released to the task
+may be quoted to a research agent through `ask_agent`'s `values`, and entered on
+a locked-down session with `browser_act`; one released to a site is entered only
+on that site. Each need leaves a `need` receipt with the need as code checked it
+and its outcome, `released`, `none`, `refused` or `failed`, for the last two a
+`reason`, and for an outcome its evidence. The count of needs to the task, the
+released values and their references are held in memory by the run's
+`BrowsingSessions`, so a run that is resumed in a new process starts a new count
+and holds none of the earlier references. A question to a research agent that
+quotes a value released to the task leaves fixed words in its receipt.
+
+A research, logged-in or reader agent may answer a `passage` leaf with at most
+500 characters of text a page of its session showed it (CFC BD34), which reaches
+the main agent as a `passage-` token whose text, that page's site, and label the
+run's sessions keep. The main agent cites a passage in its answer to the person
+as `[[passage-…]]`, and each of its tools refuses an input that names one. The
+agent runner keeps the passages a completed answer cites, with their labels, for
+the person's display.
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

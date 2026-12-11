@@ -283,7 +283,7 @@ describe("loom-search-released", () => {
   });
 
   describe("consent", () => {
-    it("releases under a standing grant's want when the run holds no intent, and under the intent when it holds one", async () => {
+    it("releases under a standing grant's want whenever the run holds one, and under the intent when it holds no grant", async () => {
       await using commandHost = answering({
         hits: [identifier("ada@example.com")],
       });
@@ -305,9 +305,135 @@ describe("loom-search-released", () => {
           )
           : []
       );
-      expect(intentIds).toEqual([["want:groceries"], ["intent-1"]]);
+      const unGranted = await searchShop(commandHost.url, {}, CONSENT);
+      const unGrantedIds = unGranted.output.status === "ok"
+        ? unGranted.output.hits.map(({ valueRef }) =>
+          unGranted.sessions.valueRef(valueRef)?.release.intentId
+        )
+        : [];
+      expect(intentIds).toEqual([["want:groceries"], ["want:groceries"]]);
+      expect(unGrantedIds).toEqual(["intent-1"]);
       expect(structureDigestOf(granted.output)).toMatchObject({
         intentId: "want:groceries",
+      });
+    });
+
+    it("releases nothing when a standing grant the run held ends during the search, and searches nothing once the run holds no consent", async () => {
+      const ends = new AbortController();
+      await using commandHost = startCommandHost({
+        run: () => {
+          ends.abort();
+          return Response.json({
+            ok: true,
+            outputs: { hits: [identifier("ada@example.com")] },
+          });
+        },
+      });
+      const sessions = new BrowsingSessions(host, {
+        person: PERSON,
+        consent: {
+          ...CONSENT,
+          standingGrants: [{
+            want: "groceries",
+            text: "keep the pantry stocked",
+          }],
+        },
+        standingGrantEnds: ends.signal,
+        mintNameSuffix: () => `${++counter}`,
+      });
+      const shop = sessions.newSessionName("locked-down");
+      await sessions.perform(shop, {
+        action: "session-open",
+        kind: "locked-down",
+        url: `${SHOP}/`,
+      });
+      const input = { query: "my email address", session: shop };
+
+      const during = await searchAs(
+        { role: "main", sessions },
+        commandHost.url,
+        input,
+      );
+      const after = await searchAs(
+        { role: "main", sessions },
+        commandHost.url,
+        input,
+      );
+      const ended = new AbortController();
+      ended.abort();
+      const none = new BrowsingSessions(host, {
+        person: PERSON,
+        consent: {
+          intents: [],
+          standingGrants: [{
+            want: "groceries",
+            text: "keep the pantry stocked",
+          }],
+        },
+        standingGrantEnds: ended.signal,
+      });
+      const searched = commandHost.requests.length;
+      const unconsented = await searchAs(
+        { role: "main", sessions: none },
+        commandHost.url,
+        input,
+      );
+
+      expect(during).toMatchObject({ status: "error", code: "refused" });
+      expect(after).toMatchObject({ status: "ok", hits: [{}] });
+      expect(
+        after.status === "ok" &&
+          sessions.valueRef(after.hits[0].valueRef)?.release.intentId,
+      ).toBe("intent-1");
+      expect(unconsented).toMatchObject({
+        status: "error",
+        code: "not_allowed",
+      });
+      expect(commandHost.requests.length).toBe(searched);
+    });
+  });
+
+  describe("labels", () => {
+    const OTHER = { type: CFC_ATOM_TYPE.User, subject: "did:key:zSomeoneElse" };
+
+    it("releases a hit whose clause names another reader beside the person, keeping that reader, and refuses an answer that searched another person's clause of its own", async () => {
+      await using shared = answering({
+        hits: [{
+          ...identifier("ada@example.com"),
+          ifc: { confidentiality: [{ anyOf: [OWNER, OTHER] }] },
+        }],
+      });
+      await using theirs = answering({
+        hits: [{
+          ...identifier("ada@example.com"),
+          ifc: { confidentiality: [OWNER, OTHER] },
+        }],
+      });
+
+      const released = await searchShop(shared.url);
+      const refused = await searchShop(theirs.url);
+
+      expect(releasedValues(released.sessions, released.output)).toEqual([
+        "ada@example.com",
+      ]);
+      const [hit] = released.output.status === "ok" ? released.output.hits : [];
+      expect(released.sessions.valueRef(hit.valueRef)?.confidentiality)
+        .toEqual([{
+          anyOf: [OWNER, OTHER, {
+            type: CFC_ATOM_TYPE.Resource,
+            class: "released-to-site",
+            subject: PERSON,
+            scope: { site: SHOP },
+          }],
+        }]);
+      // The answer's own clause implies the shared one once it is released.
+      expect(JSON.stringify(released.output.cfc?.observedLabel)).not.toContain(
+        "zSomeoneElse",
+      );
+      expect(refused.output).toMatchObject({
+        status: "error",
+        code: "refused",
+        message: "the search read data that is not the person's to release",
       });
     });
   });
