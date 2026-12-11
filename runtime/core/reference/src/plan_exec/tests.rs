@@ -1,0 +1,1067 @@
+//! Generated paired worlds and instruction coverage for full plans.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_ir::{
+    identity::{Cause, SpaceIdentity, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{
+    Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel, make_principal,
+};
+use commonfabric_core_oplib::{Fuel, collections::Family};
+
+use super::*;
+
+mod inventory;
+
+const UNIT: TypeId = TypeId(0);
+const BOOL: TypeId = TypeId(1);
+const INT: TypeId = TypeId(2);
+const NUMBER: TypeId = TypeId(3);
+const TEXT: TypeId = TypeId(4);
+const OTHER: TypeId = TypeId(5);
+const RELATION: RelationId = RelationId(0);
+const FIELD: FieldId = FieldId(0);
+
+fn plan() -> ExecutablePlan {
+    let field = FieldType {
+        ty: INT,
+        optional: true,
+        requires_integrity: None,
+    };
+    ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: ProfileHash([0; 32]),
+            lineage: LineageId([0; 32]),
+        },
+        types: vec![
+            TypeDef::Unit,
+            TypeDef::Bool,
+            TypeDef::Int,
+            TypeDef::Number,
+            TypeDef::String,
+            TypeDef::Reference {
+                kind: RefKind::RowRef {
+                    row_type: TypeId(6),
+                },
+            },
+            TypeDef::Row {
+                fields: BTreeMap::from([(FIELD, field.clone())]),
+            },
+        ],
+        relations: BTreeMap::from([(
+            RELATION,
+            RelationDef {
+                row_type: TypeId(6),
+                kind: RowKind::Record,
+                scope: Scope::PerSpace,
+                fields: BTreeMap::from([(
+                    FIELD,
+                    FieldDef {
+                        ty: field,
+                        nested_path: None,
+                        storage: StorageClass::Packed,
+                        default: None,
+                        floor: None,
+                        write_ceiling: None,
+                    },
+                )]),
+                owner_column: None,
+                policies: RelationPolicies::default(),
+                allow_skip: false,
+                indexes: BTreeMap::new(),
+                source: RelationSource::Stored,
+            },
+        )]),
+        inputs: BTreeMap::new(),
+        queries: BTreeMap::new(),
+        views: BTreeMap::new(),
+        constants: vec![
+            Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 17 },
+            },
+            Constant::Value {
+                ty: INT,
+                value: Literal::Int { value: 29 },
+            },
+            Constant::Value {
+                ty: TEXT,
+                value: Literal::String {
+                    value: text("assertion"),
+                },
+            },
+        ],
+        functions: Vec::new(),
+        handlers: BTreeMap::new(),
+        rules: BTreeMap::new(),
+        effects: BTreeMap::new(),
+        templates: BTreeMap::new(),
+        sub_plans: BTreeMap::new(),
+        policies: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        interface: InterfaceDef::default(),
+    }
+}
+
+fn text(value: &str) -> Text {
+    Text::from_utf16(&value.encode_utf16().collect::<Vec<_>>())
+}
+
+fn v(id: u32) -> ValueId {
+    ValueId(id)
+}
+
+fn constant(id: u32) -> Operation {
+    Operation::Constant {
+        constant: ConstantId(id),
+    }
+}
+
+fn ret(id: u32) -> Exit {
+    Exit::Return { value: Some(v(id)) }
+}
+
+fn yield_unit() -> Exit {
+    Exit::Yield { value: None }
+}
+
+struct Body {
+    parameters: Vec<TypeId>,
+    instructions: Vec<Instruction>,
+    slots: u32,
+}
+
+impl Body {
+    fn new(parameters: &[TypeId]) -> Self {
+        Self {
+            parameters: parameters.to_vec(),
+            instructions: Vec::new(),
+            slots: parameters.len() as u32,
+        }
+    }
+
+    fn add(&mut self, operation: Operation, result: Option<TypeId>) -> ValueId {
+        let id = ValueId(self.slots);
+        self.slots += u32::from(result.is_some());
+        self.instructions.push(Instruction { operation, result });
+        id
+    }
+
+    fn finish(self, exit: Exit) -> Block {
+        self.finish_typed(exit, None)
+    }
+
+    fn finish_typed(self, exit: Exit, result: Option<TypeId>) -> Block {
+        Block {
+            parameters: self.parameters,
+            result,
+            instructions: self.instructions,
+            exit,
+        }
+    }
+
+    fn arm(self, arguments: &[ValueId], exit: Exit) -> Box<Arm> {
+        Box::new(Arm {
+            arguments: arguments.to_vec(),
+            body: self.finish(exit),
+        })
+    }
+}
+
+fn function(body: Block, locals: &[TypeId], kind: FunctionKind) -> Function {
+    Function {
+        signature: UNIT,
+        kind,
+        locals: locals.to_vec(),
+        body,
+        effects: EffectSummary::default(),
+        calls: BTreeSet::new(),
+        result_label: LabelExpr::Dynamic,
+    }
+}
+
+fn handler(plan: &mut ExecutablePlan, body: Block, locals: &[TypeId]) -> HandlerId {
+    let function_id = FunctionId(plan.functions.len() as u32);
+    plan.functions
+        .push(function(body, locals, FunctionKind::Handler));
+    let id = HandlerId(plan.handlers.len() as u32);
+    plan.handlers.insert(
+        id,
+        HandlerDef {
+            function: function_id,
+            argument_row_type: UNIT,
+            result: UNIT,
+            state: BTreeMap::new(),
+            exported_verb: None,
+            effects: EffectSummary::default(),
+        },
+    );
+    id
+}
+
+struct Fixture {
+    identity: SpaceIdentity,
+    labels: LabelDictionary,
+    secret: TimedLabel,
+    public: TimedLabel,
+    reader: Clearance,
+    viewer: Clearance,
+    world: World,
+    row: RowKey,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let owner = Atom::User("owner".into());
+        let secret = labels
+            .intern(Label {
+                confidentiality: vec![vec![owner.clone()]],
+                integrity: Vec::new(),
+            })
+            .unwrap();
+        let reader = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
+        let viewer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+        let row = RowKey {
+            relation: RELATION,
+            id: mint(
+                &identity,
+                &Cause::Created {
+                    ingress: 0,
+                    site: SiteId([0; 32]),
+                    ordinal: 0,
+                },
+            ),
+        };
+        let world = World {
+            existence: BTreeMap::from([(RELATION, public.clone())]),
+            field_labels: BTreeMap::from([((RELATION, FIELD), public.clone())]),
+            destinations: [
+                (Destination::Field(RELATION, FIELD), public.clone()),
+                (Destination::Membership(RELATION), public.clone()),
+                (Destination::Effect(EffectId(0)), secret.clone()),
+                (Destination::Handler(HandlerId(0)), secret.clone()),
+            ]
+            .into_iter()
+            .map(|(destination, ceiling)| {
+                (
+                    destination,
+                    WritePolicy {
+                        ceiling,
+                        integrity: None,
+                    },
+                )
+            })
+            .collect(),
+            rows: BTreeMap::from([(
+                row.clone(),
+                Row {
+                    existence: public.clone(),
+                    fields: BTreeMap::from([(FIELD, Datum::new(Value::Int(9), public.clone()))]),
+                },
+            )]),
+            ..World::default()
+        };
+        Self {
+            identity,
+            labels,
+            secret,
+            public,
+            reader,
+            viewer,
+            world,
+            row,
+        }
+    }
+
+    fn public(&self, value: Value) -> Datum {
+        Datum::new(value, self.public.clone())
+    }
+
+    fn hidden(&self, value: Value) -> Datum {
+        Datum::new(value, self.secret.clone())
+    }
+
+    fn link(&self) -> Datum {
+        self.public(Value::Reference(Reference::Row(self.row.clone())))
+    }
+
+    fn run(
+        &mut self,
+        plan: &ExecutablePlan,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        fuel: u64,
+    ) -> Run {
+        self.run_in(plan, handler, args, fuel, &self.world.clone(), false)
+    }
+
+    fn run_in(
+        &mut self,
+        plan: &ExecutablePlan,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        fuel: u64,
+        world: &World,
+        ignore_branch: bool,
+    ) -> Run {
+        let library = BTreeMap::from([
+            (LibraryOpId(0), LibraryOp::String("repeat")),
+            (LibraryOpId(1), LibraryOp::Numeric("sqrt")),
+            (LibraryOpId(2), LibraryOp::RegExp("test")),
+            (
+                LibraryOpId(3),
+                LibraryOp::Collection(Family::Json, "parse number array"),
+            ),
+            (LibraryOpId(4), LibraryOp::Search("tokenize")),
+            (LibraryOpId(5), LibraryOp::Collection(Family::Json, "parse")),
+        ]);
+        let environment = Environment {
+            world,
+            clearance: &self.reader,
+            reader: Some(&TestReader),
+            library: &library,
+            identity: &self.identity,
+            ingress: 1,
+        };
+        if ignore_branch {
+            machine::execute(
+                plan,
+                plan.handlers[&handler].function,
+                args,
+                &environment,
+                &mut self.labels,
+                fuel,
+                true,
+            )
+            .unwrap()
+        } else {
+            interpret_handler(plan, handler, args, &environment, &mut self.labels, fuel).unwrap()
+        }
+    }
+
+    fn view(&mut self, run: &Run) -> VisibleRun {
+        run.visible_to(&self.viewer, &mut self.labels).unwrap()
+    }
+}
+
+struct TestReader;
+
+impl SnapshotReader for TestReader {
+    fn read(
+        &self,
+        request: Read,
+        world: &World,
+        _staged: &[Staged],
+        fuel: &mut Fuel,
+    ) -> Result<ReadValue, ReadFault> {
+        let label = world.existence[&RELATION].clone();
+        fuel.charge(3).map_err(|_| ReadFault {
+            fault: RunFault::FuelExhausted,
+            label: label.clone(),
+        })?;
+        let value = match request {
+            Read::Query(_, _, Cardinality::OptionalRow)
+            | Read::QueryRef(_, _, Cardinality::OptionalRow)
+            | Read::Output(_, Cardinality::OptionalRow)
+            | Read::CollectionPoint(_, _) => Value::Undefined,
+            _ => Value::Array(Vec::new()),
+        };
+        Ok(ReadValue {
+            value: Datum::new(value, label.clone()),
+            work_label: label,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scenario {
+    Early,
+    Local,
+    Assertion,
+    Fuel,
+    Call,
+    Write,
+    Emit,
+    Rollback,
+    Existence,
+    Cost,
+}
+
+/// Each generated handler uses the same public result and the same public
+/// setup on both paths. Only the hidden input drives its control flow.
+fn generated(scenario: Scenario, seed: i64) -> (ExecutablePlan, HandlerId, HandlerId) {
+    let mut plan = plan();
+    plan.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: seed },
+    };
+    let unknown = HandlerId(0);
+    let mut main = Body::new(&[BOOL, OTHER, NUMBER]);
+    let fixed = main.add(constant(0), Some(INT));
+    let alternative = main.add(constant(1), Some(INT));
+
+    if matches!(scenario, Scenario::Local) {
+        main.add(
+            Operation::LocalSet {
+                local: LocalId(0),
+                value: fixed,
+            },
+            None,
+        );
+    }
+    if matches!(scenario, Scenario::Rollback) {
+        main.add(
+            Operation::RowSet {
+                row: v(1),
+                field: FIELD,
+                value: fixed,
+            },
+            None,
+        );
+    }
+    let condition = match scenario {
+        Scenario::Existence => main.add(Operation::RowExists { row: v(1) }, Some(BOOL)),
+        _ => v(0),
+    };
+
+    let mut yes = Body::new(&[INT]);
+    let yes_exit = match scenario {
+        Scenario::Early => ret(0),
+        Scenario::Local => {
+            yes.add(
+                Operation::LocalSet {
+                    local: LocalId(0),
+                    value: v(0),
+                },
+                None,
+            );
+            yield_unit()
+        }
+        Scenario::Assertion | Scenario::Rollback => {
+            let reason = yes.add(constant(2), Some(TEXT));
+            Exit::Fault { reason }
+        }
+        Scenario::Fuel => {
+            let forever = Body::new(&[]).finish(Exit::Branch {
+                target: Branch {
+                    depth: 0,
+                    kind: BranchKind::Continue,
+                    arguments: Vec::new(),
+                },
+            });
+            yes.add(
+                Operation::Loop {
+                    initial: Vec::new(),
+                    body: Box::new(forever),
+                },
+                None,
+            );
+            yield_unit()
+        }
+        Scenario::Emit => {
+            yes.add(
+                Operation::Enqueue {
+                    effect: EffectId(0),
+                    request: v(0),
+                },
+                None,
+            );
+            yes.add(
+                Operation::Send {
+                    handler: unknown,
+                    event: v(0),
+                },
+                None,
+            );
+            yield_unit()
+        }
+        _ => yield_unit(),
+    };
+    let conditional = Operation::If {
+        condition,
+        yes: yes.arm(&[alternative], yes_exit),
+        no: Body::new(&[]).arm(&[], yield_unit()),
+    };
+    if matches!(scenario, Scenario::Call) {
+        let mut helper = Body::new(&[BOOL]);
+        helper.add(
+            Operation::If {
+                condition: v(0),
+                yes: Body::new(&[]).arm(&[], Exit::Return { value: None }),
+                no: Body::new(&[]).arm(&[], yield_unit()),
+            },
+            None,
+        );
+        plan.functions.push(function(
+            helper.finish(yield_unit()),
+            &[],
+            FunctionKind::Pure,
+        ));
+        main.add(
+            Operation::Call {
+                function: FunctionId(0),
+                arguments: vec![v(0)],
+            },
+            None,
+        );
+    } else if matches!(scenario, Scenario::Cost) {
+        let source = main.add(constant(2), Some(TEXT));
+        main.add(
+            Operation::Library {
+                op: LibraryOpId(0),
+                arguments: vec![source, v(2)],
+                regex: None,
+            },
+            Some(TEXT),
+        );
+    } else {
+        main.add(conditional, None);
+    }
+    if matches!(scenario, Scenario::Write) {
+        main.add(
+            Operation::RowSet {
+                row: v(1),
+                field: FIELD,
+                value: fixed,
+            },
+            None,
+        );
+    }
+    let result = if matches!(scenario, Scenario::Local) {
+        main.add(Operation::LocalGet { local: LocalId(0) }, Some(INT))
+    } else {
+        fixed
+    };
+    let main = handler(&mut plan, main.finish(ret(result.0)), &[INT]);
+
+    let mut follow = Body::new(&[OTHER]);
+    let field = follow.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let follow = handler(&mut plan, follow.finish(ret(field.0)), &[]);
+    (plan, main, follow)
+}
+
+fn trace(
+    fixture: &mut Fixture,
+    scenario: Scenario,
+    seed: i64,
+    high: bool,
+    ignore_branch: bool,
+) -> Vec<u8> {
+    let (plan, main, follow) = generated(scenario, seed);
+    let mut world = fixture.world.clone();
+    let mut arguments = vec![
+        fixture.hidden(Value::Bool(high)),
+        fixture.link(),
+        fixture.hidden(Value::Number(Number::new(if high { 40.0 } else { 1.0 }))),
+    ];
+    if matches!(scenario, Scenario::Existence) {
+        let missing = RowKey {
+            relation: RELATION,
+            id: mint(
+                &fixture.identity,
+                &Cause::Created {
+                    ingress: 0,
+                    site: SiteId([0; 32]),
+                    ordinal: 1,
+                },
+            ),
+        };
+        world.existence.insert(RELATION, fixture.secret.clone());
+        if high {
+            world.rows.insert(
+                missing.clone(),
+                Row {
+                    existence: fixture.secret.clone(),
+                    fields: BTreeMap::new(),
+                },
+            );
+        }
+        arguments[1] = fixture.public(Value::Reference(Reference::Row(missing)));
+    }
+    let run = fixture.run_in(&plan, main, arguments, 96, &world, ignore_branch);
+    let mut bytes = fixture.view(&run).comparison_bytes();
+    run.apply_rows(&mut world);
+    let later = fixture.run_in(
+        &plan,
+        follow,
+        vec![fixture.link()],
+        96,
+        &world,
+        ignore_branch,
+    );
+    bytes.extend(fixture.view(&later).comparison_bytes());
+    bytes
+}
+
+#[test]
+fn t_label_1_paired_handler_traces_have_identical_observations() {
+    let mut fixture = Fixture::new();
+    for seed in [-5, 0, 11, 99] {
+        for scenario in [
+            Scenario::Early,
+            Scenario::Local,
+            Scenario::Assertion,
+            Scenario::Fuel,
+            Scenario::Call,
+            Scenario::Write,
+            Scenario::Emit,
+            Scenario::Rollback,
+            Scenario::Existence,
+            Scenario::Cost,
+        ] {
+            let left = trace(&mut fixture, scenario, seed, false, false);
+            let right = trace(&mut fixture, scenario, seed, true, false);
+            assert_eq!(left, right, "{scenario:?} with constant {seed}");
+        }
+    }
+}
+
+#[test]
+fn t_verify_3_oracle_rejects_a_deliberate_branch_label_leak() {
+    let mut fixture = Fixture::new();
+    for scenario in [
+        Scenario::Early,
+        Scenario::Local,
+        Scenario::Assertion,
+        Scenario::Rollback,
+    ] {
+        let left = trace(&mut fixture, scenario, 17, false, true);
+        let right = trace(&mut fixture, scenario, 17, true, true);
+        assert_ne!(
+            left, right,
+            "{scenario:?} must leak when branch labels are disabled"
+        );
+    }
+}
+
+#[test]
+fn fuel_is_exact_and_exhaustion_retains_the_branch_label() {
+    let mut fixture = Fixture::new();
+    let (plan, main, _) = generated(Scenario::Fuel, 17);
+    let arguments = |fixture: &Fixture, high| {
+        vec![
+            fixture.hidden(Value::Bool(high)),
+            fixture.link(),
+            fixture.public(Value::Number(Number::new(0.0))),
+        ]
+    };
+    let exhausted = fixture.run(&plan, main, arguments(&fixture, true), 48);
+    assert_eq!(exhausted.fuel_used, 48);
+    assert_eq!(exhausted.fuel_label, fixture.secret);
+    assert_eq!(
+        exhausted.result.unwrap_err(),
+        FaultObservation {
+            fault: RunFault::FuelExhausted,
+            label: fixture.secret.clone(),
+        }
+    );
+    let completed = fixture.run(&plan, main, arguments(&fixture, false), 48);
+    assert_eq!(completed.fuel_used, 10);
+    assert_eq!(*completed.result.unwrap().value, Value::Int(17));
+}
+
+#[test]
+fn absent_is_equal_and_null_cannot_enter_a_stored_field() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let a = body.add(Operation::OptionalNone, Some(INT));
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: a,
+        },
+        None,
+    );
+    let b = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let equal = body.add(Operation::BoolEq { left: a, right: b }, Some(BOOL));
+    let clear = handler(&mut plan, body.finish(ret(equal.0)), &[]);
+    let mut body = Body::new(&[OTHER, TEXT]);
+    let null = body.add(
+        Operation::Library {
+            op: LibraryOpId(5),
+            arguments: vec![v(1)],
+            regex: None,
+        },
+        Some(OTHER),
+    );
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: null,
+        },
+        None,
+    );
+    let invalid = handler(&mut plan, body.finish(ret(null.0)), &[]);
+    let result = fixture.run(&plan, clear, vec![fixture.link()], 96);
+    assert_eq!(*result.result.unwrap().value, Value::Bool(true));
+    let [change] = &result.changes[..] else {
+        panic!("expected a single field write")
+    };
+    let Change::Set(_, _, value) = &change.change else {
+        panic!("expected a field write")
+    };
+    assert_eq!(*value.value, Value::Undefined);
+    let result = fixture.run(
+        &plan,
+        invalid,
+        vec![fixture.link(), fixture.public(Value::Text(text("null")))],
+        128,
+    );
+    assert_eq!(
+        result.result.unwrap_err().fault,
+        RunFault::NullInStoredValue
+    );
+    assert!(result.changes.is_empty());
+}
+
+#[test]
+fn a_callee_keeps_its_branch_label_after_returning_to_the_handler() {
+    let mut fixture = Fixture::new();
+    let (plan, main, _) = generated(Scenario::Call, 17);
+    for secret in [false, true] {
+        let run = fixture.run(
+            &plan,
+            main,
+            vec![
+                fixture.hidden(Value::Bool(secret)),
+                fixture.link(),
+                fixture.public(Value::Number(Number::new(0.0))),
+            ],
+            96,
+        );
+        let result = run.result.as_ref().unwrap();
+        assert_eq!(*result.value, Value::Int(17));
+        assert_eq!(result.label, fixture.secret);
+        assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+    }
+}
+
+#[test]
+fn nested_local_mutation_is_visible_to_aliases_and_staged_values_are_snapshots() {
+    let mut fixture = Fixture::new();
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Effect(EffectId(0)))
+        .unwrap()
+        .ceiling = fixture.public.clone();
+    let mut plan = plan();
+    let mut body = Body::new(&[INT, INT, INT]);
+    let array = body.add(
+        Operation::ArrayNew {
+            elements: vec![v(0)],
+        },
+        Some(OTHER),
+    );
+    let record = body.add(
+        Operation::RecordNew {
+            fields: vec![RecordEntry {
+                field: 0,
+                value: array,
+            }],
+        },
+        Some(OTHER),
+    );
+    body.add(
+        Operation::Enqueue {
+            effect: EffectId(0),
+            request: record,
+        },
+        None,
+    );
+    let alias = body.add(Operation::RecordGet { record, field: 0 }, Some(OTHER));
+    body.add(
+        Operation::ArraySet {
+            array: alias,
+            index: v(2),
+            value: v(1),
+        },
+        None,
+    );
+    let item = body.add(
+        Operation::ArrayGet {
+            array,
+            index: v(2),
+            out_of_range: OutOfRange::Fault,
+        },
+        Some(INT),
+    );
+    let main = handler(&mut plan, body.finish(ret(item.0)), &[]);
+    let args = vec![
+        fixture.public(Value::Int(3)),
+        fixture.public(Value::Int(7)),
+        fixture.public(Value::Int(0)),
+    ];
+    let run = fixture.run(&plan, main, args, 512);
+    assert_eq!(*run.result.unwrap().value, Value::Int(7));
+    let Change::Enqueue(_, request) = &run.changes[0].change else {
+        panic!("expected outbox entry")
+    };
+    let Value::Record(fields) = &*request.value else {
+        panic!("expected record payload")
+    };
+    let Value::Array(items) = &*fields[&0].value else {
+        panic!("expected nested array")
+    };
+    assert_eq!(*items[0].value, Value::Int(3));
+}
+
+#[test]
+fn kernel_refusals_discard_changes_and_enforce_integrity_and_deadlines() {
+    use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let read = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let main = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let floor = IntegrityPattern::PolicyCertified {
+        policy_id: Some("signed".into()),
+        enforcer: None,
+    };
+    fixture.world.integrity.insert(
+        PolicyId(0),
+        Clearance::new(&make_principal(0, &[]), &[floor], MemoPosition::default()),
+    );
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .ty
+        .requires_integrity = Some(PolicyId(0));
+    let refused = fixture.run(&plan, main, vec![fixture.link()], 128);
+    assert_eq!(refused.result.unwrap_err().fault, RunFault::ReadRefused);
+    let signed = fixture
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "signed".into(),
+                enforcer: None,
+            }],
+            ..Label::default()
+        })
+        .unwrap();
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .label = signed;
+    let allowed = fixture.run(&plan, main, vec![fixture.link()], 128);
+    assert_eq!(*allowed.result.unwrap().value, Value::Int(9));
+
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .ty
+        .requires_integrity = None;
+    let expired = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .label = expired;
+    fixture.reader = Clearance::new(&make_principal(6, &[]), &[], MemoPosition::default());
+    fixture.viewer = fixture.reader.clone();
+    let refused = fixture.run(&plan, main, vec![fixture.link()], 128);
+    assert_eq!(
+        refused.result.as_ref().unwrap_err().fault,
+        RunFault::ReadRefused
+    );
+    assert_eq!(fixture.view(&refused).outcome, Visible::Refused);
+
+    let (plan, main, _) = generated(Scenario::Write, 17);
+    fixture.reader = Clearance::new(
+        &make_principal(0, &[Atom::User("owner".into())]),
+        &[],
+        MemoPosition::default(),
+    );
+    let refused = fixture.run(
+        &plan,
+        main,
+        vec![
+            fixture.hidden(Value::Bool(true)),
+            fixture.link(),
+            fixture.public(Value::Number(Number::new(0.0))),
+        ],
+        128,
+    );
+    assert!(matches!(
+        refused.result.unwrap_err().fault,
+        RunFault::WriteRefused(_)
+    ));
+    assert!(refused.changes.is_empty());
+}
+
+#[test]
+fn unknown_label_handles_fail_closed() {
+    let mut fixture = Fixture::new();
+    let foreign = LabelDictionary::new().public();
+    let (plan, main, _) = generated(Scenario::Early, 17);
+    let args = vec![
+        Datum::new(Value::Bool(true), foreign),
+        fixture.link(),
+        fixture.public(Value::Number(Number::new(0.0))),
+    ];
+    let environment = Environment {
+        world: &fixture.world,
+        clearance: &fixture.reader,
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &fixture.identity,
+        ingress: 1,
+    };
+    assert!(matches!(
+        interpret_handler(&plan, main, args, &environment, &mut fixture.labels, 100),
+        Err(PolicyError::UnknownLabel(_))
+    ));
+}
+
+#[test]
+fn a_public_record_shape_exposes_its_public_field_and_refuses_the_hidden_leaf() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[INT, INT]);
+    let record = body.add(
+        Operation::RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: 0,
+                    value: v(0),
+                },
+                RecordEntry {
+                    field: 1,
+                    value: v(1),
+                },
+            ],
+        },
+        Some(OTHER),
+    );
+    let main = handler(&mut plan, body.finish(ret(record.0)), &[]);
+    let one = fixture.run(
+        &plan,
+        main,
+        vec![fixture.public(Value::Int(2)), fixture.hidden(Value::Int(9))],
+        128,
+    );
+    let two = fixture.run(
+        &plan,
+        main,
+        vec![
+            fixture.public(Value::Int(2)),
+            fixture.hidden(Value::Int(12)),
+        ],
+        128,
+    );
+    let visible = fixture.view(&one);
+    assert!(matches!(visible.outcome, Visible::Readable(Ok(_))));
+    assert_eq!(visible.fuel, Visible::Refused);
+    assert_eq!(
+        visible.comparison_bytes(),
+        fixture.view(&two).comparison_bytes()
+    );
+    assert_ne!(
+        one.visible_to(&fixture.reader, &mut fixture.labels)
+            .unwrap()
+            .comparison_bytes(),
+        two.visible_to(&fixture.reader, &mut fixture.labels)
+            .unwrap()
+            .comparison_bytes()
+    );
+}
+
+#[test]
+fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[BOOL]);
+    let baseline = body.add(constant(0), Some(INT));
+    let alternative = body.add(constant(1), Some(INT));
+    body.add(
+        Operation::If {
+            condition: v(0),
+            yes: Body::new(&[INT]).arm(&[alternative], ret(0)),
+            no: Body::new(&[]).arm(&[], yield_unit()),
+        },
+        None,
+    );
+    plan.functions.push(function(
+        body.finish(ret(baseline.0)),
+        &[],
+        FunctionKind::Pure,
+    ));
+    let args = [false, true].map(|secret| fixture.hidden(Value::Bool(secret)));
+    let environment = Environment {
+        world: &fixture.world,
+        clearance: &fixture.reader,
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &fixture.identity,
+        ingress: 1,
+    };
+    let [left, right] = args.map(|argument| {
+        interpret(
+            &plan,
+            FunctionId(0),
+            vec![argument],
+            &environment,
+            &mut fixture.labels,
+            96,
+        )
+        .unwrap()
+    });
+    assert_ne!(
+        left.result.as_ref().unwrap().value,
+        right.result.as_ref().unwrap().value
+    );
+    assert_eq!(
+        fixture.view(&left).comparison_bytes(),
+        fixture.view(&right).comparison_bytes()
+    );
+}

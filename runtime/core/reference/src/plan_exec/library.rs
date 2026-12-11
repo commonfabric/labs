@@ -1,0 +1,381 @@
+//! Execution-profile operation names mapped to the shared operation library.
+
+use commonfabric_core_ir::plan::{Constant, Text};
+use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_oplib::{
+    Fuel,
+    collections::{self, Data, Error, Family},
+    numeric as ops,
+    value::ScalarValue,
+};
+
+use super::{
+    Datum, RunFault, Value,
+    numeric::{as_number, fault, number},
+};
+
+/// The operation assigned to a library ID by the loaded execution profile.
+#[derive(Clone, Copy)]
+pub enum LibraryOp {
+    Numeric(&'static str),
+    String(&'static str),
+    RegExp(&'static str),
+    Collection(Family, &'static str),
+    Search(&'static str),
+}
+
+impl LibraryOp {
+    /// Delegates payload work and its fuel costs to the operation library.
+    pub(super) fn run(
+        self,
+        arguments: &[Datum],
+        regex: Option<&Constant>,
+        label: &TimedLabel,
+        fuel: &mut Fuel,
+    ) -> Result<Value, RunFault> {
+        fuel.charge(1).map_err(fault)?;
+        if regex.is_some() && !matches!(self, Self::RegExp(_)) {
+            return Err(RunFault::InvalidPlan);
+        }
+        match self {
+            Self::Numeric(op) => numeric(op, arguments, fuel),
+            Self::String(op) => string(op, arguments, fuel),
+            Self::Collection(Family::Json, "parse") => {
+                let [argument] = arguments else {
+                    return Err(RunFault::InvalidValue);
+                };
+                let units = text(&argument.value)?.to_utf16();
+                let decoded = collections::parse_json(&units, fuel, |_, _| Ok(true))
+                    .map_err(library_fault)?;
+                from_data(decoded, label)
+            }
+            Self::Collection(family, op) => {
+                let data = arguments.iter().map(to_data).collect::<Result<_, _>>()?;
+                from_data(
+                    collections::run(family, op, data, fuel).map_err(library_fault)?,
+                    label,
+                )
+            }
+            Self::Search(op) => {
+                let data = arguments.iter().map(to_data).collect::<Result<_, _>>()?;
+                from_data(
+                    collections::run_search(op, data, fuel).map_err(library_fault)?,
+                    label,
+                )
+            }
+            Self::RegExp(op) => {
+                let Some(Constant::Regex {
+                    source,
+                    global,
+                    ignore_case,
+                    multiline,
+                    dot_all,
+                    unicode,
+                }) = regex
+                else {
+                    return Err(RunFault::InvalidPlan);
+                };
+                fuel.charge(source.index_key().len() as u64)
+                    .map_err(fault)?;
+                let flags: String = [
+                    ('g', global),
+                    ('i', ignore_case),
+                    ('m', multiline),
+                    ('s', dot_all),
+                    ('u', unicode),
+                ]
+                .into_iter()
+                .filter_map(|(flag, enabled)| enabled.then_some(flag))
+                .collect();
+                let mut data = arguments
+                    .iter()
+                    .map(to_data)
+                    .collect::<Result<Vec<_>, _>>()?;
+                if data.is_empty() {
+                    return Err(RunFault::InvalidValue);
+                }
+                data.insert(0, Data::Scalar(ScalarValue::String(source.to_utf16())));
+                data.insert(1, Data::text(&flags));
+                from_data(
+                    collections::run_text(op, data, fuel).map_err(library_fault)?,
+                    label,
+                )
+            }
+        }
+    }
+}
+
+fn library_fault(error: Error) -> RunFault {
+    match error {
+        Error::Fault(error) => fault(error),
+        Error::InvalidOperands => RunFault::InvalidValue,
+        Error::UnknownOperation => RunFault::UnknownLibraryOperation,
+    }
+}
+
+fn to_data(datum: &Datum) -> Result<Data, RunFault> {
+    Ok(match &*datum.value {
+        Value::Undefined => collections::UNDEFINED,
+        Value::Null => Data::Null,
+        Value::Some(value) => return to_data(value),
+        Value::Bool(value) => Data::Scalar(ScalarValue::Bool(*value)),
+        Value::Int(value) => Data::Scalar(ScalarValue::Int(*value)),
+        Value::Number(value) => Data::Scalar(ScalarValue::Number(value.bits())),
+        Value::Text(value) => Data::Scalar(ScalarValue::String(value.to_utf16())),
+        Value::Array(values) | Value::Set(values) => {
+            Data::Array(values.iter().map(to_data).collect::<Result<_, _>>()?)
+        }
+        Value::Map(entries) => Data::Array(
+            entries
+                .iter()
+                .map(|(key, value)| Ok(Data::Array(vec![to_data(key)?, to_data(value)?])))
+                .collect::<Result<_, RunFault>>()?,
+        ),
+        Value::Record(fields) => Data::Record(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.to_string().encode_utf16().collect(), to_data(value)?)))
+                .collect::<Result<_, RunFault>>()?,
+        ),
+        Value::Object(fields) => Data::Record(
+            fields
+                .iter()
+                .map(|(key, value)| Ok((key.to_utf16(), to_data(value)?)))
+                .collect::<Result<_, RunFault>>()?,
+        ),
+        _ => return Err(RunFault::InvalidValue),
+    })
+}
+
+fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
+    let child = |value| from_data(value, label).map(|value| Datum::new(value, label.clone()));
+    Ok(match data {
+        Data::Null => Value::Null,
+        Data::Scalar(ScalarValue::Unit) => Value::Undefined,
+        Data::Scalar(ScalarValue::Bool(v)) => Value::Bool(v),
+        Data::Scalar(ScalarValue::Int(v)) => Value::Int(v),
+        Data::Scalar(ScalarValue::Number(v)) => number(f64::from_bits(v)),
+        Data::Scalar(ScalarValue::String(v)) => Value::Text(Text::from_utf16(&v)),
+        Data::Array(values) => {
+            Value::Array(values.into_iter().map(child).collect::<Result<_, _>>()?)
+        }
+        Data::Record(values) => Value::Object(
+            values
+                .into_iter()
+                .map(|(key, value)| Ok((Text::from_utf16(&key), child(value)?)))
+                .collect::<Result<_, RunFault>>()?,
+        ),
+    })
+}
+
+fn text(value: &Value) -> Result<&Text, RunFault> {
+    match value {
+        Value::Text(value) => Ok(value),
+        _ => Err(RunFault::InvalidValue),
+    }
+}
+
+fn numeric(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> {
+    let arg = |index: usize| {
+        args.get(index)
+            .map(|v| &*v.value)
+            .ok_or(RunFault::InvalidValue)
+    };
+    let n = |index| as_number(arg(index)?);
+    let string = |index| text(arg(index)?);
+    let unary = match op {
+        "abs" => Some(ops::Unary::Abs),
+        "ceil" => Some(ops::Unary::Ceil),
+        "floor" => Some(ops::Unary::Floor),
+        "round" => Some(ops::Unary::Round),
+        "trunc" => Some(ops::Unary::Trunc),
+        "sign" => Some(ops::Unary::Sign),
+        "sqrt" => Some(ops::Unary::Sqrt),
+        _ => None,
+    };
+    if let Some(unary) = unary {
+        return unary.apply(n(0)?, fuel).map(number).map_err(fault);
+    }
+    let approx = match op {
+        "exp" => Some(ops::Approximation::Exp),
+        "log" => Some(ops::Approximation::Log),
+        "log2" => Some(ops::Approximation::Log2),
+        "log10" => Some(ops::Approximation::Log10),
+        _ => None,
+    };
+    if let Some(approx) = approx {
+        return approx.apply(n(0)?, fuel).map(number).map_err(fault);
+    }
+    let predicate = match op {
+        "isFinite" => Some(ops::Predicate::Finite),
+        "isInteger" => Some(ops::Predicate::Integer),
+        "isNaN" => Some(ops::Predicate::Nan),
+        "isSafeInteger" => Some(ops::Predicate::SafeInteger),
+        _ => None,
+    };
+    if let Some(predicate) = predicate {
+        return predicate.test(n(0)?, fuel).map(Value::Bool).map_err(fault);
+    }
+    match op {
+        "pow" => ops::power(n(0)?, n(1)?, fuel).map(number),
+        "hypot" | "min" | "max" => {
+            let values = args
+                .iter()
+                .map(|v| as_number(&v.value))
+                .collect::<Result<Vec<_>, _>>()?;
+            if op == "hypot" {
+                ops::hypot(&values, fuel)
+            } else {
+                ops::extremum(&values, op == "max", fuel)
+            }
+            .map(number)
+        }
+        "parseFloat" => ops::parse_float(string(0)?, fuel).map(number),
+        "parseInt" => {
+            ops::parse_int(string(0)?, if args.len() > 1 { n(1)? } else { 0.0 }, fuel).map(number)
+        }
+        "Number" => {
+            if matches!(arg(0)?, Value::Null) {
+                return ops::number_from_number(0.0, fuel)
+                    .map(number)
+                    .map_err(fault);
+            }
+            let Data::Scalar(value) = to_data(args.first().ok_or(RunFault::InvalidValue)?)? else {
+                return Ok(number(f64::NAN));
+            };
+            ops::number_from_scalar(&value, fuel).map(number)
+        }
+        "BigInt" => {
+            let Data::Scalar(value) = to_data(args.first().ok_or(RunFault::InvalidValue)?)? else {
+                return Err(RunFault::InvalidValue);
+            };
+            ops::integer_from_scalar(&value, fuel).map(Value::Int)
+        }
+        "toFixed" => {
+            ops::to_fixed(n(0)?, if args.len() > 1 { n(1)? } else { 0.0 }, fuel).map(Value::Text)
+        }
+        "toString" => {
+            if let Value::Int(value) = arg(0)? {
+                return ops::format_integer(*value, fuel)
+                    .map(|s| Value::Text(Text::from_utf16(&s.encode_utf16().collect::<Vec<_>>())))
+                    .map_err(fault);
+            }
+            ops::to_radix(n(0)?, if args.len() > 1 { n(1)? } else { 10.0 }, fuel)
+                .and_then(|value| value.ok_or(commonfabric_core_oplib::Fault::Range))
+                .map(Value::Text)
+        }
+        _ => return Err(RunFault::UnknownLibraryOperation),
+    }
+    .map_err(fault)
+}
+
+fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> {
+    let first = args.first().ok_or(RunFault::InvalidValue)?;
+    let source = text(&first.value)?;
+    let txt = |index: usize| {
+        args.get(index)
+            .filter(|v| *v.value != Value::Undefined)
+            .map(|v| text(&v.value))
+            .transpose()
+    };
+    let required = |index| txt(index)?.ok_or(RunFault::InvalidValue);
+    let n = |index: usize| {
+        args.get(index)
+            .filter(|v| *v.value != Value::Undefined)
+            .map(|v| as_number(&v.value))
+            .transpose()
+    };
+    let index = || n(1).map(|n| n.unwrap_or(0.0));
+    match op {
+        "length" => source.length(fuel).map(|n| number(n as f64)),
+        "compare" => source
+            .compare(required(1)?, fuel)
+            .map(|o| Value::Int(o as i64)),
+        "index" | "at" => {
+            let value = if op == "at" {
+                source.at(index()?, fuel)
+            } else {
+                source.index(index()?, fuel)
+            };
+            value.map(|text| text.map_or(Value::Undefined, Value::Text))
+        }
+        "charAt" => source.char_at(index()?, fuel).map(Value::Text),
+        "charCodeAt" => source
+            .char_code_at(index()?, fuel)
+            .map(|value| number(value.map_or(f64::NAN, f64::from))),
+        "codePointAt" => source
+            .code_point_at(index()?, fuel)
+            .map(|value| value.map_or(Value::Undefined, |n| number(f64::from(n)))),
+        "slice" => source.slice(index()?, n(2)?, fuel).map(Value::Text),
+        "substring" => source.substring(index()?, n(2)?, fuel).map(Value::Text),
+        "indexOf" | "includes" => source
+            .index_of(required(1)?, n(2)?.unwrap_or(0.0), fuel)
+            .map(|value| {
+                if op == "includes" {
+                    Value::Bool(value.is_some())
+                } else {
+                    number(value.map_or(-1.0, |n| n as f64))
+                }
+            }),
+        "lastIndexOf" => source
+            .last_index_of(required(1)?, n(2)?, fuel)
+            .map(|value| number(value.map_or(-1.0, |n| n as f64))),
+        "startsWith" => source
+            .starts_with(required(1)?, n(2)?.unwrap_or(0.0), fuel)
+            .map(Value::Bool),
+        "endsWith" => source.ends_with(required(1)?, n(2)?, fuel).map(Value::Bool),
+        "concat" => {
+            let mut result = source.clone();
+            for argument in &args[1..] {
+                result = result.concat(text(&argument.value)?, fuel).map_err(fault)?;
+            }
+            Ok(Value::Text(result))
+        }
+        "repeat" => source.repeat(index()?, fuel).map(Value::Text),
+        "padStart" | "padEnd" => source
+            .pad(index()?, txt(2)?, op == "padStart", fuel)
+            .map(Value::Text),
+        "split" => source
+            .split(
+                txt(1)?,
+                n(2)?.map(|n| n.trunc().rem_euclid(4_294_967_296.0) as u32),
+                fuel,
+            )
+            .map(|texts| {
+                Value::Array(
+                    texts
+                        .into_iter()
+                        .map(|text| Datum::new(Value::Text(text), first.label.clone()))
+                        .collect(),
+                )
+            }),
+        "characters" => source.characters(fuel).map(|texts| {
+            Value::Array(
+                texts
+                    .into_iter()
+                    .map(|text| Datum::new(Value::Text(text), first.label.clone()))
+                    .collect(),
+            )
+        }),
+        "replace" | "replaceAll" => source
+            .replace(required(1)?, required(2)?, op == "replaceAll", fuel)
+            .map(Value::Text),
+        "toUpperCase" | "toLowerCase" => source.case(op == "toUpperCase", fuel).map(Value::Text),
+        "trim" | "trimStart" | "trimEnd" => source
+            .trim(op != "trimEnd", op != "trimStart", fuel)
+            .map(Value::Text),
+        "normalize" => {
+            return from_data(
+                collections::run_text(
+                    op,
+                    args.iter().map(to_data).collect::<Result<_, _>>()?,
+                    fuel,
+                )
+                .map_err(library_fault)?,
+                &first.label,
+            );
+        }
+        _ => return Err(RunFault::UnknownLibraryOperation),
+    }
+    .map_err(fault)
+}

@@ -11,6 +11,7 @@ use commonfabric_core_oplib::{Fault, Fuel, numeric, text::Text};
 use commonfabric_core_verify::{MAX_STRING_UNITS, VerifiedFunction, verify_value};
 
 mod confidentiality;
+pub mod plan_exec;
 pub mod row_scalars;
 pub use confidentiality::ConfidentialityKernel;
 

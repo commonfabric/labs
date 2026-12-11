@@ -40,9 +40,7 @@ unpaired surrogates distinctly from the replacement character.
 
 `InstalledProgram::install` decodes and verifies the section once and computes
 its SHA-256 digest. The JSON row-plan adapter uses these immutable installed
-modules for its scalar primitives. Canonical relational-plan sections, plan hash
-validation, optional and union guards, locals, staged effects, and policy
-verification for the portable reference remain open.
+modules for its scalar primitives.
 
 Run both builds from `runtime/core`.
 
@@ -50,3 +48,41 @@ Run both builds from `runtime/core`.
 cargo test --locked -p commonfabric-core-verify -p commonfabric-core-reference
 cargo test --locked -p commonfabric-core-verify -p commonfabric-core-reference --target wasm32-unknown-unknown --lib
 ```
+
+## Full plan functions and handlers
+
+`plan_exec::interpret` and `plan_exec::interpret_handler` run the structured
+function bodies of an authenticated `ir::plan::ExecutablePlan`. Arguments follow
+the function's entry-block parameter order. The caller supplies the execution
+profile's library operation table, the event's clearance and identity context,
+and a snapshot of rows, context values, and resolved policy. The bootstrap
+`interpret` entry point above continues to take a verified scalar body.
+
+The reference interpreter uses explicit frames and one branch label for the
+whole run, including calls and loop back edges. Compound values carry separate
+shape and component labels. Locally allocated collections support mutation
+through aliases. Values returned or handed to the store or outbox are snapshots.
+`Undefined` represents a missing stored value. `Null` is a distinct transient
+value, and a stored write containing it faults.
+
+Row operations use a run-local overlay. The batch records row changes,
+creations, removals, collection edits, instance requests, sent events, and
+effect requests. The dictionary checks each destination against the value and
+the final branch label before the batch can be published. A fault discards the
+whole batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent
+event. A relational `SnapshotReader` supplies query, search, output, and
+collection observations along with the label of the work it performed. It
+receives the staged batch for reads that depend on this run's changes. The host
+owns transaction delivery, including dispatch of staged sent events.
+
+The fixed reference charge is one unit per instruction, exit, block entry, call,
+loop iteration, library entry, and commit check. Constants, collection walks,
+snapshot materialization, and the operation library charge their work against
+the same budget. The observer projection checks the outcome, change entries, and
+fuel using kernel clearance. Hidden results and faults produce the same refusal,
+and a readable compound shape can expose individual readable leaves.
+
+The paired-worlds suite exercises the IR instruction and exit inventory and
+compares handler traces through the observer projection. A test-only control
+disables branch propagation and verifies that the same comparison detects a
+leak.

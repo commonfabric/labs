@@ -1,0 +1,162 @@
+//! Deterministic inputs and transactional effects of one full-plan run.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Clearance, TimedLabel};
+use commonfabric_core_oplib::Fuel;
+
+use super::{Datum, RowKey, RunFault};
+
+/// A materialized row with a separate existence label and labeled absent slots.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Row {
+    pub existence: TimedLabel,
+    pub fields: BTreeMap<FieldId, Datum>,
+}
+
+/// Authenticated inputs shared by function calls in one event.
+#[derive(Clone, Default)]
+pub struct World {
+    pub rows: BTreeMap<RowKey, Row>,
+    pub tombstones: BTreeMap<RowKey, TimedLabel>,
+    pub existence: BTreeMap<RelationId, TimedLabel>,
+    pub field_labels: BTreeMap<(RelationId, FieldId), TimedLabel>,
+    pub context: BTreeMap<ContextValue, Datum>,
+    pub reasons: BTreeMap<ParameterId, Datum>,
+    pub destinations: BTreeMap<Destination, WritePolicy>,
+    pub integrity: BTreeMap<PolicyId, Clearance>,
+}
+
+/// The policy checked at a commit boundary for one destination.
+#[derive(Clone)]
+pub struct WritePolicy {
+    pub ceiling: TimedLabel,
+    pub integrity: Option<Clearance>,
+}
+
+/// A destination selected by the operation and the resolved reference.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Destination {
+    Field(RelationId, FieldId),
+    Membership(RelationId),
+    Handler(HandlerId),
+    Effect(EffectId),
+    Member(InterfaceId, VerbId),
+    Verb(commonfabric_core_ir::identity::Id),
+    Collection(commonfabric_core_ir::identity::Id),
+    Instance(SubPlanUseId),
+}
+
+/// A staged handler operation. The host receives these only as an atomic batch.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Change {
+    Set(RowKey, FieldId, Datum),
+    Create(RowKey, Row),
+    Remove(RowKey),
+    Send(HandlerId, Datum),
+    Enqueue(EffectId, Datum),
+    SendMember(Datum, InterfaceId, VerbId, Datum),
+    SendVerb(Datum, Datum),
+    Collection(CollectionEdit),
+    CreateInstance { target: Datum, instance: Datum },
+}
+
+/// A collection edit supplied to subsequent reads as part of the overlay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CollectionEdit {
+    Append {
+        collection: Datum,
+        value: Datum,
+        occurrence: Datum,
+    },
+    Insert {
+        collection: Datum,
+        value: Datum,
+        before: Datum,
+        occurrence: Datum,
+    },
+    Move {
+        collection: Datum,
+        occurrence: Datum,
+        before: Option<Datum>,
+    },
+    Remove {
+        collection: Datum,
+        occurrence: Datum,
+    },
+}
+
+/// A relational operation delegated to the independently supplied snapshot reader.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Read {
+    Query(QueryId, Vec<Datum>, Cardinality),
+    QueryRef(Datum, Vec<Datum>, Cardinality),
+    TextSearch(QueryId, Vec<Datum>),
+    Nearest(QueryId, Vec<Datum>),
+    Collection(Datum),
+    CollectionPoint(Datum, Datum),
+    Output(Datum, Cardinality),
+}
+
+/// Relational results include shape labels and the labels of all contributors.
+///
+/// A refusal carries a labeled observation, including when no matching row
+/// exists. Work is charged against the current run's budget before it occurs.
+pub trait SnapshotReader {
+    fn read(
+        &self,
+        request: Read,
+        world: &World,
+        staged: &[Staged],
+        fuel: &mut Fuel,
+    ) -> Result<ReadValue, ReadFault>;
+}
+
+/// The result shape and the separate label of the work needed to produce it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadValue {
+    pub value: Datum,
+    pub work_label: TimedLabel,
+}
+
+/// The label on a relational refusal or failure.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReadFault {
+    pub fault: RunFault,
+    pub label: TimedLabel,
+}
+
+/// The operation, its policy position, and the label the commit checked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Staged {
+    pub change: Change,
+    pub destination: Destination,
+    pub site: InstructionSite,
+    pub label: TimedLabel,
+}
+
+impl super::Run {
+    /// Applies the committed row overlay to the next event's snapshot.
+    /// Other changes remain observations for the host to deliver.
+    pub fn apply_rows(&self, world: &mut World) {
+        for entry in &self.changes {
+            match &entry.change {
+                Change::Create(key, row) => {
+                    world.rows.insert(key.clone(), row.clone());
+                    world.tombstones.remove(key);
+                }
+                Change::Set(key, field, value) => {
+                    if let Some(row) = world.rows.get_mut(key) {
+                        row.fields.insert(*field, value.clone());
+                    }
+                }
+                Change::Remove(key) => {
+                    world.rows.remove(key);
+                    world.tombstones.insert(key.clone(), entry.label.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}

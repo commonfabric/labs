@@ -1,0 +1,726 @@
+//! Evaluation of the plan instruction table.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_oplib::vector;
+
+use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
+use crate::plan_exec::{Change, CollectionEdit, Destination, Read, Reference, numeric};
+
+impl Machine<'_, '_, '_> {
+    pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
+        let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        let mut stack = vec![(value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
+                return Err(RunFault::ResourceLimit.into());
+            }
+            let size = match value {
+                Literal::String { value } => value.index_key().len(),
+                Literal::Bytes { value } | Literal::Opaque { value } => value.0.len(),
+                Literal::Vector { components, .. } => components.len().saturating_mul(4),
+                Literal::Record { fields } => {
+                    stack.extend(fields.iter().map(|f| (&f.value, depth + 1)));
+                    fields.len().saturating_mul(32)
+                }
+                Literal::Array { elements } => {
+                    stack.extend(elements.iter().map(|value| (value, depth + 1)));
+                    elements.len().saturating_mul(32)
+                }
+                Literal::Union { payload, .. } | Literal::Some { value: payload } => {
+                    stack.push((payload, depth + 1));
+                    0
+                }
+                _ => 0,
+            };
+            self.charge(1 + size as u64)?;
+            self.allocate(32 + size)?;
+        }
+        let label = self.operation_label()?;
+        Ok(Datum::new(Value::literal(value, &label), label))
+    }
+
+    fn record_entries(
+        &mut self,
+        frame: &Frame<'_>,
+        fields: &[RecordEntry],
+        mut entries: BTreeMap<u32, Datum>,
+    ) -> Step<BTreeMap<u32, Datum>> {
+        self.charge(fields.len() as u64)?;
+        let shape = self.operands.clone();
+        for field in fields {
+            entries.insert(field.field, self.arg(frame, field.value)?);
+        }
+        self.operands = shape;
+        Ok(entries)
+    }
+
+    pub(super) fn operation(
+        &mut self,
+        frame: &Frame<'_>,
+        instruction: &Instruction,
+        calls: usize,
+    ) -> Step<Option<Slot>> {
+        use Operation::*;
+        let value = match &instruction.operation {
+            Constant { constant } => return Ok(Some(Slot::immutable(self.constant(*constant)?))),
+            Null => Value::Null,
+            Not { value } => {
+                let value = self.arg(frame, *value)?;
+                let Value::Bool(value) = &*value.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                Value::Bool(!value)
+            }
+            BoolEq { left, right } | EnumEq { left, right } => {
+                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+            }
+            RefEq { left, right } => {
+                let left = self.arg(frame, *left)?;
+                let right = self.arg(frame, *right)?;
+                self.inspect(&left, true)?;
+                self.inspect(&right, true)?;
+                let (left, right) = (Self::reference(&left)?, Self::reference(&right)?);
+                Value::Bool(match (left, right) {
+                    (
+                        Reference::Field {
+                            row: a, field: fa, ..
+                        },
+                        Reference::Field {
+                            row: b, field: fb, ..
+                        },
+                    ) => a == b && fa == fb,
+                    _ => left == right,
+                })
+            }
+            NumberArithmetic { op, left, right } | IntArithmetic { op, left, right } => {
+                let (left, right) = (self.arg(frame, *left)?, self.arg(frame, *right)?);
+                if matches!(&instruction.operation, IntArithmetic { .. })
+                    || matches!(op, Arithmetic::Power)
+                {
+                    self.branch_on()?;
+                }
+                numeric::arithmetic(op, &left.value, &right.value, &mut self.fuel)?
+            }
+            DecimalArithmetic {
+                op,
+                left,
+                right,
+                scale,
+                rounding,
+            } => {
+                let (left, right) = (self.arg(frame, *left)?, self.arg(frame, *right)?);
+                self.branch_on()?;
+                numeric::decimal_arithmetic(
+                    op,
+                    &left.value,
+                    &right.value,
+                    *scale,
+                    rounding.as_ref(),
+                    &mut self.fuel,
+                )?
+            }
+            NumberCompare { op, left, right }
+            | IntCompare { op, left, right }
+            | DecimalCompare { op, left, right } => {
+                let (left, right) = (self.arg(frame, *left)?, self.arg(frame, *right)?);
+                if matches!(&instruction.operation, DecimalCompare { .. }) {
+                    self.branch_on()?;
+                }
+                numeric::comparison(op, &left.value, &right.value, &mut self.fuel)?
+            }
+            NumberNegate { value } | IntNegate { value } | DecimalNegate { value } => {
+                let value = self.arg(frame, *value)?;
+                if !matches!(&instruction.operation, NumberNegate { .. }) {
+                    self.branch_on()?;
+                }
+                numeric::negate(&value.value, &mut self.fuel)?
+            }
+            Convert {
+                from,
+                to,
+                value,
+                loss,
+            } => {
+                let value = self.arg(frame, *value)?;
+                self.branch_on()?;
+                numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
+            }
+            Library {
+                op,
+                arguments,
+                regex,
+            } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                self.branch_on()?;
+                for argument in &arguments {
+                    self.inspect(argument, true)?;
+                }
+                let op = self
+                    .environment
+                    .library
+                    .get(op)
+                    .ok_or(RunFault::UnknownLibraryOperation)?;
+                let regex = regex
+                    .map(|id| {
+                        self.plan
+                            .constants
+                            .get(id.0 as usize)
+                            .ok_or(RunFault::InvalidPlan)
+                    })
+                    .transpose()?;
+                op.run(&arguments, regex, &self.operation_label()?, &mut self.fuel)?
+            }
+            RecordNew { fields } => {
+                Value::Record(self.record_entries(frame, fields, BTreeMap::new())?)
+            }
+            RecordGet { record, field } => {
+                let value = self.arg(frame, *record)?;
+                let Value::Record(fields) = &*value.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                if let Some(field) = fields.get(field) {
+                    return self.select(field.clone());
+                } else {
+                    Value::Undefined
+                }
+            }
+            RecordWith { record, fields } => {
+                let record = self.arg(frame, *record)?;
+                let Value::Record(previous) = &*record.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                self.branch_on()?;
+                self.charge(previous.len() as u64)?;
+                Value::Record(self.record_entries(frame, fields, previous.clone())?)
+            }
+            OptionalNone => Value::Undefined,
+            OptionalSome { value } => {
+                let shape = self.operands.clone();
+                let child = self.arg(frame, *value)?;
+                self.operands = shape;
+                Value::Some(child)
+            }
+            OptionalIsSome { value } => {
+                let value = self.arg(frame, *value)?;
+                self.branch_on()?;
+                Value::Bool(*value.value != Value::Undefined)
+            }
+            OptionalGet { value } => {
+                let value = self.arg(frame, *value)?;
+                self.branch_on()?;
+                match &*value.value {
+                    Value::Undefined => return Err(RunFault::Range.into()),
+                    Value::Some(value) => {
+                        return self.select(value.clone());
+                    }
+                    value => value.clone(),
+                }
+            }
+            UnionNew { tag, value } => {
+                let shape = self.operands.clone();
+                let payload = self.arg(frame, *value)?;
+                self.operands = shape;
+                Value::Union { tag: *tag, payload }
+            }
+            UnionTag { value } => {
+                let value = self.arg(frame, *value)?;
+                let Value::Union { tag, .. } = &*value.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                Value::Enum(*tag)
+            }
+            UnionGet { union, tag } => {
+                let value = self.arg(frame, *union)?;
+                self.branch_on()?;
+                let Value::Union {
+                    tag: actual,
+                    payload,
+                } = &*value.value
+                else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                if tag != actual {
+                    return Err(RunFault::Range.into());
+                }
+                return self.select(payload.clone());
+            }
+            ArrayNew { .. }
+            | ArrayLen { .. }
+            | ArrayGet { .. }
+            | ArrayPush { .. }
+            | ArraySet { .. }
+            | ArraySlice { .. }
+            | ArrayConcat { .. }
+            | ArrayPop { .. }
+            | ArrayShift { .. }
+            | ArraySplice { .. }
+            | ArrayReverse { .. }
+            | ArrayFill { .. }
+            | ArraySort { .. } => return self.array(frame, instruction, calls),
+            MapNew { .. }
+            | MapGet { .. }
+            | MapSet { .. }
+            | MapHas { .. }
+            | MapDelete { .. }
+            | MapSize { .. }
+            | MapEntries { .. }
+            | MapClear { .. }
+            | SetNew { .. }
+            | SetAdd { .. }
+            | SetHas { .. }
+            | SetDelete { .. }
+            | SetSize { .. }
+            | SetValues { .. }
+            | SetClear { .. } => return self.keyed(frame, instruction),
+            RowGet { row, field } => {
+                let link = self.arg(frame, *row)?;
+                return Ok(Some(Slot::immutable(self.read_field(
+                    Self::row_key(&link)?,
+                    *field,
+                    &link,
+                )?)));
+            }
+            RowExists { row } => {
+                let link = self.arg(frame, *row)?;
+                Value::Bool(self.exists(&link)?)
+            }
+            FieldGet { reference } => {
+                let link = self.arg(frame, *reference)?;
+                let Reference::Field { row, field, .. } = Self::reference(&link)? else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
+            }
+            RowCreate {
+                relation,
+                site,
+                record,
+            } => {
+                let record = self.arg(frame, *record)?;
+                self.create_row(frame, *relation, *site, &record)?
+            }
+            RowSet { row, field, value } => {
+                let link = self.arg(frame, *row)?;
+                let value = self.arg(frame, *value)?;
+                self.write_field(frame, Self::row_key(&link)?, *field, &link, value)?;
+                return Ok(None);
+            }
+            RowRemove { row } => {
+                let link = self.arg(frame, *row)?;
+                self.remove_row(frame, &link)?;
+                return Ok(None);
+            }
+            FieldSet { reference, value } => {
+                let link = self.arg(frame, *reference)?;
+                let value = self.arg(frame, *value)?;
+                let Reference::Field {
+                    row,
+                    field,
+                    writable: true,
+                } = Self::reference(&link)?
+                else {
+                    self.branch_on()?;
+                    return Err(RunFault::InvalidValue.into());
+                };
+                self.write_field(frame, row, *field, &link, value)?;
+                return Ok(None);
+            }
+            Query {
+                query,
+                arguments,
+                cardinality,
+            } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self.relational(Read::Query(*query, arguments, cardinality.clone()));
+            }
+            QueryRef {
+                reference,
+                arguments,
+                cardinality,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self.relational(Read::QueryRef(reference, arguments, cardinality.clone()));
+            }
+            TextSearch { query, arguments } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self.relational(Read::TextSearch(*query, arguments));
+            }
+            Nearest { query, arguments } => {
+                let arguments = self.frozen_args(frame, arguments)?;
+                return self.relational(Read::Nearest(*query, arguments));
+            }
+            CollectionRead { collection } => {
+                let collection = self.arg(frame, *collection)?;
+                return self.relational(Read::Collection(collection));
+            }
+            CollectionPointRead {
+                collection,
+                reference,
+            } => {
+                let collection = self.arg(frame, *collection)?;
+                let reference = self.arg(frame, *reference)?;
+                return self.relational(Read::CollectionPoint(collection, reference));
+            }
+            OutputRead {
+                output,
+                cardinality,
+            } => {
+                let output = self.arg(frame, *output)?;
+                return self.relational(Read::Output(output, cardinality.clone()));
+            }
+            CollectionAppend { collection, value }
+            | CollectionInsert {
+                collection, value, ..
+            } => {
+                let collection = self.arg(frame, *collection)?;
+                let value = self.frozen_arg(frame, *value)?;
+                self.inspect(&value, true)?;
+                let handle = Self::handle(&collection)?;
+                let before = if let CollectionInsert { before, .. } = instruction.operation {
+                    Some(self.arg(frame, before)?)
+                } else {
+                    None
+                };
+                let occurrence = self.occurrence(handle)?;
+                let edit = match before {
+                    Some(before) => CollectionEdit::Insert {
+                        collection,
+                        value,
+                        before,
+                        occurrence: occurrence.clone(),
+                    },
+                    None => CollectionEdit::Append {
+                        collection,
+                        value,
+                        occurrence: occurrence.clone(),
+                    },
+                };
+                self.stage(
+                    frame,
+                    Destination::Collection(handle),
+                    Change::Collection(edit),
+                )?;
+                return Ok(Some(Slot::immutable(occurrence)));
+            }
+            CollectionMove {
+                collection,
+                occurrence,
+                before,
+            } => {
+                let collection = self.arg(frame, *collection)?;
+                let occurrence = self.arg(frame, *occurrence)?;
+                let before = before.map(|value| self.arg(frame, value)).transpose()?;
+                let handle = Self::handle(&collection)?;
+                let edit = CollectionEdit::Move {
+                    collection,
+                    occurrence,
+                    before,
+                };
+                self.stage(
+                    frame,
+                    Destination::Collection(handle),
+                    Change::Collection(edit),
+                )?;
+                return Ok(None);
+            }
+            CollectionRemove {
+                collection,
+                occurrence,
+            } => {
+                let collection = self.arg(frame, *collection)?;
+                let occurrence = self.arg(frame, *occurrence)?;
+                let handle = Self::handle(&collection)?;
+                let edit = CollectionEdit::Remove {
+                    collection,
+                    occurrence,
+                };
+                self.stage(
+                    frame,
+                    Destination::Collection(handle),
+                    Change::Collection(edit),
+                )?;
+                return Ok(None);
+            }
+            PatternRef { sub_plan } => {
+                self.plan
+                    .sub_plans
+                    .get(sub_plan)
+                    .ok_or(RunFault::InvalidPlan)?;
+                Value::Reference(Reference::Pattern {
+                    use_id: *sub_plan,
+                    bindings: BTreeMap::new(),
+                })
+            }
+            PatternBind {
+                reference,
+                bindings,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                self.pattern_bind(frame, &reference, bindings)?
+            }
+            InstanceCreate { sub_plan, bindings } => {
+                let reference = Datum::new(
+                    Value::Reference(Reference::Pattern {
+                        use_id: *sub_plan,
+                        bindings: BTreeMap::new(),
+                    }),
+                    self.operation_label()?,
+                );
+                return self.create_instance(frame, *sub_plan, &reference, bindings);
+            }
+            InstanceCreateRef {
+                sub_plan,
+                reference,
+                bindings,
+            } => {
+                let reference = self.arg(frame, *reference)?;
+                return self.create_instance(frame, *sub_plan, &reference, bindings);
+            }
+            LabelMeets { value, requirement } => {
+                let value = self.arg(frame, *value)?;
+                let clearance = self
+                    .environment
+                    .world
+                    .integrity
+                    .get(requirement)
+                    .ok_or(RunFault::PolicyUnavailable)?;
+                Value::Bool(self.labels.can_access_id(clearance, &value.label)?)
+            }
+            ReasonOf { input } => {
+                let value = self
+                    .environment
+                    .world
+                    .reasons
+                    .get(input)
+                    .ok_or(RunFault::PolicyUnavailable)?
+                    .clone();
+                self.use_read_label(&value.label)?;
+                (*value.value).clone()
+            }
+            ReasonIs { value, reason } => {
+                let value = self.arg(frame, *value)?;
+                Value::Bool(*value.value == Value::Reason(*reason))
+            }
+            Send { handler, event } => {
+                let event = self.frozen_arg(frame, *event)?;
+                self.inspect(&event, true)?;
+                self.stage(
+                    frame,
+                    Destination::Handler(*handler),
+                    Change::Send(*handler, event),
+                )?;
+                return Ok(None);
+            }
+            Enqueue { effect, request } => {
+                let request = self.frozen_arg(frame, *request)?;
+                self.inspect(&request, true)?;
+                self.stage(
+                    frame,
+                    Destination::Effect(*effect),
+                    Change::Enqueue(*effect, request),
+                )?;
+                return Ok(None);
+            }
+            SendMember {
+                member,
+                interface,
+                verb,
+                event,
+            } => {
+                let member = self.arg(frame, *member)?;
+                let event = self.frozen_arg(frame, *event)?;
+                self.inspect(&event, true)?;
+                self.stage(
+                    frame,
+                    Destination::Member(*interface, *verb),
+                    Change::SendMember(member, *interface, *verb, event),
+                )?;
+                return Ok(None);
+            }
+            SendVerb { reference, event } => {
+                let reference = self.arg(frame, *reference)?;
+                let event = self.frozen_arg(frame, *event)?;
+                self.inspect(&event, true)?;
+                let handle = Self::handle(&reference)?;
+                self.stage(
+                    frame,
+                    Destination::Verb(handle),
+                    Change::SendVerb(reference, event),
+                )?;
+                return Ok(None);
+            }
+            Context { value } => {
+                if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
+                    return Err(RunFault::InvalidPlan.into());
+                }
+                let datum = self
+                    .environment
+                    .world
+                    .context
+                    .get(value)
+                    .ok_or(RunFault::PolicyUnavailable)?
+                    .clone();
+                self.use_read_label(&datum.label)?;
+                (*datum.value).clone()
+            }
+            LocalGet { local } => {
+                let mut slot = frame
+                    .locals
+                    .borrow()
+                    .get(local.0 as usize)
+                    .and_then(Clone::clone)
+                    .ok_or(RunFault::InvalidPlan)?;
+                let datum = self.datum(&slot)?;
+                slot.datum = self.with_branch(datum)?;
+                return Ok(Some(slot));
+            }
+            LocalSet { local, value } => {
+                let mut slot = frame.slot(*value)?;
+                let datum = self.datum(&slot)?;
+                slot.datum = self.with_branch(datum)?;
+                let mut locals = frame.locals.borrow_mut();
+                *locals
+                    .get_mut(local.0 as usize)
+                    .ok_or(RunFault::InvalidPlan)? = Some(slot);
+                return Ok(None);
+            }
+            ToVector { numbers } => {
+                let value = self.arg(frame, *numbers)?;
+                self.inspect(&value, true)?;
+                let Value::Array(values) = &*value.value else {
+                    return Err(RunFault::InvalidValue.into());
+                };
+                let numbers = values
+                    .iter()
+                    .map(|value| numeric::as_number(&value.value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let vector = vector::Vector::new("numbers", &numbers, &mut self.fuel)
+                    .map_err(numeric::fault)?;
+                let components = vector
+                    .components()
+                    .iter()
+                    .map(|n| Component::new(*n).map_err(|_| RunFault::Range))
+                    .collect::<Result<_, _>>()?;
+                Value::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components,
+                }
+            }
+            Distance {
+                left,
+                right,
+                metric,
+            } => {
+                let left = self.arg(frame, *left)?;
+                let right = self.arg(frame, *right)?;
+                self.inspect(&left, true)?;
+                self.inspect(&right, true)?;
+                let left = self.vector(&left.value)?;
+                let right = self.vector(&right.value)?;
+                let metric = match metric {
+                    Metric::Cosine => vector::Metric::Cosine,
+                    Metric::Euclidean => vector::Metric::Euclidean,
+                };
+                match vector::distance(&left, &right, metric, &mut self.fuel)
+                    .map_err(numeric::fault)?
+                {
+                    Some(value) => numeric::number(value),
+                    None => Value::Undefined,
+                }
+            }
+            Copy { value } => {
+                let datum = self.arg(frame, *value)?;
+                let datum = self.with_branch(datum)?;
+                let copy = Datum::new((*datum.value).clone(), datum.label);
+                let mutable = matches!(
+                    &*copy.value,
+                    Value::Array(_) | Value::Map(_) | Value::Set(_)
+                );
+                self.allocate_value(&copy.value)?;
+                return Ok(Some(self.new_slot(copy, mutable)));
+            }
+            Block { .. } | If { .. } | Switch { .. } | Loop { .. } | Call { .. } => {
+                return Err(RunFault::InvalidPlan.into());
+            }
+        };
+        self.result(value, false).map(Some)
+    }
+
+    fn relational(&mut self, request: Read) -> Step<Option<Slot>> {
+        Ok(Some(Slot::immutable(self.read(request)?)))
+    }
+
+    fn pattern_bind(
+        &mut self,
+        frame: &Frame<'_>,
+        reference: &Datum,
+        additions: &BTreeMap<InputId, ValueId>,
+    ) -> Step<Value> {
+        let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
+            return Err(RunFault::InvalidValue.into());
+        };
+        self.inspect(reference, true)?;
+        let mut bindings = bindings.clone();
+        for (input, value) in additions {
+            let value = self.arg(frame, *value)?;
+            self.inspect(&value, true)?;
+            if bindings.insert(*input, value).is_some() {
+                return Err(RunFault::InvalidValue.into());
+            }
+        }
+        Ok(Value::Reference(Reference::Pattern {
+            use_id: *use_id,
+            bindings,
+        }))
+    }
+
+    fn create_instance(
+        &mut self,
+        frame: &Frame<'_>,
+        use_id: SubPlanUseId,
+        reference: &Datum,
+        bindings: &BTreeMap<InputId, ValueId>,
+    ) -> Step<Option<Slot>> {
+        let site = self
+            .plan
+            .sub_plans
+            .get(&use_id)
+            .ok_or(RunFault::InvalidPlan)?
+            .site;
+        let target = self.pattern_bind(frame, reference, bindings)?;
+        let label = self.operation_label()?;
+        let target = self.freeze(Datum::new(target, label), 0)?;
+        let instance = Value::Reference(Reference::Handle(self.created_id(site)?));
+        let label = self.operation_label()?;
+        let instance = Datum::new(instance, label.clone());
+        self.stage(
+            frame,
+            Destination::Instance(use_id),
+            Change::CreateInstance {
+                target,
+                instance: instance.clone(),
+            },
+        )?;
+        Ok(Some(Slot::immutable(instance)))
+    }
+
+    fn vector(&mut self, value: &Value) -> Step<vector::Vector> {
+        let Value::Vector { origin, components } = value else {
+            return Err(RunFault::InvalidValue.into());
+        };
+        let source = match origin {
+            VectorOrigin::Numbers => "numbers".to_owned(),
+            VectorOrigin::Model { digest } => digest.iter().map(|b| format!("{b:02x}")).collect(),
+        };
+        let values = components
+            .iter()
+            .map(|n| f64::from(f32::from_bits(n.bits())))
+            .collect::<Vec<_>>();
+        Ok(vector::Vector::new(&source, &values, &mut self.fuel).map_err(numeric::fault)?)
+    }
+}
