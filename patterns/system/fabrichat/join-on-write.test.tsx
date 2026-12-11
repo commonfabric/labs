@@ -4,11 +4,12 @@
  * manager to join through a separate event. Alice's listed room stays saved
  * without a new manager request. Bob reached the room by its link, so his
  * manager doesn't list it: his first message tells his manager he joined the
- * room, which lists it and adds him to its roster, and a later join leaves
- * its request history unchanged. Once he forgets the room, a reaction lists
- * it again, and so, once he forgets it again, does a message.
+ * room, which lists it and leaves its roster as it is, and a later join
+ * leaves its request history unchanged. Once he forgets the room, a reaction
+ * lists it again, and so, once he forgets it again, does a message.
  */
 import {
+  action,
   type AddIntegrity,
   assert,
   type Cell,
@@ -161,7 +162,7 @@ interface ViewerOutput {
   /** The room's `about`, which the manager reads the room's kind from. */
   about: ChatRoomOutput["about"];
 
-  /** The room's `addParticipant`, which the manager joins the viewer through. */
+  /** The room's `addParticipant`, which lists a profile on its roster. */
   addParticipant: ChatRoomOutput["addParticipant"];
 
   /** Sends a message as the viewer. */
@@ -260,15 +261,25 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
   };
 });
 
-// Writes in a room her manager lists already.
+// Is on the room's roster, and writes in a room her manager lists already.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
-  const viewer = Viewer({
-    setup,
-    profile: Writable.of<TestProfile>({ name: "Alice" }),
-  });
+  const profile = Writable.of<TestProfile>({ name: "Alice" });
+  const viewer = Viewer({ setup, profile });
+  const action_list_alice = action(() =>
+    viewer.addParticipant.send({ profile })
+  );
 
   return {
     [TESTS]: [
+      { action: action_list_alice },
+      {
+        assertion: assert(() =>
+          (setup.roster.get()?.items ?? []).length === 1 &&
+          (setup.roster.get()?.items ?? []).some((known) =>
+            equals(known, profile)
+          )
+        ),
+      },
       { action: viewer.list, event: {} },
       { assertion: assert(() => viewer.entryState === "saved") },
       {
@@ -306,8 +317,8 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     [TESTS]: [
       { await: "alice-wrote" },
       { assertion: assert(() => viewer.entryState === undefined) },
-      // His first message has his manager list the room, and join him to its
-      // roster.
+      // His first message has his manager list the room, which leaves the
+      // room's roster as it is: Alice alone.
       {
         action: viewer.sendMessage,
         event: typed("Hi, I followed the link"),
@@ -318,7 +329,8 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           viewer.entryState === "saved" &&
           viewer.requestCount === 1 &&
           viewer.doneCount === 1 &&
-          (setup.roster.get()?.items ?? []).some((known) =>
+          (setup.roster.get()?.items ?? []).length === 1 &&
+          !(setup.roster.get()?.items ?? []).some((known) =>
             equals(known, profile)
           )
         ),

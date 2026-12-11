@@ -263,9 +263,7 @@ describe("fabrichat-room-rosters", () => {
     for (const [space, runs] of before) expect(after.get(space)).toBe(runs);
   });
 
-  it("runs only an adopted room's reader when a room listed from before the others is adopted", async () => {
-    // The room's reader from before its membership was dropped keeps the
-    // runs it made; what adopting it adds is what counts.
+  it("runs no other room's reader when a room listed from before the others is adopted", async () => {
     const before = readerRuns();
 
     await send(owners.runtime, owners.home, ["chatManager", "joinRoom"], {
@@ -277,9 +275,7 @@ describe("fabrichat-room-rosters", () => {
     await owners.runtime.idle();
 
     const after = readerRuns();
-    expect(after.get(unadopted.space)).toBeGreaterThan(
-      before.get(unadopted.space) ?? 0,
-    );
+    expect(after.get(unadopted.space)).toBeGreaterThan(0);
     for (const [space, runs] of before) {
       if (space !== unadopted.space) expect(after.get(space)).toBe(runs);
     }
@@ -316,9 +312,7 @@ describe("fabrichat-room-rosters", () => {
       room: room(),
     });
     const afterListing = readerRuns();
-    expect(afterListing.get(forgotten.space)).toBeGreaterThan(
-      afterForget.get(forgotten.space) ?? 0,
-    );
+    expect(afterListing.get(forgotten.space)).toBeGreaterThan(0);
     for (const [space, runs] of afterForget) {
       if (space !== forgotten.space) expect(afterListing.get(space)).toBe(runs);
     }

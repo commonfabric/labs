@@ -3,16 +3,16 @@
  * links the record its creator's manager wrote, labeled `authored-by` the
  * creator, and the accepting manager takes the counterpart from that label: it
  * refuses an event naming someone else, and with no counterpart named, records
- * the creator. Accepting the room lists it, and lists its other member among
- * its participants, while a manager whose user's profile hasn't
- * resolved accepts it without joining them. A room a host registered and
- * accepted on the user's behalf, as its share intake does, is found by a start
- * with its creator, again once it is forgotten, and an acceptance that keeps
- * an archived entry archived leaves it so. A later room accepted with the same
- * creator leaves the one `direct` holds in place. Joining a room the user's
- * chats list changes nothing, and records nothing unless it names a request;
- * joining a direct room the user created, which they can't accept, lists it
- * again once they forget it, even when the join asks to keep it archived.
+ * the creator. Accepting the room lists it and leaves its participants as
+ * they are, whether or not the user's profile has resolved. A room a host
+ * registered and accepted on the user's behalf, as its share intake does, is
+ * found by a start with its creator, again once it is forgotten, and an
+ * acceptance that keeps an archived entry archived leaves it so. A later room
+ * accepted with the same creator leaves the one `direct` holds in place.
+ * Joining a room the user's chats list changes nothing, and records nothing
+ * unless it names a request; joining a direct room the user created, which
+ * they can't accept, lists it again once they forget it, even when the join
+ * asks to keep it archived.
  */
 import {
   action,
@@ -521,6 +521,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
         ),
       },
       // With no counterpart named, the acceptance records the room's creator.
+      { action: action_note_roster },
       { action: action_accept },
       {
         assertion: assert(() =>
@@ -541,18 +542,20 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
             entries[0]?.state === "saved";
         }),
       },
-      // Accepting the room lists Bob among its participants, without a step
-      // of his own.
+      // Accepting the room leaves its participants as they are: Bob is listed
+      // there by whoever offers him the room, or by his own visit to it.
       {
-        assertion: assert(() =>
-          (setup.held.key("room").get()?.get()?.participants ?? []).some((
-            known,
-          ) => equals(known, bobProfile))
-        ),
+        assertion: assert(() => {
+          const participants =
+            setup.held.key("room").get()?.get()?.participants ?? [];
+          return rosterBefore.get() > 0 &&
+            participants.length === rosterBefore.get() &&
+            !participants.some((known) => equals(known, bobProfile));
+        }),
       },
       // A manager whose user's profile hasn't resolved accepts the room all
       // the same, recording it in `direct`, and adds no one to the room's
-      // participants.
+      // participants either.
       { action: action_note_roster },
       { action: action_accept_profileless },
       {
