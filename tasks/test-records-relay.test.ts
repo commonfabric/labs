@@ -63,7 +63,7 @@ describe("test-records-relay", () => {
       expect(code).toBe(2);
       expect(new TextDecoder().decode(stdout)).toBe("");
       expect(new TextDecoder().decode(stderr)).toBe(
-        "usage: test-records-relay.ts --artifacts <dir> [--run-json <file>]\n",
+        "usage: test-records-relay --artifacts <dir> [--run-json <file>]\n",
       );
     });
 

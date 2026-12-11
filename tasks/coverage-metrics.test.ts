@@ -482,7 +482,7 @@ describe("coverage-gate", () => {
     it("exits 2 with its usage for a command line it cannot read", async () => {
       const { code, stderr, summary } = await script([]);
       expect(code).toBe(2);
-      expect(stderr).toContain("usage: coverage-gate.ts --base <ref>");
+      expect(stderr).toContain("usage: coverage-gate --base <ref>");
       expect(summary).toBeUndefined();
     });
 
