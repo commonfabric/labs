@@ -3615,9 +3615,10 @@ export async function dispatchQueuedEvent(state: {
             // A deterministic refusal of the committed data: run the final
             // callback and stop. No retry (it would recompute the identical
             // refused write). The rejection is observable via the commit
-            // telemetry marker (`terminal: "rule"`), a client event's dropped
-            // write through the error channel as the other refusals are, and a
-            // CFC refusal through the dropped-write report below as well.
+            // telemetry marker (`terminal: "rule"`), and a CFC refusal through
+            // the dropped-write report below. Of the terminal refusals, only
+            // the boundary codec's refusal of a client event's write also goes
+            // to the error channel.
             // A CFC boundary refusal is classified terminal rather than
             // give-up, so both of the give-up path's CFC obligations have to
             // hold here too: seal the served entry's error consequence, and
@@ -3637,7 +3638,9 @@ export async function dispatchQueuedEvent(state: {
                 "not retrying",
               { error, handlerId },
             );
-            reportRefusedClientCommit("terminal");
+            if (error?.name === "UnencodableValueError") {
+              reportRefusedClientCommit("terminal");
+            }
             break;
           case "permanent":
             runFinalCommitCallback();
