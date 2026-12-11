@@ -2094,10 +2094,12 @@ Semantics:
 - the server refuses a message of more than 8 MiB in UTF-8
   (`PATTERN_LIFECYCLE_MAX_BYTES`) with `payload-too-large`. A client refuses
   before sending a request whose encoding takes more than that, or more than
-  its connection takes in one request: on a routed connection, the request
-  bound the router advertises (`hello.ok.routerRequestBytes`, expanded when
-  the request goes compressed; 4 MiB when it advertises none), which the
-  toolshed would otherwise refuse by closing the connection
+  its connection takes in one request: on a routed connection, the wire bound
+  the router advertises (`hello.ok.routerRequestBytes`; 4 MiB when it
+  advertises none), which the toolshed would otherwise refuse by closing the
+  connection. A routed client holds this request to the wire bound even when
+  it compresses its uploads and `hello.ok.routerRequestExpandedBytes` is
+  larger, since text within the wire bound stays within it on the wire
 - the DID the session was opened as must itself hold WRITE on the space; a
   grant reached only through a proof chain's root issuer (section 4.5.1) does
   not count, since the verb commits with the requester's own trust. An

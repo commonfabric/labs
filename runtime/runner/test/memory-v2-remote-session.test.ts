@@ -764,10 +764,13 @@ describe("WebSocketTransport failure signaling", () => {
         routedCompressionV1?: boolean;
         routerRequestBytes?: number;
         routerRequestExpandedBytes?: number;
+        /** Capabilities the toolshed behind the router advertises. */
+        serverFlags?: Record<string, boolean>;
       },
       bodies: RoutedBody[],
     ): Promise<void> => {
-      const { routedCompressionV1 = false, ...bounds } = advertised;
+      const { routedCompressionV1 = false, serverFlags = {}, ...bounds } =
+        advertised;
       const sessionOpen = {
         ...TEST_HELLO_SESSION_OPEN,
         audience,
@@ -783,6 +786,7 @@ describe("WebSocketTransport failure signaling", () => {
           routedAuthV1: true,
           connectionAuth: true,
           routedCompressionV1,
+          ...serverFlags,
         },
         sessionOpen,
         routerTransport: 1,
@@ -878,6 +882,69 @@ describe("WebSocketTransport failure signaling", () => {
         });
       });
     }
+
+    it("refuses a lifecycle or served request past the wire bound as `payload-too-large`, however large the expanded bound", async () => {
+      const audience = (await Identity.fromPassphrase("request-wire-bound"))
+        .did();
+      await withTransport(async (transport, socket) => {
+        const connecting = MemoryClient.connect({
+          instanceNames: namesInstancesByDefault(),
+          transport,
+        });
+        const bodies: RoutedBody[] = [];
+        await routerPeer(socket(), audience, {
+          routedCompressionV1: true,
+          routerRequestExpandedBytes: 16 * MiB,
+          serverFlags: { patternLifecycle: true, servedRequests: true },
+        }, bodies);
+        const client = await connecting;
+        try {
+          const session = await client.mount(audience);
+          // Within the 8 MiB those requests take and the expanded bound, but
+          // past the 4 MiB wire bound, and random enough that compression
+          // would not bring it under: the transport could only refuse it as
+          // too large.
+          const large = randomText(
+            5 * MiB,
+            "abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          );
+          const codeOf = (call: Promise<unknown>) =>
+            call.then(
+              () => undefined,
+              (error: Error & { code?: string }) => error.code,
+            );
+          expect(
+            await codeOf(session.runPatternLifecycle("upload", {
+              source: large,
+            })),
+          ).toBe("payload-too-large");
+          expect(
+            await codeOf(session.runServed("append", { value: large })),
+          ).toBe("payload-too-large");
+          expect(
+            bodies.filter((body) =>
+              body.type === "pattern.lifecycle" || body.type === "served"
+            ),
+          ).toEqual([]);
+          // Within the wire bound, each is sent.
+          const small = "x".repeat(MiB);
+          expect(
+            await codeOf(session.runPatternLifecycle("upload", {
+              source: small,
+            })),
+          ).toBeUndefined();
+          expect(await codeOf(session.runServed("append", { value: small })))
+            .toBeUndefined();
+          expect(
+            bodies.filter((body) =>
+              body.type === "pattern.lifecycle" || body.type === "served"
+            ).map((body) => body.type),
+          ).toEqual(["pattern.lifecycle", "served"]);
+        } finally {
+          await client.close();
+        }
+      });
+    });
 
     it("refuses unsent, and never sends again, a commit within the expanded bound that compresses past the wire bound", async () => {
       const audience = (await Identity.fromPassphrase("request-expanded"))

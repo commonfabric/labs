@@ -80,9 +80,9 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   subsequent logical Memory upload, including authentication, compression
   controls, session opens and watch mutations, uses the `mrt\x01` records
   described below (at most 32 KiB of body per record, at most 2,048 records
-  per message, and a body of at most 64 MiB). The router assembles control messages completely and applies their
-  byte, slot and admission limits before processing them; ordinary data is
-  forwarded incrementally.
+  per message, and a body of at most 64 MiB). The router assembles control
+  messages completely and applies their byte, slot and admission limits before
+  processing them; ordinary data is forwarded incrementally.
 - The upload window counts complete on-wire record bytes, including the header,
   each chunk's five-byte prefix and the completion record. The client charges
   each record before sending it and waits for enough credit for the entire next
@@ -399,13 +399,13 @@ Every data record is one complete binary WebSocket message. It starts with bytes
 
 There is one active body per source socket, with at most 2,048 data records,
 enough for the 64 MiB a header may declare (`ROUTER_BODY_LIMIT`, infra
-`BODY_LIMIT`); each endpoint bounds what it takes below that. The router verifies routing bindings
-before forwarding a chunk. Private responses become public WebSocket fragments;
-the final `FIN` is withheld until valid completion. Private request credit may
-interleave between response records and is consumed by the router; only
-WebSocket control frames may interleave with the resulting public fragments.
-Other upstreams pause while one owns public message output; local
-responses wait in a queue. Blocked output stops source reads and resumes
+`BODY_LIMIT`); each endpoint bounds what it takes below that. The router
+verifies routing bindings before forwarding a chunk. Private responses become
+public WebSocket fragments; the final `FIN` is withheld until valid completion.
+Private request credit may interleave between response records and is consumed
+by the router; only WebSocket control frames may interleave with the resulting
+public fragments. Other upstreams pause while one owns public message output;
+local responses wait in a queue. Blocked output stops source reads and resumes
 on writable readiness. A truncated, malformed or lost source closes the affected
 connection; the router never replays a partially forwarded mutation.
 
@@ -432,24 +432,24 @@ Public upload headers do not supply ordinals.
 
 Admission is by credit, in declared body bytes. Once the data socket is ready,
 right after `router.ready`, the endpoint grants its whole pending-input budget,
-`limits.requestBytes` (4 MiB by default, at most 64 MiB). Neither side's credit
-passes 256 MiB (`ROUTER_REQUEST_WINDOW`, infra `REQUEST_WINDOW`). The router sends a
-request header only when the credit it holds covers the header's declared
-bytes, spends them as it sends the header, and sends the body and completion
-record immediately after it. A header the credit does not cover waits at the
-router, and so does the client's input behind it, bounded like the router's
-other pauses (`admission-timeout`). When a request's turn ends, answered or
-refused, the endpoint releases its reservation and returns its declared bytes
-as credit. So requests are pipelined up to the budget with no round trip per
-request. The credit counts bodies as sent. The endpoint refuses a header past
-the credit the router has received (what it granted, less what the router
-spent and what the endpoint has not yet written) or past its budget. It
-expands a compressed body only while the expanded bodies being decoded or
-waiting for their turns fit `limits.requestExpandedBytes` (4 MiB by default,
-at least `limits.requestBytes`, at most 256 MiB), and closes the data socket
-(`data-queue-limit`) on a body whose declared expansion alone exceeds it, so a
-routed request is at most `limits.requestExpandedBytes` expanded. A body is
-decoded within those two bounds. This applies to ordinary
+`limits.requestBytes` (4 MiB by default, at least 4 MiB, at most 64 MiB).
+Neither side's credit passes 256 MiB (`ROUTER_REQUEST_WINDOW`, infra
+`REQUEST_WINDOW`). The router sends a request header only when the credit it
+holds covers the header's declared bytes, spends them as it sends the header,
+and sends the body and completion record immediately after it. A header the
+credit does not cover waits at the router, and so does the client's input behind
+it, bounded like the router's other pauses (`admission-timeout`). When a
+request's turn ends, answered or refused, the endpoint releases its reservation
+and returns its declared bytes as credit. So requests are pipelined up to the
+budget with no round trip per request. The credit counts bodies as sent. The
+endpoint refuses a header past the credit the router has received (what it
+granted, less what the router spent and what the endpoint has not yet written)
+or past its budget. It expands a compressed body only while the expanded bodies
+being decoded or waiting for their turns fit `limits.requestExpandedBytes` (4
+MiB by default, at least `limits.requestBytes`, at most 256 MiB), and closes the
+data socket (`data-queue-limit`) on a body whose declared expansion alone
+exceeds it, so a routed request is at most `limits.requestExpandedBytes`
+expanded. A body is decoded within those two bounds. This applies to ordinary
 streamed requests, buffered control messages and legacy public envelopes
 forwarded over the private socket.
 
@@ -723,7 +723,8 @@ regardless of the configured session quota.
 counting, and a positive safe integer sets the cap. Disabling it skips the slot
 counter while preserving byte, nesting, duplicate-key and DID checks. The
 `limits` object itself cannot be `null`. The request bounds are not quotas and
-cannot be `null`: `requestBytes` (default 4 MiB, at most 64 MiB) bounds one
+cannot be `null`: `requestBytes` (default 4 MiB, at least 4 MiB so that every
+part of a staged watch set fits it, at most 64 MiB) bounds one
 request body as it arrives and is the request credit granted on each data
 socket, and `requestExpandedBytes` (default 4 MiB, at least `requestBytes`, at
 most 256 MiB) bounds what one request body expands to and the expanded bodies

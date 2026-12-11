@@ -83,8 +83,9 @@ export const ROUTER_HELLO_FRAME_SLOTS_POLICY = 1;
  * from `hello.ok.routerRequestBytes` (on the wire) and
  * `hello.ok.routerRequestExpandedBytes` (expanded) on every handshake, each
  * clamped to its own ceiling. An absent wire bound is 4 MiB, and an absent
- * expanded bound equals the wire bound. The infra router's preflight reads this constant to refuse raising the
- * router's request bounds against an SDK that does not follow this policy.
+ * expanded bound equals the wire bound. The infra router's preflight reads
+ * this constant to refuse raising the router's request bounds against an SDK
+ * that does not follow this policy.
  */
 export const ROUTER_HELLO_REQUEST_BYTES_POLICY = 1;
 

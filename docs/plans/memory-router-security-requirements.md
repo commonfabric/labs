@@ -251,8 +251,8 @@ certificate private key, compromise exposes that key too.
     and legacy uploads alike. A consecutive safe-integer ordinal binds the grant
     to one request on one socket, without wrap or reuse. The endpoint retains at
     most one 4 KiB header without body allocation when its input budget,
-    `limits.requestBytes` (4 MiB by default, at most 64 MiB), is full, and
-    admits it on reservation release. Per data socket the endpoint then holds
+    `limits.requestBytes` (4 MiB by default and at least, at most 64 MiB),
+    is full, and admits it on reservation release. Per data socket the endpoint then holds
     at most `limits.requestBytes` of declared request bodies, allocated as each
     header arrives, and `limits.requestExpandedBytes` (4 MiB by default, at
     most 256 MiB) of expanded bodies decoding or waiting for their turns, plus

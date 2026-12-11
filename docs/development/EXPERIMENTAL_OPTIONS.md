@@ -2235,10 +2235,9 @@ the per-epic implementation notes).
 >   offers it. A client stages a set whose encoding exceeds its connection's
 >   bounds: on a routed connection 4 MiB (the most the router reads of a
 >   control message), a smaller request bound the router advertises, or the
->   frame cap, in parts of 1 MiB; on a direct one the server's limit on the slots of
->   a client message. Older
->   servers omit it, which parses as `false`, and a client then sends every
->   set whole. It is permanent.
+>   frame cap, in parts of 1 MiB; on a direct one the server's limit on the
+>   slots of a client message. Older servers omit it, which parses as
+>   `false`, and a client then sends every set whole. It is permanent.
 > - **`admissionNotice`** is a build-inherent capability, hardwired to `true`
 >   on both peers. It advertises the `session/admissible` push of the memory
 >   protocol chapter's section 4.2.2: a server tells a connection it refused a

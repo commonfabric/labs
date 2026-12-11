@@ -935,6 +935,8 @@ export class Client {
    * within its own 4 MiB, whatever it advertises for other requests.
    */
   #watchSetLimits: PartLimits | undefined;
+  /** The wire bound on one request on a routed connection; else undefined. */
+  #requestWireBytes: number | undefined;
   /** The endpoint charges this limit after expanding grouped commit reads. */
   #messageSlots?: number;
   /** The split syncs whose last part has not arrived, by session. */
@@ -1125,6 +1127,18 @@ export class Client {
     return this.#requestLimits === undefined
       ? undefined
       : wholeLimits(this.#requestLimits).bytes;
+  }
+
+  /**
+   * Most UTF-8 bytes one request's text may take on the current connection
+   * however its body is sent: on a routed connection the wire bound, since
+   * text within it stays within it on the wire, compressed or not, and
+   * elsewhere `requestBytesLimit`; `undefined` before the first handshake.
+   * A request that cannot be refused once the transport has it, as an
+   * oversized one can when it compresses poorly, is held to this.
+   */
+  get requestWireBytesLimit(): number | undefined {
+    return this.#requestWireBytes ?? this.requestBytesLimit;
   }
 
   /**
@@ -2568,6 +2582,7 @@ export class Client {
     this.#syncPartAssembler.clear();
     this.#requestLimits = undefined;
     this.#watchSetLimits = undefined;
+    this.#requestWireBytes = undefined;
     this.#transport.setMessageCompressionEnabled?.(false);
     this.#connectionEpoch += 1;
     this.#authenticated.clear();
@@ -2867,6 +2882,7 @@ export class Client {
             whole: Math.min(requestBounds.raw, ROUTED_QUEUE_LIMIT),
           }
           : this.#requestLimits;
+        this.#requestWireBytes = routed ? requestBounds.raw : undefined;
         this.#helloPending.resolve();
         return;
       }
@@ -4174,7 +4190,7 @@ export class SpaceSession {
    *   before anything is sent: `lifecycle-unsupported` when the server does
    *   not advertise `patternLifecycle`, and `payload-too-large` when the
    *   request takes more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than
-   *   the connection takes in one request (`requestBytesLimit`). A
+   *   the connection takes in one request (`requestWireBytesLimit`). A
    *   connection lost before the answer throws a `ConnectionError`, and the
    *   verb's outcome is then unknown.
    */
@@ -4199,7 +4215,7 @@ export class SpaceSession {
     };
     const limit = Math.min(
       PATTERN_LIFECYCLE_MAX_BYTES,
-      this.#client.requestBytesLimit ?? PATTERN_LIFECYCLE_MAX_BYTES,
+      this.#client.requestWireBytesLimit ?? PATTERN_LIFECYCLE_MAX_BYTES,
     );
     const bytes = new TextEncoder().encode(encodeMemoryBoundary(message))
       .length;
@@ -4250,7 +4266,7 @@ export class SpaceSession {
     };
     const limit = Math.min(
       SERVED_REQUEST_MAX_BYTES,
-      this.#client.requestBytesLimit ?? SERVED_REQUEST_MAX_BYTES,
+      this.#client.requestWireBytesLimit ?? SERVED_REQUEST_MAX_BYTES,
     );
     const bytes = new TextEncoder().encode(encodeMemoryBoundary(message))
       .length;

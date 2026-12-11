@@ -1512,7 +1512,7 @@ test("routed request bounds default to 4 MiB, keep to their ceilings, and are ne
     const overrides of [
       { requestExpandedBytes: 6 * 1024 * 1024 },
       { requestBytes: 6 * 1024 * 1024, requestExpandedBytes: 6 * 1024 * 1024 },
-      { requestBytes: 1, requestExpandedBytes: 1 },
+      { requestBytes: 4 * 1024 * 1024 },
       {
         requestBytes: ROUTER_BODY_LIMIT,
         requestExpandedBytes: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
@@ -1526,6 +1526,8 @@ test("routed request bounds default to 4 MiB, keep to their ceilings, and are ne
         requestExpandedBytes: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
       }, "requestBytes"],
       [{ requestBytes: 0 }, "requestBytes"],
+      // Below the default: a part of a staged watch set might not fit.
+      [{ requestBytes: 4 * 1024 * 1024 - 1 }, "requestBytes"],
       [{ requestBytes: null }, "requestBytes"],
       // Less expanded than its own wire size, as no body is.
       [{ requestBytes: 6 * 1024 * 1024 }, "requestExpandedBytes"],

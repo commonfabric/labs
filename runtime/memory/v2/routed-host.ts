@@ -878,8 +878,9 @@ export interface RoutedHostLimits {
    * declares (a text body's UTF-8, or the routed compression envelope), and
    * the request credit window the toolshed grants on each data socket, so
    * the most declared bytes it holds for one socket's requests at once. A
-   * header declaring more closes the socket. At most `ROUTER_BODY_LIMIT`
-   * (64 MiB). Must equal the router's `max_request_bytes` (a check for the
+   * header declaring more closes the socket. At least `ROUTED_QUEUE_LIMIT`
+   * (4 MiB), so that every part of a watch set staged in parts fits it, and
+   * at most `ROUTER_BODY_LIMIT` (64 MiB). Must equal the router's `max_request_bytes` (a check for the
    * infra preflight), which the router advertises as `routerRequestBytes` in
    * `hello.ok` so clients send nothing larger.
    */
@@ -1002,7 +1003,11 @@ export function routedHostLimits(
     nestedLimit(limits.outputBytesPerSocket, ROUTED_RAW_LIMIT),
     "outputBytesPerSocket",
   );
-  requireLimit(limits.requestBytes <= ROUTER_BODY_LIMIT, "requestBytes");
+  requireLimit(
+    limits.requestBytes >= ROUTED_QUEUE_LIMIT &&
+      limits.requestBytes <= ROUTER_BODY_LIMIT,
+    "requestBytes",
+  );
   requireLimit(
     limits.requestExpandedBytes >= limits.requestBytes &&
       limits.requestExpandedBytes <= MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,

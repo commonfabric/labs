@@ -132,14 +132,14 @@ router restarts. Public streaming and credit framing are unchanged.
 Private request headers carry consecutive per-socket `requestOrdinal` values
 starting at `1`, without wrapping past `2^53 - 1`. Admission is by credit: once
 the data socket is ready the host grants its whole pending-input budget,
-`limits.requestBytes` (default 4 MiB, at most 64 MiB), as an 8-byte binary
-`mri\x02` record, the router sends a header only within the credit it holds and
-the body immediately after it, and the host returns each request's declared
-bytes when its turn ends. This covers streamed requests, buffered controls and
-legacy uploads. Both private `router.hello` and `router.ready` require
-`routerRequestCredit: true`; that flag is excluded from public and effective
-Memory descriptors. Public upload and private response headers must not carry
-request ordinals.
+`limits.requestBytes` (4 MiB by default and at least, at most 64 MiB), as an
+8-byte binary `mri\x02` record, the router sends a header only within the credit
+it holds and the body immediately after it, and the host returns each request's
+declared bytes when its turn ends. This covers streamed requests, buffered
+controls and legacy uploads. Both private `router.hello` and `router.ready`
+require `routerRequestCredit: true`; that flag is excluded from public and
+effective Memory descriptors. Public upload and private response headers must
+not carry request ordinals.
 
 The credit counts bodies as sent. The host refuses a header past the credit the
 router has received or past its budget, so a router that ignores its credit
