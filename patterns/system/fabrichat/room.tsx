@@ -9,13 +9,13 @@
  * participants itself: the profiles of those who joined, each added through
  * `addParticipant`, the roster's one writer (`../loom/participants.tsx`). A
  * room in some other social space, which isn't its space's root, keeps none:
- * its participants are that space's, as the root offers them
- * (`wish("#default")`), and someone joining the room joins the space, through
- * the root's own `addParticipant`. Its members are its space's: each principal
- * the space's access list names, with the participants whose profiles are
- * theirs (`memberSet()`, in `../social-space/member-set.ts`), read the way
- * every social space reads them. The room shows its members, not its
- * participants.
+ * its participants are that space's, as its container, the root, offers them
+ * (`FabriChatRoom` finds the container with `wish("#default")`), and someone
+ * joining the room joins the space, through the root's own `addParticipant`.
+ * Its members are its space's: each principal the space's access list names,
+ * with the participants whose profiles are theirs (`memberSet()`, in
+ * `../social-space/member-set.ts`), read the way every social space reads
+ * them. The room shows its members, not its participants.
  *
  * `FabriChatRoomCore` takes the viewer's profile as an input, so a test can
  * supply a stand-in. The default export, `FabriChatRoom`, resolves the real

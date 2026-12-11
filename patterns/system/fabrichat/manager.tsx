@@ -25,7 +25,10 @@
  * someone from the room's own rendering, and the manager never changes it.
  *
  * The room keeps its space's participants itself, and the manager adds its
- * user to them when it creates, accepts, or joins a room.
+ * user to them when it creates, accepts, or joins a room. A room's roster, as
+ * the manager reads it, is what the room's `participants` links to: the roster
+ * the room stores, or, for a room that isn't its space's root, the one that
+ * root stores.
  *
  * A new room is offered to each other member whose profile the request names,
  * through each share inbox their profiles point at, once per inbox, in the
