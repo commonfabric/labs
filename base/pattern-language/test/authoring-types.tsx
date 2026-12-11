@@ -25,6 +25,7 @@ import {
   type Kept,
   type Members,
   nearest,
+  type Pattern,
   pattern,
   type PatternRef,
   type PerRowRef,
@@ -234,10 +235,29 @@ export const nullableOutput = pattern<object, { text: string | null }>(
 );
 const optionalOutput = pattern<object, { count?: number }>(() => ({}));
 export const optionalCount: number | undefined = optionalOutput({}).count;
+
+interface Details {
+  title: string | undefined;
+}
+
+const details: Details = { title: undefined };
+const interfaceFieldOutput = pattern<object, { details: Details }>(() => ({
+  details,
+}));
+export const interfaceFieldTitle = interfaceFieldOutput({}).details.title;
+export const nullableInterfaceField = pattern<object, { row: NullableRow }>(
+  // @ts-expect-error Declared interface fields are checked for nested nulls.
+  () => ({ row: { details: { notes: [] } } }),
+);
+export const nullableExtraWithInterface = pattern<object, { details: Details }>(
+  // @ts-expect-error An extra record with no declared shape is checked recursively.
+  () => ({ details, extra: { note: null } }),
+);
+
 const extraOutput = pattern<object, { count?: number }>(() => ({
   count: 1,
   details: { title: undefined },
-}));
+})) satisfies Pattern<object, { count?: number }>;
 // @ts-expect-error Only declared output fields are available to callers.
 export const extraOutputDetails = extraOutput({}).details;
 export const nullableExtraOutput = pattern<object, { count?: number }>(

@@ -220,19 +220,34 @@ type StoredOutputValue =
   | readonly StoredOutputValue[]
   | StoredOutput;
 
-/** The contextual return type when a caller supplies type arguments. */
-interface StoredOutput {
-  readonly [key: string]: StoredOutputValue;
-  readonly [key: symbol]: StoredOutputValue | JSXElement;
-}
+type StoredOutput<DeclaredField = never> = {
+  readonly [Key in string | symbol]:
+    | DeclaredField
+    | StoredOutputValue
+    | (Key extends symbol ? JSXElement : never);
+};
 
-/** Checks both the declared output and the fields returned by the body. */
-type CheckedPatternOutput<Output> = StoredOutput & StoredTypeCheck<Output>;
+/** Keeps declared record types that need their own structural comparison. */
+type DeclaredOutputField<Value> = unknown extends Value ? never
+  : Value extends object ? keyof Value extends never ? never
+    : Exclude<Value, StoredOutputValue>
+  : never;
+
+type DeclaredOutputFields<Output> = Output extends unknown ? {
+    [Key in keyof Output]-?: Key extends typeof UI | "__ct_cfc__" ? never
+      : DeclaredOutputField<Output[Key]>;
+  }[keyof Output]
+  : never;
+
+/** Checks declared field types recursively and supplies a context for extras. */
+type CheckedPatternOutput<Output> =
+  & StoredTypeCheck<Output>
+  & StoredOutput<DeclaredOutputFields<Output>>;
 
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
- * Inference captures the body's full return type. With explicit type arguments,
- * a recursive return constraint checks fields beyond the declared output.
+ * Inference checks the body's full return type. Explicit type arguments provide
+ * a checked output shape and a recursive context for the body's return value.
  */
 export declare function pattern<
   Input extends object,
