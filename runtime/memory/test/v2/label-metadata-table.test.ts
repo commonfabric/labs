@@ -2,11 +2,13 @@ import { assert } from "@std/assert";
 import { expect } from "@std/expect";
 
 import {
+  deepFreeze,
   type FabricPlainObject,
   hashOf,
   isDeepFrozen,
   isValidFabricValue,
 } from "@commonfabric/data-model";
+import { getFrozenObjectHashCacheHitsForTestingOnly } from "@commonfabric/data-model/for-testing-only";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -167,6 +169,88 @@ describe("label-metadata-table", () => {
       expect(isDeepFrozen(expanded)).toBe(true);
       expect(endpoint.has(expanded)).toBe(false);
       expect(canonical(mixed)).toBe(original);
+    }
+  });
+
+  it("tables each repeated label and path once, in first-occurrence order, whatever their key order or allocation", () => {
+    // Every entry is its own allocation, and half of the repeated labels list
+    // their keys in the other order, so a repeat is found by content alone.
+    const claim = () => ({ integrity: [{ type: "claim", name: "repeated" }] });
+    const reordered = () => ({
+      integrity: [{ name: "repeated", type: "claim" }],
+    });
+    const secret = () => ({ confidentiality: ["secret"], integrity: [] });
+    const near = () => ["notes", "long-enough-to-compress"];
+    const far = () => ["notes", "long-enough-to-compress", "deeper"];
+    const entries = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        path: near(),
+        label: index % 2 === 0 ? claim() : reordered(),
+      })),
+      ...Array.from({ length: 10 }, () => ({ path: far(), label: secret() })),
+      { path: ["once"], label: { confidentiality: ["once"] } },
+    ];
+    const source = request([{
+      cfc: { version: 1, labelMap: { version: 1, entries } },
+    }]);
+
+    const compact = compressClientMessageLabels(source);
+
+    expect(compact).toEqual({
+      type: "transact",
+      commit: {
+        operations: [{
+          op: "set",
+          id: "of:0",
+          value: {
+            cfc: {
+              version: 1,
+              labelMap: {
+                version: 1,
+                entries: [
+                  ...Array.from({ length: 20 }, () => ({ path: 0, label: 0 })),
+                  ...Array.from({ length: 10 }, () => ({ path: 1, label: 1 })),
+                  { path: ["once"], label: { confidentiality: ["once"] } },
+                ],
+              },
+            },
+          },
+        }],
+        labelTable: [claim(), secret()],
+        labelPathTable: [near(), far()],
+      },
+    });
+    expect(canonical(expandClientMessageLabels(compact))).toBe(
+      canonical(source),
+    );
+  });
+
+  it("leaves the hashes of the labels and paths it compresses uncached", () => {
+    const label = deepFreeze({
+      integrity: [{ type: "claim", name: "uncached" }],
+    });
+    const path = deepFreeze(["notes", "long-enough-to-compress"]);
+    const source = request([deepFreeze({
+      cfc: {
+        version: 1,
+        labelMap: {
+          version: 1,
+          entries: Array.from({ length: 40 }, () => ({ path, label })),
+        },
+      },
+    })]);
+
+    const compact = compressClientMessageLabels(source);
+
+    assert(isPlainObject(compact) && isPlainObject(compact.commit));
+    expect(compact.commit.labelTable).toEqual([label]);
+    expect(compact.commit.labelPathTable).toEqual([path]);
+    // A hash the identity cache already holds counts as a hit when asked for
+    // again; one it does not hold is computed, and counts as none.
+    for (const value of [label, path]) {
+      const hits = getFrozenObjectHashCacheHitsForTestingOnly();
+      hashOf(value);
+      expect(getFrozenObjectHashCacheHitsForTestingOnly()).toBe(hits);
     }
   });
 
