@@ -3,6 +3,7 @@
 use crate::{Fault, Fuel, value::ScalarValue};
 
 mod array;
+mod callback;
 mod json;
 mod keyed;
 #[cfg(feature = "text")]
@@ -13,6 +14,11 @@ mod regexp;
 mod rows;
 mod search;
 mod truth;
+
+pub use callback::run_array_with_callback;
+pub use json::parse_json;
+#[cfg(feature = "text")]
+pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
 
 pub const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ELEMENTS: usize = 4096;
@@ -68,29 +74,33 @@ impl Data {
 
     /// Bounds recursive values and the total storage represented in an operation.
     pub fn weight(&self) -> Result<usize> {
-        self.weight_at(0)
+        self.measure(0, &mut |_| Ok(()))
     }
 
-    fn weight_at(&self, depth: usize) -> Result<usize> {
+    fn measure(&self, depth: usize, charge: &mut impl FnMut(u64) -> Result<()>) -> Result<usize> {
         if depth > MAX_DEPTH {
             return Err(Fault::Range.into());
         }
+        charge(VALUE_HEADER as u64)?;
         let data = match self {
             Self::Scalar(ScalarValue::String(units)) => {
-                units.len().checked_mul(2).ok_or(Fault::Range)?
+                let bytes = units.len().checked_mul(2).ok_or(Fault::Range)?;
+                charge(bytes as u64)?;
+                bytes
             }
             Self::Array(values) => {
                 elements(values.len())?;
                 values.iter().try_fold(0, |bytes, value| {
-                    bytes_add(bytes, value.weight_at(depth + 1)?)
+                    bytes_add(bytes, value.measure(depth + 1, charge)?)
                 })?
             }
             Self::Record(fields) => {
                 elements(fields.len())?;
                 fields.iter().try_fold(0, |bytes, (key, value)| {
                     let key_bytes = key.len().checked_mul(2).ok_or(Fault::Range)?;
+                    charge(key_bytes as u64)?;
                     let with_key = bytes_add(bytes, key_bytes)?;
-                    bytes_add(with_key, value.weight_at(depth + 1)?)
+                    bytes_add(with_key, value.measure(depth + 1, charge)?)
                 })?
             }
             _ => 0,
@@ -141,10 +151,13 @@ fn checked(
     fuel: &mut Fuel,
     execute: impl FnOnce(&str, Vec<Data>, &mut Fuel) -> Result<Data>,
 ) -> Result<Data> {
-    let weight = args
-        .iter()
-        .try_fold(0, |bytes, value| bytes_add(bytes, value.weight()?))?;
-    fuel.charge(weight.max(1) as u64)?;
+    if args.is_empty() {
+        fuel.charge(1)?;
+    }
+    let mut charge = |bytes| Ok(fuel.charge(bytes)?);
+    args.iter().try_fold(0, |bytes, value| {
+        bytes_add(bytes, value.measure(0, &mut charge)?)
+    })?;
     let output = execute(op, args, fuel)?;
     output.weight()?;
     Ok(output)

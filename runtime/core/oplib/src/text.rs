@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use super::{Fault, Fuel};
 
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+type AppendUnits<'a> = dyn FnMut(&[u16], &mut Fuel) -> Result<(), Fault> + 'a;
 
 /// A JavaScript string, including unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -631,16 +632,98 @@ impl Text {
         self.charge(fuel)?;
         needle.charge(fuel)?;
         replacement.charge(fuel)?;
-        let source = self.to_utf16();
         let needle = needle.to_utf16();
         let substitution = replacement.to_utf16();
-        let mut output = Vec::new();
         let width = if self.ascii && replacement.ascii {
             1
         } else {
             3
         };
         let output_limit = max_units.min(MAX_OUTPUT / width);
+        self.replacing(
+            &needle,
+            all,
+            output_limit,
+            width,
+            fuel,
+            |source, index, end, append, fuel| {
+                let mut rest = substitution.as_slice();
+                while let Some((unit, tail)) = rest.split_first() {
+                    // Even empty substitutions consume template processing fuel.
+                    fuel.charge(1)?;
+                    rest = tail;
+                    let resolved = if *unit == u16::from(b'$') {
+                        match tail
+                            .first()
+                            .copied()
+                            .and_then(|unit| u8::try_from(unit).ok())
+                        {
+                            Some(b'$') => Some(std::slice::from_ref(unit)),
+                            Some(b'&') => Some(&source[index..end]),
+                            Some(b'`') => Some(&source[..index]),
+                            Some(b'\'') => Some(&source[end..]),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(resolved) = resolved {
+                        append(resolved, fuel)?;
+                        rest = &rest[1..];
+                    } else {
+                        append(std::slice::from_ref(unit), fuel)?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Replaces literal matches with the result of a pure callback. The
+    /// callback receives the matched units, their UTF-16 offset, and the
+    /// source units, and uses the same fuel budget.
+    pub fn replace_with(
+        &self,
+        needle: &Self,
+        all: bool,
+        fuel: &mut Fuel,
+        mut replace: impl FnMut(&[u16], usize, &[u16], &mut Fuel) -> Result<Self, Fault>,
+    ) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        let needle = needle.to_utf16();
+        self.replacing(
+            &needle,
+            all,
+            MAX_OUTPUT / 3,
+            3,
+            fuel,
+            |source, index, end, append, fuel| {
+                fuel.charge(1)?;
+                let result = replace(&source[index..end], index, source, fuel)?;
+                result.charge(fuel)?;
+                append(&result.to_utf16(), fuel)
+            },
+        )
+    }
+
+    fn replacing(
+        &self,
+        needle: &[u16],
+        all: bool,
+        output_limit: usize,
+        width: usize,
+        fuel: &mut Fuel,
+        mut replace: impl FnMut(
+            &[u16],
+            usize,
+            usize,
+            &mut AppendUnits<'_>,
+            &mut Fuel,
+        ) -> Result<(), Fault>,
+    ) -> Result<Self, Fault> {
+        let source = self.to_utf16();
+        let mut output = Vec::new();
         let mut append = |units: &[u16], fuel: &mut Fuel| {
             if output.len().saturating_add(units.len()) > output_limit {
                 return Err(Fault::Range);
@@ -649,38 +732,11 @@ impl Text {
             output.extend_from_slice(units);
             Ok(())
         };
-
         let mut previous = 0;
-        nonoverlapping_matches(&source, &needle, |index| {
+        nonoverlapping_matches(&source, needle, |index| {
             append(&source[previous..index], fuel)?;
             let end = index + needle.len();
-            let mut rest = substitution.as_slice();
-            while let Some((unit, tail)) = rest.split_first() {
-                // Even empty substitutions consume template processing fuel.
-                fuel.charge(1)?;
-                rest = tail;
-                let resolved = if *unit == u16::from(b'$') {
-                    match tail
-                        .first()
-                        .copied()
-                        .and_then(|unit| u8::try_from(unit).ok())
-                    {
-                        Some(b'$') => Some(std::slice::from_ref(unit)),
-                        Some(b'&') => Some(&source[index..end]),
-                        Some(b'`') => Some(&source[..index]),
-                        Some(b'\'') => Some(&source[end..]),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(resolved) = resolved {
-                    append(resolved, fuel)?;
-                    rest = &rest[1..];
-                } else {
-                    append(std::slice::from_ref(unit), fuel)?;
-                }
-            }
+            replace(&source, index, end, &mut append, fuel)?;
             previous = end;
             Ok(all)
         })?;

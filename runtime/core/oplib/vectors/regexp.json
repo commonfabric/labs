@@ -520,6 +520,791 @@
         "<$&>"
       ],
       "output": "ax"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": {
+        "match": [
+          "K3"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": [
+        "K3",
+        "ab",
+        "cd"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": [
+        "",
+        " ",
+        "",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd",
+        "<$&>"
+      ],
+      "output": "<K3> <ab><cd>"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd",
+        "<$&>"
+      ],
+      "output": "<K3> <ab><cd>"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "[\\w\\d]{2,4}?",
+        "giu",
+        "K3 abcd"
+      ],
+      "output": [
+        {
+          "match": [
+            "K3"
+          ],
+          "index": {
+            "f64": "0000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "ab"
+          ],
+          "index": {
+            "f64": "4008000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "cd"
+          ],
+          "index": {
+            "f64": "4014000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x"
+      ],
+      "output": {
+        "match": [
+          "f x"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x"
+      ],
+      "output": {
+        "match": [
+          "f x"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x"
+      ],
+      "output": [
+        "",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "[\\S]\\s+\\x78",
+        "",
+        "f x",
+        "<$&>"
+      ],
+      "output": "<f x>"
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": {
+        "match": [
+          "𝄞"
+        ],
+        "index": {
+          "f64": "3ff0000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": [
+        "𝄞",
+        "😀"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": {
+        "f64": "3ff0000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": [
+        "x",
+        "",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀",
+        "<$&>"
+      ],
+      "output": "x<𝄞><😀>"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀",
+        "<$&>"
+      ],
+      "output": "x<𝄞><😀>"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "\\uD834\\uDD1E|\\u{1F600}",
+        "gu",
+        "x𝄞😀"
+      ],
+      "output": [
+        {
+          "match": [
+            "𝄞"
+          ],
+          "index": {
+            "f64": "3ff0000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "😀"
+          ],
+          "index": {
+            "f64": "4008000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": {
+        "match": [
+          "Aß𝄞"
+        ],
+        "index": {
+          "f64": "3ff0000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": [
+        "Aß𝄞"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": {
+        "f64": "3ff0000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": [
+        "x",
+        "!"
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!",
+        "<$&>"
+      ],
+      "output": "x<Aß𝄞>!"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!",
+        "<$&>"
+      ],
+      "output": "x<Aß𝄞>!"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "[\\p{ASCII_Hex_Digit}\\P{ASCII}]+",
+        "gu",
+        "xAß𝄞!"
+      ],
+      "output": [
+        {
+          "match": [
+            "Aß𝄞"
+          ],
+          "index": {
+            "f64": "3ff0000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": {
+        "match": [
+          ""
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": [
+        "",
+        ""
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": [
+        "𝄞"
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞",
+        "<$&>"
+      ],
+      "output": "<>𝄞<>"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞",
+        "<$&>"
+      ],
+      "output": "<>𝄞<>"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "(?:)",
+        "gu",
+        "𝄞"
+      ],
+      "output": [
+        {
+          "match": [
+            ""
+          ],
+          "index": {
+            "f64": "0000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            ""
+          ],
+          "index": {
+            "f64": "4000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": {
+        "match": [
+          "ab"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": [
+        "ab",
+        "ab"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": [
+        "",
+        "",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab",
+        "<$&>"
+      ],
+      "output": "<ab><ab>"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab",
+        "<$&>"
+      ],
+      "output": "<ab><ab>"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "(?:ab){1,2}?",
+        "g",
+        "abab"
+      ],
+      "output": [
+        {
+          "match": [
+            "ab"
+          ],
+          "index": {
+            "f64": "0000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        },
+        {
+          "match": [
+            "ab"
+          ],
+          "index": {
+            "f64": "4000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "test",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": true
+    },
+    {
+      "operation": "exec",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": {
+        "match": [
+          "ab",
+          "b",
+          {
+            "kind": "undefined"
+          },
+          "b"
+        ],
+        "index": {
+          "f64": "0000000000000000"
+        },
+        "groups": {
+          "kind": "undefined"
+        }
+      }
+    },
+    {
+      "operation": "match",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": [
+        "ab"
+      ]
+    },
+    {
+      "operation": "search",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "split",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": [
+        "",
+        "b",
+        {
+          "kind": "undefined"
+        },
+        "b",
+        ""
+      ]
+    },
+    {
+      "operation": "replace",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab",
+        "<$&>"
+      ],
+      "output": "<ab>"
+    },
+    {
+      "operation": "replaceAll",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab",
+        "<$&>"
+      ],
+      "output": "<ab>"
+    },
+    {
+      "operation": "matchAll",
+      "inputs": [
+        "((a)|(b))+",
+        "g",
+        "ab"
+      ],
+      "output": [
+        {
+          "match": [
+            "ab",
+            "b",
+            {
+              "kind": "undefined"
+            },
+            "b"
+          ],
+          "index": {
+            "f64": "0000000000000000"
+          },
+          "groups": {
+            "kind": "undefined"
+          }
+        }
+      ]
+    },
+    {
+      "operation": "replacement callback",
+      "inputs": [
+        "(?<digit>[0-9])",
+        "g",
+        "𝄞2_3"
+      ],
+      "output": "𝄞$2:2_$4:3"
     }
   ]
 }

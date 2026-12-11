@@ -1,6 +1,6 @@
 //! Bounded ECMAScript regexp subset on UTF-16 strings.
 
-use crate::{Fault, Fuel, value::ScalarValue};
+use crate::{Fault, Fuel, text::Text, value::ScalarValue};
 
 use super::{Data, Error, Result, UNDEFINED, elements, text};
 
@@ -8,7 +8,28 @@ mod machine;
 mod parser;
 
 use machine::{Machine, Match};
-use parser::{Flags, Parser};
+use parser::{Flags, Node, Parser};
+
+/// Validates a constant ECMAScript regexp and its flags for portable execution.
+///
+/// Unsupported syntax is a syntax fault. The portable pattern, nesting, and
+/// capture limits produce range faults. Source and flags are UTF-16 code units.
+pub fn validate_regexp(source: &[u16], flags: &[u16]) -> std::result::Result<(), Fault> {
+    parse(source, flags)
+        .map(|_| ())
+        .map_err(|error| match error {
+            Error::Fault(fault) => fault,
+            _ => unreachable!("the regexp parser only returns syntax and range faults"),
+        })
+}
+
+type Captures = Vec<Option<Vec<u16>>>;
+
+fn parse(source: &[u16], flags: &[u16]) -> Result<(Node, Flags, Captures)> {
+    let flags = Flags::parse(flags)?;
+    let (node, names) = Parser::parse(source, &flags)?;
+    Ok((node, flags, names))
+}
 
 pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Data> {
     let (pattern, flags, input, replacement) = match args {
@@ -16,13 +37,88 @@ pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Dat
         [pattern, flags, input, replacement] => (pattern, flags, input, Some(text(replacement)?)),
         _ => return Err(Error::InvalidOperands),
     };
-    let flags = Flags::parse(text(flags)?)?;
     let input = text(input)?;
-    let (node, names) = Parser::parse(text(pattern)?, &flags)?;
-    let machine = Machine::new(node, &flags, input, names.len(), fuel)?;
+    execute(
+        operation,
+        text(pattern)?,
+        text(flags)?,
+        input,
+        fuel,
+        |entry, names, output, fuel| {
+            let replacement = replacement.ok_or(Error::InvalidOperands)?;
+            substitute(input, entry, names, replacement, output, fuel)
+        },
+    )
+}
+
+/// The arguments available to a pure regexp replacement callback.
+/// The match offset and capture bounds are in UTF-16 code units.
+pub struct RegExpReplacement<'a> {
+    pub input: &'a [u16],
+    pub matched: &'a [u16],
+    pub index: usize,
+    pub captures: &'a [Option<(usize, usize)>],
+    pub names: &'a [Option<Vec<u16>>],
+}
+
+/// Replaces regexp matches with the results of a pure callback. A global
+/// expression replaces every match, and `all` requires a global expression.
+pub fn replace_regexp_with(
+    source: &[u16],
+    flags: &[u16],
+    input: &[u16],
+    all: bool,
+    fuel: &mut Fuel,
+    mut replace: impl FnMut(RegExpReplacement<'_>, &mut Fuel) -> Result<Text>,
+) -> Result<Text> {
+    let units = source
+        .len()
+        .saturating_add(flags.len())
+        .saturating_add(input.len());
+    fuel.charge((units as u64).saturating_mul(2).max(1))?;
+    let result = execute(
+        if all { "replaceAll" } else { "replace" },
+        source,
+        flags,
+        input,
+        fuel,
+        |entry, names, output, fuel| {
+            fuel.charge(1)?;
+            let result = replace(
+                RegExpReplacement {
+                    input,
+                    matched: &input[entry.start..entry.end],
+                    index: entry.start,
+                    captures: &entry.captures,
+                    names,
+                },
+                fuel,
+            )?;
+            let bytes = result.index_key().len();
+            if bytes > 32_768 * 3 {
+                return Err(Fault::Range.into());
+            }
+            fuel.charge(bytes as u64)?;
+            append(output, &result.to_utf16(), fuel)
+        },
+    )?;
+    Ok(Text::from_utf16(text(&result)?))
+}
+
+fn execute(
+    operation: &str,
+    source: &[u16],
+    flags: &[u16],
+    input: &[u16],
+    fuel: &mut Fuel,
+    mut replace: impl FnMut(&Match, &[Option<Vec<u16>>], &mut Vec<u16>, &mut Fuel) -> Result<()>,
+) -> Result<Data> {
+    let (node, flags, names) = parse(source, flags)?;
     if matches!(operation, "replaceAll" | "matchAll") && !flags.global {
         return Err(Error::InvalidOperands);
     }
+    fuel.charge((node.instructions() * source.len().max(1)) as u64)?;
+    let machine = Machine::new(node, &flags, input, names.len(), fuel)?;
     let first = machine.find(0, fuel)?;
     if operation == "test" {
         return Ok(Data::Scalar(ScalarValue::Bool(first.is_some())));
@@ -59,9 +155,8 @@ pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Dat
                 }
             }
             "replace" | "replaceAll" => {
-                let replacement = replacement.ok_or(Error::InvalidOperands)?;
                 append(&mut output, &input[cursor..entry.start], fuel)?;
-                substitute(input, &entry, &names, replacement, &mut output, fuel)?;
+                replace(&entry, &names, &mut output, fuel)?;
                 cursor = entry.end;
                 if !flags.global {
                     break;
@@ -84,9 +179,6 @@ pub(super) fn run(operation: &str, args: &[Data], fuel: &mut Fuel) -> Result<Dat
             Ok(Data::Array(values))
         }
         "replace" | "replaceAll" => {
-            if replacement.is_none() {
-                return Err(Error::InvalidOperands);
-            }
             append(&mut output, &input[cursor..], fuel)?;
             Ok(Data::Scalar(ScalarValue::String(output)))
         }
@@ -180,8 +272,14 @@ fn substitute(
             96 => &input[..entry.start],
             39 => &input[entry.end..],
             60 if names.iter().any(Option::is_some) => {
-                let end = rest.iter().position(|unit| *unit == 62);
-                fuel.charge(end.map_or(rest.len(), |length| length + 1) as u64)?;
+                let mut end = None;
+                for (index, unit) in rest.iter().enumerate() {
+                    fuel.charge(2)?;
+                    if *unit == 62 {
+                        end = Some(index);
+                        break;
+                    }
+                }
                 if let Some(end) = end {
                     let slot = names
                         .iter()
