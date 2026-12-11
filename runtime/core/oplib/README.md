@@ -47,9 +47,13 @@ String comparison and the binary index key both use the canonical storage bytes.
 The vector generator uses the repository's code-point comparator. A test also
 checks the key ordering against an independent code-point comparison and detects
 a UTF-16-order mutant across astral, private-use, and lone-surrogate boundaries.
-Casing and normalization use pinned Unicode 17 tables. Search uses the Unicode
-17 data shared with the TypeScript reference. Math approximation and vector
-square roots use the pinned software implementation.
+Casing and normalization use pinned Unicode 17.0.0 tables. Search shares Unicode
+17.0.0 tables with the TypeScript reference. It canonically orders combining
+marks, strips them after Latin, Greek, and Cyrillic letters, and retains their
+original UTF-16 spans. Each letter of an unspaced script has its own token with
+its attached marks. Search vectors compare BM25 score bits, including when the
+final prefix repeats an earlier exact term. Math approximation and vector square
+roots use the pinned software implementation.
 
 ## Operation boundaries
 
@@ -71,7 +75,3 @@ square roots use the pinned software implementation.
   belong to the surrounding runtime. Local Map and Set keys use scalar identity.
   Literal and regexp replacement each take a template or a pure callback. Date
   arithmetic and grapheme segmentation require further specification.
-- The shared tokenizer currently strips combining marks in all scripts and
-  preserves their source offsets for highlights. SEARCH-7 calls for retaining
-  marks outside Latin, Greek, and Cyrillic. Shared retained-mark vectors depend
-  on aligning the reference tokenizer with that rule.

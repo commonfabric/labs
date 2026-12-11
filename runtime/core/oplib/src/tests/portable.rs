@@ -115,10 +115,33 @@ fn run_callback(op: &str, mut args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, 
 }
 
 #[test]
+fn truth_operations_match_all_boolean_vectors() {
+    let vectors = cases(include_str!("../../vectors/boolean.json"));
+    assert_eq!(vectors.len(), 40);
+    for case in vectors {
+        let op = case["operation"].as_str().unwrap();
+        let args: Vec<_> = case["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(decode)
+            .collect();
+        let run =
+            |args, budget| collections::run(Family::Boolean, op, args, &mut Fuel::new(budget));
+        assert_eq!(run(args.clone(), 0), Err(Error::Fault(Fault::Fuel)));
+        assert_eq!(
+            outcome(run(args, 1_000)),
+            case["output"],
+            "{op}: {}",
+            case["inputs"]
+        );
+    }
+}
+
+#[test]
 fn local_operations_match_reference_vectors() {
     let suites = [
         (Family::Array, include_str!("../../vectors/array.json")),
-        (Family::Boolean, include_str!("../../vectors/boolean.json")),
         (Family::Rows, include_str!("../../vectors/collection.json")),
         (Family::Json, include_str!("../../vectors/json.json")),
         (Family::Map, include_str!("../../vectors/map.json")),
@@ -129,7 +152,7 @@ fn local_operations_match_reference_vectors() {
     for (family, suite) in suites {
         for case in cases(suite) {
             let op = case["operation"].as_str().unwrap();
-            let mut args: Vec<_> = case["inputs"]
+            let args: Vec<_> = case["inputs"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -141,10 +164,6 @@ fn local_operations_match_reference_vectors() {
             );
             let mut fuel = Fuel::new(1_000_000);
             let result = match (family, op) {
-                (Family::Rows, _) => {
-                    args.insert(0, Data::text("id"));
-                    collections::run(family, op, args, &mut fuel)
-                }
                 (Family::Array, "Array.from") if args.len() == 1 => {
                     collections::run(family, op, args, &mut fuel)
                 }
@@ -176,7 +195,23 @@ fn local_operations_match_reference_vectors() {
             count += 1;
         }
     }
-    assert_eq!(count, 123);
+    assert_eq!(count, 110);
+}
+
+#[test]
+fn nearest_rejects_null_keys_and_targets() {
+    let vector = Data::Array(vec![Data::number(1.0)]);
+    let run = |key, target| {
+        collections::run_search(
+            "nearest",
+            vec![Data::Array(vec![key]), target, Data::Record(vec![])],
+            &mut Fuel::new(1_000),
+        )
+    };
+    assert_eq!(run(Data::Null, vector.clone()), Err(Error::InvalidOperands));
+    assert_eq!(run(vector.clone(), Data::Null), Err(Error::InvalidOperands));
+    assert_eq!(run(UNDEFINED, vector.clone()), Ok(Data::Array(vec![])));
+    assert_eq!(run(vector, UNDEFINED), Ok(Data::Array(vec![])));
 }
 
 #[cfg(feature = "text")]

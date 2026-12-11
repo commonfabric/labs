@@ -25,93 +25,161 @@ fn mapping(table: &'static [(u32, &str)], point: u32) -> Option<&'static str> {
         .map(|index| table[index].1)
 }
 
-fn decompose(point: char, emit: &mut impl FnMut(char)) {
+fn decompose(point: char, emit: &mut impl FnMut(char) -> Result<(), Fault>) -> Result<(), Fault> {
     let code = u32::from(point);
     if let Some(syllable) = code.checked_sub(0xac00).filter(|value| *value < 11_172) {
-        emit(char::from_u32(0x1100 + syllable / 588).unwrap());
-        emit(char::from_u32(0x1161 + syllable % 588 / 28).unwrap());
+        emit(char::from_u32(0x1100 + syllable / 588).unwrap())?;
+        emit(char::from_u32(0x1161 + syllable % 588 / 28).unwrap())?;
         let trailing = syllable % 28;
         if trailing != 0 {
-            emit(char::from_u32(0x11a7 + trailing).unwrap());
+            emit(char::from_u32(0x11a7 + trailing).unwrap())?;
         }
     } else if let Some(decomposition) = mapping(NFD, code) {
         for child in decomposition.chars() {
-            decompose(child, emit);
+            decompose(child, emit)?;
         }
     } else {
-        emit(point);
+        emit(point)?;
     }
+    Ok(())
 }
 
-fn scan(points: impl Iterator<Item = (Option<char>, usize, usize)>) -> Vec<Token> {
+/// The offsets of a source character shared by all its decomposed parts.
+#[derive(Clone, Copy)]
+struct SourceSpan {
+    start: usize,
+    end: usize,
+    start_byte: usize,
+    end_byte: usize,
+}
+
+fn combining_class(point: char) -> u8 {
+    let point = u32::from(point);
+    let at = COMBINING_CLASSES.partition_point(|(_, end, _)| *end < point);
+    COMBINING_CLASSES
+        .get(at)
+        .filter(|(start, _, _)| *start <= point)
+        .map_or(0, |(_, _, class)| *class)
+}
+
+/// Emits one combining sequence in canonical order, preserving source order
+/// among characters of equal combining class.
+fn flush_marks(
+    marks: &mut Vec<(u8, char, SourceSpan)>,
+    append: &mut impl FnMut(Option<char>, SourceSpan),
+    fuel: &mut Fuel,
+) -> Result<(), Fault> {
+    if !marks.is_sorted_by_key(|(class, _, _)| *class) {
+        fuel.charge((marks.len() as u64).saturating_mul(u64::from(marks.len().ilog2() + 1)))?;
+        marks.sort_by_key(|(class, _, _)| *class);
+    }
+    for (_, point, span) in marks.drain(..) {
+        append(Some(point), span);
+    }
+    Ok(())
+}
+
+fn scan(
+    points: impl Iterator<Item = (Option<char>, usize, usize)>,
+    fuel: &mut Fuel,
+) -> Result<Vec<Token>, Fault> {
     let mut tokens: Vec<Token> = Vec::new();
     let mut active = false;
-    let (mut offset, mut byte) = (0, 0);
-    for (point, units, bytes) in points {
-        let (start, start_byte) = (offset, byte);
-        offset += units;
-        byte += bytes;
+    let mut previous_is_single = false;
+    let mut strip_marks = false;
+    let mut append = |point: Option<char>, span: SourceSpan| {
         let Some(point) = point else {
             active = false;
+            return;
+        };
+        let mut fold = |folded: char| {
+            let code = u32::from(folded);
+            if contains(MARKS, code) {
+                if active {
+                    let token = tokens.last_mut().unwrap();
+                    if !strip_marks {
+                        token.term.push(folded);
+                    }
+                    token.end = token.end.max(span.end);
+                    token.end_byte = token.end_byte.max(span.end_byte);
+                }
+            } else if contains(WORDS, code) {
+                let single = contains(SINGLES, code) && !contains(SINGLE_SCRIPT_NUMBERS, code);
+                if single || previous_is_single || !active {
+                    tokens.push(Token {
+                        term: folded.to_string(),
+                        start: span.start,
+                        end: span.end,
+                        start_byte: span.start_byte,
+                        end_byte: span.end_byte,
+                    });
+                } else {
+                    let token = tokens.last_mut().unwrap();
+                    token.term.push(folded);
+                    token.end = token.end.max(span.end);
+                    token.end_byte = token.end_byte.max(span.end_byte);
+                }
+                active = true;
+                previous_is_single = single;
+                strip_marks = contains(STRIP_MARKS, code);
+            } else {
+                active = false;
+            }
+        };
+        if let Some(folded) = mapping(CASE_FOLD, u32::from(point)) {
+            folded.chars().for_each(fold);
+        } else {
+            fold(point);
+        }
+    };
+    let (mut offset, mut byte) = (0, 0);
+    let mut marks = Vec::new();
+    for (point, units, bytes) in points {
+        let span = SourceSpan {
+            start: offset,
+            end: offset + units,
+            start_byte: byte,
+            end_byte: byte + bytes,
+        };
+        (offset, byte) = (span.end, span.end_byte);
+        let Some(point) = point else {
+            flush_marks(&mut marks, &mut append, fuel)?;
+            append(None, span);
             continue;
         };
         decompose(point, &mut |normalized| {
-            let code = u32::from(normalized);
-            if contains(MARKS, code) {
-                if let Some(previous) = tokens.last_mut()
-                    && previous.end >= start
-                {
-                    previous.end = offset;
-                    previous.end_byte = byte;
-                }
-                return;
-            }
-            let mut append = |folded: char| {
-                let code = u32::from(folded);
-                if !contains(WORDS, code) {
-                    active = false;
-                } else if contains(SINGLES, code) || !active {
-                    tokens.push(Token {
-                        term: folded.to_string(),
-                        start,
-                        end: offset,
-                        start_byte,
-                        end_byte: byte,
-                    });
-                    active = !contains(SINGLES, code);
-                } else if let Some(token) = tokens.last_mut() {
-                    token.term.push(folded);
-                    token.end = offset;
-                    token.end_byte = byte;
-                }
-            };
-            if let Some(folded) = mapping(CASE_FOLD, code) {
-                for point in folded.chars() {
-                    append(point);
-                }
+            let class = combining_class(normalized);
+            if class == 0 {
+                flush_marks(&mut marks, &mut append, fuel)?;
+                append(Some(normalized), span);
             } else {
-                append(normalized);
+                marks.push((class, normalized, span));
             }
-        });
+            Ok(())
+        })?;
     }
-    tokens
+    flush_marks(&mut marks, &mut append, fuel)?;
+    Ok(tokens)
 }
 
 /// Tokenize storage text, including unpaired UTF-16 surrogates as separators.
 pub fn tokenize(text: &Text, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
     fuel.charge((text.index_key().len() as u64).max(1))?;
-    Ok(scan(char::decode_utf16(text.to_utf16()).map(
-        |point| match point {
+    scan(
+        char::decode_utf16(text.to_utf16()).map(|point| match point {
             Ok(point) => (Some(point), point.len_utf16(), point.len_utf8()),
             Err(_) => (None, 1, 3),
-        },
-    )))
+        }),
+        fuel,
+    )
 }
 
 /// Tokenize valid UTF-8 text from SQLite and preserve offsets for its tokenizer.
 pub fn utf8(text: &str, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
     fuel.charge((text.len() as u64).max(1))?;
-    Ok(scan(text.chars().map(|point| {
-        (Some(point), point.len_utf16(), point.len_utf8())
-    })))
+    scan(
+        text.chars()
+            .map(|point| (Some(point), point.len_utf16(), point.len_utf8())),
+        fuel,
+    )
 }

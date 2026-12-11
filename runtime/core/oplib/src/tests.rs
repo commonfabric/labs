@@ -524,7 +524,7 @@ fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
 fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
     use crate::{search, tokenize, vector};
     let vectors = cases(include_str!("../vectors/search.json"));
-    assert_eq!(vectors.len(), 23);
+    assert_eq!(vectors.len(), 30);
     for case in vectors {
         let input = case["inputs"].as_array().unwrap();
         let operation = case["operation"].as_str().unwrap();
@@ -534,17 +534,30 @@ fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
             Some(vector::Vector::new("numbers", &values, fuel).unwrap())
         }
         let actual = match operation {
-            "tokenize" => json!(
-                tokenize::tokenize(&text(&input[0]), &mut fuel)
-                    .unwrap()
-                    .into_iter()
-                    .map(|token| json!({
+            "tokenize" => {
+                let encode_token = |token: tokenize::Token| {
+                    json!({
                         "term": token.term,
                         "start": number_out(token.start as f64),
                         "end": number_out(token.end as f64),
-                    }))
-                    .collect::<Vec<_>>()
-            ),
+                    })
+                };
+                if let Some(source) = input[0].as_str() {
+                    let tokens = tokenize::utf8(source, &mut fuel).unwrap();
+                    assert_eq!(
+                        json!(tokens.into_iter().map(encode_token).collect::<Vec<_>>()),
+                        case["output"],
+                        "UTF-8 input {source:?}"
+                    );
+                }
+                json!(
+                    tokenize::tokenize(&text(&input[0]), &mut fuel)
+                        .unwrap()
+                        .into_iter()
+                        .map(encode_token)
+                        .collect::<Vec<_>>()
+                )
+            }
             "searchText" => {
                 let records = input[0].as_array().unwrap();
                 let rows = records
@@ -626,6 +639,43 @@ fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
         };
         assert_eq!(actual, case["output"], "{operation} with {input:?}");
     }
+}
+
+#[test]
+fn canonically_ordered_marks_cover_the_full_original_utf8_span() {
+    let tokens = crate::tokenize::utf8("🧪ก\u{e49}\u{e38}ข", &mut Fuel::new(100)).unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0].term, "ก\u{e38}\u{e49}");
+    assert_eq!((tokens[0].start, tokens[0].end), (2, 5));
+    assert_eq!((tokens[0].start_byte, tokens[0].end_byte), (4, 13));
+    assert_eq!(tokens[1].start_byte, 13);
+}
+
+#[test]
+fn search_reserves_fuel_for_the_count_matrix_before_scanning_fields() {
+    use crate::search::{Options, search_text};
+
+    const TERMS: u64 = 256;
+    const FIELDS: u64 = 4096;
+    let query: String = (0..TERMS)
+        .map(|index| char::from_u32(0x4e00 + index as u32).unwrap())
+        .collect();
+    let query = Text::from(query.as_str());
+    let rows = [vec![Text::from(""); FIELDS as usize]];
+    // Each distinct Han token takes three bytes and compares with every
+    // preceding term. The empty fields never enter the scoring pass.
+    let before_counts = TERMS * 3 + TERMS + 3 * (TERMS * (TERMS - 1) / 2) + FIELDS + 1;
+    let counts = TERMS * FIELDS;
+    let search = |budget| search_text(&rows, &query, &Options::default(), &mut Fuel::new(budget));
+    assert!(matches!(
+        search(before_counts + counts - 1),
+        Err(Fault::Fuel)
+    ));
+    assert!(
+        search(before_counts + counts + FIELDS + TERMS)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

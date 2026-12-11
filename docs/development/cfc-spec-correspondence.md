@@ -325,7 +325,8 @@ it. The procedure still applies; what changes is who completes which step.
 - More than forty `SPEC-PENDING` markers across the files the CFC rule
   governs, which `GOVERNED_SOURCE` in the task lists: the runner's CFC
   sources and their tests, the memory package's CFC sources and their tests,
-  the render boundaries `reconciler.ts`,
+  Rust sources under `runtime/core/kernel/src/` and
+  `runtime/core/store/src/labels/`, the render boundaries `reconciler.ts`,
   `display-fit.ts` and `display-fit-atoms.ts` in `runtime/html`, the host read
   gate `host-read-gate.ts` in `runtime/runtime-client`, the harness's `cfc-*.ts`,
   `contracts/cfc-*.ts` and `sandbox/runsc-cfc-result.ts`, and the harness

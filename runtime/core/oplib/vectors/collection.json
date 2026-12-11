@@ -5,6 +5,7 @@
     {
       "operation": "push",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -62,6 +63,7 @@
     {
       "operation": "remove",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -102,6 +104,7 @@
     {
       "operation": "insertBefore",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -160,6 +163,7 @@
     {
       "operation": "moveBefore",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -207,6 +211,7 @@
     {
       "operation": "insertAfter",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -265,6 +270,7 @@
     {
       "operation": "moveAfter",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -312,6 +318,7 @@
     {
       "operation": "assign field",
       "inputs": [
+        "id",
         [
           {
             "id": "a",
@@ -356,6 +363,52 @@
           "value": {
             "f64": "403e000000000000"
           }
+        }
+      ]
+    },
+    {
+      "operation": "assign field",
+      "inputs": [
+        "key",
+        [
+          {
+            "key": "one",
+            "id": "same"
+          },
+          {
+            "key": "two",
+            "id": "same"
+          }
+        ],
+        "two",
+        "id",
+        "new"
+      ],
+      "output": [
+        {
+          "key": "one",
+          "id": "same"
+        },
+        {
+          "key": "two",
+          "id": "new"
+        }
+      ]
+    },
+    {
+      "operation": "push",
+      "inputs": [
+        "key",
+        [],
+        {
+          "key": "one",
+          "id": "same"
+        }
+      ],
+      "output": [
+        {
+          "key": "one",
+          "id": "same"
         }
       ]
     }

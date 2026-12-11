@@ -220,14 +220,14 @@ fn nearest(
         }
         _ => return Err(Error::InvalidOperands),
     };
-    if *target == UNDEFINED || matches!(target, Data::Null) {
+    if *target == UNDEFINED {
         return Ok(Data::Array(Vec::new()));
     }
     let target = Vector::new("numbers", &numbers(target)?, fuel)?;
     let prepared = Prepared::new(&target, metric, fuel)?;
     let mut matches = Vec::new();
     for (index, values) in rows.iter().enumerate() {
-        if *values == UNDEFINED || matches!(values, Data::Null) {
+        if *values == UNDEFINED {
             continue;
         }
         let row = Vector::new("numbers", &numbers(values)?, fuel)?;
