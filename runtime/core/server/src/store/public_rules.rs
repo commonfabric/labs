@@ -1,15 +1,23 @@
-//! SQLite admission and receipts for configured same-host public rules.
+//! SQLite admission, generation and receipts for configured public rules.
 
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::public_feed::{self as feed, Change};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use super::{Program, Store, Turn};
 use crate::{Event, Failure, Result, rules::Rule, session_role::Session};
 
 pub(super) fn install(db: &Connection) -> Result<()> {
-    feed::install(db).map_err(Failure::internal)
+    feed::install(db).map_err(Failure::internal)?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS row_public_remote_generation (
+            source TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL,
+            generation INTEGER NOT NULL CHECK(generation>0),
+            PRIMARY KEY(source,position,ordinal)
+         ) STRICT, WITHOUT ROWID;",
+    )?;
+    Ok(())
 }
 
 fn identity(db: &Connection) -> Result<String> {
@@ -20,16 +28,47 @@ fn identity(db: &Connection) -> Result<String> {
     )?)
 }
 
+fn generation(db: &Connection) -> Result<u64> {
+    let generation = db.query_row(
+        "SELECT generation FROM writer_meta WHERE singleton=1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    generation.try_into().map_err(Failure::internal)
+}
+
+pub(crate) struct PendingRule {
+    pub(crate) delivery: Change,
+    pub(crate) generation: Option<(u64, u64)>,
+}
+
 impl Store {
-    pub(crate) fn pending_public_rule(&mut self) -> Result<Option<Change>> {
+    pub(crate) fn pending_public_rule(&mut self) -> Result<Option<PendingRule>> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let next = feed::pending(&tx, &identity(&tx)?, 1)
             .map_err(Failure::internal)?
             .into_iter()
             .next();
+        let Some(delivery) = next else {
+            return Ok(None);
+        };
+        let staged: Option<u64> = tx
+            .query_row(
+                "SELECT generation FROM row_public_remote_generation
+             WHERE source=? AND position=? AND ordinal=?",
+                params![delivery.source, delivery.position, delivery.ordinal],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let generation = staged
+            .map(|staged| generation(&tx).map(|current| (staged, current)))
+            .transpose()?;
         tx.commit()?;
-        Ok(next)
+        Ok(Some(PendingRule {
+            delivery,
+            generation,
+        }))
     }
 
     pub(crate) fn ack_public_rule(&mut self, event: &Change, outcome: &[u8]) -> Result<()> {
@@ -71,6 +110,17 @@ pub(super) fn stage(
             payload: serde_json::to_vec(&arguments)?,
         };
         feed::enqueue(tx, &change, &Label::default()).map_err(Failure::internal)?;
+        if rule.remote.is_some() {
+            tx.execute(
+                "INSERT INTO row_public_remote_generation VALUES(?,?,?,?)",
+                params![
+                    change.source,
+                    change.position,
+                    change.ordinal,
+                    generation(tx)?
+                ],
+            )?;
+        }
         if prior_hops >= feed::MAX_HOPS || arguments.is_none() {
             let code = if arguments.is_none() {
                 "invalid_public_arguments"

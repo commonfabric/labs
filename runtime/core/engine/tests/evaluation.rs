@@ -221,3 +221,71 @@ fn scheduled_intent_exists_only_after_a_successful_public_handler() {
     plan["events"]["send"][0]["payload"] = json!({"$":"actor"});
     assert!(CompiledPlan::compile(plan).is_err());
 }
+
+#[test]
+fn admission_time_is_available_only_to_timed_events_with_a_valid_host_value() {
+    let mut untimed_view = plan();
+    untimed_view["view"]["nested"] = json!({"record":[{"$":"time"}]});
+    assert_eq!(
+        CompiledPlan::compile(untimed_view).err().as_deref(),
+        Some("Admission time is available only in events"),
+    );
+
+    let mut timed = plan();
+    timed["events"]["write"][0]["fields"]["rank"] = json!({"$":"time"});
+    let installed = CompiledPlan::compile(timed.clone()).unwrap();
+    assert!(installed.event_uses_admission_time("write"));
+    assert!(!installed.event_uses_admission_time("unsafeDelete"));
+    assert!(!installed.event_uses_admission_time("absent"));
+
+    let mut event = request("event", timed, json!({}), "ada", "writer");
+    event["event"] = json!("write");
+    event["id"] = json!("id1");
+    event["args"] = json!({"body":"time witness"});
+    assert_eq!(
+        evaluate(event.clone())["error"],
+        json!({"code":"invalid_value","message":"Trusted admission time is required"}),
+    );
+    for invalid in [-1, 1_i64 << 53] {
+        event["time"] = json!(invalid);
+        assert_eq!(evaluate(event.clone())["error"]["code"], "invalid_value");
+    }
+    struct EmptyRows;
+    impl commonfabric_core_engine::RowSource for EmptyRows {
+        fn seek(&self, _: &str, _: &str) -> Result<Option<serde_json::Map<String, Value>>, String> {
+            Ok(None)
+        }
+
+        fn scan(
+            &self,
+            _: &str,
+        ) -> Result<std::collections::BTreeMap<String, serde_json::Map<String, Value>>, String>
+        {
+            panic!("the timed point write must not scan")
+        }
+    }
+    let args = json!({"body":"time witness","time":123});
+    let args = args.as_object().unwrap();
+    let run_with_stamp = |time| {
+        installed.event_on(
+            &EmptyRows,
+            "ada",
+            "writer",
+            "write",
+            args,
+            commonfabric_core_engine::EventStamp {
+                allocation: "id1",
+                time,
+            },
+        )
+    };
+    assert_eq!(run_with_stamp(None)["error"]["code"], "invalid_value");
+    for time in [0, 1_734_000_000_000i64] {
+        event["time"] = json!(time);
+        let first = evaluate(event.clone());
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["patches"][0]["row"]["rank"], time);
+        assert_eq!(first, evaluate(event.clone()));
+        assert_eq!(run_with_stamp(Some(time))["patches"], first["patches"]);
+    }
+}

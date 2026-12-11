@@ -42,6 +42,24 @@ interface Comment extends Statement {
   postedAt: Integer;
 }
 
+interface CommentChange extends Statement {
+  commentId: string;
+  topicId: string;
+  body: string;
+  changedAt: Integer;
+  editedAt: Integer;
+  retracted: boolean;
+}
+
+interface CommentAddress {
+  topicId: string;
+  commentId: string;
+}
+
+interface EditComment extends CommentAddress {
+  body: string;
+}
+
 interface AddComment {
   topicId: string;
   body: string;
@@ -52,6 +70,7 @@ interface Board {
   topics: PerSpace<LocalRelation<Topic, "issuer">>;
   references: PerSpace<LocalRelation<Reference, "issuer">>;
   comments: PerSpace<LocalRelation<Comment, "issuer">>;
+  commentChanges: PerSpace<LocalRelation<CommentChange, "issuer">>;
 }
 
 interface FileTopic {
@@ -72,13 +91,16 @@ interface Visible {
 interface Verbs {
   file: Verb<FileTopic>;
   addComment: Verb<AddComment>;
+  editComment: Verb<EditComment>;
+  retractComment: Verb<CommentAddress>;
   addReference: Verb<AddReference>;
 }
 
 type BoardActions = Verbs & {
   searchTopics: Verb<{ query: string }>;
   clearTopicSearch: Verb<Record<string, never>>;
-  openTopic: Verb<{ row: string }>;
+  showMoreCards: Verb<Record<string, never>>;
+  showFewerCards: Verb<Record<string, never>>;
 };
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -124,8 +146,52 @@ const addComment = handler<AddComment, Pick<Board, "topics" | "comments">>(
   },
 );
 
+type CommentState = Pick<Board, "comments" | "commentChanges">;
+
+const editComment = handler<EditComment, CommentState>(
+  (event, { comments, commentChanges }, { issuer, time }) => {
+    const body = event.body.trim();
+    require(body !== "");
+    require(comments.field(event.commentId, "topicId") === event.topicId);
+    require(comments.field(event.commentId, "issuer") === issuer);
+    const key = compositeKey(issuer, event.commentId);
+    require(commentChanges.field(key, "retracted") !== true);
+    commentChanges.putKey(key, {
+      commentId: event.commentId,
+      topicId: event.topicId,
+      body: body,
+      changedAt: time,
+      editedAt: time,
+      retracted: false,
+    });
+  },
+);
+
+const retractComment = handler<CommentAddress, CommentState>(
+  (event, { comments, commentChanges }, { issuer, time }) => {
+    require(comments.field(event.commentId, "topicId") === event.topicId);
+    require(comments.field(event.commentId, "issuer") === issuer);
+    const key = compositeKey(issuer, event.commentId);
+    require(commentChanges.field(key, "retracted") !== true);
+    const body = commentChanges.hasKey(key)
+      ? commentChanges.field(key, "body")!
+      : comments.field(event.commentId, "body")!;
+    const editedAt = commentChanges.hasKey(key)
+      ? commentChanges.field(key, "editedAt")!
+      : 0;
+    commentChanges.putKey(key, {
+      commentId: event.commentId,
+      topicId: event.topicId,
+      body: body,
+      changedAt: time,
+      editedAt: editedAt,
+      retracted: true,
+    });
+  },
+);
+
 export default pattern<Board, Output>((
-  { numbers, topics, references, comments },
+  { numbers, topics, references, comments, commentChanges },
 ) => ({
   topics: topics.toSorted((a, b) =>
     (b.number - a.number) || compareRowKeys(a, b)
@@ -143,224 +209,295 @@ export default pattern<Board, Output>((
   ).map((row) => ({ sourceId: row.sourceId, targetId: row.targetId })),
   file: fileTopic({ numbers, topics }),
   addComment: addComment({ topics, comments }),
+  editComment: editComment({ comments, commentChanges }),
+  retractComment: retractComment({ comments, commentChanges }),
   addReference: linkTopic({ topics, references }),
   [UI]: template(
     "topics",
     (view: TopicsPresentation, verbs: BoardActions) => (
       <div className="topics topics-editorial">
-        <section className="topic-board" aria-label="Topic board">
-          <div className="topic-board-header">
-            <h2>Board</h2>
-            <form className="form" onSubmit={submit(verbs.searchTopics)}>
-              <label className="field">
-                Search topics<input name="query" maxLength={500} required />
-              </label>
-              <button type="submit">Search</button>
-            </form>
-            {view.searchNotice &&
-              <p className="meta" role="status">{view.searchNotice}</p>}
-            {view.searching && (
-              <button
-                type="button"
-                className="text-button"
-                onClick={() => verbs.clearTopicSearch({})}
-              >
-                Clear search
-              </button>
-            )}
-          </div>
-          {view.hasTopics
-            ? (
-              <div className="topic-cards">
-                {view.rows.map((topic) => (
-                  <article key={topic.$key} className="topic-card">
-                    <span className="topic-badge">{topic.badge}</span>
-                    <div className="topic-card-copy">
-                      <h3>{topic.cardTitle}</h3>
-                      {topic.snippet && (
-                        <p className="topic-snippet">{topic.snippet}</p>
-                      )}
-                      {topic.cardMeta && (
-                        <p className="topic-caption">{topic.cardMeta}</p>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      className="topic-link"
-                      aria-label={topic.label}
-                      aria-pressed={topic.selected}
-                      onClick={() =>
-                        verbs.openTopic({ row: topic.$key })}
-                    >
-                      Open
-                    </button>
-                  </article>
-                ))}
-              </div>
-            )
-            : <p className="empty">{view.emptyNotice}</p>}
-          <section className="topic-filing" data-writer-only="">
-            <h3>File a topic</h3>
-            <form className="form" onSubmit={submit(verbs.file)}>
-              <label className="field">
-                Title<input name="title" maxLength={120} required />
-              </label>
-              <label className="field">
-                Description<textarea name="body" maxLength={4000} />
-              </label>
-              <button type="submit" className="primary">File topic</button>
-            </form>
-          </section>
-        </section>
-        <div className="topic-detail">
-          {view.topicNotice && (
-            <p className="meta" role="status">{view.topicNotice}</p>
-          )}
-          {view.detail.map((topic) => (
-            <article key={topic.$key} className="topic-detail-item">
-              <div className="topic-detail-header">
-                <span className="topic-badge">{topic.badge}</span>
-                <h2 aria-label={topic.title}>{topic.heading}</h2>
-              </div>
-              {topic.byline && (
-                <p className="topic-caption topic-byline">{topic.byline}</p>
+        {view.detailScreen
+          ? (
+            <section className="topic-detail" aria-label="Topic detail">
+              <a className="topic-back" href="#topics">Back to board</a>
+              {view.topicNotice && (
+                <p className="meta" role="status">{view.topicNotice}</p>
               )}
-              <section className="topic-section">
-                <h3>Body</h3>
-                {topic.body
-                  ? <p className="message-text">{topic.body}</p>
-                  : <p className="empty">No body yet.</p>}
-              </section>
-              <section className="topic-section">
-                <h3>Links</h3>
-                {topic.archiveLinks.map((link) => (
-                  <div key={link.$key} className="topic-detail-link">
-                    {link.kind && (
-                      <span className="topic-badge topic-link-badge">
-                        {link.kind}
-                      </span>
-                    )}
-                    {link.hasWebUrl
-                      ? (
-                        <a
-                          href={link.safeUrl}
-                          data-external-link=""
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          {link.linkLabel}
-                        </a>
-                      )
-                      : <span>{link.linkLabel}</span>}
-                    {link.linkByline && (
-                      <span className="topic-caption">{link.linkByline}</span>
-                    )}
+              {view.detail.map((topic) => (
+                <article key={topic.$key} className="topic-detail-item">
+                  <div className="topic-detail-header">
+                    <span className="topic-badge">{topic.badge}</span>
+                    <h2 aria-label={topic.title}>{topic.heading}</h2>
                   </div>
-                ))}
-                {topic.hasReferences
-                  ? (
-                    <div className="topic-references">
-                      {topic.references.map((reference) => (
-                        <button
-                          key={reference.$key}
-                          type="button"
-                          className="text-button"
-                          onClick={() =>
-                            verbs.openTopic({ row: reference.$key })}
-                        >
-                          {reference.label}
+                  {topic.byline && (
+                    <p className="topic-caption topic-byline">{topic.byline}</p>
+                  )}
+                  <section className="topic-section">
+                    <h3>Body</h3>
+                    {topic.body
+                      ? <p className="message-text">{topic.body}</p>
+                      : <p className="empty">No body yet.</p>}
+                  </section>
+                  <section className="topic-section">
+                    <h3>Links</h3>
+                    {topic.archiveLinks.map((link) => (
+                      <div key={link.$key} className="topic-detail-link">
+                        {link.kind && (
+                          <span className="topic-badge topic-link-badge">
+                            {link.kind}
+                          </span>
+                        )}
+                        {link.hasWebUrl
+                          ? (
+                            <a
+                              href={link.safeUrl}
+                              data-external-link=""
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {link.linkLabel}
+                            </a>
+                          )
+                          : <span>{link.linkLabel}</span>}
+                        {link.linkByline && (
+                          <span className="topic-caption">
+                            {link.linkByline}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                    {topic.hasReferences
+                      ? (
+                        <div className="topic-references">
+                          {topic.references.map((reference) => (
+                            <a
+                              key={reference.$key}
+                              className="text-button"
+                              href={"#topics?number=" + reference.routeNumber}
+                            >
+                              {reference.label}
+                            </a>
+                          ))}
+                        </div>
+                      )
+                      : <p className="empty">No related topics yet.</p>}
+                    {topic.canReference && (
+                      <form
+                        className="form"
+                        onSubmit={submit(verbs.addReference, {
+                          sourceId: topic.$key,
+                        })}
+                      >
+                        <label className="field">
+                          Related topic<select name="targetId">
+                            {topic.choices.map((choice) => (
+                              <option key={choice.$key} value={choice.$key}>
+                                {choice.label}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button type="submit" className="primary">
+                          Add reference
                         </button>
-                      ))}
-                    </div>
-                  )
-                  : <p className="empty">No related topics yet.</p>}
-                {topic.canReference && (
-                  <form
-                    className="form"
-                    onSubmit={submit(verbs.addReference, {
-                      sourceId: topic.$key,
-                    })}
-                  >
-                    <label className="field">
-                      Related topic<select name="targetId">
-                        {topic.choices.map((choice) => (
-                          <option key={choice.$key} value={choice.$key}>
-                            {choice.label}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <button type="submit" className="primary">
-                      Add reference
-                    </button>
-                  </form>
-                )}
-              </section>
-              {topic.hasDiscussion && (
-                <section className="topic-section">
-                  <h3>Thread</h3>
-                  {topic.comments.length
-                    ? (
-                      <div className="topic-comments">
-                        {topic.comments.map((comment) => (
-                          <article key={comment.$key} className="topic-comment">
-                            <div className="topic-comment-meta">
-                              {comment.commentAuthor && (
-                                <span className="topic-comment-author">
-                                  {comment.commentAuthor}
-                                </span>
-                              )}
-                              {comment.commentTime && (
-                                <span className="topic-caption">
-                                  {comment.commentTime}
-                                </span>
-                              )}
-                            </div>
-                            <p className="message-text">
-                              {comment.commentBody}
-                            </p>
-                          </article>
+                      </form>
+                    )}
+                  </section>
+                  {topic.hasDiscussion && (
+                    <section className="topic-section">
+                      <h3>Thread</h3>
+                      {topic.comments.length
+                        ? (
+                          <div className="topic-comments">
+                            {topic.comments.map((comment) => (
+                              <article
+                                key={comment.$key}
+                                className="topic-comment"
+                              >
+                                <div className="topic-comment-meta">
+                                  {comment.commentAuthor && (
+                                    <span className="topic-comment-author">
+                                      {comment.commentAuthor}
+                                    </span>
+                                  )}
+                                  {comment.commentTime && (
+                                    <span className="topic-caption">
+                                      {comment.commentTime}
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="message-text">
+                                  {comment.commentBody}
+                                </p>
+                                {comment.editLabel && (
+                                  <span className="topic-caption">
+                                    {comment.editLabel}
+                                  </span>
+                                )}
+                                {comment.canManage && (
+                                  <details>
+                                    <summary>Manage comment</summary>
+                                    <form
+                                      className="form"
+                                      onSubmit={submit(verbs.editComment, {
+                                        topicId: comment.commentTopicId,
+                                        commentId: comment.commentId,
+                                      })}
+                                    >
+                                      <label className="field">
+                                        Edit comment<textarea
+                                          aria-label="Edit comment"
+                                          name="body"
+                                          value={comment.commentBody}
+                                          required
+                                        />
+                                      </label>
+                                      <button type="submit">
+                                        Save comment
+                                      </button>
+                                    </form>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        verbs.retractComment({
+                                          topicId: comment.commentTopicId,
+                                          commentId: comment.commentId,
+                                        })}
+                                    >
+                                      Retract comment
+                                    </button>
+                                  </details>
+                                )}
+                              </article>
+                            ))}
+                          </div>
+                        )
+                        : <p className="empty">No comments yet.</p>}
+                      {topic.canComment && (
+                        <form
+                          className="form"
+                          onSubmit={submit(verbs.addComment, {
+                            topicId: topic.$key,
+                          })}
+                        >
+                          <label className="field">
+                            Comment<textarea name="body" required />
+                          </label>
+                          <button type="submit" className="primary">
+                            Post comment
+                          </button>
+                        </form>
+                      )}
+                    </section>
+                  )}
+                  {topic.hasBacklinks && (
+                    <section className="topic-section">
+                      <h3>Referenced by</h3>
+                      <div className="topic-references">
+                        {topic.backlinks.map((backlink) => (
+                          <a
+                            key={backlink.$key}
+                            className="text-button"
+                            href={"#topics?number=" + backlink.routeNumber}
+                          >
+                            {backlink.label}
+                          </a>
                         ))}
                       </div>
-                    )
-                    : <p className="empty">No comments yet.</p>}
-                  {topic.canComment && (
-                    <form
-                      className="form"
-                      onSubmit={submit(verbs.addComment, {
-                        topicId: topic.$key,
-                      })}
-                    >
-                      <label className="field">
-                        Comment<textarea name="body" required />
-                      </label>
-                      <button type="submit" className="primary">
-                        Post comment
-                      </button>
-                    </form>
+                    </section>
                   )}
-                </section>
-              )}
-              {topic.hasBacklinks && (
-                <section className="topic-section">
-                  <h3>Referenced by</h3>
-                  <div className="topic-references">
-                    {topic.backlinks.map((backlink) => (
-                      <button
-                        key={backlink.$key}
-                        type="button"
-                        className="text-button"
-                        onClick={() => verbs.openTopic({ row: backlink.$key })}
-                      >
-                        {backlink.label}
-                      </button>
+                </article>
+              ))}
+            </section>
+          )
+          : (
+            <section className="topic-board" aria-label="Topic board">
+              <div className="topic-board-header">
+                <h2>Board</h2>
+                <form className="form" onSubmit={submit(verbs.searchTopics)}>
+                  <label className="field">
+                    Search topics<input
+                      name="query"
+                      value={view.searchQuery}
+                      maxLength={500}
+                      required
+                    />
+                  </label>
+                  <button type="submit">Search</button>
+                </form>
+                {view.searchNotice &&
+                  <p className="meta" role="status">{view.searchNotice}</p>}
+                {view.searching && (
+                  <button
+                    type="button"
+                    className="text-button"
+                    onClick={() => verbs.clearTopicSearch({})}
+                  >
+                    Clear search
+                  </button>
+                )}
+              </div>
+              {view.hasTopics
+                ? (
+                  <div className="topic-cards">
+                    {view.rows.map((topic) => (
+                      <article key={topic.$key} className="topic-card">
+                        <span className="topic-badge">{topic.badge}</span>
+                        <div className="topic-card-copy">
+                          <h3>{topic.cardTitle}</h3>
+                          {topic.snippet && (
+                            <p className="topic-snippet">{topic.snippet}</p>
+                          )}
+                          {topic.cardMeta && (
+                            <p className="topic-caption">{topic.cardMeta}</p>
+                          )}
+                        </div>
+                        <a
+                          href={"#topics?number=" + topic.routeNumber}
+                          className="topic-link"
+                          aria-label={topic.label}
+                        >
+                          Open
+                        </a>
+                      </article>
                     ))}
                   </div>
-                </section>
+                )
+                : <p className="empty">{view.emptyNotice}</p>}
+              {(view.moreCards ? true : view.fewerCards) && (
+                <div className="actions">
+                  {view.moreCards && (
+                    <button
+                      type="button"
+                      onClick={() => verbs.showMoreCards({})}
+                    >
+                      Show more…
+                    </button>
+                  )}
+                  {view.fewerCards && (
+                    <button
+                      type="button"
+                      onClick={() => verbs.showFewerCards({})}
+                    >
+                      Show fewer
+                    </button>
+                  )}
+                </div>
               )}
-            </article>
-          ))}
-        </div>
+              <section className="topic-filing" data-writer-only="">
+                <h3>File a topic</h3>
+                <form className="form" onSubmit={submit(verbs.file)}>
+                  <label className="field">
+                    Title<input name="title" maxLength={120} required />
+                  </label>
+                  <label className="field">
+                    Description<textarea name="body" maxLength={4000} />
+                  </label>
+                  <button type="submit" className="primary">File topic</button>
+                </form>
+              </section>
+            </section>
+          )}
       </div>
     ),
   ),

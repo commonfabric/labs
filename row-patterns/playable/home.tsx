@@ -30,6 +30,22 @@ interface Profile {
   bio: string;
 }
 
+interface ProfileSelection {
+  profileId: string;
+}
+
+interface ProfileEdit {
+  profileId: string;
+  name: string;
+  bio: string;
+}
+
+interface NamedProfile extends Statement {
+  profileId: string;
+  name: string;
+  bio: string;
+}
+
 interface Activation {
   roomId: string;
 }
@@ -44,6 +60,8 @@ interface PersonalRoom extends Statement {
 interface Home {
   rooms: PerSpace<LocalRelation<Room, "owner">>;
   profiles: PerUser<Writable<Profile | null>>;
+  namedProfiles: PerUser<LocalRelation<NamedProfile, "issuer", "issuer">>;
+  selectedProfiles: PerUser<Writable<ProfileSelection | null>>;
   activations: PerUser<Writable<Activation | null>>;
   privateRooms: PerUser<LocalRelation<PersonalRoom, "issuer", "issuer">>;
 }
@@ -53,15 +71,22 @@ interface RoomCard {
   title: string;
 }
 
+type ProfileCard = Profile & { $key: string };
+
 interface Visible {
   rooms: RoomCard[];
   activeRoom: string | null;
   profile: Profile | null;
+  namedProfiles: ProfileCard[];
+  selectedProfile: string | null;
   privateRooms: RoomCard[];
 }
 
 interface Verbs {
   editProfile: Verb<Profile>;
+  createProfile: Verb<Profile>;
+  selectProfile: Verb<ProfileSelection>;
+  editNamedProfile: Verb<ProfileEdit>;
   activateRoom: Verb<Activation>;
   addRoom: Verb<Room>;
   renameRoom: Verb<RoomTitle>;
@@ -76,6 +101,45 @@ const edit = handler<Profile, Pick<Home, "profiles">>(
     const name = event.name.trim();
     require(name !== "");
     profiles.set({ name: name, bio: event.bio });
+  },
+);
+
+const createProfile = handler<Profile, Pick<Home, "namedProfiles">>(
+  (event, { namedProfiles }, { issuer }) => {
+    const name = event.name.trim();
+    require(name !== "");
+    namedProfiles.putKey(compositeKey(issuer, requestId()), {
+      profileId: requestId(),
+      name: name,
+      bio: event.bio,
+    });
+  },
+);
+
+const selectProfile = handler<
+  ProfileSelection,
+  Pick<Home, "namedProfiles" | "selectedProfiles">
+>(
+  (event, { namedProfiles, selectedProfiles }, { issuer }) => {
+    require(
+      event.profileId === "" ||
+        namedProfiles.hasKey(compositeKey(issuer, event.profileId)),
+    );
+    selectedProfiles.set({ profileId: event.profileId });
+  },
+);
+
+const editNamedProfile = handler<ProfileEdit, Pick<Home, "namedProfiles">>(
+  (event, { namedProfiles }, { issuer }) => {
+    const key = compositeKey(issuer, event.profileId);
+    require(namedProfiles.hasKey(key));
+    const name = event.name.trim();
+    require(name !== "");
+    namedProfiles.putKey(key, {
+      profileId: event.profileId,
+      name: name,
+      bio: event.bio,
+    });
   },
 );
 
@@ -115,7 +179,14 @@ const rename = handler<RoomTitle, Pick<Home, "privateRooms">>(
 );
 
 export default pattern<Home, Output>((
-  { rooms, profiles, activations, privateRooms },
+  {
+    rooms,
+    profiles,
+    namedProfiles,
+    selectedProfiles,
+    activations,
+    privateRooms,
+  },
 ) => ({
   rooms: rooms.toSorted(compareRowKeys).map((row) => ({
     $key: rowKey(row),
@@ -123,11 +194,18 @@ export default pattern<Home, Output>((
   })),
   activeRoom: activations.get()?.roomId ?? null,
   profile: profiles.get(),
+  selectedProfile: selectedProfiles.get()?.profileId ?? null,
+  namedProfiles: namedProfiles.toSorted((a, b) =>
+    compareText(a.name, b.name) || compareRowKeys(a, b)
+  ).map((row) => ({ $key: row.profileId, name: row.name, bio: row.bio })),
   privateRooms: privateRooms.toSorted((a, b) =>
     compareText(a.id, b.id) || compareRowKeys(a, b)
   )
     .map((row) => ({ $key: row.id, title: row.title })),
   editProfile: edit({ profiles }),
+  createProfile: createProfile({ namedProfiles }),
+  selectProfile: selectProfile({ namedProfiles, selectedProfiles }),
+  editNamedProfile: editNamedProfile({ namedProfiles }),
   activateRoom: activate({ rooms, privateRooms, activations }),
   addRoom: add({ rooms, privateRooms }),
   renameRoom: rename({ privateRooms }),
@@ -191,28 +269,93 @@ export default pattern<Home, Output>((
         </form>
       </section>
       <section className="panel">
-        <h2>Your profile</h2>
-        <form className="form" onSubmit={submit(verbs.editProfile)}>
+        <h2>Your profiles</h2>
+        <div className="room">
+          <h3>{view.profile?.name ?? "Original profile"}</h3>
+          {!view.selectedProfile
+            ? (
+              <form className="form" onSubmit={submit(verbs.editProfile)}>
+                <label className="field">
+                  Name<input
+                    name="name"
+                    maxLength={80}
+                    required
+                    value={view.profile?.name ?? ""}
+                  />
+                </label>
+                <label className="field">
+                  Bio<textarea
+                    name="bio"
+                    aria-label="Bio"
+                    maxLength={500}
+                    value={view.profile?.bio ?? ""}
+                  />
+                </label>
+                <button type="submit" className="primary">Save profile</button>
+              </form>
+            )
+            : (
+              <button
+                type="button"
+                onClick={() => verbs.selectProfile({ profileId: "" })}
+              >
+                Select original profile
+              </button>
+            )}
+        </div>
+        {view.namedProfiles.map((profile) => (
+          <div key={profile.$key} className="room">
+            <h3>{profile.name}</h3>
+            {view.selectedProfile === profile.$key
+              ? (
+                <form
+                  className="form"
+                  onSubmit={submit(verbs.editNamedProfile, {
+                    profileId: profile.$key,
+                  })}
+                >
+                  <label className="field">
+                    Name<input
+                      name="name"
+                      maxLength={80}
+                      required
+                      value={profile.name}
+                    />
+                  </label>
+                  <label className="field">
+                    Bio<textarea
+                      name="bio"
+                      aria-label="Bio"
+                      maxLength={500}
+                      value={profile.bio}
+                    />
+                  </label>
+                  <button type="submit" className="primary">
+                    Save profile
+                  </button>
+                </form>
+              )
+              : (
+                <button
+                  type="button"
+                  aria-label={"Select profile " + profile.name}
+                  onClick={() =>
+                    verbs.selectProfile({ profileId: profile.$key })}
+                >
+                  Select profile
+                </button>
+              )}
+          </div>
+        ))}
+        <form className="form" onSubmit={submit(verbs.createProfile)}>
           <label className="field">
-            Name<input
-              name="name"
-              maxLength={80}
-              required
-              value={view.profile?.name ?? ""}
-            />
+            New profile name<input name="name" maxLength={80} required />
           </label>
           <label className="field">
-            Bio<textarea
-              name="bio"
-              maxLength={500}
-              value={view.profile?.bio ?? ""}
-            />
+            New profile bio<textarea name="bio" maxLength={500} />
           </label>
-          <button type="submit" className="primary">Save profile</button>
+          <button type="submit">Create profile</button>
         </form>
-        <p className="meta" data-reader-only="">
-          {view.profile?.name ?? "No profile has been set."}
-        </p>
       </section>
     </div>
   )),

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/home",
-  "revision": 3,
+  "revision": 4,
   "relations": [
     {
       "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
@@ -13,6 +13,38 @@
           "id": "94c7ce56de1356d8811963a4a2fa488d0f931feae68097329e4059d233bbeca8",
           "name": "roomId",
           "storage": "roomId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "2d7c2c9e7a040ca5d6c1c9caa69370dea39a3ffcc6ba61cffcd66d8c44ccb132",
+      "name": "namedProfiles",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "51b1c3f74bba17c4ddd187fe0d576ca5421009a3b9c67cb1b73a706500a239de",
+          "name": "bio",
+          "storage": "bio",
+          "type": "string"
+        },
+        {
+          "id": "7be29ffccd22ca01e7b8f86a59ac81f1a732553fa91c07c55de1aae8afe92086",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "edfda26e3e0f95104a95ebf452c5112dc45d51304c5f3a44752376afc793624e",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        },
+        {
+          "id": "3f46149648f1ca7daba9015c0f433e6b29ee757df3e407ed8224191556ae065a",
+          "name": "profileId",
+          "storage": "profileId",
           "type": "string"
         }
       ]
@@ -76,6 +108,20 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "id": "a71f6c47528618a2cc48223f1af08026bd72693acf95ef19cb0c6513226c95ea",
+      "name": "selectedProfiles",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "fe974c7efdfac1724b93d141089be12ca7e34fa8e2b7a9236e9fc53bcfdbb09b",
+          "name": "profileId",
+          "storage": "profileId",
+          "type": "string"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -84,6 +130,13 @@
       "path": [
         "output",
         "activeRoom"
+      ]
+    },
+    {
+      "id": "d6ce356964c4bb45ecfe740820e3daee4385baa36aa7487f9c0b429d07470e1d",
+      "path": [
+        "output",
+        "namedProfiles"
       ]
     },
     {
@@ -108,6 +161,13 @@
       ]
     },
     {
+      "id": "2614597791eec2e19f4f957879dc2ea5854b451320d71f03bd0624399e6e3839",
+      "path": [
+        "output",
+        "selectedProfile"
+      ]
+    },
+    {
       "id": "b88db1b906d91a4f710bd17e47fa7024ce278e32921b51fd74894fb84db752f3",
       "path": [
         "verb",
@@ -122,6 +182,20 @@
       ]
     },
     {
+      "id": "46d9545a29cd318a17a286e564c0371564786d0628026972bf56072c097a3cde",
+      "path": [
+        "verb",
+        "createProfile"
+      ]
+    },
+    {
+      "id": "20fea4e9079032a26f30117e03aeaf973a56fd2b594694793c9a7ce74f6dc915",
+      "path": [
+        "verb",
+        "editNamedProfile"
+      ]
+    },
+    {
       "id": "52e7f8469f3538640cd2641ee7edb69d2a604bcca399abfd599d2465549e8db0",
       "path": [
         "verb",
@@ -133,6 +207,13 @@
       "path": [
         "verb",
         "renameRoom"
+      ]
+    },
+    {
+      "id": "acb641d274d165287216a895c294cec0f24d62d4e54ac93386237f92be0dc951",
+      "path": [
+        "verb",
+        "selectProfile"
       ]
     },
     {
@@ -152,6 +233,22 @@
       ]
     },
     {
+      "id": "b61fcdf47811ac5e8921b69663651508c68ff37c30b1d5d267007b19784e20d0",
+      "path": [
+        "write",
+        "createProfile",
+        "namedProfiles"
+      ]
+    },
+    {
+      "id": "44e91d41fe6f57719f98e3e0110978f36e1718869519a287d9b27b1ef55456f7",
+      "path": [
+        "write",
+        "editNamedProfile",
+        "namedProfiles"
+      ]
+    },
+    {
       "id": "dd5362aba23590f0ac2ed0fa9b803ca9d0c9403055324428f2377333100385ac",
       "path": [
         "write",
@@ -165,6 +262,14 @@
         "write",
         "renameRoom",
         "privateRooms"
+      ]
+    },
+    {
+      "id": "d9b76f83313f14d678d76215e869d089a24facaa77d16599fac98e92e62bb8da",
+      "path": [
+        "write",
+        "selectProfile",
+        "selectedProfiles"
       ]
     }
   ]

@@ -54,7 +54,7 @@ def check(binary):
                 "INSERT INTO public_topic_archive VALUES(?,?,?)",
                 (older, json.dumps(archived), json.dumps(archived)),
             )
-            second = {"lastActivityAt": 1764591399999, "commentCount": 0}
+            second = {"lastActivityAt": 0, "createdAt": 1764591399999, "commentCount": 0}
             connection.execute(
                 "INSERT INTO public_topic_archive VALUES(?,?,?)",
                 ("[2]", json.dumps(second), json.dumps(second)),

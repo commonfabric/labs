@@ -23,6 +23,8 @@ const retryButton = document.querySelector("#notice-retry");
 const connection = document.querySelector("#connection");
 const catalogDetails = document.querySelector("#installed-patterns");
 const catalogNav = document.querySelector("#pattern-catalog");
+const addressSpace = document.querySelector("base[data-row-space]")?.dataset
+  .rowSpace;
 const records = new Map();
 const drafts = new Map();
 let workload;
@@ -31,6 +33,7 @@ let predictions = 0;
 let actor;
 let replyRoot;
 let selectedTopic;
+let topicBoardScroll = 0;
 let worker;
 let rendered;
 let mounted;
@@ -40,6 +43,9 @@ let searchStream;
 let installed;
 let catalogRequest;
 let legacyTemplates;
+let addressModule;
+let addressDestination;
+let addressGeneration = 0;
 
 const startupPatterns = new Set(
   Array.from(
@@ -437,8 +443,8 @@ function predict(id, action, args, state) {
       }
     };
   }
-  const { actor: localActor, snapshot } = state.prediction;
-  worker.postMessage({ id, action, args, actor: localActor, snapshot });
+  const { actor: localActor, snapshot, time } = state.prediction;
+  worker.postMessage({ id, action, args, actor: localActor, snapshot, time });
 }
 
 function mutate(action, args, key, afterSave) {
@@ -522,21 +528,37 @@ function roomLabel(view) {
     : "General";
 }
 
-function linkedTopic(hash) {
-  const [page, query] = hash.slice(1).split("?", 2);
+// Undefined is the board. Null names a malformed detail URL.
+function linkedTopic() {
+  if (addressSpace) return addressDestination?.topic;
+  const [page, query] = location.hash.slice(1).split("?", 2);
   if (page !== "topics") return;
-  const number = new URLSearchParams(query).get("number");
-  if (
-    number && /^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number))
-  ) {
-    return "[" + number + "]";
-  }
+  const numbers = new URLSearchParams(query).getAll("number");
+  if (!numbers.length) return;
+  const [number] = numbers;
+  return numbers.length === 1 &&
+      /^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number))
+    ? "[" + number + "]"
+    : null;
 }
 
-function rememberTopic(key) {
-  const number = key?.match(/^\[([1-9]\d*)\]$/)?.[1];
-  const hash = number ? "#topics?number=" + number : "#topics";
-  if (location.hash !== hash) history.pushState(null, "", hash);
+function showTopicScreen(key) {
+  const state = record("topics");
+  selectedTopic = key;
+  state.topicDetail = key === null
+    ? { key, error: "Unknown topic" }
+    : undefined;
+  if (key !== undefined) closeTopicSearch();
+  if (key) {
+    void openTopic(key, false);
+  } else {
+    if (
+      key === undefined && state.search?.query !== undefined && !searchStream
+    ) {
+      searchTopics(state.search.query, true);
+    }
+    render();
+  }
 }
 
 function closeTopicSearch() {
@@ -552,10 +574,23 @@ function clearTopicSearch() {
   drafts.delete("topic-search");
   selectedTopic = undefined;
   if (workload === "topics") {
-    if (linkedTopic(location.hash)) rememberTopic();
     mounted?.resetLocalForm?.("searchTopics");
     render();
   }
+}
+
+function setTopicPage(more) {
+  const state = record("topics");
+  const paging = state.view?.topicPaging;
+  if (!state.fresh || !paging || !(more ? paging.more : paging.fewer)) return;
+  const shown = more ? paging.shown + paging.pageSize : paging.pageSize;
+  void request("api/topics/page", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ shown }),
+  }).catch((error) => {
+    if (workload === "topics") showNotice(error.message, true);
+  });
 }
 
 function searchTopics(query, resume = false) {
@@ -563,7 +598,6 @@ function searchTopics(query, resume = false) {
   if (!state.fresh) return;
   closeTopicSearch();
   if (!resume) {
-    if (linkedTopic(location.hash)) rememberTopic();
     selectedTopic = undefined;
     state.topicDetail = undefined;
   }
@@ -571,7 +605,12 @@ function searchTopics(query, resume = false) {
   const stream = new EventSource(`api/search/subscribe?${params}`);
   searchStream = stream;
   const active = () => searchStream === stream && workload === "topics";
-  state.search = { query, loading: true };
+  state.search = {
+    ...(resume ? state.search : undefined),
+    query,
+    error: undefined,
+    loading: true,
+  };
   render();
   stream.onmessage = ({ data }) => {
     if (!active()) return;
@@ -612,17 +651,37 @@ function searchTopics(query, resume = false) {
 
 // A comment can bring an off-window topic back into the first 50.
 function topicDiscussionBehind(state) {
+  if (state.topicDetail?.loading) return false;
   const opened = state.topicDetail?.topic;
   if (!opened?.discussion || opened.key !== selectedTopic) return false;
   const visible = state.view?.topics.find((row) => row.$key === opened.key);
-  return visible?.activity?.commentCount > opened.discussion.commentCount;
+  const seen = opened.discussion.commentRevision;
+  return typeof seen === "number"
+    ? visible?.activity?.commentRevision > seen
+    : visible?.activity?.commentCount > opened.discussion.commentCount;
 }
 
 async function openTopic(key, navigate = true) {
-  if (navigate) rememberTopic(key);
+  if (navigate) {
+    const number = key.match(/^\[([1-9]\d*)\]$/)?.[1];
+    if (number && addressSpace && addressModule) {
+      history.pushState(
+        null,
+        "",
+        addressModule.topicPath(addressSpace, number),
+      );
+      route();
+    } else if (number) location.hash = "topics?number=" + number;
+    return;
+  }
   const state = record("topics");
   selectedTopic = key;
-  const pending = { key, loading: true };
+  const previous = state.topicDetail?.topic;
+  const pending = {
+    key,
+    loading: true,
+    topic: previous?.key === key ? previous : undefined,
+  };
   state.topicDetail = pending;
   render();
   try {
@@ -641,11 +700,6 @@ async function openTopic(key, navigate = true) {
   }
   if (workload === "topics" && selectedTopic === key) {
     render();
-    if (matchMedia("(max-width: 820px)").matches) {
-      content.querySelector(".topic-detail")?.scrollIntoView({
-        block: "start",
-      });
-    }
   }
 }
 
@@ -676,7 +730,9 @@ const templateHost = {
         verb,
         args,
         key,
-        verb === "file" ? clearTopicSearch : verb === "addComment"
+        verb === "file"
+          ? clearTopicSearch
+          : ["addComment", "editComment", "retractComment"].includes(verb)
           ? () => {
             if (workload === "topics" && selectedTopic === args.topicId) {
               void openTopic(args.topicId, false);
@@ -699,12 +755,39 @@ function invokePresentationAction(verb, args) {
       searchTopics(args.query);
     } else if (verb === "clearTopicSearch") {
       clearTopicSearch();
+    } else if (verb === "showMoreCards" || verb === "showFewerCards") {
+      setTopicPage(verb === "showMoreCards");
     } else if (
       verb === "openTopic" && typeof args.row === "string" &&
       record("topics").fresh
     ) {
       void openTopic(args.row);
     }
+  }
+}
+
+function linkCanonicalDestinations() {
+  if (!addressSpace || !addressModule) return;
+  if (workload === "topics") {
+    const board = content.querySelector('.topic-back[href="#topics"]');
+    if (board) board.href = addressModule.topicBoardPath(addressSpace);
+    for (const link of content.querySelectorAll('a[href^="#topics?number="]')) {
+      const number = new URLSearchParams(link.hash.split("?", 2)[1]).get(
+        "number",
+      );
+      if (number) link.href = addressModule.topicPath(addressSpace, number);
+    }
+    return;
+  }
+  if (workload !== "home") return;
+  for (
+    const link of content.querySelectorAll('a[href^="#fabrichat?instance="]')
+  ) {
+    const room = new URLSearchParams(
+      link.hash.slice(link.hash.indexOf("?") + 1),
+    )
+      .get("instance");
+    if (room) link.href = addressModule.roomPath(addressSpace, room);
   }
 }
 
@@ -768,6 +851,7 @@ function render() {
       canWrite: context.canWrite,
       saving,
     });
+    linkCanonicalDestinations();
     content.dataset.template = Array.isArray(installed.descriptor.template)
       ? "authored"
       : "generated";
@@ -806,7 +890,7 @@ async function openInstalled(generation) {
     const available = await catalog();
     if (generation !== routeGeneration) return;
     if (available.length) {
-      location.replace("#" + available[0].id);
+      location.replace(new URL("#" + available[0].id, document.baseURI));
       return;
     }
     heading("Workspace");
@@ -826,13 +910,74 @@ async function openInstalled(generation) {
 }
 
 function route() {
+  if (!addressSpace) {
+    changeRoute();
+    return;
+  }
+  const requestId = ++addressGeneration;
+  // Only named path entry points load the shared address grammar.
+  // deno-lint-ignore cf-imports/no-inline-module-import -- Keep the grammar out of hash-route boot.
+  import("./src/address.js").then((module) => {
+    if (requestId !== addressGeneration) return;
+    const target = module.resolveAddress(new URL(location.href), addressSpace);
+    if (target.workload !== undefined && !validPatternId(target.workload)) {
+      throw new Error("Unknown view");
+    }
+    addressModule = module;
+    addressDestination = target;
+    changeRoute();
+  }).catch(() => {
+    if (requestId !== addressGeneration) return;
+    routeGeneration++;
+    addressDestination = undefined;
+    workload = undefined;
+    instance = undefined;
+    closeTopicSearch();
+    subscription?.events?.close();
+    subscription = undefined;
+    showSharedChat(false);
+    clearTemplate();
+    content.replaceChildren();
+    content.removeAttribute("aria-busy");
+    delete content.dataset.viewSource;
+    delete content.dataset.revision;
+    document.querySelector("#pattern-source").hidden = true;
+    heading("View unavailable");
+    status("Unavailable");
+    showNotice("Unknown view", true);
+  });
+}
+
+function changeRoute() {
   const [hash, search] = location.hash.slice(1).split("?", 2);
   const query = new URLSearchParams(location.search);
-  const requested = hash || query.get("plan");
+  const requested = addressSpace
+    ? addressDestination?.workload
+    : hash || query.get("plan");
   const preferred = startupPatterns.has("lunch_poll")
     ? "lunch_poll"
     : startupPatterns.values().next().value;
-  workload = validPatternId(requested) ? requested : preferred;
+  const next = validPatternId(requested) ? requested : preferred;
+  if (next === "topics" && workload === "topics" && record("topics").fresh) {
+    const topic = linkedTopic();
+    if (topic !== selectedTopic) {
+      if (selectedTopic === undefined) topicBoardScroll = globalThis.scrollY;
+      showTopicScreen(topic);
+      requestAnimationFrame(() => {
+        if (workload !== "topics" || selectedTopic !== topic) return;
+        const destination = content.querySelector(
+          topic === undefined ? ".topic-board h2" : ".topic-detail",
+        );
+        if (destination) {
+          destination.tabIndex = -1;
+          destination.focus({ preventScroll: true });
+        }
+        globalThis.scrollTo(0, topic === undefined ? topicBoardScroll : 0);
+      });
+    }
+    return;
+  }
+  workload = next;
   showSharedChat(workload === "fabrichat");
   if (!workload) {
     clearTemplate();
@@ -845,11 +990,15 @@ function route() {
   document.querySelector("#pattern-source").hidden = false;
   installed = undefined;
   if (workload === "topics") {
-    selectedTopic = linkedTopic(location.hash);
-    record("topics").topicDetail = undefined;
+    selectedTopic = linkedTopic();
+    record("topics").topicDetail = selectedTopic === null
+      ? { key: null, error: "Unknown topic" }
+      : undefined;
   }
   document.getElementById("pattern-source").href = "./source/" + workload;
-  instance = workload === "fabrichat"
+  instance = addressSpace
+    ? addressDestination?.instance
+    : workload === "fabrichat"
     ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
     : undefined;
   replyRoot = undefined;
@@ -949,11 +1098,17 @@ async function boot(name, room, generation) {
         : "api/session";
       const session = await sessionLock(() => request(path));
       if (!current()) return;
-      await prepareRenderer(name, undefined, current);
+      const descriptor = name === "topics"
+        ? await request(`api/descriptor?${scope(name)}`).catch(() => undefined)
+        : undefined;
+      if (!current()) return;
+      await prepareRenderer(name, descriptor, current);
       if (!current()) return;
       actor = session.actor;
       if (room) readRoomLabel();
       subscribe(name, room);
+      const linked = name === "topics" ? linkedTopic() : undefined;
+      if (linked !== undefined) showTopicScreen(linked);
       return;
     }
     if (!current()) return;
@@ -970,6 +1125,7 @@ async function boot(name, room, generation) {
       replyRoot = undefined;
     }
     actor = initial.actor;
+    if (name === "topics") selectedTopic = linkedTopic();
     record(name, room).authored = installed?.descriptor.id === name &&
       Array.isArray(installed.descriptor.template);
     acceptView(name, room, initial.revision, initial, true);
@@ -981,9 +1137,9 @@ async function boot(name, room, generation) {
       subscribe(name, room);
       const query = record(name, room).search?.query;
       if (name === "topics") {
-        if (query !== undefined) searchTopics(query, true);
-        const linked = linkedTopic(location.hash);
-        if (linked) void openTopic(linked, false);
+        const linked = linkedTopic();
+        if (linked !== undefined) showTopicScreen(linked);
+        else if (query !== undefined) searchTopics(query, true);
       }
     }
   } catch (error) {
@@ -994,6 +1150,7 @@ async function boot(name, room, generation) {
 }
 
 addEventListener("hashchange", route);
+if (addressSpace) addEventListener("popstate", route);
 addEventListener("offline", () => {
   routeGeneration++;
   closeTopicSearch();
@@ -1002,6 +1159,6 @@ addEventListener("offline", () => {
   disconnected(workload, instance, "Offline");
 });
 addEventListener("online", () => {
-  void boot(workload, instance, ++routeGeneration);
+  if (workload) void boot(workload, instance, ++routeGeneration);
 });
 route();

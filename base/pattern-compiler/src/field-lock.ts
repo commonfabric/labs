@@ -504,6 +504,15 @@ function rewriteExpression(
     ) {
       record.where = renameRecord(record.where, field);
     }
+    if (
+      record.$ === "rows" && record.requireKey &&
+      !Array.isArray(record.requireKey) &&
+      typeof record.requireKey === "object" &&
+      typeof record.requireKey.field === "string"
+    ) {
+      record.requireKey.field = field(record.requireKey.field);
+    }
+
     if (Array.isArray(record.sort)) {
       record.sort = record.sort.map((column) => {
         const part = object(column);

@@ -437,6 +437,18 @@ impl Text {
         all: bool,
         fuel: &mut Fuel,
     ) -> Result<Self, Fault> {
+        self.replace_with_unit_limit(needle, replacement, all, usize::MAX, fuel)
+    }
+
+    /// Replaces literal matches with a consumer's UTF-16 size limit.
+    pub fn replace_with_unit_limit(
+        &self,
+        needle: &Self,
+        replacement: &Self,
+        all: bool,
+        max_units: usize,
+        fuel: &mut Fuel,
+    ) -> Result<Self, Fault> {
         self.charge(fuel)?;
         needle.charge(fuel)?;
         replacement.charge(fuel)?;
@@ -449,8 +461,9 @@ impl Text {
         } else {
             3
         };
+        let output_limit = max_units.min(MAX_OUTPUT / width);
         let mut append = |units: &[u16], fuel: &mut Fuel| {
-            if output.len().saturating_add(units.len()) > MAX_OUTPUT / width {
+            if output.len().saturating_add(units.len()) > output_limit {
                 return Err(Fault::Range);
             }
             fuel.charge((units.len() * width) as u64)?;

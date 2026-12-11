@@ -129,6 +129,70 @@ pub fn to_fixed(value: f64, digits: f64, fuel: &mut Fuel) -> Result<Text, Fault>
     Ok(Text::from(result.as_str()))
 }
 
+/// Formats an explicit radix when the portable implementation fixes the digits.
+///
+/// Power-of-two bases cover every binary64 value. Other nondecimal bases
+/// support safe integers; fractional and larger inputs are unsupported.
+pub fn to_radix(value: f64, radix: f64, fuel: &mut Fuel) -> Result<Option<Text>, Fault> {
+    fuel.charge(16)?;
+    let radix = radix.trunc();
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(Fault::Range);
+    }
+    if radix == 10.0 {
+        return to_decimal(value, fuel).map(Some);
+    }
+    if let Some(name) = special(value) {
+        return Ok(Some(Text::from(name)));
+    }
+    if value == 0.0 {
+        return Ok(Some(Text::from("0")));
+    }
+    let radix = radix as u32;
+    let mut result = String::new();
+    if value.is_sign_negative() {
+        result.push('-');
+    }
+    if radix.is_power_of_two() {
+        let (significand, exponent) = binary(value);
+        let width = radix.trailing_zeros() as i32;
+        let high_bit = 63 - significand.leading_zeros() as i32 + exponent;
+        let low_bit = significand.trailing_zeros() as i32 + exponent;
+        let top_digit = high_bit.div_euclid(width).max(0);
+        let bottom_digit = low_bit.div_euclid(width).min(0);
+        fuel.charge((top_digit - bottom_digit + 1) as u64)?;
+        for digit in (bottom_digit..=top_digit).rev() {
+            if digit == -1 {
+                result.push('.');
+            }
+            let shift = digit * width - exponent;
+            let group = if shift < 0 {
+                significand.checked_shl(shift.unsigned_abs())
+            } else {
+                significand.checked_shr(shift as u32)
+            };
+            let number = group.unwrap_or(0) as u32 & (radix - 1);
+            result.push(char::from_digit(number, radix).expect("valid radix digit"));
+        }
+    } else {
+        let value = value.abs();
+        if value.fract() != 0.0 || value > 9_007_199_254_740_991.0 {
+            return Ok(None);
+        }
+        let radix = u64::from(radix);
+        let mut integer = value as u64;
+        let mut reversed = Vec::new();
+        while integer != 0 {
+            fuel.charge(1)?;
+            let digit = (integer % radix) as u32;
+            reversed.push(char::from_digit(digit, radix as u32).expect("valid radix digit"));
+            integer /= radix;
+        }
+        result.extend(reversed.into_iter().rev());
+    }
+    Ok(Some(Text::from(result.as_str())))
+}
+
 fn special(value: f64) -> Option<&'static str> {
     if value.is_nan() {
         Some("NaN")

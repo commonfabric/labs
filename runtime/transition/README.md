@@ -79,12 +79,12 @@ plan, loads its baseline and rebuilds the native text index. Existing
 directories are refused. Set `CF_ROW_CATALOG` before running the importer to
 select a startup catalog outside the build tree. By default, every comment and
 link must have its own public classification. The December 9 capture records
-classification only on the enclosing topic. For that format, the explicit option
-below applies each topic’s classification to its unlabeled children. An explicit
-nonpublic child is always refused.
+classification only on the enclosing topic. For that capture, pass
+`--inherit-topic-classification` to apply the topic’s classification to its
+unlabeled children. An explicit nonpublic child is always refused.
 
 ```sh
-python3 runtime/transition/import-topics-snapshot.py "$HOME/cf-snapshots/topics-board-snapshot.json" ./topics-parity --inherit-topic-classification --server runtime/core/target/release/commonfabric-row-server
+python3 runtime/transition/import-topics-snapshot.py explicit-public-snapshot.json ./topics-parity --server runtime/core/target/release/commonfabric-row-server
 CF_ROW_CATALOG=./topics-parity/catalog.json runtime/core/target/release/commonfabric-row-server ./topics-parity/topics.sqlite 17364
 ```
 

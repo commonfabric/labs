@@ -85,6 +85,7 @@ interface Verbs {
   claimHost: Verb<Record<string, never>>;
   addOption: Verb<{ title: string }>;
   editOption: Verb<{ optionId: string; title: string }>;
+  removeOption: Verb<{ optionId: string }>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -195,6 +196,24 @@ const editOption = handler<
   },
 );
 
+const removeOption = handler<
+  Pick<Cast, "optionId">,
+  Pick<Poll, "options" | "hosts">
+>(
+  (event, { options, hosts }, { issuer }) => {
+    require(hosts.hasKey(issuer));
+    require(
+      hosts.field(issuer, "epoch") ===
+        hosts.reduce(
+          (latest, claim) => Math.max(latest, claim.epoch),
+          hosts[0]?.epoch ?? 0,
+        ),
+    );
+    require(options.hasKey(event.optionId));
+    options.deleteKey(event.optionId);
+  },
+);
+
 export default pattern<Poll, Output>((
   { options, roster, votes, hosts },
   { viewer },
@@ -210,14 +229,28 @@ export default pattern<Poll, Output>((
       hosts[0]?.epoch ?? 0,
     ),
   tallies: {
-    red: countBy(votes.filter((vote) => vote.color === "red"), "optionId"),
-    green: countBy(votes.filter((vote) => vote.color === "green"), "optionId"),
+    red: countBy(
+      votes.filter((vote) =>
+        vote.color === "red" && options.hasKey(vote.optionId)
+      ),
+      "optionId",
+    ),
+    green: countBy(
+      votes.filter((vote) =>
+        vote.color === "green" && options.hasKey(vote.optionId)
+      ),
+      "optionId",
+    ),
     yellow: countBy(
-      votes.filter((vote) => vote.color === "yellow"),
+      votes.filter((vote) =>
+        vote.color === "yellow" && options.hasKey(vote.optionId)
+      ),
       "optionId",
     ),
   },
-  ownVotes: votes.filter((vote) => vote.issuer === viewer)
+  ownVotes: votes.filter((vote) =>
+    vote.issuer === viewer && options.hasKey(vote.optionId)
+  )
     .toSorted((a, b) =>
       compareText(a.optionId, b.optionId) || compareRowKeys(a, b)
     )
@@ -248,6 +281,7 @@ export default pattern<Poll, Output>((
   claimHost: claimHost({ roster, hosts }),
   addOption: addOption({ options, hosts }),
   editOption: editOption({ options, hosts }),
+  removeOption: removeOption({ options, hosts }),
   cast: cast({ options, roster, votes }),
   clearMyVote: clearMyVote({ votes }),
   [UI]: template((view: Visible, verbs: Verbs) => (
@@ -298,6 +332,19 @@ export default pattern<Poll, Output>((
               </span>
               <div>
                 <h3>{item.title}</h3>
+                {view.canManage && (
+                  <details data-writer-only="">
+                    <summary>{"Remove " + item.title}</summary>
+                    <p>Remove this option and hide its votes from the poll?</p>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        verbs.removeOption({ optionId: item.$key })}
+                    >
+                      Yes, remove
+                    </button>
+                  </details>
+                )}
                 <p className="meta">
                   {item.green}
                   {" liked · "}

@@ -81,6 +81,7 @@ impl Expr {
             Self::Rows { table: _, query } => {
                 let Query {
                     filters,
+                    require_key: _,
                     columns: _,
                     project: _,
                     limit: _,
@@ -113,6 +114,7 @@ pub(super) enum Aggregate {
 
 pub(super) struct Query {
     filters: Vec<(String, Expr)>,
+    require_key: Option<(String, String)>,
     columns: Vec<SortColumn>,
     project: Option<Vec<String>>,
     limit: usize,
@@ -231,9 +233,37 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
             }
         }
         "rows" => {
-            verify_keys(object, &["$", "table", "where", "project", "sort", "limit"])?;
+            verify_keys(
+                object,
+                &[
+                    "$",
+                    "table",
+                    "where",
+                    "requireKey",
+                    "project",
+                    "sort",
+                    "limit",
+                ],
+            )?;
             let name = string(object, "table")?;
             let table = table(tables, name)?;
+            let require_key = object
+                .get("requireKey")
+                .map(|value| {
+                    let target = record(value)?;
+                    verify_keys(target, &["table", "field"])?;
+                    let peer = string(target, "table")?;
+                    let field = string(target, "field")?;
+                    if !tables.contains_key(peer)
+                        || !matches!(table.fields.get(field), Some(FieldType::String))
+                    {
+                        return Err(invalid(
+                            "A row-key filter requires a declared relation and a string column",
+                        ));
+                    }
+                    Ok((peer.to_owned(), field.to_owned()))
+                })
+                .transpose()?;
             let filters = object
                 .get("where")
                 .map(record)
@@ -289,6 +319,7 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
                 table: name.to_owned(),
                 query: Query {
                     filters,
+                    require_key,
                     columns,
                     project,
                     limit,
@@ -652,6 +683,17 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
         .iter()
         .map(|(name, value)| Ok((name, eval(context, value)?)))
         .collect::<Result<Vec<_>>>()?;
+    let required = query
+        .require_key
+        .as_ref()
+        .map(|(peer, field)| {
+            Ok((
+                super::table(&context.plan.tables, peer)?,
+                context.relation(peer)?,
+                field,
+            ))
+        })
+        .transpose()?;
     let relation = context.relation(name)?;
     let mut rows: Vec<_> = relation
         .as_deref()
@@ -662,6 +704,16 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
             filters
                 .iter()
                 .all(|(name, value)| datum(key, row, name) == *value)
+        })
+        .filter(|(_, row)| {
+            required.as_ref().is_none_or(|(table, target, field)| {
+                row.get(*field).and_then(Value::as_str).is_some_and(|key| {
+                    target
+                        .as_deref()
+                        .and_then(|rows| rows.get(key))
+                        .is_some_and(|related| table.allows_read(context.actor, key, related))
+                })
+            })
         })
         .collect();
     if !query.columns.is_empty() {
@@ -718,7 +770,7 @@ impl super::CompiledPlan {
             let Expr::Rows { table, query } = expr else {
                 return None;
             };
-            if !query.filters.is_empty() {
+            if !query.filters.is_empty() || query.require_key.is_some() {
                 return None;
             }
             // Query.limit uses usize::MAX for "all"; an explicit maximum u32
@@ -786,7 +838,7 @@ impl super::CompiledPlan {
         let Expr::Object(fields) = &self.view else {
             return None;
         };
-        fields.iter().find(|(name, expr)| name==output && matches!(expr,Expr::Rows{query,..} if query.filters.is_empty() && query.limit!=usize::MAX))
+        fields.iter().find(|(name, expr)| name==output && matches!(expr,Expr::Rows{query,..} if query.filters.is_empty() && query.require_key.is_none() && query.limit!=usize::MAX))
     }
 
     /// Runs the installed export expression under the requesting actor.
@@ -889,6 +941,7 @@ impl super::CompiledPlan {
         };
         if table != name
             || !query.filters.is_empty()
+            || query.require_key.is_some()
             || !matches!(query.columns.as_slice(), [column] if column.field == order_field && !column.descending)
         {
             return None;
@@ -903,6 +956,6 @@ impl super::CompiledPlan {
 
 fn scans_collection(source: &Expr, name: &str) -> bool {
     matches!(source, Expr::Rows { table, query }
-        if table == name && query.filters.is_empty() && query.project.is_none()
+        if table == name && query.filters.is_empty() && query.require_key.is_none() && query.project.is_none()
             && query.limit == usize::MAX)
 }

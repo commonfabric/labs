@@ -86,13 +86,28 @@ pub(crate) async fn subscribe(
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let watches = app.changes.watches.clone();
-    let (reply, watch, query, token) = app
-        .with_store(move |db| {
-            let actor = authenticated(db, token.as_deref())?;
-            let (scope, turn) = db.read_scoped(&query.workload, &actor, query.instance)?;
-            // The writer cannot change state between this read and registration.
-            let watch = watches.register(scope)?;
-            Ok((turn.reply, watch, query, token))
+    let (reply, watch, preference) = app
+        .db
+        .with_view(query.clone(), token.clone(), {
+            let query = query.clone();
+            move |db, actor, candidate| {
+                let (scope, turn) =
+                    db.read_scoped_with_image(&query.workload, actor, query.instance, candidate)?;
+                let has_paging = scope.scope.is_empty()
+                    && query.workload == "topics"
+                    && turn.reply["view"].get("topicPaging").is_some();
+                // The writer cannot change state between this read and registration.
+                let watch = watches.register(scope)?;
+                let preference = has_paging
+                    .then(|| {
+                        watches.register(Change {
+                            workload: query.workload.clone(),
+                            scope: actor.id.clone(),
+                        })
+                    })
+                    .transpose()?;
+                Ok((turn.reply, watch, preference))
+            }
         })
         .await?;
     let base = revision(&reply)?;
@@ -103,7 +118,15 @@ pub(crate) async fn subscribe(
     snapshot["actor"] = reply["actor"].clone();
     let (sender, receiver) = mpsc::channel(1);
     sender.try_send(snapshot).map_err(Failure::internal)?;
-    tokio::spawn(deliver(app, watch, query, token, base, state, sender));
+    tokio::spawn(deliver(
+        app,
+        watch,
+        preference,
+        query,
+        token,
+        (base, state),
+        sender,
+    ));
     let stream = ReceiverStream::new(receiver)
         .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
     Ok(Sse::new(stream)
@@ -178,22 +201,37 @@ pub(crate) async fn search(
 async fn deliver(
     app: App,
     mut watch: Watch,
+    mut preference: Option<Watch>,
     query: ViewQuery,
     token: Option<String>,
-    mut base: u64,
-    mut previous: Value,
+    (mut base, mut previous): (u64, Value),
     sender: mpsc::Sender<Value>,
 ) {
     let receiver = watch.receiver.as_mut().expect("registered scoped receiver");
+    let mut preference = preference
+        .as_mut()
+        .and_then(|watch| watch.receiver.as_mut());
+    let tracks_preference = preference.is_some();
     loop {
+        let mut preference = preference.as_deref_mut();
         tokio::select! {
             _ = sender.closed() => return,
             changed = receiver.changed() => if changed.is_err() { return },
+            changed = async {
+                if let Some(preference) = preference.as_mut() {
+                    preference.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            } => if changed.is_err() { return },
         }
         let Ok(permit) = sender.reserve().await else {
             return;
         };
         receiver.borrow_and_update();
+        if let Some(preference) = preference {
+            preference.borrow_and_update();
+        }
         let session = token.clone();
         let target = query.clone();
         let db = app.db.clone();
@@ -205,22 +243,30 @@ async fn deliver(
                     .reply)
             })?;
             let current = revision(&reply)?;
-            if current == base {
-                return Ok((current, previous, Vec::new()));
+            if current == base && !tracks_preference {
+                return Ok((current, previous, Vec::new(), Value::Null));
             }
             let next = view_delta::visible_state(&reply);
             let changes = view_delta::changes(&previous, &next);
-            Ok((current, next, changes))
+            Ok((current, next, changes, reply["actor"].clone()))
         })
         .await;
-        let Ok(Ok((current, next, changes))) = evaluated else {
+        let Ok(Ok((current, next, changes, actor))) = evaluated else {
             return;
         };
         previous = next;
         if changes.is_empty() {
             continue;
         }
-        let frame = json!({"kind":"delta","base":base,"revision":current,"changes":changes});
+        let frame = if current == base {
+            let mut snapshot = previous.clone();
+            snapshot["kind"] = json!("snapshot");
+            snapshot["revision"] = json!(current);
+            snapshot["actor"] = actor;
+            snapshot
+        } else {
+            json!({"kind":"delta","base":base,"revision":current,"changes":changes})
+        };
         // A completed update is eligible on the next shared frame boundary.
         // Idle subscriptions have no timer and further writes coalesce on the watch.
         let now = Instant::now();

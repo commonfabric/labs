@@ -1,8 +1,8 @@
 # Home original test audit
 
-The compiled Home owns one editable profile and a local room directory for the
-current actor. These checks do not establish production profile ownership,
-cross-space identity resolution, or a protected shared-space catalog.
+Compiled Home keeps a local profile list, profile selection, and room directory
+scoped to the signed-in actor. Production profiles and shared-space grants use
+separate host provisioning and identity resolution.
 
 | Original suite                                                                   | Checked overlap                                                                                                                                                                                                                                                                                                      | Outstanding original contract                                                                                                                                                                                                                              |
 | -------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -13,7 +13,7 @@ cross-space identity resolution, or a protected shared-space catalog.
 | [Interface upgrade](../patterns/integration/home-interface-upgrade.test.ts)      | The SQLite role/cookie fixture covers restart for local values only.                                                                                                                                                                                                                                                 | Pre-interface Home source and closure identities, live system-origin update, constructor argument retention and old state through the production manager. Native plan predecessor selection does not import that data.                                     |
 | [Private inbox](../patterns/integration/home-private-inbox.test.ts)              | None.                                                                                                                                                                                                                                                                                                                | A Home opened without visiting the header independently creates a principal-owned inbox and points its profile at it.                                                                                                                                      |
 | [Profile reload](../patterns/integration/home-profile-reload-durability.test.ts) | HTTP restarts and Chromium reloads retain a local name/bio.                                                                                                                                                                                                                                                          | Creation and persistence of the most recent of several rapid independent profile rows.                                                                                                                                                                     |
-| [Profile browser](../patterns/integration/home-profile.test.ts)                  | Chromium edits the local current profile and submits its form.                                                                                                                                                                                                                                                       | Creating and appending profiles across spaces, editing a non-default profile, updating the default selection, and keyboard creation through the original picker.                                                                                           |
+| [Profile browser](../patterns/integration/home-profile.test.ts)                  | Chromium creates a second local profile with Enter, selects and edits that row, and returns to the original profile after reload.                                                                                                                                                                                    | Creating typed profile spaces through trusted UI, production profile editing and verified default identity selection across workloads.                                                                                                                     |
 | [Rehydration](../patterns/integration/home-rehydration-churn.test.ts)            | HTTP reopens existing values and receives later writes.                                                                                                                                                                                                                                                              | No re-commit of durable setup facts in the legacy storage journal, and independent profile creation immediately after rehydration.                                                                                                                         |
 | [Catalog integration](../patterns/integration/home-shared-space-catalog.test.ts) | None.                                                                                                                                                                                                                                                                                                                | Shared catalog write/read bindings and label limits, malformed inputs and stored values, stale and competing revisions, idempotent choices, hold/commit ordering, synchronized empty vs denied state, route keep and constructor/source upgrade retention. |
 
@@ -40,3 +40,19 @@ Personal rooms are actor-owned local chat instances. Managed space provisioning
 still requires a host to allocate or adopt real space DIDs, establish grants,
 and maintain the production catalog and profile links. The local rename has no
 authority to change those resources.
+
+## Selecting a second local profile
+
+The original profile picker appends a separately provisioned profile and can
+edit a non-default profile. The compiled browser appends a private profile row,
+selects and edits it, verifies the selection after reload, then returns to the
+first profile and recovers its original values. The HTTP rehearsal upgrades the
+same populated v3 database to v4 without copying or replacing its original
+profile. It verifies stable named profile IDs, exact create replay, persisted
+selection and denied edit and selection for an independent actor.
+
+The authenticated session actor owns all local rows. Selected profile changes
+Home's editor. Chat authorship, membership, room grants, and mutation authority
+continue to derive from the signed-in actor. Production trusted profile
+creation, resolved-profile grants, retirement, restoration, and profile-space
+allocation remain outside this local lifecycle.

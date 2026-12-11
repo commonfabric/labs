@@ -12,11 +12,28 @@ export const within = (model, item) => ({ model, item });
 
 const factories = new WeakMap();
 const actionForms = new WeakSet();
+let textAdapter;
+let textAdapterAttempts = 0;
+const inputUnavailable =
+  "The text input could not load. Reopen this view to retry.";
+
+function loadTextAdapter() {
+  const attempt = textAdapterAttempts++;
+  const path = attempt
+    ? `../bindings/text-field.js?retry=${attempt}`
+    : "../bindings/text-field.js";
+  // Default screens leave the text adapter unloaded.
+  return import(path).catch((error) => {
+    textAdapter = undefined;
+    throw error;
+  });
+}
 const nodes = new Set([
   "a",
   "article",
   "button",
   "cf-input",
+  "details",
   "div",
   "form",
   "h2",
@@ -30,6 +47,7 @@ const nodes = new Set([
   "section",
   "select",
   "span",
+  "summary",
   "textarea",
 ]);
 
@@ -74,13 +92,13 @@ function read(value, scope, candidate) {
   }
 }
 
-function permittedLink(value, element) {
+function permittedLink(value, attributes) {
   if (typeof value !== "string") return false;
   if (value.startsWith("#")) return true;
   if (
-    !element.hasAttribute("data-external-link") ||
-    element.getAttribute("target") !== "_blank" ||
-    element.getAttribute("rel") !== "noopener noreferrer"
+    attributes["data-external-link"] !== "" ||
+    attributes.target !== "_blank" ||
+    attributes.rel !== "noopener noreferrer"
   ) return false;
   try {
     const url = new URL(value);
@@ -91,7 +109,14 @@ function permittedLink(value, element) {
   }
 }
 
-function bindProperties(attributes, element, scope, old, keepInput = false) {
+function bindProperties(
+  attributes,
+  element,
+  scope,
+  old,
+  keepInput = false,
+  all = attributes,
+) {
   for (const [name, value] of Object.entries(attributes)) {
     if (name === "value" && keepInput) continue;
     const next = read(value, scope);
@@ -100,7 +125,7 @@ function bindProperties(attributes, element, scope, old, keepInput = false) {
     else if (name === "value" && element.tagName === "TEXTAREA") {
       element.defaultValue = next ?? "";
     } else if (
-      name === "href" && !permittedLink(next, element)
+      name === "href" && !permittedLink(next, all)
     ) {
       throw new Error(
         "The template link does not have a permitted destination",
@@ -139,7 +164,7 @@ function compileElement(template) {
     if (!prototype) {
       prototype = document.createElement("template");
       const element = document.createElement(tag);
-      bindProperties(fixed, element, {}, new Map());
+      bindProperties(fixed, element, {}, new Map(), false, attrs);
       prototype.content.append(element);
       prototypes.set(document, prototype);
     }
@@ -158,8 +183,9 @@ function compileElement(template) {
     let pendingValue = "";
     let disposed = false;
     if (tag === "cf-input") {
-      // deno-lint-ignore cf-imports/no-inline-module-import -- Default screens do not load the optional text adapter.
-      import("../bindings/text-field.js").then(({ bindTextField }) => {
+      element.dataset.textInput = "loading";
+      textAdapter ??= loadTextAdapter();
+      textAdapter.then(async ({ bindTextField }) => {
         if (disposed) return;
         textPort = bindTextField(element, {
           write: (next) => host.setDraft(draftKey(), field, next),
@@ -170,7 +196,15 @@ function compileElement(template) {
           },
         });
         textPort.publish(pendingValue);
-      }).catch(() => element.setAttribute("aria-invalid", "true"));
+        await textPort.ready;
+        if (!disposed) delete element.dataset.textInput;
+      }).catch((error) => {
+        if (disposed) return;
+        element.dataset.textInput = "unavailable";
+        element.setAttribute("aria-disabled", "true");
+        console.error(inputUnavailable, error);
+        host.reportUnavailable?.(inputUnavailable);
+      });
     } else if (field) {
       element.addEventListener("compositionstart", () => {
         composing = true;
@@ -210,6 +244,15 @@ function compileElement(template) {
         if (tag === "form") {
           event.preventDefault();
           if (composing || element.dataset.composing) return;
+          const pendingInput = element.querySelector(
+            "cf-input[data-text-input]",
+          );
+          if (pendingInput) {
+            if (pendingInput.dataset.textInput === "unavailable") {
+              host.reportUnavailable?.(inputUnavailable);
+            }
+            return;
+          }
         }
         if (
           ((tag === "form" || host.permitsAction) && host.saving()) ||
@@ -254,6 +297,7 @@ function compileElement(template) {
         scope,
         properties,
         Boolean(host.permitsAction && composing),
+        attrs,
       );
       if (action && host.permitsAction) {
         const writable = host.permitsAction(action.local === true);

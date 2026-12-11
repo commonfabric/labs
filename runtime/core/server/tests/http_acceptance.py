@@ -115,7 +115,7 @@ def check_source(port):
             if not path.exists():
                 path = path.with_suffix(".ts")
             source = path.read_text()
-            assert code and html.unescape(code[1]) == source
+            assert code and html.unescape(code[1]) == source, name
             client.request("GET", "/plans/" + name + ".json")
             with client.getresponse() as response:
                 assert response.status == 200
@@ -267,18 +267,18 @@ def check_home_upgrade(binary):
         repository = Path(__file__).resolve().parents[4]
         sources = repository / "row-patterns/playable"
         previous = json.loads((sources / "history/home-v2.json").read_bytes())
-        chat_source = sources / "fabrichat.tsx"
-        chat_artifact = json.loads(subprocess.check_output([
-            "deno", "run", "--frozen", "--allow-read", "--allow-env",
-            repository / "base/pattern-compiler/src/cli.ts", "--artifact",
-            chat_source, chat_source.with_suffix(".lock.json"), "FabriChat",
-        ], text=True, cwd=repository))
+        packaged_catalog = Path(
+            subprocess.check_output([binary, "--catalog-path"], text=True).strip()
+        )
+        chat = next(
+            row for row in json.loads(packaged_catalog.read_bytes())
+            if row["id"] == "fabrichat"
+        )
         catalog = directory / "catalog.json"
         catalog.write_text(json.dumps([
             {"id": "home", "private": True, "predict": False,
              "file": str(sources / "home.tsx"), "artifact": previous},
-            {"id": "fabrichat", "private": False, "predict": False,
-             "file": str(chat_source), "artifact": chat_artifact},
+            chat,
         ]))
         with patch.dict(os.environ, {"CF_ROW_CATALOG": str(catalog)}):
             with running_server(binary, database) as port:
@@ -357,7 +357,48 @@ def check_home_upgrade(binary):
             assert chat["roomTitle"] == "Lunch" and chat["messages"] == messages
             other.view("fabrichat", instance=target, status=404)
 
-    print("Home cutover preserves scope, profile, selected room and old messages; renaming changes only the authorized room label")
+        v3 = durable()
+        profiles_upgrade = json.loads(subprocess.check_output(command, text=True, timeout=10))
+        assert profiles_upgrade["from"] == report["to"]
+        assert profiles_upgrade["rewrittenRows"] == 0
+        assert profiles_upgrade["addedEvents"] == [
+            "createProfile", "editNamedProfile", "selectProfile",
+        ]
+        assert durable()[:2] == v3[:2]
+        with running_server(binary, database, port):
+            original = owner.view("home")
+            assert original["profile"] == before["profile"]
+            assert original["selectedProfile"] is None and original["namedProfiles"] == []
+            profile = {"name": "Second profile", "bio": "Named profile bio"}
+            create_id = str(uuid.uuid4())
+            receipt = owner.event("home", "createProfile", profile, event_id=create_id)
+            named, = owner.view("home")["namedProfiles"]
+            profile_id = named["$key"]
+            assert profile_id.startswith("cfrow1:") and profile_id != create_id
+            arguments = {"profileId": profile_id}
+            edited = {"name": "Second profile edited", "bio": "New named profile bio"}
+            assert other.view("home")["namedProfiles"] == []
+            other.event("home", "selectProfile", arguments, status=422)
+            other.event("home", "editNamedProfile", {**arguments, **edited}, status=422)
+            owner.event("home", "selectProfile", arguments)
+            owner.event("home", "editNamedProfile", {**arguments, **edited})
+            assert owner.event("home", "createProfile", profile, event_id=create_id) == receipt
+
+        with running_server(binary, database, port):
+            current = owner.view("home")
+            assert current["profile"] == before["profile"]
+            assert current["selectedProfile"] == profile_id
+            assert current["namedProfiles"] == [{"$key": profile_id, **edited}]
+            assert current["activeRoom"] == target
+            assert owner.view("fabrichat", instance=target)["messages"] == messages
+            assert other.view("home")["namedProfiles"] == []
+            assert other.view("home")["selectedProfile"] is None
+            assert other.view("home")["profile"]["name"] == "Other profile"
+            owner.event("home", "selectProfile", {"profileId": ""})
+            assert owner.view("home")["selectedProfile"] == ""
+            assert owner.view("home")["profile"] == before["profile"]
+
+    print("Home cutovers preserve rooms, profiles, and receipts; a second profile stays distinct and actor scoped after restart")
 
 
 if __name__ == "__main__":

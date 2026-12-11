@@ -9,6 +9,8 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "runtime/navigation/**"
+      - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
@@ -28,6 +30,8 @@ on:
       - "deno.lock"
       - "runtime/core/**"
       - "runtime/row-client/**"
+      - "runtime/navigation/**"
+      - "base/addresses/**"
       - "tasks/check-row-patterns.ts"
       - "base/pattern-compiler/**"
       - "base/pattern-language/**"
@@ -114,8 +118,10 @@ jobs:
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_poll_remove.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/topics_snapshot.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
@@ -124,6 +130,7 @@ jobs:
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rules.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_rule_peers.py target/debug/commonfabric-row-server
           python3 -B server/tests/peer_reads.py target/debug/commonfabric-row-server
           python3 -B server/tests/many_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/legacy_store.py target/debug/commonfabric-row-server
@@ -139,6 +146,8 @@ jobs:
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser

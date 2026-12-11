@@ -7,6 +7,7 @@ mod crash_tests;
 mod effects;
 mod event_source;
 mod image;
+pub(crate) use image::Candidate as ImageCandidate;
 mod ingress;
 mod installed;
 mod peer_generation;
@@ -316,6 +317,21 @@ impl Store {
         window.update(&mut self.db, program)
     }
 
+    pub(crate) fn set_topic_card_limit(&mut self, actor: &Session, shown: i64) -> Result<bool> {
+        if !self
+            .programs
+            .get("topics")
+            .is_some_and(topics_activity::supported)
+        {
+            return Err(Failure::new(404, "Topics paging is unavailable"));
+        }
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let changed = topics_activity::set_card_limit(&tx, &actor.id, shown)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub(crate) fn search_topics(&mut self, query: &str, prefix: bool) -> Result<Value> {
         let program = self
             .programs
@@ -403,6 +419,14 @@ impl Store {
             )?;
             tx.commit()?;
         }
+        let accepts_null_revision = db.query_row(
+            "SELECT \"notnull\"=0 FROM pragma_table_info('spaces') WHERE name='revision'",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if accepts_null_revision {
+            db.execute("UPDATE spaces SET revision=0 WHERE revision IS NULL", [])?;
+        }
         session_role::install(&db)?;
         room_access::install(&db)?;
         upgrade::install(&db)?;
@@ -472,18 +496,80 @@ impl Store {
         actor: &Session,
         instance: Option<InstanceId>,
     ) -> Result<(Change, Turn)> {
+        self.read_scoped_with_image(name, actor, instance, None)
+    }
+
+    pub(crate) fn demand_view_image(
+        &self,
+        name: &str,
+        actor: &Session,
+        instance: Option<InstanceId>,
+    ) -> Result<Option<image::Demand>> {
+        let program = self
+            .programs
+            .get(name)
+            .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
+        if !program.layouts.is_empty() || program.windows.is_some() || instance.is_some() {
+            return Ok(None);
+        }
+        let scope = if program.private_space {
+            actor.id.as_str()
+        } else {
+            ""
+        };
+        let Some(demand) = image::Demand::current(&self.db, name, scope)? else {
+            return Ok(None);
+        };
+        if self.image.covers(&demand)
+            || self.shared_views.get(name).is_some_and(|(saved, _)| {
+                actor.role == Role::Writer
+                    && scope.is_empty()
+                    && program.compiled.all_rows_visible()
+                    && *saved == demand.revision()
+            })
+        {
+            return Ok(None);
+        }
+        Ok(Some(demand))
+    }
+
+    pub(crate) fn read_scoped_with_image(
+        &mut self,
+        name: &str,
+        actor: &Session,
+        instance: Option<InstanceId>,
+        candidate: Option<ImageCandidate>,
+    ) -> Result<(Change, Turn)> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
         let scope = room.as_ref().map(|(scope, _)| scope.as_str());
         let mut image = self.image.clone();
+        let mut prefetched = None;
+        if let Some(candidate) = candidate {
+            let scope = scope.unwrap_or_else(|| {
+                if self
+                    .programs
+                    .get(name)
+                    .is_some_and(|program| program.private_space)
+                {
+                    &actor.id
+                } else {
+                    ""
+                }
+            });
+            if let Some((root, snapshot)) = candidate.accept(&tx, name, scope)? {
+                image = root;
+                prefetched = Some(snapshot);
+            }
+        }
         let mut result = read_view(
             &tx,
             &self.programs,
             name,
             actor,
             scope,
-            Some((&mut self.shared_views, &mut image)),
+            Some((&mut self.shared_views, &mut image, prefetched)),
         )?;
         if let Some((_, title)) = room {
             result.1.reply["view"]["roomTitle"] = json!(title);
@@ -651,7 +737,7 @@ fn read_view(
     name: &str,
     actor: &Session,
     instance: Option<&str>,
-    cache: Option<(&mut SharedViews, &mut image::PartitionImage)>,
+    cache: Option<(&mut SharedViews, &mut image::PartitionImage, Option<Value>)>,
 ) -> Result<(Change, Turn)> {
     let program = programs
         .get(name)
@@ -660,19 +746,23 @@ fn read_view(
     let revision = open_space(tx, name, scope, program)?;
     let context = json!(actor);
     let predict = program.predict && actor.role == Role::Writer;
-    let (prepared, mut image) = cache.unzip();
+    let (prepared, image, prefetched) = match cache {
+        Some((prepared, image, prefetched)) => (Some(prepared), Some(image), prefetched),
+        None => (None, None, None),
+    };
     let shared = prepared.filter(|_| {
         actor.role == Role::Writer && scope.is_empty() && program.compiled.all_rows_visible()
     });
-    let mut view_inputs = || {
+    let view_inputs = || {
         if !program.layouts.is_empty() {
             return collection_layout::load(tx, name, scope, &program.layouts);
         }
         match &program.windows {
             Some(windows) => windows::load(tx, scope, windows),
-            None => match image.as_deref_mut() {
-                Some(image) => image.snapshot(tx, name, scope, revision),
-                None => snapshot(tx, name, scope),
+            None => match (prefetched, image) {
+                (Some(snapshot), _) => Ok(snapshot),
+                (None, Some(image)) => image.snapshot(tx, name, scope, revision),
+                (None, None) => snapshot(tx, name, scope),
             },
         }
     };
@@ -701,7 +791,9 @@ fn read_view(
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         if topics_activity::supported(program) {
-            view["topics"] = json!(topics_activity::board(tx)?);
+            let (topics, paging) = topics_activity::board(tx, &actor.id)?;
+            view["topics"] = json!(topics);
+            view["topicPaging"] = paging;
         }
         topics_search::reference_titles(tx, &mut view)?;
     }
@@ -1102,7 +1194,7 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
     );
     require_success(&result)?;
     tx.execute(
-        "INSERT INTO spaces(workload,scope,plan_hash) VALUES (?,?,?)",
+        "INSERT INTO spaces(workload,scope,plan_hash,revision) VALUES (?,?,?,0)",
         params![name, scope, program.digest],
     )?;
     apply(tx, name, scope, &result["patches"], None)?;
@@ -1165,13 +1257,9 @@ fn apply(
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V3, false),
-        (crate::HOME_PLAN, upgrade::HOME_V3, true),
-        (
-            crate::TOPICS_PLAN,
-            "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
-            false,
-        ),
-        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V4, false),
+        (crate::HOME_PLAN, upgrade::HOME_V4, true),
+        (crate::TOPICS_PLAN, topics_activity::TOPICS_V4, false),
+        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V5, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();
         let program = Program::load(plan, private, false).unwrap();

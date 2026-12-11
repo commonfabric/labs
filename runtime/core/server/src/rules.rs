@@ -1,4 +1,4 @@
-//! Source-durable, same-host delivery for explicit public fixture rules.
+//! Source-durable delivery for explicitly authorized public fixture rules.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -21,13 +21,19 @@ pub(crate) struct Rule {
     pub(crate) target_action: String,
     /// Target input names mapped to explicit public source argument names.
     pub(crate) fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) remote: Option<String>,
 }
 
 impl Rule {
     pub(crate) fn validate(&self, spaces: &[String]) -> bool {
-        self.source != self.target
-            && spaces.contains(&self.source)
-            && spaces.contains(&self.target)
+        spaces.contains(&self.source)
+            && match &self.remote {
+                Some(link) => {
+                    crate::directory::valid_name(link) && crate::directory::valid_name(&self.target)
+                }
+                None => self.source != self.target && spaces.contains(&self.target),
+            }
             && uuid::Uuid::parse_str(&self.source_actor).is_ok()
             && uuid::Uuid::parse_str(&self.target_actor).is_ok()
             && self.fields.len() <= 16
@@ -95,6 +101,16 @@ pub(crate) fn start(apps: &BTreeMap<String, App>, rules: &[Rule]) -> Result<()> 
             .get(&name)
             .ok_or_else(|| Failure::new(500, "Unknown rule source"))?
             .clone();
+        for rule in rules.values() {
+            if let Some(link) = &rule.remote
+                && !source
+                    .peers
+                    .as_ref()
+                    .is_some_and(|peers| peers.has_link(&name, link))
+            {
+                return Err(Failure::new(500, "Unknown remote rule link"));
+            }
+        }
         let targets = targets.clone();
         tokio::spawn(async move {
             let mut notice = source.db.observe_public_commits();
@@ -121,23 +137,41 @@ async fn drain(
     targets: &BTreeMap<String, App>,
     rules: &BTreeMap<String, Rule>,
 ) -> Result<()> {
-    while let Some(delivery) = source
+    while let Some(pending) = source
         .with_store(|store| store.pending_public_rule())
         .await?
     {
+        let delivery = pending.delivery;
         let result = if let Some(rule) = rules
             .get(&delivery.operation)
             .filter(|rule| rule.target == delivery.target && rule.target_actor == delivery.actor)
         {
-            let target = targets
-                .get(&rule.target)
-                .ok_or_else(|| Failure::new(500, "Unknown rule target"))?;
-            let event = rule.event(&delivery)?;
-            let turn = target
-                .sequencer
-                .submit_public_rule(event, delivery.clone())
-                .await?;
-            json!({"status":turn.status, "reply":turn.reply})
+            if let Some(link) = &rule.remote {
+                match pending.generation {
+                    Some((staged, current)) if staged == current => {
+                        source
+                            .peers
+                            .as_ref()
+                            .ok_or_else(|| Failure::new(503, "Remote rule peer unavailable"))?
+                            .deliver_public_rule(&source.space_name, link, staged, &delivery, rule)
+                            .await?
+                    }
+                    Some(_) => {
+                        json!({"status":409,"reply":{"ok":false,"error":{"code":"source_generation_changed"}}})
+                    }
+                    None => return Err(Failure::new(500, "Missing remote rule generation")),
+                }
+            } else {
+                let target = targets
+                    .get(&rule.target)
+                    .ok_or_else(|| Failure::new(500, "Unknown rule target"))?;
+                let event = rule.event(&delivery)?;
+                let turn = target
+                    .sequencer
+                    .submit_public_rule(event, delivery.clone())
+                    .await?;
+                json!({"status":turn.status, "reply":turn.reply})
+            }
         } else {
             json!({"status":403,"reply":{"ok":false,"error":{"code":"refused"}}})
         };

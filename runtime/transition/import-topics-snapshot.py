@@ -80,8 +80,11 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
             raise ValueError("Snapshot import requires a new board")
         (digest,) = db.execute("SELECT plan_hash FROM spaces WHERE workload='topics' AND scope=''").fetchone()
         baseline = "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
-        activity_plan = "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"
-        if digest not in (baseline, activity_plan):
+        activity_plans = {
+            "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
+            "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b",
+        }
+        if digest != baseline and digest not in activity_plans:
             raise ValueError("The startup catalog does not contain a supported public Topics layout")
         for n, topic in topics.items():
             key = f"[{n}]"
@@ -111,7 +114,7 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
                    (encode({"number": max(topics)}),))
         # The rows form the imported baseline. Native startup builds its Unicode FTS index from it.
         db.execute("DELETE FROM row_topic_fts_version")
-        if digest == activity_plan:
+        if digest in activity_plans:
             db.execute("DELETE FROM row_topic_activity_init")
     return {**totals, "nestedClassification": "topic" if inherit_topic_classification else "explicit", "maxNumericId": max(topics), "capturedAt": snapshot["capturedAt"],
             "sha256": hashlib.sha256(source_bytes).hexdigest()}

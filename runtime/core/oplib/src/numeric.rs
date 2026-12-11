@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 mod format;
 mod parse;
-pub use format::{to_decimal, to_fixed};
+pub use format::{to_decimal, to_fixed, to_radix};
 pub use parse::{number_from_text, parse_float, parse_int};
 
 use super::{Fault, Fuel, text::is_whitespace};
@@ -15,6 +15,65 @@ const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 pub fn number_from_number(number: f64, fuel: &mut Fuel) -> Result<f64, Fault> {
     fuel.charge(8)?;
     Ok(canonical(number))
+}
+
+/// Math operations with one pinned software approximation on both targets.
+#[derive(Clone, Copy)]
+pub enum Approximation {
+    Exp,
+    Log,
+    Log2,
+    Log10,
+}
+
+impl Approximation {
+    /// Applies the installed approximation to one binary64 operand.
+    pub fn apply(self, value: f64, fuel: &mut Fuel) -> Result<f64, Fault> {
+        fuel.charge(8)?;
+        let result = match self {
+            Self::Exp => libm::exp(value),
+            Self::Log => libm::log(value),
+            Self::Log2 => libm::log2(value),
+            Self::Log10 => libm::log10(value),
+        };
+        Ok(canonical(result))
+    }
+}
+
+/// Raises a binary64 base to an exponent with JavaScript's exceptional cases.
+pub fn power(base: f64, exponent: f64, fuel: &mut Fuel) -> Result<f64, Fault> {
+    fuel.charge(16)?;
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return Ok(NAN);
+    }
+    Ok(canonical(libm::pow(base, exponent)))
+}
+
+/// Computes a scaled Euclidean norm in the supplied argument order.
+pub fn hypot(values: &[f64], fuel: &mut Fuel) -> Result<f64, Fault> {
+    fuel.charge((values.len() as u64).saturating_mul(8).max(1))?;
+    let maximum = values
+        .iter()
+        .fold(0.0f64, |max, value| max.max(value.abs()));
+    if maximum.is_infinite() {
+        return Ok(f64::INFINITY);
+    }
+    if values.iter().any(|value| value.is_nan()) {
+        return Ok(NAN);
+    }
+    if maximum == 0.0 {
+        return Ok(0.0);
+    }
+    let mut sum = 0.0;
+    let mut correction = 0.0;
+    for value in values {
+        let ratio = value / maximum;
+        let square = ratio * ratio - correction;
+        let next = sum + square;
+        correction = (next - sum) - square;
+        sum = next;
+    }
+    Ok(maximum * libm::sqrt(sum))
 }
 
 /// Binary arithmetic with IEEE binary64 operands.

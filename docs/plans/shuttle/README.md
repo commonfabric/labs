@@ -53,7 +53,7 @@ change with every step, because they are the work. The fabric's cell
 reference grammar — `//<space>/<piece>[#member][@qualifier…][/path…]` and its
 space- and piece-relative forms, recorded in
 [`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md) and read
-by `runtime/runner/src/cell-reference.ts` — takes the levels a reference
+by `base/addresses/src/cell-reference.ts` — takes the levels a reference
 omits from a context, and shuttle makes that context a position you
 navigate: **a place is the context that fills in the omitted levels of a
 reference**, moved by `cd`, relative references, and handles instead of by
@@ -466,7 +466,7 @@ several) stay reachable later.
 
 | Component | Where | What it gives shuttle |
 | --- | --- | --- |
-| Cell reference grammar | [`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md); `runtime/runner/src/cell-reference.ts` — `parseCellReference`, `parseRelativeReference`, `parsePieceSegment`, `renderCellReference` — and `runtime/cli/lib/llm-friendly-ref.ts` at the CLI's intake | The address syntax; shuttle consumes it and must not fork it |
+| Cell reference grammar | [`cell-reference-grammar.md`](../../specs/cell-reference-grammar.md); `base/addresses/src/cell-reference.ts` — `parseCellReference`, `parseRelativeReference`, `parsePieceSegment`, `renderCellReference` — and `runtime/cli/lib/llm-friendly-ref.ts` at the CLI's intake | The address syntax; shuttle consumes it and must not fork it |
 | Target option surface | `targetOptions` in `runtime/cli/commands/piece.ts` | The enumeration of exactly what a place must supply |
 | Live-state listing and completion | `keysOf` in `runtime/cli/lib/cell-listing.ts` — exported, beside the `listCellKeys` that reads a cell through it, which path completion in `runtime/cli/lib/completion/providers.ts` uses | The `ls` primitive and tab completion; shuttle reads the cell over the connection it holds and names its rows through `keysOf`, and a failed read raises rather than listing empty. Shuttle's own tab completion reads that listing rather than a second read, and swallows the failure at its own call site, as the providers do at theirs |
 | Pager/TUI substrate | `runtime/cli/lib/view/` — `pager.ts` is the only module doing raw-mode full-screen TTY handling; `mod.ts` and `loadinput.ts` touch stdio for the one-shot path (capability probes, plain-output writes, piped input); `keys.ts`, `ansi.ts`, `render.ts`, `session.ts` hold state and decoding as pure logic | The full-screen half: raw mode, frames, key decoding, testable without a terminal; already follows references and edits buffers |

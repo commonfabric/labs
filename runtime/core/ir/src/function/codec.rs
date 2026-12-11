@@ -454,6 +454,46 @@ mod tests {
     }
 
     #[test]
+    fn string_replace_tags_and_operands_round_trip_canonical_bytes() {
+        for (all, tag) in [(false, 10), (true, 11)] {
+            let parameters = vec![Type::String; 3];
+            let program = Program {
+                functions: vec![Function {
+                    parameters: parameters.clone(),
+                    result: Type::String,
+                    body: Block {
+                        parameters,
+                        instructions: vec![Instruction {
+                            result: Type::String,
+                            operation: Operation::StringReplace {
+                                source: ValueId(2),
+                                needle: ValueId(0),
+                                replacement: ValueId(1),
+                                all,
+                            },
+                        }],
+                        exit: Exit::Return(ValueId(3)),
+                    },
+                }],
+            };
+            let expected = [
+                b'C', b'R', b'S', b'F', 1, 1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 3, tag, 2, 0, 1, 3, 3,
+            ];
+            assert_eq!(encode(&program).unwrap(), expected);
+            let decoded = decode(&expected).unwrap();
+            assert!(matches!(
+                decoded.functions[0].body.instructions[0].operation,
+                Operation::StringReplace {
+                    source: ValueId(2),
+                    needle: ValueId(0),
+                    replacement: ValueId(1),
+                    all: decoded_all,
+                } if all == decoded_all
+            ));
+        }
+    }
+
+    #[test]
     fn scalar_constants_match_canonical_bytes_and_preserve_unpaired_surrogates() {
         let surrogate = constant(Value::String(vec![0xd800]));
         let replacement = constant(Value::String(vec![0xfffd]));

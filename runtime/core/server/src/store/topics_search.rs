@@ -22,8 +22,7 @@ pub(super) fn supported(program: &Program) -> bool {
         && table["fields"]["body"] == "string"
         && matches!(
             program.digest.as_str(),
-            "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
-                | topics_activity::PLAN_DIGEST
+            topics_activity::TOPICS_V2 | topics_activity::TOPICS_V3 | topics_activity::TOPICS_V4
         )
 }
 
@@ -247,7 +246,7 @@ pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> R
         topic["archive"] = serde_json::from_str(&archived)?;
     }
     if topics_activity::supported(program) {
-        topic["discussion"] = topics_activity::discussion(connection, key)?;
+        topic["discussion"] = topics_activity::discussion(connection, program, key)?;
     }
     Ok(json!({"ok":true,"topic":topic}))
 }

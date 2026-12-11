@@ -5,6 +5,7 @@
     "./base/felt",
     "./base/github-webhooks",
     "./base/test-support",
+    "./base/addresses",
     "./base/async",
     "./base/bytes",
     "./base/collections",

@@ -122,10 +122,7 @@ export function topicModel(
     : undefined;
   const waitingForDetail = topicDetail?.key === selectedTopic &&
     Boolean(topicDetail?.loading || topicDetail?.error);
-  const current = matchingDetail ??
-    displayed.find(({ $key }) => $key === selectedTopic) ??
-    all.find(({ $key }) => $key === selectedTopic) ??
-    (!waitingForDetail && !selectedTopic ? displayed[0] : undefined);
+  const current = matchingDetail;
   const searchNotice = search?.error ??
     (search?.loading
       ? "Searching…"
@@ -135,8 +132,11 @@ export function topicModel(
   const item = ({ $key: key, number, title }) => ({
     key,
     label: `#${number} ${title}`,
+    routeNumber: String(number),
   });
   const model = {
+    detailScreen: selectedTopic !== undefined,
+    searchQuery: search?.query ?? "",
     file: formModel("file", saving),
     searchForm: formModel("topic-search", saving || Boolean(search?.loading)),
     searching: Boolean(search),
@@ -212,12 +212,22 @@ export function topicModel(
           $key: "archive:" + comment.id,
           commentBody: comment.body,
           commentAuthor: comment.authorName || "",
+          canManage: false,
+          commentId: "",
+          commentTopicId: key,
           commentTime: dateLabel(comment.createdAt),
         })),
         ...(current.discussion?.comments ?? []).map((comment) => ({
           $key: "local:" + comment.id,
           commentBody: comment.body,
           commentAuthor: comment.issuer === actor ? "You" : "Local member",
+          commentId: comment.id,
+          commentTopicId: key,
+          canManage: canWrite && comment.issuer === actor &&
+            current.discussion.canManageComments,
+          editLabel: comment.editedAt
+            ? "Edited " + dateLabel(comment.editedAt)
+            : "",
           commentTime: dateLabel(comment.createdAt),
         })),
       ],
@@ -289,11 +299,15 @@ export const authoredModels = {
       canReference: row.canReference,
     }));
     return {
+      detailScreen: model.detailScreen,
+      searchQuery: model.searchQuery,
       searching: model.searching,
       searchNotice: model.searchNotice,
       topicNotice: model.topicNotice,
       emptyNotice: model.emptyNotice,
       hasTopics: model.hasTopics,
+      moreCards: !model.searching && view.topicPaging?.more === true,
+      fewerCards: !model.searching && view.topicPaging?.fewer === true,
       rows: model.rows.map(projected),
       detail,
     };

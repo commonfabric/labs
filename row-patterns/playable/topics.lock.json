@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/topics",
-  "revision": 3,
+  "revision": 5,
   "relations": [
     {
       "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
@@ -106,6 +106,56 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "id": "902cfaa49f61fcddb8a43650e94c4aa70cb0b863fdf74dab6ea2ca9338c38345",
+      "name": "commentChanges",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "b9a67b8bcc0683a138c7b01f977eef463609b393e3c1f0501392c5a276b05f75",
+          "name": "body",
+          "storage": "body",
+          "type": "string"
+        },
+        {
+          "id": "25a43e3e34b5c9682c9e8c885e9d5a462ce09e002e08f4c9b3b56b71459fc46f",
+          "name": "changedAt",
+          "storage": "changedAt",
+          "type": "integer"
+        },
+        {
+          "id": "7e6b8acd7222870f56b6afbff1dacee13393b9c524158bf63008c8c4341c4ab8",
+          "name": "commentId",
+          "storage": "commentId",
+          "type": "string"
+        },
+        {
+          "id": "f958762e6b4d0219177b09cb7be6f9303e649f0c26a1459b4c9954ac17776514",
+          "name": "editedAt",
+          "storage": "editedAt",
+          "type": "integer"
+        },
+        {
+          "id": "56166bf34f2e738dd3867c6114adab7400e40048ca3bc8a89139057b556c848e",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "4ac6e009c533202d7d56d672efa6d0c37d7aeaf6321f0925e0d7ef8a26ecbbc2",
+          "name": "retracted",
+          "storage": "retracted",
+          "type": "boolean"
+        },
+        {
+          "id": "a5b72ec8ba9101d8f038a4cf117c8ec9550ea12c3571d1363056839ec3c6af7a",
+          "name": "topicId",
+          "storage": "topicId",
+          "type": "string"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -174,6 +224,36 @@
         "write",
         "addComment",
         "comments"
+      ]
+    },
+    {
+      "id": "87be78856398ed952ce65edf22561bc559c572829910eedd9e8e52b13897ea51",
+      "path": [
+        "verb",
+        "editComment"
+      ]
+    },
+    {
+      "id": "efae3752fde248f0c96e7f3af2aac45cf24a4ad192b2c9ebb7f0c79bacc14848",
+      "path": [
+        "verb",
+        "retractComment"
+      ]
+    },
+    {
+      "id": "0a5b6c9315f114d4e3cb6f6c7b990f4d94ca54102264273ca6d115312e9ed21e",
+      "path": [
+        "write",
+        "editComment",
+        "commentChanges"
+      ]
+    },
+    {
+      "id": "9d90dce08a4ac340a7ce74430be04e91c586f76578359ccf95fd21c77f2dc933",
+      "path": [
+        "write",
+        "retractComment",
+        "commentChanges"
       ]
     }
   ]

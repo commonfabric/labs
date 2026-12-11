@@ -8,7 +8,7 @@ admits a new requirement. It records the requirements the grammar answers to,
 the decisions taken against them, the alternatives a reader would ask about, and
 the decisions elsewhere in this tree that each confirms or replaces.
 
-`runtime/runner/src/cell-reference.ts` owns the shared reader and renderer.
+`base/addresses/src/cell-reference.ts` owns the shared reader and renderer.
 [Migration](#migration) describes their adoption across callers.
 [#6775](https://github.com/commonfabric/labs/issues/6775) is the question this
 document answers.
@@ -141,7 +141,7 @@ though each is held to it in a stated way:
 
 | Grammar                                                             | Where defined                                                                           | Relation to this document                                                                                                                                                                                                            |
 | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Shell page URL, `https://<host>/<space>/<piece>/<path>`             | `runtime/shell` routes; `parseFabricUrl` in `runtime/runner/src/fabric-url.ts` reads it | Mutually translatable with a reference, segment for segment ([R11](#r11--translatable-with-its-siblings))                                                                                                                            |
+| Shell page URL, `https://<host>/<space>/<piece>/<path>`             | `runtime/shell` routes; `parseFabricUrl` in `base/addresses/src/fabric-url.ts` reads it | Mutually translatable with a reference, segment for segment ([R11](#r11--translatable-with-its-siblings))                                                                                                                            |
 | Pattern import specifier, `cf:[/<space>/]<ref>[/<subpath>][@<pin>]` | [Pattern imports](pattern-imports/README.md#specifier-syntax)                           | Shares the reserved characters and the trailing-qualifier position; its pin is a qualifier this grammar registers ([D2](#d2--is-the-qualifier-introducer-and-nothing-else))                                                          |
 | Projection grammar, `--select 'topic@,topic.title'`                 | `runtime/cli/README.md`, "Shell completion"                                             | Its own grammar by its own statement: a list splits on `,`, a path on `.`, and a trailing `@` asks for "a position's address", in its own words. It borrows `@` and `,`; the [inventory](#character-inventory) records the borrowing |
 
@@ -283,7 +283,7 @@ A reference, a shell page URL, and a `cf:` import specifier that name the same
 cell translate into one another segment for segment, with no reordering and no
 character that one has and another must escape.
 
-Source: `parseFabricUrl` in `runtime/runner/src/fabric-url.ts` reads both the
+Source: `parseFabricUrl` in `base/addresses/src/fabric-url.ts` reads both the
 page URL and the reference today, and is where a translation that stopped
 holding would first fail.
 
@@ -835,7 +835,7 @@ and then they are the canonical reading.
 | reader, same context | `//S/X@user/items`  | piece written → space from context, path from root, scope from context |
 | reader, no context   | `//S/X@space/items` | a different cell — the requester's difference, not the writer's        |
 
-**Library.** One module, `runtime/runner/src/cell-reference.ts`, owns both
+**Library.** One module, `base/addresses/src/cell-reference.ts`, owns both
 halves and the context between them:
 
 ```text

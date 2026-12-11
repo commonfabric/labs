@@ -12,7 +12,12 @@ import {
 
 export type Scalar = string | number | boolean | null;
 export type Expr = Scalar | Expr[] | { [field: string]: Expr };
-type RowQuery = { $: "rows"; table: string; where?: Record<string, Expr> };
+type RowQuery = {
+  $: "rows";
+  table: string;
+  where?: Record<string, Expr>;
+  requireKey?: { table: string; field: string };
+};
 type ScalarField = "string" | "boolean" | "integer";
 type Fields = Record<string, ScalarField>;
 export type Table = {
@@ -787,7 +792,26 @@ export class Lowering {
         ts.SyntaxKind.AmpersandAmpersandToken,
       );
       const fields = new Map<string, Expr>();
+      let requireKey: RowQuery["requireKey"];
       for (const term of terms) {
+        if (ts.isCallExpression(term)) {
+          const target = this.#relationMethod(term, bindings);
+          const read = term.arguments[0];
+          if (
+            requireKey || target?.method !== "hasKey" ||
+            term.arguments.length !== 1 ||
+            !ts.isPropertyAccessExpression(read) ||
+            this.#symbol(read.expression) !== this.#symbol(parameter) ||
+            this.#tables[table.name].fields[read.name.text] !== "string"
+          ) {
+            return refuse(
+              term,
+              "Filter by one relation's key using a declared string field",
+            );
+          }
+          requireKey = { table: target.table, field: read.name.text };
+          continue;
+        }
         if (
           !ts.isBinaryExpression(term) ||
           term.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
@@ -817,6 +841,7 @@ export class Lowering {
         $: "rows",
         table: table.name,
         where: Object.fromEntries(fields),
+        ...(requireKey ? { requireKey } : {}),
       };
     }
     return undefined;

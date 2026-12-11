@@ -73,15 +73,19 @@ The authored Checklist form uses the registered Common Fabric `cf-input` through
 a local text draft handle. The event goes through the normal authorized verb
 request. An accepted event resets the same mounted input, including when the
 committed default is already empty. The form defers submission during IME
-composition. This binding covers a named text argument on an exported form verb.
-Display bindings to durable cells, private labels, and other registered
+composition. An ordinary draft update preserves pending edits and the active
+composition. A form reset cancels pending writes and applies the reset when
+composition ends. This binding covers a named text argument on an exported form
+verb. Display bindings to durable cells, private labels, and other registered
 components require additional contracts.
 
 The original component and its Lit dependencies arrive in a separate lazy
 bundle. The server build checks that its source graph excludes the full runner,
 HTML renderer, and runtime client. The installed-pattern browser test visits the
 four default demo screens before asserting that opening Checklist fetches the
-optional component.
+optional component. If either lazy module fails to load, the form blocks
+submission and asks the user to reopen the view. A later mount retries the load.
+Field validation continues to report errors in entered values.
 
 ## Row-owned child
 
@@ -118,6 +122,10 @@ path. The source viewer displays the exact parent and imported child texts from
 the installed compiler artifact.
 
 ## Templates and Topics search
+
+Topics shows the latest 50 cards by activity. **Show more…** adds 50 cards to
+your window and **Show fewer** resets it. The server remembers the preference
+for your session actor across tabs and reloads. Search uses its own result list.
 
 All four workloads declare their screens in the same TSX sources that define
 their durable behavior. The server returns the verified template descriptor in
@@ -187,18 +195,18 @@ Back reopens the topic through the ordinary authorized detail read.
 ## Components in the original screens
 
 M8.3 calls for bindings to the registered elements. A local inventory starts at
-the original Lunch Poll main, FabriChat room, Home and Topics main modules. It
-counts static JSX tags in each entry and its same-directory imports. Components
-behind cross-directory children such as the Home profile picker and FabriFile,
-dynamically selected views and the surrounding shell need their own inventories.
-Counts refer to tag names, not rendered instances.
+the original Lunch Poll main, FabriChat room and manager, Home and Topics main
+modules. It counts static JSX tags in each entry and its same-directory imports.
+Components behind cross-directory children such as the Home profile picker and
+FabriFile, dynamically selected views and the surrounding shell need their own
+inventories. Counts refer to tag names, not rendered instances.
 
-| Original screen | Distinct tags | Registered JSX tags in this slice                                                                                                                                                                                                                                                                                                  |
-| --------------- | ------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Lunch Poll      |             7 | `cf-button`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-theme`, `cf-vscroll`                                                                                                                                                                                                                                     |
-| FabriChat room  |            21 | `cf-alert`, `cf-blob-link`, `cf-button`, `cf-cell-link`, `cf-cfc-authorship`, `cf-checkbox`, `cf-copy-button`, `cf-empty-state`, `cf-file-input`, `cf-heading`, `cf-hover-card`, `cf-hover-reveal`, `cf-hstack`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-submit-input`, `cf-text`, `cf-textarea`, `cf-vstack` |
-| Home            |            12 | `cf-alert`, `cf-button`, `cf-hstack`, `cf-input`, `cf-screen`, `cf-space-create`, `cf-space-link`, `cf-tab`, `cf-tab-list`, `cf-tab-panel`, `cf-tabs`, `cf-vstack`                                                                                                                                                                 |
-| Topics          |            20 | `cf-alert`, `cf-avatar`, `cf-badge`, `cf-button`, `cf-card`, `cf-cell-link`, `cf-code-editor`, `cf-empty-state`, `cf-field`, `cf-heading`, `cf-hstack`, `cf-input`, `cf-markdown`, `cf-profile-badge`, `cf-screen`, `cf-select`, `cf-submit-input`, `cf-text`, `cf-theme`, `cf-vstack`                                             |
+| Original screen            | Distinct tags | Registered JSX tags in this slice                                                                                                                                                                                                                                                                                                  |
+| -------------------------- | ------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lunch Poll                 |             7 | `cf-button`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-theme`, `cf-vscroll`                                                                                                                                                                                                                                     |
+| FabriChat room and manager |            21 | `cf-alert`, `cf-blob-link`, `cf-button`, `cf-cell-link`, `cf-cfc-authorship`, `cf-checkbox`, `cf-copy-button`, `cf-empty-state`, `cf-file-input`, `cf-heading`, `cf-hover-card`, `cf-hover-reveal`, `cf-hstack`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-submit-input`, `cf-text`, `cf-textarea`, `cf-vstack` |
+| Home                       |            12 | `cf-alert`, `cf-button`, `cf-hstack`, `cf-input`, `cf-screen`, `cf-space-create`, `cf-space-link`, `cf-tab`, `cf-tab-list`, `cf-tab-panel`, `cf-tabs`, `cf-vstack`                                                                                                                                                                 |
+| Topics                     |            20 | `cf-alert`, `cf-avatar`, `cf-badge`, `cf-button`, `cf-card`, `cf-cell-link`, `cf-code-editor`, `cf-empty-state`, `cf-field`, `cf-heading`, `cf-hstack`, `cf-input`, `cf-markdown`, `cf-profile-badge`, `cf-screen`, `cf-select`, `cf-submit-input`, `cf-text`, `cf-theme`, `cf-vstack`                                             |
 
 All four originals use cf-button, cf-input and cf-screen. The compiled Checklist
 binds cf-input on demand. Its host handle supports draft writes, reset, IME
@@ -208,3 +216,17 @@ Matching the original card layout can proceed independently of components that
 need host services, such as profile badges, cell links, space creation and
 authorship displays. Their binding needs the corresponding host identity,
 navigation or authorization contract.
+
+### Opening a screen by its address
+
+Open `/default/top/2884` to read topic 2884 from the single-space server. On a
+directory server, the first segment is the configured space name. A topic link
+opens a standalone discussion. Back to board opens the board, and browser Back
+and Forward revisit the previous screens. Existing hash links continue to open.
+
+Installed patterns open at `/<space>/<workload-slug>`. Home generates a
+FabriChat member link for a personal or shared room. The server resolves the
+room against the current session on each read. A copied link keeps the same
+address when a room is renamed. A visitor needs membership to read a shared room
+and the owner's local identity to read a personal room. The directory name
+`spaces` retains its existing `/spaces/spaces/` entry point.

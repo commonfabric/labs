@@ -201,12 +201,16 @@ export async function checkHome(session: WorkloadSession) {
       title: "Engineering",
     }],
     activeRoom: second,
+    namedProfiles: [],
+    selectedProfile: null,
   });
   assertEquals(await session.read("bea"), {
     profile: { name: "Bea", bio: "Welcome" },
     rooms: initial.rooms,
     privateRooms: [],
     activeRoom: null,
+    namedProfiles: [],
+    selectedProfile: null,
   });
   assertEquals((await session.read("reader")).profile, null);
   assertEquals((await session.read("reader")).privateRooms, []);

@@ -64,6 +64,7 @@ type Request = {
   actor: { id: string; role: "owner" | "writer" };
   id?: string;
   event?: string;
+  time?: number;
   args?: Event;
 };
 
@@ -202,13 +203,13 @@ async function plain(fixture: Fixture) {
     );
 
   return {
-    event(actor: string, verb: string, args: Event, id: string) {
+    event(actor: string, verb: string, args: Event, id: string, time: number) {
       const stage = structuredClone(committed);
       const bound = pattern(state(stage, actor), { viewer: actor })[verb];
       assert(typeof bound === "function");
       requestId = id;
       try {
-        bound(args, { issuer: actor });
+        bound(args, { issuer: actor, time });
         committed = stage;
         return true;
       } catch (error) {
@@ -248,6 +249,10 @@ async function check(fixture: Fixture) {
   const compiled = compilePattern(fromFileUrl(fixture.source), lock);
   assert(compiled.ok, JSON.stringify(compiled));
   const plan = compiled.plan;
+  assertEquals(
+    Object.keys(fixture.tables).sort(),
+    Object.keys(plan.tables).sort(),
+  );
   const reference = await plain(fixture);
   const snapshot: Snapshot = {};
 
@@ -299,12 +304,14 @@ async function check(fixture: Fixture) {
     const [index, [actor, verb, args, givenId]] of fixture.events.entries()
   ) {
     const id = givenId ?? `request-${index}`;
-    const expected = reference.event(actor, verb, args, id);
+    const time = Date.UTC(2026, 11, 10) + index;
+    const expected = reference.event(actor, verb, args, id, time);
     const reply = await native({
       op: "event",
       actor: { id: actor, role: "writer" },
       id,
       event: verb,
+      time,
       args,
     });
     assertEquals(
@@ -349,6 +356,7 @@ const playback = (name: string) => {
   );
 };
 const firstMessage = JSON.stringify(["ada", "open"]);
+const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
@@ -382,6 +390,8 @@ const fixtures: Fixture[] = [
     tables: {
       rooms: "public",
       profiles: "self",
+      namedProfiles: "own-statement",
+      selectedProfiles: "self",
       activations: "self",
       privateRooms: "own-statement",
     },
@@ -400,6 +410,8 @@ const fixtures: Fixture[] = [
       numbers: "public",
       topics: "public-statement",
       references: "public-statement",
+      comments: "public-statement",
+      commentChanges: "public-statement",
     },
     events: [
       ["ada", "file", { title: "  ", body: "" }],
@@ -409,11 +421,28 @@ const fixtures: Fixture[] = [
       ["ada", "addReference", { sourceId: "[1]", targetId: "[3]" }],
       ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
       ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+      ["ada", "addComment", { topicId: "[1]", body: "Lunch?" }, "comment"],
+      ["bea", "editComment", {
+        topicId: "[1]",
+        commentId: firstComment,
+        body: "Peer",
+      }],
+      ["ada", "editComment", {
+        topicId: "[1]",
+        commentId: firstComment,
+        body: "Later",
+      }],
+      ["ada", "retractComment", { topicId: "[1]", commentId: firstComment }],
     ],
   },
   {
     source: playback("lunch_poll"),
-    tables: { options: "public", roster: "public", votes: "public-statement" },
+    tables: {
+      options: "public",
+      roster: "public",
+      hosts: "public",
+      votes: "public-statement",
+    },
     events: [
       ["ada", "cast", { optionId: "noodles", color: "red" }],
       ["ada", "join", { name: " Ada " }],
@@ -423,6 +452,9 @@ const fixtures: Fixture[] = [
       ["ada", "cast", { optionId: "noodles", color: "green" }],
       ["ada", "cast", { optionId: "salad", color: "green" }],
       ["ada", "cast", { optionId: "noodles", color: "green" }],
+      ["bea", "removeOption", { optionId: "noodles" }],
+      ["ada", "removeOption", { optionId: "noodles" }],
+      ["bea", "cast", { optionId: "noodles", color: "green" }],
     ],
   },
 ];

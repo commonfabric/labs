@@ -135,6 +135,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   let mounted;
   const host = {
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
+    reportUnavailable: fail,
     saving: () => state.saving,
     // Authored forms keep native input values until their action is accepted.
     getDraft: (key, field) => drafts.get(key)?.get(field),

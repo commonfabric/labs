@@ -32,11 +32,36 @@ describe("compilePattern", () => {
     const queue = compilePattern(fixture("personal-queue"));
     assert(owned.ok, JSON.stringify(owned));
     assert(queue.ok, JSON.stringify(queue));
+    assertEquals(owned.sourceModules, {
+      "owned-item.child.tsx": Deno.readTextFileSync(
+        fixture("owned-item.child"),
+      ),
+    });
+    assertEquals(queue.sourceModules, owned.sourceModules);
     assertEquals(owned.plan.events.setDone, queue.plan.events.finishItem);
     assertEquals(owned.plan.view.items, queue.plan.view.items);
     assert(JSON.stringify(owned.template).includes('"verb":"setDone"'));
     assert(JSON.stringify(queue.template).includes('"verb":"finishItem"'));
     assert(!Object.hasOwn(queue.plan.events, "setDone"));
+  });
+
+  it("requires the imported child source to reside beside the parent", async () => {
+    const samples = new URL("../../../row-patterns/samples/", import.meta.url);
+    const directory = await Deno.makeTempDir();
+    try {
+      const parent = directory + "/parent";
+      await Deno.mkdir(parent);
+      const path = parent + "/owned-items.tsx";
+      const child = "owned-item.child.tsx";
+      await Deno.copyFile(new URL("owned-items.tsx", samples), path);
+      await Deno.copyFile(new URL(child, samples), directory + "/" + child);
+      await Deno.symlink("../" + child, parent + "/" + child);
+      const result = compilePattern(path);
+      assert(!result.ok);
+      assert(result.diagnostics.some(({ message }) => message.includes(child)));
+    } finally {
+      await Deno.remove(directory, { recursive: true });
+    }
   });
 
   it("refuses an imported child left out of the template", async () => {

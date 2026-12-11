@@ -6,16 +6,41 @@ use serde_json::{Value, json};
 
 use super::Program;
 
-pub(super) const PLAN_DIGEST: &str =
+pub(super) const TOPICS_V2: &str =
+    "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db";
+pub(super) const TOPICS_V3: &str =
     "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645";
 
+pub(super) const TOPICS_V4: &str =
+    "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b";
+
 pub(super) fn supported(program: &Program) -> bool {
-    program.digest == PLAN_DIGEST && super::topics_search::supported(program)
+    matches!(program.digest.as_str(), TOPICS_V3 | TOPICS_V4)
+        && super::topics_search::supported(program)
+}
+
+fn archive_time(alias: &str) -> String {
+    let millis = |key| {
+        format!(
+        "CASE json_type({alias}.summary,'$.{key}')
+         WHEN 'integer' THEN json_extract({alias}.summary,'$.{key}')
+         WHEN 'text' THEN CAST(round(unixepoch(json_extract({alias}.summary,'$.{key}'),'subsec')*1000) AS INTEGER)
+         END"
+    )
+    };
+    format!(
+        "coalesce(nullif({},0),{},0)",
+        millis("lastActivityAt"),
+        millis("createdAt")
+    )
 }
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS row_topic_activity_init(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+        "CREATE TABLE IF NOT EXISTS row_topic_page (
+           actor TEXT PRIMARY KEY, shown INTEGER NOT NULL CHECK(shown>50 AND shown%50=0)
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS row_topic_activity_init(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
          CREATE TABLE IF NOT EXISTS row_topic_activity(
            row_key TEXT PRIMARY KEY, number INTEGER NOT NULL,
            filed_at INTEGER NOT NULL DEFAULT 0, comment_at INTEGER NOT NULL DEFAULT 0,
@@ -27,21 +52,38 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
            topic_key TEXT NOT NULL, posted_at INTEGER NOT NULL, comment_key TEXT NOT NULL,
            PRIMARY KEY(topic_key,posted_at,comment_key)
          ) STRICT, WITHOUT ROWID;
-         CREATE TRIGGER IF NOT EXISTS row_topic_archive_insert AFTER INSERT ON public_topic_archive
+         CREATE TABLE IF NOT EXISTS row_topic_comment_changes(
+           comment_key TEXT PRIMARY KEY, change_key TEXT NOT NULL, retracted INTEGER NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         ",
+    )?;
+    let revision_column = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('row_topic_activity') WHERE name='comment_revision')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if !revision_column {
+        // Existing v3 stores retain filing history. Refresh only the archive
+        // component of their ordering and replace both v3 archive triggers.
+        tx.execute_batch(&format!(
+            "ALTER TABLE row_topic_activity ADD COLUMN comment_revision INTEGER NOT NULL DEFAULT 0;
+             DROP TRIGGER IF EXISTS row_topic_archive_insert;
+             DROP TRIGGER IF EXISTS row_topic_archive_update;
+             UPDATE row_topic_activity SET archive_at={archive_time}
+             FROM public_topic_archive AS a WHERE row_topic_activity.row_key=a.row_key;",
+            archive_time = archive_time("a"),
+        ))?;
+    }
+    tx.execute_batch(&format!(
+        "CREATE TRIGGER IF NOT EXISTS row_topic_archive_insert AFTER INSERT ON public_topic_archive
          BEGIN
-           UPDATE row_topic_activity SET archive_at=CASE json_type(NEW.summary,'$.lastActivityAt')
-             WHEN 'integer' THEN json_extract(NEW.summary,'$.lastActivityAt')
-             WHEN 'text' THEN coalesce(CAST(round(unixepoch(json_extract(NEW.summary,'$.lastActivityAt'),'subsec')*1000) AS INTEGER),0)
-             ELSE 0 END WHERE row_key=NEW.row_key;
+           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
          END;
          CREATE TRIGGER IF NOT EXISTS row_topic_archive_update AFTER UPDATE OF summary ON public_topic_archive
          BEGIN
-           UPDATE row_topic_activity SET archive_at=CASE json_type(NEW.summary,'$.lastActivityAt')
-             WHEN 'integer' THEN json_extract(NEW.summary,'$.lastActivityAt')
-             WHEN 'text' THEN coalesce(CAST(round(unixepoch(json_extract(NEW.summary,'$.lastActivityAt'),'subsec')*1000) AS INTEGER),0)
-             ELSE 0 END WHERE row_key=NEW.row_key;
+           UPDATE row_topic_activity SET archive_at={archive_time} WHERE row_key=NEW.row_key;
          END;",
-    )?;
+        archive_time = archive_time("NEW"),
+    ))?;
     if tx
         .query_row("SELECT 1 FROM row_topic_activity_init", [], |_| Ok(()))
         .optional()?
@@ -49,24 +91,34 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     {
         return Ok(());
     }
-    tx.execute_batch(
+    tx.execute_batch(&format!(
         "INSERT INTO row_topic_activity(row_key,number,archive_at)
-           SELECT r.row_key,json_extract(r.body,'$.number'),
-             CASE json_type(a.summary,'$.lastActivityAt')
-               WHEN 'integer' THEN json_extract(a.summary,'$.lastActivityAt')
-               WHEN 'text' THEN coalesce(CAST(round(unixepoch(json_extract(a.summary,'$.lastActivityAt'),'subsec')*1000) AS INTEGER),0)
-               ELSE 0 END
+           SELECT r.row_key,json_extract(r.body,'$.number'),{archive_time}
            FROM rows AS r LEFT JOIN public_topic_archive AS a ON a.row_key=r.row_key
            WHERE r.workload='topics' AND r.scope='' AND r.relation='topics';
          INSERT INTO row_topic_comment_order
            SELECT json_extract(body,'$.topicId'),json_extract(body,'$.postedAt'),row_key
            FROM rows WHERE workload='topics' AND scope='' AND relation='comments';
-         UPDATE row_topic_activity SET
-           comment_at=coalesce((SELECT max(posted_at) FROM row_topic_comment_order
-             WHERE topic_key=row_topic_activity.row_key),0),
-           comment_count=(SELECT count(*) FROM row_topic_comment_order WHERE topic_key=row_topic_activity.row_key);
+         INSERT INTO row_topic_comment_changes
+           SELECT json_extract(body,'$.commentId'),row_key,json_extract(body,'$.retracted')
+           FROM rows WHERE workload='topics' AND scope='' AND relation='commentChanges';
+         WITH changed AS (
+           SELECT json_extract(body,'$.topicId') AS topic_key,max(json_extract(body,'$.changedAt')) AS stamp
+           FROM rows WHERE workload='topics' AND scope='' AND relation='commentChanges'
+           GROUP BY topic_key
+         ), comments AS (
+           SELECT ordered.topic_key,max(ordered.posted_at) AS stamp,
+             sum(coalesce(edits.retracted,0)=0) AS visible
+           FROM row_topic_comment_order AS ordered
+           LEFT JOIN row_topic_comment_changes AS edits ON ordered.comment_key=edits.comment_key
+           GROUP BY ordered.topic_key
+         )
+         UPDATE row_topic_activity AS activity SET
+           comment_at=max(comments.stamp,coalesce(changed.stamp,0)), comment_count=comments.visible
+         FROM comments LEFT JOIN changed USING(topic_key) WHERE activity.row_key=comments.topic_key;
          INSERT INTO row_topic_activity_init VALUES (1);",
-    )?;
+        archive_time = archive_time("a"),
+    ))?;
     Ok(())
 }
 
@@ -95,9 +147,38 @@ pub(super) fn apply(tx: &Transaction<'_>, patches: &Value, time: Option<i64>) ->
                     params![topic, posted, key],
                 )?;
                 if tx.execute(
-                    "UPDATE row_topic_activity SET comment_count=comment_count+1,
+                    "UPDATE row_topic_activity SET comment_count=comment_count+1, comment_revision=comment_revision+1,
                         comment_at=max(comment_at,?2) WHERE row_key=?1",
                     params![topic, posted],
+                )? != 1
+                {
+                    return Err(malformed());
+                }
+            }
+            Some("commentChanges") => {
+                let topic = body["topicId"].as_str().ok_or_else(malformed)?;
+                let comment = body["commentId"].as_str().ok_or_else(malformed)?;
+                let changed = body["changedAt"].as_i64().ok_or_else(malformed)?;
+                let retracted = body["retracted"].as_bool().ok_or_else(malformed)?;
+                if time != Some(changed) {
+                    return Err(malformed());
+                }
+                if tx.execute(
+                    "INSERT INTO row_topic_comment_changes(comment_key,change_key,retracted)
+                     SELECT comment_key,?3,?4 FROM row_topic_comment_order
+                     WHERE topic_key=?1 AND comment_key=?2
+                     ON CONFLICT(comment_key) DO UPDATE SET retracted=excluded.retracted
+                     WHERE change_key=excluded.change_key AND retracted=0",
+                    params![topic, comment, key, retracted],
+                )? != 1
+                {
+                    return Err(malformed());
+                }
+                if tx.execute(
+                    "UPDATE row_topic_activity SET comment_count=comment_count-?3,
+                      comment_at=max(comment_at,?2), comment_revision=comment_revision+1
+                     WHERE row_key=?1",
+                    params![topic, changed, retracted],
                 )? != 1
                 {
                     return Err(malformed());
@@ -113,7 +194,8 @@ fn activity(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Value> {
     let opened: i64 = row.get(offset)?;
     let latest: i64 = row.get(offset + 1)?;
     let count: i64 = row.get(offset + 2)?;
-    let mut metadata = json!({"commentCount":count});
+    let revision: i64 = row.get(offset + 3)?;
+    let mut metadata = json!({"commentCount":count,"commentRevision":revision});
     if opened > 0 {
         metadata["createdAt"] = json!(opened);
     }
@@ -126,40 +208,96 @@ fn activity(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Value> {
 pub(super) fn summary(connection: &Connection, key: &str) -> Result<Option<Value>> {
     Ok(connection
         .prepare_cached(
-            "SELECT filed_at,activity,comment_count FROM row_topic_activity WHERE row_key=?1",
+            "SELECT filed_at,activity,comment_count,comment_revision FROM row_topic_activity WHERE row_key=?1",
         )?
         .query_row([key], |row| activity(row, 0))
         .optional()?)
 }
 
-pub(super) fn board(connection: &Connection) -> Result<Vec<Value>> {
+const CARD_PAGE: i64 = 50;
+
+fn card_limit(connection: &Connection, actor: &str) -> Result<i64> {
+    Ok(connection
+        .query_row(
+            "SELECT shown FROM row_topic_page WHERE actor=?1",
+            [actor],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(CARD_PAGE))
+}
+
+pub(super) fn set_card_limit(tx: &Transaction<'_>, actor: &str, shown: i64) -> Result<bool> {
+    let current = card_limit(tx, actor)?;
+    if shown == current {
+        return Ok(false);
+    }
+    if shown == CARD_PAGE {
+        tx.execute("DELETE FROM row_topic_page WHERE actor=?1", [actor])?;
+    } else {
+        let next = current.checked_add(CARD_PAGE);
+        if next != Some(shown)
+            || !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM row_topic_activity LIMIT 1 OFFSET ?1)",
+                [current],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(Failure::new(
+                422,
+                "Choose the next Topics page or reset to one page",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO row_topic_page(actor,shown) VALUES (?1,?2)
+             ON CONFLICT(actor) DO UPDATE SET shown=excluded.shown",
+            params![actor, shown],
+        )?;
+    }
+    Ok(true)
+}
+
+pub(super) fn board(connection: &Connection, actor: &str) -> Result<(Vec<Value>, Value)> {
+    let shown = card_limit(connection, actor)?;
     let mut select = connection.prepare_cached(
-        "SELECT a.row_key,a.filed_at,a.activity,a.comment_count,r.body
+        "SELECT a.row_key,a.filed_at,a.activity,a.comment_count,a.comment_revision,r.body
          FROM row_topic_activity AS a INDEXED BY row_topic_activity_order
          JOIN rows AS r ON r.workload='topics' AND r.scope='' AND r.relation='topics' AND r.row_key=a.row_key
-         ORDER BY a.activity DESC,a.number DESC LIMIT 50",
+         ORDER BY a.activity DESC,a.number DESC LIMIT ?1",
     )?;
-    let mut rows = select.query([])?;
+    let mut rows = select.query([shown.saturating_add(1)])?;
     let mut topics = Vec::new();
+    let mut more = false;
     while let Some(row) = rows.next()? {
+        if topics.len() as i64 == shown {
+            more = true;
+            break;
+        }
         let key: String = row.get(0)?;
-        let encoded: String = row.get(4)?;
+        let encoded: String = row.get(5)?;
         let data: Value = serde_json::from_str(&encoded)?;
         topics.push(json!({
             "$key": key, "number": data["number"], "title": data["title"], "body": data["body"],
             "activity": activity(row, 1)?,
         }));
     }
-    Ok(topics)
+    Ok((
+        topics,
+        json!({"shown":shown,"pageSize":CARD_PAGE,"more":more,"fewer":shown>CARD_PAGE}),
+    ))
 }
 
-pub(super) fn discussion(connection: &Connection, key: &str) -> Result<Value> {
+pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) -> Result<Value> {
     let mut metadata =
         summary(connection, key)?.ok_or_else(|| Failure::new(404, "Unknown topic"))?;
     let mut select = connection.prepare_cached(
-        "SELECT c.comment_key,r.body FROM row_topic_comment_order AS c
+        "SELECT c.comment_key,r.body,change.body FROM row_topic_comment_order AS c
          JOIN rows AS r ON r.workload='topics' AND r.scope='' AND r.relation='comments' AND r.row_key=c.comment_key
-         WHERE c.topic_key=?1 ORDER BY c.posted_at,c.comment_key",
+         LEFT JOIN row_topic_comment_changes AS edits ON edits.comment_key=c.comment_key
+         LEFT JOIN rows AS change ON change.workload='topics' AND change.scope=''
+           AND change.relation='commentChanges' AND change.row_key=edits.change_key
+         WHERE c.topic_key=?1 AND coalesce(edits.retracted,0)=0
+         ORDER BY c.posted_at,c.comment_key",
     )?;
     let mut rows = select.query([key])?;
     let mut comments = Vec::new();
@@ -167,10 +305,17 @@ pub(super) fn discussion(connection: &Connection, key: &str) -> Result<Value> {
         let id: String = row.get(0)?;
         let encoded: String = row.get(1)?;
         let data: Value = serde_json::from_str(&encoded)?;
-        comments.push(json!({
+        let mut projected = json!({
             "id":id,"body":data["body"],"issuer":data["issuer"],"createdAt":data["postedAt"],
-        }));
+        });
+        if let Some(change) = row.get::<_, Option<String>>(2)? {
+            let edit: Value = serde_json::from_str(&change)?;
+            projected["body"] = edit["body"].clone();
+            projected["editedAt"] = edit["editedAt"].clone();
+        }
+        comments.push(projected);
     }
     metadata["comments"] = json!(comments);
+    metadata["canManageComments"] = json!(program.digest == TOPICS_V4);
     Ok(metadata)
 }

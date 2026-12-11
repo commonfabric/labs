@@ -8,7 +8,7 @@ use commonfabric_core_ir::function::{
     Arithmetic, Arm, Block, Comparison, Exit, FunctionId, Operation, Value, ValueId,
 };
 use commonfabric_core_oplib::{Fault, Fuel, numeric, text::Text};
-use commonfabric_core_verify::{VerifiedFunction, verify_value};
+use commonfabric_core_verify::{MAX_STRING_UNITS, VerifiedFunction, verify_value};
 
 mod confidentiality;
 pub mod row_scalars;
@@ -341,18 +341,18 @@ impl<K: LabelKernel> Run<'_, '_, K> {
                     Text::from_utf16(units)
                 };
                 let result = text(source)
-                    .replace(&text(needle), &text(replacement), *all, &mut self.fuel)
+                    .replace_with_unit_limit(
+                        &text(needle),
+                        &text(replacement),
+                        *all,
+                        MAX_STRING_UNITS,
+                        &mut self.fuel,
+                    )
                     .map_err(|fault| match fault {
                         Fault::Range => RunFault::StringLimit,
                         other => fuel_fault(other),
                     })
-                    .and_then(|text| {
-                        let units = text.to_utf16();
-                        if units.len() > MAX_INPUT_UNITS {
-                            return Err(RunFault::StringLimit);
-                        }
-                        Ok(Value::String(units))
-                    });
+                    .map(|text| Value::String(text.to_utf16()));
                 self.result(result, label)
             }
             Operation::IntArithmetic(arithmetic, left, right) => {

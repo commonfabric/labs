@@ -12,7 +12,7 @@ export interface TextHandle {
   read(): string;
   write(value: string): void;
   reset(): void;
-  subscribe(change: () => void): () => void;
+  subscribe(change: (kind?: "reset") => void): () => void;
 }
 
 export type InputValue = string | CellHandle<string> | TextHandle;
@@ -26,7 +26,7 @@ export interface InputController extends CellControllerLike<string> {
 export interface InputControllerOptions {
   timing: InputTimingOptions;
   onChange(value: string, oldValue: string): void;
-  onSync(): void;
+  onReset(): void;
 }
 
 export type InputControllerFactory = (
@@ -46,13 +46,17 @@ export const portableInputController: InputControllerFactory = (
 ) => {
   const timing = new InputTimingController(host, options.timing);
   let value = "";
+  let pending = false;
   let handle: TextHandle | undefined;
   let unsubscribe: (() => void) | undefined;
-  const sync = () => {
-    if (!handle) return;
-    timing.cancel();
+  const sync = (kind?: "reset") => {
+    if (!handle || (pending && kind !== "reset")) return;
+    if (kind === "reset") {
+      timing.cancel();
+      pending = false;
+      options.onReset();
+    }
     value = handle.read();
-    options.onSync();
     host.requestUpdate();
   };
   host.addController({
@@ -64,31 +68,33 @@ export const portableInputController: InputControllerFactory = (
     hostDisconnected() {
       unsubscribe?.();
       unsubscribe = undefined;
+      pending = false;
     },
   });
   return {
     bind(next) {
-      if (textHandle(next)) {
-        if (next === handle) return;
-        unsubscribe?.();
-        handle = next;
-        unsubscribe = handle.subscribe(sync);
-        sync();
-      } else {
-        unsubscribe?.();
-        unsubscribe = undefined;
-        handle = undefined;
-        timing.cancel();
-        value = typeof next === "string" ? next : "";
+      if (next === handle) return;
+      if (typeof next !== "string" && !textHandle(next)) {
+        throw new TypeError(
+          "The portable cf-input binds plain text or a TextHandle",
+        );
       }
+      timing.cancel();
+      pending = false;
+      unsubscribe?.();
+      handle = typeof next === "string" ? undefined : next;
+      unsubscribe = handle?.subscribe(sync);
+      value = typeof next === "string" ? next : next.read();
     },
     getValue: () => value,
     setValue(next) {
       if (value === next) return;
       const previous = value;
       value = next;
+      pending = true;
       host.requestUpdate();
       timing.schedule(() => {
+        pending = false;
         handle?.write(next);
         options.onChange(next, previous);
       });

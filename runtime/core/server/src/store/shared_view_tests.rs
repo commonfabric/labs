@@ -1,6 +1,6 @@
 //! Counts executed SQLite snapshot loads while checking viewer-specific reads.
 
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, collections::BTreeMap, path::Path, sync::Arc};
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -26,8 +26,8 @@ fn count_snapshot_load(sql: &str) {
     }
 }
 
-fn open(path: &Path) -> Store {
-    let programs = [
+fn programs() -> BTreeMap<String, Program> {
+    [
         (POLL, crate::LUNCH_POLL_PLAN, false, true),
         (HOME, crate::HOME_PLAN, true, false),
         (CHAT, crate::FABRICHAT_PLAN, false, false),
@@ -37,8 +37,11 @@ fn open(path: &Path) -> Store {
         let program = Program::load(plan, private, predict).unwrap();
         (name.to_owned(), program)
     })
-    .into();
-    let mut store = Store::open(path, programs).unwrap();
+    .into()
+}
+
+fn open(path: &Path) -> Store {
+    let mut store = Store::open(path, programs()).unwrap();
     store.db.trace(Some(count_snapshot_load));
     store
 }
@@ -262,4 +265,159 @@ fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
         );
         assert_eq!(general["view"]["messages"], json!([]));
     }
+}
+
+#[tokio::test]
+async fn ordinary_view_accepts_off_thread_demand_then_reuses_image() {
+    let directory = TempDirectory::new();
+    let space = Arc::new(crate::directory::Space::parked(
+        directory.0.join("demand.sqlite"),
+        Arc::new(programs()),
+    ));
+    let token = space
+        .with(|store| {
+            let viewer = Viewer::register(store);
+            viewer.event(
+                store,
+                POLL,
+                "join",
+                json!({"name":"Ada"}),
+                Uuid::new_v4(),
+                None,
+            );
+            store.db.trace(Some(count_snapshot_load));
+            Ok(viewer.token)
+        })
+        .unwrap();
+
+    let mut previous = None;
+    for cold in [true, false] {
+        let query = crate::ViewQuery {
+            workload: POLL.into(),
+            instance: None,
+        };
+        let reply = space
+            .with_view(
+                query,
+                Some(token.clone()),
+                move |store, actor, candidate| {
+                    assert_eq!(candidate.is_some(), cold);
+                    SNAPSHOT_LOADS.set(0);
+                    let (_, turn) = store.read_scoped_with_image(POLL, actor, None, candidate)?;
+                    assert_eq!(SNAPSHOT_LOADS.get(), 0, "no writer-held row scan");
+                    Ok(turn.reply)
+                },
+            )
+            .await
+            .unwrap();
+        if let Some(previous) = &previous {
+            assert_eq!(&reply, previous);
+        }
+        previous = Some(reply);
+    }
+}
+
+#[test]
+fn demand_snapshot_does_not_block_commit_or_publish_an_old_revision() {
+    use std::{sync::mpsc, time::Duration};
+
+    let directory = TempDirectory::new();
+    let path = directory.0.join("concurrent.sqlite");
+    let mut store = open(&path);
+    let viewer = Viewer::register(&store);
+    viewer.event(
+        &mut store,
+        POLL,
+        "join",
+        json!({"name":"Ada"}),
+        Uuid::new_v4(),
+        None,
+    );
+    let actor = crate::authenticated(&store, Some(&viewer.token)).unwrap();
+    let demand = store
+        .demand_view_image(POLL, &actor, None)
+        .unwrap()
+        .unwrap();
+    let old_revision = demand.revision();
+    let (opened, is_open) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        demand
+            .load_with(&path, || {
+                opened.send(()).unwrap();
+                resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+            })
+            .unwrap()
+            .unwrap()
+    });
+    is_open.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let vote = json!({"optionId":"noodles","color":"green"});
+    let before_commit = std::time::Instant::now();
+    let receipt = viewer.event(&mut store, POLL, "cast", vote.clone(), Uuid::new_v4(), None);
+    assert!(receipt.reply["revision"].as_i64().unwrap() > old_revision);
+    eprintln!(
+        "Writer committed under a pinned read-only snapshot in {:?}",
+        before_commit.elapsed()
+    );
+    resume.send(()).unwrap();
+    let old_image = worker.join().unwrap();
+    let (_, visible) = store
+        .read_scoped_with_image(POLL, &actor, None, Some(old_image))
+        .unwrap();
+    assert_eq!(visible.reply["revision"], receipt.reply["revision"]);
+    assert_eq!(visible.reply["view"]["ownVotes"], json!([vote]));
+}
+
+#[test]
+fn demand_build_stops_at_row_and_byte_limits() {
+    let directory = TempDirectory::new();
+    let path = directory.0.join("demand-limit.sqlite");
+    let mut store = open(&path);
+    let viewer = Viewer::register(&store);
+    viewer.event(
+        &mut store,
+        POLL,
+        "join",
+        json!({"name":"Ada"}),
+        Uuid::new_v4(),
+        None,
+    );
+    let actor = crate::authenticated(&store, Some(&viewer.token)).unwrap();
+    store
+        .db
+        .execute_batch(
+            "WITH RECURSIVE seq(i) AS (
+             SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 8193
+         )
+         INSERT INTO rows(workload,scope,relation,row_key,body)
+         SELECT 'lunch_poll','','demand-test-invalid',CAST(i AS TEXT),'{}' FROM seq;",
+        )
+        .unwrap();
+    let oversized = store
+        .demand_view_image(POLL, &actor, None)
+        .unwrap()
+        .unwrap();
+    assert!(oversized.load(&path).unwrap().is_none());
+
+    store
+        .db
+        .execute(
+            "DELETE FROM rows WHERE relation = 'demand-test-invalid'",
+            [],
+        )
+        .unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO rows(workload,scope,relation,row_key,body)
+         VALUES ('lunch_poll','','demand-test-invalid','over-large',?)",
+            [json!({"text":"a".repeat(8 * 1024 * 1024)}).to_string()],
+        )
+        .unwrap();
+    let oversized = store
+        .demand_view_image(POLL, &actor, None)
+        .unwrap()
+        .unwrap();
+    assert!(oversized.load(&path).unwrap().is_none());
 }

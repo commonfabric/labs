@@ -599,3 +599,44 @@ fn installed_string_replace_validates_types_and_labels_result_and_fuel_fault() {
     program.functions[0].body.parameters[2] = Type::Bool;
     assert!(InstalledProgram::install(&codec::encode(&program).unwrap()).is_err());
 }
+
+#[test]
+fn string_replace_enforces_the_scalar_result_size_on_every_substitution() {
+    let replace = function(
+        vec![Type::String; 3],
+        Type::String,
+        vec![instruction(
+            Type::String,
+            Operation::StringReplace {
+                source: ValueId(0),
+                needle: ValueId(1),
+                replacement: ValueId(2),
+                all: false,
+            },
+        )],
+        Exit::Return(ValueId(3)),
+    );
+    // The total arguments remain below the run budget in both cases.
+    for (size, result) in [
+        (
+            MAX_STRING_UNITS,
+            Ok(labeled(Value::String(vec![0xd800; MAX_STRING_UNITS]), 7)),
+        ),
+        (
+            MAX_STRING_UNITS + 1,
+            Err(Labeled {
+                value: RunFault::StringLimit,
+                label: 7,
+            }),
+        ),
+    ] {
+        let args = [
+            labeled(Value::String(vec![0xd800; size - 1]), 1),
+            labeled(Value::String(Vec::new()), 2),
+            labeled(Value::String(vec![0xd800]), 4),
+        ];
+        let observed = run(&replace, &args, 300_000);
+        assert_eq!(observed.result, result);
+        assert_eq!(observed.fuel.label, 7);
+    }
+}

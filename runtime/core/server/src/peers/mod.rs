@@ -2,6 +2,7 @@
 
 pub(crate) mod live_mirror;
 mod proof;
+mod rules;
 
 use crate::{App, Failure, Result, authenticated, binding::Binding, cookie};
 use axum::{
@@ -53,6 +54,8 @@ struct Config {
     exports: Vec<Export>,
     #[serde(default)]
     imports: Vec<Import>,
+    #[serde(default)]
+    rule_inboxes: Vec<rules::Inbox>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +106,13 @@ struct Request {
     watch: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireRequest {
+    Rule(rules::Offer),
+    Read(Request),
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -137,6 +147,7 @@ pub(crate) struct Peers {
     signer: SigningKey,
     exports: BTreeMap<(String, String), (Arc<Binding>, bool)>,
     imports: BTreeMap<(String, String), Link>,
+    public_rules: rules::Inboxes,
 }
 
 fn certificate_key(certs: Option<&[CertificateDer<'_>]>) -> io::Result<VerifyingKey> {
@@ -218,6 +229,7 @@ impl Peers {
         let client = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_client_auth_cert(chain, key)?;
+        let public_rules = rules::Inboxes::new(cfg.rule_inboxes)?;
         let mut exports = BTreeMap::new();
         for ex in cfg.exports {
             let binding = bindings
@@ -260,6 +272,7 @@ impl Peers {
             connector: TlsConnector::from(Arc::new(client)),
             exports,
             imports,
+            public_rules,
         });
         let listener = TcpListener::bind(cfg.listen).await?;
         eprintln!(
@@ -303,13 +316,18 @@ impl Peers {
                 };
                 let mut offered = None;
                 while let Ok(Ok(request)) =
-                    timeout(Duration::from_secs(60), receive::<Request>(&mut tls)).await
+                    timeout(Duration::from_secs(60), receive::<WireRequest>(&mut tls)).await
                 {
-                    if request.watch {
-                        state.watch_source(&peer, request, tls).await;
-                        return;
-                    }
-                    let response = state.answer(&peer, request, &mut offered).await;
+                    let response = match request {
+                        WireRequest::Read(request) if request.watch => {
+                            state.watch_source(&peer, request, tls).await;
+                            return;
+                        }
+                        WireRequest::Read(request) => {
+                            state.answer(&peer, request, &mut offered).await
+                        }
+                        WireRequest::Rule(offer) => state.public_rules.receive(&peer, offer).await,
+                    };
                     let Ok(data) = response.frame() else {
                         return;
                     };
@@ -815,7 +833,10 @@ async fn release_watch(stream: &mut TlsStream<TcpStream>) -> io::Result<()> {
     .await?
 }
 
-async fn exchange(socket: &mut TlsStream<TcpStream>, request: &Request) -> io::Result<Response> {
+async fn exchange(
+    socket: &mut TlsStream<TcpStream>,
+    request: &impl Serialize,
+) -> io::Result<Response> {
     send(socket, request).await?;
     let response: Response = receive(socket).await?;
     if response.version != 1 {

@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import uuid
 
@@ -43,7 +44,26 @@ def check(binary):
             assert replay == {"ok": True, "revision": 1}
             with sqlite3.connect(database) as db:
                 assert db.execute("SELECT action,ingress FROM receipts").fetchall() == [("addRoom", None)]
-    print("Passed migration of legacy cookie, UUID room link and verb-scoped retry")
+                assert db.execute(
+                    "SELECT revision FROM spaces WHERE workload='fabrichat'"
+                ).fetchall() == [(0,)]
+
+        # Older servers omitted the new scope's revision on a table without a default.
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE spaces SET revision=NULL WHERE workload='fabrichat'")
+        report = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", database, "home"], text=True, timeout=10,
+        ))
+        assert report["from"] == digest and report["addedEvents"] == ["renameRoom"]
+        with running_server(binary, database, port):
+            call(port, "/api/event", cookie, {
+                "workload": "home", "action": "renameRoom",
+                "args": {"roomId": room, "title": "Renamed UUID room"},
+                "id": str(uuid.uuid4()),
+            })
+            chat, _ = call(port, "/api/view?workload=fabrichat&instance=" + room, cookie)
+            assert chat["view"]["roomTitle"] == "Renamed UUID room"
+    print("Passed migration of legacy cookie, UUID room link, rename and verb-scoped retry")
 
 
 if __name__ == "__main__":

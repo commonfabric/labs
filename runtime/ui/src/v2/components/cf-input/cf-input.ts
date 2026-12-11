@@ -437,7 +437,7 @@ export class CFInput extends BaseElement {
   private _generatedAriaLabel: string | null = null;
   #internals: ElementInternals;
   private _composing = false;
-  private _syncAfterComposition = false;
+  private _discardComposition = false;
 
   @property({ attribute: false })
   accessor textHandle: TextHandle | undefined = undefined;
@@ -447,8 +447,8 @@ export class CFInput extends BaseElement {
       strategy: "debounce",
       delay: 300,
     },
-    onSync: () => {
-      if (this._composing) this._syncAfterComposition = true;
+    onReset: () => {
+      if (this._composing) this._discardComposition = true;
     },
     onChange: (newValue: string, oldValue: string) => {
       // cf-change is emitted via timing controller to honor timingStrategy
@@ -607,7 +607,7 @@ export class CFInput extends BaseElement {
     if (changedProperties.has("value") || changedProperties.has("textHandle")) {
       // Bind first so the form captures the new value as its reset baseline.
       this._cellController.bind(this.textHandle ?? this.value);
-      if (this._composing) this._syncAfterComposition = true;
+      if (this._composing) this._discardComposition = true;
       // Then clear buffer - this captures the new cell's value as baseline for reset/dirty
       this._formField.clearBuffer();
     }
@@ -782,19 +782,19 @@ export class CFInput extends BaseElement {
 
   private _handleCompositionStart() {
     this._composing = true;
-    this._syncAfterComposition = false;
+    this._discardComposition = false;
   }
 
   private _handleCompositionEnd(event: CompositionEvent) {
     this._composing = false;
-    if (this._syncAfterComposition && this.input && this.type !== "file") {
+    if (this._discardComposition && this.input && this.type !== "file") {
       this.input.value = this.getValue();
       this._syncInternals();
       this.requestUpdate();
     } else {
       this._handleInput(event);
     }
-    this._syncAfterComposition = false;
+    this._discardComposition = false;
   }
 
   formResetCallback(): void {

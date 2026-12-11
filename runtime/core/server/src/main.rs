@@ -363,6 +363,35 @@ async fn search_topics(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TopicCardLimit {
+    shown: i64,
+}
+
+async fn set_topic_card_limit(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<TopicCardLimit>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let actor = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            Ok(db
+                .set_topic_card_limit(&actor, input.shown)?
+                .then_some(actor.id))
+        })
+        .await?;
+    if let Some(scope) = actor {
+        app.changes.publish(Change {
+            workload: "topics".into(),
+            scope,
+        });
+    }
+    session_response(&app, json!({"ok":true}), None)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FirstQuery {
     workload: String,
     instance: Option<InstanceId>,
@@ -456,11 +485,12 @@ async fn view(
     Query(q): Query<ViewQuery>,
 ) -> Result<Json<Value>> {
     let token = cookie(&headers, &app.cookie_name);
-    app.with_store(move |db| {
-        let actor = authenticated(db, token.as_deref())?;
-        Ok(Json(db.read_as(&q.workload, &actor, q.instance)?.reply))
-    })
-    .await
+    app.db
+        .with_view(q.clone(), token, move |db, actor, candidate| {
+            let (_, turn) = db.read_scoped_with_image(&q.workload, actor, q.instance, candidate)?;
+            Ok(Json(turn.reply))
+        })
+        .await
 }
 
 async fn commit(
@@ -520,6 +550,47 @@ async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     Ok(([(header::CONTENT_TYPE, *mime)], body.clone()).into_response())
 }
 
+async fn address_shell(State(app): State<App>) -> Result<Response> {
+    let (mime, body) = &app.assets["/"];
+    let shell = std::str::from_utf8(body).map_err(Failure::internal)?;
+    let space = if app.space_name.is_empty() {
+        "default"
+    } else {
+        &app.space_name
+    };
+    let head = format!(
+        "<head><base href=\"{}\" data-row-space=\"{space}\">",
+        app.cookie_path,
+    );
+    // The host supplies the only base URL, rooted at its existing cookie scope.
+    let policy =
+        HeaderValue::from_str(&CONTENT_POLICY.replace("base-uri 'none'", "base-uri 'self'"))
+            .map_err(Failure::internal)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (header::CONTENT_SECURITY_POLICY, policy),
+        ],
+        shell.replacen("<head>", &head, 1),
+    )
+        .into_response())
+}
+
+fn address_routes(space: &str, app: App) -> Router {
+    Router::new()
+        .route(&format!("/{space}"), get(address_shell))
+        .route(&format!("/{space}/"), get(address_shell))
+        .route(&format!("/{space}/{{*address}}"), get(address_shell))
+        .layer(middleware::from_fn_with_state(app.clone(), same_origin))
+        .with_state(app)
+}
+
+const CONTENT_POLICY: &str = concat!(
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; ",
+    "style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; ",
+    "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
+);
+
 async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result<Response> {
     let headers = req.headers();
     let expected = format!("http://{}", app.host);
@@ -544,12 +615,8 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
-    const POLICY: &str = concat!(
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; ",
-        "style-src 'self' 'unsafe-inline'; connect-src 'self'; worker-src 'self'; ",
-        "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'"
-    );
-    h.insert("content-security-policy", HeaderValue::from_static(POLICY));
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CONTENT_POLICY));
     Ok(response)
 }
 
@@ -800,6 +867,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-input.js"))),
         ),
     );
+    assets.insert(
+        "/src/address.js".to_owned(),
+        (
+            "text/javascript",
+            Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/row-address.js"))),
+        ),
+    );
     let shell = std::fs::read_to_string(client.join("index.html"))?;
     assets.insert(
         "/".into(),
@@ -893,10 +967,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             app.peers = peers.clone();
             app.space_name = name.clone();
             app.bindings = Arc::new(consumers.remove(name).unwrap_or_default());
-            if operator_dir.is_some() || !manifest.rules.is_empty() {
+            if operator_dir.is_some() || !manifest.rules.is_empty() || peers.is_some() {
                 apps.insert(name.clone(), app.clone());
             }
+            if name != "spaces" {
+                root = root.merge(address_routes(name, app.clone()));
+            }
             root = root.nest(&format!("/spaces/{name}/"), routes(app));
+        }
+        if let Some(peers) = peers {
+            peers.attach_rule_targets(&apps)?;
         }
         rules::start(&apps, &manifest.rules).map_err(|error| error.message)?;
         if let Some(dir) = &operator_dir {
@@ -920,7 +1000,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if let Some(dir) = &operator_dir {
             operator::start(dir, [("default".to_owned(), app.clone())].into())?;
         }
-        routes(app)
+        routes(app.clone()).merge(address_routes("default", app))
     };
     if let Some((listener, _lock)) = private {
         println!("Compiled row server listening on private HTTP socket for http://{host}/");
@@ -947,6 +1027,7 @@ fn routes(app: App) -> Router {
             get(shared_chat_rooms).post(change_shared_chat_room),
         )
         .route("/api/topic", get(topic_detail))
+        .route("/api/topics/page", post(set_topic_card_limit))
         .route("/api/search", get(search_topics))
         .route("/api/search/subscribe", get(subscription::search))
         .route("/api/event", post(commit))

@@ -5,8 +5,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const TAGS: &[&str] = &[
-    "a", "article", "button", "cf-input", "div", "form", "h2", "h3", "input", "label", "li", "ol",
-    "option", "p", "section", "select", "span", "textarea",
+    "a", "article", "button", "cf-input", "details", "div", "form", "h2", "h3", "input", "label",
+    "li", "ol", "option", "p", "section", "select", "span", "summary", "textarea",
 ];
 const ATTRS: &[&str] = &[
     "class",
@@ -85,8 +85,12 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "searching",
             "searchNotice",
             "topicNotice",
+            "detailScreen",
+            "searchQuery",
             "emptyNotice",
             "hasTopics",
+            "moreCards",
+            "fewerCards",
             "rows",
             "detail",
         ],
@@ -102,6 +106,7 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "selected",
             "badge",
             "cardTitle",
+            "routeNumber",
             "snippet",
             "cardMeta",
             "heading",
@@ -112,6 +117,10 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "commentBody",
             "commentAuthor",
             "commentTime",
+            "commentId",
+            "commentTopicId",
+            "canManage",
+            "editLabel",
             "archiveLinks",
             "linkLabel",
             "kind",
@@ -137,7 +146,9 @@ fn local_action(
             args.len() == 1 && args.contains_key("row")
         }
         (Some("topics"), "form", "searchTopics") => only(args, &["query"]),
-        (Some("topics"), "button", "clearTopicSearch") => args.is_empty(),
+        (Some("topics"), "button", "clearTopicSearch" | "showMoreCards" | "showFewerCards") => {
+            args.is_empty()
+        }
         _ => false,
     }
 }

@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Opening the populated board by its Fabric address](development/2026-12-10-compiled-row-addresses.md) — 2026-12-10, scoped room and topic paths, poll removal, and a populated store upgrade.
 - [Updating the populated row workloads](development/2026-12-10-compiled-row-populated-workloads.md) — 2026-12-10, interactive comments on the imported board, poll hosts, shared rooms and room renames.
 - [Lunch Poll and Home browser parity](development/performance/2026-12-10-compiled-row-lunch-home-parity.md) — 2026-12-10, original and compiled screenshot comparison and authority gaps.
 - [FabriChat and Topics authored screens](development/performance/2026-12-10-compiled-row-chat-topics-ui.md) — 2026-12-10, authored browser screens and a public search pressure run.

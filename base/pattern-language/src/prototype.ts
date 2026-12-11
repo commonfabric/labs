@@ -80,6 +80,7 @@ export interface FabriChatPresentation {
 }
 interface TopicLink {
   $key: string;
+  routeNumber: string;
   label: string;
 }
 interface TopicCard extends TopicLink {
@@ -90,11 +91,15 @@ interface TopicCard extends TopicLink {
   cardMeta: string;
 }
 
-interface ArchiveComment {
+interface TopicCommentPresentation {
   $key: string;
   commentBody: string;
   commentAuthor: string;
   commentTime: string;
+  commentId: string;
+  commentTopicId: string;
+  canManage: boolean;
+  editLabel?: string;
 }
 
 interface ArchiveLink {
@@ -115,7 +120,7 @@ interface TopicView {
   byline: string;
   hasDiscussion: boolean;
   canComment: boolean;
-  comments: ArchiveComment[];
+  comments: TopicCommentPresentation[];
   archiveLinks: ArchiveLink[];
   backlinks: TopicLink[];
   hasBacklinks: boolean;
@@ -125,11 +130,15 @@ interface TopicView {
   canReference: boolean;
 }
 export interface TopicsPresentation {
+  detailScreen: boolean;
+  searchQuery: string;
   searching: boolean;
   searchNotice: string;
   topicNotice: string;
   emptyNotice: string;
   hasTopics: boolean;
+  moreCards: boolean;
+  fewerCards: boolean;
   rows: TopicCard[];
   detail: TopicView[];
 }

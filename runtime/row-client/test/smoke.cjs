@@ -607,6 +607,29 @@ async function verifyOfflineRoleChange(browser) {
       console.log(
         "Authored Lunch Poll added and renamed an option across three browsers after host takeover",
       );
+      await btn(a, "Like Noodle bowl").click();
+      await a.locator(".option").filter({ hasText: "Noodle bowl" }).getByText(
+        "1 liked · 0 neutral · 0 ruled out",
+      ).waitFor();
+      assert.equal(
+        await a.getByText("Remove Noodle bowl", { exact: true }).count(),
+        0,
+      );
+      const remove = b.getByText("Remove Noodle bowl", { exact: true });
+      await remove.click();
+      await b.getByRole("button", { name: "Yes, remove" }).waitFor();
+      await remove.click();
+      await b.getByRole("button", { name: "Yes, remove" }).waitFor({
+        state: "hidden",
+      });
+      await btn(b, "Like Noodle bowl").waitFor();
+      await remove.click();
+      await b.getByRole("button", { name: "Yes, remove" }).click();
+      await Promise.all(
+        pages.map((page) =>
+          btn(page, "Like Noodle bowl").waitFor({ state: "detached" })
+        ),
+      );
     }
     await Promise.all(pages.map((p) => open(p, "fabrichat")));
     await Promise.all(pages.map(scoped));
@@ -725,7 +748,9 @@ async function verifyOfflineRoleChange(browser) {
       await b.locator('#content[data-template="authored"]').waitFor();
     }
     await a.getByLabel("Name", { exact: true }).fill("Rina");
-    await a.getByLabel("Bio").fill("Testing the compiled workspace.");
+    await a.getByLabel("Bio", { exact: true }).fill(
+      "Testing the compiled workspace.",
+    );
     await btn(a, "Save profile").click();
     await a.getByText("Saved", { exact: true }).waitFor();
     await a.reload();
@@ -788,6 +813,58 @@ async function verifyOfflineRoleChange(browser) {
     assert.equal(outsiderFrames.includes("Private hello"), false);
     assert.equal(outsiderFrames.includes("Rina room"), false);
     assert.equal(outsiderFrames.includes("Rina renamed room"), false);
+    if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
+      await Promise.all([open(a, "home"), open(b, "home")]);
+      const createProfile = a.getByLabel("New profile name");
+      await createProfile.fill("Second local profile");
+      await a.getByLabel("New profile bio").fill("Independent bio");
+      await createProfile.press("Enter");
+      await btn(a, "Select profile Second local profile").click();
+      const editor = a.getByLabel("Name", { exact: true });
+      await a.waitForFunction(() =>
+        document.querySelector("#content input[name=name]")?.value ===
+          "Second local profile"
+      );
+      assert.equal(await editor.inputValue(), "Second local profile");
+      assert.equal(
+        await a.getByLabel("Bio", { exact: true }).inputValue(),
+        "Independent bio",
+      );
+      await editor.fill("Edited local profile");
+      await btn(a, "Save profile").click();
+      await a.getByRole("heading", {
+        name: "Edited local profile",
+        exact: true,
+      }).waitFor();
+      await a.reload();
+      await a.getByRole("heading", {
+        name: "Edited local profile",
+        exact: true,
+      }).waitFor();
+      assert.equal(await editor.inputValue(), "Edited local profile");
+      await btn(a, "Select original profile").click();
+      await a.waitForFunction(() =>
+        document.querySelector("#content input[name=name]")?.value === "Rina"
+      );
+      await b.getByLabel("New profile name").waitFor();
+      assert.equal(
+        await b.getByRole("heading", { name: "Rina", exact: true }).count(),
+        0,
+      );
+      assert.equal(
+        await b.getByRole("heading", {
+          name: "Edited local profile",
+          exact: true,
+        }).count(),
+        0,
+      );
+      const otherProfileFrames = JSON.stringify(await frames(b));
+      assert.equal(otherProfileFrames.includes("Edited local profile"), false);
+      assert.equal(otherProfileFrames.includes("Independent bio"), false);
+      console.log(
+        "Home created, selected and edited a second private profile, then restored the original",
+      );
+    }
     console.log(
       "Home profile/room private, private Chat works for owner and is denied to outsider",
     );
@@ -802,22 +879,23 @@ async function verifyOfflineRoleChange(browser) {
     await btn(a, "File topic").click();
     await Promise.all(
       pages.map((p) =>
-        p.getByRole("button", { name: /Lunch venue shortlist/ }).waitFor()
+        p.getByRole("link", { name: /Lunch venue shortlist/ }).waitFor()
       ),
     );
     await b.getByLabel("Title", { exact: true }).fill("Friday team schedule");
     await b.getByLabel("Description").fill("Check calendar conflicts.");
     await btn(b, "File topic").click();
-    await b.getByRole("button", { name: /Friday team schedule/ }).click();
+    await b.getByRole("link", { name: /Friday team schedule/ }).click();
     await b.getByLabel("Related topic").selectOption({
       label: "#1 Lunch venue shortlist",
     });
     await btn(b, "Add reference").click();
-    await c.getByRole("button", { name: /Friday team schedule/ }).click();
+    await c.getByRole("link", { name: /Friday team schedule/ }).click();
     await c.locator(".text-button").filter({ hasText: "Lunch venue shortlist" })
       .waitFor();
     await shot(c, "topics");
     console.log("Two topics and reference converge on third browser");
+    await c.getByRole("link", { name: "Back to board" }).click();
     await c.getByLabel("Search topics", { exact: true }).fill("collect sug");
     await btn(c, "Search").click();
     await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
@@ -829,8 +907,18 @@ async function verifyOfflineRoleChange(browser) {
         "#1 Lunch venue shortlist",
       ],
     );
+    await c.getByRole("link", { name: "#1 Lunch venue shortlist" }).click();
+    await c.getByRole("heading", { name: "#1 Lunch venue shortlist" })
+      .waitFor();
+    assert.equal(await c.locator(".topic-card").count(), 0);
+    await c.getByRole("link", { name: "Back to board" }).click();
+    await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    assert.equal(
+      await c.getByLabel("Search topics").inputValue(),
+      "collect sug",
+    );
     await btn(c, "Clear search").click();
-    await c.getByRole("button", { name: /Friday team schedule/ }).waitFor();
+    await c.getByRole("link", { name: /Friday team schedule/ }).waitFor();
     console.log(
       "Topics search matches an indexed body prefix and restores the board",
     );
@@ -854,22 +942,40 @@ async function verifyOfflineRoleChange(browser) {
       }
       await submit("addReference", { sourceId: "[52]", targetId: "[1]" });
     });
-    await c.getByRole("button", { name: "#52 Window fixture 52" }).click();
+    await c.getByRole("link", { name: "#52 Window fixture 52" }).waitFor();
     assert.equal(await c.locator(".topic-link").count(), 50);
     assert.equal(
       await c.locator('.topic-link[aria-label="#1 Lunch venue shortlist"]')
         .count(),
       0,
     );
-    await c.locator(".text-button").filter({
-      hasText: "#1 Lunch venue shortlist",
-    }).click();
+    await c.getByRole("link", { name: "#52 Window fixture 52" }).click();
+    await c.getByRole("heading", { name: "#52 Window fixture 52" }).waitFor();
+    assert.equal(await c.locator(".topic-link").count(), 0);
+    await c.getByRole("link", { name: "#1 Lunch venue shortlist" }).click();
     await c.getByText("Collect suggestions before Friday.", { exact: true })
       .waitFor();
     console.log(
       "Board keeps 50 rows and follows a reference to an older topic by title",
     );
 
+    await c.getByRole("link", { name: "Back to board" }).click();
+    const lowerCard = c.getByRole("link", { name: "#20 Window fixture 20" });
+    await lowerCard.scrollIntoViewIfNeeded();
+    const boardScroll = await c.evaluate(() => globalThis.scrollY);
+    assert.ok(boardScroll > 0);
+    await lowerCard.click();
+    await c.getByRole("heading", { name: "#20 Window fixture 20" }).waitFor();
+    await c.getByRole("link", { name: "Back to board" }).click();
+    await c.waitForFunction(
+      (target) => Math.abs(globalThis.scrollY - target) <= 1,
+      boardScroll,
+    );
+    assert.equal(
+      await c.getByRole("heading", { name: "Board", exact: true })
+        .evaluate((heading) => heading === document.activeElement),
+      true,
+    );
     const searchPaths = [];
     c.on("request", (request) => {
       const { pathname } = new URL(request.url());
@@ -914,7 +1020,7 @@ async function verifyOfflineRoleChange(browser) {
     const beforeLegacy = viewRequests.get(c).length;
     await c.reload();
     await c.locator('#connection[data-transport="legacy"]').waitFor();
-    await c.getByRole("button", { name: /Window fixture 52/ }).waitFor();
+    await c.getByRole("link", { name: /Window fixture 52/ }).waitFor();
     assert.ok(viewRequests.get(c).length > beforeLegacy);
     console.log(
       "Hosts without scoped subscriptions still load via the legacy feed",

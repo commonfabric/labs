@@ -3,12 +3,12 @@ import type { CellScope } from "@commonfabric/api";
 import {
   parseCellReference,
   renderCellReference,
-} from "@commonfabric/runner/shared";
+} from "@commonfabric/addresses/cell-reference";
 import {
   EMBED_PATH_PREFIX,
   readSpaceSegment,
-} from "@commonfabric/runner/fabric-url";
-import { isSlugAddress, isValidSlug } from "@commonfabric/runner/slugs";
+} from "@commonfabric/addresses/fabric-url";
+import { isSlugAddress, isValidSlug } from "@commonfabric/addresses/slugs";
 
 export type AppBuiltInView = "home";
 

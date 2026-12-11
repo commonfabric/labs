@@ -33,7 +33,18 @@ async function checkAuthored(writer, reader) {
     globalThis.checklistInput = element;
     globalThis.enterGestures = 0;
     element.addEventListener("cf-submit", () => globalThis.enterGestures++);
+    const original = element.textHandle;
+    element.textHandle = {
+      read: original.read,
+      write: original.write,
+      reset: original.reset,
+      subscribe(listener) {
+        globalThis.notifyChecklist = () => listener();
+        return original.subscribe(listener);
+      },
+    };
   });
+  await writer.waitForFunction(() => globalThis.notifyChecklist);
   const item = component.locator("input");
   const submissions = [];
   writer.on("request", (request) => {
@@ -67,11 +78,22 @@ async function checkAuthored(writer, reader) {
     )
   );
   assert.equal(await item.inputValue(), "");
-  await item.fill("Before composition");
+  await item.evaluate((input) => {
+    input.value = "Before composition";
+    input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    if (globalThis.checklistInput.textHandle.read() === input.value) {
+      throw new Error("Expected a local write still in debounce");
+    }
+    globalThis.notifyChecklist();
+  });
+  await writer.waitForFunction(() =>
+    globalThis.checklistInput.textHandle.read() === "Before composition"
+  );
   await item.evaluate((input) => {
     const event = { bubbles: true, composed: true };
     input.dispatchEvent(new CompositionEvent("compositionstart", event));
     input.value = "Partial input";
+    globalThis.notifyChecklist();
     input.dispatchEvent(
       new KeyboardEvent("keydown", { ...event, key: "Enter" }),
     );
@@ -80,6 +102,9 @@ async function checkAuthored(writer, reader) {
     form.requestSubmit();
     input.dispatchEvent(new CompositionEvent("compositionend", event));
   });
+  await writer.waitForFunction(() =>
+    globalThis.checklistInput.textHandle.read() === "Partial input"
+  );
   assert.equal(await writer.evaluate(() => globalThis.enterGestures), 0);
   assert.deepEqual(submissions, []);
   await item.fill(title);
@@ -114,6 +139,94 @@ async function checkAuthored(writer, reader) {
   await row(reader).getByText("Completed", { exact: true }).waitFor();
   console.log(
     "The authored template bound a keyed action and projected its update to an independent reader after reload.",
+  );
+}
+
+async function checkBindingRetry(browser, pattern) {
+  for (const module of ["text-field.js", "cf-input.js"]) {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8000);
+    const path = `/src/bindings/${module}`;
+    const initial = (url) => url.pathname === path && !url.search;
+    await page.route(initial, (route) => route.abort());
+    const direct = new URL(origin);
+    direct.searchParams.set("plan", pattern);
+    await page.goto(direct.href);
+    const message = page.getByText(
+      "The text input could not load. Reopen this view to retry.",
+      {
+        exact: true,
+      },
+    );
+    await message.waitFor();
+    const field = page.locator("cf-input[name=title]");
+    assert.notEqual(await field.getAttribute("aria-invalid"), "true");
+    assert.equal(await field.getAttribute("data-text-input"), "unavailable");
+    let submitted = false;
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.endsWith("/api/event")) {
+        submitted = true;
+      }
+    });
+    await field.evaluate((element) => element.closest("form").requestSubmit());
+    await page.unroute(initial);
+    await page.getByRole("navigation", { name: "Workspace" }).getByRole(
+      "link",
+      { name: "Home", exact: true },
+    ).click();
+    await page.getByRole("heading", { level: 1, name: "Home" }).waitFor();
+    await page.getByText("Installed patterns", { exact: true }).click();
+    const retry = page.waitForRequest((request) => {
+      const url = new URL(request.url());
+      return url.pathname === path && url.searchParams.has("retry");
+    });
+    await page.locator(`nav [data-workload="${pattern}"]`).click();
+    await retry;
+    await field.locator("input").waitFor();
+    await page.waitForFunction(() =>
+      document.querySelector("cf-input[name=title]")?.textHandle !== undefined
+    );
+    assert.equal(submitted, false);
+    await page.close();
+  }
+}
+
+async function checkExternalLink(writer) {
+  assert.deepEqual(
+    await writer.evaluate(async () => {
+      // deno-lint-ignore cf-imports/no-inline-module-import -- Load the served renderer inside the browser page.
+      const { mountTemplate } = await import("/src/render/template.js");
+      const parent = document.createElement("div");
+      const attrs = {
+        href: "https://example.test/order",
+        target: "_blank",
+        rel: "noopener noreferrer",
+        "data-external-link": "",
+      };
+      const mount = (attrs, scope) =>
+        mountTemplate(
+          parent,
+          [{ tag: "a", attrs, children: ["Link"] }],
+          scope,
+          {},
+        );
+      const fixed = mount(attrs, {});
+      const fixedHref = parent.querySelector("a").href;
+      fixed.dispose();
+      const bound = mount({ ...attrs, href: { slot: "url" } }, {
+        url: attrs.href,
+      });
+      const boundHref = parent.querySelector("a").href;
+      bound.dispose();
+      let refused = false;
+      try {
+        mount({ ...attrs, href: "https://user@example.test/order" }, {});
+      } catch {
+        refused = true;
+      }
+      return [fixedHref, boundHref, refused];
+    }),
+    ["https://example.test/order", "https://example.test/order", true],
   );
 }
 
@@ -178,6 +291,8 @@ async function run() {
         "/src/bindings/cf-input.js",
         "/src/bindings/text-field.js",
       ]);
+      await checkExternalLink(writer);
+      await checkBindingRetry(browser, idInCatalog);
       return;
     }
     await view(reader).getByText("No items yet.", { exact: true }).waitFor();

@@ -29,9 +29,28 @@ async function run(origin) {
     const archiveLoaded = page.waitForResponse((response) =>
       new URL(response.url()).pathname.endsWith("/api/topic")
     );
-    await oldCard.getByRole("button", { name: "#1 Neighborhood plan" }).click();
+    const opener = oldCard.getByRole("link", { name: "#1 Neighborhood plan" });
+    assert.equal(await opener.getAttribute("href"), "#topics?number=1");
+    const [newTab] = await Promise.all([
+      page.context().waitForEvent("page"),
+      opener.click({
+        modifiers: [process.platform === "darwin" ? "Meta" : "Control"],
+      }),
+    ]);
+    await newTab.getByRole("heading", { name: "#1 Neighborhood plan" })
+      .waitFor();
+    assert.equal(
+      await newTab.getByRole("region", { name: "Topic board" }).count(),
+      0,
+    );
+    await newTab.close();
+    await opener.click();
     assert.equal((await archiveLoaded).status(), 200);
     await page.getByRole("heading", { name: "#1 Neighborhood plan" }).waitFor();
+    assert.equal(
+      await page.getByRole("region", { name: "Topic board" }).count(),
+      0,
+    );
     await page.getByText("Started by Ada Example", { exact: false }).waitFor();
     await page.getByText("Please include a ramp.", { exact: true }).waitFor();
     await page.getByText("Quinn Example", { exact: true }).waitFor();
@@ -47,7 +66,7 @@ async function run(origin) {
       await page.getByRole("link", { name: "Untrusted link" }).count(),
       0,
     );
-    const backwards = page.getByRole("button", { name: "#2 Follow-up" }).last();
+    const backwards = page.getByRole("link", { name: "#2 Follow-up" });
     await page.getByRole("heading", { name: "Referenced by" }).waitFor();
     await backwards.click();
     await page.getByRole("heading", { name: "#2 Follow-up" }).waitFor();
@@ -72,19 +91,51 @@ async function run(origin) {
     const discussion = page.getByRole("textbox", { name: "Comment" });
     await discussion.fill("A new writer comment");
     await page.getByRole("button", { name: "Post comment" }).click();
-    await page.getByText("A new writer comment", { exact: true }).waitFor();
+    await page.locator("p.message-text").filter({
+      hasText: "A new writer comment",
+    }).waitFor();
     await observer.getByText("A new writer comment", { exact: true }).waitFor();
     await page.getByText("Please include a ramp.", { exact: true }).waitFor();
+    await page.getByRole("link", { name: "Back to board" }).click();
+    await oldCard.waitFor();
     assert.match(
       await oldCard.locator(".topic-caption").innerText(),
       /2 comments · by Ada Example/,
     );
     assert.match(await page.locator(".topic-card").first().innerText(), /#1/);
+    await page.goBack();
     await page.reload();
-    await page.getByText("A new writer comment", { exact: true }).waitFor();
+    await page.locator("p.message-text").filter({
+      hasText: "A new writer comment",
+    }).waitFor();
+
+    const management = page.locator(".topic-comment").filter({
+      hasText: "A new writer comment",
+    });
+    await management.getByText("Manage comment", { exact: true }).click();
+    const edit = management.getByRole("textbox", { name: "Edit comment" });
+    assert.equal(await edit.inputValue(), "A new writer comment");
+    await edit.fill("Revised writer comment");
+    await management.getByRole("button", { name: "Save comment" }).click();
+    await observer.getByText("Revised writer comment", { exact: true })
+      .waitFor();
+    assert.equal(
+      await observer.getByText("Manage comment", { exact: true }).count(),
+      0,
+    );
+    await page.getByRole("button", { name: "Retract comment" }).click();
+    await observer.getByText("Revised writer comment", { exact: true })
+      .waitFor({ state: "detached" });
+    await page.getByText("Please include a ramp.", { exact: true }).waitFor();
+    await page.getByRole("link", { name: "Back to board" }).click();
+    await oldCard.waitFor();
+    assert.match(
+      await oldCard.locator(".topic-caption").innerText(),
+      /1 comment · by Ada Example/,
+    );
 
     await page.setViewportSize({ width: 390, height: 844 });
-    await oldCard.getByRole("button", { name: "#1 Neighborhood plan" }).click();
+    await oldCard.getByRole("link", { name: "#1 Neighborhood plan" }).click();
     await page.getByRole("heading", { name: "#1 Neighborhood plan" }).waitFor();
     assert.equal(
       await page.locator(".topics-editorial").evaluate((element) =>
@@ -98,6 +149,14 @@ async function run(origin) {
       ),
       false,
     );
+    for (const number of ["99999", "bad"]) {
+      await page.goto(origin + "#topics?number=" + number);
+      await page.getByRole("status").filter({ hasText: /^Unknown topic$/ })
+        .waitFor();
+      assert.equal(await page.locator(".topic-card").count(), 0);
+      await page.getByRole("link", { name: "Back to board" }).click();
+      await oldCard.waitFor();
+    }
   } finally {
     await browser.close();
   }

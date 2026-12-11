@@ -11,10 +11,12 @@ use crate::{Failure, Result};
 
 const LUNCH_V2: &str = "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d";
 const LUNCH_V3: &str = "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0";
-pub(super) const LUNCH_V4: &str =
-    "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34";
+const LUNCH_V4: &str = "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34";
+pub(super) const LUNCH_V5: &str =
+    "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9";
 const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
-pub(super) const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
+const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
+pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -499,8 +501,29 @@ fn normalize_original_message_body(old: &Program, new: &Program, events: &mut Va
     Ok(())
 }
 
+fn normalize_option_membership(expression: &mut Value) {
+    match expression {
+        Value::Object(fields) => {
+            if fields.get("$") == Some(&json!("rows"))
+                && fields.get("table") == Some(&json!("votes"))
+                && fields.get("requireKey") == Some(&json!({"table":"options","field":"optionId"}))
+            {
+                fields.remove("requireKey");
+            }
+            fields.values_mut().for_each(normalize_option_membership);
+        }
+        Value::Array(items) => items.iter_mut().for_each(normalize_option_membership),
+        _ => {}
+    }
+}
+
 fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<Vec<String>> {
-    if old.plan["view"] != new.plan["view"]
+    let option_removal = old.digest == LUNCH_V4 && new.digest == LUNCH_V5;
+    let mut new_view = new.plan["view"].clone();
+    if option_removal {
+        normalize_option_membership(&mut new_view);
+    }
+    if old.plan["view"] != new_view
         || old.predict != new.predict
         || old.private_space != new.private_space
         || old.layout_source != new.layout_source
@@ -574,12 +597,22 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
         .filter(|name| !old_tables.contains_key(*name))
         .map(String::as_str)
         .collect();
+    let topic_comment_revision = old.digest == super::topics_activity::TOPICS_V3
+        && new.digest == super::topics_activity::TOPICS_V4;
+    if topic_comment_revision {
+        unbound.remove("commentChanges");
+    }
     let mut added = Vec::new();
     for (name, event) in new_events {
         if !old_events.contains_key(name) {
             let home_rename =
                 old.digest == HOME_V2 && new.digest == HOME_V3 && name == "renameRoom";
+            // The approved pair adds two guarded verbs writing one empty issuer relation.
+            let topic_comment =
+                topic_comment_revision && matches!(name.as_str(), "editComment" | "retractComment");
             let reviewed = home_rename
+                || topic_comment
+                || option_removal && name == "removeOption"
                 || owned_delete_only(event, &new.plan)
                 || owned_append_to_new_relation(event, &new.plan)
                     .is_some_and(|relation| unbound.remove(relation));
@@ -661,14 +694,23 @@ impl Artifact {
 }
 
 impl Program {
-    pub(crate) fn packaged_upgrade(&self, from: &str) -> Result<Artifact> {
-        let next = if from == LUNCH_V2 && self.digest == LUNCH_V4 {
-            self.predecessors
-                .get(LUNCH_V3)
-                .ok_or_else(|| refused("The v3 Lunch Poll plan is unavailable"))?
-        } else {
-            self
+    fn retained_successor(&self, from: &str) -> Result<&Self> {
+        let intermediate = match (from, self.digest.as_str()) {
+            (LUNCH_V2, LUNCH_V4 | LUNCH_V5) => LUNCH_V3,
+            (LUNCH_V3, LUNCH_V5) => LUNCH_V4,
+            (HOME_V2, HOME_V4) => HOME_V3,
+            (super::topics_activity::TOPICS_V2, super::topics_activity::TOPICS_V4) => {
+                super::topics_activity::TOPICS_V3
+            }
+            _ => return Ok(self),
         };
+        self.predecessors
+            .get(intermediate)
+            .ok_or_else(|| refused("Register the retained intermediate plan first"))
+    }
+
+    pub(crate) fn packaged_upgrade(&self, from: &str) -> Result<Artifact> {
+        let next = self.retained_successor(from)?;
         Ok(serde_json::from_str(&serialized(next)?)?)
     }
 
@@ -686,13 +728,7 @@ impl Program {
             &prior,
         )?;
         // Retained plans advance one approved version at a time.
-        let successor = if prior.digest == LUNCH_V2 && self.digest == LUNCH_V4 {
-            self.predecessors
-                .get(LUNCH_V3)
-                .ok_or_else(|| refused("Register v3 before v2"))?
-        } else {
-            &*self
-        };
+        let successor = self.retained_successor(&prior.digest)?;
         let new = check_lock(
             successor
                 .field_lock
@@ -744,6 +780,22 @@ fn classify_upgrade(
         ));
     }
     let changes = compare(old, next)?;
+    if before.digest == HOME_V3 && after.digest == HOME_V4 {
+        // The two new actor-scoped relations start empty. The original profile remains in place.
+        if !changes.is_empty() {
+            return Err(refused(
+                "The profile upgrade changes existing field storage",
+            ));
+        }
+        return Ok((
+            changes,
+            vec![
+                "createProfile".into(),
+                "editNamedProfile".into(),
+                "selectProfile".into(),
+            ],
+        ));
+    }
     let events = check_interfaces(before, after, &changes)?;
     Ok((changes, events))
 }
@@ -968,12 +1020,13 @@ impl Store {
                 "The host-claim transition applies only to Lunch Poll without migration defaults",
             ));
         }
-        if old.digest == HOME_V2
-            && next.digest == HOME_V3
-            && (workload != "home" || !defaults.is_empty())
+        if matches!(
+            (old.digest.as_str(), next.digest.as_str()),
+            (HOME_V2, HOME_V3) | (HOME_V3, HOME_V4)
+        ) && (workload != "home" || !defaults.is_empty())
         {
             return Err(refused(
-                "The room-rename transition applies only to Home without migration defaults",
+                "The retained Home transitions apply only to Home without migration defaults",
             ));
         }
         let next_lock = check_lock(&artifact.field_lock, &next)?;

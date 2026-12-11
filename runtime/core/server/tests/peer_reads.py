@@ -35,6 +35,9 @@ class Relay(socketserver.ThreadingTCPServer):
         self.held = threading.Event()
         self.release = threading.Event()
         self.release.set()
+        self.reply_held = threading.Event()
+        self.reply_release = threading.Event()
+        self.reply_release.set()
         super().__init__(("127.0.0.1", 0), Tunnel)
 
     def disconnect(self):
@@ -64,6 +67,10 @@ class Tunnel(socketserver.BaseRequestHandler):
                         if source is self.request and not self.server.release.is_set():
                             self.server.held.set()
                             if not self.server.release.wait(timeout=5):
+                                return
+                        if source is upstream and not self.server.reply_release.is_set():
+                            self.server.reply_held.set()
+                            if not self.server.reply_release.wait(timeout=5):
                                 return
                         time.sleep(0.025)
                         with self.server.lock:

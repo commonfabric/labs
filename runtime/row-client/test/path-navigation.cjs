@@ -1,0 +1,144 @@
+const assert = require("node:assert/strict");
+const { chromium } = require("playwright");
+
+const authority = (page) =>
+  page.locator('#content[data-view-source="authoritative"]').waitFor();
+const headline = (page, name) =>
+  page.getByRole("heading", { name, exact: true });
+const notice = (page, message) =>
+  page.locator("#notice.error").filter({ hasText: message });
+const topicHeading = (page, title) =>
+  page.locator(".topic-detail h2").filter({ hasText: title });
+const card = (page, name) =>
+  page.locator(".topic-card").getByRole("link", { name, exact: true });
+
+async function checkTopics(page, origin, space) {
+  await page.goto(`${origin}/${space}/top/1`);
+  try {
+    await topicHeading(page, `${space} path topic 1`).waitFor();
+  } catch (error) {
+    throw new Error(await page.locator("main").innerText(), { cause: error });
+  }
+  await page.reload();
+  await topicHeading(page, `${space} path topic 1`).waitFor();
+  const back = page.getByRole("link", { name: "Back to board" });
+  await back.click();
+  await card(page, `#2 ${space} path topic 2`).waitFor();
+  assert.equal(new URL(page.url()).pathname, `/${space}/topics`);
+  await card(page, `#2 ${space} path topic 2`).click();
+  await page.waitForURL(`${origin}/${space}/top/2`);
+  await topicHeading(page, `${space} path topic 2`).waitFor();
+  await page.goBack();
+  await card(page, `#2 ${space} path topic 2`).waitFor();
+  assert.equal(new URL(page.url()).pathname, `/${space}/topics`);
+}
+
+async function run(origin, mode) {
+  const browser = await chromium.launch({
+    args: ["--use-mock-keychain", "--password-store=basic"],
+  });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", (error) => console.error(error));
+    page.setDefaultTimeout(8000);
+    const name = mode === "single" ? "default" : "red";
+    const base = mode === "single" ? "/" : "/spaces/red/";
+    const requests = [];
+    page.on(
+      "request",
+      (request) => requests.push(new URL(request.url()).pathname),
+    );
+    await page.goto(origin + base + "#topics");
+    await authority(page);
+    assert.equal(requests.includes(base + "src/address.js"), false);
+    requests.length = 0;
+    await checkTopics(page, origin, name);
+    assert.ok(requests.includes(base + "api/first"));
+    assert.ok(requests.includes(base + "api/topic"));
+    assert.ok(requests.includes(base + "src/address.js"));
+    if (mode === "named") {
+      assert.equal(requests.some((path) => path.startsWith("/api/")), false);
+    }
+
+    await page.goto(`${origin}/${name}/route-checklist`);
+    await authority(page);
+    await headline(page, "Routed checklist").waitFor();
+    await page.locator("cf-input[name=title]").locator("input").fill(
+      "Path checklist item",
+    );
+    await page.getByRole("button", { name: "Add", exact: true }).click();
+    await page.getByText("Path checklist item", { exact: true }).waitFor();
+    await page.reload();
+    await page.getByText("Path checklist item", { exact: true }).waitFor();
+
+    await page.goto(`${origin}/${name}/home`);
+    await page.getByLabel("Private room name").fill("Path owner room");
+    await page.getByRole("button", { name: "Create private room" }).click();
+    await headline(page, "Path owner room").waitFor();
+    const room = page.locator(".room").filter({
+      has: headline(page, "Path owner room"),
+    });
+    const roomLink = room.getByRole("link", { name: "Open room" });
+    const privatePath =
+      new URL(await roomLink.getAttribute("href"), origin).pathname;
+    assert.ok(privatePath.startsWith("/" + name + "/fabrichat/cfrow1-"));
+    await roomLink.click();
+    await page.getByLabel("Message Path owner room").fill("Owner-only address");
+    await page.getByRole("button", { name: "Send message" }).click();
+    await page.getByText("Owner-only address", { exact: true }).waitFor();
+    await page.reload();
+    await page.getByText("Owner-only address", { exact: true }).waitFor();
+
+    const outsider = await browser.newPage();
+    outsider.setDefaultTimeout(8000);
+    await outsider.goto(origin + base + "#home");
+    await authority(outsider);
+    await outsider.goto(origin + privatePath);
+    await notice(outsider, "Unknown instance").waitFor();
+    assert.equal(
+      await outsider.getByText("Owner-only address", { exact: true }).count(),
+      0,
+    );
+
+    for (
+      const suffix of ["/top/00", "/top/1/comments/7", "/fabrichat//general"]
+    ) {
+      await page.goto(origin + "/" + name + suffix);
+      await notice(page, "Unknown view").waitFor();
+      assert.equal(await headline(page, "View unavailable").count(), 1);
+    }
+    await page.goto(`${origin}/${name}/top/2884`);
+    await page.getByText("Unknown topic", { exact: true }).waitFor();
+
+    if (mode === "named") {
+      await checkTopics(page, origin, "blue");
+      await page.goto(origin + "/blue" + privatePath.slice("/red".length));
+      await notice(page, "Unknown instance").waitFor();
+      await page.goto(origin + "/blue/route-checklist");
+      await notice(page, "Unknown workload").waitFor();
+      const cookies = await page.context().cookies();
+      assert.equal(
+        cookies.filter(({ path }) => path === "/spaces/red/").length,
+        1,
+      );
+      assert.equal(
+        cookies.filter(({ path }) => path === "/spaces/blue/").length,
+        1,
+      );
+    }
+    assert.equal(
+      (await page.goto(origin + "/unknown-space/top/1")).status(),
+      404,
+    );
+    console.log(
+      `Loaded ${mode} Fabric paths, admitted room links, and Back/reload with scoped APIs.`,
+    );
+  } finally {
+    await browser.close();
+  }
+}
+
+run(process.argv[2], process.argv[3]).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

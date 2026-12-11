@@ -117,7 +117,7 @@ def main(binary):
                 if path == legacy:
                     # This rows-only fixture omitted the committed activity index.
                     # Backfill cannot infer original filing time from a topic row.
-                    assert result["hits"][0]["activity"] == {"commentCount": 0}
+                    assert result["hits"][0]["activity"] == {"commentCount": 0, "commentRevision": 0}
                     assert result["revision"] == reply["revision"]
                     assert {k: v for k, v in result["hits"][0].items() if k != "activity"} == {
                         k: v for k, v in reply["hits"][0].items() if k != "activity"

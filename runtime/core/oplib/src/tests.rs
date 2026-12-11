@@ -169,20 +169,35 @@ fn binary64_subset_matches_number_and_math_vectors() {
                 )
             } else if name == "String" || name == "toString" && input[1].is_null() {
                 text_out(numeric::to_decimal(number(&input[0]), &mut fuel).unwrap())
+            } else if name == "toString" {
+                text_out(
+                    numeric::to_radix(number(&input[0]), number(&input[1]), &mut fuel)
+                        .unwrap()
+                        .unwrap(),
+                )
             } else if name == "toFixed" {
                 numeric::to_fixed(number(&input[0]), number(&input[1]), &mut fuel)
                     .map(text_out)
                     .unwrap_or_else(fault)
+            } else if matches!(name, "exp" | "log" | "log2" | "log10") {
+                let operation = match name {
+                    "exp" => numeric::Approximation::Exp,
+                    "log" => numeric::Approximation::Log,
+                    "log2" => numeric::Approximation::Log2,
+                    _ => numeric::Approximation::Log10,
+                };
+                number_out(operation.apply(number(&input[0]), &mut fuel).unwrap())
+            } else if matches!(name, "**" | "pow") {
+                number_out(numeric::power(number(&input[0]), number(&input[1]), &mut fuel).unwrap())
+            } else if name == "hypot" {
+                let args: Vec<_> = input.as_array().unwrap().iter().map(number).collect();
+                number_out(numeric::hypot(&args, &mut fuel).unwrap())
             } else {
                 let predicate = match name {
                     "isFinite" => Predicate::Finite,
                     "isInteger" => Predicate::Integer,
                     "isNaN" => Predicate::Nan,
                     "isSafeInteger" => Predicate::SafeInteger,
-                    // Conversion, formatting, and approximated math are separate work.
-                    "toString" | "**" | "pow" | "hypot" | "exp" | "log" | "log2" | "log10" => {
-                        continue;
-                    }
                     _ => panic!("unexpected binary64 operation {name}"),
                 };
                 json!(predicate.test(number(&input[0]), &mut fuel).unwrap())
@@ -192,7 +207,7 @@ fn binary64_subset_matches_number_and_math_vectors() {
             count += 1;
         }
     }
-    assert_eq!(count, 279);
+    assert_eq!(count, 287);
 }
 
 #[test]
@@ -757,4 +772,93 @@ fn decimal_format_uses_even_shortest_ties_and_half_up_fixed_ties() {
         numeric::to_fixed(0.125, 100.0, &mut Fuel::new(16)),
         Err(Fault::Fuel)
     );
+}
+
+#[test]
+fn radix_formatting_preserves_exact_power_of_two_digits_and_bounds_other_bases() {
+    let mut fuel = Fuel::new(10_000);
+    assert_eq!(
+        numeric::to_radix(0.1, 16.0, &mut fuel).unwrap(),
+        Some(Text::from("0.1999999999999a"))
+    );
+    assert_eq!(
+        numeric::to_radix(f64::MAX, 2.0, &mut fuel).unwrap(),
+        Some(Text::from(
+            format!("{}{}", "1".repeat(53), "0".repeat(971)).as_str()
+        )),
+    );
+    assert_eq!(
+        numeric::to_radix(f64::from_bits(1), 32.0, &mut fuel).unwrap(),
+        Some(Text::from(format!("0.{}2", "0".repeat(214)).as_str())),
+    );
+    assert_eq!(
+        numeric::to_radix(-35.0, 36.9, &mut fuel).unwrap(),
+        Some(Text::from("-z"))
+    );
+    assert_eq!(
+        numeric::to_radix(-0.0, 16.0, &mut fuel).unwrap(),
+        Some(Text::from("0"))
+    );
+    assert_eq!(numeric::to_radix(1.25, 3.0, &mut fuel).unwrap(), None);
+    assert_eq!(
+        numeric::to_radix(2.0f64.powi(60), 3.0, &mut fuel).unwrap(),
+        None
+    );
+    assert_eq!(
+        numeric::to_radix(f64::NAN, 37.0, &mut fuel),
+        Err(Fault::Range)
+    );
+    assert_eq!(
+        numeric::to_radix(f64::from_bits(1), 2.0, &mut Fuel::new(100)),
+        Err(Fault::Fuel)
+    );
+}
+
+#[test]
+fn software_math_pins_regular_results_and_ecmascript_exceptional_cases() {
+    use numeric::Approximation;
+    let mut fuel = Fuel::new(1024);
+    let bits = |result: Result<f64, Fault>| result.unwrap().to_bits();
+    assert_eq!(
+        bits(Approximation::Exp.apply(1.0, &mut fuel)),
+        0x4005_bf0a_8b14_576a
+    );
+    assert_eq!(
+        bits(Approximation::Log.apply(2.0, &mut fuel)),
+        0x3fe6_2e42_fefa_39ef
+    );
+    assert_eq!(
+        bits(Approximation::Log10.apply(2.0, &mut fuel)),
+        0x3fd3_4413_509f_79ff
+    );
+    assert_eq!(
+        bits(Approximation::Log2.apply(f64::from_bits(1), &mut fuel)),
+        (-1074.0f64).to_bits()
+    );
+    assert_eq!(
+        bits(Approximation::Log.apply(-0.0, &mut fuel)),
+        f64::NEG_INFINITY.to_bits()
+    );
+    assert_eq!(
+        bits(numeric::power(2.0, 0.5, &mut fuel)),
+        0x3ff6_a09e_667f_3bcd
+    );
+    for (arg, exponent) in [(1.0, f64::NAN), (-1.0, f64::NEG_INFINITY), (-2.0, 0.5)] {
+        assert_eq!(
+            bits(numeric::power(arg, exponent, &mut fuel)),
+            0x7ff8_0000_0000_0000
+        );
+    }
+    assert_eq!(
+        bits(numeric::power(-0.0, 3.0, &mut fuel)),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(numeric::hypot(&[-0.0, 3.0, 4.0], &mut fuel).unwrap(), 5.0);
+    assert_eq!(
+        numeric::hypot(&[1e300, 1e300], &mut fuel)
+            .unwrap()
+            .to_bits(),
+        0x7e40_e4d5_0f99_b211
+    );
+    assert_eq!(numeric::hypot(&[], &mut fuel).unwrap().to_bits(), 0);
 }

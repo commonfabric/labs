@@ -54,13 +54,16 @@ Rust Unicode tables. Numeric support includes basic binary64 and bounded-bigint
 arithmetic and comparison, binary64 predicates and exact rounding, min/max,
 square root, bigint text conversion, shortest decimal formatting and exact
 fixed-decimal rounding, and numeric-string conversion through `Number`,
-`parseFloat`, and `parseInt`. Radix accumulation rounds the exact integer to
-binary64. ECMAScript allows approximation choices for some radices, so the
-checked vectors do not establish exhaustive equality with every JavaScript host.
-Deno rounds some large values in radices 3, 7, 35, and 36 differently. Comparing
-each standalone Unicode scalar found 56 case mappings in the pinned Rust build
-that Deno 2.9.8 did not yet apply. Exact case mapping parity requires both
-implementations to use the same Unicode data version.
+`parseFloat`, and `parseInt`. Explicit radix formatting covers every binary64
+value in bases 2, 4, 8, 16, and 32, and safe integers in the remaining
+nondecimal bases. Other explicit-radix inputs need a separate approximation
+rule. Radix accumulation rounds the exact integer to binary64. ECMAScript allows
+approximation choices for some radices, so the checked vectors do not establish
+exhaustive equality with every JavaScript host. Deno rounds some large values in
+radices 3, 7, 35, and 36 differently. Comparing each standalone Unicode scalar
+found 56 case mappings in the pinned Rust build that Deno 2.9.8 did not yet
+apply. Exact case mapping parity requires both implementations to use the same
+Unicode data version.
 
 Operations take an explicit fuel budget. A fixed-width operation charges its
 operand bytes. String operations charge input byte lengths with a minimum of one
@@ -70,12 +73,16 @@ keeps an ASCII byte fast path and the transforms use decoded code units.
 Replacement also charges each substitution and emitted range because prefix and
 suffix tokens can multiply the output.
 
-The Rust suite uses all 55 bigint vectors, 279 of 287 number and math vectors,
-and 265 of 273 string vectors. It also checks fuel exhaustion, signed-zero and
-NaN ordering, and storage index order. M1.3 still needs the rest of the language
-table, including nondecimal number formatting, pinned math approximations,
-Unicode normalization, and the regular-expression verifier and evaluator. String
-replacement is exercised through canonical typed scalar installation and the
-reference interpreter with a labeled result and fuel fault. The existing
-workload evaluator keeps its original value representation; these operations add
-no host access or authority.
+The Rust suite uses all 55 bigint and all 287 number and math vectors, plus 265
+of 273 string vectors. Exponential, logarithm, and power use the pinned
+pure-Rust libm build with architecture-specific paths disabled. Hypot uses
+scaling and compensated accumulation with that same software square root.
+Additional tests fix representative approximate results by their binary64 bits.
+It also checks fuel exhaustion, signed-zero and NaN ordering, and storage index
+order. M1.3 still needs the rest of the language table, including nondecimal
+formatting outside the supported radices and magnitudes, Unicode normalization,
+and the regular-expression verifier and evaluator. String replacement is
+exercised through canonical typed scalar installation and the reference
+interpreter with a labeled result and fuel fault. The existing workload
+evaluator keeps its original value representation; these operations add no host
+access or authority.

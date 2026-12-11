@@ -1,0 +1,72 @@
+// Resolve compiled row destinations after parsing the shared Fabric address.
+import {
+  rowWorkloadId,
+  rowWorkloadSlug,
+} from "@commonfabric/addresses/row-slug";
+import {
+  appViewToUrlPath,
+  isAppView,
+  urlToAppView,
+} from "@commonfabric/navigation/view";
+
+interface RowDestination {
+  workload?: string;
+  topic?: string;
+  instance?: string;
+}
+
+function roomMember(instance: string): string {
+  // Keep a prefixed room ID's payload in one member slug.
+  return instance.replace(":", "-");
+}
+
+function roomInstance(member: string): string {
+  return member.startsWith("cfrow1-") || member.startsWith("shared-")
+    ? member.replace("-", ":")
+    : member;
+}
+
+export function resolveAddress(url: URL, space: string): RowDestination {
+  const view = urlToAppView(url);
+  if (
+    !isAppView(view) || !("spaceName" in view) || view.spaceName !== space ||
+    view.mode || view.openPath || view.pieceId || view.pieceExtraPath
+  ) throw new Error("Unknown view");
+  const path = appViewToUrlPath(view);
+  if (url.pathname !== path && url.pathname !== path + "/") {
+    throw new Error("Unknown view");
+  }
+
+  const { pieceSlug, pieceMember } = view;
+  if (!pieceSlug) return {};
+  if (pieceSlug === "top" && pieceMember) {
+    if (
+      !/^[1-9]\d*$/.test(pieceMember) ||
+      !Number.isSafeInteger(Number(pieceMember))
+    ) {
+      throw new Error("Unknown view");
+    }
+    return { workload: "topics", topic: "[" + pieceMember + "]" };
+  }
+  const workload = rowWorkloadId(pieceSlug);
+  if (rowWorkloadSlug(workload) !== pieceSlug) throw new Error("Unknown view");
+  if (!pieceMember) return { workload };
+  if (workload !== "fabrichat") throw new Error("Unknown view");
+  return { workload, instance: roomInstance(pieceMember) };
+}
+
+export function topicPath(spaceName: string, number: string): string {
+  return appViewToUrlPath({ spaceName, pieceSlug: "top", pieceMember: number });
+}
+
+export function topicBoardPath(spaceName: string): string {
+  return appViewToUrlPath({ spaceName, pieceSlug: "topics" });
+}
+
+export function roomPath(spaceName: string, instance: string): string {
+  return appViewToUrlPath({
+    spaceName,
+    pieceSlug: "fabrichat",
+    pieceMember: roomMember(instance),
+  });
+}

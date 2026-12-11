@@ -510,7 +510,7 @@ textarea {
   --topic-muted: #756e5d;
   --topic-green: #31572c;
   display: grid;
-  grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.55fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   align-items: start;
   color: var(--topic-text);
@@ -669,12 +669,6 @@ textarea {
   border-inline-start: 2px solid var(--topic-line);
 }
 
-@media (max-width: 820px) {
-  .topics-editorial {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
 .topic-comment-author {
   font-weight: 700;
 }
@@ -766,4 +760,9 @@ textarea {
 
 .chat-reply {
   padding: .15rem 0 .3rem;
+}
+
+.topic-back {
+  display: inline-block;
+  margin-block-end: .75rem;
 }

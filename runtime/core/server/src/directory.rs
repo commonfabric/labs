@@ -3,11 +3,14 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
-use crate::{Failure, Program, Result, Store, with_open_store};
+use crate::{
+    Failure, Program, Result, Store, ViewQuery, authenticated, session_role::Session,
+    store::ImageCandidate, with_open_store,
+};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -75,6 +78,11 @@ struct Slot {
     touched: Instant,
 }
 
+enum ViewStart<T, F> {
+    Ready(T),
+    Cold(ViewQuery, Option<String>, F),
+}
+
 pub(crate) struct Space {
     path: PathBuf,
     programs: Arc<BTreeMap<String, Program>>,
@@ -83,6 +91,7 @@ pub(crate) struct Space {
     public_changes: tokio::sync::broadcast::Sender<()>,
     changes: Mutex<BTreeMap<String, tokio::sync::broadcast::Sender<()>>>,
     slot: Mutex<Slot>,
+    image_demand: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Space {
@@ -106,6 +115,7 @@ impl Space {
             rules: Arc::new([]),
             public_changes: tokio::sync::broadcast::channel(64).0,
             changes: Mutex::new(BTreeMap::new()),
+            image_demand: Arc::new(tokio::sync::Mutex::new(())),
             slot: Mutex::new(Slot {
                 open: None,
                 touched: Instant::now(),
@@ -159,8 +169,67 @@ impl Space {
         result
     }
 
+    /// Warm reads use one task. On a cold established partition, release the
+    /// writer before loading column arrays under a read-only SQLite snapshot.
+    pub(crate) async fn with_view<T, F>(
+        self: &Arc<Self>,
+        query: ViewQuery,
+        token: Option<String>,
+        read: F,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, &Session, Option<ImageCandidate>) -> Result<T> + Send + 'static,
+    {
+        static READERS: LazyLock<Arc<tokio::sync::Semaphore>> =
+            LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(4)));
+        let space = self.clone();
+        let initial = tokio::task::spawn_blocking(move || {
+            space.with(|store| {
+                let actor = authenticated(store, token.as_deref())?;
+                if store
+                    .demand_view_image(&query.workload, &actor, query.instance)?
+                    .is_some()
+                {
+                    Ok(ViewStart::Cold(query, token, read))
+                } else {
+                    Ok(ViewStart::Ready(read(store, &actor, None)?))
+                }
+            })
+        })
+        .await
+        .map_err(Failure::internal)??;
+        let (query, token, read) = match initial {
+            ViewStart::Ready(output) => return Ok(output),
+            ViewStart::Cold(query, token, read) => (query, token, read),
+        };
+        let gate = self.image_demand.clone().lock_owned().await;
+        let permit = READERS
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(Failure::internal)?;
+        let space = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            let demand = space.with(|store| {
+                let actor = authenticated(store, token.as_deref())?;
+                store.demand_view_image(&query.workload, &actor, query.instance)
+            })?;
+            let candidate = demand.and_then(|demand| demand.load(&space.path).ok().flatten());
+            drop(permit);
+            space.with(|store| {
+                let actor = authenticated(store, token.as_deref())?;
+                read(store, &actor, candidate)
+            })
+        })
+        .await
+        .map_err(Failure::internal)?
+    }
+
     fn park_if_idle(&self, idle: Duration) -> Result<()> {
-        if let Ok(mut slot) = self.slot.try_lock()
+        if let Ok(_image) = self.image_demand.try_lock()
+            && let Ok(mut slot) = self.slot.try_lock()
             && slot.touched.elapsed() >= idle
             && let Some(store) = slot.open.as_ref()
         {

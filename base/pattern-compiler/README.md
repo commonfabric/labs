@@ -42,8 +42,10 @@ across the two engines. It does not load arbitrary source as JavaScript.
 
 ## Supported source
 
-- A single module with imports from `@commonfabric/pattern-language`, a default
-  pattern, and named handlers exposed as bound verbs.
+- A default pattern with named handlers exposed as bound verbs. A parent can
+  import a child component and its handler from an adjacent `.child.tsx` file,
+  pass it a kept row, and bind the handler under a parent verb name. The catalog
+  includes the parent and imported child sources for inspection.
 - Required `PerSpace<Row[]>` and `PerUser<Row[]>` statement tables with string
   Boolean, or prototype Integer fields. The prototype's PerSpace rows are public
   to admitted fixture viewers. PerUser rows use the engine's issuer scope.
@@ -67,8 +69,9 @@ the canonical plan digests used by existing SQLite stores.
 The local compatibility types describe existing storage keys and indexed row
 surfaces. They preserve the wire contracts and do not specify a production
 capability, portable policy, or language-level identity. Full relation, export,
-and site history, portable CFC and label derivations, JSX templates, general
-numeric expressions, search, and sub-pattern composition remain open.
+and site history, portable CFC and label derivations, general numeric
+expressions and independently installed child plans remain open. Playable
+patterns use checked JSX templates. The Topics host supplies its search index.
 
 ## Field identity and evolution
 

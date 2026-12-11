@@ -1,14 +1,27 @@
 // Connects an installed form's public text draft to the original CFInput.
 let component;
+let componentAttempts = 0;
+
+function loadComponent() {
+  // A new URL permits retrying a failed module fetch on a later mount.
+  const attempt = componentAttempts++;
+  const path = attempt ? `./cf-input.js?retry=${attempt}` : "./cf-input.js";
+  // Load Lit only for a mounted registered input.
+  return import(path).catch((error) => {
+    component = undefined;
+    throw error;
+  });
+}
 
 export function bindTextField(element, { write, reset }) {
   let value = "";
   let disposed = false;
   const listeners = new Set();
 
-  const publish = (next) => {
+  const publish = (next, kind) => {
+    if (value === next && kind !== "reset") return;
     value = next;
-    for (const listener of listeners) listener();
+    for (const listener of listeners) listener(kind);
   };
   const handle = {
     read: () => value,
@@ -17,27 +30,28 @@ export function bindTextField(element, { write, reset }) {
       write(next);
     },
     reset() {
-      publish(reset());
+      publish(reset(), "reset");
     },
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
   };
-  element.addEventListener("cf-submit", (event) => {
+  const submit = (event) => {
     if (event.target === element) element.closest("form")?.requestSubmit();
-  });
+  };
+  element.addEventListener("cf-submit", submit);
 
-  // deno-lint-ignore cf-imports/no-inline-module-import -- Load Lit only for a mounted registered input.
-  component ??= import("./cf-input.js");
-  component.then(() => {
-    if (!disposed) element.textHandle = handle;
-  }).catch(() => element.setAttribute("aria-invalid", "true"));
+  component ??= loadComponent();
 
   return {
+    ready: component.then(() => {
+      if (!disposed) element.textHandle = handle;
+    }),
     publish,
     dispose() {
       disposed = true;
+      element.removeEventListener("cf-submit", submit);
       listeners.clear();
     },
   };

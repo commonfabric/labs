@@ -7,6 +7,10 @@
     "predict": true,
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/lunch_poll-v4.json",
+        "digest": "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34"
+      },
+      {
         "path": "row-patterns/playable/history/lunch_poll-v3.json",
         "digest": "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0"
       },
@@ -37,6 +41,10 @@
     "source": "row-patterns/playable/topics.tsx",
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/topics-v3.json",
+        "digest": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"
+      },
+      {
         "path": "row-patterns/playable/history/topics-v2.json",
         "digest": "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
       }
@@ -49,6 +57,10 @@
     "private": true,
     "predict": false,
     "predecessors": [
+      {
+        "path": "row-patterns/playable/history/home-v3.json",
+        "digest": "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5"
+      },
       {
         "path": "row-patterns/playable/history/home-v2.json",
         "digest": "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286"

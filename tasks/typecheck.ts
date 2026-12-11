@@ -23,6 +23,7 @@ import { readWorkspaceMembers } from "./workspace-tests.ts";
 // Directory paths (no glob expansion needed).
 const DIRS = [
   ".claude/scripts",
+  "base/addresses",
   "base/async",
   "base/bytes",
   "base/collections",

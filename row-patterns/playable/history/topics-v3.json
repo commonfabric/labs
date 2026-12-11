@@ -1,0 +1,1475 @@
+{
+  "plan": {
+    "tables": {
+      "comments": {
+        "fields": {
+          "body": "string",
+          "issuer": "string",
+          "postedAt": "integer",
+          "topicId": "string"
+        },
+        "write": "issuer",
+        "read": "all"
+      },
+      "numbers": {
+        "fields": {
+          "number": "integer"
+        },
+        "write": "writer",
+        "read": "all"
+      },
+      "references": {
+        "fields": {
+          "issuer": "string",
+          "sourceId": "string",
+          "targetId": "string"
+        },
+        "write": "issuer",
+        "read": "all"
+      },
+      "topics": {
+        "fields": {
+          "body": "string",
+          "issuer": "string",
+          "number": "integer",
+          "title": "string"
+        },
+        "write": "issuer",
+        "read": "all"
+      }
+    },
+    "initial": {
+      "numbers": {
+        "last": {
+          "number": 0
+        }
+      }
+    },
+    "events": {
+      "file": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "title"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "topics",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "add",
+                "left": {
+                  "$": "get",
+                  "table": "numbers",
+                  "key": "last",
+                  "field": "number"
+                },
+                "right": 1
+              }
+            ]
+          },
+          "fields": {
+            "body": {
+              "$": "arg",
+              "name": "body"
+            },
+            "number": {
+              "$": "add",
+              "left": {
+                "$": "get",
+                "table": "numbers",
+                "key": "last",
+                "field": "number"
+              },
+              "right": 1
+            },
+            "title": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "title"
+              }
+            }
+          }
+        },
+        {
+          "op": "put",
+          "table": "numbers",
+          "key": "last",
+          "fields": {
+            "number": {
+              "$": "add",
+              "left": {
+                "$": "get",
+                "table": "numbers",
+                "key": "last",
+                "field": "number"
+              },
+              "right": 1
+            }
+          }
+        }
+      ],
+      "addComment": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "body"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "topics",
+            "key": {
+              "$": "arg",
+              "name": "topicId"
+            }
+          }
+        },
+        {
+          "op": "put",
+          "table": "comments",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "fields": {
+            "body": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "body"
+              }
+            },
+            "postedAt": {
+              "$": "time"
+            },
+            "topicId": {
+              "$": "arg",
+              "name": "topicId"
+            }
+          }
+        }
+      ],
+      "addReference": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "table": "topics",
+              "key": {
+                "$": "arg",
+                "name": "sourceId"
+              },
+              "field": "issuer"
+            },
+            "right": {
+              "$": "actor"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "topics",
+            "key": {
+              "$": "arg",
+              "name": "targetId"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "arg",
+                "name": "sourceId"
+              },
+              "right": {
+                "$": "arg",
+                "name": "targetId"
+              }
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "references",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "arg",
+                "name": "sourceId"
+              },
+              {
+                "$": "arg",
+                "name": "targetId"
+              }
+            ]
+          },
+          "fields": {
+            "sourceId": {
+              "$": "arg",
+              "name": "sourceId"
+            },
+            "targetId": {
+              "$": "arg",
+              "name": "targetId"
+            }
+          },
+          "when": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "table": "references",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "arg",
+                    "name": "sourceId"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "targetId"
+                  }
+                ]
+              }
+            },
+            "right": false
+          }
+        }
+      ]
+    },
+    "view": {
+      "topics": {
+        "$": "rows",
+        "table": "topics",
+        "project": [
+          "$key",
+          "number",
+          "title",
+          "body"
+        ],
+        "sort": [
+          {
+            "field": "number",
+            "desc": true
+          }
+        ],
+        "limit": 50
+      },
+      "references": {
+        "$": "rows",
+        "table": "references",
+        "project": [
+          "sourceId",
+          "targetId"
+        ],
+        "sort": [
+          {
+            "field": "sourceId"
+          },
+          {
+            "field": "targetId"
+          }
+        ]
+      }
+    }
+  },
+  "collections": {},
+  "fieldLock": {
+    "format": 1,
+    "lineage": "compiled-row-local/topics",
+    "revision": 3,
+    "relations": [
+      {
+        "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
+        "name": "numbers",
+        "write": "writer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "01cb293d792cd11b67854f45c384631f7eb55e242bbef85a98c3a16602f60770",
+            "name": "number",
+            "storage": "number",
+            "type": "integer"
+          }
+        ]
+      },
+      {
+        "id": "e37079578e624d4e25618f59b67fc19d0fc1da6aa7bd589ee85d6f84ff946407",
+        "name": "references",
+        "write": "issuer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "d24cdab3c14c5616125ea9398b2b5df242999658ea1c515ad2eaf1732f151a46",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "a17361f6a22e4b3bd0b737849b6e36f6fd5149368ed218cd00542312b37774d3",
+            "name": "sourceId",
+            "storage": "sourceId",
+            "type": "string"
+          },
+          {
+            "id": "2320a32dfd4ff865330c0b41104dd057cd5b4c1b6bb6e1069edcc189472dd422",
+            "name": "targetId",
+            "storage": "targetId",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "af3b7a8656ca57980fa5cebd00b8cd85c5acd20a1ada02776939797640abd427",
+        "name": "topics",
+        "write": "issuer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "7637196f3f62ed372170dd786bf6d8d4ea1e6fff3127b573d4d06adfa5f510f3",
+            "name": "body",
+            "storage": "body",
+            "type": "string"
+          },
+          {
+            "id": "29735ca1eafa9f4f210d1f48d275b590001a2597559ea50b7f7f0164c547164d",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "79e02e25b1318f32feddf8a54ebaa34fe6ac7d080fe12e29a718b1e03d202021",
+            "name": "number",
+            "storage": "number",
+            "type": "integer"
+          },
+          {
+            "id": "dc7198fd7f490940f5101b5263fa322b361dccdbf3c8748592e4bd113d363211",
+            "name": "title",
+            "storage": "title",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "243cd17b986b631b43361c99e9a6adce9f02cf53c3bf164f7ae04dcdb011c54e",
+        "name": "comments",
+        "write": "issuer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "ba3c51b5ca99af2c0bc3fe2991978ca0afe43075cfa5438743ed8b88c12328bd",
+            "name": "body",
+            "storage": "body",
+            "type": "string"
+          },
+          {
+            "id": "0efc6e6d09cbe9977d6a4d5838364f7791b37e0d6239222e54d8425cc1f139dc",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "37b8f055605eec7206fa0f7766707375ee745485f62b478fa67f3f0ff40b7bd6",
+            "name": "postedAt",
+            "storage": "postedAt",
+            "type": "integer"
+          },
+          {
+            "id": "5b4fa222684bbddd680dd021214895e4f47836e9d07ca1a71ffb171096c3ee09",
+            "name": "topicId",
+            "storage": "topicId",
+            "type": "string"
+          }
+        ]
+      }
+    ],
+    "declarations": [
+      {
+        "id": "b4bbc66bbb8197d2d57a85203f8667a4cd1713f3e80938d3807b6f994e2b74d1",
+        "path": [
+          "output",
+          "references"
+        ]
+      },
+      {
+        "id": "f479aa7b64366ff92cbaa96d8b321acdeeae167fb2a4ba39cada3829530c6fc5",
+        "path": [
+          "output",
+          "topics"
+        ]
+      },
+      {
+        "id": "fb48bc2f51ec5c3e673d03f34f7ca21611e3a3273e2a1bf400fd29d72ff16c2b",
+        "path": [
+          "verb",
+          "addReference"
+        ]
+      },
+      {
+        "id": "7340d6e87bc2c4f22a68c6b3e59c901214e6ce3df9b36818a5c31f3742e9efc5",
+        "path": [
+          "verb",
+          "file"
+        ]
+      },
+      {
+        "id": "9725116fc4979bb06462c0e8c7448743727212c394a09d4163114aedf8c9b0d1",
+        "path": [
+          "write",
+          "addReference",
+          "references"
+        ]
+      },
+      {
+        "id": "5d46a8a694e73a8a909fa45779a43e6ea7889d92bfabb99a7077a26f34cde477",
+        "path": [
+          "write",
+          "file",
+          "numbers"
+        ]
+      },
+      {
+        "id": "65890f9e3f0cb38b8f5672e81745ef6a13f0ba632433d0e1feb1b1c640ce0258",
+        "path": [
+          "write",
+          "file",
+          "topics"
+        ]
+      },
+      {
+        "id": "ecf18f80823b535651cb345c81792ba9dc73df8cad80e55aa55827b7ea10bad0",
+        "path": [
+          "verb",
+          "addComment"
+        ]
+      },
+      {
+        "id": "cec7dbeb3ae0d7334ad7056ba8538c7a0c586b15d6a17e2745930f5432583360",
+        "path": [
+          "write",
+          "addComment",
+          "comments"
+        ]
+      }
+    ]
+  },
+  "source": "import {\n  handler,\n  pattern,\n  type PerSpace,\n  type Statement,\n  UI,\n  type Verb,\n} from \"@commonfabric/pattern-language\";\nimport {\n  compareRowKeys,\n  compareText,\n  compositeKey,\n  type Integer,\n  type LocalRelation,\n  requestId,\n  require,\n  rowKey,\n  seedRows,\n  submit,\n  template,\n  type TopicsPresentation,\n} from \"@commonfabric/pattern-language/prototype\";\n\ninterface NumberSlot {\n  number: Integer;\n}\n\ninterface Topic extends Statement {\n  number: Integer;\n  title: string;\n  body: string;\n}\n\ninterface Reference extends Statement {\n  sourceId: string;\n  targetId: string;\n}\n\ninterface Comment extends Statement {\n  topicId: string;\n  body: string;\n  postedAt: Integer;\n}\n\ninterface AddComment {\n  topicId: string;\n  body: string;\n}\n\ninterface Board {\n  numbers: PerSpace<LocalRelation<NumberSlot, \"writer\">>;\n  topics: PerSpace<LocalRelation<Topic, \"issuer\">>;\n  references: PerSpace<LocalRelation<Reference, \"issuer\">>;\n  comments: PerSpace<LocalRelation<Comment, \"issuer\">>;\n}\n\ninterface FileTopic {\n  title: string;\n  body: string;\n}\n\ninterface AddReference {\n  sourceId: string;\n  targetId: string;\n}\n\ninterface Visible {\n  topics: { $key: string; number: Integer; title: string; body: string }[];\n  references: { sourceId: string; targetId: string }[];\n}\n\ninterface Verbs {\n  file: Verb<FileTopic>;\n  addComment: Verb<AddComment>;\n  addReference: Verb<AddReference>;\n}\n\ntype BoardActions = Verbs & {\n  searchTopics: Verb<{ query: string }>;\n  clearTopicSearch: Verb<Record<string, never>>;\n  openTopic: Verb<{ row: string }>;\n};\n\ntype Output = Visible & Verbs & { [UI]: unknown };\nexport const initial = seedRows({ numbers: { last: { number: 0 } } });\n\nconst fileTopic = handler<FileTopic, Pick<Board, \"numbers\" | \"topics\">>(\n  (event, { numbers, topics }) => {\n    const title = event.title.trim();\n    require(title !== \"\");\n    const number = numbers.field(\"last\", \"number\")! + 1;\n    topics.putKey(compositeKey(number), {\n      number: number,\n      title: title,\n      body: event.body,\n    });\n    numbers.putKey(\"last\", { number: number });\n  },\n);\n\nconst linkTopic = handler<AddReference, Pick<Board, \"topics\" | \"references\">>(\n  (event, { topics, references }, { issuer }) => {\n    require(topics.field(event.sourceId, \"issuer\") === issuer);\n    require(topics.hasKey(event.targetId));\n    require(event.sourceId !== event.targetId);\n    const key = compositeKey(event.sourceId, event.targetId);\n    references.putKey(key, {\n      sourceId: event.sourceId,\n      targetId: event.targetId,\n    }, references.hasKey(key) === false);\n  },\n);\n\nconst addComment = handler<AddComment, Pick<Board, \"topics\" | \"comments\">>(\n  (event, { topics, comments }, { issuer, time }) => {\n    const body = event.body.trim();\n    require(body !== \"\");\n    require(topics.hasKey(event.topicId));\n    comments.putKey(compositeKey(issuer, requestId()), {\n      topicId: event.topicId,\n      body: body,\n      postedAt: time,\n    });\n  },\n);\n\nexport default pattern<Board, Output>((\n  { numbers, topics, references, comments },\n) => ({\n  topics: topics.toSorted((a, b) =>\n    (b.number - a.number) || compareRowKeys(a, b)\n  ).slice(0, 50)\n    .map((row) => ({\n      $key: rowKey(row),\n      number: row.number,\n      title: row.title,\n      body: row.body,\n    })),\n  references: references.toSorted((a, b) =>\n    compareText(a.sourceId, b.sourceId) ||\n    compareText(a.targetId, b.targetId) ||\n    compareRowKeys(a, b)\n  ).map((row) => ({ sourceId: row.sourceId, targetId: row.targetId })),\n  file: fileTopic({ numbers, topics }),\n  addComment: addComment({ topics, comments }),\n  addReference: linkTopic({ topics, references }),\n  [UI]: template(\n    \"topics\",\n    (view: TopicsPresentation, verbs: BoardActions) => (\n      <div className=\"topics topics-editorial\">\n        <section className=\"topic-board\" aria-label=\"Topic board\">\n          <div className=\"topic-board-header\">\n            <h2>Board</h2>\n            <form className=\"form\" onSubmit={submit(verbs.searchTopics)}>\n              <label className=\"field\">\n                Search topics<input name=\"query\" maxLength={500} required />\n              </label>\n              <button type=\"submit\">Search</button>\n            </form>\n            {view.searchNotice &&\n              <p className=\"meta\" role=\"status\">{view.searchNotice}</p>}\n            {view.searching && (\n              <button\n                type=\"button\"\n                className=\"text-button\"\n                onClick={() => verbs.clearTopicSearch({})}\n              >\n                Clear search\n              </button>\n            )}\n          </div>\n          {view.hasTopics\n            ? (\n              <div className=\"topic-cards\">\n                {view.rows.map((topic) => (\n                  <article key={topic.$key} className=\"topic-card\">\n                    <span className=\"topic-badge\">{topic.badge}</span>\n                    <div className=\"topic-card-copy\">\n                      <h3>{topic.cardTitle}</h3>\n                      {topic.snippet && (\n                        <p className=\"topic-snippet\">{topic.snippet}</p>\n                      )}\n                      {topic.cardMeta && (\n                        <p className=\"topic-caption\">{topic.cardMeta}</p>\n                      )}\n                    </div>\n                    <button\n                      type=\"button\"\n                      className=\"topic-link\"\n                      aria-label={topic.label}\n                      aria-pressed={topic.selected}\n                      onClick={() =>\n                        verbs.openTopic({ row: topic.$key })}\n                    >\n                      Open\n                    </button>\n                  </article>\n                ))}\n              </div>\n            )\n            : <p className=\"empty\">{view.emptyNotice}</p>}\n          <section className=\"topic-filing\" data-writer-only=\"\">\n            <h3>File a topic</h3>\n            <form className=\"form\" onSubmit={submit(verbs.file)}>\n              <label className=\"field\">\n                Title<input name=\"title\" maxLength={120} required />\n              </label>\n              <label className=\"field\">\n                Description<textarea name=\"body\" maxLength={4000} />\n              </label>\n              <button type=\"submit\" className=\"primary\">File topic</button>\n            </form>\n          </section>\n        </section>\n        <div className=\"topic-detail\">\n          {view.topicNotice && (\n            <p className=\"meta\" role=\"status\">{view.topicNotice}</p>\n          )}\n          {view.detail.map((topic) => (\n            <article key={topic.$key} className=\"topic-detail-item\">\n              <div className=\"topic-detail-header\">\n                <span className=\"topic-badge\">{topic.badge}</span>\n                <h2 aria-label={topic.title}>{topic.heading}</h2>\n              </div>\n              {topic.byline && (\n                <p className=\"topic-caption topic-byline\">{topic.byline}</p>\n              )}\n              <section className=\"topic-section\">\n                <h3>Body</h3>\n                {topic.body\n                  ? <p className=\"message-text\">{topic.body}</p>\n                  : <p className=\"empty\">No body yet.</p>}\n              </section>\n              <section className=\"topic-section\">\n                <h3>Links</h3>\n                {topic.archiveLinks.map((link) => (\n                  <div key={link.$key} className=\"topic-detail-link\">\n                    {link.kind && (\n                      <span className=\"topic-badge topic-link-badge\">\n                        {link.kind}\n                      </span>\n                    )}\n                    {link.hasWebUrl\n                      ? (\n                        <a\n                          href={link.safeUrl}\n                          data-external-link=\"\"\n                          target=\"_blank\"\n                          rel=\"noopener noreferrer\"\n                        >\n                          {link.linkLabel}\n                        </a>\n                      )\n                      : <span>{link.linkLabel}</span>}\n                    {link.linkByline && (\n                      <span className=\"topic-caption\">{link.linkByline}</span>\n                    )}\n                  </div>\n                ))}\n                {topic.hasReferences\n                  ? (\n                    <div className=\"topic-references\">\n                      {topic.references.map((reference) => (\n                        <button\n                          key={reference.$key}\n                          type=\"button\"\n                          className=\"text-button\"\n                          onClick={() =>\n                            verbs.openTopic({ row: reference.$key })}\n                        >\n                          {reference.label}\n                        </button>\n                      ))}\n                    </div>\n                  )\n                  : <p className=\"empty\">No related topics yet.</p>}\n                {topic.canReference && (\n                  <form\n                    className=\"form\"\n                    onSubmit={submit(verbs.addReference, {\n                      sourceId: topic.$key,\n                    })}\n                  >\n                    <label className=\"field\">\n                      Related topic<select name=\"targetId\">\n                        {topic.choices.map((choice) => (\n                          <option key={choice.$key} value={choice.$key}>\n                            {choice.label}\n                          </option>\n                        ))}\n                      </select>\n                    </label>\n                    <button type=\"submit\" className=\"primary\">\n                      Add reference\n                    </button>\n                  </form>\n                )}\n              </section>\n              {topic.hasDiscussion && (\n                <section className=\"topic-section\">\n                  <h3>Thread</h3>\n                  {topic.comments.length\n                    ? (\n                      <div className=\"topic-comments\">\n                        {topic.comments.map((comment) => (\n                          <article key={comment.$key} className=\"topic-comment\">\n                            <div className=\"topic-comment-meta\">\n                              {comment.commentAuthor && (\n                                <span className=\"topic-comment-author\">\n                                  {comment.commentAuthor}\n                                </span>\n                              )}\n                              {comment.commentTime && (\n                                <span className=\"topic-caption\">\n                                  {comment.commentTime}\n                                </span>\n                              )}\n                            </div>\n                            <p className=\"message-text\">\n                              {comment.commentBody}\n                            </p>\n                          </article>\n                        ))}\n                      </div>\n                    )\n                    : <p className=\"empty\">No comments yet.</p>}\n                  {topic.canComment && (\n                    <form\n                      className=\"form\"\n                      onSubmit={submit(verbs.addComment, {\n                        topicId: topic.$key,\n                      })}\n                    >\n                      <label className=\"field\">\n                        Comment<textarea name=\"body\" required />\n                      </label>\n                      <button type=\"submit\" className=\"primary\">\n                        Post comment\n                      </button>\n                    </form>\n                  )}\n                </section>\n              )}\n              {topic.hasBacklinks && (\n                <section className=\"topic-section\">\n                  <h3>Referenced by</h3>\n                  <div className=\"topic-references\">\n                    {topic.backlinks.map((backlink) => (\n                      <button\n                        key={backlink.$key}\n                        type=\"button\"\n                        className=\"text-button\"\n                        onClick={() => verbs.openTopic({ row: backlink.$key })}\n                      >\n                        {backlink.label}\n                      </button>\n                    ))}\n                  </div>\n                </section>\n              )}\n            </article>\n          ))}\n        </div>\n      </div>\n    ),\n  ),\n}));\n",
+  "display": {
+    "title": "Topics",
+    "verbs": {
+      "file": {
+        "args": {
+          "title": {
+            "type": "string",
+            "required": true
+          },
+          "body": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "addComment": {
+        "args": {
+          "topicId": {
+            "type": "string",
+            "required": true
+          },
+          "body": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "addReference": {
+        "args": {
+          "sourceId": {
+            "type": "string",
+            "required": true
+          },
+          "targetId": {
+            "type": "string",
+            "required": true
+          }
+        }
+      }
+    },
+    "template": [
+      {
+        "presentation": "topics",
+        "children": [
+          {
+            "tag": "div",
+            "attrs": {
+              "class": "topics topics-editorial"
+            },
+            "children": [
+              {
+                "tag": "section",
+                "attrs": {
+                  "class": "topic-board",
+                  "aria-label": "Topic board"
+                },
+                "children": [
+                  {
+                    "tag": "div",
+                    "attrs": {
+                      "class": "topic-board-header"
+                    },
+                    "children": [
+                      {
+                        "tag": "h2",
+                        "attrs": {},
+                        "children": [
+                          "Board"
+                        ]
+                      },
+                      {
+                        "tag": "form",
+                        "attrs": {
+                          "class": "form"
+                        },
+                        "children": [
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " Search topics",
+                              {
+                                "tag": "input",
+                                "attrs": {
+                                  "name": "query",
+                                  "maxlength": 500,
+                                  "required": true
+                                },
+                                "children": [],
+                                "field": "query"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "button",
+                            "attrs": {
+                              "type": "submit"
+                            },
+                            "children": [
+                              "Search"
+                            ]
+                          }
+                        ],
+                        "action": {
+                          "verb": "searchTopics",
+                          "args": {},
+                          "local": true
+                        }
+                      },
+                      {
+                        "test": {
+                          "slot": "searchNotice"
+                        },
+                        "yes": [
+                          {
+                            "tag": "p",
+                            "attrs": {
+                              "class": "meta",
+                              "role": "status"
+                            },
+                            "children": [
+                              {
+                                "slot": "searchNotice"
+                              }
+                            ]
+                          }
+                        ],
+                        "no": []
+                      },
+                      {
+                        "test": {
+                          "slot": "searching"
+                        },
+                        "yes": [
+                          {
+                            "tag": "button",
+                            "attrs": {
+                              "type": "button",
+                              "class": "text-button"
+                            },
+                            "children": [
+                              " Clear search "
+                            ],
+                            "action": {
+                              "verb": "clearTopicSearch",
+                              "args": {},
+                              "local": true
+                            }
+                          }
+                        ],
+                        "no": []
+                      }
+                    ]
+                  },
+                  {
+                    "test": {
+                      "slot": "hasTopics"
+                    },
+                    "yes": [
+                      {
+                        "tag": "div",
+                        "attrs": {
+                          "class": "topic-cards"
+                        },
+                        "children": [
+                          {
+                            "rows": {
+                              "slot": "rows"
+                            },
+                            "key": "$key",
+                            "item": {
+                              "tag": "article",
+                              "attrs": {
+                                "class": "topic-card"
+                              },
+                              "children": [
+                                {
+                                  "tag": "span",
+                                  "attrs": {
+                                    "class": "topic-badge"
+                                  },
+                                  "children": [
+                                    {
+                                      "slot": "badge"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "tag": "div",
+                                  "attrs": {
+                                    "class": "topic-card-copy"
+                                  },
+                                  "children": [
+                                    {
+                                      "tag": "h3",
+                                      "attrs": {},
+                                      "children": [
+                                        {
+                                          "slot": "cardTitle"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "test": {
+                                        "slot": "snippet"
+                                      },
+                                      "yes": [
+                                        {
+                                          "tag": "p",
+                                          "attrs": {
+                                            "class": "topic-snippet"
+                                          },
+                                          "children": [
+                                            {
+                                              "slot": "snippet"
+                                            }
+                                          ]
+                                        }
+                                      ],
+                                      "no": []
+                                    },
+                                    {
+                                      "test": {
+                                        "slot": "cardMeta"
+                                      },
+                                      "yes": [
+                                        {
+                                          "tag": "p",
+                                          "attrs": {
+                                            "class": "topic-caption"
+                                          },
+                                          "children": [
+                                            {
+                                              "slot": "cardMeta"
+                                            }
+                                          ]
+                                        }
+                                      ],
+                                      "no": []
+                                    }
+                                  ]
+                                },
+                                {
+                                  "tag": "button",
+                                  "attrs": {
+                                    "type": "button",
+                                    "class": "topic-link",
+                                    "aria-label": {
+                                      "slot": "label"
+                                    },
+                                    "aria-pressed": {
+                                      "slot": "selected"
+                                    }
+                                  },
+                                  "children": [
+                                    " Open "
+                                  ],
+                                  "action": {
+                                    "verb": "openTopic",
+                                    "args": {
+                                      "row": {
+                                        "slot": "$key"
+                                      }
+                                    },
+                                    "local": true
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ],
+                    "no": [
+                      {
+                        "tag": "p",
+                        "attrs": {
+                          "class": "empty"
+                        },
+                        "children": [
+                          {
+                            "slot": "emptyNotice"
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "section",
+                    "attrs": {
+                      "class": "topic-filing",
+                      "data-writer-only": ""
+                    },
+                    "children": [
+                      {
+                        "tag": "h3",
+                        "attrs": {},
+                        "children": [
+                          "File a topic"
+                        ]
+                      },
+                      {
+                        "tag": "form",
+                        "attrs": {
+                          "class": "form"
+                        },
+                        "children": [
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " Title",
+                              {
+                                "tag": "input",
+                                "attrs": {
+                                  "name": "title",
+                                  "maxlength": 120,
+                                  "required": true
+                                },
+                                "children": [],
+                                "field": "title"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " Description",
+                              {
+                                "tag": "textarea",
+                                "attrs": {
+                                  "name": "body",
+                                  "maxlength": 4000
+                                },
+                                "children": [],
+                                "field": "body"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "button",
+                            "attrs": {
+                              "type": "submit",
+                              "class": "primary"
+                            },
+                            "children": [
+                              "File topic"
+                            ]
+                          }
+                        ],
+                        "action": {
+                          "verb": "file",
+                          "args": {}
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "div",
+                "attrs": {
+                  "class": "topic-detail"
+                },
+                "children": [
+                  {
+                    "test": {
+                      "slot": "topicNotice"
+                    },
+                    "yes": [
+                      {
+                        "tag": "p",
+                        "attrs": {
+                          "class": "meta",
+                          "role": "status"
+                        },
+                        "children": [
+                          {
+                            "slot": "topicNotice"
+                          }
+                        ]
+                      }
+                    ],
+                    "no": []
+                  },
+                  {
+                    "rows": {
+                      "slot": "detail"
+                    },
+                    "key": "$key",
+                    "item": {
+                      "tag": "article",
+                      "attrs": {
+                        "class": "topic-detail-item"
+                      },
+                      "children": [
+                        {
+                          "tag": "div",
+                          "attrs": {
+                            "class": "topic-detail-header"
+                          },
+                          "children": [
+                            {
+                              "tag": "span",
+                              "attrs": {
+                                "class": "topic-badge"
+                              },
+                              "children": [
+                                {
+                                  "slot": "badge"
+                                }
+                              ]
+                            },
+                            {
+                              "tag": "h2",
+                              "attrs": {
+                                "aria-label": {
+                                  "slot": "title"
+                                }
+                              },
+                              "children": [
+                                {
+                                  "slot": "heading"
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "test": {
+                            "slot": "byline"
+                          },
+                          "yes": [
+                            {
+                              "tag": "p",
+                              "attrs": {
+                                "class": "topic-caption topic-byline"
+                              },
+                              "children": [
+                                {
+                                  "slot": "byline"
+                                }
+                              ]
+                            }
+                          ],
+                          "no": []
+                        },
+                        {
+                          "tag": "section",
+                          "attrs": {
+                            "class": "topic-section"
+                          },
+                          "children": [
+                            {
+                              "tag": "h3",
+                              "attrs": {},
+                              "children": [
+                                "Body"
+                              ]
+                            },
+                            {
+                              "test": {
+                                "slot": "body"
+                              },
+                              "yes": [
+                                {
+                                  "tag": "p",
+                                  "attrs": {
+                                    "class": "message-text"
+                                  },
+                                  "children": [
+                                    {
+                                      "slot": "body"
+                                    }
+                                  ]
+                                }
+                              ],
+                              "no": [
+                                {
+                                  "tag": "p",
+                                  "attrs": {
+                                    "class": "empty"
+                                  },
+                                  "children": [
+                                    "No body yet."
+                                  ]
+                                }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "tag": "section",
+                          "attrs": {
+                            "class": "topic-section"
+                          },
+                          "children": [
+                            {
+                              "tag": "h3",
+                              "attrs": {},
+                              "children": [
+                                "Links"
+                              ]
+                            },
+                            {
+                              "rows": {
+                                "slot": "archiveLinks"
+                              },
+                              "key": "$key",
+                              "item": {
+                                "tag": "div",
+                                "attrs": {
+                                  "class": "topic-detail-link"
+                                },
+                                "children": [
+                                  {
+                                    "test": {
+                                      "slot": "kind"
+                                    },
+                                    "yes": [
+                                      {
+                                        "tag": "span",
+                                        "attrs": {
+                                          "class": "topic-badge topic-link-badge"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "kind"
+                                          }
+                                        ]
+                                      }
+                                    ],
+                                    "no": []
+                                  },
+                                  {
+                                    "test": {
+                                      "slot": "hasWebUrl"
+                                    },
+                                    "yes": [
+                                      {
+                                        "tag": "a",
+                                        "attrs": {
+                                          "href": {
+                                            "slot": "safeUrl"
+                                          },
+                                          "data-external-link": "",
+                                          "target": "_blank",
+                                          "rel": "noopener noreferrer"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "linkLabel"
+                                          }
+                                        ]
+                                      }
+                                    ],
+                                    "no": [
+                                      {
+                                        "tag": "span",
+                                        "attrs": {},
+                                        "children": [
+                                          {
+                                            "slot": "linkLabel"
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  },
+                                  {
+                                    "test": {
+                                      "slot": "linkByline"
+                                    },
+                                    "yes": [
+                                      {
+                                        "tag": "span",
+                                        "attrs": {
+                                          "class": "topic-caption"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "linkByline"
+                                          }
+                                        ]
+                                      }
+                                    ],
+                                    "no": []
+                                  }
+                                ]
+                              }
+                            },
+                            {
+                              "test": {
+                                "slot": "hasReferences"
+                              },
+                              "yes": [
+                                {
+                                  "tag": "div",
+                                  "attrs": {
+                                    "class": "topic-references"
+                                  },
+                                  "children": [
+                                    {
+                                      "rows": {
+                                        "slot": "references"
+                                      },
+                                      "key": "$key",
+                                      "item": {
+                                        "tag": "button",
+                                        "attrs": {
+                                          "type": "button",
+                                          "class": "text-button"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "label"
+                                          }
+                                        ],
+                                        "action": {
+                                          "verb": "openTopic",
+                                          "args": {
+                                            "row": {
+                                              "slot": "$key"
+                                            }
+                                          },
+                                          "local": true
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              ],
+                              "no": [
+                                {
+                                  "tag": "p",
+                                  "attrs": {
+                                    "class": "empty"
+                                  },
+                                  "children": [
+                                    "No related topics yet."
+                                  ]
+                                }
+                              ]
+                            },
+                            {
+                              "test": {
+                                "slot": "canReference"
+                              },
+                              "yes": [
+                                {
+                                  "tag": "form",
+                                  "attrs": {
+                                    "class": "form"
+                                  },
+                                  "children": [
+                                    {
+                                      "tag": "label",
+                                      "attrs": {
+                                        "class": "field"
+                                      },
+                                      "children": [
+                                        " Related topic",
+                                        {
+                                          "tag": "select",
+                                          "attrs": {
+                                            "name": "targetId"
+                                          },
+                                          "children": [
+                                            {
+                                              "rows": {
+                                                "slot": "choices"
+                                              },
+                                              "key": "$key",
+                                              "item": {
+                                                "tag": "option",
+                                                "attrs": {
+                                                  "value": {
+                                                    "slot": "$key"
+                                                  }
+                                                },
+                                                "children": [
+                                                  {
+                                                    "slot": "label"
+                                                  }
+                                                ]
+                                              }
+                                            }
+                                          ]
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "tag": "button",
+                                      "attrs": {
+                                        "type": "submit",
+                                        "class": "primary"
+                                      },
+                                      "children": [
+                                        " Add reference "
+                                      ]
+                                    }
+                                  ],
+                                  "action": {
+                                    "verb": "addReference",
+                                    "args": {
+                                      "sourceId": {
+                                        "slot": "$key"
+                                      }
+                                    }
+                                  }
+                                }
+                              ],
+                              "no": []
+                            }
+                          ]
+                        },
+                        {
+                          "test": {
+                            "slot": "hasDiscussion"
+                          },
+                          "yes": [
+                            {
+                              "tag": "section",
+                              "attrs": {
+                                "class": "topic-section"
+                              },
+                              "children": [
+                                {
+                                  "tag": "h3",
+                                  "attrs": {},
+                                  "children": [
+                                    "Thread"
+                                  ]
+                                },
+                                {
+                                  "test": {
+                                    "op": "get",
+                                    "args": [
+                                      {
+                                        "slot": "comments"
+                                      },
+                                      "length"
+                                    ]
+                                  },
+                                  "yes": [
+                                    {
+                                      "tag": "div",
+                                      "attrs": {
+                                        "class": "topic-comments"
+                                      },
+                                      "children": [
+                                        {
+                                          "rows": {
+                                            "slot": "comments"
+                                          },
+                                          "key": "$key",
+                                          "item": {
+                                            "tag": "article",
+                                            "attrs": {
+                                              "class": "topic-comment"
+                                            },
+                                            "children": [
+                                              {
+                                                "tag": "div",
+                                                "attrs": {
+                                                  "class": "topic-comment-meta"
+                                                },
+                                                "children": [
+                                                  {
+                                                    "test": {
+                                                      "slot": "commentAuthor"
+                                                    },
+                                                    "yes": [
+                                                      {
+                                                        "tag": "span",
+                                                        "attrs": {
+                                                          "class": "topic-comment-author"
+                                                        },
+                                                        "children": [
+                                                          {
+                                                            "slot": "commentAuthor"
+                                                          }
+                                                        ]
+                                                      }
+                                                    ],
+                                                    "no": []
+                                                  },
+                                                  {
+                                                    "test": {
+                                                      "slot": "commentTime"
+                                                    },
+                                                    "yes": [
+                                                      {
+                                                        "tag": "span",
+                                                        "attrs": {
+                                                          "class": "topic-caption"
+                                                        },
+                                                        "children": [
+                                                          {
+                                                            "slot": "commentTime"
+                                                          }
+                                                        ]
+                                                      }
+                                                    ],
+                                                    "no": []
+                                                  }
+                                                ]
+                                              },
+                                              {
+                                                "tag": "p",
+                                                "attrs": {
+                                                  "class": "message-text"
+                                                },
+                                                "children": [
+                                                  {
+                                                    "slot": "commentBody"
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  ],
+                                  "no": [
+                                    {
+                                      "tag": "p",
+                                      "attrs": {
+                                        "class": "empty"
+                                      },
+                                      "children": [
+                                        "No comments yet."
+                                      ]
+                                    }
+                                  ]
+                                },
+                                {
+                                  "test": {
+                                    "slot": "canComment"
+                                  },
+                                  "yes": [
+                                    {
+                                      "tag": "form",
+                                      "attrs": {
+                                        "class": "form"
+                                      },
+                                      "children": [
+                                        {
+                                          "tag": "label",
+                                          "attrs": {
+                                            "class": "field"
+                                          },
+                                          "children": [
+                                            " Comment",
+                                            {
+                                              "tag": "textarea",
+                                              "attrs": {
+                                                "name": "body",
+                                                "required": true
+                                              },
+                                              "children": [],
+                                              "field": "body"
+                                            }
+                                          ]
+                                        },
+                                        {
+                                          "tag": "button",
+                                          "attrs": {
+                                            "type": "submit",
+                                            "class": "primary"
+                                          },
+                                          "children": [
+                                            " Post comment "
+                                          ]
+                                        }
+                                      ],
+                                      "action": {
+                                        "verb": "addComment",
+                                        "args": {
+                                          "topicId": {
+                                            "slot": "$key"
+                                          }
+                                        }
+                                      }
+                                    }
+                                  ],
+                                  "no": []
+                                }
+                              ]
+                            }
+                          ],
+                          "no": []
+                        },
+                        {
+                          "test": {
+                            "slot": "hasBacklinks"
+                          },
+                          "yes": [
+                            {
+                              "tag": "section",
+                              "attrs": {
+                                "class": "topic-section"
+                              },
+                              "children": [
+                                {
+                                  "tag": "h3",
+                                  "attrs": {},
+                                  "children": [
+                                    "Referenced by"
+                                  ]
+                                },
+                                {
+                                  "tag": "div",
+                                  "attrs": {
+                                    "class": "topic-references"
+                                  },
+                                  "children": [
+                                    {
+                                      "rows": {
+                                        "slot": "backlinks"
+                                      },
+                                      "key": "$key",
+                                      "item": {
+                                        "tag": "button",
+                                        "attrs": {
+                                          "type": "button",
+                                          "class": "text-button"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "label"
+                                          }
+                                        ],
+                                        "action": {
+                                          "verb": "openTopic",
+                                          "args": {
+                                            "row": {
+                                              "slot": "$key"
+                                            }
+                                          },
+                                          "local": true
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          ],
+                          "no": []
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

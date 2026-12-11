@@ -113,6 +113,28 @@ personal chat instances, and plans with restricted row reads follow the
 per-actor read path. A changed commit drops the old shared read. A replay or
 no-op retains it. Reopening the store clears all prepared reads.
 
+## Loading a cold row image
+
+The ordinary view endpoint and initial scoped subscription can build a missing
+image for an established partition using a separate read-only SQLite connection.
+The blocking worker reads one durable snapshot and builds its columns without
+holding the space's writer lock. The host permits one of these builds per space
+and four across the process. A candidate is limited to 8,192 rows and 8 MiB of
+stored row data and identifiers.
+
+Final admission and publication run under the space lock. The host rechecks the
+session and compares the partition, database ID and generation, plan digest, and
+revision. A mismatched candidate is dropped. The tests hold a read-only snapshot
+open across an independent vote commit and verify that the final response
+contains the new revision and vote. The cold and subsequent warm read issue zero
+full partition scans on the writer connection in the focused fixture.
+
+New partitions, indexed window and collection reads, and existing fallback paths
+retain their own read logic. A bounded build that fails or races a write may
+still fall back to a scan under the writer lock. Per-relation loading and
+catch-up, independent readers of every durable root, and park resource floors
+remain open.
+
 ## Collection thread reads
 
 `GET /api/collection-thread` takes `workload`, `relation`, `root`, and an
@@ -219,8 +241,33 @@ writer admission. Its SQLite transaction stores the outcome under the full
 source retry key before the source acknowledges it. Restart redelivers pending
 events, and restore preserves the target's retained outcomes. A cycle stops at
 eight hops with a retained outcome. The [live rule test](tests/public_rules.py)
-exercises lock refusal, restart, restore, and the hop bound. Cross-server
-writes, label and integrity translation, and authority spending remain open.
+exercises lock refusal, restart, restore, and the hop bound.
+
+A public rule can also specify `remote` with the name of an installed peer
+import on the source space. The target's operator grants that single route in
+`peers.json` under `rule_inboxes`. An entry names `source_did`, `source_store`,
+`source_generation`, the exact rule `operation` digest, `target`, `workload`,
+`action`, and the local `target_actor`. The digest is SHA-256 of the source
+host's serialized rule descriptor, with its field map ordered. Both ends use the
+existing authenticated TLS connection. The target grants the explicit public
+route and runs the event as the pinned local writer, whose admission is checked
+by the sequencer. The wire supports up to 16 scalar arguments and 32 KiB of
+argument bytes.
+
+The source stages the generation alongside the pending event. The receipt names
+the exact offer by fingerprint and returns only the target's durable status. A
+disconnection or route denial leaves the source event pending: the target might
+already have committed. Replacing or removing the target grant takes effect on
+restart. A source restore does not resend a pending offer from a previous
+generation. The source records a generation-change disposition with an
+unconfirmed target outcome.
+
+The [two-process test](tests/public_rule_peers.py) pauses the encrypted offer
+and receipt separately. It checks source crash before delivery, target commit
+followed by a lost receipt, replay across both restarts, generation refusal, and
+revoked target writer admission. Live grant revocation ordering, cross-server
+restore reconciliation, label and integrity translation, and authority spending
+remain open.
 
 ## Upgrade a retained Lunch Poll
 
@@ -238,8 +285,9 @@ starts with the host position open for an explicitly claiming participant. The
 first join hosts a fresh poll. Joined participants can take over during the
 poll. Authority follows the authenticated session identity, including when
 participants use the same display name. Updating a title keeps its option key
-and votes. The authored original has option removal and artwork, which remain
-outside this local control.
+and votes. The v4 to v5 transition adds host-confirmed removal. The option
+disappears from rankings and tallies, while each voter retains ownership of the
+original statement. Source artwork remains open.
 
 The command verifies the predecessor digest and stable field identities. These
 transitions retain existing rows and receipts. The
