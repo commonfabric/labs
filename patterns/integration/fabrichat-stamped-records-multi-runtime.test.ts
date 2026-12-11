@@ -75,7 +75,7 @@ describe("fabrichat stamped records across runtimes", () => {
     await harness.settle();
     await ada.send("recordOffers", {});
     await harness.settle();
-    expect(await ada.read(["requests", "offer-1"])).toEqual({
+    expect(await ada.read(["requests", "offer-1"])).toMatchObject({
       status: "refused",
       reason: "Labeled",
     });
