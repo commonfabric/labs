@@ -60,6 +60,10 @@ type Value =
   | { op: "calendarField"; field: "date" | "timezone" }
   | { op: "civilDate"; value: Value; style: "full" | "medium" };
 
+type ActionArgument = Value | { recordArg: Record<string, ActionArgument> } | {
+  arrayArg: ActionArgument[];
+};
+
 export type TemplateNode =
   | Value
   | {
@@ -68,7 +72,7 @@ export type TemplateNode =
     children: TemplateNode[];
     action?: {
       verb: string;
-      args: Record<string, Value>;
+      args: Record<string, ActionArgument>;
       local?: true;
       activation?: "browser";
     };
@@ -101,6 +105,7 @@ export type TemplateNode =
       collection: string;
       verb: string;
       additionalVerbs?: string[];
+      referenceVerbs?: string[];
       owner: string;
       inputTypes?: Record<string, "string" | "integer" | "boolean">;
       state?: {
@@ -284,6 +289,7 @@ export function lowerTemplate(
   checker: ts.TypeChecker,
   libraryMethod: (call: ts.CallExpression, name: string) => boolean,
   verbs: Record<string, { args: Record<string, Input> }>,
+  typedInputs: Readonly<Record<string, Record<string, unknown>>>,
   intrinsic: (node: ts.Identifier, name: string) => boolean,
   symbol: (node: ts.Node) => ts.Symbol,
   refuse: Refuse,
@@ -303,6 +309,15 @@ export function lowerTemplate(
   searchArchive: { output: string; fields: string[] } | undefined,
   discussionActivity: string | undefined,
   publicReferences: boolean,
+  fieldReference: (
+    verb: string,
+    owner: string,
+    collection: string,
+    hasState: boolean,
+  ) => boolean,
+  itemWindow:
+    | { output: string; collection: string; fields: string[] }
+    | undefined,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -1386,6 +1401,9 @@ export function lowerTemplate(
         ...(perUser ? { perUser: true } : {}),
       };
     }
+    const referenceVerbs = [...wireNames].filter((verb) =>
+      fieldReference(verb, owner.text, collection, owned !== undefined)
+    );
     useChild(child);
     return {
       child: {
@@ -1400,6 +1418,7 @@ export function lowerTemplate(
         collection,
         verb: actionName,
         ...(additionalVerbs.length ? { additionalVerbs } : {}),
+        ...(referenceVerbs.length ? { referenceVerbs } : {}),
         owner: owner.text,
         ...(inputTypes ? { inputTypes } : {}),
         ...(owned ? { state: owned } : {}),
@@ -1424,15 +1443,75 @@ export function lowerTemplate(
     };
   }
 
+  function actionArgument(
+    expression: ts.Expression,
+    scope: Scope,
+    depth = 0,
+  ): ActionArgument {
+    if (depth > 6) {
+      return refuse(expression, "Use at most six levels in an event argument");
+    }
+    if (ts.isArrayLiteralExpression(expression)) {
+      if (expression.elements.length > 128) {
+        return refuse(expression, "Bind at most 128 event array entries");
+      }
+      return {
+        arrayArg: expression.elements.map((element) =>
+          actionArgument(element, scope, depth + 1)
+        ),
+      };
+    }
+    if (ts.isObjectLiteralExpression(expression)) {
+      if (expression.properties.length > 32) {
+        return refuse(expression, "Bind at most 32 event record fields");
+      }
+      const recordArg: Record<string, ActionArgument> = Object.create(null);
+      for (const field of expression.properties) {
+        if (
+          !ts.isPropertyAssignment(field) ||
+          !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) ||
+          ["__proto__", "constructor", "prototype"].includes(field.name.text) ||
+          Object.hasOwn(recordArg, field.name.text)
+        ) {
+          return refuse(field, "Bind distinct named event record fields");
+        }
+        recordArg[field.name.text] = actionArgument(
+          field.initializer,
+          scope,
+          depth + 1,
+        );
+      }
+      return { recordArg };
+    }
+    const value = scalar(expression, scope);
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      return refuse(
+        expression,
+        "Use a safe integer in a structured event argument",
+      );
+    }
+    if (
+      value !== null && typeof value === "object" &&
+      (!("slot" in value) || value.slot !== "$key")
+    ) {
+      return refuse(
+        expression,
+        "Use literal event members or the current row key",
+      );
+    }
+    return value;
+  }
+
   function bind(
     expression: ts.Expression,
     name: string,
     scope: Scope,
-  ): Record<string, Value> {
+    structured = false,
+  ): Record<string, ActionArgument> {
     if (!ts.isObjectLiteralExpression(expression)) {
       return refuse(expression, "Bind declared action arguments by name");
     }
-    const args: Record<string, Value> = Object.create(null);
+    const args: Record<string, ActionArgument> = Object.create(null);
     for (const property of expression.properties) {
       if (
         !ts.isPropertyAssignment(property) || !ts.isIdentifier(property.name) ||
@@ -1441,7 +1520,24 @@ export function lowerTemplate(
       ) {
         return refuse(property, "Use a distinct declared action argument name");
       }
-      args[property.name.text] = scalar(property.initializer, scope);
+      const value = property.initializer;
+      if (
+        ts.isArrayLiteralExpression(value) ||
+        ts.isObjectLiteralExpression(value)
+      ) {
+        if (
+          !structured || !Object.hasOwn(verbs, name) ||
+          !Object.hasOwn(typedInputs[name] ?? {}, property.name.text)
+        ) {
+          return refuse(
+            value,
+            "Bind an aggregate only to a verified structured event input",
+          );
+        }
+        args[property.name.text] = actionArgument(value, scope);
+      } else {
+        args[property.name.text] = scalar(value, scope);
+      }
     }
     return args;
   }
@@ -1637,8 +1733,12 @@ export function lowerTemplate(
       const retainedLinks = preview &&
         (presentation === "topics" || !presentation) &&
         identity === "webLinks.links" && key.text === "id";
+      const declaredWindow = preview &&
+        itemWindow?.output === projection.text &&
+        itemWindow.collection === collection.text && key.text === "id";
       if (
         !retainedDiscussion && !retainedDetail && !retainedLinks &&
+        !declaredWindow &&
         !(itemArchive?.output === projection.text &&
           itemArchive.fields.includes(collection.text))
       ) {
@@ -1676,6 +1776,17 @@ export function lowerTemplate(
                   (collection.text === "bodyParts" ? "text" : "title") ||
               kind.text === "integer" && field.text === "number"
             )
+            : declaredWindow
+            ? !(
+              field.text === "id" && kind.text === "text" ||
+              itemWindow.fields.includes(field.text) && (
+                  ["text", "httpUrl", "dateTime", "integer"].includes(
+                    kind.text,
+                  ) ||
+                  field.text === "issuer" &&
+                    ["self", "manage"].includes(kind.text)
+                )
+            )
             : retainedLinks
             ? !(
               kind.text === "text" &&
@@ -1702,7 +1813,7 @@ export function lowerTemplate(
         projection: projection.text,
         collection: collection.text,
         key: key.text,
-        ...(retainedLinks && { permission: "canAdd" }),
+        ...((retainedLinks || declaredWindow) && { permission: "canAdd" }),
         fields: aliases,
       };
     });
@@ -1748,7 +1859,7 @@ export function lowerTemplate(
     let action:
       | {
         verb: string;
-        args: Record<string, Value>;
+        args: Record<string, ActionArgument>;
         local?: true;
         activation?: "browser";
       }
@@ -1805,11 +1916,16 @@ export function lowerTemplate(
         ) {
           return refuse(
             attribute,
-            "A button click calls one exported verb with named scalar arguments",
+            "A button click calls one exported verb with named arguments",
           );
         }
         const name = verb(value.body.expression, scope);
-        const args = bind(value.body.arguments[0], name, scope);
+        const args = bind(
+          value.body.arguments[0],
+          name,
+          scope,
+          sourceName === "onClick",
+        );
         if (scope.child && Object.hasOwn(args, scope.child.owner)) {
           return refuse(
             attribute,

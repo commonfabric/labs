@@ -1,0 +1,67 @@
+{
+  "format": 1,
+  "lineage": "double-append",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "0d7916041b85c53595573754b87e47f5dfee70ed7372ebe53ae067594d16ce85",
+      "name": "messages",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "33f394f9cc25989c452fe25f0456e394b36239d55717c5a5a75bd66d3ce68cd9",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "acc48b55a8c81efef53cc5e2d9580291056d8fe0ad054449b941c4f879681901",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        },
+        {
+          "id": "a7d65f121dc4d0616f8734ced48a9d62bb6c4b3fcf6ce99c75f2342c06fbede0",
+          "name": "__cf_append_order",
+          "storage": "__cf_append_order",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e2cbfba85879644105a1317219c383fe47615d37dc499ac438a051f5070acb7b",
+      "path": [
+        "output",
+        "messages"
+      ]
+    },
+    {
+      "id": "b91c376d00ec7c06f6a5cfa7629a7c6655d99e0a8e3a9247c09ea0031557689a",
+      "path": [
+        "verb",
+        "sendPair"
+      ]
+    },
+    {
+      "id": "3841f53bf64adce8a89ebdc7104bbd00f36fde416f031f25e040fc37bb42b5a5",
+      "path": [
+        "write",
+        "sendPair",
+        "messages",
+        "[\"append\",null,[\"roles\",[\"first\"]]]"
+      ]
+    },
+    {
+      "id": "534c5016523430c03e1e2f9d058edb3f6a1b3c91c86dde13ac09dbb0b700d364",
+      "path": [
+        "write",
+        "sendPair",
+        "messages",
+        "[\"append\",null,[\"roles\",[\"second\"]]]"
+      ]
+    }
+  ]
+}

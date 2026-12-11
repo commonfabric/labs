@@ -16,6 +16,7 @@ pub(super) fn install(db: &Connection) -> Result<()> {
     super::locked_text::install_schema(db)?;
     super::locked_primitive::install_schema(db)?;
     mixed_rows::install_schema(db)?;
+    super::append_order::install(db)?;
     refresh_view(db)
 }
 

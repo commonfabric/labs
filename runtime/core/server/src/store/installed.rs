@@ -405,6 +405,7 @@ impl Store {
         super::room_access::pin(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         super::public_search::install(&tx, name, &program)?;
+        super::public_item_window::install(&tx, name, &program)?;
         super::activity_rank::bind(&tx, name, &program)?;
         open_space(&tx, name, observation_owner.unwrap_or(""), &program)?;
         super::embedding::pin(&tx, name, &program)?;

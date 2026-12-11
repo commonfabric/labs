@@ -1,0 +1,114 @@
+{
+  "format": 1,
+  "lineage": "writable-board",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "6f6be0e31c61f8641b38216faeeb7e6045e7499a453b13198f0e76cb9d4306b8",
+      "name": "items",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "3a8940b16b51d5a227e4b0a0620dd6317ce5ca81733d9abe1a73368fbefab670",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "13496d4b0ed4cfa4c3cbaa5794440bf269aae97de52b02d208bca73999131be3",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "33c4d9bb713cb7c194e49902c279e5fde77f4f94cd806e3042fc40366ad5409e",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e64517ff4204bcca61b54ade25500a9789a1c6160ce3a42b7dc18c997481a464",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "a97955f79ca068991d9065f8a5615ad854555a561db7327f5e6de77ae8824111",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "3501738c217b71d6cf61a3c45a862443c091ed199e3118b2e3c2637c2fc9dd74",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "1dbf30da7116f2a173d6d59df9988c61f432ee190fdc26f397d0f425bbf7e2aa",
+      "path": [
+        "verb",
+        "reset"
+      ]
+    },
+    {
+      "id": "3de590cd009b4a0ee40e5d6105301c27821973fa39d31dadb82128be99cf1838",
+      "path": [
+        "verb",
+        "toggle"
+      ]
+    },
+    {
+      "id": "aa423091397d5b285ded66f9e8769fd7ee3eb1ed0a4d17366196c5d4e04626fb",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "375f27a22670e8f0329cc3c250a728fd3c12bcfaef44d45b7672242f866b638f",
+      "path": [
+        "write",
+        "reset",
+        "items"
+      ]
+    },
+    {
+      "id": "e1f27f04cd0723309269d36103809e6c3e0407db41265ef962e1d8811cd633aa",
+      "path": [
+        "write",
+        "toggle",
+        "items"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "a5955db9e61b97dd6b061901a93fe1520972f21ed21f134accbb7b2bcf4b1967",
+      "path": [
+        "items",
+        "writable-item.child.tsx",
+        "ItemToggle"
+      ],
+      "site": "ItemToggle"
+    },
+    {
+      "id": "0c1ab7dbbae3520c3c273a557ae2fa0ff0103cfd7983763bad0563b9afba4c45",
+      "path": [
+        "items",
+        "writable-item.child.tsx",
+        "ItemReset"
+      ],
+      "site": "ItemReset"
+    }
+  ]
+}

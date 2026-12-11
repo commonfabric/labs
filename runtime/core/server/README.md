@@ -288,6 +288,16 @@ selected fields for their requested children. Callers that omit `childPage`
 continue to receive the existing detail payload. Bytes depend on the selected
 values and other item fields.
 
+Use `publicItemChildWindow` to attach a newest-first public child window to an
+admitted item. The declaration selects a public relation, the parent and integer
+order fields, an integer retirement field, and up to 12 scalar columns. Live
+rows have retirement value zero. The limit is 1–100. The host maintains a
+workload-scoped index in the writer transaction and seeks each selected record
+through its canonical storage layout. Readers and writers see the same admitted
+window. The window adds no event permission. Stores with contextual-flow
+metadata refuse this read. A stored index with an older public revision is
+rebuilt on reopen before it can serve the window.
+
 A selected item can display fixed companion collections with
 `selectedItemPreviewRows(sources, limit)`. Use
 `selectedItemLocalRows(sources, pageSize, emptyMessage)` to page independently

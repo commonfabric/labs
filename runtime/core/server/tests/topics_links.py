@@ -42,11 +42,12 @@ def upgrade(binary, database):
 
 
 def window(database, topic):
-    sql = """SELECT link_key,body FROM row_topic_web_link WHERE topic_key=?
-             ORDER BY added_at DESC,link_key LIMIT ?"""
+    sql = """SELECT row_key FROM row_public_item_children WHERE workload=? AND parent=?
+             ORDER BY clock DESC,row_key LIMIT ?"""
     with sqlite3.connect(database) as connection:
-        plan = connection.execute("EXPLAIN QUERY PLAN " + sql, (topic, 51)).fetchall()
-        assert len(plan) == 1 and "SEARCH" in plan[0][-1] and "PRIMARY KEY" in plan[0][-1], plan
+        args = (NAME, topic, 51)
+        plan = connection.execute("EXPLAIN QUERY PLAN " + sql, args).fetchall()
+        assert len(plan) == 1 and "SEARCH" in plan[0][-1] and "row_public_item_child_order" in plan[0][-1], plan
         steps = 0
 
         def tick():
@@ -55,7 +56,7 @@ def window(database, topic):
             return 0
 
         connection.set_progress_handler(tick, 1)
-        result = connection.execute(sql, (topic, 51)).fetchall()
+        result = connection.execute(sql, args).fetchall()
         return steps, result
 
 
@@ -152,6 +153,9 @@ def check(binary, snapshot, browser):
             assert abs(first_window[0] - after[0]) <= 2, (first_window[0], after[0])
             visible = detail(peer, topic)["webLinks"]
             assert visible["more"] and len(visible["links"]) == 50
+            assert [row["id"] for row in visible["links"]] == [row[0] for row in after[1][:50]]
+            current = call(port, "/api/item?" + urlencode({"workload": NAME, "key": topic}), peer.cookie)[0]
+            assert current["item"]["webLinks"] == visible
         with running_server(binary, database, port):
             assert writer.event(NAME, "addLink", data, event_id=link_id) == receipt
             assert writer.event(NAME, "retractLink", removal, event_id=remove_id) == retracted

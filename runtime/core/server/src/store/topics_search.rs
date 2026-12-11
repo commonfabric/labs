@@ -199,6 +199,10 @@ pub(super) fn detail(
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
     }
+    // This route is retained for earlier clients and also follows the current binding.
+    if let Some(window) = &program.public_item_window {
+        window.attach(connection, "topics", key, actor.role, &mut topic)?;
+    }
     enrich_detail(connection, program, key, actor, &row, &mut topic, None)?;
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
@@ -228,7 +232,12 @@ pub(super) fn enrich_detail(
             topics_activity::discussion(connection, program, key, discussion_slice)?;
     }
     topics_mentions::detail(connection, topic)?;
-    if super::topics_links::supported(program) {
+    if super::topics_links::supported(program)
+        && program
+            .public_item_window
+            .as_ref()
+            .is_none_or(|window| !window.supplies("webLinks"))
+    {
         topic["webLinks"] = super::topics_links::detail(
             connection,
             key,

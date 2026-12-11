@@ -1,12 +1,15 @@
 //! Restricts a handler's reads to its installed workload and partition.
 
 use commonfabric_core_engine::{RowSource, iteration_row_bytes};
+use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity};
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 pub(super) struct EventSource<'a> {
     pub tx: &'a Transaction<'a>,
+    pub mint: &'a SpaceIdentity,
+    pub ingress: u64,
     pub program: &'a super::Program,
     pub image: &'a std::cell::RefCell<super::image::PartitionImage>,
     pub workload: &'a str,
@@ -39,6 +42,35 @@ impl EventSource<'_> {
 }
 
 impl RowSource for EventSource<'_> {
+    fn mint_created(&self, site: &str, ordinal: u64) -> Result<Option<String>, String> {
+        let mut bytes = [0; 32];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            let start = index * 2;
+            *byte = site
+                .get(start..start + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or("Invalid allocation site")?;
+        }
+        Ok(Some(
+            self.mint
+                .mint(&Cause::Created {
+                    ingress: self.ingress,
+                    site: SiteId(bytes),
+                    ordinal,
+                })
+                .to_string(),
+        ))
+    }
+
+    fn latest_append_positions(
+        &self,
+        relation: &str,
+        limit: usize,
+    ) -> Result<Option<Vec<(String, i64)>>, String> {
+        super::append_order::latest(self.tx, self.workload, self.scope, relation, limit)
+            .map_err(|error| error.message.to_owned())
+    }
+
     fn count_equal(
         &self,
         relation: &str,

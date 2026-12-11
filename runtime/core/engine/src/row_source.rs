@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, collections::BTreeMap};
 
-use super::{CompiledPlan, Context, Result, Row, failure, refused, table};
+use super::{APPEND_ORDER, CompiledPlan, Context, Result, Row, failure, refused, table};
 
 pub(super) const ITERATION_ROWS: usize = 1_024;
 pub(super) const ITERATION_BYTES: usize = 8 * 1024 * 1024;
@@ -21,6 +21,25 @@ pub fn iteration_row_bytes(key: &str, row: &Row) -> usize {
 pub trait RowSource {
     fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String>;
     fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String>;
+
+    /// Mints one identity for an admitted event's locked allocation site.
+    fn mint_created(
+        &self,
+        _site: &str,
+        _ordinal: u64,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    /// Reads the latest stored append positions within this transaction.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn latest_append_positions(
+        &self,
+        _relation: &str,
+        _limit: usize,
+    ) -> std::result::Result<Option<Vec<(String, i64)>>, String> {
+        Ok(None)
+    }
 
     /// Reads a complete public relation, or returns None as soon as it reaches either bound.
     fn scan_for_iteration(
@@ -191,6 +210,36 @@ impl Context<'_> {
         Ok(rows.into_owned())
     }
 
+    pub(super) fn append_position(&self, name: &str) -> Result<i64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((source, touched)) = self.base {
+            // At most one base candidate is masked by each touched key.
+            let limit = 1 + touched
+                .keys()
+                .filter(|(relation, _)| relation == name)
+                .count();
+            if let Some(base) = source
+                .latest_append_positions(name, limit)
+                .map_err(|error| failure("store_read_failed", error))?
+            {
+                let base = base
+                    .into_iter()
+                    .find(|(key, _)| !touched.contains_key(&(name.to_owned(), key.clone())))
+                    .map_or(0, |(_, order)| order);
+                let staged = self
+                    .snapshot
+                    .get(name)
+                    .into_iter()
+                    .flat_map(|rows| rows.values());
+                return Ok(base.max(max_append_position(staged)));
+            }
+        }
+        let rows = self.relation(name)?;
+        Ok(max_append_position(
+            rows.iter().flat_map(|rows| rows.values()),
+        ))
+    }
+
     pub(super) fn relation(&self, name: &str) -> Result<Option<Cow<'_, BTreeMap<String, Row>>>> {
         let Some((source, touched)) = self.base else {
             return Ok(self.snapshot.get(name).map(Cow::Borrowed));
@@ -215,6 +264,14 @@ impl Context<'_> {
         }
         Ok(Some(Cow::Owned(rows)))
     }
+}
+
+fn max_append_position<'a>(rows: impl Iterator<Item = &'a Row>) -> i64 {
+    let mut order = 0;
+    for row in rows {
+        order = order.max(row[APPEND_ORDER].as_i64().unwrap_or(0));
+    }
+    order
 }
 
 impl CompiledPlan {
@@ -264,6 +321,33 @@ mod tests {
 
         fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String> {
             self.source.scan(relation)
+        }
+
+        fn mint_created(
+            &self,
+            site: &str,
+            ordinal: u64,
+        ) -> std::result::Result<Option<String>, String> {
+            assert_eq!(ordinal, 0);
+            Ok(Some(site.to_owned()))
+        }
+
+        fn latest_append_positions(
+            &self,
+            relation: &str,
+            limit: usize,
+        ) -> std::result::Result<Option<Vec<(String, i64)>>, String> {
+            assert_eq!(relation, "items");
+            self.finds.set(limit.try_into().unwrap());
+            let mut positions: Vec<_> = self
+                .source
+                .1
+                .iter()
+                .map(|(key, row)| (key.clone(), row[APPEND_ORDER].as_i64().unwrap()))
+                .collect();
+            positions.sort_by_key(|row| std::cmp::Reverse(row.1));
+            positions.truncate(limit);
+            Ok(Some(positions))
         }
 
         fn first_equal_rows(
@@ -411,6 +495,57 @@ mod tests {
         assert_eq!(evaluate(plan)["ok"], true);
         assert_eq!(source.finds.get(), 3);
         assert_eq!(source.source.0.get(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn indexed_append_ignores_a_deleted_tail_and_observes_staged_inserts() {
+        let append = |site: &str| {
+            json!({
+                "op": "put", "table": "items", "key": {"$": "eventId"},
+                "allocationSite": site.repeat(64), "fields": {},
+            })
+        };
+        let plan = CompiledPlan::compile(json!({
+            "tables": {"items": {"fields": {APPEND_ORDER: "integer"}, "appendOrder": true, "write": "writer"}},
+            "events": {"edit": [
+                {"op": "delete", "table": "items", "key": "tail"},
+                append("a"),
+                append("b")
+            ]},
+            "view": {}
+        })).unwrap();
+        let source = IndexedRows {
+            source: Rows(
+                Cell::new(0),
+                serde_json::from_value(json!({
+                    "survives": {APPEND_ORDER: 2},
+                    "tail": {APPEND_ORDER: 7},
+                }))
+                .unwrap(),
+            ),
+            counts: Cell::new(0),
+            finds: Cell::new(0),
+        };
+        let reply = plan.event_on(
+            &source,
+            "actor",
+            "writer",
+            "edit",
+            &Row::new(),
+            crate::EventStamp {
+                allocation: "event",
+                time: None,
+            },
+        );
+        let patches = reply["patches"].as_array().unwrap();
+        assert_eq!(patches.len(), 3);
+        assert_eq!(patches[0]["row"][APPEND_ORDER], 3);
+        assert_eq!(patches[1]["row"][APPEND_ORDER], 4);
+        assert_eq!(patches[2]["key"], "tail");
+        assert_eq!(patches[2]["row"], serde_json::Value::Null);
+        assert_eq!(source.finds.get(), 3);
+        assert_eq!(source.source.0.get(), 0);
     }
 
     #[test]

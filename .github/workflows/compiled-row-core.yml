@@ -205,6 +205,7 @@ jobs:
           python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
           python3 -B tests/composition/natural_find.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/double_append.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/structured_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/nullable_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/tagged_events.py target/debug/commonfabric-row-server
@@ -259,6 +260,8 @@ jobs:
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/nested_occurrences.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/writable_child.py target/debug/commonfabric-row-server --browser
+          python3 -B tests/composition/tool_cabinet.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/product_idea.py target/debug/commonfabric-row-server
           python3 -B server/tests/local_chatbot.py target/debug/commonfabric-row-server

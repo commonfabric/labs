@@ -317,6 +317,8 @@ fn materialize(id: String, point: Checkpoint, destination: &Path) -> Result<Path
     }
     super::public_search::rebuild(&tx, &point.workload, &store.programs[&point.workload])
         .map_err(|error| error.message)?;
+    super::public_item_window::rebuild(&tx, &point.workload, &store.programs[&point.workload])
+        .map_err(|error| error.message)?;
     let state = position(&tx, &point.workload, None)?;
     if state.store == point.origin || state.revision != 0 || state.sequence != 0 {
         return Err("The branch did not start with a fresh identity and log".into());

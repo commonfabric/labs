@@ -160,6 +160,20 @@ function formatCivilDate(value, style) {
   return civilFormats.get(style).format(date);
 }
 
+function readActionArgument(value, scope) {
+  if (value && typeof value === "object" && Object.hasOwn(value, "recordArg")) {
+    return Object.fromEntries(
+      Object.entries(value.recordArg).map((
+        [key, child],
+      ) => [key, readActionArgument(child, scope)]),
+    );
+  }
+  if (value && typeof value === "object" && Object.hasOwn(value, "arrayArg")) {
+    return value.arrayArg.map((child) => readActionArgument(child, scope));
+  }
+  return read(value, scope);
+}
+
 function read(value, scope, candidate) {
   if (!isBinding(value)) return value;
   if (value.editorActive === true) {
@@ -581,7 +595,7 @@ function compileElement(template) {
         const args = Object.fromEntries(
           Object.entries(action.args ?? {}).map((
             [name, value],
-          ) => [name, read(value, scope)]),
+          ) => [name, readActionArgument(value, scope)]),
         );
         if (tag === "form") {
           Object.assign(args, Object.fromEntries(new FormData(element)));

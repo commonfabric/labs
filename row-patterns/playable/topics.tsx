@@ -14,6 +14,7 @@ import {
   type LocalRelation,
   publicActivityWindow,
   publicItemArchive,
+  publicItemChildWindow,
   publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
@@ -309,6 +310,17 @@ export const capturedHistory = publicItemArchive(
   ],
   "topics",
   ["authorName", "createdAt", "lastActivityAt", "commentCount"],
+);
+
+export const selectedTopicLinks = publicItemChildWindow(
+  "topicLinks",
+  "topicId",
+  "addedAt",
+  "removedAt",
+  "webLinks",
+  "links",
+  ["topicId", "issuer", "kind", "url", "label", "addedAt", "removedAt"],
+  50,
 );
 
 export const selectedTopicRecord = publicRecordLookup("topics", [

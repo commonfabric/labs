@@ -2,6 +2,7 @@
 
 mod activity_rank;
 mod actor_positions;
+mod append_order;
 mod batch_log;
 mod child_viewers;
 mod view_cache;
@@ -37,6 +38,7 @@ mod mixed_rows;
 mod nearest;
 mod peer_generation;
 mod period_carry;
+mod public_item_window;
 mod public_record;
 mod public_rules;
 mod public_search;
@@ -110,6 +112,7 @@ pub(crate) struct Program {
     pub(crate) display: Arc<Value>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
+    public_item_window: Option<Box<public_item_window::Window>>,
     pub(crate) item_key: Option<ItemKey>,
     pub(crate) related_collection: Option<String>,
     item_archive: Option<item_archive::Projection>,
@@ -262,7 +265,8 @@ impl Program {
         let predict = predict
             && compiled.direct_nearest().is_none()
             && compiled.all_rows_visible()
-            && !compiled.has_scheduled_effects();
+            && !compiled.has_scheduled_effects()
+            && !compiled.needs_host_allocations();
         Ok(Self {
             plan,
             compiled: Arc::new(compiled),
@@ -298,6 +302,7 @@ impl Program {
             display: Arc::default(),
             reference_lookup: None,
             public_record: None,
+            public_item_window: None,
             item_key: None,
             related_collection: None,
             item_archive: None,
@@ -423,6 +428,7 @@ impl Store {
             mixed_rows::install_program(&tx, name, program)?;
             locked_text::install_program(&tx, name, program)?;
             public_search::install(&tx, name, program)?;
+            public_item_window::install(&tx, name, program)?;
             activity_rank::bind(&tx, name, program)?;
             if name == "topics" {
                 topics_search::retire_legacy_index(&tx, program)?;
@@ -776,6 +782,9 @@ impl Store {
             )?;
         }
         let mut item = Value::Object(saved.projection);
+        if let Some(window) = &program.public_item_window {
+            window.attach(&tx, workload, key, actor.role, &mut item)?;
+        }
         if program.topics_item_discussion {
             topics_search::enrich_detail(
                 &tx,
@@ -1761,6 +1770,11 @@ fn bind_child_args<'a>(
         return Ok(Cow::Borrowed(args));
     };
     let refused = || Failure::new(403, "Child owner binding refused");
+    if binding.reference.is_some()
+        && (program.private_space || program.observation.is_some() || has_cfc_metadata(tx)?)
+    {
+        return Err(refused());
+    }
     let target = args
         .get("$child")
         .and_then(Value::as_object)
@@ -2004,7 +2018,8 @@ fn apply_event(
     let ingress = writer.take();
     #[cfg(test)]
     crash_tests::point("assigned");
-    let allocation = allocation_id(tx, name, scope, action, ingress)?;
+    let mint = space_identity(tx, name, scope)?;
+    let allocation = allocation_id(&mint, name, action, ingress)?;
     log.image.get_mut().at(name, scope, revision);
     let has_topic_activity =
         name == "topics" && scope.is_empty() && topics_activity::supported(program);
@@ -2049,6 +2064,8 @@ fn apply_event(
         program.compiled.event_on_traced(
             &event_source::EventSource {
                 tx,
+                mint: &mint,
+                ingress,
                 program,
                 workload: name,
                 scope,
@@ -2185,6 +2202,11 @@ fn apply_event(
         crash_tests::point("patched");
         if changed {
             revision += 1;
+            if scope.is_empty()
+                && let Some(window) = &program.public_item_window
+            {
+                window.advance(tx, name, &output["patches"], revision)?;
+            }
             kept_rows::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
             child_viewers::advance(tx, program, name, scope, actor, &event.action)?;
             actor_positions::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
@@ -2314,14 +2336,7 @@ fn space_identity(tx: &Transaction<'_>, name: &str, scope: &str) -> Result<Space
     Ok(SpaceIdentity::new(&secret))
 }
 
-fn allocation_id(
-    tx: &Transaction<'_>,
-    name: &str,
-    scope: &str,
-    action: &str,
-    ingress: u64,
-) -> Result<String> {
-    let mint = space_identity(tx, name, scope)?;
+fn allocation_id(mint: &SpaceIdentity, name: &str, action: &str, ingress: u64) -> Result<String> {
     let site = SiteId(
         Sha256::digest(serde_json::to_vec(&(
             "cf-fixture-event-site/v1",
@@ -2394,6 +2409,11 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         window.apply(tx, name, &result["patches"])?;
     }
     kept_rows::apply(tx, program, name, scope, &result["patches"])?;
+    if scope.is_empty()
+        && let Some(window) = &program.public_item_window
+    {
+        window.advance(tx, name, &result["patches"], 0)?;
+    }
     if scope.is_empty() && program.public_search.is_some() {
         public_search::apply(tx, name, program, &result["patches"])?;
     }

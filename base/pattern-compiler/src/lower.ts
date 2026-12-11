@@ -34,10 +34,12 @@ export type Table = {
   fields: Fields;
   write: "owner" | "writer" | "self" | "issuer";
   read: "issuer" | "self" | "all";
+  appendOrder?: true;
 };
 type Put = {
   op: "put";
   caseSite?: string;
+  allocationSite?: string;
   table: string;
   key: Expr;
   fields: Record<string, Expr>;
@@ -196,9 +198,22 @@ function usesInput(node: unknown): boolean {
     object.op === "eachInput" || Object.values(object).some(usesInput);
 }
 
+interface ChildField {
+  kind: "childField";
+  table: string;
+  owner: string;
+  field: string;
+}
+
+const childFieldKey = (reference: ChildField): Expr => ({
+  $: "arg",
+  name: reference.owner,
+});
+
 type Bindings = Map<
   ts.Symbol,
   | { kind: "table"; name: string }
+  | ChildField
   | { kind: "actor" }
   | { kind: "inputPath"; value: InputPath }
   | {
@@ -282,6 +297,16 @@ export class Lowering {
     }
     | { kind: "referenceConsumer"; relation: string; key: string };
   publicReferenceLookup?: PublicReferenceLookup;
+  publicItemChildWindow?: {
+    relation: string;
+    parent: string;
+    order: string;
+    retiredAt: string;
+    output: string;
+    collection: string;
+    fields: string[];
+    limit: number;
+  };
   publicItemRoute?: "key" | "number";
   publicActivityWindow?: {
     window: string;
@@ -314,6 +339,7 @@ export class Lowering {
   #remainingWriteCalls = 0;
   #usedHelpers = new Set<ts.Symbol>();
   #capturesNaturalRows = false;
+  #pushSites = new Map<Instruction, { node: ts.Node; label?: string }>();
 
   readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
   readonly flowSites = new Map<Instruction, ts.Node>();
@@ -811,6 +837,71 @@ export class Lowering {
           if (
             this.#isCall(
               declaration.initializer,
+              "publicItemChildWindow",
+              prototype,
+              8,
+            )
+          ) {
+            if (this.publicItemChildWindow) {
+              refuse(declaration, "Declare one public item child window");
+            }
+            const args = declaration.initializer.arguments;
+            const [relation, parent, order, retiredAt, output, collection] =
+              args.slice(0, 6).map((field) => this.#referenceName(field));
+            const [fieldsNode, limitNode] = args.slice(6);
+            if (
+              !ts.isArrayLiteralExpression(fieldsNode) ||
+              !ts.isNumericLiteral(limitNode)
+            ) {
+              return refuse(
+                declaration,
+                "Declare literal public child fields and a numeric bound",
+              );
+            }
+            const fields = fieldsNode.elements.map((field) =>
+              this.#referenceName(field)
+            );
+            const limit = Number(limitNode.text);
+            const identifier = (name: string) =>
+              /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) &&
+              !["constructor", "prototype"].includes(name);
+            if (
+              ![
+                relation,
+                parent,
+                order,
+                retiredAt,
+                output,
+                collection,
+                ...fields,
+              ].every(identifier) ||
+              new Set([parent, order, retiredAt]).size !== 3 ||
+              !fields.length || fields.length > 12 ||
+              new Set(fields).size !== fields.length ||
+              fields.includes("id") || collection === "more" ||
+              collection === "canAdd" ||
+              !Number.isInteger(limit) || limit < 1 || limit > 100
+            ) {
+              return refuse(
+                declaration,
+                "Declare distinct public child fields and a limit of 1 to 100",
+              );
+            }
+            this.publicItemChildWindow = {
+              relation,
+              parent,
+              order,
+              retiredAt,
+              output,
+              collection,
+              fields,
+              limit,
+            };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
               "publicSearchLookup",
               prototype,
               4,
@@ -976,10 +1067,13 @@ export class Lowering {
       }
     }
     const view: [string, Expr][] = [];
+    const directViews: [string, ts.Expression][] = [];
     const events: [string, Instruction[]][] = [];
     const used = new Set<ts.Symbol>();
     const typedInputs: Record<string, EventFields> = Object.create(null);
     const eventSymbols = new Map<ts.Symbol, string>();
+    const fieldReferences = new Map<string, ChildField>();
+    const mountedReferences = new Set<string>();
     let templateSource: ts.Expression | undefined;
     const projectedTypes = new Map<string, ts.Type>();
     for (const property of object(this.#result(body, bindings)).properties) {
@@ -1015,7 +1109,34 @@ export class Lowering {
         }
         used.add(symbol);
         eventSymbols.set(symbol, name);
-        const instructions = this.#handler(handler, value, bindings);
+        const instructions = this.#handler(
+          handler,
+          value,
+          bindings,
+          (reference) => {
+            if (fieldReferences.has(name)) {
+              return refuse(value, "Bind one owning-row field per child verb");
+            }
+            fieldReferences.set(name, reference);
+          },
+        );
+        const reference = fieldReferences.get(name);
+        if (reference) {
+          const [write] = instructions;
+          if (
+            instructions.length !== 1 || write.op !== "put" ||
+            write.table !== reference.table || write.when !== undefined ||
+            Object.keys(write.fields).length !== 1 ||
+            !Object.hasOwn(write.fields, reference.field) ||
+            JSON.stringify(write.key) !==
+              JSON.stringify(childFieldKey(reference))
+          ) {
+            return refuse(
+              value,
+              "Write only the bound field once in this child verb",
+            );
+          }
+        }
         events.push([name, instructions]);
         const input = this.#checker.getTypeAtLocation(handler.parameters[0]);
         const parameter = handler.parameters[0].name;
@@ -1059,7 +1180,18 @@ export class Lowering {
           ),
         };
       } else {
-        view.push([name, this.#expr(value, bindings)]);
+        const direct = ts.isIdentifier(value)
+          ? this.#binding(value, bindings)
+          : undefined;
+        if (direct?.kind === "table") {
+          directViews.push([direct.name, value]);
+          view.push([
+            name,
+            this.#readAt<Expr>({ $: "rows", table: direct.name }, value),
+          ]);
+        } else {
+          view.push([name, this.#expr(value, bindings)]);
+        }
         projectedTypes.set(name, this.#checker.getTypeAtLocation(value));
       }
     }
@@ -1127,6 +1259,7 @@ export class Lowering {
         this.#checker,
         (call, name) => this.#libraryMethod(call, name),
         this.verbInputs,
+        typedInputs,
         (node, name) =>
           this.#intrinsic(
             node,
@@ -1182,7 +1315,28 @@ export class Lowering {
           ? this.publicActivityWindow.output
           : undefined,
         this.publicReferenceLookup !== undefined,
+        (verb, owner, collection, hasState) => {
+          const reference = fieldReferences.get(verb);
+          if (!reference) return false;
+          const projected = view.find(([name]) => name === collection)?.[1];
+          if (
+            hasState || owner !== reference.owner || !projected ||
+            typeof projected !== "object" || Array.isArray(projected) ||
+            projected.$ !== "rows" || projected.table !== reference.table
+          ) {
+            return refuse(
+              body,
+              "Mount the field reference on its owning relation",
+            );
+          }
+          mountedReferences.add(verb);
+          return true;
+        },
+        this.publicItemChildWindow,
       );
+    }
+    if (mountedReferences.size !== fieldReferences.size) {
+      return refuse(body, "Mount each owning-row field verb in a keyed child");
     }
     for (const declaration of children.values()) {
       refuse(
@@ -1190,13 +1344,126 @@ export class Lowering {
         "Remove this unused child or render it in the template",
       );
     }
+    const initial = seed ? this.#seed(seed) : {};
+    this.#prepareAppends(events, initial);
+    for (const [relation, node] of directViews) {
+      if (!this.#tables[relation].appendOrder) {
+        return refuse(
+          node,
+          "Expose an ordered append collection or project a declared view",
+        );
+      }
+    }
     return {
       tables: this.#tables,
-      initial: seed ? this.#seed(seed) : {},
+      initial,
       events: Object.fromEntries(events),
       ...(Object.keys(typedInputs).length ? { eventInputs: typedInputs } : {}),
       view: Object.fromEntries(view),
     };
+  }
+
+  #prepareAppends(
+    events: [string, Instruction[]][],
+    initial: Record<string, unknown>,
+  ) {
+    const each = (
+      instructions: Instruction[],
+      visit: (steps: Instruction[], index: number) => void,
+    ) => {
+      for (let index = 0; index < instructions.length; index++) {
+        const step = instructions[index];
+        if (step.op === "if") {
+          each(step.then, visit);
+          each(step.else, visit);
+        } else if (step.op === "each" || step.op === "eachInput") {
+          each(step.steps, visit);
+        } else visit(instructions, index);
+      }
+    };
+    const ordered = new Map<string, ts.Node>();
+    for (const [, instructions] of events) {
+      const seen = new Set<string>();
+      each(instructions, (steps, index) => {
+        const step = steps[index];
+        const site = this.#pushSites.get(step);
+        if (step.op !== "put" || !site) return;
+        if (site.label || seen.has(step.table)) {
+          ordered.set(step.table, site.node);
+        }
+        seen.add(step.table);
+      });
+    }
+    if (!ordered.size) return;
+    for (const [table, source] of ordered) {
+      const schema = this.#tables[table];
+      if (Object.hasOwn(schema.fields, "__cf_append_order")) {
+        return refuse(source, "The compiler owns the append order field");
+      }
+      schema.fields.__cf_append_order = "integer";
+      schema.appendOrder = true;
+    }
+    for (const [, instructions] of events) {
+      const signatures = new Set<string>();
+      const guards = new Set<Instruction>();
+      const lists = new Set<Instruction[]>();
+      each(instructions, (steps, index) => {
+        lists.add(steps);
+        const step = steps[index];
+        if (step.op !== "put" || !ordered.has(step.table)) return;
+        const site = this.#pushSites.get(step);
+        if (!site) {
+          return refuse(
+            this.flowSites.get(step) ?? ordered.get(step.table)!,
+            "An ordered append collection cannot mix push with keyed upserts",
+          );
+        }
+        const schema = this.#tables[step.table];
+        if (
+          schema.read !== "all" || Object.hasOwn(initial, step.table) ||
+          this.queryBinding?.relation === step.table
+        ) {
+          return refuse(
+            site.node,
+            "Use a public, unseeded collection for multiple pushes",
+          );
+        }
+        const roles = [
+          ...new Set(
+            Object.values(step.fields).flatMap((value) =>
+              value && typeof value === "object" && !Array.isArray(value) &&
+                value.$ === "arg" && typeof value.name === "string"
+                ? [value.name]
+                : []
+            ),
+          ),
+        ].sort();
+        const identity = site.label ? ["label", site.label] : ["roles", roles];
+        const path = JSON.stringify([
+          "append",
+          step.caseSite ?? null,
+          identity,
+        ]);
+        const signature = JSON.stringify([step.table, path]);
+        if (signatures.has(signature)) {
+          return refuse(
+            site.node,
+            "Label indistinguishable collection.push sites with distinct names",
+          );
+        }
+        signatures.add(signature);
+        step.caseSite = path;
+        step.key = { $: "eventId" };
+        step.allocationSite = "";
+        // The append instruction itself checks the minted identity for freshness.
+        guards.add(steps[index - 1]);
+      });
+      for (const list of lists) {
+        for (let index = list.length - 1; index >= 0; index--) {
+          if (guards.has(list[index])) list.splice(index, 1);
+        }
+      }
+    }
   }
 
   #responseFields(call: ts.CallExpression) {
@@ -1518,6 +1785,22 @@ export class Lowering {
       : undefined;
   }
 
+  #childFieldMethod(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    method: string,
+  ) {
+    if (
+      !ts.isPropertyAccessExpression(node.expression) ||
+      !ts.isIdentifier(node.expression.expression) ||
+      node.expression.name.text !== method ||
+      this.#checker.getResolvedSignature(node)?.declaration?.getSourceFile()
+          .fileName !== authoring
+    ) return undefined;
+    const binding = this.#binding(node.expression.expression, bindings);
+    return binding?.kind === "childField" ? binding : undefined;
+  }
+
   #relationMethod(node: ts.CallExpression, bindings: Bindings) {
     if (
       !ts.isPropertyAccessExpression(node.expression) ||
@@ -1531,7 +1814,10 @@ export class Lowering {
       : undefined;
   }
 
-  #state(parameter: ts.ParameterDeclaration | undefined): Bindings {
+  #state(
+    parameter: ts.ParameterDeclaration | undefined,
+    references?: (name: string) => ChildField | undefined,
+  ): Bindings {
     const bindings: Bindings = new Map();
     if (!parameter) return bindings;
     if (!ts.isObjectBindingPattern(parameter.name)) {
@@ -1544,10 +1830,14 @@ export class Lowering {
         return refuse(item, "Use a simple destructured table binding");
       }
       const name = propertyName(item.propertyName ?? item.name);
-      if (!Object.hasOwn(this.#tables, name)) {
-        return refuse(item, "Bind a declared table");
+      const reference = references?.(name);
+      if (!reference && !Object.hasOwn(this.#tables, name)) {
+        return refuse(item, "Bind a declared table or owning-row field");
       }
-      bindings.set(this.#symbol(item.name), { kind: "table", name });
+      bindings.set(
+        this.#symbol(item.name),
+        reference ?? { kind: "table", name },
+      );
     }
     return bindings;
   }
@@ -3623,6 +3913,15 @@ export class Lowering {
           ),
         };
       }
+      const reference = this.#childFieldMethod(node, bindings, "get");
+      if (reference && node.arguments.length === 0) {
+        return {
+          $: "get",
+          table: reference.table,
+          key: childFieldKey(reference),
+          field: reference.field,
+        };
+      }
       const method = this.#relationMethod(node, bindings);
       if (method?.method === "hasKey" && node.arguments.length === 1) {
         return {
@@ -4244,6 +4543,7 @@ export class Lowering {
     body: ts.ArrowFunction,
     bound: ts.CallExpression,
     bindings: Bindings,
+    register: (reference: ChildField) => void,
   ): Instruction[] {
     if (
       bound.arguments.length !== 1 || !ts.isBlock(body.body) ||
@@ -4254,9 +4554,48 @@ export class Lowering {
         "Use a named event and destructure any handler state",
       );
     }
-    const state = this.#state(body.parameters[1]);
     const argument = object(bound.arguments[0]);
+    const state = this.#state(body.parameters[1], (name) => {
+      const property = argument.properties.find((item) =>
+        ts.isPropertyAssignment(item) && propertyName(item.name) === name
+      );
+      if (!property || !ts.isPropertyAssignment(property)) return undefined;
+      const value = property.initializer;
+      if (
+        !this.#isCall(value, "childField", prototype, 3) ||
+        !ts.isCallExpression(value)
+      ) {
+        return undefined;
+      }
+      const [source, owner, field] = value.arguments;
+      const binding = ts.isIdentifier(source) &&
+        this.#binding(source, bindings);
+      if (
+        binding && binding.kind === "table" &&
+        ts.isStringLiteral(owner) && ts.isStringLiteral(field)
+      ) {
+        const table = this.#tables[binding.name];
+        if (
+          table.read === "issuer" && table.write === "issuer" &&
+          field.text !== "issuer" && Object.hasOwn(table.fields, field.text)
+        ) {
+          const reference: ChildField = {
+            kind: "childField",
+            table: binding.name,
+            owner: owner.text,
+            field: field.text,
+          };
+          register(reference);
+          return reference;
+        }
+      }
+      return refuse(
+        value,
+        "Bind a scalar field of the child's issuer-owned row",
+      );
+    });
     for (const [symbol, table] of state) {
+      if (table.kind === "childField") continue;
       if (table.kind !== "table") return refuse(body, "Bind a declared table");
       const property = argument.properties.find((item) =>
         item.name && propertyName(item.name) === table.name
@@ -4628,6 +4967,7 @@ export class Lowering {
         } else {
           if (
             i !== count - 1 && statement !== loop &&
+            !this.#appendCall(statement) &&
             (!ts.isExpressionStatement(statement) ||
               !ts.isCallExpression(statement.expression) ||
               !["putKey", "deleteKey"].includes(
@@ -4827,6 +5167,17 @@ export class Lowering {
           ...(typedRecord ? { response: this.#responseFields(call) } : {}),
         }, call)];
       }
+      const reference = this.#childFieldMethod(call, state, "set");
+      if (reference && call.arguments.length === 1) {
+        return [this.#located({
+          op: "put",
+          table: reference.table,
+          key: childFieldKey(reference),
+          fields: {
+            [reference.field]: this.#expr(call.arguments[0], state, event),
+          },
+        }, call)];
+      }
       const owned = this.#ownedMethod(call, state, "set");
       if (owned && call.arguments.length === 1) {
         return [this.#located({
@@ -4870,14 +5221,18 @@ export class Lowering {
         }, call)];
       }
     }
+    const append = this.#appendCall(step);
+    const statement = append && ts.isLabeledStatement(step)
+      ? step.statement
+      : step;
     if (
-      !ts.isExpressionStatement(step) ||
-      !ts.isCallExpression(step.expression) ||
-      !ts.isPropertyAccessExpression(step.expression.expression) ||
-      !ts.isIdentifier(step.expression.expression.expression) ||
-      step.expression.arguments.length !== 1
+      !ts.isExpressionStatement(statement) ||
+      !ts.isCallExpression(statement.expression) ||
+      !ts.isPropertyAccessExpression(statement.expression.expression) ||
+      !ts.isIdentifier(statement.expression.expression.expression) ||
+      statement.expression.arguments.length !== 1
     ) return refuse(step, "Use a collection call with one row");
-    const call = step.expression;
+    const call = statement.expression;
     const access = call.expression as ts.PropertyAccessExpression;
     const collection = this.#binding(access.expression as ts.Identifier, state);
     const declaration = this.#checker.getResolvedSignature(call)?.declaration;
@@ -4916,22 +5271,42 @@ export class Lowering {
       event,
     );
     const key = { $: "key", parts: [{ $: "actor" }, { $: "eventId" }] };
-    return [
-      {
-        op: "require",
-        test: {
-          $: "eq",
-          left: { $: "exists", table: collection.name, key },
-          right: false,
-        },
+    const put = this.#located({
+      op: "put",
+      table: collection.name,
+      key,
+      fields,
+    }, call);
+    this.#pushSites.set(put, {
+      node: call,
+      ...(ts.isLabeledStatement(step) ? { label: step.label.text } : {}),
+    });
+    return [{
+      op: "require",
+      test: {
+        $: "eq",
+        left: { $: "exists", table: collection.name, key },
+        right: false,
       },
-      this.#located({
-        op: "put",
-        table: collection.name,
-        key,
-        fields,
-      }, call),
-    ];
+    }, put];
+  }
+
+  #appendCall(statement: ts.Statement): ts.CallExpression | undefined {
+    const item = ts.isLabeledStatement(statement)
+      ? statement.statement
+      : statement;
+    if (
+      !ts.isExpressionStatement(item) ||
+      !ts.isCallExpression(item.expression) ||
+      item.expression.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(item.expression.expression) ||
+      item.expression.expression.name.text !== "push"
+    ) return undefined;
+    const call = item.expression;
+    return this.#checker.getResolvedSignature(call)?.declaration
+        ?.getSourceFile().fileName === authoring
+      ? call
+      : undefined;
   }
 
   #writeFields(

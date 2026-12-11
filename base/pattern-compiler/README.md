@@ -203,6 +203,14 @@ check or a late refusal leaves the entire event without writes. The schema
 allows up to six levels, 32 fields per record, 128 elements per array, 4,096
 value nodes, and 256 KiB of UTF-8 string and key data per event.
 
+A button can bind a checked structured input using record and array literals.
+Use a static tag for a tagged record, and use scalar literals or the current row
+key for its members. The host checks the authored binding against the event
+schema before installation. The event still validates the resolved payload
+before writing. See the
+[Tool Cabinet](../../row-patterns/samples/tool-cabinet.tsx) for tagged movements
+and a multi-row delivery.
+
 ## Handler iteration
 
 A handler can use `for (const row of relation.toSorted(compareRowKeys))` over
@@ -255,7 +263,18 @@ produce false for `some` and true for `every`.
   Boolean, or prototype Integer fields. The prototype's PerSpace rows are public
   to admitted fixture viewers. PerUser rows use the engine's issuer scope.
 - One statement append per handler path, optional Boolean branching, and literal
-  or event field values.
+  or event field values. A new public, unseeded append-only collection can also
+  accept multiple pushes in one handler. Distinct direct event argument names
+  identify sites independently of statement order. Give indistinguishable sites
+  different TypeScript statement labels before creating the field lock. The host
+  allocates from the admitted operation and each locked site. The portable
+  evaluator takes the corresponding identities from a trusted host. The
+  collection keeps insertion order separately from row keys. The SQLite host
+  uses an index for ordinary JSON and locked primitive relations. It considers
+  staged changes from the same handler before choosing the next position. The
+  portable evaluator and unsupported physical layouts scan the available rows. A
+  previously installed single-append relation needs a migration before adopting
+  the new layout.
 - Named scalar view fields, immutable derived values, collection counts, and
   counts filtered by a strict equality over one row field.
 - A sorted row projection can compute safe integer fields with addition,
@@ -413,6 +432,25 @@ move retains viewer state keyed by the leaf while replacing its placement token.
 Removing the parent detaches the leaf. Removing the leaf deletes its sparse
 viewer state. This form supports one parent level and a single nested
 application site per child binding.
+
+### Writable fields on a child’s owning row
+
+Bind a child handler input typed `Writable<T>` from the parent using
+`childField(relation, "ownerArgument", "field")`. The relation must be the
+child's keyed, issuer-scoped projection. The handler uses `get()` and
+`set(value)`, and two keyed children may point to the same physical field. This
+subset supports one Boolean, string, or integer field per verb, with a scalar
+literal, a required argument of the same type, a read of that field, or a
+Boolean comparison of that field to false as the value to write.
+
+The compiled application declares the reference-taking verbs. The host verifies
+each verb's one-field write and its resource binding before installation. During
+commit it verifies the actor's child token and current row ownership inside the
+writer transaction. The reference applies in a local, unlabeled store and
+requires an existing row. General references, separate supplier integrity,
+independently labeled targets, and cross-space writes need the full reference
+checks in
+[Labels and policy](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md#writes-through-a-reference).
 
 ### Locked child applications
 

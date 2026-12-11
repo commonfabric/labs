@@ -112,6 +112,10 @@ enum FieldType {
     Json,
 }
 
+const MAX_ROW_INTEGER: i64 = 9_007_199_254_740_991;
+/// Compiler-owned storage field for the position of each ordered append.
+pub const APPEND_ORDER: &str = "__cf_append_order";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Table {
@@ -119,6 +123,8 @@ struct Table {
     #[serde(default)]
     read: Read,
     write: Write,
+    #[serde(default, rename = "appendOrder")]
+    append_order: bool,
 }
 
 impl Table {
@@ -305,6 +311,18 @@ impl CompiledPlan {
                 return Err(invalid(format!("Invalid schema for `{name}`")));
             }
         }
+        for (name, table) in &tables {
+            if table.append_order
+                && (!matches!(table.read, Read::All)
+                    || table.write == Write::SelfOnly
+                    || !matches!(table.fields.get(APPEND_ORDER), Some(FieldType::Integer))
+                    || initial.get(name).is_some_and(|rows| !rows.is_empty()))
+            {
+                return Err(invalid(
+                    "An ordered append requires an unseeded public table and an Integer order field",
+                ));
+            }
+        }
         validate_snapshot(&tables, &initial, "invalid_plan")?;
         let view = expression::compile_view(&tables, view)?;
         let view_inputs = ViewInputs::of(&tables, &view);
@@ -392,6 +410,7 @@ enum Instruction {
         table: String,
         key: Expr,
         fields: Vec<(String, Expr)>,
+        allocation_site: Option<String>,
     },
     Delete {
         table: String,
@@ -554,10 +573,7 @@ fn compile_steps(
                     #[cfg(feature = "typed-effects")]
                     let response = object.get("response").filter(|value| !value.is_null());
                     if !can_schedule
-                        || site.len() != 64
-                        || !site
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                        || !valid_site(site)
                     {
                         return Err(invalid(
                             "Scheduled effects require a single public handler site",
@@ -600,7 +616,7 @@ fn compile_steps(
                 "put" => {
                     verify_keys(
                         object,
-                        &["op", "table", "key", "fields", "when", "caseSite"],
+                        &["op", "table", "key", "fields", "when", "caseSite", "allocationSite"],
                     )?;
                     if let Some(site) = object.get("caseSite")
                         && !site
@@ -611,11 +627,28 @@ fn compile_steps(
                     }
                     let name = string(object, "table")?;
                     let schema = table(tables, name)?;
+                    let allocation_site = object.get("allocationSite").map(|site| {
+                        site.as_str().filter(|site| {
+                            valid_site(site)
+                        }).map(str::to_owned).ok_or_else(|| invalid("Invalid allocation site"))
+                    }).transpose()?;
+                    let key = operand("key")?;
+                    if schema.append_order != allocation_site.is_some()
+                        || allocation_site.is_some() && (
+                            item.is_some() || !matches!(schema.read, Read::All) ||
+                            schema.write == Write::SelfOnly ||
+                            !matches!(schema.fields.get(APPEND_ORDER), Some(FieldType::Integer)) ||
+                            !matches!(key, Expr::EventId)
+                        )
+                    {
+                        return Err(invalid("An ordered append requires a fresh locked site"));
+                    }
                     let fields = record(field(object, "fields")?)?
                         .iter()
                         .map(|(field, value)| {
                             if !schema.fields.contains_key(field)
                                 || (field == "issuer" && schema.write == Write::Issuer)
+                                || (schema.append_order && field == APPEND_ORDER)
                             {
                                 return Err(invalid(format!(
                                     "Unwritable field `{field}` in `{name}`"
@@ -626,8 +659,9 @@ fn compile_steps(
                         .collect::<Result<_>>()?;
                     Instruction::Put {
                         table: name.to_owned(),
-                        key: operand("key")?,
+                        key,
                         fields,
+                        allocation_site,
                     }
                 }
                 "delete" => {
@@ -781,6 +815,26 @@ struct EventInputs<'a> {
     time: Option<i64>,
     source: Option<&'a dyn RowSource>,
     fold_fuel: &'a Cell<u64>,
+    allocations: &'a Row,
+}
+
+impl EventInputs<'_> {
+    fn created(&self, site: &str) -> Result<String> {
+        // A verified append site runs at most once per event; iteration
+        // cannot contain allocation. Its ordinal within that site is zero.
+        let id = if let Some(source) = self.source {
+            source
+                .mint_created(site, 0)
+                .map_err(|error| failure("store_read_failed", error))?
+        } else {
+            self.allocations
+                .get(site)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        id.filter(|key| !key.is_empty())
+            .ok_or_else(|| failure("invalid_value", "A fresh write requires a host allocation"))
+    }
 }
 
 impl Mutation {
@@ -812,7 +866,7 @@ impl Mutation {
         {
             return Ok(());
         }
-        let (name, key, fields) = match &self.operation {
+        let (name, key, fields, allocation) = match &self.operation {
             Instruction::EachInput { source, steps } => {
                 let members = source
                     .read(inputs.args, None)
@@ -934,16 +988,28 @@ impl Mutation {
                 return Ok(());
             }
             Instruction::Put {
-                table, key, fields, ..
-            } => (table, key, Some(fields)),
-            Instruction::Delete { table, key, .. } => (table, key, None),
+                table,
+                key,
+                fields,
+                allocation_site,
+            } => (table, key, Some(fields), allocation_site.as_deref()),
+            Instruction::Delete { table, key, .. } => (table, key, None, None),
         };
-        let key = eval(&context, key)?;
+        let schema = table(&plan.tables, name)?;
+        let key = if let Some(site) = allocation {
+            let id = inputs.created(site)?;
+            if schema.write == Write::Issuer {
+                Value::String(json!([actor.id, id]).to_string())
+            } else {
+                Value::String(id)
+            }
+        } else {
+            eval(&context, key)?
+        };
         let key = key
             .as_str()
             .filter(|key| !key.is_empty())
             .ok_or_else(|| failure("invalid_value", "A row key must be a nonempty string"))?;
-        let schema = table(&plan.tables, name)?;
         let address = (name.clone(), key.to_owned());
         let first_write = !touched.contains_key(&address);
         // The verifier limits an iteration write to its captured existing row,
@@ -954,6 +1020,9 @@ impl Mutation {
             context.row(name, key)?
         };
         let existing = stored.as_deref();
+        if allocation.is_some() && (existing.is_some() || !first_write) {
+            return Err(refused("A fresh identity already belongs to a row"));
+        }
         if matches!(item, Some((_, None)))
             && !existing.is_some_and(|row| schema.allows_read(actor, key, row))
         {
@@ -969,6 +1038,10 @@ impl Mutation {
             }
             for (name, value) in fields {
                 row.insert(name.clone(), eval(&context, value)?);
+            }
+            if allocation.is_some() {
+                let order = context.append_position(name)? + 1;
+                row.insert(APPEND_ORDER.into(), Value::from(order));
             }
             if !schema.validate_row(key, &row) {
                 return Err(failure(
@@ -1030,6 +1103,8 @@ struct Request {
     time: Option<i64>,
     #[serde(default)]
     args: Row,
+    #[serde(default)]
+    allocations: Row,
 }
 
 struct Context<'a> {
@@ -1055,6 +1130,7 @@ impl CompiledPlan {
             args,
             id,
             time,
+            allocations,
         } = request;
         if actor.id.is_empty() {
             return Err(failure("invalid_request", "Missing actor identity"));
@@ -1084,6 +1160,7 @@ impl CompiledPlan {
                         id,
                         time,
                         source: None,
+                        allocations: &allocations,
                         fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
                     },
                     event.as_deref(),
@@ -1188,6 +1265,11 @@ impl CompiledPlan {
             .any(|step| matches!(step.operation, Instruction::Schedule { .. }))
     }
 
+    /// Shows whether event execution needs identities supplied by the host.
+    pub fn needs_host_allocations(&self) -> bool {
+        self.tables.values().any(|table| table.append_order)
+    }
+
     /// Checks that a configured local tool exports an ordinary non-effect verb.
     pub fn has_local_tool_verb(&self, event: &str) -> bool {
         self.events.get(event).is_some_and(|steps| {
@@ -1261,6 +1343,7 @@ impl CompiledPlan {
                     id: Some(stamp.allocation),
                     time: stamp.time,
                     source: Some(source),
+                    allocations: &Row::new(),
                     fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
                 },
                 Some(event),
@@ -1290,9 +1373,17 @@ fn boolean(value: &Value) -> Result<bool> {
         .ok_or_else(|| failure("invalid_value", "Expected a boolean"))
 }
 
+fn valid_site(site: &str) -> bool {
+    site.len() == 64
+        && site
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 fn safe_integer(value: &Value) -> Option<i64> {
-    const MAX: i64 = 9_007_199_254_740_991;
-    value.as_i64().filter(|value| (-MAX..=MAX).contains(value))
+    value
+        .as_i64()
+        .filter(|value| (-MAX_ROW_INTEGER..=MAX_ROW_INTEGER).contains(value))
 }
 
 /// Compiles and evaluates a complete request from a trusted host.

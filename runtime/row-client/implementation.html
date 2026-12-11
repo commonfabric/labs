@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 45 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 46 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 45. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The shared-room directory and workload-specific server services still contain app code.</p>
+          class="section-note">Serving Build 46. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The shared-room directory and workload-specific server services still contain app code.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -543,7 +543,7 @@
             <tr>
               <th scope="row">Topics</th>
               <td><strong>Generic renderer.</strong> The Topics pattern renders board cards, search, discussion, links and related-topic choices. Older displays can still load the named adapter.</td>
-              <td>Snapshot import, discussion and search enrichment, mentions, backlinks and web links. Activity rank and numeric item lookup use declarations.</td>
+              <td>Snapshot import, discussion and search enrichment, mentions, backlinks and Web-link writes still use Topics services. Web-link reads, activity rank and numeric item lookup use declarations.</td>
             </tr>
             <tr>
               <th scope="row">Home</th>
@@ -576,14 +576,21 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>Build 45 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <p>Build 46 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 45</h3>
+        <h3>New in Build 46</h3>
+        <ul>
+          <li><strong>Borrow a tool or receive a delivery.</strong> Borrow and Return send different tagged records to one handler. Receive sends two tools in one array and updates both counts together. <a href="/default/tool-cabinet">Try Tool Cabinet</a> · <a href="/source/tool-cabinet">Read its source</a>.</li>
+          <li><strong>Let two children edit one parent field.</strong> Add a task, toggle it in one Item and reset it in the other. Both controls address the same durable Boolean, scoped to the task’s owner. <a href="/default/writable-board">Try Writable Board</a> · <a href="/source/writable-board">Read its source</a>.</li>
+          <li><strong>Append the same record twice.</strong> The records keep separate identities and appear in source order. With 10,000 existing rows, two appends took 5.06 ms median over warm HTTP, down from 16.69 ms. Index setup adds work on empty JSON-backed collections.</li>
+          <li><strong>Open an item’s linked records.</strong> Topics Web links and Equipment Register use a source-declared window. Adding 64 unrelated records left the index selection at 278 and 38 SQLite VM steps respectively. <a href="/default/equipment-register">Open Equipment Register</a>.</li>
+        </ul>
+        <h3>Build 45</h3>
         <ul>
           <li><strong>Open a conversation and follow a thread.</strong> FabriChat’s source now selects the main transcript, the thread root, replies, reply counts and badge text. A shared-room browser test checked that a private reply stays in its thread and a cross-post appears once in each view. <a href="/default/fabrichat">Open FabriChat</a> · <a href="/source/fabrichat">Read its source</a>.</li>
           <li><strong>Run more language features within the default download.</strong> Reusing the engine’s existing decimal formatter reduced the default Wasm from 248,901 to 247,737 compressed bytes. A comparison against JavaScript checked 131,081 numeric inputs.</li>

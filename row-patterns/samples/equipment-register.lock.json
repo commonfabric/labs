@@ -1,0 +1,98 @@
+{
+  "format": 1,
+  "lineage": "test/equipment-register",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "9df695d85db5c85a812afd4c72096eff25a73500e4c96aae83c22c1808961283",
+      "name": "equipment",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "7d4c63a0938ba1376c5b7bd6e30b8072215cf39e53faef1e2e9017758ad881bf",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "0b80acee1c1a076a56618dfa3fb4777a341072a4e2a8b701f014c9b2fa734017",
+      "name": "parts",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e347116762d8e80d1f6c7d2fbc7c5d0754afef9027d4cd1690a2e44a338cf0de",
+          "name": "equipmentKey",
+          "storage": "equipmentKey",
+          "type": "string"
+        },
+        {
+          "id": "26c780e43a3143de53da13acf47a51752b534c60c45d9abf2cb2f58081e12253",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "5b9e68d37d41894d44bdcc0bc57c66cbaf3b519c445e5f0a13b86082def877a7",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "06f4143be717ea70dd6d68f31fbdc795e12771978ea8f236fb8190a791bcebe5",
+          "name": "receivedAt",
+          "storage": "receivedAt",
+          "type": "integer"
+        },
+        {
+          "id": "1765a0ffe0e63f58b34fdff5168b91f87cf892dc98dccebb6f5aee2119e9b8a3",
+          "name": "withdrawnAt",
+          "storage": "withdrawnAt",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "4dc3604462df7aa932d5d410d8c26802c9bec2e822e858c7873aa4ca39e431cd",
+      "path": [
+        "output",
+        "equipment"
+      ]
+    },
+    {
+      "id": "2af91070502ec2068536fcc18de63c59749294d535216d912e07acb72c7721f2",
+      "path": [
+        "verb",
+        "receive"
+      ]
+    },
+    {
+      "id": "f063d68c48e166c0ed9ae96f72998ec67efeba4d67711f2f16057cc8d7712477",
+      "path": [
+        "verb",
+        "withdraw"
+      ]
+    },
+    {
+      "id": "45ffaf8d4d57a0066bc8fbba8b7727da5a7fe35f2635d3ac249219d7e5534069",
+      "path": [
+        "write",
+        "receive",
+        "parts"
+      ]
+    },
+    {
+      "id": "ca080ce24daade0d30609f77408bee574bee7e32f56d2f17c01ac1e686294d95",
+      "path": [
+        "write",
+        "withdraw",
+        "parts"
+      ]
+    }
+  ]
+}

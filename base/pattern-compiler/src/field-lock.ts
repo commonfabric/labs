@@ -338,9 +338,7 @@ export function bindEffectSites(
   draft: boolean,
 ): Plan {
   const sites = new Map(
-    (lock?.declarations ?? []).filter(({ retired, path }) =>
-      !retired && path[0] === "effect"
-    )
+    (lock?.declarations ?? []).filter(({ retired }) => !retired)
       .map(({ path, id }) => [JSON.stringify(path), id]),
   );
   const publicTables = Object.values(plan.tables).every((table) =>
@@ -367,6 +365,21 @@ export function bindEffectSites(
           then: bind(verb, instruction.then, false),
           else: bind(verb, instruction.else, false),
         };
+      }
+      if (
+        instruction.op === "put" && instruction.allocationSite !== undefined
+      ) {
+        const key = JSON.stringify([
+          "write",
+          verb,
+          instruction.table,
+          instruction.caseSite,
+        ]);
+        const identity = sites.get(key);
+        if (!identity && !draft) {
+          return reject("Lock the collection push allocation sites");
+        }
+        return { ...instruction, allocationSite: identity ?? "0".repeat(64) };
       }
       if (instruction.op !== "schedule") return instruction;
       if (!topLevel || !publicTables || !stringPayload(instruction.payload)) {

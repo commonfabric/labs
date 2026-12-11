@@ -66,6 +66,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     publicItemRoute,
     publicActivityWindow,
     publicItemArchive,
+    publicItemChildWindow,
     publicRecordLookup,
     publicSearchLookup,
     publicTextIndex,
@@ -98,6 +99,7 @@ if (source === "--array-kernel" && option && value === undefined) {
       ...(title || template || debugSection || queryBinding ||
           publicReferenceLookup ||
           publicActivityWindow || publicItemRoute || publicItemArchive ||
+          publicItemChildWindow ||
           publicRecordLookup ||
           publicSearchLookup ||
           publicTextIndex ||
@@ -114,6 +116,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             publicItemRoute,
             publicActivityWindow,
             publicItemArchive,
+            publicItemChildWindow,
             publicRecordLookup,
             publicSearchLookup,
             publicTextIndex,

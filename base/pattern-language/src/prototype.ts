@@ -1,6 +1,6 @@
 /** Compatibility primitives for compiling the existing local row workload wire shape. */
 
-import type { Principal, Statement, Verb } from "./authoring.ts";
+import type { Principal, Statement, Verb, Writable } from "./authoring.ts";
 
 /** Integer validated by the prototype row engine at the storage boundary. */
 export type Integer = number;
@@ -45,6 +45,16 @@ export type LocalRelation<
   putKey(key: LocalKey, row: RowValue<Row>, when?: boolean): void;
   deleteKey(key: LocalKey, when?: boolean): void;
 };
+
+/** Binds a child handler to one scalar field on its verified owning row. */
+export declare function childField<
+  Row extends Statement,
+  Field extends Exclude<keyof Row, keyof Statement> & string,
+>(
+  relation: readonly Row[] & { readonly storageAccess?: ["issuer", "issuer"] },
+  ownerArgument: string,
+  field: Field,
+): Writable<Row[Field]>;
 
 /** Offers a bounded, public equality query for a local operator binding. */
 export declare function exportQuery(
@@ -195,6 +205,18 @@ export declare function publicActivityWindow(
   position: string,
   output: string,
   clock?: string,
+): void;
+
+/** Declares a newest-first window of live public children under a selected item. */
+export declare function publicItemChildWindow(
+  relation: string,
+  parent: string,
+  order: string,
+  retiredAt: string,
+  output: string,
+  collection: string,
+  fields: readonly string[],
+  limit: number,
 ): void;
 
 /** Searches two text fields in a bounded public row view. */

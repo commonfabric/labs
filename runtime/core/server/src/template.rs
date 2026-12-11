@@ -239,6 +239,7 @@ pub(crate) struct ChildBinding {
     pub(crate) filter: Map<String, Value>,
     pub(crate) state: Option<ChildState>,
     pub(crate) parent: Option<ChildParent>,
+    pub(crate) reference: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,7 +302,12 @@ impl ChildBinding {
             && self.filter == prior.filter
             && self.state == prior.state
             && self.parent == prior.parent
+            && self.reference == prior.reference
     }
+}
+
+fn aggregate_argument(shape: &Value) -> bool {
+    matches!(shape["type"].as_str(), Some("record" | "tagged" | "array"))
 }
 
 fn primitive_field(value: &Value, field: &Value) -> bool {
@@ -619,6 +625,26 @@ fn child_binding(
     } else {
         None
     };
+    let reference = if let Some(references) = child.get("referenceVerbs") {
+        let references = references.as_array().ok_or_else(invalid)?;
+        let names = references
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<BTreeSet<_>>>()
+            .ok_or_else(invalid)?;
+        if site_path.is_none()
+            || state.is_some()
+            || parent.is_some()
+            || names.is_empty()
+            || names.len() != references.len()
+            || names.iter().any(|name| !siblings.contains(name))
+        {
+            return Err(invalid());
+        }
+        names.contains(verb)
+    } else {
+        false
+    };
     let destination = state.as_ref().map_or(table, |state| &state.relation);
     let [write] = plan["events"][verb]
         .as_array()
@@ -650,6 +676,7 @@ fn child_binding(
             "collection",
             "verb",
             "additionalVerbs",
+            "referenceVerbs",
             "inputTypes",
             "owner",
             "state",
@@ -678,6 +705,38 @@ fn child_binding(
         return Err(invalid());
     }
     let fields = write["fields"].as_object().ok_or_else(invalid)?;
+    let referenced_field = if reference {
+        if fields.len() != 1 {
+            return Err(invalid());
+        }
+        let (field, value) = fields.iter().next().ok_or_else(invalid)?;
+        let kind = &plan["tables"][table]["fields"][field];
+        if field == "issuer" || !matches!(kind.as_str(), Some("boolean" | "integer" | "string")) {
+            return Err(invalid());
+        }
+        let read = serde_json::json!({"$":"get","table":table,"key":key,"field":field});
+        let valid_arg = |value: &Value| {
+            value.as_object().is_some_and(|object| {
+                only(object, &["$", "name"])
+                    && value["$"] == "arg"
+                    && value["name"].as_str().is_some_and(|name| {
+                        name != owner
+                            && signature.get(name).is_some_and(|argument| {
+                                argument["required"] == true && &argument["type"] == kind
+                            })
+                    })
+            })
+        };
+        let toggles = || {
+            kind == "boolean" && *value == serde_json::json!({"$":"eq","left":read,"right":false})
+        };
+        if !(primitive_field(value, kind) || *value == read || valid_arg(value) || toggles()) {
+            return Err(invalid());
+        }
+        Some(field.clone())
+    } else {
+        None
+    };
     if state.as_ref().is_some_and(|state| {
         fields.len() != state.defaults.len() + usize::from(per_user)
             || fields.keys().any(|field| {
@@ -693,6 +752,7 @@ fn child_binding(
         }
         if let Some(expression) = value.as_object() {
             match value["$"].as_str() {
+                Some("eq") if reference => {}
                 Some("arg")
                     if only(expression, &["$", "name"])
                         && value["name"]
@@ -734,6 +794,7 @@ fn child_binding(
         filter,
         state,
         parent,
+        reference: referenced_field,
     })
 }
 
@@ -1020,16 +1081,22 @@ impl<'a> Validator<'a> {
                 && projection == "webLinks"
                 && collection == "links"
                 && key == "id";
+            let declared_window = &self.display["publicItemChildWindow"];
+            let declared = preview
+                && key == "id"
+                && declared_window["output"] == projection
+                && declared_window["collection"] == collection;
             if !only(
                 shape,
                 &["projection", "collection", "key", "fields", "permission"],
-            ) || (retained_links && source["permission"] != "canAdd")
-                || (!retained_links && shape.contains_key("permission"))
+            ) || ((retained_links || declared) && source["permission"] != "canAdd")
+                || (!retained_links && !declared && shape.contains_key("permission"))
                 || !used.insert((projection, collection))
                 || !(1..=8).contains(&fields.len())
                 || !(discussion
                     || retained_detail
                     || retained_links
+                    || declared
                     || archive["output"] == projection
                         && archive["fields"]
                             .as_array()
@@ -1061,6 +1128,26 @@ impl<'a> Validator<'a> {
                                 } else {
                                     "title"
                                 }
+                    } else if declared {
+                        let table = declared_window["relation"].as_str().ok_or_else(invalid)?;
+                        let column = field.as_str().ok_or_else(invalid)?;
+                        (column == "id" && kind == "text")
+                            || declared_window["fields"]
+                                .as_array()
+                                .is_some_and(|fields| fields.contains(field))
+                                && matches!(
+                                    (
+                                        self.plan["tables"][table]["fields"][column].as_str(),
+                                        kind.as_str()
+                                    ),
+                                    (Some("string"), Some("text" | "httpUrl"))
+                                        | (Some("integer"), Some("integer" | "dateTime"))
+                                )
+                            || column == "issuer"
+                                && matches!(kind.as_str(), Some("self" | "manage"))
+                                && declared_window["fields"]
+                                    .as_array()
+                                    .is_some_and(|fields| fields.contains(field))
                     } else if retained_links {
                         matches!(
                             (field.as_str(), kind.as_str()),
@@ -1113,6 +1200,76 @@ impl<'a> Validator<'a> {
                 || row || self.plan["view"].get(field).is_some(),
                 |presentation| projected(field, presentation, row),
             )
+    }
+
+    fn action_argument(
+        &mut self,
+        value: &Value,
+        shape: &Value,
+        depth: usize,
+        row: bool,
+    ) -> Result<()> {
+        let kind = shape["type"].as_str().ok_or_else(invalid)?;
+        if !aggregate_argument(shape) {
+            let row_key = kind == "string"
+                && row
+                && self.root_collection.is_some()
+                && value.as_object().is_some_and(|binding| {
+                    binding.len() == 1 && binding.get("slot").is_some_and(|slot| slot == "$key")
+                });
+            if !(row_key
+                || primitive_field(value, &shape["type"])
+                || (value.is_null() && shape["nullable"] == true))
+            {
+                return Err(invalid());
+            }
+            return self.value(value, depth, row, false);
+        }
+        if depth >= 24 || self.remaining == 0 || value.as_object().is_none_or(|o| o.len() != 1) {
+            return Err(invalid());
+        }
+        self.remaining -= 1;
+        if kind == "array" {
+            let values = value["arrayArg"]
+                .as_array()
+                .filter(|values| values.len() <= 128)
+                .ok_or_else(invalid)?;
+            for entry in values {
+                self.action_argument(entry, &shape["items"], depth + 1, row)?;
+            }
+            return Ok(());
+        }
+        let fields = value["recordArg"]
+            .as_object()
+            .filter(|fields| fields.len() <= 32)
+            .ok_or_else(invalid)?;
+        let (discriminator, layout) = if kind == "tagged" {
+            let tag = shape["tag"].as_str().ok_or_else(invalid)?;
+            let label = fields
+                .get(tag)
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            (Some(tag), shape["variants"].get(label))
+        } else {
+            (None, shape.get("fields"))
+        };
+        let layout = layout.and_then(Value::as_object).ok_or_else(invalid)?;
+        if layout
+            .iter()
+            .any(|(key, field)| field["required"] == true && !fields.contains_key(key))
+        {
+            return Err(invalid());
+        }
+        for (key, child) in fields {
+            if matches!(key.as_str(), "__proto__" | "prototype" | "constructor") {
+                return Err(invalid());
+            }
+            if discriminator != Some(key.as_str()) {
+                let field = layout.get(key).ok_or_else(invalid)?;
+                self.action_argument(child, &field["shape"], depth + 1, row)?;
+            }
+        }
+        Ok(())
     }
 
     fn value(&mut self, value: &Value, depth: usize, row: bool, matching: bool) -> Result<()> {
@@ -2039,8 +2196,27 @@ impl<'a> Validator<'a> {
                     return Err(invalid());
                 }
             }
-            for value in args.values() {
-                self.value(value, depth, row, false)?;
+            let plan = self.plan;
+            let button = !spec.contains_key("local") && matches!(tag, "button" | "cf-button");
+            let inputs = &plan["eventInputs"][verb];
+            if button
+                && inputs.as_object().is_some_and(|fields| {
+                    fields.iter().any(|(name, field)| {
+                        field["required"] == true
+                            && aggregate_argument(&field["shape"])
+                            && !args.contains_key(name)
+                    })
+                })
+            {
+                return Err(invalid());
+            }
+            for (name, value) in args {
+                let shape = &inputs[name]["shape"];
+                if button && aggregate_argument(shape) {
+                    self.action_argument(value, shape, depth, row)?;
+                } else {
+                    self.value(value, depth, row, false)?;
+                }
             }
         }
         let previous_form = self.text_form;

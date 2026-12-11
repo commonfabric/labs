@@ -242,6 +242,7 @@ impl Layout {
     fn install(&self, tx: &Transaction<'_>, workload: &str, relation: &str) -> Result<()> {
         let table = self.table(workload);
         self.create_table(tx, workload, &table)?;
+        super::append_order::install_primitive_index(tx, workload, self)?;
         let name = literal(workload);
         let relation = literal(relation);
         tx.execute_batch(&format!(
@@ -379,7 +380,7 @@ pub(super) fn install_schema(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn decode(encoded: &str) -> Result<Layout> {
+pub(super) fn decode(encoded: &str) -> Result<Layout> {
     let layout: Layout = serde_json::from_str(encoded)?;
     layout.validate()?;
     Ok(layout)
@@ -769,6 +770,7 @@ pub(super) fn rewrite(
         "UPDATE crr_primitive_layout SET descriptor=?3 WHERE workload=?1 AND relation=?2",
         params![workload, relation, serde_json::to_string(after)?],
     )?;
+    super::append_order::install_primitive_index(tx, workload, after)?;
     Ok((rewritten, retired))
 }
 

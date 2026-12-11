@@ -1363,20 +1363,24 @@ fn rows_with_limit(context: &Context, name: &str, query: &Query, limit: usize) -
                 })
             })
         });
-    let mut rows: Vec<_> = if query.columns.is_empty() {
+    let mut rows: Vec<_> = if query.columns.is_empty() && !table.append_order {
         rows.take(limit).collect()
     } else {
         rows.collect()
     };
-    if !query.columns.is_empty() {
-        rows.sort_by(|(left_key, left), (right_key, right)| {
-            compare_columns(&query.columns, |field| {
-                compare(
-                    &datum(left_key, left, field),
-                    &datum(right_key, right, field),
-                )
-            })
-            .then_with(|| left_key.cmp(right_key))
+    if !query.columns.is_empty() || table.append_order {
+        rows.sort_unstable_by(|(left_key, left), (right_key, right)| {
+            let order = if query.columns.is_empty() {
+                compare(&left[super::APPEND_ORDER], &right[super::APPEND_ORDER])
+            } else {
+                compare_columns(&query.columns, |field| {
+                    compare(
+                        &datum(left_key, left, field),
+                        &datum(right_key, right, field),
+                    )
+                })
+            };
+            order.then_with(|| left_key.cmp(right_key))
         });
     }
     Ok(Value::Array(
@@ -1392,6 +1396,9 @@ fn rows_with_limit(context: &Context, name: &str, query: &Query, limit: usize) -
                     );
                 }
                 let mut row = row.clone();
+                if table.append_order {
+                    row.remove(super::APPEND_ORDER);
+                }
                 row.insert("$key".into(), Value::String(key.clone()));
                 Value::Object(row)
             })
@@ -1413,7 +1420,7 @@ impl super::CompiledPlan {
     /// Returns sufficient source windows when every view field is a direct row
     /// selection. A prediction snapshot always requires the full relation.
     pub fn public_windows(&self) -> Option<Vec<PublicWindow>> {
-        if !self.all_rows_visible() {
+        if !self.all_rows_visible() || self.needs_host_allocations() {
             return None;
         }
         let Expr::Object(fields) = &self.view else {
@@ -1765,7 +1772,7 @@ impl super::CompiledPlan {
             found: &mut bool,
         ) -> bool {
             steps.iter().all(|step| match &step.operation {
-                Instruction::Put { table, key, fields } => {
+                Instruction::Put { table, key, fields, .. } => {
                     if table != name { return true; }
                     if let Expr::Arg(target) = key {
                         return [order_field, parent_field].into_iter().all(|field| {
@@ -1936,6 +1943,7 @@ impl super::CompiledPlan {
                                 table: target,
                                 key: Expr::Arg(key),
                                 fields,
+                                allocation_site: None,
                             },
                     },
                 ] = steps.as_slice()
