@@ -3192,6 +3192,56 @@ test("runCfHarnessCli gives the job's agent the means to start browsing runs in 
   expect(context?.browserHost).toBeUndefined();
 });
 
+test("runCfHarnessCli starts no run given browsing inputs without a browser host, and starts one given neither", async () => {
+  const run = async (browsing: boolean) => {
+    const { io, stderr } = createIoBuffers();
+    let created = false;
+    const exitCode = await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        ...(browsing
+          ? {
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => {
+          created = true;
+          return {
+            runPrompt: () =>
+              Promise.reject(new Error("the loop is not run in this test")),
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
+      },
+    );
+    return { exitCode, created, stderr: stderr.join("") };
+  };
+
+  const refused = await run(true);
+  const ordinary = await run(false);
+
+  expect(refused.exitCode).not.toBe(0);
+  expect(refused.created).toBe(false);
+  expect(refused.stderr).toContain(
+    "a run is given browsing inputs only with a browser host",
+  );
+  expect(ordinary.created).toBe(true);
+});
+
 test("runCfHarnessCli gives a job that may browse its prompt and instructions with each payment card number held as a reference, and an ordinary job its words as written", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>

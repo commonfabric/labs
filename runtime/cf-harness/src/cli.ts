@@ -480,8 +480,9 @@ export interface RunCfHarnessCliDependencies
 
   /**
    * What the embedder knows about the person for the main agent's browsing:
-   * the run's consent, the person's DID, and where receipts go. With
-   * {@link browserHost}, it gives the run the host's sessions.
+   * the run's consent, the person's DID, and where receipts go. It gives the
+   * run {@link browserHost}'s sessions, and a run given it without a host
+   * does not start.
    */
   browsing?: MainBrowsingInputs;
 
@@ -3874,7 +3875,13 @@ export const runCfHarnessCli = async (
     // the person's consent to the words that started the job; a job without
     // that consent starts none. A run with a browser host and no browsing
     // inputs takes the older one-page path, which this leaves as it is until
-    // that path is deleted.
+    // that path is deleted. Browsing inputs without a host to browse in are
+    // an embedder's mistake, which starts no run.
+    if (deps.browsing !== undefined && deps.browserHost === undefined) {
+      throw new Error(
+        "a run is given browsing inputs only with a browser host",
+      );
+    }
     const access = deps.browserHost === undefined || deps.browsing === undefined
       ? undefined
       : mainBrowsingAccess(
