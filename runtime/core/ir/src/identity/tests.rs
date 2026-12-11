@@ -14,6 +14,7 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
     let key = std::array::from_fn(|i| i as u8);
     let fixtures = fixtures();
     assert_eq!(fixtures["secretHex"], hex(&key));
+    let space = SpaceIdentity::new(&key);
     let site = SiteId([0xa0; 32]);
     let a = Id([0x11; 32]);
     let b = Id([0x22; 32]);
@@ -22,6 +23,34 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
         IdentityKey::Boolean(true),
         IdentityKey::Integer(-3),
         IdentityKey::Identifier(b),
+    ];
+    let instance = Cause::Created {
+        ingress: 12,
+        site: SiteId([0xb0; 32]),
+        ordinal: 1,
+    };
+    let per_row = Cause::State {
+        owner: mint(&space, &instance),
+        site: SiteId([0xb1; 32]),
+        partition: Partition::User(&partition),
+    };
+    let nested = Cause::State {
+        owner: mint(&space, &per_row),
+        site: SiteId([0xb2; 32]),
+        partition: Partition::Space,
+    };
+    let inner = [
+        IdentityKey::Principal(&[0x61]),
+        IdentityKey::Bytes(&[0, 255]),
+        IdentityKey::Time(17),
+    ];
+    let outer = [
+        IdentityKey::Decimal {
+            coefficient: -12300,
+            scale: 4,
+        },
+        IdentityKey::Tuple(&inner),
+        IdentityKey::Date(-5),
     ];
     let cases = [
         (
@@ -123,6 +152,20 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
             },
         ),
         (
+            "derived-null",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Null),
+            },
+        ),
+        (
+            "derived-null-other-site",
+            Cause::Derived {
+                site: SiteId([0xa1; 32]),
+                from: Derivation::Group(IdentityKey::Null),
+            },
+        ),
+        (
             "derived-group",
             Cause::Derived {
                 site,
@@ -146,19 +189,30 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
                 },
             },
         ),
+        ("instance-at-application-site", instance),
+        ("per-row-state-of-instance", per_row),
+        ("nested-state", nested),
+        (
+            "derived-nested-tuple",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Tuple(&outer)),
+            },
+        ),
     ];
     let expected = fixtures["cases"].as_array().unwrap();
     assert_eq!(cases.len(), expected.len());
-    let mint = SpaceIdentity::new(&key);
     let mut distinct_ids = std::collections::BTreeSet::new();
     for ((name, cause), fixture) in cases.into_iter().zip(expected) {
         assert_eq!(fixture["name"], name);
         let mut message = Vec::new();
         encode(&cause, |bytes| message.extend_from_slice(bytes));
         assert_eq!(fixture["messageHex"], hex(&message), "{name} cause");
-        let id = mint.mint(&cause);
+        let id = mint(&space, &cause);
         assert_eq!(fixture["id"], id.to_string(), "{name} digest");
         assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
+        assert!(space.verifies(&cause, &id));
+        assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
         assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
     }
 }
@@ -171,20 +225,23 @@ fn repeats_an_event_cause_under_the_same_space_key() {
         ordinal: 17,
     };
     let key = [0xd1; 32];
-    let original = SpaceIdentity::new(&key).mint(&cause);
-    assert_eq!(SpaceIdentity::new(&key).mint(&cause), original);
-    assert_ne!(SpaceIdentity::new(&[0xd2; 32]).mint(&cause), original);
+    let original = mint(&SpaceIdentity::new(&key), &cause);
+    assert_eq!(mint(&SpaceIdentity::new(&key), &cause), original);
+    assert_ne!(mint(&SpaceIdentity::new(&[0xd2; 32]), &cause), original);
 }
 
 #[test]
 fn groups_both_signed_zeros_under_the_same_cause() {
     let site = SiteId([0x42; 32]);
-    let mint = SpaceIdentity::new(&[0x81; 32]);
+    let space = SpaceIdentity::new(&[0x81; 32]);
     let group_number = |value| {
-        mint.mint(&Cause::Derived {
-            site,
-            from: Derivation::Group(IdentityKey::Number(value)),
-        })
+        mint(
+            &space,
+            &Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Number(value)),
+            },
+        )
     };
     assert_eq!(group_number(-0.0), group_number(0.0));
     assert_ne!(group_number(-0.0), group_number(1.0));
@@ -214,6 +271,8 @@ fn accepts_only_the_new_exact_text_form() {
     for invalid in [
         "fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "of:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "did:key:z6MkrJCKCmo7BsWL5mGSgbwr1htG7ZLXG6v7qL8NK9BNeMjy",
+        "did:web:example.test",
         "computed:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "zQmYwAPJzv5CZsnAzt8auVZRnGi2CzFfdfB9DA",
         "~injected-cell",

@@ -1,0 +1,653 @@
+//! Portable typed plans and their canonical executable identity.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use codec::{Reader, Wire, Writer};
+
+pub use commonfabric_core_oplib::text::Text;
+
+pub use crate::identity::SiteId;
+pub use codec::{
+    Bytes, CodecError, Component, Number, decode_executable, decode_plan, encode_executable,
+    encode_plan, executable_hash, plan_hash,
+};
+
+// The declarations below are the wire schema. Field order and tags are part
+// of the format so the data types and both directions of the codec stay in sync.
+macro_rules! record {
+    ($(#[$meta:meta])* $name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct $name { $(pub $field: $ty),* }
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                writer.nested(|writer| {
+                    $(self.$field.write(writer)?;)*
+                    Ok(())
+                })
+            }
+
+            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+                reader.nested(|reader| Ok(Self { $($field: <$ty>::read(reader)?),* }))
+            }
+        }
+    };
+}
+
+macro_rules! tagged {
+    ($(#[$meta:meta])* $name:ident {
+        $($tag:literal => $variant:ident $({ $($field:ident: $ty:ty),+ $(,)? })?),* $(,)?
+    } $(validate $validate:ident)?) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub enum $name { $($variant $({ $($field: $ty),+ })?),* }
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                writer.nested(|writer| {
+                    match self {
+                        $(Self::$variant $({ $($field),+ })? => {
+                            writer.tag($tag)?;
+                            $($($field.write(writer)?;)+)?
+                        }),*
+                    }
+                    $(self.$validate()?;)?
+                    Ok(())
+                })
+            }
+
+            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+                reader.nested(|reader| {
+                    let value = match reader.tag()? {
+                        $($tag => Self::$variant $({ $($field: <$ty>::read(reader)?),+ })?),*,
+                        tag => return Err(CodecError::UnknownTag(tag)),
+                    };
+                    $(value.$validate()?;)?
+                    Ok(value)
+                })
+            }
+        }
+    };
+}
+
+macro_rules! identifiers {
+    ($ty:ty; $($(#[$meta:meta])* $name:ident),+ $(,)?) => {$(
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(pub $ty);
+
+        impl Wire for $name {
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                self.0.write(writer)
+            }
+
+            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+                Ok(Self(<$ty>::read(reader)?))
+            }
+        }
+    )+};
+}
+
+mod codec;
+mod function;
+mod policy;
+mod query;
+mod template;
+
+pub use function::*;
+pub use policy::*;
+pub use query::*;
+pub use template::*;
+
+identifiers!(u32;
+    TypeId, RelationId, FieldId, InputId, QueryId, ViewId, ConstantId, FunctionId,
+    HandlerId, RuleId, EffectId, TemplateId, PolicyId, InterfaceId, VerbId,
+    SubPlanUseId, SearchIndexId, ExportQueryId, ExportFieldId, ParameterId,
+);
+
+identifiers!([u8; 32];
+    /// SHA-256 digest of the canonical executable frame.
+    PlanHash, LineageId, ProfileHash,
+);
+
+impl Wire for SiteId {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        self.0.write(writer)
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+        Ok(Self(Wire::read(reader)?))
+    }
+}
+
+/// A compiled plan and its optional diagnostic attachment.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Plan {
+    pub executable: ExecutablePlan,
+    pub debug: Option<DebugInfo>,
+}
+
+record! {
+    /// All sections that determine plan identity, in wire order.
+    ExecutablePlan {
+        header: Header,
+        types: Vec<TypeDef>,
+        relations: BTreeMap<RelationId, RelationDef>,
+        inputs: BTreeMap<InputId, InputDef>,
+        queries: BTreeMap<QueryId, QueryDef>,
+        views: BTreeMap<ViewId, ViewDef>,
+        constants: Vec<Constant>,
+        functions: Vec<Function>,
+        handlers: BTreeMap<HandlerId, HandlerDef>,
+        rules: BTreeMap<RuleId, RuleDef>,
+        effects: BTreeMap<EffectId, EffectDef>,
+        templates: BTreeMap<TemplateId, TemplateDef>,
+        sub_plans: BTreeMap<SubPlanUseId, SubPlanUse>,
+        policies: BTreeMap<PolicyId, PolicyDef>,
+        labels: BTreeMap<LabelTarget, LabelExpr>,
+        interface: InterfaceDef,
+    }
+}
+
+record! {
+    Header {
+        format_version: u32,
+        language_version: u32,
+        execution_profile: ProfileHash,
+        lineage: LineageId,
+    }
+}
+
+tagged! {
+    TypeDef {
+        0 => Unit,
+        1 => Bool,
+        2 => Number,
+        3 => Int,
+        4 => Decimal { scale: u32 },
+        5 => String,
+        6 => Bytes,
+        7 => Principal,
+        8 => Time,
+        9 => Date,
+        10 => Opaque,
+        11 => Enum { cases: BTreeMap<u32, Text> },
+        12 => Record { fields: BTreeMap<u32, FieldType> },
+        13 => Union { cases: BTreeMap<u32, TypeId> },
+        14 => Array { element: TypeId },
+        15 => Optional { value: TypeId },
+        16 => Row { fields: BTreeMap<FieldId, FieldType> },
+        17 => Reference { kind: RefKind },
+        18 => Signature { parameters: Vec<TypeId>, result: TypeId },
+        19 => Map { key: TypeId, value: TypeId },
+        20 => Set { element: TypeId },
+        21 => Available { value: TypeId },
+        22 => UnavailableReason,
+        23 => Vector { source: VectorSource },
+        24 => Null,
+    }
+}
+
+tagged! {
+    RefKind {
+        0 => RowRef { row_type: TypeId },
+        1 => FieldRef { row_type: TypeId, field: FieldId },
+        2 => Writable { row_type: TypeId, field: FieldId },
+        3 => Collection { row_type: TypeId },
+        4 => Output { row_type: TypeId },
+        5 => Query { signature: TypeId },
+        6 => Members { interface: InterfaceId },
+        7 => PerRowRef { interface: InterfaceId, owner: TypeId },
+        8 => PatternRef { interface: InterfaceId },
+        9 => Verb { signature: TypeId },
+        10 => Instance { interface: InterfaceId },
+    }
+}
+
+tagged! {
+    VectorSource {
+        0 => Numbers,
+        1 => Effect { sink: EffectId },
+    }
+}
+
+tagged! {
+    #[derive(Copy)]
+    UnavailableReason {
+        0 => Pending,
+        1 => Syncing,
+        2 => Refused,
+        3 => Error,
+        4 => Obsolete,
+    }
+}
+
+record! {
+    FieldType {
+        ty: TypeId,
+        optional: bool,
+        requires_integrity: Option<PolicyId>,
+    }
+}
+
+tagged! {
+    #[derive(Copy)]
+    Scope {
+        0 => PerSpace,
+        1 => PerUser,
+        2 => PerSession,
+    }
+}
+
+tagged! {
+    RowKind {
+        0 => Record,
+        1 => Statement { subject: FieldId },
+    }
+}
+
+tagged! {
+    StorageClass {
+        0 => Packed,
+        1 => Column,
+    }
+}
+
+record! {
+    /// A stable field slot. The store assigns positions within each layout.
+    FieldDef {
+        ty: FieldType,
+        nested_path: Option<NestedPath>,
+        storage: StorageClass,
+        default: Option<ConstantId>,
+        floor: Option<PolicyId>,
+        write_ceiling: Option<PolicyId>,
+    }
+}
+
+record! {
+    NestedPath {
+        root: FieldId,
+        members: Vec<NestedMember>,
+    }
+}
+
+tagged! {
+    NestedMember {
+        0 => RecordField { slot: u32 },
+        1 => UnionCase { tag: u32 },
+    }
+}
+
+record! {
+    RelationDef {
+        row_type: TypeId,
+        kind: RowKind,
+        scope: Scope,
+        fields: BTreeMap<FieldId, FieldDef>,
+        owner_column: Option<FieldId>,
+        policies: RelationPolicies,
+        allow_skip: bool,
+        indexes: BTreeMap<SearchIndexId, IndexDef>,
+        source: RelationSource,
+    }
+}
+
+tagged! {
+    RelationSource {
+        0 => Stored,
+        1 => Derived { query: QueryId, key: Vec<FieldId>, kind: DerivedKind },
+        2 => Interface { collection: CollectionSource, interface: InterfaceId,
+                         fields: BTreeMap<FieldId, ExportFieldId> },
+        3 => Occurrences { member: FieldId, order: FieldId },
+    }
+}
+
+tagged! {
+    DerivedKind {
+        0 => Grouped,
+        1 => PerRow,
+        2 => Kept,
+    }
+}
+
+tagged! {
+    IndexDef {
+        0 => Ordered { keys: Vec<OrderKey> },
+        1 => Text { site: SiteId, fields: Vec<TextSearchField>, filter: Option<FunctionId> },
+        2 => Vector { site: SiteId, key: FieldId, metric: Metric, filter: Option<FunctionId> },
+        3 => Inverse { reference: FieldId },
+        4 => Owner,
+    }
+}
+
+record! {
+    TextSearchField {
+        column: FieldId,
+        weight: Number,
+    }
+}
+
+tagged! {
+    Metric {
+        0 => Cosine,
+        1 => Euclidean,
+    }
+}
+
+record! {
+    InputDef {
+        ty: TypeId,
+        kind: InputKind,
+        default: Option<ConstantId>,
+        requires_integrity: Option<PolicyId>,
+    }
+}
+
+tagged! {
+    InputKind {
+        0 => Value,
+        1 => Reference { reads: BTreeSet<FieldId>, writes: BTreeSet<FieldId> },
+        2 => Query { parameters: Vec<Parameter> },
+    }
+}
+
+tagged! {
+    Constant {
+        0 => Value { ty: TypeId, value: Literal },
+        1 => Regex { source: Text, global: bool, ignore_case: bool, multiline: bool,
+                      dot_all: bool, unicode: bool },
+    }
+}
+
+tagged! {
+    /// Data literals and default values.
+    Literal {
+        0 => Unit,
+        1 => Bool { value: bool },
+        2 => Number { value: Number },
+        3 => Int { value: i64 },
+        4 => Decimal { coefficient: i64, scale: u32 },
+        5 => String { value: Text },
+        6 => Bytes { value: Bytes },
+        8 => Time { ticks: i64 },
+        9 => Date { days: i64 },
+        10 => Opaque { value: Bytes },
+        11 => Enum { tag: u32 },
+        12 => Record { fields: Vec<LiteralField> },
+        13 => Union { tag: u32, payload: Box<Literal> },
+        14 => Array { elements: Vec<Literal> },
+        15 => None,
+        16 => Some { value: Box<Literal> },
+        17 => Vector { origin: VectorOrigin, components: Vec<Component> },
+        18 => Null,
+    } validate validate_record_fields
+}
+
+impl Literal {
+    fn validate_record_fields(&self) -> Result<(), CodecError> {
+        if let Self::Record { fields } = self {
+            let mut seen = BTreeSet::new();
+            for field in fields {
+                if !seen.insert(field.field) {
+                    return Err(CodecError::DuplicateField(field.field));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+record! {
+    LiteralField {
+        field: u32,
+        value: Literal,
+    }
+}
+
+tagged! {
+    VectorOrigin {
+        0 => Numbers,
+        1 => Model { digest: [u8; 32] },
+    }
+}
+
+record! {
+    HandlerDef {
+        function: FunctionId,
+        argument_row_type: TypeId,
+        result: TypeId,
+        state: BTreeMap<ParameterId, InputId>,
+        exported_verb: Option<VerbId>,
+        effects: EffectSummary,
+    }
+}
+
+record! {
+    EffectDef {
+        sink: Text,
+        request: FunctionId,
+        response: TypeId,
+        repeatable: bool,
+        receiver: HandlerId,
+        request_label: LabelExpr,
+    }
+}
+
+record! {
+    SubPlanUse {
+        site: SiteId,
+        target: SubPlanTarget,
+        bindings: BTreeMap<InputId, Binding>,
+        mode: SubPlanMode,
+    }
+}
+
+tagged! {
+    SubPlanTarget {
+        0 => Plan { hash: PlanHash },
+        1 => Reference { interface: InterfaceId },
+    }
+}
+
+tagged! {
+    SubPlanMode {
+        0 => Once,
+        1 => PerRow { query: QueryId },
+    }
+}
+
+tagged! {
+    Binding {
+        0 => Input { input: InputId },
+        1 => Constant { constant: ConstantId },
+        2 => Compute { function: FunctionId },
+        3 => Query { query: QueryId, captured: BTreeMap<ParameterId, Binding> },
+        4 => Column { field: FieldId },
+        5 => FieldRef { row: FieldId, field: FieldId },
+        6 => Collection { relation: RelationId },
+        7 => Verb { handler: HandlerId, state: BTreeMap<ParameterId, Binding> },
+        8 => Output { instance: SubPlanUseId, view: ViewId },
+    }
+}
+
+record! {
+    #[derive(Default)]
+    InterfaceDef {
+        outputs: BTreeMap<ViewId, ExportOutput>,
+        queries: BTreeMap<ExportQueryId, ExportQuery>,
+        verbs: BTreeMap<VerbId, ExportVerb>,
+        provides: BTreeMap<InterfaceId, MinimumInterface>,
+        requires: BTreeMap<InterfaceId, MinimumInterface>,
+        relation_work: BTreeMap<RelationId, WorkCounts>,
+        collection_reads: BTreeMap<HandlerId, BTreeMap<InputId, CollectionRead>>,
+    }
+}
+
+record! {
+    ExportOutput {
+        name: ExportName,
+        row_type: TypeId,
+        fields: BTreeMap<ExportFieldId, ExportField>,
+        label: LabelExpr,
+    }
+}
+
+record! {
+    ExportField {
+        name: ExportName,
+        field: FieldId,
+        ty: FieldType,
+    }
+}
+
+record! {
+    ExportName {
+        current: Text,
+        former: BTreeSet<Text>,
+    }
+}
+
+record! {
+    ExportQuery {
+        name: ExportName,
+        query: QueryId,
+        parameters: Vec<Parameter>,
+        row_type: TypeId,
+        work: WorkCounts,
+    }
+}
+
+record! {
+    ExportVerb {
+        name: ExportName,
+        handler: HandlerId,
+        argument_row_type: TypeId,
+        result: TypeId,
+        effects: EffectSummary,
+        caller_requirements: Option<PolicyId>,
+        work: WorkCounts,
+    }
+}
+
+record! {
+    MinimumInterface {
+        inputs: BTreeMap<ExportFieldId, ContractField>,
+        outputs: BTreeMap<ExportFieldId, ContractField>,
+        queries: BTreeMap<ExportQueryId, ContractQuery>,
+        verbs: BTreeMap<VerbId, ContractVerb>,
+        allow_skip: bool,
+    }
+}
+
+record! {
+    ContractField {
+        name: ExportName,
+        ty: FieldType,
+    }
+}
+
+record! {
+    ContractQuery {
+        name: ExportName,
+        parameters: Vec<Parameter>,
+        row_type: TypeId,
+    }
+}
+
+record! {
+    ContractVerb {
+        name: ExportName,
+        argument_row_type: TypeId,
+        result: TypeId,
+        caller_requirements: Option<PolicyId>,
+    }
+}
+
+record! {
+    WorkCounts {
+        rows_returned: bool,
+        changes_since_read: bool,
+        relations_scanned: BTreeSet<RelationId>,
+        reference_hops: u32,
+        other_spaces: u32,
+        first_result_round_trips: u32,
+    }
+}
+
+tagged! {
+    CollectionRead {
+        0 => None,
+        1 => Point,
+        2 => Set,
+    }
+}
+
+record! {
+    DebugInfo {
+        compiler_version: String,
+        files: Vec<String>,
+        spans: Vec<SourceSpan>,
+        diagnostics: Vec<Diagnostic>,
+        author_names: BTreeMap<DebugEntity, String>,
+        influences: BTreeMap<InstructionSite, Vec<Influence>>,
+    }
+}
+
+record! {
+    SourceSpan {
+        file: u32,
+        start: u32,
+        length: u32,
+    }
+}
+
+record! {
+    Diagnostic {
+        severity: DiagnosticSeverity,
+        message: String,
+        span: Option<u32>,
+        related: Vec<u32>,
+    }
+}
+
+tagged! {
+    DiagnosticSeverity {
+        0 => Error,
+        1 => Notice,
+    }
+}
+
+tagged! {
+    #[derive(Ord, PartialOrd)]
+    DebugEntity {
+        0 => Type { ty: TypeId },
+        1 => Relation { relation: RelationId },
+        2 => Field { relation: RelationId, field: FieldId },
+        3 => Function { function: FunctionId },
+        4 => Input { input: InputId },
+        5 => View { view: ViewId },
+        6 => Verb { verb: VerbId },
+        7 => Policy { policy: PolicyId },
+    }
+}
+
+record! {
+    Influence {
+        span: u32,
+        kind: InfluenceKind,
+        call_chain: Vec<InstructionSite>,
+    }
+}
+
+tagged! {
+    InfluenceKind {
+        0 => Value,
+        1 => Destination,
+        2 => Branch,
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -66,7 +66,7 @@ impl FromStr for Id {
 }
 
 /// A permanent identifier assigned to one allocation site by the compiler.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SiteId(pub [u8; 32]);
 
 /// A state row's storage partition.
@@ -79,12 +79,18 @@ pub enum Partition<'a> {
 /// The comparable scalar and tuple keys supported by this identity codec.
 pub enum IdentityKey<'a> {
     Absent,
+    Null,
     Boolean(bool),
     Integer(i64),
     Number(f64),
     String(&'a [u16]),
     Identifier(Id),
     Tuple(&'a [IdentityKey<'a>]),
+    Decimal { coefficient: i64, scale: u32 },
+    Principal(&'a [u16]),
+    Bytes(&'a [u8]),
+    Time(i64),
+    Date(i64),
 }
 
 /// The operand that determines a derived row's identity.
@@ -98,6 +104,7 @@ pub enum Derivation<'a> {
 
 /// One canonical cause assembled by the verifier-approved execution path.
 pub enum Cause<'a> {
+    /// A handler allocation or an instance application.
     Created {
         ingress: u64,
         site: SiteId,
@@ -128,19 +135,21 @@ impl SpaceIdentity {
         Self(Hmac::new_from_slice(secret).expect("HMAC accepts every 32-byte key"))
     }
 
-    /// Mints the stable 32-byte identifier for the given cause.
-    pub fn mint(&self, cause: &Cause<'_>) -> Id {
-        let mut hash = self.0.clone();
-        encode(cause, |bytes| hash.update(bytes));
-        Id(hash.finalize().into_bytes().into())
-    }
-
     /// Checks an opaque identifier against its canonical cause.
     pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
+        self.mac(cause).verify_slice(id.as_bytes()).is_ok()
+    }
+
+    fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
         let mut hash = self.0.clone();
         encode(cause, |bytes| hash.update(bytes));
-        hash.verify_slice(id.as_bytes()).is_ok()
+        hash
     }
+}
+
+/// Mints a stable identifier for a cause in one space.
+pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
+    Id(space.mac(cause).finalize().into_bytes().into())
 }
 
 fn encode(cause: &Cause<'_>, mut out: impl FnMut(&[u8])) {
@@ -231,8 +240,31 @@ fn text(units: &[u16], out: &mut impl FnMut(&[u8])) {
 }
 
 fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
+    let IdentityKey::Tuple(keys) = key else {
+        return encode_scalar_key(key, out);
+    };
+    out(&[6]);
+    out(&(keys.len() as u64).to_be_bytes());
+    let mut stack = vec![keys.iter()];
+    while let Some(keys) = stack.last_mut() {
+        match keys.next() {
+            Some(IdentityKey::Tuple(keys)) => {
+                out(&[6]);
+                out(&(keys.len() as u64).to_be_bytes());
+                stack.push(keys.iter());
+            }
+            Some(key) => encode_scalar_key(key, out),
+            None => {
+                stack.pop();
+            }
+        }
+    }
+}
+
+fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     match key {
         IdentityKey::Absent => out(&[0]),
+        IdentityKey::Null => out(&[12]),
         IdentityKey::Boolean(b) => out(&[1, u8::from(*b)]),
         IdentityKey::Integer(i) => {
             out(&[2]);
@@ -240,12 +272,10 @@ fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
         }
         IdentityKey::Number(n) => {
             out(&[3]);
-            let bits = if n.is_nan() {
-                0x7ff8_0000_0000_0000_u64
-            } else if *n == 0.0 {
+            let bits = if *n == 0.0 {
                 0
             } else {
-                n.to_bits()
+                crate::canonical_number_bits(*n)
             };
             out(&bits.to_be_bytes());
         }
@@ -257,12 +287,36 @@ fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
             out(&[5]);
             out(id.as_bytes());
         }
-        IdentityKey::Tuple(keys) => {
-            out(&[6]);
-            out(&(keys.len() as u64).to_be_bytes());
-            for key in *keys {
-                encode_key(key, out);
+        IdentityKey::Tuple(_) => unreachable!("tuple keys are traversed by encode_key"),
+        IdentityKey::Decimal { coefficient, scale } => {
+            let (mut coefficient, mut scale) = (*coefficient, *scale);
+            if coefficient == 0 {
+                scale = 0;
             }
+            while scale > 0 && coefficient % 10 == 0 {
+                coefficient /= 10;
+                scale -= 1;
+            }
+            out(&[7]);
+            out(&coefficient.to_be_bytes());
+            out(&scale.to_be_bytes());
+        }
+        IdentityKey::Principal(units) => {
+            out(&[8]);
+            text(units, out);
+        }
+        IdentityKey::Bytes(bytes) => {
+            out(&[9]);
+            out(&(bytes.len() as u64).to_be_bytes());
+            out(bytes);
+        }
+        IdentityKey::Time(ticks) => {
+            out(&[10]);
+            out(&ticks.to_be_bytes());
+        }
+        IdentityKey::Date(days) => {
+            out(&[11]);
+            out(&days.to_be_bytes());
         }
     }
 }

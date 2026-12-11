@@ -1,8 +1,8 @@
 # Version 1 compiled-row identities
 
 DATA-17 through DATA-22 define the cause categories and the boundary for space
-secrets. The proposed HMAC-SHA-256 recipe uses a 32-byte space secret and its
-full 32-byte result. The text form is `cfrow1:` followed by exactly 64 lowercase
+secrets. The HMAC-SHA-256 recipe uses a 32-byte space secret and its full
+32-byte result. The text form is `cfrow1:` followed by exactly 64 lowercase
 hexadecimal digits. Parsing recognizes the form only. A caller still has to
 resolve the identity under the viewer's authority to obtain a reference.
 
@@ -33,11 +33,21 @@ signed 64-bit big-endian. Binary64 uses big-endian bits, canonicalizes all NaNs
 to `7ff8000000000000`, and gives both zeros the positive-zero encoding to match
 the total order in CORE-91. A string uses the partition-key encoding. A tuple
 uses an unsigned 64-bit big-endian element count followed by each tagged
-element. The canonical codec may add types under a subsequent version.
+element. Tag 7 is a decimal, encoded as its signed 64-bit coefficient and
+unsigned 32-bit scale, both big-endian. Trailing decimal zeros are removed while
+the scale is positive. Zero has scale zero. Tag 8 is a principal in the
+partition-key encoding. Tag 9 is bytes, with a 64-bit big-endian byte count
+followed by the bytes. Tags 10 and 11 are time and date respectively, each a
+signed 64-bit big-endian integer. Tag 12 encodes an explicit null. Absence
+(tag 0) and null (tag 12) each have an empty payload and yield different
+identities at the same derivation site.
+
+Applications use the Created cause with their own permanent site. Per-row and
+nested state use the State cause with the opaque identity of the owner. Tuple
+keys may nest. Each level has its own count.
 
 The vector file records one synthetic key, exact input messages and expected
 identifiers calculated independently using Python's HMAC implementation. Rust
 checks those bytes and digests in the native and WebAssembly builds. Runtime
 provisioning of space secrets, durable ingress assignment, and allocation
-ordinals are separate from this codec. The proposed hash still needs minting
-cost measurement in the burst workload.
+ordinals are separate from this codec.
