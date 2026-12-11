@@ -15,14 +15,18 @@ it into stored state. Creation inputs may omit fields whose types include
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
-annotated body. Explicit declarations check the input and output types
-recursively and contextually type extra fields in the returned record. Declared
-output fields can use interfaces directly. With `pattern<Input>(body)`, the
-exposed output type is `object`. To return an interface as the whole result,
-infer the output or spread the interface's fields into a record literal. When an
-extra field matches a declared interface, TypeScript's structural comparison can
-ignore properties outside the interface. Inferring both parameters checks the
-body's full inferred return type.
+annotated input parameter. With inference, the check walks the body's full
+inferred return type. When `Output` declares fields, the check walks their
+declared types recursively. Fields can use interfaces, including nested
+interfaces and arrays of interfaces. A body can omit optional fields and include
+`[UI]` alongside its declared fields. TypeScript compares an unannotated
+callback's return type structurally, so extra fields can pass when the declared
+fields match. Use an explicit return annotation or `satisfies` on the returned
+record literal to check for excess properties.
+
+With `pattern<Input>(body)`, the exposed output type is `object`. A body whose
+output type declares no keys can return arbitrary stored fields alongside
+`[UI]`. The contextual return type checks those fields recursively.
 
 A handler body finishes synchronously and returns `void` or `undefined`.
 

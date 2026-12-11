@@ -220,34 +220,26 @@ type StoredOutputValue =
   | readonly StoredOutputValue[]
   | StoredOutput;
 
-type StoredOutput<DeclaredField = never> = {
+/** Recursive context for a result without declared output fields. */
+type StoredOutput = {
   readonly [Key in string | symbol]:
-    | DeclaredField
     | StoredOutputValue
     | (Key extends symbol ? JSXElement : never);
 };
 
-/** Keeps declared record types that need their own structural comparison. */
-type DeclaredOutputField<Value> = unknown extends Value ? never
-  : Value extends object ? keyof Value extends never ? never
-    : Exclude<Value, StoredOutputValue>
-  : never;
-
-type DeclaredOutputFields<Output> = Output extends unknown ? {
-    [Key in keyof Output]-?: Key extends typeof UI | "__ct_cfc__" ? never
-      : DeclaredOutputField<Output[Key]>;
-  }[keyof Output]
-  : never;
-
-/** Checks declared field types recursively and supplies a context for extras. */
-type CheckedPatternOutput<Output> =
-  & StoredTypeCheck<Output>
-  & StoredOutput<DeclaredOutputFields<Output>>;
+/** Context for the body's result, including the view and policy metadata. */
+type PatternOutput<Output> =
+  & Output
+  & (
+    [keyof Output] extends [never] ? StoredOutput
+      : { readonly [UI]?: JSXElement; readonly __ct_cfc__?: unknown }
+  );
 
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
- * Inference checks the body's full return type. Explicit type arguments provide
- * a checked output shape and a recursive context for the body's return value.
+ * Inference checks the body's full return type. Explicit output declarations
+ * check the declared data types. An output type without keys gives the return
+ * value a recursive context for its stored fields.
  */
 export declare function pattern<
   Input extends object,
@@ -269,8 +261,9 @@ export declare function pattern<
     & ((
       input: PatternState<Input>,
       context: PatternContext,
-    ) => Output & CheckedPatternOutput<NoInfer<Output>>)
-    & StoredTypeCheck<NoInfer<Input>>,
+    ) => PatternOutput<NoInfer<Output>>)
+    & StoredTypeCheck<NoInfer<Input>>
+    & StoredTypeCheck<NoInfer<Output>>,
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

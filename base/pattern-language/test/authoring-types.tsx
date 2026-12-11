@@ -233,36 +233,99 @@ export const nullableOutput = pattern<object, { text: string | null }>(
   // @ts-expect-error A pattern output type cannot contain null.
   () => ({ text: "title" }),
 );
-const optionalOutput = pattern<object, { count?: number }>(() => ({}));
-export const optionalCount: number | undefined = optionalOutput({}).count;
-
 interface Details {
   title: string | undefined;
 }
 
+/** A record containing another interface. */
+interface DetailGroup {
+  /** The group's summary. */
+  summary: Details;
+}
+
 const details: Details = { title: undefined };
-const interfaceFieldOutput = pattern<object, { details: Details }>(() => ({
+const group: DetailGroup = { summary: details };
+const items: readonly Details[] = [details];
+const interfaceFieldOutput = pattern<
+  object,
+  {
+    details: Details;
+    group: DetailGroup;
+    items: readonly Details[];
+    count?: number;
+  }
+>(() => ({
   details,
+  group,
+  items,
+  [UI]: <span>{details.title}</span>,
 }));
-export const interfaceFieldTitle = interfaceFieldOutput({}).details.title;
+const interfaceFields = interfaceFieldOutput({});
+export const interfaceField: Details = interfaceFields.details;
+export const nestedInterfaceField: DetailGroup = interfaceFields.group;
+export const readonlyInterfaceArray: readonly Details[] = interfaceFields.items;
+export const optionalCount: number | undefined = interfaceFields.count;
+
+const inferredInterfaceOutput = pattern(({ id }: { id: string }) => ({
+  id,
+  details,
+  group,
+  items,
+}));
+const inferredFields = inferredInterfaceOutput({ id: "entry" });
+export const inferredInterfaceField: Details = inferredFields.details;
+export const inferredNestedInterfaceField: DetailGroup = inferredFields.group;
+export const inferredReadonlyInterfaceArray: readonly Details[] =
+  inferredFields.items;
+
 export const nullableInterfaceField = pattern<object, { row: NullableRow }>(
   // @ts-expect-error Declared interface fields are checked for nested nulls.
   () => ({ row: { details: { notes: [] } } }),
 );
-export const nullableExtraWithInterface = pattern<object, { details: Details }>(
-  // @ts-expect-error An extra record with no declared shape is checked recursively.
-  () => ({ details, extra: { note: null } }),
+export const nullableExtraWithInterface = pattern<
+  object,
+  { details?: Details }
+>(
+  // @ts-expect-error The output declaration does not include `extra`.
+  () => ({ extra: { title: "ok", invalid: null } }),
 );
 
-const extraOutput = pattern<object, { count?: number }>(() => ({
-  count: 1,
-  details: { title: undefined },
-})) satisfies Pattern<object, { count?: number }>;
+const optionalOutput = pattern<object, { count?: number }>(
+  () => ({}),
+) satisfies Pattern<object, { count?: number }>;
 // @ts-expect-error Only declared output fields are available to callers.
-export const extraOutputDetails = extraOutput({}).details;
-export const nullableExtraOutput = pattern<object, { count?: number }>(
-  // @ts-expect-error Extra output fields cannot contain nested nulls.
-  () => ({ count: 1, details: { title: null } }),
+export const extraOutputDetails = optionalOutput({}).details;
+
+/** The explicit overload's contextual return type for a declared output. */
+type DeclaredPatternResult<Output extends object> = ReturnType<
+  Parameters<typeof pattern<object, Output>>[0]
+>;
+
+export const nullableExtraOutput = pattern<object, { details: Details }>(
+  (): DeclaredPatternResult<{ details: Details }> => ({
+    details,
+    // @ts-expect-error The return annotation checks excess fields on the literal.
+    extra: { title: "ok", invalid: null },
+  }),
+);
+export const excessInterfaceField = pattern<object, { details: Details }>(
+  (): DeclaredPatternResult<{ details: Details }> => ({
+    // @ts-expect-error The literal must match the declared interface.
+    details: { title: "ok", invalid: null },
+  }),
+);
+export const excessInterfaceArray = pattern<
+  object,
+  { items: readonly Details[] }
+>(
+  (): DeclaredPatternResult<{ items: readonly Details[] }> => ({
+    // @ts-expect-error Each array element must match the declared interface.
+    items: [{ title: "ok", invalid: null }],
+  }),
+);
+export const nullDeclaredField = pattern<object, { details: Details }>(
+  // @ts-expect-error A declared interface field cannot be replaced with `null`.
+  () => ({ details: null }),
 );
 export const nullableOptionalOutput = pattern<
   object,
@@ -273,6 +336,19 @@ export const nullableOptionalOutput = pattern<
 );
 // @ts-expect-error Inferred pattern outputs cannot contain null either.
 export const inferredNullableOutput = pattern(() => ({ text: null }));
+// @ts-expect-error Inference checks every field of the returned record.
+export const inferredExcessInterfaceField = pattern(() => ({
+  details: { ...details, invalid: null },
+}));
+// @ts-expect-error Inference checks every field of every array element.
+export const inferredExcessInterfaceArray = pattern(() => ({
+  items: [{ ...details, invalid: null }],
+}));
+export function inferredNullableInterfaceOutput(row: NullableRow) {
+  // @ts-expect-error Inference also checks nested fields of interface types.
+  return pattern(() => ({ row }));
+}
+
 export const standalone = pattern<{ id: string }>(({ id }) => ({
   details: [{ id, note: undefined }],
   [UI]: <span>{id}</span>,
@@ -289,12 +365,19 @@ export const broadNullableOutput = pattern<{ id: string }, object>(
   // @ts-expect-error An explicit object output still checks its data fields.
   ({ id }) => ({ id, title: null }),
 );
+export const emptyOutput = pattern<{ id: string }, Record<never, never>>(
+  ({ id }) => ({ id, [UI]: <span>{id}</span> }),
+);
 
 export function exportedVerbTypeChecks(
-  rename: Verb<{ title: string | undefined }>,
-  nullableRename: Verb<{ title: string | null }>,
+  rename: Verb<Details>,
+  nullableRename: Verb<{ title: string; invalid: null }>,
 ) {
-  const valid = pattern<object>(() => ({ rename }));
+  const valid = pattern<object, { rename: Verb<Details> }>(() => ({ rename }));
+  const standalone = pattern<object>(() => ({ rename }));
+  valid({}).rename({ title: "ok" });
+  // @ts-expect-error A payload literal can only supply declared event fields.
+  valid({}).rename({ title: "ok", invalid: null });
   const invalid = pattern<object>(
     // @ts-expect-error An exported verb's event cannot contain null.
     () => ({ actions: { rename: nullableRename } }),
@@ -303,7 +386,7 @@ export function exportedVerbTypeChecks(
     // @ts-expect-error A declared verb's event cannot contain null either.
     () => ({ rename: nullableRename }),
   );
-  return { valid, invalid, invalidDeclared };
+  return { valid, standalone, invalid, invalidDeclared };
 }
 
 export function nullableReference(
