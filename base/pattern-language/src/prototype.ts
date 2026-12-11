@@ -206,6 +206,7 @@ export declare function publicActivityWindow(
   output: string,
   clock?: string,
   clockRelation?: string,
+  clockFields?: readonly [created: string, count: string, revision: string],
 ): void;
 
 /** Declares a newest-first window of live public children under a selected item. */

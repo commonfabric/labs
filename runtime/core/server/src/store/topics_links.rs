@@ -4,13 +4,16 @@ use axum::http::Uri;
 use rusqlite::{Connection, Transaction, params};
 use serde_json::{Map, Value, json};
 
-use super::{Program, topics_activity::TOPICS_V6};
+use super::{
+    Program,
+    topics_activity::{TOPICS_V6, TOPICS_V7},
+};
 use crate::{Failure, Result};
 
 const LIMIT: usize = 50;
 
 pub(super) fn supported(program: &Program) -> bool {
-    program.digest == TOPICS_V6
+    matches!(program.digest.as_str(), TOPICS_V6 | TOPICS_V7)
 }
 
 pub(super) fn valid_input(args: &Map<String, Value>) -> bool {

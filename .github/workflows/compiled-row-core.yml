@@ -202,6 +202,7 @@ jobs:
           python3 -B tests/composition/warehouse_iteration.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/composite_query.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/view_find.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
@@ -245,6 +246,7 @@ jobs:
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/activity_rank.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/topics_clock_upgrade.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser

@@ -48,6 +48,7 @@ export function viewInputs(plan: Plan) {
         }
         case "get":
         case "exists":
+        case "findKey":
         case "nearest":
         case "quantify":
         case "flatMapRows":

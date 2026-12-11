@@ -23,7 +23,7 @@ interface Yard {
 
 interface Moves {
   key: string;
-  filter: { states: readonly (string | null)[] };
+  filter: { states: readonly (string | null)[]; from?: number };
 }
 
 interface Report {
@@ -45,7 +45,7 @@ const queue = handler<Moves, Yard>(({ key, filter }, { parcels }) => {
   const current = parcels.field(key, "state");
   require(current !== null);
   const states = filter.states;
-  require(states.includes(current, undefined));
+  require(states.includes(current, filter.from ?? 0));
   parcels.putKey(key, { state: current, selected: true });
 });
 

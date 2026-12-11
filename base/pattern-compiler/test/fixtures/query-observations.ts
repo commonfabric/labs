@@ -37,6 +37,7 @@ interface Outputs {
     readonly []
   >;
   publicCount: MaxConfidentiality<number, readonly []>;
+  floorOnlyCount: Confidential<number, readonly [Alice]>;
   publicNames: MaxConfidentiality<Entry[], readonly []>;
   audienceCount: MaxConfidentiality<number, readonly [Alice]>;
 }
@@ -52,6 +53,7 @@ export default pattern<Input, Outputs>(({ signals }) => ({
     .map((signal) => ({ name: signal.name })),
   publicGroups: countBy(signals, "name"),
   publicCount: signals.length,
+  floorOnlyCount: signals.filter((signal) => signal.active === true).length,
   publicNames: signals.toSorted(compareRowKeys).map((signal) => ({
     name: signal.name,
   })),

@@ -1080,6 +1080,28 @@ fn array_membership_distinguishes_missing_null_and_signed_zero() {
     numeric["events"]["test"][0]["fields"]["matched"]["needle"] = json!(-0.0);
     check(numeric, json!({"values":[0]}), true);
 
+    let mut offset_plan = plan.clone();
+    for (offset, matched) in [
+        (-99.0, true),
+        (-1.75, false),
+        (0.75, true),
+        (1.75, false),
+        (99.0, false),
+    ] {
+        offset_plan["events"]["test"][0]["fields"]["matched"]["position"] = json!(offset);
+        check(
+            offset_plan.clone(),
+            json!({"values":[1,2],"candidate":1}),
+            matched,
+        );
+    }
+    offset_plan["events"]["test"][0]["fields"]["matched"]["position"] = json!("1");
+    let mut invalid_offset = request("event", offset_plan, json!({}), "ada", "writer");
+    invalid_offset["event"] = json!("test");
+    invalid_offset["id"] = json!("array");
+    invalid_offset["args"] = json!({"values":[1,2],"candidate":1});
+    assert_eq!(evaluate(invalid_offset)["error"]["code"], "invalid_value");
+
     let mut oversized = request("event", plan.clone(), json!({}), "ada", "writer");
     oversized["event"] = json!("test");
     oversized["id"] = json!("array");

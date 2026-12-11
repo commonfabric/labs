@@ -100,9 +100,14 @@ impl ViewInputs {
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
             #[cfg(feature = "flat-map")]
             Expr::FlatMap(flat) => self.relation(tables, &flat.table),
-            Expr::ArrayIncludes { needle, .. } => {
+            Expr::ArrayIncludes {
+                needle, position, ..
+            } => {
                 self.request = true;
                 self.visit(tables, needle);
+                if let Some(position) = position {
+                    self.visit(tables, position);
+                }
             }
             Expr::Count(value) | Expr::Not(value) => self.visit(tables, value),
             Expr::Text(value, operation) => {
@@ -161,7 +166,8 @@ mod tests {
                 "parents":{"write":"writer","fields":{"title":"string"}},
                 "prefs":{"write":"self","read":"self","fields":{"key":"string"}},
                 "keys":{"write":"writer","fields":{"key":"string"}},
-                "spare":{"write":"writer","fields":{"tag":"string"}}
+                "spare":{"write":"writer","fields":{"tag":"string"}},
+                "ranges":{"write":"self","read":"self","fields":{"start":"integer"}}
             },
             "initial":{},"events":{},
             "view":{
@@ -172,11 +178,12 @@ mod tests {
                     "else":{"$":"get","table":"parents",
                         "key":{"$":"get","table":"keys","key":"the-key","field":"key"},
                         "field":"title"}},
-                "day":{"$":"utcDay"}
+                "day":{"$":"utcDay"},
+                "excerpt":{"$":"stringSlice","value":"sample","start":{"$":"get","table":"ranges","key":{"$":"actor"},"field":"start"}}
             }
         });
         let declared = json!({
-            "relations":{"posts":"public","parents":"public","prefs":"actorKey","keys":"public"},
+            "relations":{"posts":"public","parents":"public","prefs":"actorKey","keys":"public","ranges":"actorKey"},
             "timeBucket":true,"request":false,"viewer":true
         });
         let legacy = CompiledPlan::compile(plan.clone()).unwrap();
@@ -186,7 +193,7 @@ mod tests {
         );
         plan["viewInputs"] = declared;
         assert!(CompiledPlan::compile(plan.clone()).is_ok());
-        for relation in ["posts", "parents", "prefs", "keys"] {
+        for relation in ["posts", "parents", "prefs", "keys", "ranges"] {
             let mut incomplete = plan.clone();
             incomplete["viewInputs"]["relations"]
                 .as_object_mut()

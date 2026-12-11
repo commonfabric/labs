@@ -367,6 +367,7 @@ export class Lowering {
     output: string;
     clock?: string;
     clockRelation?: string;
+    clockFields?: string[];
   };
   publicItemArchive?: {
     output: string;
@@ -393,6 +394,8 @@ export class Lowering {
   #remainingWriteCalls = 0;
   #usedHelpers = new Set<ts.Symbol>();
   #capturesNaturalRows = false;
+  #viewFindSources = new Map<string, ts.Node>();
+  #localRelations = new Set<string>();
   #pushSites = new Map<Instruction, { node: ts.Node; label?: string }>();
   #writeNodes = new Map<Put, ts.Node>();
   #writeLabels = new Map<Put, string>();
@@ -812,10 +815,31 @@ export class Lowering {
               "publicActivityWindow",
               prototype,
               5,
+            ) || this.#isCall(
+              declaration.initializer,
+              "publicActivityWindow",
+              prototype,
+              6,
             )
           ) {
-            const [window, position, output, clock, clockRelation] =
-              declaration.initializer.arguments;
+            const [
+              window,
+              position,
+              output,
+              clock,
+              clockRelation,
+              clockFields,
+            ] = declaration.initializer.arguments;
+            if (
+              clockFields &&
+              (!ts.isArrayLiteralExpression(clockFields) ||
+                clockFields.elements.length !== 3)
+            ) {
+              refuse(
+                clockFields,
+                "Declare three literal activity metadata fields",
+              );
+            }
             if (this.publicActivityWindow) {
               refuse(declaration, "Declare one public activity window");
             }
@@ -826,6 +850,11 @@ export class Lowering {
               ...(clock && { clock: this.#referenceName(clock) }),
               ...(clockRelation && {
                 clockRelation: this.#referenceName(clockRelation),
+              }),
+              ...(clockFields && ts.isArrayLiteralExpression(clockFields) && {
+                clockFields: clockFields.elements.map((field) =>
+                  this.#referenceName(field)
+                ),
               }),
             };
             continue;
@@ -1478,7 +1507,9 @@ export class Lowering {
             fields: this.publicItemArchive.summary.fields,
           }
           : undefined,
-        this.publicActivityWindow && !this.publicActivityWindow.clock
+        this.publicActivityWindow &&
+          (!this.publicActivityWindow.clock ||
+            this.publicActivityWindow.clockFields)
           ? this.publicActivityWindow.output
           : undefined,
         this.publicReferenceLookup !== undefined,
@@ -1515,6 +1546,14 @@ export class Lowering {
     }
     const initial = seed ? this.#seed(seed) : {};
     this.#prepareAppends(events, initial);
+    for (const [relation, node] of this.#viewFindSources) {
+      if (this.#tables[relation].appendOrder) {
+        return refuse(
+          node,
+          "Find from a collection with canonical row-key order",
+        );
+      }
+    }
     for (const [relation, node] of directViews) {
       if (!this.#tables[relation].appendOrder) {
         return refuse(
@@ -1801,6 +1840,7 @@ export class Lowering {
           this.#intrinsic(collection.typeName, "LocalRelation", prototype)
         ? collection
         : undefined;
+      if (explicit) this.#localRelations.add(propertyName(member.name));
       const element = collection &&
         (ts.isArrayTypeNode(collection)
           ? collection.elementType
@@ -2102,6 +2142,14 @@ export class Lowering {
         const query = this.#queryArgument(initializer, bindings);
         if (query) {
           bindings.set(this.#symbol(declaration.name), query);
+          continue;
+        }
+        const row = this.#find(declaration.initializer, bindings, undefined);
+        if (row) {
+          bindings.set(this.#symbol(declaration.name), {
+            kind: "foundRow",
+            row,
+          });
           continue;
         }
         const value = this.#expr(declaration.initializer, bindings, undefined, {
@@ -2501,36 +2549,43 @@ export class Lowering {
       return { table: table.name, key: this.#expr(right, bindings, event) };
     }
     const source = this.queryBinding;
+    const field = ts.isPropertyAccessExpression(left)
+      ? left.name.text
+      : undefined;
+    const supported = event
+      ? source?.kind === "referenceProvider" &&
+        source.relation === table.name && source.key === field
+      : this.#localRelations.has(table.name);
     if (
-      event && source?.kind === "referenceProvider" &&
-      source.relation === table.name &&
+      supported &&
       !this.fieldPolicies.has(table.name) &&
       ts.isPropertyAccessExpression(left) &&
       ts.isIdentifier(left.expression) &&
-      this.#symbol(left.expression) === this.#symbol(parameter) &&
-      source.key === left.name.text
+      this.#symbol(left.expression) === this.#symbol(parameter)
     ) {
       const field = left.name.text;
       const kind = this.#tables[table.name].fields[field];
-      const type = this.#checker.getTypeAtLocation(right);
+      const rightType = this.#checker.getTypeAtLocation(right);
+      const types = rightType.isUnion() ? rightType.types : [rightType];
       if (
-        !(kind === "string" &&
-            this.#checker.isTypeAssignableTo(
-              type,
-              this.#checker.getStringType(),
-            ) ||
-          kind === "integer" &&
-            this.#checker.isTypeAssignableTo(
-              type,
-              this.#checker.getNumberType(),
-            ))
+        !(kind === "string" || kind === "integer") ||
+        !types.every((type) =>
+          (!event && Boolean(type.flags & ts.TypeFlags.Null)) ||
+          this.#checker.isTypeAssignableTo(
+            type,
+            kind === "string"
+              ? this.#checker.getStringType()
+              : this.#checker.getNumberType(),
+          )
+        )
       ) {
         return refuse(
           right,
-          "Compare the declared natural key with a value of the same type",
+          "Compare a declared String or Integer field with a compatible value",
         );
       }
-      this.#capturesNaturalRows = true;
+      if (event) this.#capturesNaturalRows = true;
+      else this.#viewFindSources.set(table.name, node);
       return {
         table: table.name,
         natural: true,
@@ -4065,6 +4120,39 @@ export class Lowering {
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
     ) {
+      const projection = node.left;
+      if (
+        !event && ts.isPropertyAccessExpression(projection) &&
+        projection.questionDotToken
+      ) {
+        const row = this.#find(projection.expression, bindings, undefined);
+        if (row?.natural) {
+          const field = projection.name.text;
+          if (
+            !["string", "boolean", "integer"].includes(
+              this.#tables[row.table].fields[field],
+            )
+          ) {
+            return refuse(
+              projection.name,
+              "Read a declared scalar field on the selected row",
+            );
+          }
+          const fallback = this.#expr(node.right, bindings);
+          if (fallback !== null && !isScalarDefault(fallback)) {
+            return refuse(
+              node.right,
+              "Use a literal fallback for a missing row",
+            );
+          }
+          return {
+            $: "if",
+            test: { $: "eq", left: row.key, right: null },
+            then: fallback,
+            else: { $: "get", table: row.table, key: row.key, field },
+          };
+        }
+      }
       const left = stripParens(node.left);
       if (ts.isIdentifier(left)) {
         const bound = this.#binding(left, bindings);
@@ -4350,18 +4438,25 @@ export class Lowering {
           (this.#checker.isArrayType(receiverType) ||
             this.#checker.isTupleType(receiverType))
         ) {
-          const [needle, position] = node.arguments;
+          const [needle, offset] = node.arguments;
+          const position = offset && ts.isIdentifier(offset) &&
+              offset.text === "undefined" &&
+              !this.#symbol(offset).declarations?.length
+            ? undefined
+            : offset;
           if (
             node.questionDotToken || node.expression.questionDotToken ||
             !needle || node.arguments.length > 2 ||
             !isHandlerScalar(this.#checker.getTypeAtLocation(needle)) ||
             position &&
-              !(ts.isIdentifier(position) && position.text === "undefined" &&
-                !this.#symbol(position).declarations?.length)
+              !this.#checker.isTypeAssignableTo(
+                this.#checker.getTypeAtLocation(position),
+                this.#checker.getNumberType(),
+              )
           ) {
             return refuse(
               node,
-              "Search the whole event array using one scalar needle",
+              "Search an event array using a scalar needle and optional numeric position",
             );
           }
           const source = this.#inputPath(receiver, bindings, event);
@@ -4373,6 +4468,9 @@ export class Lowering {
             $: "arrayIncludes",
             needle: this.#inputPath(needle, bindings, event) ??
               this.#expr(needle, bindings, event),
+            ...(position
+              ? { position: this.#expr(position, bindings, event) }
+              : {}),
           };
         }
         const range = method === "slice" || method === "substring";

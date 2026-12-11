@@ -70,6 +70,7 @@ type Fixture = {
   >;
   events: readonly Play[];
   rollover?: boolean;
+  canonicalRowOrder?: boolean;
   clock?: boolean;
 };
 type Request = {
@@ -128,6 +129,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     output: string;
     clock?: string;
     clockRelation?: string;
+    clockFields?: string[];
   } | undefined;
   let proseReferences: Lowering["publicItemProseReferences"];
   let childWindow: Lowering["publicItemChildWindow"];
@@ -228,6 +230,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
       output: string,
       clock?: string,
       clockRelation?: string,
+      clockFields?: string[],
     ) => {
       assert(activityWindow === undefined);
       activityWindow = {
@@ -236,6 +239,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         output,
         ...(clock === undefined ? {} : { clock }),
         ...(clockRelation === undefined ? {} : { clockRelation }),
+        ...(clockFields === undefined ? {} : { clockFields }),
       };
     },
     publicItemProseReferences: (
@@ -373,13 +377,16 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   const state = (source: Snapshot, actor: string) =>
     Object.fromEntries(
       Object.entries(fixture.tables).map(([table, access]) => {
+        const entries = Object.entries(readRows(table, source, actor));
+        if (fixture.canonicalRowOrder) {
+          entries.sort(([left], [right]) => byText(left, right));
+        }
         const current = Object.fromEntries(
-          Object.entries(readRows(table, source, actor))
-            .map(([key, row]) => {
-              const visible = { ...row };
-              keys.set(visible, key);
-              return [key, visible];
-            }),
+          entries.map(([key, row]) => {
+            const visible = { ...row };
+            keys.set(visible, key);
+            return [key, visible];
+          }),
         );
         const visible = Object.values(current);
         const updateVisible = (key: string, row?: Row) => {
@@ -389,8 +396,12 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
             const value = { ...row };
             keys.set(value, key);
             current[key] = value;
-            if (index === -1) visible[visible.length] = value;
-            else visible[index] = value;
+            if (index === -1) {
+              visible[visible.length] = value;
+              if (fixture.canonicalRowOrder) {
+                visible.sort(prototype.compareRowKeys);
+              }
+            } else visible[index] = value;
           } else {
             delete current[key];
             if (index !== -1) visible.splice(index, 1);
@@ -709,7 +720,19 @@ const fixtures: Fixture[] = [
       }],
       ["bea", "queue", {
         key: "p1",
-        filter: { states: ["queued", "ready"] },
+        filter: { states: ["queued", "ready"], from: -1 },
+      }],
+      ["ada", "queue", {
+        key: "p1",
+        filter: { states: ["ready", "queued"], from: 1 },
+      }],
+      ["bea", "queue", {
+        key: "p1",
+        filter: { states: ["ready"], from: -99 },
+      }],
+      ["ada", "queue", {
+        key: "p1",
+        filter: { states: ["ready"], from: 99 },
       }],
       ["ada", "report", { key: "missing", filter: { states: [null] } }],
       ["bea", "report", {
@@ -1225,6 +1248,53 @@ const fixtures: Fixture[] = [
       }],
       ["bea", "selectRoute", { route: "B", service: 2 }],
       ["ada", "selectRoute", { route: "A", service: 0 }],
+    ],
+  },
+  {
+    source: new URL(
+      "../../../row-patterns/samples/route-headline.ts",
+      import.meta.url,
+    ),
+    canonicalRowOrder: true,
+    tables: {
+      departures: "public",
+      reminders: "own-statement",
+      preferences: "self-relation",
+    },
+    events: [
+      ["ada", "recordDeparture", {
+        key: "z",
+        route: "A",
+        caption: "Later by row key",
+      }],
+      ["bea", "recordDeparture", {
+        key: "a",
+        route: "A",
+        caption: "First by row key",
+      }],
+      ["bea", "recordDeparture", {
+        key: "b",
+        route: "B",
+        caption: "Alternate departure",
+      }],
+      ["ada", "recordReminder", {
+        key: "z",
+        route: "A",
+        caption: "Ada's later reminder",
+      }],
+      ["ada", "recordReminder", {
+        key: "a",
+        route: "A",
+        caption: "Ada's first reminder",
+      }],
+      ["bea", "recordReminder", {
+        key: "a",
+        route: "B",
+        caption: "Bea's reminder",
+      }],
+      ["ada", "chooseRoute", { route: "A" }],
+      ["bea", "chooseRoute", { route: "B" }],
+      ["ada", "chooseRoute", { route: "missing" }],
     ],
   },
 ];

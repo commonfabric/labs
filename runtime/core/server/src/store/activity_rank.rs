@@ -20,6 +20,7 @@ struct Declaration {
     output: String,
     clock: Option<String>,
     clock_relation: Option<String>,
+    clock_fields: Option<[String; 3]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -32,6 +33,8 @@ pub(super) struct Window {
     clock: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     clock_relation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_fields: Option<[String; 3]>,
     limit: i64,
 }
 
@@ -104,6 +107,17 @@ impl Window {
         } else {
             spec.clock.as_deref().map(integer).transpose()?
         };
+        if let Some(fields) = &spec.clock_fields {
+            let relation = spec.clock_relation.as_ref().ok_or_else(invalid)?;
+            let schema = &program.plan["tables"][relation]["fields"];
+            if fields
+                .iter()
+                .any(|field| schema[field] != "integer" || Some(field) == clock.as_ref())
+                || fields.iter().collect::<BTreeSet<_>>().len() != 3
+            {
+                return Err(invalid());
+            }
+        }
         if clock.is_none()
             && !(trusted == Some("topics")
                 && super::topics_activity::supported(program)
@@ -123,6 +137,7 @@ impl Window {
             position,
             clock,
             clock_relation: spec.clock_relation,
+            clock_fields: spec.clock_fields,
             limit,
         })
     }
@@ -149,6 +164,35 @@ impl Window {
             by_workload: true,
             select,
         }
+    }
+
+    pub(super) fn authored_metadata(&self) -> bool {
+        self.clock_fields.is_some()
+    }
+
+    pub(super) fn item_metadata(
+        &self,
+        db: &Connection,
+        workload: &str,
+        key: &str,
+    ) -> Result<Option<Value>> {
+        if super::has_cfc_metadata(db)? {
+            return Err(Failure::new(
+                409,
+                "Public activity requires an unlabeled store",
+            ));
+        }
+        let field: Option<String> = db
+            .prepare_cached(
+                "SELECT metadata FROM row_activity_rank WHERE workload=?1 AND row_key=?2",
+            )?
+            .query_row(params![workload, key], |row| row.get(0))
+            .optional()?
+            .flatten();
+        field
+            .map(|field| serde_json::from_str(&field))
+            .transpose()
+            .map_err(Into::into)
     }
 
     pub(super) fn project_search(
@@ -338,8 +382,9 @@ impl Window {
         for key in touched {
             let source = row_storage::seek(tx, workload, "", &self.relation, key)?;
             if let Some(source) = source {
-                let stamp = companion_stamp(tx, workload, key, clock_relation, clock)?;
-                self.put_stamp(tx, workload, key, &Value::Object(source), stamp)?;
+                let (stamp, metadata) =
+                    self.companion_stamp(tx, workload, key, clock_relation, clock)?;
+                self.put_stamp(tx, workload, key, &Value::Object(source), stamp, metadata)?;
             } else {
                 tx.execute(
                     "DELETE FROM row_activity_rank WHERE workload=?1 AND row_key=?2",
@@ -361,7 +406,7 @@ impl Window {
         let stamp = row[clock]
             .as_i64()
             .ok_or_else(|| Failure::internal("Missing activity clock"))?;
-        self.put_stamp(tx, workload, key, row, Some(stamp))
+        self.put_stamp(tx, workload, key, row, Some(stamp), None)
     }
 
     fn put_stamp(
@@ -371,6 +416,7 @@ impl Window {
         key: &str,
         row: &Value,
         stamp: Option<i64>,
+        metadata: Option<String>,
     ) -> Result<()> {
         let position = row[&self.position]
             .as_i64()
@@ -384,27 +430,48 @@ impl Window {
                 key,
                 position,
                 stamp.unwrap_or(i64::MIN),
-                stamp.is_none().then_some("{}")
+                metadata
+                    .as_deref()
+                    .or_else(|| stamp.is_none().then_some("{}"))
             ],
         )?;
         Ok(())
     }
-}
-
-fn companion_stamp(
-    tx: &Transaction<'_>,
-    workload: &str,
-    key: &str,
-    relation: &str,
-    clock: &str,
-) -> Result<Option<i64>> {
-    let Some(companion) = row_storage::seek(tx, workload, "", relation, key)? else {
-        return Ok(None);
-    };
-    companion[clock]
-        .as_i64()
-        .map(Some)
-        .ok_or_else(|| Failure::internal("Missing activity clock"))
+    fn companion_stamp(
+        &self,
+        tx: &Transaction<'_>,
+        workload: &str,
+        key: &str,
+        relation: &str,
+        clock: &str,
+    ) -> Result<(Option<i64>, Option<String>)> {
+        let Some(companion) = row_storage::seek(tx, workload, "", relation, key)? else {
+            return Ok((None, None));
+        };
+        let integer = |field: &str| {
+            companion[field]
+                .as_i64()
+                .ok_or_else(|| Failure::internal("Missing activity clock field"))
+        };
+        let stamp = integer(clock)?;
+        let metadata = self
+            .clock_fields
+            .as_ref()
+            .map(|[created, count, revision]| {
+                let mut metadata =
+                    json!({"commentCount":integer(count)?,"commentRevision":integer(revision)?});
+                let created = integer(created)?;
+                if created > 0 {
+                    metadata["createdAt"] = json!(created);
+                }
+                if stamp > 0 {
+                    metadata["lastActivityAt"] = json!(stamp);
+                }
+                Ok::<_, Failure>(metadata.to_string())
+            })
+            .transpose()?;
+        Ok((Some(stamp), metadata))
+    }
 }
 
 pub(super) fn install(db: &Connection) -> Result<()> {
@@ -475,8 +542,8 @@ pub(super) fn rebuild(tx: &Transaction<'_>, workload: &str, program: &Program) -
     row_storage::visit(tx, workload, "", Some(&window.relation), |_, key, row| {
         let source = Value::Object(row.decode()?);
         if let Some(relation) = &window.clock_relation {
-            let stamp = companion_stamp(tx, workload, key, relation, clock)?;
-            window.put_stamp(tx, workload, key, &source, stamp)?;
+            let (stamp, metadata) = window.companion_stamp(tx, workload, key, relation, clock)?;
+            window.put_stamp(tx, workload, key, &source, stamp, metadata)?;
         } else {
             window.put(tx, workload, key, clock, &source)?;
         }

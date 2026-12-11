@@ -126,6 +126,11 @@ for (
   const site = query.sites.find(({ target }) => target === `output.${name}`);
   assertEquals(site?.declaredVerdict, "allowed");
 }
+const floorOnly = query.sites.find((site) =>
+  site.target === "output.floorOnlyCount"
+);
+assertEquals(floorOnly?.declaredVerdict, "not_static");
+assertEquals(floorOnly?.verdict, "not_static");
 assertEquals(query.diagnostics.length, 3);
 assert(
   !compilePattern(queryFixture).ok,

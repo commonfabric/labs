@@ -4,6 +4,9 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Serving an authored clock for Topics](development/2026-12-11-compiled-row-authored-topics-clock.md)
+- [Original modules checked against the row compiler](development/2026-12-11-compiled-row-original-corpus.md)
+
 - [Captured queries, repeated keyed writes and typed forms](development/2026-12-11-compiled-row-query-providers-and-keyed-writes.md)
 
 - [String ranges, Boolean row predicates and prose references](development/2026-12-11-compiled-row-text-and-prose-references.md)

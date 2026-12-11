@@ -548,8 +548,10 @@ export function flowReport(
     const declared: Term[] = [];
     const influences: Influence[] = [];
     inspect(view[name], "value", node, declared, influences, []);
-    const ceiling = [...policy.floor, ...policy.ceiling ?? []];
-    const sink = [declare(ceiling)];
+    const ceiling = policy.ceiling === undefined
+      ? undefined
+      : [...policy.floor, ...policy.ceiling];
+    const sink = ceiling === undefined ? [dynamic] : [declare(ceiling)];
     sites.push({
       node,
       event: "view",

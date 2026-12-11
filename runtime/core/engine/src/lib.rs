@@ -295,8 +295,8 @@ impl CompiledPlan {
         let Plan {
             tables,
             initial,
-            events,
-            event_inputs,
+            events: event_sources,
+            event_inputs: input_sources,
             view,
             view_inputs: declared_inputs,
         } = serde_json::from_value(source).map_err(|error| invalid(error.to_string()))?;
@@ -340,37 +340,31 @@ impl CompiledPlan {
                 .collect(),
             _ => Vec::new(),
         };
-        let event_inputs = event_inputs
-            .into_iter()
-            .map(|(name, value)| {
-                if !events.contains_key(&name) {
-                    return Err(invalid("Event input shape has no declared handler"));
-                }
-                Ok((name, event_inputs::compile_fields(&value)?))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut event_inputs = BTreeMap::new();
+        for (name, value) in input_sources {
+            if !event_sources.contains_key(&name) {
+                return Err(invalid("Event input shape has no declared handler"));
+            }
+            event_inputs.insert(name, event_inputs::compile_fields(&value)?);
+        }
         let public = tables.values().all(|table| matches!(table.read, Read::All));
-        let events = events
-            .into_iter()
-            .map(|(event, mutations)| {
-                Ok((
-                    event.clone(),
-                    compile_steps(
-                        &tables,
-                        &mutations,
-                        public,
-                        0,
-                        None,
-                        true,
-                        InputScope {
-                            fields: event_inputs.get(&event),
-                            item: None,
-                            variant: None,
-                        },
-                    )?,
-                ))
-            })
-            .collect::<Result<_>>()?;
+        let mut events = BTreeMap::new();
+        for (event, mutations) in event_sources {
+            let steps = compile_steps(
+                &tables,
+                &mutations,
+                public,
+                0,
+                None,
+                true,
+                InputScope {
+                    fields: event_inputs.get(&event),
+                    item: None,
+                    variant: None,
+                },
+            )?;
+            events.insert(event, steps);
+        }
         Ok(Self {
             tables,
             initial,
@@ -707,18 +701,16 @@ fn compile_steps(
                 {
                     return Err(invalid("An ordered append requires a fresh locked site"));
                 }
-                let fields = record(field(object, "fields")?)?
-                    .iter()
-                    .map(|(field, value)| {
-                        if !schema.fields.contains_key(field)
-                            || (field == "issuer" && schema.write == Write::Issuer)
-                            || (schema.append_order && field == APPEND_ORDER)
-                        {
-                            return Err(invalid(format!("Unwritable field `{field}` in `{name}`")));
-                        }
-                        Ok((field.clone(), compile(value)?))
-                    })
-                    .collect::<Result<_>>()?;
+                let mut fields = Vec::new();
+                for (field, value) in record(field(object, "fields")?)? {
+                    if !schema.fields.contains_key(field)
+                        || (field == "issuer" && schema.write == Write::Issuer)
+                        || (schema.append_order && field == APPEND_ORDER)
+                    {
+                        return Err(invalid(format!("Unwritable field `{field}` in `{name}`")));
+                    }
+                    fields.push((field.clone(), compile(value)?));
+                }
                 Instruction::Put {
                     table: name.to_owned(),
                     key,

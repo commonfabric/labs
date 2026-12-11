@@ -86,6 +86,7 @@
     "check-test-aliases": "deno run --allow-read --allow-run=git ./tasks/check-test-aliases.ts",
     "check-test-topology": "deno run --allow-read --allow-env --allow-net --allow-run=git ./tasks/check-test-topology.ts",
     "check-row-patterns": "deno run --frozen --allow-read --allow-env tasks/check-row-patterns.ts",
+    "compiled-row-census": "deno run --frozen --allow-read --allow-env tasks/compiled-row-census.ts",
     "check-pattern-tiers": "deno run --allow-read ./tasks/check-pattern-tiers.ts",
     // The gate above is what CI runs, and it cannot write. Applying a marker is
     // this separate task, so the permission to rewrite a pattern comes with

@@ -531,12 +531,17 @@ mod tests {
 
     #[test]
     fn bounded_equality_windows_seek_only_authorized_rows() {
-        for (fallback, composite) in [(false, false), (true, false), (true, true)] {
-            bounded_equality_cost(fallback, composite);
+        for (fallback, composite, find) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            bounded_equality_cost(fallback, composite, find);
         }
     }
 
-    fn bounded_equality_cost(fallback: bool, composite: bool) {
+    fn bounded_equality_cost(fallback: bool, composite: bool, find: bool) {
         let parameter = |field, default: Value| {
             let point = json!({"$":"get","table":"choices","key":{"$":"actor"},"field":field});
             if fallback {
@@ -550,6 +555,13 @@ mod tests {
             constraints["service"] = parameter("service", json!(1));
         }
         let filter = |table: &str| {
+            if find {
+                let key = json!({"$":"findKey","table":table,"field":"route","value":parameter("route",Value::Null)});
+                return json!({
+                    "$":"if","test":{"$":"eq","left":key,"right":null},"then":"Missing",
+                    "else":{"$":"get","table":table,"key":key,"field":"$key"}
+                });
+            }
             json!({
                 "$":"rows","table":table,"where":constraints,
                 "sort":[{"field":"$key"}],"limit":2,"project":["$key","route"],
@@ -654,8 +666,9 @@ mod tests {
             }
             let full = snapshot(&tx, "routes", "").unwrap();
             let bounded = load_equalities(&tx, "routes", "", "ada", windows).unwrap();
-            assert_eq!(bounded["board"].as_object().unwrap().len(), 2);
-            assert_eq!(bounded["notes"].as_object().unwrap().len(), 2);
+            let hit = if find { 1 } else { 2 };
+            assert_eq!(bounded["board"].as_object().unwrap().len(), hit);
+            assert_eq!(bounded["notes"].as_object().unwrap().len(), hit);
             if fallback {
                 assert!(bounded.get("choices").is_none());
             } else {
@@ -675,7 +688,19 @@ mod tests {
             );
             assert_eq!(bo["ok"], true, "{bo}");
             assert_eq!(bo["view"], output(full, "bo")["view"]);
-            assert_eq!(bo["view"], json!({"board":{"rows":[]},"notes":{"rows":[]}}));
+            if find {
+                assert_eq!(
+                    ada["view"],
+                    json!({"board":{"rows":"selected-0"},
+                    "notes":{"rows":json!(["ada","selected-0"]).to_string()}})
+                );
+                assert_eq!(
+                    bo["view"],
+                    json!({"board":{"rows":"Missing"},"notes":{"rows":"Missing"}})
+                );
+            } else {
+                assert_eq!(bo["view"], json!({"board":{"rows":[]},"notes":{"rows":[]}}));
+            }
             let mut measurement = Vec::new();
             for window in windows {
                 let mut explain = tx
@@ -701,7 +726,7 @@ mod tests {
                     "{plan:?}"
                 );
                 let mut stmt = tx.prepare(&window.range.select).unwrap();
-                for (actor, selector, expected) in [("ada", "A", 2), ("bo", "Empty", 0)] {
+                for (actor, selector, expected) in [("ada", "A", hit), ("bo", "Empty", 0)] {
                     for status in [
                         StatementStatus::VmStep,
                         StatementStatus::FullscanStep,
@@ -727,7 +752,7 @@ mod tests {
                 }
             }
             eprintln!(
-                "{size} base history rows (default {fallback}, composite {composite}), public and issuer steps [hit, miss]: {measurement:?}"
+                "{size} base history rows (default {fallback}, composite {composite}, find {find}), public and issuer steps [hit, miss]: {measurement:?}"
             );
             costs.push(measurement);
             tx.commit().unwrap();

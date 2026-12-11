@@ -884,7 +884,7 @@ impl Store {
         let program = self
             .programs
             .get("topics")
-            .filter(|p| topics_activity::supported(p))
+            .filter(|p| topics_search::supported(p))
             .ok_or_else(|| Failure::new(404, "Topics paging is unavailable"))?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
@@ -2051,7 +2051,8 @@ fn apply_event(
     log.image.get_mut().at(name, scope, revision);
     let has_topic_activity =
         name == "topics" && scope.is_empty() && topics_activity::supported(program);
-    let topic_edit = has_topic_activity && topics_activity::is_edit(program, &event.action);
+    let topic_edit =
+        name == "topics" && scope.is_empty() && topics_activity::is_edit(program, &event.action);
     let archived_edit = topic_edit
         && args
             .get("topicId")
@@ -2231,7 +2232,13 @@ fn apply_event(
             public_search::apply(tx, name, program, &output["patches"])?;
         }
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
-            topics_search::apply(tx, &output["patches"])?;
+            if !program
+                .activity_window
+                .as_ref()
+                .is_some_and(activity_rank::Window::authored_metadata)
+            {
+                topics_search::apply(tx, &output["patches"])?;
+            }
             if has_topic_activity {
                 topics_activity::apply(tx, &output["patches"], time, topic_edit)?;
             }

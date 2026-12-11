@@ -48,6 +48,7 @@ pub(super) enum Expr {
     ArrayIncludes {
         source: crate::event_inputs::Access,
         needle: Box<Self>,
+        position: Option<Box<Self>>,
     },
     Quantify {
         table: String,
@@ -308,23 +309,20 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
             .values()
             .any(|value| matches!(value["$"].as_str(), Some("joinRows" | "summarizeRows")))
     {
-        return Ok(Expr::Object(
-            fields
-                .iter()
-                .map(|(name, value)| {
-                    let field = match value["$"].as_str() {
-                        Some("joinRows") => {
-                            Expr::Join(Box::new(crate::join::Join::compile(tables, value)?))
-                        }
-                        Some("summarizeRows") => Expr::Grouped(Box::new(
-                            crate::grouped::Grouped::compile(tables, value)?,
-                        )),
-                        _ => lower(tables, value, false)?,
-                    };
-                    Ok((name.clone(), field))
-                })
-                .collect::<Result<_>>()?,
-        ));
+        let mut output = Vec::new();
+        for (name, value) in fields {
+            let field = match value["$"].as_str() {
+                Some("joinRows") => {
+                    Expr::Join(Box::new(crate::join::Join::compile(tables, value)?))
+                }
+                Some("summarizeRows") => {
+                    Expr::Grouped(Box::new(crate::grouped::Grouped::compile(tables, value)?))
+                }
+                _ => lower(tables, value, false)?,
+            };
+            output.push((name.clone(), field));
+        }
+        return Ok(Expr::Object(output));
     }
     compile(tables, &expression, 0, false, InputScope::default())
 }
@@ -476,32 +474,25 @@ fn lower_scoped(
                     Ok((peer.to_owned(), field.to_owned()))
                 })
                 .transpose()?;
-            let filters = object
-                .get("where")
-                .map(record)
-                .transpose()?
-                .into_iter()
-                .flatten()
-                .map(|(name, value)| {
+            let mut filters = Vec::new();
+            if let Some(predicate) = object.get("where") {
+                for (name, value) in record(predicate)? {
                     if !table.has_field(name) {
                         return Err(invalid("Unknown field in row filter"));
                     }
-                    Ok((name.clone(), lower(value)?))
-                })
-                .collect::<Result<_>>()?;
+                    filters.push((name.clone(), lower(value)?));
+                }
+            }
             let project = if object.contains_key("project") {
-                Some(
-                    array(object, "project")?
-                        .iter()
-                        .map(|value| {
-                            value
-                                .as_str()
-                                .filter(|name| table.has_field(name))
-                                .map(str::to_owned)
-                                .ok_or_else(|| invalid("Unknown field in row projection"))
-                        })
-                        .collect::<Result<_>>()?,
-                )
+                let mut project = Vec::new();
+                for value in array(object, "project")? {
+                    let name = value
+                        .as_str()
+                        .filter(|name| table.has_field(name))
+                        .ok_or_else(|| invalid("Unknown field in row projection"))?;
+                    project.push(name.to_owned());
+                }
+                Some(project)
             } else {
                 None
             };
@@ -752,7 +743,7 @@ fn lower_scoped(
         }
         "arrayIncludes" => {
             use crate::event_inputs::Shape;
-            verify_keys(object, &["$", "arg", "path", "needle"])?;
+            verify_keys(object, &["$", "arg", "path", "needle", "position"])?;
             let source = crate::event_inputs::Access::path(object)?;
             if !matches!(source.shape(inputs.fields, inputs.item, inputs.variant),
                 Some((Shape::Array(item), true)) if matches!(item.as_ref(), Shape::Scalar { .. }))
@@ -762,6 +753,10 @@ fn lower_scoped(
             Expr::ArrayIncludes {
                 source,
                 needle: member("needle")?,
+                position: object
+                    .get("position")
+                    .map(|value| lower(value).map(Box::new))
+                    .transpose()?,
             }
         }
         "stringSlice" | "stringSubstring" => {
@@ -877,6 +872,7 @@ fn array_includes(
     context: &Context,
     source: &crate::event_inputs::Access,
     needle: &Expr,
+    position: Option<&Expr>,
 ) -> Result<Value> {
     let values = source
         .read(context.args, context.item)
@@ -893,13 +889,21 @@ fn array_includes(
         owned = eval(context, needle)?;
         Some(&owned)
     };
+    let start = if let Some(position) = position {
+        let offset = eval(context, position)?
+            .as_f64()
+            .ok_or_else(|| failure("invalid_value", "Expected a numeric array position"))?;
+        commonfabric_core_oplib::text::relative_index(offset, values.len())
+    } else {
+        0
+    };
     let Some(needle) = needle else {
         return Ok(Value::Bool(false));
     };
     if needle.is_object() || needle.is_array() {
         return Err(failure("invalid_value", "Expected a scalar array needle"));
     }
-    let matched = values.iter().any(|member| {
+    let matched = values[start..].iter().any(|member| {
         if let (Some(a), Some(b)) = (member.as_f64(), needle.as_f64()) {
             commonfabric_core_oplib::collections::number_equal(a, b, true)
         } else {
@@ -1210,7 +1214,11 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
-        Expr::ArrayIncludes { source, needle } => array_includes(context, source, needle),
+        Expr::ArrayIncludes {
+            source,
+            needle,
+            position,
+        } => array_includes(context, source, needle, position.as_deref()),
         Expr::Eq(left, right) => Ok(Value::Bool(evaluate(left)? == evaluate(right)?)),
         Expr::Less(left, right) => Ok(Value::Bool(
             integer(&evaluate(left)?)? < integer(&evaluate(right)?)?,
@@ -1593,7 +1601,7 @@ impl super::CompiledPlan {
 }
 
 /// The exact authorized lookup that supplies a window's equality operand.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct WindowParameter {
     pub table: String,
     /// None selects the caller's row key.
@@ -1670,6 +1678,44 @@ impl super::CompiledPlan {
             }
             return Some(());
         }
+        if let Expr::If { test, yes, no } = expr {
+            let Expr::Eq(probe, missing) = test.as_ref() else {
+                return None;
+            };
+            if !matches!(missing.as_ref(), Expr::Literal(Value::Null))
+                || !matches!(yes.as_ref(), Expr::Literal(_))
+            {
+                return None;
+            }
+            let Expr::Get {
+                table,
+                key,
+                field: Some(_),
+            } = no.as_ref()
+            else {
+                return None;
+            };
+            let search = |key: &Expr| {
+                let Expr::FindKey {
+                    table: source,
+                    field,
+                    value,
+                } = key
+                else {
+                    return None;
+                };
+                if source != table {
+                    return None;
+                }
+                Some((field.clone(), self.window_parameter(table, field, value)?))
+            };
+            let filter = search(key)?;
+            if filter != search(probe)? || self.tables[table].append_order {
+                return None;
+            }
+            windows.push(self.equality_window(table, vec![filter], 1)?);
+            return Some(());
+        }
         let source = if let Expr::Map { source, value } = expr {
             let Expr::Object(fields) = value.as_ref() else {
                 return None;
@@ -1690,42 +1736,11 @@ impl super::CompiledPlan {
         if !(1..=2).contains(&query.filters.len()) {
             return None;
         }
-        let schema = &self.tables[table];
         let filters = query
             .filters
             .iter()
             .map(|(field, filter)| {
-                let (parameter_table, key, parameter_field, fallback) = equality_parameter(filter)?;
-                let parameter_schema = &self.tables[parameter_table];
-                match parameter_schema.read {
-                    super::Read::All => {}
-                    super::Read::SelfOnly if key.is_none() => {}
-                    _ => return None,
-                }
-                let kind = schema.fields.get(field)?;
-                let parameter_kind = parameter_schema.fields.get(parameter_field)?;
-                if !matches!(
-                    (kind, parameter_kind),
-                    (FieldType::String, FieldType::String)
-                        | (FieldType::Integer, FieldType::Integer)
-                        | (FieldType::Boolean, FieldType::Boolean)
-                ) || fallback.is_some_and(|value| match kind {
-                    FieldType::String => !value.is_string(),
-                    FieldType::Integer => safe_integer(value).is_none(),
-                    FieldType::Boolean => !value.is_boolean(),
-                    FieldType::Json => true,
-                }) {
-                    return None;
-                }
-                Some((
-                    field.clone(),
-                    WindowParameter {
-                        table: parameter_table.to_owned(),
-                        key: key.map(str::to_owned),
-                        field: parameter_field.to_owned(),
-                        fallback: fallback.cloned(),
-                    },
-                ))
+                Some((field.clone(), self.window_parameter(table, field, filter)?))
             })
             .collect::<Option<Vec<_>>>()?;
         let [order] = query.columns.as_slice() else {
@@ -1738,6 +1753,53 @@ impl super::CompiledPlan {
         {
             return None;
         }
+        windows.push(self.equality_window(table, filters, query.limit as u32)?);
+        Some(())
+    }
+
+    fn window_parameter(
+        &self,
+        relation: &str,
+        field: &str,
+        filter: &Expr,
+    ) -> Option<WindowParameter> {
+        let (parameter_table, key, parameter_field, fallback) = equality_parameter(filter)?;
+        let parameter_schema = &self.tables[parameter_table];
+        match parameter_schema.read {
+            super::Read::All => {}
+            super::Read::SelfOnly if key.is_none() => {}
+            _ => return None,
+        }
+        let kind = self.tables[relation].fields.get(field)?;
+        let parameter_kind = parameter_schema.fields.get(parameter_field)?;
+        if !matches!(
+            (kind, parameter_kind),
+            (FieldType::String, FieldType::String)
+                | (FieldType::Integer, FieldType::Integer)
+                | (FieldType::Boolean, FieldType::Boolean)
+        ) || fallback.is_some_and(|value| match kind {
+            FieldType::String => !value.is_string(),
+            FieldType::Integer => safe_integer(value).is_none(),
+            FieldType::Boolean => !value.is_boolean(),
+            FieldType::Json => true,
+        }) {
+            return None;
+        }
+        Some(WindowParameter {
+            table: parameter_table.to_owned(),
+            key: key.map(str::to_owned),
+            field: parameter_field.to_owned(),
+            fallback: fallback.cloned(),
+        })
+    }
+
+    fn equality_window(
+        &self,
+        table: &str,
+        filters: Vec<(String, WindowParameter)>,
+        limit: u32,
+    ) -> Option<EqualityWindow> {
+        let schema = &self.tables[table];
         let audience = match schema.read {
             super::Read::All => super::ReadClass::Public,
             super::Read::SelfOnly => super::ReadClass::ActorKey,
@@ -1748,13 +1810,12 @@ impl super::CompiledPlan {
             }
             _ => return None,
         };
-        windows.push(EqualityWindow {
-            table: table.clone(),
+        Some(EqualityWindow {
+            table: table.to_owned(),
             filters,
             audience,
-            limit: query.limit as u32,
-        });
-        Some(())
+            limit,
+        })
     }
 }
 

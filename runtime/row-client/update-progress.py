@@ -145,7 +145,7 @@ O The plan remains active until the production switch and retirement are complet
 D The four runnable workload sources are checked into row-patterns.
 P Authoring types cover the supported rows, handlers, templates and child bindings.
 P The checker diagnoses unsupported source locations within its current language subset.
-P A source census exists; the full corpus still needs complete compiler coverage.
+P The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,183 had a directly located diagnostic. Independent per-body verdicts remain open.
 P The language is specified with open constructs and authority decisions.
 P Operation vectors are checked in; implementation coverage is incomplete.
 D Trusted JavaScript runs the workload fixtures beside native and Wasm.

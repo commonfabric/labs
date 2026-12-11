@@ -1313,7 +1313,12 @@ impl Artifact {
             installed.trusted_presentation.as_deref(),
         )?;
         if installed.topics_item_discussion
-            && candidate.digest == installed.digest
+            && (candidate.digest == installed.digest
+                || (installed.digest.as_str(), candidate.digest.as_str())
+                    == (
+                        super::topics_activity::TOPICS_V6,
+                        super::topics_activity::TOPICS_V7,
+                    ))
             && candidate
                 .item_archive
                 .as_ref()
@@ -1694,6 +1699,21 @@ fn classify_upgrade(
             return Err(refused("The Topics link upgrade changes existing storage"));
         }
         return Ok((changes, vec!["addLink".into(), "retractLink".into()]));
+    }
+    if before.digest == super::topics_activity::TOPICS_V6
+        && after.digest == super::topics_activity::TOPICS_V7
+    {
+        if !changes.is_empty()
+            || before.plan["initial"] != after.plan["initial"]
+            || before.predict != after.predict
+            || before.private_space != after.private_space
+            || before.layout_source != after.layout_source
+        {
+            return Err(refused(
+                "The Topics activity upgrade changes existing storage",
+            ));
+        }
+        return Ok((changes, Vec::new()));
     }
     if before.digest == HOME_V4 && after.digest == HOME_V5 {
         if !changes.is_empty()
@@ -2437,6 +2457,18 @@ impl Store {
                 super::topics_links::install(&tx)?;
             }
         }
+        if expected.is_some()
+            && (old.digest.as_str(), next.digest.as_str())
+                == (
+                    super::topics_activity::TOPICS_V6,
+                    super::topics_activity::TOPICS_V7,
+                )
+        {
+            return Err(refused(
+                "Adopting the Topics activity clock requires a stopped upgrade",
+            ));
+        }
+        super::topics_activity::adopt_authored(&tx, workload, old, &next)?;
         super::activity_rank::bind(&tx, workload, &next)?;
         if updated > 0 || transformed.is_some() {
             super::activity_rank::rebuild(&tx, workload, &next)?;

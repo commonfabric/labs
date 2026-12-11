@@ -23,8 +23,11 @@ pub(super) const TOPICS_V5: &str =
 pub(super) const TOPICS_V6: &str =
     "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725";
 
+pub(super) const TOPICS_V7: &str =
+    "92dc53cb486fa600859c36f455812e3bd61b1ed7f8b73c8f8c7b141c474aad98";
+
 pub(super) fn is_edit(program: &Program, event: &str) -> bool {
-    matches!(program.digest.as_str(), TOPICS_V5 | TOPICS_V6)
+    matches!(program.digest.as_str(), TOPICS_V5 | TOPICS_V6 | TOPICS_V7)
         && matches!(event, "renameTopic" | "editTopicBody")
 }
 
@@ -395,5 +398,92 @@ pub(super) fn bind_rank(tx: &Transaction<'_>) -> Result<()> {
          BEGIN DELETE FROM row_activity_rank WHERE workload='topics' AND row_key=OLD.row_key; END;",
         metadata = metadata("a"),
     ))?;
+    Ok(())
+}
+
+// A stopped transition from the retained clock table to the authored relation.
+pub(super) fn adopt_authored(
+    tx: &Transaction<'_>,
+    workload: &str,
+    old: &Program,
+    next: &Program,
+) -> Result<()> {
+    if (old.digest.as_str(), next.digest.as_str()) != (TOPICS_V6, TOPICS_V7) {
+        return Ok(());
+    }
+    let refuse = || {
+        Failure::new(
+            409,
+            "Stored Topics activity does not match its retained plan",
+        )
+    };
+    if workload != "topics"
+        || super::has_cfc_metadata(tx)?
+        || tx.query_row(
+            "SELECT count(*) FROM spaces WHERE workload=?1 AND scope=''",
+            [workload],
+            |row| row.get::<_, usize>(0),
+        )? != 1
+    {
+        return Err(refuse());
+    }
+    let mut indexed = 0;
+    super::row_storage::visit(tx, workload, "", Some("topics"), |_, key, source| {
+        let position = source
+            .decode()?
+            .remove("number")
+            .and_then(|value| value.as_i64())
+            .ok_or_else(refuse)?;
+        let values = tx
+            .prepare_cached(
+                "SELECT number,filed_at,activity,comment_count,comment_revision
+             FROM row_topic_activity WHERE row_key=?1",
+            )?
+            .query_row([key], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .optional()?
+            .ok_or_else(refuse)?;
+        let (number, created, stamp, count, revision) = values;
+        if number != position || stamp < created || created < 0 || count < 0 || revision < 0 {
+            return Err(refuse());
+        }
+        let companion = json!({
+            "createdAt":created,"lastActivityAt":stamp,"commentCount":count,"commentRevision":revision
+        });
+        super::row_storage::write(
+            tx,
+            workload,
+            "",
+            "activityClocks",
+            key,
+            companion.as_object(),
+        )?;
+        indexed += 1;
+        Ok(true)
+    })?;
+    let retained = tx.query_row("SELECT count(*) FROM row_topic_activity", [], |row| {
+        row.get::<_, usize>(0)
+    })?;
+    if indexed != retained {
+        return Err(refuse());
+    }
+    tx.execute_batch(
+        "DROP TRIGGER IF EXISTS row_topic_rank_insert;
+         DROP TRIGGER IF EXISTS row_topic_rank_update;
+         DROP TRIGGER IF EXISTS row_topic_rank_delete;
+         DELETE FROM row_activity_rank WHERE workload='topics';
+         DELETE FROM row_activity_bindings WHERE workload='topics';
+         INSERT INTO row_window_page(workload,scope,window,actor,shown)
+           SELECT workload,scope,'topics',actor,shown FROM row_window_page
+           WHERE workload='topics' AND scope='' AND window='board'
+           ON CONFLICT DO NOTHING;",
+    )?;
     Ok(())
 }

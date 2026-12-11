@@ -75,6 +75,15 @@ caller’s issuer scope where required. The same pattern’s handler sees its st
 write through the ordinary relation overlay before a compound precondition can
 commit or roll back. Only the prepared view uses the composite seek.
 
+[Route headline](../../row-patterns/samples/route-headline.ts) uses
+`rows.find(row => row.route === route)?.caption ?? "No departure"` and can hold
+the selected row in a local. On a keyed `LocalRelation`, duplicate matches
+select the first visible row in canonical row-key order. The prepared host
+recognizes a String or Integer equality on an authorized point parameter and
+loads at most one matching source row. The ordinary evaluator uses the same
+order when it needs to examine the available rows. The compiler accepts scalar
+fields and an explicit scalar fallback for a missing row.
+
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
 the exported fields, and a fixed window limit. An `inputQuery` declaration
@@ -229,12 +238,14 @@ before writing. See the
 [Tool Cabinet](../../row-patterns/samples/tool-cabinet.tsx) for tagged movements
 and a multi-row delivery.
 
-Handlers can use `.includes(needle)` on a required event array of scalar values,
-including nullable elements. The array is searched in input order with
-JavaScript's SameValueZero comparison. A missing optional input is distinct from
-a null member. Event admission bounds the dense array before any row write. The
-[dispatch fixture](test/fixtures/dispatch-membership.ts) compares the current
-visible row state to such a list.
+Handlers can use `.includes(needle, fromIndex?)` on a required event array of
+scalar values, including nullable elements. The array is searched in input order
+with JavaScript's SameValueZero comparison. A numeric start position is
+truncated toward zero, with negative positions counted from the end. An omitted
+start or explicit `undefined` starts at zero. A missing optional needle is
+distinct from a null member. Event admission bounds the dense array before any
+row write. The [dispatch fixture](test/fixtures/dispatch-membership.ts) compares
+the current visible row state to such a list.
 
 ## Handler iteration
 
@@ -512,3 +523,15 @@ a component or module rename. Pass each path as a JSON array of the containing
 kept output name, the module name, and the declared component name. This retains
 the old path in the lock's history. The offline host upgrade checks that
 history.
+
+## Measuring the existing pattern corpus
+
+Run `deno task -q compiled-row-census` from the checkout to produce a JSON
+report for the same modules as `deno task cfcheck`. Each entry records the row
+compiler's whole-module result and diagnostic codes. It also counts function
+bodies, including nested handlers and projections. A diagnostic belongs to its
+innermost enclosing body. A module can fail at its imports before the compiler
+checks its handlers. Bodies without a reported diagnostic in a rejected module
+therefore have unknown individual status. Whole-module acceptance by the checker
+still requires separate native, Wasm and plain-source execution evidence for the
+plan census.

@@ -22,6 +22,7 @@ pub(super) fn supported(program: &Program) -> bool {
                 | topics_activity::TOPICS_V4
                 | topics_activity::TOPICS_V5
                 | topics_activity::TOPICS_V6
+                | topics_activity::TOPICS_V7
         )
 }
 
@@ -60,8 +61,10 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     if topics_activity::supported(program) {
         topics_activity::install(&tx)?;
     }
-    topics_mentions::install(&tx)?;
-    if super::topics_links::supported(program) {
+    if program.digest != topics_activity::TOPICS_V7 {
+        topics_mentions::install(&tx)?;
+    }
+    if super::topics_links::supported(program) && program.digest != topics_activity::TOPICS_V7 {
         super::topics_links::install(&tx)?;
     }
     tx.commit()?;
@@ -239,14 +242,22 @@ pub(super) fn enrich_detail(
     if topic.get("archive").is_none()
         && matches!(
             program.digest.as_str(),
-            topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6
+            topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6 | topics_activity::TOPICS_V7
         )
     {
         let own = row.get("issuer").and_then(Value::as_str) == Some(actor.id.as_str());
         topic["authorship"] = json!(if own { "you" } else { "a local member" });
         topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
     }
-    if topics_activity::supported(program) {
+    if let Some(activity) = program
+        .activity_window
+        .as_ref()
+        .filter(|window| window.authored_metadata())
+    {
+        topic["discussion"] = activity
+            .item_metadata(connection, "topics", key)?
+            .ok_or_else(|| Failure::new(404, "Unknown topic"))?;
+    } else if topics_activity::supported(program) {
         topic["discussion"] = if program
             .public_edited_window
             .as_ref()

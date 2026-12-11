@@ -874,7 +874,7 @@ fn supported_search_field(display: &Value, binding: &Value) -> bool {
             .as_array()
             .is_some_and(|fields| fields.contains(field))
         || source == &activity["output"]
-            && activity.get("clock").is_none()
+            && (activity.get("clock").is_none() || activity.get("clockFields").is_some())
             && matches!(
                 (field.as_str(), kind.as_str()),
                 (Some("commentCount"), Some("count")) | (Some("lastActivityAt"), Some("dateTime"))

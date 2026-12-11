@@ -34,8 +34,13 @@ def check(binary):
                 }, status=422)
                 assert result["error"]["code"] == "invalid_args"
             assert rows() == {"p1": ("ready", False)}
+            for offset in (1, -1, 99, None, "1"):
+                writer.event(name, "queue", {
+                    "key": "p1", "filter": {"states": ["ready", "queued"], "from": offset},
+                }, status=422)
+            assert rows() == {"p1": ("ready", False)}
             writer.event(name, "queue", {
-                "key": "p1", "filter": {"states": ["queued"] * 127 + ["ready"]},
+                "key": "p1", "filter": {"states": ["queued"] * 127 + ["ready"], "from": -1},
             })
             writer.event(name, "report", {"key": "missing", "filter": {"states": [None]}})
             writer.event(name, "report", {"key": "present", "filter": {"states": [None], "expected": None}})

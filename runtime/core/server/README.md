@@ -173,6 +173,30 @@ page or reset to the starting size. Independently installed windows show up to
 256 accumulated rows. The retained Topics window keeps its established paging
 and viewer preferences.
 
+### Adopting the source-authored Topics clock
+
+The operator can upgrade a stopped revision 29 Topics board to the authored
+companion clock in `row-patterns/playable/topics-activity.tsx`. Keep a private,
+consistent backup of the state database and its matching restore journal. The
+old catalog can still serve unconverted state. Use the approved activity
+artifact, compiled with the source's own lock:
+
+```sh
+deno run --frozen --no-prompt --allow-read --allow-env \
+  base/pattern-compiler/src/cli.ts --artifact \
+  row-patterns/playable/topics-activity.tsx \
+  row-patterns/playable/topics-activity.lock.json Topics > /tmp/topics-activity.json
+commonfabric-row-server --upgrade-workload /absolute/path/to/space.sqlite \
+  topics /tmp/topics-activity.json
+```
+
+The cutover commits the checked relation and indexed rank together, verifies
+correspondence to the retained rows, and preserves prior event receipts and
+captured archive bytes. New filings, edits, comments and links then maintain the
+clock in the authored handler. The old operator snapshot importer prepares a
+retained board before the upgrade. Rollback is restarting with the paired
+pre-upgrade database and journal, including the earlier event horizon.
+
 ### Converting historical archive storage
 
 Stop the owner of each database containing historical item archives and keep a
@@ -315,7 +339,7 @@ canonical rows. The binding adds no event permission. A conflicting overlay is
 refused before writes and recorded as a normal refusal receipt. These windows
 are available only to unlabeled stores.
 
-Use `publicItemProseReferences(output, number, title, body)` to resolve
+Use `publicItemProseReferences(window, number, title, body)` to resolve
 bracketed references like `[meeting notes][#123]` inside the selected public
 item. Declare a numeric `publicItemRoute` and a matching `publicRecordLookup`
 over the same public row projection. Bare numbers remain text. The host

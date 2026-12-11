@@ -60,7 +60,7 @@ fn utf8_boundary(value: &str, position: usize) -> (usize, usize) {
 /// would contain an unpaired surrogate.
 pub fn utf8_range(value: &str, start: f64, end: Option<f64>, slice: bool) -> Option<&str> {
     let len = utf8_length(value);
-    let offset = if slice { relative } else { clamped };
+    let offset = if slice { relative_index } else { clamped };
     let start = offset(start, len);
     let end = end.map_or(len, |end| offset(end, len));
     let (start, end) = if slice {
@@ -301,8 +301,10 @@ impl Text {
     /// Returns a UTF-16 range, letting negative positions count from the end.
     pub fn slice(&self, start: f64, end: Option<f64>, fuel: &mut Fuel) -> Result<Self, Fault> {
         let len = self.length(fuel)?;
-        let start = relative(start, len);
-        let end = end.map_or(len, |value| relative(value, len)).max(start);
+        let start = relative_index(start, len);
+        let end = end
+            .map_or(len, |value| relative_index(value, len))
+            .max(start);
         Ok(self.units_between(start, end))
     }
 
@@ -841,7 +843,8 @@ fn extend_match<T: Eq>(needle: &[T], prefix: &[usize], mut matched: usize, unit:
     matched + usize::from(&needle[matched] == unit)
 }
 
-fn relative(value: f64, length: usize) -> usize {
+/// Converts an ECMAScript numeric offset to an index relative to a sequence.
+pub fn relative_index(value: f64, length: usize) -> usize {
     let value = integer(value);
     let value = if value < 0.0 {
         length as f64 + value
