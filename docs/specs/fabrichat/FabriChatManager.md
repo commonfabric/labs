@@ -260,13 +260,10 @@ that sent it: a start that read every outcome would be held to each one's label,
 and refused its write into the new room's space.
 
 What reads a discarded outcome reads it as never recorded. A start sent again
-under its id starts afresh, as
-[`ChatManagerOutput`](ChatManagerOutput.md#facts) says. A room's add whose
-verdict is discarded shows no `delivery` again
-([`ChatRoomOutput`](ChatRoomOutput.md#facts)). A catalog entry whose adoption
-refusal is discarded, fifteen days after it was recorded, is tried again at
-the next bring-up ([adopting](#adopting-the-catalogs-rooms)), and its refusal
-recorded anew.
+under its id starts afresh, as [`ChatManagerOutput`](ChatManagerOutput.md#facts)
+says. A catalog entry whose adoption refusal is discarded, fifteen days after it
+was recorded, is tried again at the next bring-up
+([adopting](#adopting-the-catalogs-rooms)), and its refusal recorded anew.
 
 Each start's outcome is also shown to the session that sent it, in that
 session's `startOutcomes`, which holds the latest sixteen
@@ -291,7 +288,7 @@ create a space for the conversation, with the room as its root, in four steps:
    The room is then a social space in its own right: opening the space shows
    it, and it keeps the space's participants itself.
 2. Grant each other member OWNER on the room's space, by principal, so any
-   member may add others.
+   member may offer the space to others.
 3. Offer the room to each other member whose profile the request names,
    through each distinct share inbox their profiles point at, once per inbox,
    even an inbox profiles of more than one member point at, and add each of
@@ -334,20 +331,11 @@ the newest room whose roster holds one. The picker lists them from
 opens it. Creating the group names the picked profiles as `createGroup`'s
 `profiles`, so each picked person is offered the room, and empties the draft.
 
-Someone a user adds to a room later is told of it through `offerRoom`, which
-the room's `addMember` sends once it has granted them access. It runs as an
-event of its own, after the add has committed, and offers the room through the
-same steps as step 3: through the profile the add named, or, for an add naming
-only an address, through the profiles attesting that person that the roster of
-the user's direct room with them lists, and then the room's own roster, from
-an event of its own like step 3's, so that its own transaction reads no inbox
-pointer. The rosters are read in an event of their own (`offerMember`), whose
-links to the two rooms are typed as rooms where the manager's records hold
-them as handles; it reads no other room, so a person the user knows only from
-another group room is not found. That event records `noticed` under the
-request's id for a person with no profile found for them, and `offered` for
-anyone else, wherever their profiles point. The room reads it back as the
-add's `delivery`.
+The manager offers a room only as it creates or finds one. Someone offered a
+room's space later is told of it by whoever offers it, through the space itself
+([offering a social
+space](../../features/private-inbox.md#offering-a-social-space-from-the-host)),
+and the manager's `offerRoom` refuses every request.
 
 ## Prerequisites
 
@@ -374,26 +362,25 @@ or another share inbox the profile points at, and both take the same offer
 envelope. Any principal may write to the inbox's space, and its offers are
 labeled readable by the owner alone, a label that binds only an honest runtime.
 When a request names a member's profile, as `openDirect` does with its `profile`
-and `createGroup` with its `profiles`, step 3 offers the
-room there, in that envelope, from an event of its own that follows the room's
-creation, since the offer names the room's space (see
-[`ChatManagerOutput`](ChatManagerOutput.md#offers)). The first of its two
-events adds the member's profile to the room's participants, through the
-room's `addParticipant`, before they have opened the room, whose space already
-grants them OWNER, and the second reads the profile's `inbox`, which neither
-the creating transaction nor the first event reads. The recipient's host reads the offer and vets it before it registers
-the room's space in the recipient's Home catalog ([the share
-intake](../../features/private-inbox.md#the-share-intake)). Once the host has
-registered a new entry for the room, it sends the room to the recipient's own
-manager's `accept`, with `keepArchived`, so their manager records it as an
-acceptance from the room would, in `direct` for a direct room unless `direct`
-already holds a room with its creator, and adds their profile to the room's
-participants, which already list them. A member the
-request names only by principal is offered nothing, since the manager has no
-profile to reach their inbox through. A space's access list can admit any
-writer, but that is the `"*"` grant a room has only when its creator makes a
-group joinable by its link, and then its address, sent some other way, is the
-notice.
+and `createGroup` with its `profiles`, step 3 offers the room there, in that
+envelope, from an event of its own that follows the room's creation, since the
+offer names the room's space (see
+[`ChatManagerOutput`](ChatManagerOutput.md#offers)). The first of its two events
+adds the member's profile to the room's participants, through the room's
+`addParticipant`, before they have opened the room, whose space already grants
+them OWNER, and the second reads the profile's `inbox`, which neither the
+creating transaction nor the first event reads. The recipient's host reads the
+offer and vets it before it registers the room's space in the recipient's Home
+catalog ([the share intake](../../features/private-inbox.md#the-share-intake)).
+Once the host has registered a new entry for the room, it sends the room to the
+recipient's own manager's `accept`, with `keepArchived`, so their manager
+records it as an acceptance from the room would, in `direct` for a direct room
+unless `direct` already holds a room with its creator, and adds their profile to
+the room's participants, which already list them. A member the request names
+only by principal is offered nothing, since the manager has no profile to reach
+their inbox through. The manager grants no room's space `"*"`, so a room's
+address, sent some other way, admits no one it doesn't name, and the notice is
+how such a member learns of it.
 
 That is why step 3 hands a notice for each member named only by principal to
 a client through `outgoingNotices` (see

@@ -2,15 +2,13 @@
  * FabriChat's rooms under an enforced access list, across runtimes and under
  * either server-execution posture: a manager creates each room in a space of
  * its own and joins its user to it, and the room's members, and no one else,
- * can read it, unless it is a group made joinable by its link, which anyone
- * can read.
+ * can read it.
  *
  * Four sessions share the harness's space, where the manager lives: the
  * starter, who creates the rooms; a member of the access-test rooms; a
- * stranger, named in none; and an invited sender with a room of their own.
- * A room's space grants its members at creation, so its member
- * reads it with nothing more to do, and the stranger's read is refused, except
- * of a joinable group's.
+ * stranger, named in none; and an invited sender with a room of their own. A
+ * room's space grants its members at creation, so its member reads it with
+ * nothing more to do, and the stranger's read is refused.
  * `fabrichat-manager.test.ts` checks the access list each room's space holds.
  *
  * No toolshed or browser required (Deno workers + in-process storage server).
@@ -56,13 +54,6 @@ function writeRefusals(
 // The reviewed action a start is admitted from, as
 // `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-
-// The reviewed action a member is added from, as `../system/fabrichat/schemas.tsx`
-// names it.
-const ADD_MEMBER_ACTION = {
-  surface: "ChatAddMemberSurface",
-  action: "ChatAddMember",
-};
 
 describe("fabrichat spaces across runtimes", () => {
   let harness: MultiRuntimeHarness;
@@ -191,95 +182,30 @@ describe("fabrichat spaces across runtimes", () => {
     ).toBe(0);
   });
 
-  it("lets anyone read a group room made joinable by its link", async () => {
-    const room = await start("createGroup", {
-      requestId: "g-open",
-      title: "Open team",
-      members: [member.identity.did()],
-      joinableByLink: true,
-    });
-
-    expect(await stranger.read(["about", "title"], { piece: room }))
-      .toBe("Open team");
-  });
-
-  it("lets a group room's member add a stranger from the room's add control", async () => {
-    const room = await start("createGroup", {
-      requestId: "g-add",
-      title: "Growing team",
+  it("tells a group room's member they may offer its space, and a direct room's counterpart they may not", async () => {
+    const group = await start("createGroup", {
+      requestId: "g-offer",
+      title: "Offered team",
       members: [member.identity.did()],
     });
-    const adding = { target: { value: stranger.identity.did() } };
-
-    // Sent as anything but the person's gesture, the add admits no one.
-    await member.send("addMember", adding, undefined, { piece: room });
-    await harness.settle();
-    await expect(stranger.read(["about", "title"], { piece: room })).rejects
-      .toThrow(`lacks READ on space ${room.space}`);
-
-    // A member admitted at creation holds OWNER, so their own add, from the
-    // room's control, admits the stranger, and the room records it as done
-    // where the member's own views read it. No session here has a chat
-    // manager to tell the stranger of the room, so the add reads as access
-    // alone. The stranger's runtime retains the refusal above; with one
-    // connection per space the refused open closed the connection the
-    // server's `session/admissible` hint would ride, so it retries the space
-    // as its shell's Retry would.
-    await member.send(
-      "addMember",
-      { ...adding, requestId: "add-stranger" },
-      ADD_MEMBER_ACTION,
-      { piece: room },
-    );
-    await harness.settle();
-    await stranger.retrySpaceAccess(room.space);
-    expect(await stranger.read(["about", "title"], { piece: room }))
-      .toBe("Growing team");
-    expect(
-      await member.read(["$VIEWS", "room", "addRequests", "add-stranger"], {
-        piece: room,
-      }),
-    ).toEqual({ status: "done", delivery: "access-only" });
-  });
-
-  it("refuses an add to a direct room, even from its counterpart's own control", async () => {
-    const room = await start("openDirect", {
-      requestId: "d-add",
+    const direct = await start("openDirect", {
+      requestId: "d-offer",
       counterpart: member.identity.did(),
     });
-    const participants = await member.read(["participants", "length"], {
-      piece: room,
-    });
 
-    // The counterpart holds OWNER, as a member admitted at creation does, and
-    // sends from the room's control, yet a direct room keeps its two members.
-    // Its views say they can't add, and the refusal carries its code.
-    expect(
-      await member.read(["$VIEWS", "room", "canAdd"], { piece: room }),
-    ).toBe(false);
-    await member.send(
-      "addMember",
-      {
-        requestId: "add-to-direct",
-        target: { value: stranger.identity.did() },
-      },
-      ADD_MEMBER_ACTION,
-      { piece: room },
+    // A member admitted at creation holds OWNER, so a group room's views say
+    // they may offer its space to someone, and a direct room's, which keeps
+    // its two members, say they may not.
+    await harness.settleUntil(async () =>
+      (await member.read(["$VIEWS", "room", "canAdd"], { piece: group })) ===
+        true
     );
-    await harness.settle();
     expect(
-      await member.read(["$VIEWS", "room", "addRequests", "add-to-direct"], {
-        piece: room,
-      }),
-    ).toEqual({
-      status: "refused",
-      reason: "A direct chat keeps its two members.",
-      code: "direct-room",
-    });
-    await expect(stranger.read(["about", "kind"], { piece: room })).rejects
-      .toThrow(`lacks READ on space ${room.space}`);
-    expect(await member.read(["participants", "length"], { piece: room }))
-      .toBe(participants);
+      await member.read(["$VIEWS", "room", "canAdd"], { piece: group }),
+    ).toBe(true);
+    expect(
+      await member.read(["$VIEWS", "room", "canAdd"], { piece: direct }),
+    ).toBe(false);
   });
 
   it("lets a direct room's counterpart read it, and refuses a stranger", async () => {

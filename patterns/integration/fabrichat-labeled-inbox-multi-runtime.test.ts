@@ -1,19 +1,18 @@
 /**
  * FabriChat offers to a person whose profile's inbox pointer carries their
- * `PersonalSpace` label, as a pointer can come to carry its inbox's label. Ada's
- * Home stand-in lives in her home space, which admits no such label, and which
- * her home space's root links, so that a room's `#chatManager` wish resolves to
- * her manager. Grace has a stand-in of her own, with a private inbox in a space
- * of its own and a profile pointing at it through that labeled pointer. Ada
- * adds Grace to a group from the room, finds a direct room with her again with
- * a notice for her still waiting, which stays until the offer lists her on
- * the room's roster, and creates a group naming her profile. Each
- * request's outcome lands in Ada's records, and, in either server-execution
- * posture, each offer lists her on the room's roster, from a run that reads
- * no pointer, and reaches Grace's inbox, from a run that reads her pointer
- * and writes nothing in Ada's home. Under server execution that run's record
- * that it handled its event takes nothing of what it read, however the
- * serving loop delivers it.
+ * `PersonalSpace` label, as a pointer can come to carry its inbox's label.
+ * Ada's Home stand-in lives in her home space, which admits no such label, and
+ * which her home space's root links, so that a room's `#chatManager` wish
+ * resolves to her manager. Grace has a stand-in of her own, with a private
+ * inbox in a space of its own and a profile pointing at it through that labeled
+ * pointer. Ada finds a direct room with her again with a notice for her still
+ * waiting, which stays until the offer lists her on the room's roster, and
+ * creates a group naming her profile. Each request's outcome lands in Ada's
+ * records, and, in either server-execution posture, each offer lists her on the
+ * room's roster, from a run that reads no pointer, and reaches Grace's inbox,
+ * from a run that reads her pointer and writes nothing in Ada's home. Under
+ * server execution that run's record that it handled its event takes nothing of
+ * what it read, however the serving loop delivers it.
  *
  * Both stand-ins share the harness's one space, Ada's home, so the server runs
  * with no access list: a home space grants no one but its owner.
@@ -49,13 +48,9 @@ const ADA = "fabrichat-labeled-inbox-ada";
 /** Grace's session, whose DID the fixture's label names. */
 const GRACE = "fabrichat-labeled-inbox-grace";
 
-// The reviewed actions a start and an add are admitted from, as
-// `../system/fabrichat/schemas.tsx` names them.
+// The reviewed action a start is admitted from, as
+// `../system/fabrichat/schemas.tsx` names it.
 const START_ACTION = { surface: "ChatStartSurface", action: "ChatStart" };
-const ADD_MEMBER_ACTION = {
-  surface: "ChatAddMemberSurface",
-  action: "ChatAddMember",
-};
 
 /** The address of a cell, as `MultiRuntimeSession.link()` returns one. */
 type CellAddress = Awaited<ReturnType<MultiRuntimeSession["link"]>>;
@@ -66,13 +61,6 @@ const linkTo = (address: CellAddress) => ({
     "link@1": { id: address.id, path: address.path, space: address.space },
   },
 });
-
-/**
- * The id an add to the room in `space` keys its offer by, as
- * `addMemberOfferId()` in `../system/fabrichat/schemas.tsx` composes it.
- */
-const addMemberOfferId = (space: string, requestId: string): string =>
-  JSON.stringify(["addMember", space, requestId]);
 
 /** The CFC write gate's refusals, out of one runtime's logger counts. */
 const writeRefusals = (
@@ -178,40 +166,6 @@ describe("fabrichat labeled inbox pointer across runtimes", () => {
 
   afterEach(async () => {
     await harness?.dispose();
-  });
-
-  it("tells a member added to a group of it, through their profile's inbox", async () => {
-    await ada.send("createGroup", {
-      requestId: "g-team",
-      title: "Team",
-      members: [],
-    }, START_ACTION);
-    await harness.settle();
-    const group = await ada.link(["requests", "g-team", "entry", "room"]);
-
-    const refusedBefore = await refusals();
-    await ada.send(
-      "addMember",
-      { requestId: "add-grace", profile: linkTo(graceProfile) },
-      ADD_MEMBER_ACTION,
-      { piece: group },
-    );
-    await harness.settleUntil(async () =>
-      (await ada.read(
-        ["$VIEWS", "room", "addRequests", "add-grace", "delivery"],
-        { piece: group },
-      )) !== undefined
-    );
-    expect(
-      await ada.read(["$VIEWS", "room", "addRequests", "add-grace"], {
-        piece: group,
-      }),
-    ).toEqual({ status: "done", delivery: "offered" });
-    await expectOffered(
-      group,
-      addMemberOfferId(group.space, "add-grace"),
-      refusedBefore,
-    );
   });
 
   it("offers a direct room found again to its counterpart, and stops listing their notice", async () => {

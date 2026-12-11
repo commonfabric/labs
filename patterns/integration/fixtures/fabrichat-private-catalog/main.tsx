@@ -1,10 +1,10 @@
 /** A social space's room, bound to a viewer's private Home catalog. */
 import { type Cell, handler, pattern, wish } from "commonfabric";
+import { type JoinRoomRequest } from "../../../system/fabrichat/room-records.tsx";
 import {
   type ChatRoomOutput,
   FabriChatRoomCore,
   type FabriChatRoomInput,
-  type OfferRoomRequest,
 } from "../../../system/fabrichat/room.tsx";
 import type {
   ChatContainer,
@@ -21,14 +21,12 @@ interface Input extends FabriChatRoomInput {
   catalog: SharedSpaceCatalogStorage;
 }
 
-/** An offer endpoint for a manager whose only test role is its catalog. */
-const offer = handler<OfferRoomRequest, Record<PropertyKey, never>>(() => {});
+/** A join endpoint for a manager whose only test role is its catalog. */
+const join = handler<JoinRoomRequest, Record<PropertyKey, never>>(() => {});
 
 export default pattern<Input, ChatRoomOutput>((input) => {
   const manager = {
-    offerRoom: offer({}),
-    requests: {},
-    people: {},
+    joinRoom: join({}),
     // The producer carries private data outside the room's narrow manager
     // contract. Keeping it here tests that room writes never load that data.
     sharedSpaceCatalog: input.catalog,

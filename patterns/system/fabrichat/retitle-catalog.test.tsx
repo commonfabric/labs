@@ -34,15 +34,12 @@ import {
 } from "../shared-space/shared-space-catalog.ts";
 import { FabriChatManagerCore, type ManagerStreamEvent } from "./manager.tsx";
 import {
+  type JoiningManager,
   type MessagesValue,
   type RoomStreamEvent,
   type SetTitleEvent,
 } from "./room-records.tsx";
-import {
-  type ChatRoomOutput,
-  FabriChatRoomCore,
-  type RoomManager,
-} from "./room.tsx";
+import { type ChatRoomOutput, FabriChatRoomCore } from "./room.tsx";
 import {
   CHAT_RETITLE_ACTION,
   CHAT_RETITLE_SURFACE,
@@ -230,11 +227,8 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     roster: setup.roster,
     self,
     manager: {
-      offerRoom: manager.offerRoom,
-      requests: manager.requests,
-      people: manager.people,
       joinRoom: manager.joinRoom,
-    } as RoomManager,
+    } as JoiningManager,
   } as RoomArg);
   const entry = computed(() =>
     readSharedSpaceCatalog(catalog).entries[spaceOf(self) ?? ""]

@@ -3350,7 +3350,7 @@ Delta 2026-08-15 — Phase 6 independent-review fixes (same PR):
   "Demand across spaces", step 5). Trigger for both: the first pattern whose
   correctness rests on a revocation taking effect without a re-pull, or
   on a foreign per-actor derivation staying current with no demand of
-  the actor's own in that space; FabriChat's add-member candidates read
+  the actor's own in that space; FabriChat's group-picker candidates read
   under the actor's open manager and are exposed to neither today.
 - OW34 — a CFC-serving POLICY item: served handler runs carry NO
   renderer-trusted event mark, so a per-user served handler's write to a
