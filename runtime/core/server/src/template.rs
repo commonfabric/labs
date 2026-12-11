@@ -109,6 +109,7 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "edited",
             "editing",
             "reactionOpen",
+            "reactionChoices",
             "reactions",
             "messageId",
             "emoji",
@@ -944,6 +945,11 @@ impl<'a> Validator<'a> {
         if attrs.len() > 24 {
             return Err(invalid());
         }
+        if let Some(marker) = attrs.get("data-mount-on-open")
+            && (tag != "details" || marker != "" || node["children"][0]["tag"] != "summary")
+        {
+            return Err(invalid());
+        }
         for (name, value) in attrs {
             let attr_suffix = name
                 .strip_prefix("aria-")
@@ -1213,6 +1219,20 @@ mod tests {
         assert!(!check(
             json!({"op":"sumRows","array":{"slot":"hidden"},"fields":["amount"]})
         ));
+    }
+
+    #[test]
+    fn lazy_disclosure_requires_a_summary_before_deferred_content() {
+        let panel = |tag, first| {
+            json!({"template":[{
+                "tag":tag,"attrs":{"data-mount-on-open":""},
+                "children":[{"tag":first,"attrs":{},"children":["Show"]}]
+            }]})
+        };
+        let plan = json!({"view":{}});
+        assert!(check_display(&panel("details", "summary"), &plan, None).is_ok());
+        assert!(check_display(&panel("details", "p"), &plan, None).is_err());
+        assert!(check_display(&panel("div", "summary"), &plan, None).is_err());
     }
 
     #[test]

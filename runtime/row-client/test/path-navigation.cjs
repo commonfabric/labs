@@ -66,6 +66,33 @@ async function run(origin, mode) {
   });
   try {
     const page = await browser.newPage();
+    if (mode === "launch") {
+      await page.goto(origin);
+      await authority(page);
+      await headline(page, "Routed checklist").waitFor();
+      assert.equal(
+        await page.locator("#description").textContent(),
+        'Open "tasks" & <notes>.',
+      );
+      assert.equal(
+        await page.locator("#pattern-source").getAttribute("href"),
+        "./source/route-checklist",
+      );
+      await page.getByRole("navigation", { name: "Workspace" }).getByRole(
+        "link",
+        { name: "Lunch Poll" },
+      ).click();
+      await authority(page);
+      await headline(page, "Lunch Poll").waitFor();
+      await page.goBack();
+      await authority(page);
+      await headline(page, "Routed checklist").waitFor();
+      assert.equal(
+        await page.locator("#description").textContent(),
+        'Open "tasks" & <notes>.',
+      );
+      return;
+    }
     page.on("pageerror", (error) => console.error(error));
     page.setDefaultTimeout(8000);
     const name = mode === "single" ? "default" : "red";

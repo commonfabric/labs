@@ -190,19 +190,23 @@ both operations or selecting a field of the wrong type is refused.
 - **Tests.** T-LIFE-8.
 - **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
 
-An operator can checkpoint the supported public Checklist, start a fork
-with fresh credentials, and compare changes on both sides.
+An operator can checkpoint one selected installed workload with public
+primitive writer-owned rows in an unlabeled store. The fork uses the same
+source artifact and row identities with fresh credentials and event history.
+Comparison reports changes by relation and key, including Checklist and an
+independently installed Tool Library. Origin receipts remain with the
+original store.
 
-The exact local, unlabeled Checklist also supports an authenticated
-`POST /api/checklist/undo` with an `id` and `originalEventId`. The
+A supported public workload with a verified boolean inverse accepts
+`POST /api/{workload}/undo` with an `id` and `originalEventId`. Checklist
+and Equipment Inventory exercise this route. The
 host keeps receipts for this operation separately from authored verbs.
-It restores the `done`
-column from the prior-row log through the ordinary `check` handler,
+For Checklist it restores the `done` column through the ordinary `check` handler,
 with the undo caller's current writer authorization and its own durable
 receipt. A newer patch to the row produces a retained skipped outcome,
 even if a later writer put the same value back. The original receipt and
 any other rows remain intact. The guard reads at most 257 recent batch
-records from the indexed Checklist history. New committed Checklist changes
+records from the selected partition’s indexed history. New committed changes
 record their actual before and after Boolean by admission ingress in that
 same transaction. The guard uses that record to undo one direct caller event
 from a shared batch, including after restart. Any later same-batch change

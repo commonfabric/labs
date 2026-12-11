@@ -7,38 +7,40 @@ export const formModel = (formKey, saving, fields = {}) => ({
 
 const quickReactions = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 
-function namedMessage(actor, message, counts, reactionOpen) {
+function namedMessage(actor, message, counts) {
   const { $key: key, issuer, text } = message;
+  const reactions = [];
+  const reactionChoices = [];
+  for (const emoji of quickReactions) {
+    const actors = counts?.get(emoji);
+    const count = actors?.size ?? 0;
+    const own = actors?.has(actor) ?? false;
+    const description = count
+      ? `, ${count} ${count === 1 ? "reaction" : "reactions"}`
+      : "";
+    (count ? reactions : reactionChoices).push({
+      $key: emoji,
+      messageId: key,
+      emoji,
+      own,
+      label: `${own ? "Remove" : "Add"} ${emoji} reaction${description}`,
+      display: count ? `${emoji} ${count}` : emoji,
+    });
+  }
   return {
     key,
     author: issuer === actor ? "You" : `Member ${issuer.slice(-8)}`,
     shortAuthor: issuer === actor ? "Y" : issuer.slice(-2).toUpperCase(),
     ownMessage: issuer === actor,
     text,
-    reactionOpen,
-    reactions: quickReactions.flatMap((emoji) => {
-      const actors = counts?.get(emoji);
-      const count = actors?.size ?? 0;
-      if (!count && !reactionOpen) return [];
-      const own = actors?.has(actor) ?? false;
-      const description = count
-        ? `, ${count} ${count === 1 ? "reaction" : "reactions"}`
-        : "";
-      return [{
-        $key: emoji,
-        messageId: key,
-        emoji,
-        own,
-        label: `${own ? "Remove" : "Add"} ${emoji} reaction${description}`,
-        display: count ? `${emoji} ${count}` : emoji,
-      }];
-    }),
+    reactions,
+    reactionChoices,
   };
 }
 
 export function chatModel(
   view,
-  { saving, room, instance, actor, replyRoot, reactionRoot, editor, canWrite },
+  { saving, room, instance, actor, replyRoot, editor, canWrite },
 ) {
   const replies = new Map();
   const main = [];
@@ -58,7 +60,6 @@ export function chatModel(
       actor,
       row,
       reactions.get(row.$key),
-      canWrite && reactionRoot === row.$key,
     ),
     canEdit: canWrite && Array.isArray(view.messageEdits) &&
       row.issuer === actor,
@@ -352,7 +353,7 @@ export const authoredModels = {
         rootKey,
         alsoToMain,
         replies,
-        reactionOpen,
+        reactionChoices,
         reactions,
         canEdit,
         editing,
@@ -370,7 +371,7 @@ export const authoredModels = {
       alsoToMain,
       threadPreview: `Replying to: ${topicSnippet(text)}`,
       replies: replies.map(projected),
-      reactionOpen,
+      reactionChoices,
       reactions,
       canEdit,
       editing,

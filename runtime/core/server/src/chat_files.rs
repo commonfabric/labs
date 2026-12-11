@@ -1,4 +1,4 @@
-//! HTTP ingress and authenticated delivery for compiled FabriChat attachments.
+//! HTTP ingress and authenticated delivery for compiled row attachments.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -130,6 +130,7 @@ pub(crate) async fn compose(State(app): State<App>, request: Request) -> Result<
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UploadQuery {
+    workload: Option<String>,
     instance: Option<InstanceId>,
     id: Uuid,
     message: String,
@@ -164,7 +165,8 @@ pub(crate) async fn upload(
     let change = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            db.add_chat_file(
+            db.add_attachment(
+                query.workload.as_deref().unwrap_or("fabrichat"),
                 &actor,
                 query.instance,
                 Upload {
@@ -185,6 +187,7 @@ pub(crate) async fn upload(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListQuery {
+    workload: Option<String>,
     instance: Option<InstanceId>,
 }
 
@@ -197,7 +200,11 @@ pub(crate) async fn list(
     let reply = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            db.list_chat_files(&actor, query.instance)
+            db.list_attachments(
+                query.workload.as_deref().unwrap_or("fabrichat"),
+                &actor,
+                query.instance,
+            )
         })
         .await?;
     session_response(&app, reply, None)
@@ -206,6 +213,7 @@ pub(crate) async fn list(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DownloadQuery {
+    workload: Option<String>,
     instance: Option<InstanceId>,
     preview: Option<bool>,
 }
@@ -220,7 +228,12 @@ pub(crate) async fn download(
     let file = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            db.read_chat_file(&actor, query.instance, id)
+            db.read_attachment(
+                query.workload.as_deref().unwrap_or("fabrichat"),
+                &actor,
+                query.instance,
+                id,
+            )
         })
         .await?;
     let preview = query.preview == Some(true) && file.media_type.starts_with("image/");

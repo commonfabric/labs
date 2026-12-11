@@ -1420,6 +1420,18 @@ export function lowerTemplate(
         "A button with a click action must have type button",
       );
     }
+    if (
+      Object.hasOwn(attrs, "data-mount-on-open") &&
+      (tag !== "details" || attrs["data-mount-on-open"] !== "" ||
+        !children[0] || typeof children[0] !== "object" ||
+        !("tag" in children[0]) ||
+        children[0].tag !== "summary")
+    ) {
+      return refuse(
+        opening,
+        "Lazy disclosure requires details with a leading summary",
+      );
+    }
     const result: Extract<TemplateNode, { tag: string }> = {
       tag,
       attrs,

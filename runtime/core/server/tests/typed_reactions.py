@@ -51,10 +51,16 @@ def check(binary):
         with sqlite3.connect(database) as conn:
             legacy = conn.execute("SELECT * FROM row_values WHERE relation='reactions'").fetchall()
             assert len(legacy) == 1
+            guards = conn.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='rows' AND instr(sql,?)>0",
+                (TABLE,),
+            ).fetchall()
+            assert len(guards) == 2
+            for (name,) in guards:
+                assert name.replace("_", "").isalnum()
+                conn.execute(f'DROP TRIGGER "{name}"')
             conn.executescript(f"""
                 DROP VIEW row_values;
-                DROP TRIGGER json_reactions_insert;
-                DROP TRIGGER json_reactions_key_update;
                 DROP TABLE {TABLE};
                 DELETE FROM crr_locked_text_layout;
                 PRAGMA user_version=2;

@@ -1,0 +1,126 @@
+{
+  "format": 1,
+  "lineage": "garden-log",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "dd2cf88fe312fa3edf4774790a15a7221125230259cb00aad287a866f4ea0cab",
+      "name": "flags",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "b20a3964c42d177ffae9f71511373610059bacf3b253ab8893b32897554429a2",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "9a87b9c267d752dd5cb14b0b04efe4e759f97084b7d73d01ed955317c77c6375",
+          "name": "needsWater",
+          "storage": "needsWater",
+          "type": "boolean"
+        },
+        {
+          "id": "6631d5219959dd689c2b91034e4f5769085ec80b2d6d8a28fb2927cdd54b1909",
+          "name": "observationId",
+          "storage": "observationId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "5414f243f3bcb61660911a22b1970942f7ff5c1eb0dded2f9f3887cec9554139",
+      "name": "observations",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "b3c7b9ba9ce6025b35f479b443b331a1d1df204f4b075191052feb2517b00c7c",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "c5ed0c791cbc38ffa8ce4f5c1102d2590735f104ec41ad4b69117096bc19e1e3",
+          "name": "note",
+          "storage": "note",
+          "type": "string"
+        },
+        {
+          "id": "c40ba5710bc71b2b6a06aebb2bb8a5c88f39ae3aa217cd4f004abf3a9fff373d",
+          "name": "order",
+          "storage": "order",
+          "type": "integer"
+        },
+        {
+          "id": "b7bab5752797b555613a247c313e4a85860f2d67b9c6d7e5ab85b1cc4d85c0a0",
+          "name": "parent",
+          "storage": "parent",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "564fec4972e9fed6b83763649a5db62b85ba92e4111c4502ea64b3dd84619c5e",
+      "path": [
+        "output",
+        "flags"
+      ]
+    },
+    {
+      "id": "a524c8972cdc98319b2eef4ab082bcdb2023e9506d9f9609ec5ea2acba1c1c07",
+      "path": [
+        "output",
+        "observations"
+      ]
+    },
+    {
+      "id": "f2d313e1d9064f559d87ec31a44a42188255611f17bfc919939d038dc4c27230",
+      "path": [
+        "verb",
+        "followUp"
+      ]
+    },
+    {
+      "id": "0b9d79f1699ad932823ff054db2cf0f58f892c5bc7d70395cc6c3a1a8d635d88",
+      "path": [
+        "verb",
+        "log"
+      ]
+    },
+    {
+      "id": "a3c2c989e5e464ddf772e29e58fb16944c7d8c65623d4716fba68de3d7eda499",
+      "path": [
+        "verb",
+        "mark"
+      ]
+    },
+    {
+      "id": "d1aa5d49f5975f2d6aac13d27566ba78975d7ca790b91c9ceba592c91906598c",
+      "path": [
+        "write",
+        "followUp",
+        "observations"
+      ]
+    },
+    {
+      "id": "5c84a9fb770999f1ed375eb4ec438a025b97982bbe8546089b03b47bf03dc7a8",
+      "path": [
+        "write",
+        "log",
+        "observations"
+      ]
+    },
+    {
+      "id": "43ec51079195922204ac297e3350b34523eccd938bd5e4c231bbcfdeaada2952",
+      "path": [
+        "write",
+        "mark",
+        "flags"
+      ]
+    }
+  ]
+}

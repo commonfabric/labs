@@ -63,6 +63,19 @@ def check(binary):
                 "node", "runtime/row-client/test/path-navigation.cjs",
                 f"http://127.0.0.1:{port}", "single",
             ], cwd=ROOT, check=True)
+        catalog_path = subprocess.check_output([binary, "--catalog-path"], text=True).strip()
+        lunch = next(entry for entry in json.loads(Path(catalog_path).read_bytes()) if entry["id"] == "lunch_poll")
+        routes = directory / "launch.json"
+        routes.write_text(json.dumps([{
+            "id": "route-checklist", "description": 'Open "tasks" & <notes>.',
+            "private": False, "predict": False, "file": "tabbed-checklist.tsx",
+            "artifact": json.loads(artifact),
+        }, lunch]))
+        with host(binary, directory / "launch.sqlite", single_operator, 0, catalog=routes) as (_, port):
+            subprocess.run([
+                "node", "runtime/row-client/test/path-navigation.cjs",
+                f"http://127.0.0.1:{port}", "launch",
+            ], cwd=ROOT, check=True)
         spaces = directory / "spaces"
         spaces.mkdir()
         (spaces / "spaces.json").write_text(json.dumps({

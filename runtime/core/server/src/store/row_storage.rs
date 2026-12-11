@@ -40,8 +40,8 @@ fn layout(workload: &str, relation: &str) -> Option<Layout> {
         .find(|layout| layout.relation == relation)
 }
 
-pub(super) fn typed(workload: &str, relation: &str) -> bool {
-    layout(workload, relation).is_some() || super::locked_text::eligible(workload, relation)
+pub(super) fn fixed_ballot(workload: &str, relation: &str) -> bool {
+    layout(workload, relation).is_some()
 }
 
 impl Layout {
@@ -157,21 +157,28 @@ pub(super) fn install_single_copy_guards(
     relation: &str,
     table: &str,
 ) -> Result<()> {
+    let identity = if fixed_ballot(workload, relation) {
+        relation.to_owned()
+    } else {
+        super::hash(format!("{workload}\0{relation}").as_bytes())
+    };
+    let workload = super::locked_primitive::literal(workload);
+    let relation = super::locked_primitive::literal(relation);
     db.execute_batch(&format!(
-        "CREATE TRIGGER IF NOT EXISTS typed_{relation}_insert BEFORE INSERT ON {table}
-         WHEN EXISTS (SELECT 1 FROM rows WHERE workload='{workload}' AND relation='{relation}'
+        "CREATE TRIGGER IF NOT EXISTS typed_{identity}_insert BEFORE INSERT ON {table}
+         WHEN EXISTS (SELECT 1 FROM rows WHERE workload={workload} AND relation={relation}
                       AND scope=new.scope AND row_key=new.row_key)
          BEGIN SELECT RAISE(ABORT,'Row key already stored as JSON'); END;
-         CREATE TRIGGER IF NOT EXISTS typed_{relation}_key_update BEFORE UPDATE OF scope,row_key ON {table}
-         WHEN EXISTS (SELECT 1 FROM rows WHERE workload='{workload}' AND relation='{relation}'
+         CREATE TRIGGER IF NOT EXISTS typed_{identity}_key_update BEFORE UPDATE OF scope,row_key ON {table}
+         WHEN EXISTS (SELECT 1 FROM rows WHERE workload={workload} AND relation={relation}
                       AND scope=new.scope AND row_key=new.row_key)
          BEGIN SELECT RAISE(ABORT,'Row key already stored as JSON'); END;
-         CREATE TRIGGER IF NOT EXISTS json_{relation}_insert BEFORE INSERT ON rows
-         WHEN new.workload='{workload}' AND new.relation='{relation}'
+         CREATE TRIGGER IF NOT EXISTS json_{identity}_insert BEFORE INSERT ON rows
+         WHEN new.workload={workload} AND new.relation={relation}
          AND EXISTS (SELECT 1 FROM {table} WHERE scope=new.scope AND row_key=new.row_key)
          BEGIN SELECT RAISE(ABORT,'Row key already stored in typed columns'); END;
-         CREATE TRIGGER IF NOT EXISTS json_{relation}_key_update BEFORE UPDATE OF workload,scope,relation,row_key ON rows
-         WHEN new.workload='{workload}' AND new.relation='{relation}'
+         CREATE TRIGGER IF NOT EXISTS json_{identity}_key_update BEFORE UPDATE OF workload,scope,relation,row_key ON rows
+         WHEN new.workload={workload} AND new.relation={relation}
          AND EXISTS (SELECT 1 FROM {table} WHERE scope=new.scope AND row_key=new.row_key)
          BEGIN SELECT RAISE(ABORT,'Row key already stored in typed columns'); END;",
     ))?;
@@ -369,14 +376,18 @@ pub(super) fn visit(
             }
         }
     }
-    if relation.is_none_or(|relation| relation == super::locked_text::REACTIONS)
-        && let Some(layout) =
-            super::locked_text::lookup(db, workload, super::locked_text::REACTIONS)?
-        && !layout.visit(db, scope, None, |key, row| {
-            read(super::locked_text::REACTIONS, key, row)
-        })?
-    {
-        return Ok(false);
+    if let Some(relation) = relation {
+        if let Some(layout) = super::locked_text::lookup(db, workload, relation)?
+            && !layout.visit(db, scope, None, |key, row| read(relation, key, row))?
+        {
+            return Ok(false);
+        }
+    } else {
+        for (name, layout) in super::locked_text::layouts(db, workload)? {
+            if !layout.visit(db, scope, None, |key, row| read(&name, key, row))? {
+                return Ok(false);
+            }
+        }
     }
     if let Some(relation) = relation {
         if let Some(layout) = super::locked_primitive::lookup(db, workload, relation)? {
@@ -390,40 +401,6 @@ pub(super) fn visit(
         }
     }
     Ok(true)
-}
-
-/// Reads reactions only for the room and thread selected by the caller's
-/// existing admission. The historical JSON arm still uses its scope/key index.
-pub(super) fn visit_fabrichat_reactions(
-    tx: &Transaction<'_>,
-    scope: &str,
-    messages: Option<&[&String]>,
-    mut read: impl FnMut(&str, Stored<'_>) -> Result<()>,
-) -> Result<()> {
-    let sql = if messages.is_some() {
-        "SELECT row_key,body FROM rows INDEXED BY row_fabrichat_reaction_message
-         WHERE workload='fabrichat' AND scope=?1 AND relation='reactions'
-           AND json_extract(body,'$.messageId') IN (SELECT value FROM json_each(?2))"
-    } else {
-        "SELECT row_key,body FROM rows WHERE workload='fabrichat' AND scope=?1 AND relation='reactions'"
-    };
-    let mut statement = tx.prepare_cached(sql)?;
-    let mut rows = match messages {
-        Some(messages) => statement.query(params![scope, serde_json::to_string(messages)?])?,
-        None => statement.query([scope])?,
-    };
-    while let Some(row) = rows.next()? {
-        read(text(row, 0)?, Stored::Json(bytes(row, 1)?))?;
-    }
-    if let Some(layout) =
-        super::locked_text::lookup(tx, "fabrichat", super::locked_text::REACTIONS)?
-    {
-        layout.visit(tx, scope, messages, |key, row| {
-            read(key, row)?;
-            Ok(true)
-        })?;
-    }
-    Ok(())
 }
 
 pub(super) fn write(
@@ -446,7 +423,7 @@ pub(super) fn write(
     }
     if let Some(layout) = super::locked_text::lookup(tx, workload, relation)? {
         if let Some(row) = row
-            && layout.write(tx, scope, key, row)?
+            && layout.write(tx, workload, relation, scope, key, row)?
         {
             return Ok(());
         }

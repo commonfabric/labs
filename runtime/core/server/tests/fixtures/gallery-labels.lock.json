@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "test/gallery-labels",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "b1c1c0a4429863c4ce027a77256b391d9943e95e1b56ec2e06a4787fbe7d578a",
+      "name": "labels",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "0f7513a7a31ff80a7dd398188b6754b1977d55e71082d95b22947f7cd0aca967",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "1672703e72f9540803e053b9053a4eabfcb268cf498e0266c26a69099ddb465a",
+          "name": "exhibit",
+          "storage": "exhibit",
+          "type": "string"
+        },
+        {
+          "id": "03c7c9074695e54bb6f61810e9ef0a4e289f89afaf04ba4c3d664ba4dd9a87bb",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "c88b5e4a654a1dee142f9e14c11de4181b750d64343761ce137a990ebbf32ea8",
+      "path": [
+        "output",
+        "labels"
+      ]
+    },
+    {
+      "id": "f41695f6c92c125585b60f9e03f060d4690ccbb24e75f22cd2452d0cea0e8833",
+      "path": [
+        "verb",
+        "label"
+      ]
+    },
+    {
+      "id": "fd3b4770103ed975c4208d3a75b84355e411af0d2d75355510f99acbb2d4561a",
+      "path": [
+        "write",
+        "label",
+        "labels"
+      ]
+    }
+  ]
+}

@@ -56,8 +56,10 @@ fn artifact(old: bool) -> Artifact {
         display: None,
         observation: None,
         embedding: None,
+        attachment_view: None,
         civil_calendar: false,
         boolean_undo: None,
+        collection_inputs: Box::default(),
         field_lock: json!({
             "format":1,"lineage":"test lineage","revision": if old {1} else {2},
             "relations":[{"id":identity(1),"name":"entries","write":"issuer","read":"all","fields":history}]

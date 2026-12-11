@@ -182,15 +182,19 @@ fn main() {
                     "Predecessor digest does not match its retained plan at {}",
                     path.display()
                 );
-                if let Some(calendar) = predecessor.get("civilCalendar") {
-                    artifact["civilCalendar"] = calendar.clone();
+                for declaration in ["civilCalendar", "collectionInputs", "attachmentView"] {
+                    if let Some(value) = predecessor.get(declaration) {
+                        artifact[declaration] = value.clone();
+                    }
                 }
                 predecessor["artifact"] = artifact;
             }
         }
         entry["file"] = source.into();
-        if let Some(calendar) = entry.get("civilCalendar") {
-            artifact["civilCalendar"] = calendar.clone();
+        for declaration in ["civilCalendar", "collectionInputs", "attachmentView"] {
+            if let Some(value) = entry.get(declaration) {
+                artifact[declaration] = value.clone();
+            }
         }
         entry["artifact"] = artifact;
     }

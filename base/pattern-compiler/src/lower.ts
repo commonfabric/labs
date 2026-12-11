@@ -141,6 +141,7 @@ export class Lowering {
   > = Object.create(null);
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
+  publicTextIndex?: { relation: string; referenceField: string };
   readonly sourceModules: Record<string, string> = Object.create(null);
   readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
@@ -348,6 +349,25 @@ export class Lowering {
               targetKey,
               output,
               fields,
+            };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicTextIndex",
+              prototype,
+              2,
+            )
+          ) {
+            if (this.publicTextIndex) {
+              refuse(declaration, "Declare one public text index");
+            }
+            const [relation, referenceField] =
+              declaration.initializer.arguments;
+            this.publicTextIndex = {
+              relation: this.#referenceName(relation),
+              referenceField: this.#referenceName(referenceField),
             };
             continue;
           }
@@ -849,7 +869,7 @@ export class Lowering {
     ) {
       return refuse(
         node,
-        "Use a literal public reference field or output name",
+        "Use a literal relation, field, or output name",
       );
     }
     return node.text;

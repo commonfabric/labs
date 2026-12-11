@@ -160,6 +160,24 @@ artifacts use a reviewed declaration at load time. The same generic lookup
 handles the result. This slice still scans the projected link collection and
 does not introduce a general indexed join or text search.
 
+## Authoring a public text index
+
+`publicTextIndex("relation", "referenceField")` opts a field-locked public
+issuer relation into native text columns and an index on the scoped reference
+field. The host verifies the declaration against the installed executable and
+field lock. The layout stores the original UTF-8 bytes in BLOB columns. It keeps
+the issuer policy and scope checks of the plan. A relation with protected reads
+or nontext fields cannot use this binding.
+
+The native registry selects reads and writes by workload and relation. A
+recorded layout must agree with a replacement artifact or the host requires a
+checked migration. Existing typed FabriChat data keeps its field-lock table
+identity, schema, and keys. Older JSON rows remain readable and move to the
+typed table when updated. A separate workload must use its own locked relation
+identity. This declaration covers indexed text keys. Lunch Poll's legacy ballot
+tables still use their recorded column aliases and fixed mixed text/integer
+formats.
+
 ## Restoring an installed relation's typed layout
 
 Stop the compiled server and back up the database before converting a populated

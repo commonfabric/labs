@@ -104,9 +104,13 @@ impl Program {
             let primitive: BTreeMap<_, _> = super::locked_primitive::layouts(db, name)?
                 .into_iter()
                 .collect();
+            let text = super::locked_text::layouts(db, name)?;
             self.windows = windows
                 .into_iter()
                 .map(|window| {
+                    if text.iter().any(|(relation, _)| relation == &window.table) {
+                        return None;
+                    }
                     let layout = primitive.get(&window.table);
                     windows::WindowRead::compile(name, window, layout)
                 })
@@ -363,6 +367,8 @@ impl Store {
         collection_layout::install_in(&tx, name, &program.layouts)?;
         super::locked_text::install_program(&tx, name, &program)?;
         super::locked_primitive::install(&tx, name, &program)?;
+        super::collection_inputs::bind(&tx, name, &program)?;
+        super::chat_files::bind(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         open_space(&tx, name, observation_owner.unwrap_or(""), &program)?;
         super::embedding::pin(&tx, name, &program)?;

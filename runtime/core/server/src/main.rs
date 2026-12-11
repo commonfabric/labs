@@ -788,6 +788,8 @@ fn load_workloads(
     #[derive(Deserialize)]
     struct Demo {
         id: String,
+        #[serde(default)]
+        description: String,
         private: bool,
         predict: bool,
         file: String,
@@ -813,7 +815,7 @@ fn load_workloads(
     }
     let catalog: Vec<Demo> = serde_json::from_slice(&inputs.catalog()?)?;
     let mut programs = BTreeMap::new();
-    for entry in catalog {
+    for (position, entry) in catalog.into_iter().enumerate() {
         if entry.id.is_empty()
             || entry.id.len() > 64
             || !entry
@@ -859,6 +861,11 @@ fn load_workloads(
                 .add_predecessor(&predecessor.digest, predecessor.successor, historical)
                 .map_err(|failure| failure.message)?;
         }
+        if entry.description.len() > 2048 {
+            return Err("Catalog descriptions must fit in 2048 bytes".into());
+        }
+        program.startup_description = entry.description;
+        program.startup_default = position == 0;
         program.source_file = Some(entry.file);
         if programs.insert(entry.id, program).is_some() {
             return Err("Duplicate demo pattern ID".into());
@@ -871,30 +878,47 @@ fn load_workloads(
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let inputs = release::Inputs::from_env()?;
-    if let Some(command @ ("--checkpoint-checklist" | "--fork-checklist" | "--compare-checklist")) =
-        env::args_os()
-            .nth(1)
-            .and_then(|arg| arg.into_string().ok())
-            .as_deref()
+    if let Some(
+        command @ ("--checkpoint-workload"
+        | "--fork-workload"
+        | "--compare-workload"
+        | "--checkpoint-checklist"
+        | "--fork-checklist"
+        | "--compare-checklist"),
+    ) = env::args_os()
+        .nth(1)
+        .and_then(|arg| arg.into_string().ok())
+        .as_deref()
     {
         let paths: Vec<PathBuf> = env::args_os().skip(2).map(PathBuf::from).collect();
         match (command, paths.as_slice()) {
+            ("--checkpoint-workload", [database, workload, directory]) => println!(
+                "{}",
+                store::lifecycle::checkpoint(
+                    database,
+                    workload.to_str().ok_or("Invalid workload ID")?,
+                    directory
+                )?
+                .display()
+            ),
             ("--checkpoint-checklist", [database, directory]) => println!(
                 "{}",
-                store::lifecycle::checkpoint(database, directory, inputs.checklist_source()?)?
-                    .display()
+                store::lifecycle::checkpoint(database, "checklist", directory)?.display()
             ),
-            ("--fork-checklist", [checkpoint, directory]) => println!(
+            ("--fork-workload" | "--fork-checklist", [checkpoint, directory]) => println!(
                 "{}",
                 store::lifecycle::fork(checkpoint, directory)?.display()
             ),
-            ("--compare-checklist", [checkpoint, database, directory]) => println!(
-                "{}",
-                store::lifecycle::compare(checkpoint, database, directory)?
-            ),
+            ("--compare-workload" | "--compare-checklist", [checkpoint, database, directory]) => {
+                println!(
+                    "{}",
+                    store::lifecycle::compare(checkpoint, database, directory)?
+                )
+            }
             _ => {
                 return Err(
-                    "Pass a checkpoint/database and a private directory as documented".into(),
+                    "Pass a workload, checkpoint/database and a private directory as documented"
+                        .into(),
                 );
             }
         }

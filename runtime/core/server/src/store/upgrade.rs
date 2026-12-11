@@ -107,10 +107,14 @@ pub(crate) struct Artifact {
     pub(super) observation: Option<super::scalar_observation::Declaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) embedding: Option<super::embedding::Declaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attachment_view: Option<Box<super::chat_files::Projection>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) civil_calendar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) boolean_undo: Option<Box<super::boolean_undo::Declaration>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) collection_inputs: Box<super::collection_inputs::Inputs>,
 }
 
 struct Change {
@@ -363,7 +367,7 @@ impl Program {
     ) -> Result<Vec<(String, super::locked_primitive::Layout)>> {
         use super::locked_primitive::{Field, Kind, Layout};
 
-        if self.private_space || !self.layouts.is_empty() {
+        if self.private_space {
             return Ok(Vec::new());
         }
         let Some(source) = &self.field_lock else {
@@ -372,7 +376,14 @@ impl Program {
         let lock = check_lock(source, self)?;
         let mut layouts = Vec::new();
         for relation in lock.relations {
-            if relation.read != "all" || relation.name.contains('\0') {
+            if relation.read != "all"
+                || relation.name.contains('\0')
+                || !self.layouts.is_empty()
+                    && !self
+                        .collection_inputs
+                        .get(&relation.name)
+                        .is_some_and(super::collection_inputs::Input::uses_typed)
+            {
                 continue;
             }
             let mut fields = Vec::new();
@@ -942,6 +953,25 @@ impl Artifact {
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
             program.dialogs = super::dialog::bindings(display, &program.plan);
+            if let Some(index) = display.get("publicTextIndex") {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Declaration {
+                    relation: String,
+                    reference_field: String,
+                }
+                let declaration: Declaration = serde_json::from_value(index.clone())
+                    .map_err(|_| refused("Invalid public text index declaration"))?;
+                let layout = program
+                    .checked_public_text_layout(
+                        &declaration.relation,
+                        &declaration.reference_field,
+                    )?
+                    .ok_or_else(|| {
+                        refused("A public text index needs field-locked public issuer text rows")
+                    })?;
+                program.text_layout = Some((declaration.relation, layout));
+            }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
                     Some(super::reference_lookup::Lookup::verify(lookup, &program)?);
@@ -982,6 +1012,16 @@ impl Artifact {
             binding.verify(&program)?;
             program.boolean_undo = Some(binding.clone());
         }
+        super::collection_inputs::verify(&program, &self.collection_inputs)?;
+        program
+            .collection_inputs
+            .clone_from(&self.collection_inputs);
+        program.legacy_attachment_store = trusted == Some("fabrichat");
+        if let Some(attachment) = &self.attachment_view {
+            attachment.verify(&program)?;
+            program.attachment_view = Some(attachment.clone());
+        }
+        program.verify_legacy_attachment_relation()?;
         Ok(program)
     }
 
@@ -996,7 +1036,36 @@ impl Artifact {
                 "Scalar observation bindings require a separate installation",
             ));
         }
-        let mut candidate = self.verified_presentation(
+        let digest = super::hash(self.plan.to_string().as_bytes());
+        let known = if digest == installed.digest {
+            Some(installed)
+        } else {
+            installed
+                .predecessors
+                .get(&digest)
+                .map(|prior| &prior.program)
+        };
+        let adopted = known.and_then(|prior| {
+            let needs_inputs =
+                self.collection_inputs.is_empty() && !prior.collection_inputs.is_empty();
+            let needs_attachment =
+                self.attachment_view.is_none() && prior.attachment_view.is_some();
+            if !needs_inputs && !needs_attachment {
+                return None;
+            }
+            let mut artifact = self.clone();
+            if needs_inputs {
+                artifact
+                    .collection_inputs
+                    .as_mut()
+                    .clone_from(&prior.collection_inputs);
+            }
+            if needs_attachment {
+                artifact.attachment_view.clone_from(&prior.attachment_view);
+            }
+            Some(artifact)
+        });
+        let mut candidate = adopted.as_ref().unwrap_or(self).verified_presentation(
             installed.private_space,
             installed.predict,
             installed.display["template"][0]["presentation"].as_str(),
@@ -1016,6 +1085,22 @@ impl Artifact {
         if installed.boolean_undo != candidate.boolean_undo {
             return Err(refused("The upgrade changes the declared boolean inverse"));
         }
+        if installed.digest == candidate.digest
+            && installed.collection_inputs != candidate.collection_inputs
+        {
+            return Err(refused(
+                "The upgrade changes collection inputs for an existing plan",
+            ));
+        }
+        if installed.digest == candidate.digest
+            && installed.attachment_view != candidate.attachment_view
+        {
+            return Err(refused(
+                "The upgrade changes the attachment projection for an existing plan",
+            ));
+        }
+        candidate.legacy_attachment_store |= installed.legacy_attachment_store;
+        candidate.verify_legacy_attachment_relation()?;
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
                 installed
@@ -1038,6 +1123,20 @@ impl Artifact {
 }
 
 impl Program {
+    fn verify_legacy_attachment_relation(&self) -> Result<()> {
+        if self.legacy_attachment_store
+            && self
+                .attachment_view
+                .as_deref()
+                .is_some_and(|declaration| !declaration.uses_legacy_relation())
+        {
+            return Err(refused(
+                "The preserved attachment store requires its original relation",
+            ));
+        }
+        Ok(())
+    }
+
     fn bind_civil_calendar(&mut self) -> Result<()> {
         if !self.compiled.view_inputs().time_bucket
             || self.plan["view"]
@@ -1346,6 +1445,8 @@ fn serialized(program: &Program) -> Result<String> {
     Ok(json!({
         "plan": program.plan,
         "collections": program.layout_source,
+        "collectionInputs": program.collection_inputs,
+        "attachmentView": program.attachment_view,
         "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
         "source": program.source.as_deref(),
         "display": program.display.as_ref(),
@@ -1711,6 +1812,19 @@ impl Store {
         }
         let linked = self.link_child(&mut artifact)?;
         let mut next = artifact.program(old)?;
+        artifact
+            .collection_inputs
+            .as_mut()
+            .clone_from(&next.collection_inputs);
+        if let Some(previous) = old.attachment_view.as_deref()
+            && next
+                .attachment_view
+                .as_deref()
+                .is_none_or(|current| !current.has_same_relation(previous))
+        {
+            return Err(refused("The upgrade changes the attachment owner relation"));
+        }
+        artifact.attachment_view.clone_from(&next.attachment_view);
         if old.digest == LUNCH_V3
             && next.digest == LUNCH_V4
             && (workload != "lunch_poll" || !defaults.is_empty())
@@ -1919,6 +2033,8 @@ impl Store {
             .transpose()?;
         primitive.finish(&tx, workload)?;
         super::locked_primitive::check(&tx, workload, &next)?;
+        super::collection_inputs::bind(&tx, workload, &next)?;
+        super::chat_files::bind(&tx, workload, &next)?;
         next.install_windows(workload, &tx)?;
         let carry = carries_lunch
             .then(|| super::lunch_period::carry_undated(&tx))

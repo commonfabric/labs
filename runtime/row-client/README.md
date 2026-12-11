@@ -43,6 +43,11 @@ subscriptions send an initial view and ordered deltas. The browser tracks the
 authoritative view and discards stale local results. Retry after an interrupted
 write sends the original event ID and payload.
 
+The first entry in a startup catalog opens at the workspace root. Each entry can
+supply a plain-text description alongside its title. An explicit workload URL
+selects that workload, including after reload and Back. The navigation links
+keep their own order independently of the launch selection.
+
 ## Browser smoke
 
 Start the row server with a new disposable SQLite path and port 17367. From the
@@ -327,3 +332,10 @@ file to the existing `/style.css` payload under a CSS scope. An authorized
 template descriptor selects the matching scope on mount. Navigation clears it
 before presenting a different workload. Locally installed artifacts have no
 stylesheet registration capability. This path is for static release assets.
+
+A template can mark native `details` with `data-mount-on-open=""` and a leading
+`summary`. The renderer mounts the remaining controls when the disclosure opens
+and disposes them on close. An authored form with
+`data-close-details-on-reset=""` closes its containing disclosure after a
+successful receipt resets the form. When the interaction leaves focus on the
+closed form, focus returns to its summary.

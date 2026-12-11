@@ -9,6 +9,7 @@ mod view_positions;
 use view_cache::SharedViews;
 pub(crate) use view_cache::ViewConsumer;
 pub(crate) mod chat_files;
+mod collection_inputs;
 mod collection_layout;
 #[cfg(test)]
 mod crash_tests;
@@ -16,7 +17,6 @@ mod dialog;
 mod effects;
 mod embedding;
 mod event_source;
-mod fabrichat_reactions;
 mod image;
 pub(crate) use image::Candidate as ImageCandidate;
 pub(crate) mod boolean_undo;
@@ -97,6 +97,8 @@ pub(crate) struct Program {
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
     reference_lookup: Option<reference_lookup::Lookup>,
+    pub(crate) startup_description: String,
+    pub(crate) startup_default: bool,
     pub(crate) presentation_style: Option<String>,
     pub(crate) minimum_display_revision: Option<std::num::NonZeroU64>,
     pub(crate) dialogs: BTreeMap<String, dialog::Binding>,
@@ -105,7 +107,11 @@ pub(crate) struct Program {
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
     layouts: BTreeMap<String, collection_layout::Layout>,
+    collection_inputs: collection_inputs::Inputs,
+    attachment_view: Option<Box<chat_files::Projection>>,
+    legacy_attachment_store: bool,
     layout_source: Value,
+    text_layout: Option<(String, locked_text::Layout)>,
     field_lock: Option<Value>,
     predecessors: BTreeMap<String, upgrade::RetainedProgram>,
     observation: Option<Arc<scalar_observation::Observation>>,
@@ -140,20 +146,6 @@ impl Program {
         source: &str,
     ) -> std::result::Result<Self, String> {
         self.layouts = collection_layout::parse(source, &self.compiled)?;
-        if !self.layouts.is_empty()
-            && self.plan["view"]
-                .as_object()
-                .is_some_and(|view| view.len() > 1)
-            && !matches!(
-                self.digest.as_str(),
-                upgrade::FABRICHAT_V4
-                    | upgrade::FABRICHAT_V5
-                    | upgrade::FABRICHAT_V6
-                    | upgrade::FABRICHAT_V8
-            )
-        {
-            return Err("This host layout requires a single collection view".into());
-        }
         self.layout_source = serde_json::from_str(source).map_err(|error| error.to_string())?;
         if self.predict && !self.layouts.is_empty() {
             return Err("Browser prediction needs a complete snapshot".into());
@@ -183,7 +175,11 @@ impl Program {
             predict,
             windows: None,
             layouts: BTreeMap::new(),
+            collection_inputs: BTreeMap::new(),
+            attachment_view: None,
+            legacy_attachment_store: false,
             layout_source: json!({}),
+            text_layout: None,
             field_lock: None,
             predecessors: BTreeMap::new(),
             observation: None,
@@ -195,6 +191,8 @@ impl Program {
             source: None,
             display: Arc::default(),
             reference_lookup: None,
+            startup_description: String::new(),
+            startup_default: false,
             presentation_style: None,
             minimum_display_revision: None,
             dialogs: BTreeMap::new(),
@@ -276,14 +274,13 @@ impl Store {
             topics_search::install(&mut db, program)?;
         }
 
-        if let Some(program) = programs.get("fabrichat") {
-            let tx = db.transaction()?;
-            locked_text::install_program(&tx, "fabrichat", program)?;
-            tx.commit()?;
-        }
-
         for (name, program) in &mut programs {
             collection_layout::install(&mut db, name, &program.layouts)?;
+            let tx = db.transaction()?;
+            locked_text::install_program(&tx, name, program)?;
+            collection_inputs::bind(&tx, name, program)?;
+            chat_files::bind(&tx, name, program)?;
+            tx.commit()?;
             program.install_windows(name, &db)?;
         }
         Ok(Self {
@@ -433,17 +430,13 @@ impl Store {
         let revision = open_space(&tx, name, scope, program)?;
         let (revision, time, _) = read_time(&tx, name, scope, program, revision)?;
         let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
-        if fabrichat_reactions::supported(name, program) {
-            fabrichat_reactions::attach(&tx, scope, program, &actor.id, &mut inputs, true)?;
-        }
+        collection_inputs::attach(&tx, name, scope, program, &actor.id, &mut inputs, true)?;
         let mut result = program.compiled.evaluate(json!({
             "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs,"time":time
         }));
         require_success(&result)?;
         let mut view = result["view"].take();
-        if chat_files::supported(name, program) {
-            chat_files::project(&tx, scope, &mut view)?;
-        }
+        chat_files::project(&tx, name, scope, program, &mut view)?;
         let revision = actor_positions::revision(&tx, program, name, scope, &actor.id, revision)?;
         tx.commit()?;
         Ok(json!({"revision":revision,"view":view}))
@@ -645,7 +638,6 @@ impl Store {
         civil_calendar::install(&db)?;
         view_clock::install(&db)?;
         room_access::install(&db)?;
-        fabrichat_reactions::install(&db)?;
         chat_files::install(&db)?;
         upgrade::install(&db)?;
         transform::install(&db)?;
@@ -665,6 +657,7 @@ impl Store {
         effects::install_scheduled(&db)?;
         dialog::install(&db)?;
         collection_layout::install_schema(&db)?;
+        collection_inputs::install_schema(&db)?;
         Ok(db)
     }
 
@@ -1100,9 +1093,7 @@ fn read_view(
     let view_inputs = || {
         if !program.layouts.is_empty() {
             let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
-            if fabrichat_reactions::supported(name, program) {
-                fabrichat_reactions::attach(tx, scope, program, &actor.id, &mut selected, false)?;
-            }
+            collection_inputs::attach(tx, name, scope, program, &actor.id, &mut selected, false)?;
             return Ok(selected);
         }
         match &program.windows {
@@ -1141,11 +1132,9 @@ fn read_view(
     if let Some(clock) = clock {
         view["period"] = clock.metadata()?;
     }
-    if chat_files::supported(name, program) {
-        chat_files::project(tx, scope, &mut view)?;
-        if chat_files::composing_supported(name, program) {
-            view["composeFiles"] = json!(true);
-        }
+    chat_files::project(tx, name, scope, program, &mut view)?;
+    if chat_files::composing_supported(name, program) {
+        view["composeFiles"] = json!(true);
     }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {

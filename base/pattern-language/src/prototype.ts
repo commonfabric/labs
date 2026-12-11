@@ -56,6 +56,12 @@ export declare function publicReferenceLookup(
   fields: readonly string[],
 ): void;
 
+/** Declares a field-locked indexed text relation with universally readable issuer rows. */
+export declare function publicTextIndex(
+  relation: string,
+  referenceField: string,
+): void;
+
 /** Declares deterministic initial records for a local synthetic workload. */
 export declare function seedRows<Seed extends object>(rows: Seed): Seed;
 
@@ -100,7 +106,7 @@ interface MessageView {
   canEdit: boolean;
   edited: boolean;
   editing: boolean;
-  reactionOpen: boolean;
+  reactionChoices: ReactionControl[];
   reactions: ReactionControl[];
 }
 interface ThreadView extends MessageView {

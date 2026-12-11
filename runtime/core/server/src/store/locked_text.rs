@@ -1,14 +1,12 @@
 //! Field-locked physical layouts for the authorized public text-row path.
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
+use rusqlite::{Connection, Row, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{Program, row_storage::Stored};
 use crate::{Failure, Result};
 
-const FAB: &str = "fabrichat";
-pub(super) const REACTIONS: &str = "reactions";
 const PUBLIC: i64 = 0;
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -37,6 +35,10 @@ impl Layout {
         };
         layout.validate()?;
         Ok(layout)
+    }
+
+    pub(super) fn references(&self, field: &str) -> bool {
+        self.message_field == field
     }
 
     fn validate(&self) -> Result<()> {
@@ -103,6 +105,8 @@ impl Layout {
     pub(super) fn write(
         &self,
         tx: &Transaction<'_>,
+        workload: &str,
+        relation: &str,
         scope: &str,
         key: &str,
         row: &Map<String, Value>,
@@ -115,7 +119,7 @@ impl Layout {
         let Some(values) = values.filter(|values| values.len() == row.len()) else {
             return Ok(false);
         };
-        super::row_storage::delete_json(tx, FAB, scope, REACTIONS, key)?;
+        super::row_storage::delete_json(tx, workload, scope, relation, key)?;
         let table = self.table();
         let columns = self.columns();
         let assignments = self
@@ -206,10 +210,11 @@ impl Layout {
         Ok(true)
     }
 
-    fn install(&self, db: &Connection) -> Result<()> {
+    fn install(&self, db: &Connection, workload: &str, relation: &str) -> Result<()> {
         let table = self.table();
         let index = self.index();
         let message = &self.message_field;
+        let workload_literal = super::locked_primitive::literal(workload);
         let fields = self
             .fields
             .iter()
@@ -218,7 +223,7 @@ impl Layout {
             .join(",");
         db.execute_batch(&format!(
             "CREATE TABLE IF NOT EXISTS {table} (
-                workload TEXT GENERATED ALWAYS AS ('fabrichat') VIRTUAL,
+                workload TEXT GENERATED ALWAYS AS ({workload_literal}) VIRTUAL,
                 scope TEXT NOT NULL, row_key TEXT NOT NULL,
                 visibility INTEGER NOT NULL CHECK(visibility=0), {fields},
                 PRIMARY KEY(scope,row_key),
@@ -227,7 +232,7 @@ impl Layout {
              CREATE INDEX IF NOT EXISTS {index} ON {table}(visibility,scope,f_{message},row_key);
              "
         ))?;
-        super::row_storage::install_single_copy_guards(db, FAB, REACTIONS, &table)
+        super::row_storage::install_single_copy_guards(db, workload, relation, &table)
     }
 }
 
@@ -242,65 +247,102 @@ pub(super) fn install_schema(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn install_program(db: &Connection, workload: &str, program: &Program) -> Result<()> {
-    if workload != FAB {
-        return Ok(());
-    }
-    let current = lookup(db, FAB, REACTIONS)?;
-    let next = program.checked_public_text_layout(REACTIONS, "messageId")?;
-    if let Some(held) = current {
-        if next.as_ref() != Some(&held) {
+    for (relation, held) in layouts(db, workload)? {
+        let checked = program.checked_public_text_layout(&relation, &held.message_field)?;
+        if checked.as_ref() != Some(&held) {
             return Err(Failure::new(
                 409,
                 "An installed typed layout requires a checked migration",
             ));
         }
-        return Ok(());
     }
-    let Some(next) = next else { return Ok(()) };
-    next.install(db)?;
+    let Some((relation, next)) = &program.text_layout else {
+        return Ok(());
+    };
+    if let Some(held) = lookup(db, workload, relation)? {
+        return if &held == next {
+            Ok(())
+        } else {
+            Err(Failure::new(
+                409,
+                "An installed typed layout requires a checked migration",
+            ))
+        };
+    }
+    if super::row_storage::fixed_ballot(workload, relation)
+        || super::locked_primitive::lookup(db, workload, relation)?.is_some()
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)",
+            [next.table()],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(Failure::new(
+            409,
+            "A physical text layout already uses this identity",
+        ));
+    }
+    next.install(db, workload, relation)?;
     db.execute(
         "INSERT INTO crr_locked_text_layout VALUES(?,?,?)",
-        params![FAB, REACTIONS, serde_json::to_string(&next)?],
+        params![workload, relation, serde_json::to_string(next)?],
     )?;
     super::row_storage::refresh_view(db)
 }
 
-pub(super) fn eligible(workload: &str, relation: &str) -> bool {
-    workload == FAB && relation == REACTIONS
+fn decode(text: &str) -> Result<Layout> {
+    let layout: Layout = serde_json::from_str(text)?;
+    layout.validate()?;
+    Ok(layout)
 }
 
 pub(super) fn lookup(db: &Connection, workload: &str, relation: &str) -> Result<Option<Layout>> {
-    if !eligible(workload, relation) {
-        return Ok(None);
+    let mut stmt = db.prepare_cached(
+        "SELECT descriptor FROM crr_locked_text_layout WHERE workload=? AND relation=?",
+    )?;
+    let mut rows = stmt.query(params![workload, relation])?;
+    rows.next()?
+        .map(|row| decode(super::row_storage::text(row, 0)?))
+        .transpose()
+}
+
+pub(super) fn layouts(db: &Connection, workload: &str) -> Result<Vec<(String, Layout)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT relation,descriptor FROM crr_locked_text_layout WHERE workload=? ORDER BY relation",
+    )?;
+    let mut rows = stmt.query([workload])?;
+    let mut layouts = Vec::new();
+    while let Some(row) = rows.next()? {
+        layouts.push((row.get(0)?, decode(super::row_storage::text(row, 1)?)?));
     }
-    let text: Option<String> = db
-        .prepare_cached(
-            "SELECT descriptor FROM crr_locked_text_layout WHERE workload=? AND relation=?",
-        )?
-        .query_row(params![workload, relation], |row| row.get(0))
-        .optional()?;
-    text.map(|text| {
-        let layout: Layout = serde_json::from_str(&text)?;
-        layout.validate()?;
-        Ok(layout)
-    })
-    .transpose()
+    Ok(layouts)
 }
 
 pub(super) fn projection(db: &Connection) -> Result<String> {
-    let Some(layout) = lookup(db, FAB, REACTIONS)? else {
-        return Ok(String::new());
-    };
-    let table = layout.table();
-    let fields = layout
-        .fields
-        .iter()
-        .map(|field| format!("'{field}',CAST(f_{field} AS TEXT)"))
-        .collect::<Vec<_>>()
-        .join(",");
-    Ok(format!(
-        " UNION ALL SELECT 'fabrichat',scope,'reactions',row_key,json_object({fields}) FROM {table} WHERE visibility=0",
-    ))
+    use std::fmt::Write as _;
+
+    let mut stmt = db.prepare_cached(
+        "SELECT workload,relation,descriptor FROM crr_locked_text_layout ORDER BY workload,relation",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut sql = String::new();
+    while let Some(row) = rows.next()? {
+        let literal = super::locked_primitive::literal;
+        let workload = literal(super::row_storage::text(row, 0)?);
+        let relation = literal(super::row_storage::text(row, 1)?);
+        let layout = decode(super::row_storage::text(row, 2)?)?;
+        let table = layout.table();
+        let fields = layout
+            .fields
+            .iter()
+            .map(|field| format!("'{field}',CAST(f_{field} AS TEXT)"))
+            .collect::<Vec<_>>()
+            .join(",");
+        write!(sql,
+            " UNION ALL SELECT {workload},scope,{relation},row_key,json_object({fields}) FROM {table} WHERE visibility=0"
+        ).expect("write compatibility view SQL");
+    }
+    Ok(sql)
 }
 
 #[cfg(test)]
@@ -309,6 +351,8 @@ mod tests {
     use rusqlite::StatementStatus;
     use serde_json::json;
 
+    const FAB: &str = "fabrichat";
+    const REACTIONS: &str = "reactions";
     const ID: &str = "f512c5101d95c2f9d0a8c4705d0ccb400ad6e843144fbcb69a97cf10fd2557ba";
 
     fn checked_program(issuer_only: bool) -> Program {
@@ -326,10 +370,15 @@ mod tests {
                 {"id":"3".repeat(64),"name":"emoji","storage":"glyph","type":"string"},
             ]
         }]});
-        Program::load(plan, false, false)
+        let mut program = Program::load(plan, false, false)
             .unwrap()
             .with_field_lock(&lock.to_string())
+            .unwrap();
+        program.text_layout = program
+            .checked_public_text_layout(REACTIONS, "messageId")
             .unwrap()
+            .map(|layout| (REACTIONS.into(), layout));
+        program
     }
 
     fn database(program: &Program) -> Connection {
@@ -347,7 +396,20 @@ mod tests {
         )
         .unwrap();
         super::super::row_storage::install(&db).unwrap();
-        super::super::fabrichat_reactions::install(&db).unwrap();
+        super::super::locked_primitive::install_schema(&db).unwrap();
+        super::super::collection_inputs::install_indexes(
+            &db,
+            FAB,
+            &[(
+                REACTIONS.into(),
+                super::super::collection_inputs::Input::Reference {
+                    field: "messageId".into(),
+                    typed: false,
+                },
+            )]
+            .into(),
+        )
+        .unwrap();
         let tx = db.transaction().unwrap();
         install_program(&tx, FAB, program).unwrap();
         tx.commit().unwrap();
@@ -381,6 +443,8 @@ mod tests {
                     layout
                         .write(
                             &tx,
+                            FAB,
+                            REACTIONS,
                             "selected",
                             &format!("noise-{index}"),
                             body.as_object().unwrap()
@@ -393,7 +457,7 @@ mod tests {
                 let body = json!({"issuer":"writer","glyph":"heart","messageId":selected});
                 assert!(
                     layout
-                        .write(&tx, scope, key, body.as_object().unwrap())
+                        .write(&tx, FAB, REACTIONS, scope, key, body.as_object().unwrap())
                         .unwrap()
                 );
             }
@@ -405,19 +469,19 @@ mod tests {
             tx.commit().unwrap();
 
             let tx = db.transaction().unwrap();
-            let mut returned = Vec::new();
-            super::super::row_storage::visit_fabrichat_reactions(
-                &tx,
-                "selected",
-                Some(&[&selected]),
-                |id, row| {
-                    assert_eq!(row.decode()?["messageId"], selected);
-                    returned.push(id.to_owned());
-                    Ok(())
-                },
-            )
+            let mut returned = Map::new();
+            super::super::collection_inputs::Selection {
+                workload: FAB,
+                scope: "selected",
+                keys: &[&selected],
+            }
+            .references(&tx, REACTIONS, "messageId", &mut returned)
             .unwrap();
-            assert_eq!(returned, ["old", "typed"]);
+            assert_eq!(
+                returned.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["old", "typed"]
+            );
+            assert!(returned.values().all(|row| row["messageId"] == selected));
             let explain: String = tx
                 .query_row(
                     &format!("EXPLAIN QUERY PLAN {}", layout.message_select()),

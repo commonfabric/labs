@@ -828,8 +828,7 @@ async function verifyOfflineRoleChange(browser) {
         });
       const rootText = "Lunch at twelve?";
       const react = (page, text) =>
-        chatRow(page, text).getByRole("button", {
-          name: "Add reaction",
+        chatRow(page, text).getByLabel("Add reaction", {
           exact: true,
         });
       const count = (page, text, label) =>

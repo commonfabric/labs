@@ -14,6 +14,7 @@ import {
   type Integer,
   type LocalRelation,
   type LocalRowLink,
+  publicTextIndex,
   requestId,
   require,
   rowKey,
@@ -104,7 +105,6 @@ interface Verbs {
 
 type RoomActions = Verbs & {
   toggleReply: Verb<{ row: string }>;
-  toggleReactionPicker: Verb<{ row: string }>;
   toggleMessageEditor: Verb<{ row: string }>;
 };
 
@@ -256,6 +256,8 @@ const editMessage = handler<
   },
 );
 
+export const reactionIndex = publicTextIndex("reactions", "messageId");
+
 export default pattern<Room, Output>((
   { messages, reactions, messageEdits, mainReplies, replyPlacement },
 ) => ({
@@ -373,17 +375,40 @@ export default pattern<Room, Output>((
                         )}
                       <div className="chat-files" />
                       <div className="chat-reactions">
-                        <button
-                          type="button"
+                        <details
+                          name="room-reaction-picker"
+                          data-mount-on-open=""
                           data-writer-only=""
-                          className="text-button"
-                          aria-label="Add reaction"
-                          aria-expanded={thread.reactionOpen}
-                          onClick={() =>
-                            verbs.toggleReactionPicker({ row: thread.$key })}
+                          className="chat-reaction-picker"
                         >
-                          React
-                        </button>
+                          <summary
+                            className="text-button"
+                            aria-label="Add reaction"
+                          >
+                            React
+                          </summary>
+                          <div className="chat-reactions">
+                            {thread.reactionChoices.map((reaction) => (
+                              <form
+                                key={reaction.$key}
+                                data-close-details-on-reset=""
+                                onSubmit={submit(verbs.setReaction, {
+                                  messageId: reaction.messageId,
+                                  emoji: reaction.emoji,
+                                  present: true,
+                                })}
+                              >
+                                <button
+                                  type="submit"
+                                  className="chat-reaction"
+                                  aria-label={reaction.label}
+                                >
+                                  {reaction.display}
+                                </button>
+                              </form>
+                            ))}
+                          </div>
+                        </details>
                         {thread.reactions.map((reaction) => (
                           <button
                             key={reaction.$key}
@@ -506,17 +531,40 @@ export default pattern<Room, Output>((
                     )}
                   <div className="chat-files" />
                   <div className="chat-reactions">
-                    <button
-                      type="button"
+                    <details
+                      name="room-reaction-picker"
+                      data-mount-on-open=""
                       data-writer-only=""
-                      className="text-button"
-                      aria-label="Add reaction"
-                      aria-expanded={reply.reactionOpen}
-                      onClick={() =>
-                        verbs.toggleReactionPicker({ row: reply.$key })}
+                      className="chat-reaction-picker"
                     >
-                      React
-                    </button>
+                      <summary
+                        className="text-button"
+                        aria-label="Add reaction"
+                      >
+                        React
+                      </summary>
+                      <div className="chat-reactions">
+                        {reply.reactionChoices.map((reaction) => (
+                          <form
+                            key={reaction.$key}
+                            data-close-details-on-reset=""
+                            onSubmit={submit(verbs.setReaction, {
+                              messageId: reaction.messageId,
+                              emoji: reaction.emoji,
+                              present: true,
+                            })}
+                          >
+                            <button
+                              type="submit"
+                              className="chat-reaction"
+                              aria-label={reaction.label}
+                            >
+                              {reaction.display}
+                            </button>
+                          </form>
+                        ))}
+                      </div>
+                    </details>
                     {reply.reactions.map((reaction) => (
                       <button
                         key={reaction.$key}

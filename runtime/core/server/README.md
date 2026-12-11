@@ -206,38 +206,39 @@ cargo test --locked -p commonfabric-row-server \
   bounds_main_wal_across_one_hundred_thousand_durable_commits -- --ignored --nocapture
 ```
 
-## Rehearse a Checklist branch
+## Rehearse a public workload branch
 
-The local filesystem operator can checkpoint the exact installed
-[Checklist fixture](../../../row-patterns/samples/checklist.tsx) in an unlabeled
-store. A checkpoint is a read-only, content-addressed file made from one
-committed view of the fixture's public rows. Use a private existing checkpoint
+The local filesystem operator selects one installed workload by ID. The
+checkpoint holds its exact verified artifact and public primitive rows from one
+committed SQLite snapshot. This command supports one public scope with
+writer-owned rows in an unlabeled store. Use a private existing checkpoint
 directory and a new branch directory.
 
 ```sh
 mkdir -m 700 /tmp/checklist-points
-point=$("$server" --checkpoint-checklist "$database" /tmp/checklist-points)
-"$server" --fork-checklist "$point" /tmp/checklist-branch
+point=$("$server" --checkpoint-workload "$database" checklist /tmp/checklist-points)
+"$server" --fork-workload "$point" /tmp/checklist-branch
 CF_ROW_CATALOG=/tmp/checklist-branch/catalog.json \
   "$server" /tmp/checklist-branch/branch.sqlite 17368
 ```
 
 Open [the branch Checklist](http://127.0.0.1:17368/#checklist) and make changes
-through its ordinary events. The branch has a fresh SQLite identity and serves
-only this fixture. Start it on its own loopback port with no operator socket or
-effect configuration. The new database starts with the fixture rows and fresh
-sessions, event log, and restore sidecar.
+through its ordinary events. The branch has a fresh SQLite identity and contains
+only the selected workload. Start it on its own loopback port with no operator
+socket or effect configuration. Origin receipts remain in the original database.
+The fork starts with fresh sessions, receipts, event log, and restore sidecar.
 
 ```sh
-"$server" --compare-checklist "$point" "$database" /tmp/checklist-branch
+"$server" --compare-workload "$point" "$database" /tmp/checklist-branch
 ```
 
 The report compares the checkpoint, original store and branch and shows
 branch-only changes, main-only changes, agreement, and conflicts. A main write
 followed by a return to the original value still conflicts with a different
 branch value on the same row. Store lineage and recovery generation must match
-the checkpoint or recorded branch identity. The original database is opened
-read-only.
+the checkpoint or recorded branch identity. The current verified artifact must
+match the checkpoint, including source and display. The original database is
+opened read-only. Existing Checklist checkpoints remain readable.
 
 This fixture rehearsal materializes a copy. Copy-on-write overlays, protected
 workloads, live grant propagation, effect simulation, merge, undo, and in-place
@@ -315,6 +316,29 @@ wire. It remains a day coordinate when midnight in the configured timezone falls
 at a different instant. UTC-only plans continue receiving the normal host stamp.
 Zones use the
 [IANA database bundled by Jiff](https://docs.rs/jiff/latest/jiff/tz/struct.TimeZoneDatabase.html).
+
+## Indexed collection inputs
+
+A verified ordered collection can accompany its direct row views with
+`collectionInputs` in the operator artifact. The operator supplies this mapping
+with `install-pattern.py --collection-inputs INPUTS.json`, or in the startup
+catalog alongside the collection artifact. The host verifies that each view
+relation has exactly one source and records the declaration with the installed
+plan digest.
+
+- `reference` names a checked public string `field`. A whole-room view reads the
+  relation in the current scope, and a detail read seeks only rows referencing
+  occurrences in the requested window. The seek uses a partition and field index
+  over JSON rows. An operator-installed, field-locked reference can select
+  `"typed": true` to use indexed primitive storage.
+- `selectedKey` selects public rows keyed by the current occurrence keys.
+- `viewerKey` seeks only the authenticated principal's key in a self-readable
+  relation. The ordinary evaluator still checks row visibility.
+
+FabriChat's catalog describes its reaction, edit, placement and promoted reply
+inputs. The host supplies them only after its existing room admission and uses
+the same collection layout for the room and direct thread. Earlier FabriChat
+artifacts retain their executable digests and row storage.
 
 ## View subscriptions
 
@@ -403,6 +427,28 @@ list and download. Listings are bounded by the existing 256-file room quota.
 
 A stopped v5→v6 upgrade preserves existing message rows, attachments, and
 receipts.
+
+An operator-installed local pattern can attach files to an existing row with
+`install-pattern.py --attachment-view DECLARATION.json`. The declaration names
+the verified public issuer collection, the direct view array with its projected
+`$key`, and the output property that carries visible attachment metadata:
+
+```json
+{ "relation": "specimens", "source": "entries", "output": "photographs" }
+```
+
+Use `workload=<installed-id>` on the existing list and download URLs and on
+`POST /api/chat-files`. The upload also names the existing row in `message` and
+supplies an attachment UUID and a filename. Only that row's author can attach
+bytes. Reads check the current authorized partition and known target relation.
+Metadata appears in the declared property for rows in the current view, and the
+Files listing returns the authorized partition's metadata. The same UUID and
+bytes replay without a new write. Upload limits, filename handling, and preview
+isolation match the FabriChat route.
+
+The generic interface covers local public collections and a separate upload to
+an existing authored row. FabriChat retains its existing atomic composer and
+membership flow. Existing file records retain their original bytes and metadata.
 
 ## Primitive columns for new authored installations
 

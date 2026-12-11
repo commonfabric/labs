@@ -98,10 +98,16 @@ pub(crate) fn navigation(
             Some(_) => " data-renderer=\"template\"",
             None => "",
         };
-        // Catalog IDs have already passed the slug check. Titles are operator text.
+        let default = if program.startup_default {
+            " data-start-page"
+        } else {
+            ""
+        };
+        let description = escape(&program.startup_description).replace('"', "&quot;");
+        // The description is attribute text. The title is element text.
         write!(
             &mut links,
-            r##"<a href="#{id}" data-workload="{id}"{renderer}>{}</a>"##,
+            r##"<a href="#{id}" data-workload="{id}"{renderer}{default} data-description="{description}">{}</a>"##,
             escape(title(id, program))
         )
         .expect("write HTML string");

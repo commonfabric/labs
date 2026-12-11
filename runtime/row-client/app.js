@@ -5,22 +5,6 @@ import {
   showShellTabs,
 } from "./src/render/template.js";
 
-const pages = {
-  lunch_poll: [
-    "Lunch Poll",
-    "Vote for places you’d enjoy or rule out places that won’t work.",
-  ],
-  fabrichat: [
-    "FabriChat",
-    "Talk in General and keep replies with their original message.",
-  ],
-  home: ["Home", "Edit your profile and open a room in this workspace."],
-  topics: [
-    "Topics",
-    "File an item for discussion and connect it to related topics.",
-  ],
-};
-
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
 const retryButton = document.querySelector("#notice-retry");
@@ -37,7 +21,6 @@ let instance;
 let actor;
 let replyRoot;
 let replyOpener;
-let reactionRoot;
 let chatEditor;
 let selectedTopic;
 let topicBoardScroll = 0;
@@ -68,11 +51,13 @@ let firstFrameEpoch = 0;
 const startupPatterns = new Map(
   Array.from(
     document.querySelectorAll('nav[aria-label="Workspace"] [data-workload]'),
-    (link) => [link.dataset.workload, link.dataset.renderer],
+    (link) => [link.dataset.workload, link],
   ),
 );
 
-const builtIn = (name) => Object.hasOwn(pages, name);
+// These archived templates still support catalogs from before authored displays.
+const legacyPages = new Set(["lunch_poll", "fabrichat", "home", "topics"]);
+const builtIn = (name) => legacyPages.has(name);
 const validPatternId = (id) =>
   typeof id === "string" && /^[a-z0-9_-]{1,64}$/.test(id);
 
@@ -984,12 +969,6 @@ function invokePresentationAction(verb, args) {
   ) {
     templateHost.action(verb, args);
   } else if (
-    workload === "fabrichat" && verb === "toggleReactionPicker" &&
-    typeof args.row === "string" && actor?.role === "writer"
-  ) {
-    reactionRoot = reactionRoot === args.row ? undefined : args.row;
-    render();
-  } else if (
     workload === "fabrichat" && verb === "toggleMessageEditor" &&
     typeof args.row === "string" && actor?.role === "writer"
   ) {
@@ -1083,7 +1062,6 @@ function render() {
     busy,
     room,
     replyRoot,
-    reactionRoot,
     chatEditor,
     selectedTopic,
     view !== state.view,
@@ -1105,7 +1083,6 @@ function render() {
     search: state.search,
     topicDetail: state.topicDetail,
     replyRoot,
-    reactionRoot,
     editor: chatEditor,
     selectedTopic,
   };
@@ -1122,13 +1099,6 @@ function render() {
         const attachments = installed.selectedChatFiles?.(content, verb);
         mutate(verb, args, undefined, (receipt) => {
           reset?.(receipt);
-          if (
-            workload === "fabrichat" && verb === "setReaction" &&
-            reactionRoot === args.messageId
-          ) {
-            reactionRoot = undefined;
-            render();
-          }
           if (
             workload === "fabrichat" && verb === "editMessage" &&
             chatEditor === args.messageId
@@ -1282,9 +1252,9 @@ function changeRoute() {
   const requested = addressSpace
     ? addressDestination?.workload
     : hash || query.get("plan");
-  const preferred = startupPatterns.has("lunch_poll")
-    ? "lunch_poll"
-    : startupPatterns.keys().next().value;
+  const preferred =
+    document.querySelector("nav [data-start-page]")?.dataset.workload ??
+      startupPatterns.keys().next().value;
   const next = validPatternId(requested) ? requested : preferred;
   const locationUrl = new URL(location.href);
   const shellKey = shellRouteKey(locationUrl, addressSpace);
@@ -1340,7 +1310,6 @@ function changeRoute() {
     ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
     : undefined;
   replyRoot = undefined;
-  reactionRoot = undefined;
   chatEditor = undefined;
   closeTopicSearch();
   closeTopicStream();
@@ -1348,7 +1317,8 @@ function changeRoute() {
   subscription = undefined;
   const state = record(workload, instance);
   state.fresh = false;
-  heading(...(builtIn(workload) ? pages[workload] : [workload]));
+  const page = startupPatterns.get(workload);
+  heading(page?.textContent ?? workload, page?.dataset.description);
   highlightRoute();
   if (state.retry) showRetry(state);
   else showNotice(state.pending ? "Saving…" : undefined);
@@ -1389,7 +1359,10 @@ async function prepareRenderer(name, descriptor, current) {
     if (display.id !== name || !Array.isArray(display.verbs)) {
       throw new Error("This pattern is unavailable.");
     }
-    if (!builtIn(name)) heading(display.title ?? name, display.description);
+    heading(
+      display.title ?? name,
+      display.description ?? startupPatterns.get(name)?.dataset.description,
+    );
     const rendererKey = JSON.stringify(display);
     if (installed?.key === rendererKey) return;
     const wrapper = display.template?.[0];
@@ -1490,7 +1463,7 @@ async function boot(name, room, generation) {
   const current = () => generation === routeGeneration && navigator.onLine;
   // Fetch public renderer code alongside the authorized first response. The
   // descriptor still determines what mounts for this caller.
-  const renderer = startupPatterns.get(name);
+  const renderer = startupPatterns.get(name)?.dataset.renderer;
   if (renderer || !builtIn(name)) preloadRenderer("./src/render/installed.js");
   if (renderer === "presentation") {
     preloadRenderer("./src/render/presentation.js");
@@ -1538,7 +1511,6 @@ async function boot(name, room, generation) {
       clearTemplate();
       selectedTopic = undefined;
       replyRoot = undefined;
-      reactionRoot = undefined;
       chatEditor = undefined;
     }
     actor = initial.actor;

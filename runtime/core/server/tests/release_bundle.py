@@ -128,7 +128,7 @@ def check(binary, browser=False):
                                cwd=start, env={**os.environ, "ROW_SMOKE_PORT": str(port), "ROW_REQUIRE_GZIP": "1"},
                                check=True)
         if browser:
-            for suite in ("cold_room_preload.py", "chat_reply_focus.py"):
+            for suite in ("cold_room_preload.py", "chat_reply_focus.py", "reaction_disclosure.py"):
                 subprocess.run([
                     sys.executable, "-B", Path(__file__).with_name(suite), moved,
                 ], cwd=ROOT, check=True)

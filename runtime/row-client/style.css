@@ -682,6 +682,12 @@ textarea {
   margin-block: .2rem;
 }
 
+.chat-reaction-picker > summary {
+  cursor: pointer;
+}
+.chat-reaction-picker form {
+  margin: 0;
+}
 .chat-reactions button {
   padding: .15rem .45rem;
   font-size: .85rem;

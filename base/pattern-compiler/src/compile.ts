@@ -64,6 +64,7 @@ export type CompileResult =
     debugSites?: DebugSite[];
     template?: TemplateNode[];
     publicReferenceLookup?: PublicReferenceLookup;
+    publicTextIndex?: Lowering["publicTextIndex"];
     childApplications: ReturnType<typeof bindChildSites>["applications"];
   }
   | { ok: false; diagnostics: Diagnostic[] };
@@ -279,6 +280,9 @@ function checkPattern(
         ? { sourceModules: compiler.sourceModules }
         : {}),
       ...(template ? { template } : {}),
+      ...(compiler.publicTextIndex
+        ? { publicTextIndex: compiler.publicTextIndex }
+        : {}),
       ...(compiler.publicReferenceLookup
         ? { publicReferenceLookup: compiler.publicReferenceLookup }
         : {}),

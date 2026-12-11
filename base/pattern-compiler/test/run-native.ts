@@ -6,6 +6,7 @@ import { fromFileUrl } from "@std/path";
 import ts from "typescript";
 import { compilePattern } from "../src/compile.ts";
 import { parseFieldLock } from "../src/field-lock.ts";
+import type { PublicReferenceLookup } from "../src/lower.ts";
 
 const [executable, wasmPath] = Deno.args;
 assert(
@@ -112,6 +113,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     return value;
   };
   let requestId: string | undefined;
+  let referenceLookup: PublicReferenceLookup | undefined;
+  let textIndex: { relation: string; referenceField: string } | undefined;
   const prototype = {
     rowKey,
     template: (callback: unknown) => callback,
@@ -170,6 +173,21 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         $key: name,
         ...values,
       }));
+    },
+    publicTextIndex: (relation: string, referenceField: string) => {
+      assert(textIndex === undefined);
+      textIndex = { relation, referenceField };
+    },
+    publicReferenceLookup: (
+      window: string,
+      links: string,
+      sourceKey: string,
+      targetKey: string,
+      output: string,
+      fields: string[],
+    ) => {
+      assert(referenceLookup === undefined);
+      referenceLookup = { window, links, sourceKey, targetKey, output, fields };
     },
     countBy: (rows: Row[], field: string) => {
       const counts = new Map<string, number>();
@@ -287,6 +305,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     );
 
   return {
+    referenceLookup,
+    textIndex,
     event(actor: string, verb: string, args: Event, id: string, time: number) {
       const stage = structuredClone(committed);
       const bound = pattern(state(stage, actor), {
@@ -350,6 +370,8 @@ async function check(fixture: Fixture) {
     Object.keys(plan.tables).sort(),
   );
   const reference = await plain(fixture, compiled.sourceModules ?? {});
+  assertEquals(reference.referenceLookup, compiled.publicReferenceLookup);
+  assertEquals(reference.textIndex, compiled.publicTextIndex);
   const snapshot: Snapshot = {};
 
   async function native(request: Request) {

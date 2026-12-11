@@ -43,10 +43,36 @@
         "digest": "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d",
         "successor": "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0"
       }
-    ]
+    ],
+    "description": "Vote for places you’d enjoy or rule out places that won’t work."
   },
   {
     "id": "fabrichat",
+    "attachmentView": {
+      "relation": "messages",
+      "source": "messages",
+      "output": "files"
+    },
+    "displayFloor": {
+      "lineage": "compiled-row-local/fabrichat",
+      "revision": 10
+    },
+    "collectionInputs": {
+      "reactions": {
+        "mode": "reference",
+        "field": "messageId"
+      },
+      "messageEdits": {
+        "mode": "reference",
+        "field": "messageId"
+      },
+      "mainReplies": {
+        "mode": "selectedKey"
+      },
+      "replyPlacement": {
+        "mode": "viewerKey"
+      }
+    },
     "title": "FabriChat",
     "private": false,
     "predict": false,
@@ -54,15 +80,51 @@
     "predecessors": [
       {
         "path": "row-patterns/playable/history/fabrichat-v7.json",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files"
+        },
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          },
+          "messageEdits": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
         "digest": "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e"
       },
       {
         "path": "row-patterns/playable/history/fabrichat-v5.json",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files"
+        },
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          },
+          "messageEdits": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
         "digest": "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f",
         "successor": "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e"
       },
       {
         "path": "row-patterns/playable/history/fabrichat-v4.json",
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
         "digest": "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d",
         "successor": "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f"
       },
@@ -76,7 +138,8 @@
         "digest": "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b",
         "successor": "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e"
       }
-    ]
+    ],
+    "description": "Talk in General and keep replies with their original message."
   },
   {
     "id": "topics",
@@ -104,7 +167,8 @@
         "digest": "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db",
         "successor": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"
       }
-    ]
+    ],
+    "description": "File an item for discussion and connect it to related topics."
   },
   {
     "id": "home",
@@ -132,6 +196,7 @@
         "digest": "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286",
         "successor": "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5"
       }
-    ]
+    ],
+    "description": "Edit your profile and open a room in this workspace."
   }
 ]

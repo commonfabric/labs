@@ -393,9 +393,21 @@ pub(super) fn lookup(db: &Connection, workload: &str, relation: &str) -> Result<
         .transpose()
 }
 
-fn eligible_layouts(workload: &str, program: &Program) -> Result<Vec<(String, Layout)>> {
+fn eligible_layouts(
+    db: &Connection,
+    workload: &str,
+    program: &Program,
+) -> Result<Vec<(String, Layout)>> {
     let mut layouts = program.checked_primitive_layouts()?;
-    layouts.retain(|(relation, _)| !super::row_storage::typed(workload, relation));
+    let text = super::locked_text::layouts(db, workload)?;
+    layouts.retain(|(relation, _)| {
+        !super::row_storage::fixed_ballot(workload, relation)
+            && !text.iter().any(|(name, _)| name == relation)
+            && program
+                .text_layout
+                .as_ref()
+                .is_none_or(|(name, _)| name != relation)
+    });
     Ok(layouts)
 }
 
@@ -411,7 +423,7 @@ fn legacy_relations(db: &Connection, workload: &str) -> Result<Option<BTreeSet<S
 }
 
 pub(super) fn install(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<()> {
-    let next = eligible_layouts(workload, program)?;
+    let next = eligible_layouts(tx, workload, program)?;
     if next.is_empty() {
         return Ok(());
     }
@@ -443,7 +455,7 @@ pub(super) fn check(db: &Connection, workload: &str, program: &Program) -> Resul
     if saved.is_empty() && legacy.is_none() {
         return Ok(());
     }
-    let mut expected = eligible_layouts(workload, program)?;
+    let mut expected = eligible_layouts(db, workload, program)?;
     if let Some(legacy) = legacy {
         if legacy
             .iter()
@@ -523,8 +535,9 @@ impl super::Store {
 
         check(&tx, workload, &program)?;
         let existing: BTreeMap<_, _> = layouts(&tx, workload)?.into_iter().collect();
-        let mut eligible: BTreeMap<_, _> =
-            eligible_layouts(workload, &program)?.into_iter().collect();
+        let mut eligible: BTreeMap<_, _> = eligible_layouts(&tx, workload, &program)?
+            .into_iter()
+            .collect();
         let layout = eligible.remove(relation).ok_or_else(refused)?;
         if existing.contains_key(relation) {
             return Ok(serde_json::json!({
@@ -632,7 +645,9 @@ pub(super) fn cutover(
         return Ok(result);
     }
     let mut legacy = legacy_relations(tx, workload)?.unwrap_or_default();
-    let mut next: BTreeMap<_, _> = eligible_layouts(workload, candidate)?.into_iter().collect();
+    let mut next: BTreeMap<_, _> = eligible_layouts(tx, workload, candidate)?
+        .into_iter()
+        .collect();
     for (relation, before) in old {
         let after = next.remove(&relation).ok_or_else(invalid)?;
         if after.relation_id != before.relation_id {

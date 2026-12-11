@@ -34,7 +34,7 @@ pub(crate) struct Admission {
 enum Entry {
     Event(Admission),
     Local(Admission, HostInput),
-    Upgrade(Cutover),
+    Upgrade(Box<Cutover>),
 }
 
 pub(crate) enum HostInput {
@@ -188,12 +188,12 @@ impl Sequencer {
     ) -> Result<Value> {
         let (reply, receive) = oneshot::channel();
         self.sender
-            .try_send(Entry::Upgrade(Cutover {
+            .try_send(Entry::Upgrade(Box::new(Cutover {
                 workload,
                 action,
                 reply,
                 _admission: permit,
-            }))
+            })))
             .map_err(|_| Failure::new(503, "The upgrade queue is unavailable"))?;
         receive.await.map_err(Failure::internal)?
     }
@@ -380,7 +380,7 @@ fn finish_entry(arrivals: &mut VecDeque<Entry>, db: &Space, subscribers: &Subscr
                 action,
                 reply,
                 _admission,
-            } = upgrade;
+            } = *upgrade;
             let outcome = db.with(|store| {
                 let outcome = match action {
                     CutoverAction::Compatible(request) => store.upgrade_online(&workload, request),

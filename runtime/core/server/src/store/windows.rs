@@ -29,7 +29,7 @@ impl WindowRead {
     ) -> Option<Self> {
         if workload.contains('\0')
             || window.table.contains('\0')
-            || super::row_storage::typed(workload, &window.table)
+            || super::row_storage::fixed_ballot(workload, &window.table)
         {
             return None;
         }

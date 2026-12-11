@@ -323,11 +323,20 @@ function compileElement(template) {
         host.setDraft(field.dataset.draftKey, field.name, undefined);
       }
     };
-    if (tag === "form" && attrs["data-close-details-on-reset"] === "") {
+    const closesDisclosure = tag === "form" &&
+      attrs["data-close-details-on-reset"] === "";
+    function closeDisclosure(disclosure, restoreFocus) {
+      if (!disclosure?.isConnected) return;
+      disclosure.open = false;
+      if (restoreFocus) disclosure.querySelector(":scope > summary")?.focus();
+    }
+    if (closesDisclosure) {
       element.addEventListener("reset", () => {
         clearFormDraft();
-        const parent = element.closest("details");
-        if (parent) parent.open = false;
+        closeDisclosure(
+          element.closest("details"),
+          element.contains(element.ownerDocument.activeElement),
+        );
       });
     }
     if (action) {
@@ -379,6 +388,10 @@ function compileElement(template) {
             args[date.name] = day;
           }
         }
+        const disclosure = closesDisclosure ? element.closest("details") : null;
+        const beganFocused = element.contains(
+          element.ownerDocument.activeElement,
+        );
         host.action(
           action.verb,
           args,
@@ -388,6 +401,13 @@ function compileElement(template) {
             ? () => {
               clearFormDraft();
               element.reset();
+              if (disclosure) {
+                const active = element.ownerDocument.activeElement;
+                closeDisclosure(
+                  disclosure,
+                  beganFocused && active === element.ownerDocument.body,
+                );
+              }
             }
             : undefined,
           action.local === true,
@@ -413,9 +433,24 @@ function compileElement(template) {
           activate,
         );}
     }
-    const childMounts = mountChildren.map((mount) =>
-      mount(element, null, initial, host)
-    );
+    const lazyDisclosure = tag === "details" &&
+      attrs["data-mount-on-open"] === "";
+    const childMounts =
+      (lazyDisclosure ? mountChildren.slice(0, 1) : mountChildren)
+        .map((mount) => mount(element, null, initial, host));
+    let disclosureMounts = [];
+    function toggleDisclosure() {
+      if (element.open) {
+        if (!disclosureMounts.length) {
+          disclosureMounts = mountChildren.slice(1)
+            .map((mount) => mount(element, null, scope, host));
+        }
+      } else {
+        for (const child of disclosureMounts) child.dispose();
+        disclosureMounts = [];
+      }
+    }
+    if (lazyDisclosure) element.addEventListener("toggle", toggleDisclosure);
     function update(next) {
       scope = next;
       checkboxPort?.publish(Boolean(read(attrs.checked, scope)));
@@ -456,6 +491,7 @@ function compileElement(template) {
         }
       }
       for (const child of childMounts) child.update(scope);
+      for (const child of disclosureMounts) child.update(scope);
     }
     update(initial);
     parent.insertBefore(element, before);
@@ -469,6 +505,10 @@ function compileElement(template) {
         checkboxPort?.dispose();
         textPort?.dispose();
         releaseForm?.();
+        if (lazyDisclosure) {
+          element.removeEventListener("toggle", toggleDisclosure);
+        }
+        for (const child of disclosureMounts) child.dispose();
         for (const child of childMounts) child.dispose();
         element.remove();
       },
