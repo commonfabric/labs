@@ -89,10 +89,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Tests.** A deliberately misformatted file and a clippy warning each fail
   the workflow.
 - **Out of scope.** Any engine code.
-- **Rules.** The WebAssembly build's size, compressed and not, is
-  reported on every pull request from this package on, with the
-  difference from the base commit's sizes, and fails nothing (CORE-17). The build is made twice and the two are compared byte for
-  byte (CORE-18). The ceiling is set in [M8](m8-client.md).
+- **Rules.** The WebAssembly build's size, compressed and not, is reported on
+  every pull request from this package on, with the difference from the base
+  commit's sizes, and fails nothing (CORE-17). The build is made twice and the
+  two are compared byte for byte (CORE-18). The ceiling is set in
+  [M8](m8-client.md).
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
