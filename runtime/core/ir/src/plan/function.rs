@@ -11,6 +11,13 @@ identifiers!(u32;
     LibraryOpId,
 );
 
+tagged! {
+    /// Types reserved for transient values in function bodies and signatures.
+    FunctionType {
+        0 => Null,
+    }
+}
+
 record! {
     Function {
         signature: TypeId,
@@ -177,6 +184,7 @@ tagged! {
         91 => OutputRead { output: ValueId, cardinality: Cardinality },
         92 => ReasonIs { value: ValueId, reason: UnavailableReason },
         93 => CollectionPointRead { collection: ValueId, reference: ValueId },
+        94 => Null,
     }
 }
 

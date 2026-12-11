@@ -185,7 +185,8 @@ tagged! {
         21 => Available { value: TypeId },
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
-        24 => Null,
+        // Tag 24 is reserved.
+        25 => FunctionLocal { ty: FunctionType },
     }
 }
 
@@ -362,7 +363,7 @@ tagged! {
 }
 
 tagged! {
-    /// Data literals and default values.
+    /// Data literals, including the values used as stored defaults.
     Literal {
         0 => Unit,
         1 => Bool { value: bool },
@@ -381,7 +382,7 @@ tagged! {
         15 => None,
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
-        18 => Null,
+        // Tag 18 is reserved.
     } validate validate_record_fields
 }
 

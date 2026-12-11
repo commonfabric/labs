@@ -969,10 +969,10 @@ fn literal_plan(ty: TypeDef, value: Literal) -> Plan {
 }
 
 #[test]
-fn null_and_undefined_field_defaults_have_distinct_canonical_bytes() {
+fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
     let mut plan = empty_plan();
     plan.executable.types = vec![
-        TypeDef::Null,
+        TypeDef::Bool,
         TypeDef::Optional { value: TypeId(0) },
         TypeDef::Row {
             fields: BTreeMap::from([(FIELD, typed(1))]),
@@ -1005,7 +1005,7 @@ fn null_and_undefined_field_defaults_have_distinct_canonical_bytes() {
     let empty = encode_plan(&empty_plan()).unwrap();
     let mut prefix = empty[..71].to_vec();
     prefix.extend([
-        3, 24, 15, 0, 16, 1, 1, 1, 0, 0, // Types
+        3, 1, 15, 0, 16, 1, 1, 1, 0, 0, // Types
         1, 1, 2, 0, 0, 1, // Relation up to its one field
         1, 1, 0, 0, 0, 0, 1, 0, 0, 0, // Field with default constant 0
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Remaining relation properties
@@ -1013,14 +1013,13 @@ fn null_and_undefined_field_defaults_have_distinct_canonical_bytes() {
         1, 0, 1, // One value constant of the optional type
     ]);
 
-    let mut hashes = Vec::new();
     for (value, literal) in [
         (Literal::None, &[15][..]),
         (
             Literal::Some {
-                value: Box::new(Literal::Null),
+                value: Box::new(Literal::Bool { value: false }),
             },
-            &[16, 18],
+            &[16, 1, 0],
         ),
     ] {
         plan.executable.constants = vec![Constant::Value {
@@ -1032,23 +1031,231 @@ fn null_and_undefined_field_defaults_have_distinct_canonical_bytes() {
         expected.extend(&empty[77..]); // Functions through the debug flag.
         assert_eq!(encode_plan(&plan).unwrap(), expected);
         assert_eq!(decode_plan(&expected).unwrap(), plan);
-        hashes.push(plan_hash(&plan).unwrap());
     }
-    assert_ne!(hashes[0], hashes[1]);
 
-    let mut missing_payload = prefix.clone();
-    missing_payload.push(16);
-    assert_eq!(
-        decode_plan(&missing_payload),
-        Err(CodecError::UnexpectedEnd)
-    );
+    for removed_literal in [&[18][..], &[16, 18]] {
+        let mut bytes = prefix.clone();
+        bytes.extend(removed_literal);
+        bytes.extend(&empty[77..]);
+        assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(18)));
+    }
 
-    let mut unknown_payload = prefix;
-    unknown_payload.extend([16, 19]);
-    assert_eq!(
-        decode_plan(&unknown_payload),
-        Err(CodecError::UnknownTag(19))
-    );
+    let mut bytes = encode_plan(&plan).unwrap();
+    bytes[72] = 24; // The retired null type tag inside the optional field type.
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(24)));
+}
+
+#[test]
+fn rejects_function_local_null_in_stored_schemas() {
+    type SchemaCase = (&'static str, fn(&mut ExecutablePlan, TypeId));
+    let cases: [SchemaCase; 8] = [
+        ("row field", |plan, ty| {
+            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+                panic!("expected a row type");
+            };
+            fields.get_mut(&FIELD).unwrap().ty = ty;
+        }),
+        ("stored field", |plan, ty| {
+            plan.relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&FIELD)
+                .unwrap()
+                .ty
+                .ty = ty;
+        }),
+        ("relation default", |plan, ty| {
+            let Constant::Value {
+                ty: default_type, ..
+            } = &mut plan.constants[0]
+            else {
+                panic!("expected a default constant");
+            };
+            *default_type = ty;
+        }),
+        ("input", |plan, ty| {
+            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ty;
+        }),
+        ("query parameter", |plan, ty| {
+            plan.queries.get_mut(&QUERY).unwrap().parameters[0].ty = ty;
+        }),
+        ("output", |plan, ty| {
+            plan.interface
+                .outputs
+                .get_mut(&VIEW)
+                .unwrap()
+                .fields
+                .get_mut(&ExportFieldId(0))
+                .unwrap()
+                .ty
+                .ty = ty;
+        }),
+        ("event", |plan, ty| {
+            plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = ty;
+        }),
+        ("template event", |plan, ty| {
+            let TemplateNode::Element { events, .. } =
+                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+            else {
+                panic!("expected an element with a binding");
+            };
+            events.values_mut().next().unwrap().argument_row_type = ty;
+        }),
+    ];
+
+    for (name, declare_type) in cases {
+        let mut plan = generated_plan(1);
+        let optional = TypeId(plan.executable.types.len() as u32);
+        let union = TypeId(optional.0 + 1);
+        let leaf = TypeId(1);
+        plan.executable.types.extend([
+            TypeDef::Optional { value: union },
+            TypeDef::Union {
+                cases: BTreeMap::from([(0, TypeId(3)), (1, leaf)]),
+            },
+        ]);
+        declare_type(&mut plan.executable, optional);
+        assert_rejects_stored_null(plan, leaf, name);
+    }
+}
+
+#[test]
+fn rejects_function_local_null_on_internal_query_edges() {
+    let mut plan = generated_plan(1);
+    let leaf = TypeId(1);
+    let optional = TypeId(plan.executable.types.len() as u32);
+    let nested = TypeId(optional.0 + 1);
+    plan.executable.types.extend([
+        TypeDef::Optional { value: leaf },
+        TypeDef::Array { element: optional },
+    ]);
+    let invalid = QueryEdge {
+        row_type: nested,
+        ..edge(1)
+    };
+    let join = |left, right| Operator::Join {
+        left,
+        right,
+        on: vec![],
+        kind: JoinKind::Inner,
+        site: SITE,
+    };
+
+    for (name, operator) in [
+        (
+            "window input",
+            Operator::Window {
+                from: QueryEdge {
+                    row_type: optional,
+                    ..edge(1)
+                },
+                spec: window(),
+            },
+        ),
+        (
+            "join left input",
+            join(
+                QueryEdge {
+                    row_type: nested,
+                    ..edge(0)
+                },
+                edge(1),
+            ),
+        ),
+        ("join right input", join(edge(0), invalid.clone())),
+        (
+            "union second input",
+            Operator::Union {
+                sources: vec![edge(0), invalid.clone()],
+            },
+        ),
+        (
+            "apply second input",
+            Operator::Apply {
+                sources: vec![edge(0), invalid],
+                function: FunctionId(0),
+            },
+        ),
+    ] {
+        let mut plan = plan.clone();
+        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
+        assert_rejects_stored_null(plan, leaf, name);
+    }
+}
+
+/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
+fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
+    let mut bytes = encode_plan(&plan).unwrap();
+    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
+
+    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    };
+    let error = CodecError::FunctionLocalType(leaf);
+    assert_eq!(encode_plan(&plan), Err(error), "{name}");
+    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
+
+    // Replace the encoded Bool leaf with the function-local type.
+    assert_eq!(bytes[73], 1);
+    bytes.splice(73..74, [25, 0]);
+    executable_bytes.splice(73..74, [25, 0]);
+    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
+    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
+}
+
+#[test]
+fn function_local_null_and_undefined_round_trip_as_distinct_values() {
+    let mut plan = empty_plan();
+    let null = TypeId(0);
+    let string = TypeId(1);
+    let optional = TypeId(2);
+    let nullable = TypeId(3);
+    let signature = TypeId(4);
+    plan.executable.types = vec![
+        TypeDef::FunctionLocal {
+            ty: FunctionType::Null,
+        },
+        TypeDef::String,
+        TypeDef::Optional { value: string },
+        TypeDef::Union {
+            cases: BTreeMap::from([(0, null), (1, string)]),
+        },
+        TypeDef::Signature {
+            parameters: vec![nullable],
+            result: optional,
+        },
+    ];
+    plan.executable.functions.push(Function {
+        signature,
+        kind: FunctionKind::Pure,
+        locals: vec![null],
+        body: Block {
+            parameters: vec![nullable],
+            result: Some(optional),
+            instructions: vec![
+                Instruction {
+                    result: Some(null),
+                    operation: Operation::Null,
+                },
+                Instruction {
+                    result: Some(optional),
+                    operation: Operation::OptionalNone,
+                },
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(2)),
+            },
+        },
+        effects: EffectSummary::default(),
+        calls: BTreeSet::new(),
+        result_label: LabelExpr::Join { terms: vec![] },
+    });
+
+    let bytes = encode_plan(&plan).unwrap();
+    assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    assert_eq!(&bytes[71..74], &[5, 25, 0]); // Function-local null type.
+    assert!(bytes.windows(6).any(|bytes| bytes == [1, 0, 94, 1, 2, 17]));
 }
 
 #[test]

@@ -62,14 +62,9 @@
       "id": "cfrow1:80e3529a644b93e655537383a769e0f7b5a8eb046d2afa211d4e8b7d4a7efca1"
     },
     {
-      "name": "derived-null",
-      "messageHex": "63662d726f772d6964656e746974792f76310003a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0020c",
-      "id": "cfrow1:38efff64ae0c0d2b6547a7b8d281e61eecda1bfd1a0e003d901e7f60c8a285f8"
-    },
-    {
-      "name": "derived-null-other-site",
-      "messageHex": "63662d726f772d6964656e746974792f76310003a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1020c",
-      "id": "cfrow1:7f2fc5f6ec091457e50f40c3531ae8b290e3c42c5f76b1cc0ce5ce6657d02c5a"
+      "name": "derived-absent-other-site",
+      "messageHex": "63662d726f772d6964656e746974792f76310003a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10200",
+      "id": "cfrow1:028123e111966d98bc9777627b17a3319bf092ed291494819da5f3dff6a68e4a"
     },
     {
       "name": "derived-group",

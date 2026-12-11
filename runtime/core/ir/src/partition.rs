@@ -76,7 +76,7 @@ impl<V> Default for SessionRows<V> {
     }
 }
 
-impl<V: PartialEq> SessionRows<V> {
+impl<V> SessionRows<V> {
     /// Returns this session's most recent state revision.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -88,7 +88,10 @@ impl<V: PartialEq> SessionRows<V> {
     }
 
     /// Stores a value in this session and reports false if the sequence is exhausted.
-    pub fn put(&mut self, key: String, value: V) -> bool {
+    pub fn put(&mut self, key: String, value: V) -> bool
+    where
+        V: PartialEq,
+    {
         if self.values.get(&key) == Some(&value) {
             return true;
         }
@@ -97,6 +100,18 @@ impl<V: PartialEq> SessionRows<V> {
         };
         self.values.insert(key, value);
         self.revision = next;
+        true
+    }
+
+    /// Removes a session row and advances the revision if the row existed.
+    /// Returns false if the sequence is exhausted and the row still exists.
+    pub fn remove(&mut self, key: &str) -> bool {
+        let Some(next) = self.revision.checked_add(1) else {
+            return !self.values.contains_key(key);
+        };
+        if self.values.remove(key).is_some() {
+            self.revision = next;
+        }
         true
     }
 }
@@ -130,5 +145,29 @@ mod tests {
         assert_eq!(b.get("draft"), Some(&"second draft"));
         assert_eq!(a.revision(), 1);
         assert_eq!(b.revision(), 1);
+    }
+
+    #[test]
+    fn removing_a_session_row_advances_the_revision_once() {
+        let mut rows = SessionRows::default();
+        assert!(rows.put("draft".into(), "first draft"));
+        assert!(rows.remove("draft"));
+        assert_eq!(rows.get("draft"), None);
+        assert_eq!(rows.revision(), 2);
+
+        assert!(rows.remove("draft"));
+        assert_eq!(rows.revision(), 2);
+    }
+
+    #[test]
+    fn removing_a_session_row_at_revision_exhaustion_preserves_it() {
+        let mut rows = SessionRows {
+            values: BTreeMap::from([("draft".into(), "first draft")]),
+            revision: u64::MAX,
+        };
+        assert!(!rows.remove("draft"));
+        assert_eq!(rows.get("draft"), Some(&"first draft"));
+        assert!(rows.remove("missing"));
+        assert_eq!(rows.revision(), u64::MAX);
     }
 }
