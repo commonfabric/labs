@@ -717,9 +717,10 @@ stated. Two parts are stricter than the
 section. `needBasisOf()` gives no basis to a context that holds any caveat,
 where the section exempts the caveats of text that R-prompt covers; such a need
 goes to the consent checker. Both release functions refuse a need that gives
-`from` or `at`, since the rules for a value the starter holds (BD33) and for one
-read at a site (BD36) are not built. The `state_need` tool
-(`runtime/cf-harness/src/tools/state-need.ts`) is the only caller of the two
+`at`, since the rule for a value read at a site (BD36) is not built. The
+`state_need` tool (`runtime/cf-harness/src/tools/state-need.ts`) and the
+`start_browsing` tool (`runtime/cf-harness/src/tools/start-browsing.ts`), for
+the values a starter supplies by `from` (BD33), are the callers of the two
 release functions; `answer` and the prompt loop use the module's schema helpers
 for the finder. The ceiling of its finder subagent
 (`browsingCeilingOf("finder")` in `cfc-browsing.ts`) admits the person's `User`
@@ -738,12 +739,9 @@ strict default, with no default-off dial, so it does not satisfy step 4 above: a
 browsing run with a command host may release the person's data to its task or to
 one site. The ruling it follows has merged (specs#125, `603cc13a`), and the
 owner ruled on 2026-12-08 that the tool ships with no flag, as the browsing
-rules did under the direction recorded above. A need that ends with nothing
-found carries no evidence and is not counted toward the eight; the section does
-not say whether it should be, and the owner ruled on the same day that it is not
-counted for now. `none` is answered only where the search read every source it
-asked; otherwise nothing found is `failed`. The section has two outcomes and
-does not say what a search that read less than it asked answers; the owner ruled
+rules did under the direction recorded above. `none` is answered only where
+the search read every source it asked; otherwise nothing found is `failed`. The
+section has two outcomes and does not say what a search that read less than it asked answers; the owner ruled
 on 2026-12-08 for the "stricter reading", and which `source_status` rows count
 as read (`sourceReading` in `state-need.ts`, listed in the harness README) is
 this implementation's reading of it. The owner ruled on 2026-12-09 that a

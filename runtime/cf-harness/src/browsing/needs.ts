@@ -117,7 +117,10 @@ export type NeedSchemaParse =
 /** The atom type of the evidence that a value was brought to a level. */
 export const GENERALIZED = "https://commonfabric.org/cfc/atom/Generalized";
 
-/** The atom type of the evidence that a value was released to a task. */
+/**
+ * The atom type of the evidence that a need's outcome, a value or none, was
+ * released to a task.
+ */
 export const NEED_RELEASED =
   "https://commonfabric.org/cfc/atom/browser/NeedReleased";
 
@@ -175,7 +178,10 @@ export type NeedConsented = {
   assessor: string;
 };
 
-/** The evidence that a need's value was released to a task. */
+/**
+ * The evidence that a need's outcome was released to a task: the value, or
+ * that there was none.
+ */
 export type NeedReleased = {
   type: typeof NEED_RELEASED;
   need: Need;
@@ -189,6 +195,11 @@ export type NeedReleased = {
    * rests on.
    */
   basis: "uninfluenced" | string;
+
+  /**
+   * SHA-256, as hex, of the value as canonical JSON, or {@link NONE_DIGEST}
+   * where there was none.
+   */
   valueDigest: string;
 };
 

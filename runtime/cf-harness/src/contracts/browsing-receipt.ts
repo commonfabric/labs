@@ -211,8 +211,10 @@ export interface BrowsingNeedReceipt extends BrowsingReceiptBase {
 /**
  * A browsing run a job's agent started, or asked to start and was refused
  * (CFC §13.13.19.13, BD33): its task text, the needs its starter supplied
- * values for, what the start rested on, and how it ended. It never holds a
- * need's value.
+ * values for, what the start rested on, and how it ended. It holds the task
+ * text whole, which is the value the start releases and may quote whatever
+ * the starter wrote into it, and never the value of a need the starter
+ * supplied.
  */
 export interface BrowsingStartReceipt extends BrowsingReceiptBase {
   type: "start";
