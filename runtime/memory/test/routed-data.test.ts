@@ -26,6 +26,7 @@ import {
 } from "../v2.ts";
 import { connect, type Transport } from "../v2/client.ts";
 import * as Engine from "../v2/engine.ts";
+import { MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES } from "../v2/message-compression.ts";
 import { RoutedEpochStore } from "../v2/routed-epochs.ts";
 import {
   DEFAULT_ROUTED_HOST_LIMITS,
@@ -67,6 +68,7 @@ import {
   decodeRouterRequestCredit,
   encodeRouterHeader,
   isRouterRequestCredit,
+  ROUTER_BODY_LIMIT,
   ROUTER_REQUEST_WINDOW,
   ROUTER_SEND_WINDOW_BYTES,
   RouterAssembler,
@@ -81,6 +83,19 @@ import { resolveSpaceStoreUrl } from "../v2/storage-path.ts";
 
 /** The frame cap the test's router peer and clients apply, the toolshed's default. */
 const FRAME_SLOTS = DEFAULT_ROUTED_HOST_LIMITS.frameSlots;
+
+/** The request credit window a toolshed grants by default. */
+const REQUEST_BYTES = DEFAULT_ROUTED_HOST_LIMITS.requestBytes;
+
+/**
+ * Every limit set to `null`, which disables every quota; the request bounds
+ * are not quotas, and keep their defaults.
+ */
+const NO_QUOTAS = Object.fromEntries(
+  Object.keys(DEFAULT_ROUTED_HOST_LIMITS).filter((key) =>
+    key !== "requestBytes" && key !== "requestExpandedBytes"
+  ).map((key) => [key, null]),
+);
 
 /** Router peer that exposes logical Memory messages to the test cases. */
 class FramedSocket extends EventTarget {
@@ -957,9 +972,7 @@ describe("routed session reports", () => {
 });
 
 describe("optional routed host quotas", () => {
-  const disabled = routedHostLimits(Object.fromEntries(
-    Object.keys(DEFAULT_ROUTED_HOST_LIMITS).map((key) => [key, null]),
-  ));
+  const disabled = routedHostLimits(NO_QUOTAS);
   const watches = (length: number) =>
     Array.from({ length }, (_, i) => ({
       id: `w${i}`,
@@ -1490,6 +1503,46 @@ test("routed host limits are config over defaults, and must nest", () => {
   }
 });
 
+test("routed request bounds default to 4 MiB, keep to their ceilings, and are never disabled", () => {
+  expect(DEFAULT_ROUTED_HOST_LIMITS).toMatchObject({
+    requestBytes: 4 * 1024 * 1024,
+    requestExpandedBytes: 4 * 1024 * 1024,
+  });
+  for (
+    const overrides of [
+      { requestExpandedBytes: 6 * 1024 * 1024 },
+      { requestBytes: 6 * 1024 * 1024, requestExpandedBytes: 6 * 1024 * 1024 },
+      { requestBytes: 4 * 1024 * 1024 },
+      {
+        requestBytes: ROUTER_BODY_LIMIT,
+        requestExpandedBytes: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+      },
+    ]
+  ) expect(routedHostLimits(overrides)).toMatchObject(overrides);
+  for (
+    const [overrides, field] of [
+      [{
+        requestBytes: ROUTER_BODY_LIMIT + 1,
+        requestExpandedBytes: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+      }, "requestBytes"],
+      [{ requestBytes: 0 }, "requestBytes"],
+      // Below the default: a part of a staged watch set might not fit.
+      [{ requestBytes: 4 * 1024 * 1024 - 1 }, "requestBytes"],
+      [{ requestBytes: null }, "requestBytes"],
+      // Less expanded than its own wire size, as no body is.
+      [{ requestBytes: 6 * 1024 * 1024 }, "requestExpandedBytes"],
+      [{ requestExpandedBytes: 4 * 1024 * 1024 - 1 }, "requestExpandedBytes"],
+      [{
+        requestExpandedBytes: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES + 1,
+      }, "requestExpandedBytes"],
+      [{ requestExpandedBytes: null }, "requestExpandedBytes"],
+    ] as [Record<string, unknown>, string][]
+  ) {
+    expect(() => routedHostLimits(overrides), JSON.stringify(overrides))
+      .toThrow(`invalid routed limit: ${field}`);
+  }
+});
+
 test("a request past a capacity limit is denied, and the context goes on", async () => {
   const watches = (prefix: string, length = 1024) =>
     Array.from(
@@ -1530,10 +1583,10 @@ test("a request past a capacity limit is denied, and the context goes on", async
     // A capacity refusal passes, so the client holds the session.
     assertEquals((third.error as { retriable?: boolean }).retriable, true);
     // The refused request's credit comes back as an answered one's does.
-    for (let i = 0; i < 100 && f.socket.credit !== ROUTER_REQUEST_WINDOW; i++) {
+    for (let i = 0; i < 100 && f.socket.credit !== REQUEST_BYTES; i++) {
       await setImmediate();
     }
-    assertEquals(f.socket.credit, ROUTER_REQUEST_WINDOW);
+    assertEquals(f.socket.credit, REQUEST_BYTES);
     assertEquals(f.socket.readyState, 1);
   } finally {
     await f.close();
@@ -2080,9 +2133,7 @@ test("a session's watch mutations, resumptions and close are dispatched one at a
     // mirrors and no aggregate usage.
     const f = await fixture("watches-sent-together", {
       limits: routedHostLimits({
-        ...Object.fromEntries(
-          Object.keys(DEFAULT_ROUTED_HOST_LIMITS).map((key) => [key, null]),
-        ),
+        ...NO_QUOTAS,
         watchesPerSession: 2,
       }),
     });
@@ -2515,9 +2566,7 @@ test("a set staged in parts counts toward the context's quotas from its first pa
   });
   await t.step("with no quota, which keeps no mirror", async () => {
     const f = await fixture("staged-no-quota", {
-      limits: routedHostLimits(Object.fromEntries(
-        Object.keys(DEFAULT_ROUTED_HOST_LIMITS).map((key) => [key, null]),
-      )),
+      limits: routedHostLimits(NO_QUOTAS),
     });
     try {
       const first = await f.open();
@@ -4445,23 +4494,23 @@ describe("private request credits", () => {
       const state = f.host.accessForTestingOnly.dataSocket(
         f.socket as unknown as WebSocket,
       )!;
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       const first = f.request("first");
       const firstBytes = new TextEncoder().encode(first).length;
       f.socket.receive(first);
       await entered.promise;
       expect(state.pendingBytes).toBe(firstBytes);
-      expect(f.socket.credit).toBe(ROUTER_REQUEST_WINDOW - firstBytes);
+      expect(f.socket.credit).toBe(REQUEST_BYTES - firstBytes);
       // The next request goes, header and body, while the first's turn is
       // open: no round trip per request.
       f.socket.receive(f.request("second"));
       await second.promise;
       expect(f.handled).toEqual(["first", "second"]);
       // Its turn has ended and its bytes are back; the first's are not.
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW - firstBytes);
+      await creditReaches(f.socket, REQUEST_BYTES - firstBytes);
       release.resolve();
       await state.settled;
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       expect(state.pendingBytes).toBe(0);
       expect(f.socket.readyState).toBe(WebSocket.OPEN);
     } finally {
@@ -4509,7 +4558,7 @@ describe("private request credits", () => {
       const state = f.host.accessForTestingOnly.dataSocket(
         f.socket as unknown as WebSocket,
       )!;
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       const payloads = Array.from(
         { length: 10 },
         (_, i) =>
@@ -4527,7 +4576,7 @@ describe("private request credits", () => {
       );
       // The bodies that fit the budget expanded, in order.
       let fits = 0;
-      for (let total = sizes[0]; total <= ROUTER_REQUEST_WINDOW;) {
+      for (let total = sizes[0]; total <= REQUEST_BYTES;) {
         total += sizes[++fits] ?? Infinity;
       }
       expect(fits).toBe(8);
@@ -4539,7 +4588,7 @@ describe("private request credits", () => {
         f.socket.receive(frame);
       }
       // All ten fit the credit as sent.
-      expect(sent).toBeLessThan(ROUTER_REQUEST_WINDOW);
+      expect(sent).toBeLessThan(REQUEST_BYTES);
       for (let i = 0; i < 1000 && f.handled.length < fits; i++) {
         await new Promise((resolve) => setTimeout(resolve, 1));
       }
@@ -4554,7 +4603,7 @@ describe("private request credits", () => {
       expect(f.handled.length).toBe(10);
       expect(state.expandedBytes).toBe(0);
       expect(state.pendingBytes).toBe(0);
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       expect(f.socket.readyState).toBe(WebSocket.OPEN);
     } finally {
       release.resolve();
@@ -4572,12 +4621,12 @@ describe("private request credits", () => {
           space: f.space.did(),
           principal: f.principal.did(),
           session: {},
-          padding: hex(ROUTER_REQUEST_WINDOW, 7),
+          padding: hex(REQUEST_BYTES, 7),
         }),
         FRAME_SLOTS,
       );
       assert(frame instanceof Uint8Array);
-      expect(frame.length).toBeLessThan(ROUTER_REQUEST_WINDOW);
+      expect(frame.length).toBeLessThan(REQUEST_BYTES);
       f.socket.receive(frame);
       await closes(f.socket);
       expect(f.handled).toEqual([]);
@@ -4586,6 +4635,150 @@ describe("private request credits", () => {
       await f.close();
     }
   });
+
+  /** Six MiB, a raised request bound the tests configure. */
+  const SIX_MIB = 6 * 1024 * 1024;
+
+  /** The reasons the toolshed's audit gives for closing contexts. */
+  const closeReasons = (lines: string[]) =>
+    lines.map((line) => JSON.parse(line)).filter((entry) =>
+      entry.verdict === "context-closed"
+    ).map((entry) => entry.reason);
+
+  /** A session open carrying `padding`, as large as a test needs. */
+  const paddedRequest = (
+    f: { space: Identity; principal: Identity },
+    requestId: string,
+    padding: string,
+  ) =>
+    encodeMemoryBoundary({
+      type: "session.open",
+      requestId,
+      space: f.space.did(),
+      principal: f.principal.did(),
+      session: {},
+      padding,
+    });
+
+  for (
+    const [name, limits, granted] of [
+      ["the default", undefined, 4 * 1024 * 1024],
+      [
+        "a raised",
+        { requestBytes: SIX_MIB, requestExpandedBytes: SIX_MIB },
+        SIX_MIB,
+      ],
+    ] as const
+  ) {
+    it(`grants ${name} \`requestBytes\` as the first credit`, async () => {
+      const f = await routedRequestFixture(
+        `credit-grant-${granted}`,
+        () => {},
+        limits,
+      );
+      try {
+        await creditReaches(f.socket, granted);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+
+  for (
+    const [name, limits, taken] of [
+      ["the default", undefined, false],
+      [
+        "a raised",
+        { requestBytes: SIX_MIB, requestExpandedBytes: SIX_MIB },
+        true,
+      ],
+    ] as const
+  ) {
+    it(`${taken ? "takes and answers" : "refuses"} a 5 MiB streamed request under ${name} \`requestBytes\``, async () => {
+      const f = await routedRequestFixture(
+        `request-bytes-${taken}`,
+        (requestId, send) => send({ type: "response", requestId, ok: "taken" }),
+        limits,
+      );
+      const lines: string[] = [];
+      using _info = stub(console, "info", (line: unknown) => {
+        lines.push(String(line));
+      });
+      try {
+        const request = paddedRequest(f, "five", "x".repeat(5 * 1024 * 1024));
+        const bytes = new TextEncoder().encode(request).length;
+        if (taken) {
+          await f.socket.receive(request);
+          expect(
+            decodeRoutedFrame(await f.socket.take(), true, FRAME_SLOTS).body,
+          ).toMatchObject({ requestId: "five", ok: "taken" });
+          expect(f.handled).toEqual(["five"]);
+          await creditReaches(f.socket, SIX_MIB);
+        }
+        // A header past the bound is refused, whatever the credit: a router
+        // sends none, so one that does is broken.
+        f.socket.deliver(encodeRouterHeader({
+          route: { type: "session.open", requestId: "over" },
+          bytes: taken ? SIX_MIB + 1 : bytes,
+          binary: false,
+          requestOrdinal: f.socket.requestOrdinal + 1,
+        }));
+        await closes(f.socket);
+        expect(closeReasons(lines)).toEqual(["data-queue-limit"]);
+        expect(f.handled).toEqual(taken ? ["five"] : []);
+        expect(f.link.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        await f.close();
+      }
+    });
+  }
+
+  for (
+    const [name, limits, taken] of [
+      ["the default", undefined, false],
+      ["a raised", { requestExpandedBytes: SIX_MIB }, true],
+    ] as const
+  ) {
+    it(`${taken ? "takes and answers" : "refuses"} a compressed request expanding to 5 MiB under ${name} \`requestExpandedBytes\``, async () => {
+      const f = await routedRequestFixture(
+        `request-expanded-${taken}`,
+        (requestId, send) => send({ type: "response", requestId, ok: "taken" }),
+        limits,
+      );
+      const lines: string[] = [];
+      using _info = stub(console, "info", (line: unknown) => {
+        lines.push(String(line));
+      });
+      try {
+        const frame = encodeRoutedFrame(
+          paddedRequest(f, "five", hex(5 * 1024 * 1024, 11)),
+          FRAME_SLOTS,
+        );
+        assert(frame instanceof Uint8Array);
+        expect(frame.length).toBeLessThan(REQUEST_BYTES);
+        f.socket.receive(frame);
+        if (taken) {
+          expect(
+            decodeRoutedFrame(await f.socket.take(), true, FRAME_SLOTS).body,
+          ).toMatchObject({ requestId: "five", ok: "taken" });
+          // One expanding past the raised bound, though its wire size fits.
+          const over = encodeRoutedFrame(
+            paddedRequest(f, "over", hex(SIX_MIB + 512 * 1024, 13)),
+            FRAME_SLOTS,
+          );
+          assert(over instanceof Uint8Array);
+          expect(over.length).toBeLessThan(REQUEST_BYTES);
+          f.socket.receive(over);
+        }
+        await closes(f.socket);
+        expect(closeReasons(lines)).toEqual(["data-queue-limit"]);
+        expect(f.handled).toEqual(taken ? ["five"] : []);
+        expect(f.link.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        await f.close();
+      }
+    });
+  }
 
   it("refuses a header past the credit the router has received, though the budget has room", async () => {
     const f = await routedRequestFixture(
@@ -4605,18 +4798,18 @@ describe("private request credits", () => {
       const state = f.host.accessForTestingOnly.dataSocket(
         f.socket as unknown as WebSocket,
       )!;
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       const request = f.request("first");
       const requestBytes = new TextEncoder().encode(request).length;
       f.socket.receive(request);
       await state.settled;
       expect(state.pendingBytes).toBe(0);
-      expect(f.socket.credit).toBe(ROUTER_REQUEST_WINDOW - requestBytes);
+      expect(f.socket.credit).toBe(REQUEST_BYTES - requestBytes);
       // A router that spends the credit it has not received: the input
       // budget has room for it, the credit does not.
       f.socket.deliver(encodeRouterHeader({
         route: { type: "transact", requestId: "over" },
-        bytes: ROUTER_REQUEST_WINDOW - requestBytes + 1,
+        bytes: REQUEST_BYTES - requestBytes + 1,
         binary: false,
         requestOrdinal: f.socket.requestOrdinal + 1,
       }));
@@ -4633,13 +4826,13 @@ describe("private request credits", () => {
       throw new Error("backend failed");
     });
     try {
-      await creditReaches(f.socket, ROUTER_REQUEST_WINDOW);
+      await creditReaches(f.socket, REQUEST_BYTES);
       const request = f.request("failing");
       f.socket.receive(request);
       await closes(f.socket);
       expect(f.handled).toEqual(["failing"]);
       expect(f.socket.credit).toBe(
-        ROUTER_REQUEST_WINDOW - new TextEncoder().encode(request).length,
+        REQUEST_BYTES - new TextEncoder().encode(request).length,
       );
       expect(f.link.readyState).toBe(WebSocket.OPEN);
     } finally {
@@ -6974,7 +7167,7 @@ test("private TLS listener accepts bounded binary links and rejects HTTP, Origin
     // The toolshed grants its whole window once ready; the request goes
     // header and body together within it.
     await granted.promise;
-    expect(credits).toEqual([ROUTER_REQUEST_WINDOW]);
+    expect(credits).toEqual([REQUEST_BYTES]);
     const header = records.next().value!;
     data.send(header);
     for (const record of records) {

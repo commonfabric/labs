@@ -25,7 +25,10 @@ import {
   parseMemoryProtocolFlags,
   type ServerMessage,
 } from "../v2.ts";
-import type { MemoryCompressionControlMessage } from "./message-compression.ts";
+import {
+  MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+  type MemoryCompressionControlMessage,
+} from "./message-compression.ts";
 import {
   compressRoutedPayload,
   decodeRoutedFrameAsync,
@@ -60,9 +63,9 @@ import type { RoutedEpochStore } from "./routed-epochs.ts";
 import {
   decodeRouterHeader,
   decodeRouterRecord,
+  ROUTER_BODY_LIMIT,
   ROUTER_MAX_REQUEST_ORDINAL,
   ROUTER_PROTOCOL_VERSION,
-  ROUTER_REQUEST_WINDOW,
   RouterAssembler,
   routerRoute,
   RouterSender,
@@ -778,7 +781,8 @@ type Accepted = {
  * router; "router" counts everything one router link carries, and
  * "toolshed" everything this toolshed admits from every router. Watches and
  * holdings are summed over sessions. Each quota accepts `null` to disable
- * it independently, including the frame's JSON value count.
+ * it independently, including the frame's JSON value count; the two request
+ * bounds do not, as no request is unbounded.
  */
 export interface RoutedHostLimits {
   /** Client contexts on one router link; at least the router's workers. */
@@ -869,7 +873,35 @@ export interface RoutedHostLimits {
    * always holds. At most `ROUTED_RAW_LIMIT`.
    */
   outputBytesPerSocket: number | null;
+  /**
+   * Largest request body a data socket takes, in the bytes its stream header
+   * declares (a text body's UTF-8, or the routed compression envelope), and
+   * the request credit window the toolshed grants on each data socket, so
+   * the most declared bytes it holds for one socket's requests at once. A
+   * header declaring more closes the socket. At least `ROUTED_QUEUE_LIMIT`
+   * (4 MiB), so that every part of a watch set staged in parts fits it, and
+   * at most `ROUTER_BODY_LIMIT` (64 MiB). Must equal the router's `max_request_bytes` (a check for the
+   * infra preflight), which the router advertises as `routerRequestBytes` in
+   * `hello.ok` so clients send nothing larger.
+   */
+  requestBytes: number;
+  /**
+   * Largest UTF-8 size one request body expands to, and the bound on the
+   * expanded bodies one data socket holds decoding or waiting for their turn.
+   * A body expanding past it closes the socket. At least `requestBytes`, the
+   * expanded size of a body sent uncompressed, and at most
+   * `MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES` (256 MiB). Must equal the
+   * router's `max_request_expanded_bytes` (a check for the infra preflight),
+   * which the router advertises as `routerRequestExpandedBytes` in `hello.ok`.
+   */
+  requestExpandedBytes: number;
 }
+
+/** The limits that accept `null` to disable them. */
+type RoutedHostQuota = Exclude<
+  keyof RoutedHostLimits,
+  "requestBytes" | "requestExpandedBytes"
+>;
 
 /** Numeric defaults for every quota and structural frame bound. */
 type RoutedHostDefaults = Readonly<Record<keyof RoutedHostLimits, number>>;
@@ -907,11 +939,15 @@ export const DEFAULT_ROUTED_HOST_LIMITS: RoutedHostDefaults = {
   holdingsPerPrincipal: 655360,
   frameSlots: ROUTED_DEFAULT_SLOT_LIMIT,
   outputBytesPerSocket: ROUTED_QUEUE_LIMIT,
+  requestBytes: ROUTED_QUEUE_LIMIT,
+  requestExpandedBytes: ROUTED_QUEUE_LIMIT,
 };
 
 /**
  * Applies partial overrides to the defaults. Quotas accept `null` to disable
- * enforcement; enabled values must be positive safe integers. Enabled
+ * enforcement; enabled values, and the request bounds, must be positive safe
+ * integers. The request bounds keep to their ceilings and
+ * `requestExpandedBytes` covers `requestBytes`. Enabled
  * per-context, per-router and per-toolshed limits nest, one session's
  * watch IDs fit its context's, a context's proofs cover its principal
  * history and a renewal for each active principal, and a link's contexts
@@ -930,7 +966,7 @@ export function routedHostLimits(
   const limits: RoutedHostLimits = { ...DEFAULT_ROUTED_HOST_LIMITS };
   for (const [key, value] of Object.entries(overrides)) {
     if (!isLimitKey(key)) requireLimit(false, key);
-    else if (value === null) limits[key] = null;
+    else if (value === null && isQuotaKey(key)) limits[key] = null;
     else if (
       typeof value === "number" && Number.isSafeInteger(value) && value > 0
     ) limits[key] = value;
@@ -967,6 +1003,16 @@ export function routedHostLimits(
     nestedLimit(limits.outputBytesPerSocket, ROUTED_RAW_LIMIT),
     "outputBytesPerSocket",
   );
+  requireLimit(
+    limits.requestBytes >= ROUTED_QUEUE_LIMIT &&
+      limits.requestBytes <= ROUTER_BODY_LIMIT,
+    "requestBytes",
+  );
+  requireLimit(
+    limits.requestExpandedBytes >= limits.requestBytes &&
+      limits.requestExpandedBytes <= MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+    "requestExpandedBytes",
+  );
   return limits;
 }
 
@@ -999,6 +1045,11 @@ export function routedHostLimitsFor(
 /** Whether `key` names a supported limit. */
 function isLimitKey(key: string): key is keyof RoutedHostLimits {
   return Object.hasOwn(DEFAULT_ROUTED_HOST_LIMITS, key);
+}
+
+/** Whether `key`, a supported limit, accepts `null` to disable it. */
+function isQuotaKey(key: keyof RoutedHostLimits): key is RoutedHostQuota {
+  return key !== "requestBytes" && key !== "requestExpandedBytes";
 }
 
 /** Whether two enabled limits are in scope order. */
@@ -1966,10 +2017,21 @@ export class RoutedMemoryHost {
     // The request credit counts bodies as sent, and a compressed one may
     // expand 32 times. The bodies being decoded or waiting in the connection
     // for their turns are held expanded, so the chain charges each body's
-    // expanded size before decoding it and keeps the total within the same
-    // input budget.
+    // expanded size before decoding it and keeps the total within
+    // `limits.requestExpandedBytes`.
     let expandedBytes = 0;
     let expandedRoom: PromiseWithResolvers<boolean> | undefined;
+    // A request body is decoded within the request bounds. Its declared
+    // expansion is read within the largest any toolshed takes, so that one
+    // past this toolshed's budget is refused as over the budget.
+    const requestBounds = {
+      raw: this.#limits.requestBytes,
+      expanded: this.#limits.requestExpandedBytes,
+    };
+    const declaredBounds = {
+      raw: this.#limits.requestBytes,
+      expanded: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+    };
     // Request credit granted to the router and not yet spent. The router
     // holds this less what the sender has not yet written.
     let credit = 0;
@@ -2131,7 +2193,7 @@ export class RoutedMemoryHost {
     const awaitExpandedRoom = async (bytes: number): Promise<void> => {
       while (
         !failed && expandedBytes > 0 &&
-        expandedBytes + bytes > ROUTED_QUEUE_LIMIT
+        expandedBytes + bytes > this.#limits.requestExpandedBytes
       ) {
         expandedRoom ??= Promise.withResolvers<boolean>();
         requireRouted(await expandedRoom.promise);
@@ -2265,7 +2327,7 @@ export class RoutedMemoryHost {
         // The socket is ready: the router may now send requests within the
         // whole input budget, and gets each request's bytes back as its turn
         // ends.
-        grantCredit(ROUTER_REQUEST_WINDOW);
+        grantCredit(this.#limits.requestBytes);
         return;
       }
       const route = routerRoute(message);
@@ -2387,6 +2449,7 @@ export class RoutedMemoryHost {
           "space" in message && typeof message.space === "string"
             ? message.space
             : undefined,
+          ROUTED_EXPANDED_LIMIT,
           nativeGzip,
         )
         : payload;
@@ -2440,7 +2503,7 @@ export class RoutedMemoryHost {
                 lastRequestOrdinal < ROUTER_MAX_REQUEST_ORDINAL &&
                 header.requestOrdinal === lastRequestOrdinal + 1,
             );
-            if (header.bytes > ROUTED_QUEUE_LIMIT) {
+            if (header.bytes > this.#limits.requestBytes) {
               fail("data-queue-limit");
               return;
             }
@@ -2470,13 +2533,15 @@ export class RoutedMemoryHost {
           return;
         }
       }
+      // A streamed request's reservation was checked against the credit; a
+      // whole frame, only the router's hello, keeps the default bound.
       if (
         frame === undefined ||
         (route === undefined
-            ? pendingBytes += typeof frame === "string"
-              ? new TextEncoder().encode(frame).length
-              : frame.length
-            : pendingBytes) > ROUTED_QUEUE_LIMIT
+          ? (pendingBytes += typeof frame === "string"
+            ? new TextEncoder().encode(frame).length
+            : frame.length) > ROUTED_QUEUE_LIMIT
+          : pendingBytes > this.#limits.requestBytes)
       ) {
         fail(frame === undefined ? "data-protocol" : "data-queue-limit");
         return;
@@ -2519,11 +2584,13 @@ export class RoutedMemoryHost {
         if (ticket !== undefined) {
           const size = typeof frame === "string"
             ? frameBytes
-            : routedDeclaredExpansion(frame, compression);
+            : routedDeclaredExpansion(frame, compression, declaredBounds);
           // A body that alone expands past the budget is refused, as one
-          // sent past it is: a routed request is at most 4 MiB expanded.
-          if (size > ROUTED_QUEUE_LIMIT) return fail("data-queue-limit");
-          if (expandedBytes > 0 && expandedBytes + size > ROUTED_QUEUE_LIMIT) {
+          // sent past it is: a routed request is at most
+          // `limits.requestExpandedBytes` expanded.
+          const budget = this.#limits.requestExpandedBytes;
+          if (size > budget) return fail("data-queue-limit");
+          if (expandedBytes > 0 && expandedBytes + size > budget) {
             await awaitExpandedRoom(size);
           }
           expanded = size;
@@ -2552,6 +2619,7 @@ export class RoutedMemoryHost {
             compression,
             this.#limits.frameSlots,
             this.#limits.holdingsPerSession,
+            requestBounds,
           );
         const body = parsed.body;
         if (ticket === undefined) {

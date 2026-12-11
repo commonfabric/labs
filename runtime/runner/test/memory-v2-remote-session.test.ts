@@ -54,7 +54,10 @@ import {
   TEST_HELLO_SESSION_OPEN,
   testSessionOpenAuthFactory,
 } from "./memory-v2-test-utils.ts";
-import { DrivableWebSocket } from "./storage/drivable-web-socket.ts";
+import {
+  drivableSockets,
+  DrivableWebSocket,
+} from "./storage/drivable-web-socket.ts";
 
 function captureError(run: () => unknown): Error {
   try {
@@ -745,6 +748,275 @@ describe("WebSocketTransport failure signaling", () => {
       });
     }
 
+    /** The request bodies a router peer completed on one socket. */
+    type RoutedBody = { type: unknown; payload: string | Uint8Array };
+
+    /**
+     * Opens `socket` as a router in front of one toolshed would: it answers
+     * the hello with `hello` and the routed fields in `advertised`, credits
+     * every record at once, and answers each request whose body completes,
+     * which it keeps in `bodies`.
+     */
+    const routerPeer = async (
+      socket: DrivableWebSocket,
+      audience: string,
+      advertised: {
+        routedCompressionV1?: boolean;
+        routerRequestBytes?: number;
+        routerRequestExpandedBytes?: number;
+        /** Capabilities the toolshed behind the router advertises. */
+        serverFlags?: Record<string, boolean>;
+      },
+      bodies: RoutedBody[],
+    ): Promise<void> => {
+      const { routedCompressionV1 = false, serverFlags = {}, ...bounds } =
+        advertised;
+      const sessionOpen = {
+        ...TEST_HELLO_SESSION_OPEN,
+        audience,
+        deployment: "test",
+      };
+      socket.openConnection();
+      await socket.whenSent(1);
+      socket.receive(encodeMemoryBoundary({
+        type: "hello.ok",
+        protocol: MEMORY_PROTOCOL,
+        flags: {
+          ...getMemoryProtocolFlags(),
+          routedAuthV1: true,
+          connectionAuth: true,
+          routedCompressionV1,
+          ...serverFlags,
+        },
+        sessionOpen,
+        routerTransport: 1,
+        routerUploadWindow: 262_144,
+        ...bounds,
+      }));
+      await socket.whenSent(2);
+      socket.trackBuffer = true;
+      const receiver = new RouterAssembler();
+      let seq = 0;
+      socket.onSend = (frame) => {
+        const record = requireRecord(frame);
+        grantCredit(socket, record.length);
+        const result = receiver.receive(record);
+        if (result === undefined) return;
+        const { type, requestId } = result.header.route;
+        bodies.push({ type, payload: result.payload });
+        socket.receive(encodeMemoryBoundary({
+          type: "response",
+          requestId: String(requestId),
+          ok: type === "session.open"
+            ? {
+              sessionId: "s",
+              sessionToken: "token",
+              serverSeq: 0,
+              sessionOpen,
+            }
+            : type === "transact"
+            ? { seq: ++seq, branch: "", revisions: [] }
+            : {},
+        }));
+      };
+    };
+
+    /** A commit at `localSeq` setting one document to `value`. */
+    const commitOf = (localSeq: number, value: string) => ({
+      localSeq,
+      reads: { confirmed: [], pending: [] },
+      operations: [{
+        op: "set" as const,
+        id: `of:request-bounds-${localSeq}`,
+        value: { value },
+      }],
+    });
+
+    /** `length` characters drawn at random from `alphabet`. */
+    const randomText = (length: number, alphabet: string): string => {
+      const bytes = new Uint8Array(length);
+      for (let at = 0; at < length; at += 65_536) {
+        crypto.getRandomValues(bytes.subarray(at, at + 65_536));
+      }
+      return Array.from(bytes, (byte) => alphabet[byte % alphabet.length])
+        .join("");
+    };
+
+    const MiB = 1024 * 1024;
+
+    for (
+      const [name, advertised, sent] of [
+        ["advertises nothing", {}, false],
+        ["advertises 6 MiB", { routerRequestBytes: 6 * MiB }, true],
+      ] as const
+    ) {
+      it(`holds commits to the bound a router that ${name} takes, refusing one past it unsent`, async () => {
+        const audience = (await Identity.fromPassphrase("request-bounds"))
+          .did();
+        await withTransport(async (transport, socket) => {
+          const connecting = MemoryClient.connect({
+            instanceNames: namesInstancesByDefault(),
+            transport,
+          });
+          const bodies: RoutedBody[] = [];
+          await routerPeer(socket(), audience, advertised, bodies);
+          const client = await connecting;
+          try {
+            const session = await client.mount(audience);
+            const five = session.transact(commitOf(1, "x".repeat(5 * MiB)));
+            if (sent) expect((await five).seq).toBe(1);
+            else {
+              await expect(five).rejects.toMatchObject({
+                name: "MessageTooLargeError",
+              });
+            }
+            await expect(
+              session.transact(commitOf(2, "x".repeat(6 * MiB))),
+            ).rejects.toMatchObject({ name: "MessageTooLargeError" });
+            expect(bodies.filter((body) => body.type === "transact"))
+              .toHaveLength(sent ? 1 : 0);
+            expect(socket().readyState).toBe(DrivableWebSocket.OPEN);
+          } finally {
+            await client.close();
+          }
+        });
+      });
+    }
+
+    it("refuses a lifecycle or served request past the wire bound as `payload-too-large`, however large the expanded bound", async () => {
+      const audience = (await Identity.fromPassphrase("request-wire-bound"))
+        .did();
+      await withTransport(async (transport, socket) => {
+        const connecting = MemoryClient.connect({
+          instanceNames: namesInstancesByDefault(),
+          transport,
+        });
+        const bodies: RoutedBody[] = [];
+        await routerPeer(socket(), audience, {
+          routedCompressionV1: true,
+          routerRequestExpandedBytes: 16 * MiB,
+          serverFlags: { patternLifecycle: true, servedRequests: true },
+        }, bodies);
+        const client = await connecting;
+        try {
+          const session = await client.mount(audience);
+          // Within the 8 MiB those requests take and the expanded bound, but
+          // past the 4 MiB wire bound, and random enough that compression
+          // would not bring it under: the transport could only refuse it as
+          // too large.
+          const large = randomText(
+            5 * MiB,
+            "abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+          );
+          const codeOf = (call: Promise<unknown>) =>
+            call.then(
+              () => undefined,
+              (error: Error & { code?: string }) => error.code,
+            );
+          expect(
+            await codeOf(session.runPatternLifecycle("upload", {
+              source: large,
+            })),
+          ).toBe("payload-too-large");
+          expect(
+            await codeOf(session.runServed("append", { value: large })),
+          ).toBe("payload-too-large");
+          expect(
+            bodies.filter((body) =>
+              body.type === "pattern.lifecycle" || body.type === "served"
+            ),
+          ).toEqual([]);
+          // Within the wire bound, each is sent.
+          const small = "x".repeat(MiB);
+          expect(
+            await codeOf(session.runPatternLifecycle("upload", {
+              source: small,
+            })),
+          ).toBeUndefined();
+          expect(await codeOf(session.runServed("append", { value: small })))
+            .toBeUndefined();
+          expect(
+            bodies.filter((body) =>
+              body.type === "pattern.lifecycle" || body.type === "served"
+            ).map((body) => body.type),
+          ).toEqual(["pattern.lifecycle", "served"]);
+        } finally {
+          await client.close();
+        }
+      });
+    });
+
+    it("refuses unsent, and never sends again, a commit within the expanded bound that compresses past the wire bound", async () => {
+      const audience = (await Identity.fromPassphrase("request-expanded"))
+        .did();
+      const sockets = drivableSockets();
+      await withTransport(
+        async (transport) => {
+          const connecting = MemoryClient.connect({
+            instanceNames: namesInstancesByDefault(),
+            transport,
+          });
+          // A router that takes 4 MiB on the wire, expanded to 16 MiB.
+          const advertised = {
+            routedCompressionV1: true,
+            routerRequestExpandedBytes: 16 * MiB,
+          };
+          const bodies: RoutedBody[] = [];
+          await sockets.dialed(1);
+          const first = sockets.dials[0];
+          await routerPeer(first, audience, advertised, bodies);
+          const client = await connecting;
+          try {
+            const session = await client.mount(audience);
+            // Random text compresses to about three quarters of itself:
+            // past 4 MiB on the wire, though within the expanded bound.
+            await expect(
+              session.transact(
+                commitOf(
+                  1,
+                  randomText(
+                    6 * MiB,
+                    "abcdefghijklmnopqrstuvwxyz0123456789-_ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                  ),
+                ),
+              ),
+            ).rejects.toMatchObject({ name: "MessageTooLargeError" });
+            // Hex compresses to about half: 5 MiB of it goes compressed.
+            expect(
+              (await session.transact(
+                commitOf(2, randomText(5 * MiB, "0123456789abcdef")),
+              )).seq,
+            ).toBe(1);
+            const transacts = bodies.filter((body) => body.type === "transact");
+            expect(transacts).toHaveLength(1);
+            const [compressed] = transacts;
+            if (typeof compressed.payload === "string") {
+              throw new Error("Expected a compressed body");
+            }
+            expect(compressed.payload.length).toBeLessThanOrEqual(4 * MiB);
+            // The refusal left the connection as it was.
+            expect(sockets.dials).toHaveLength(1);
+            expect(first.readyState).toBe(DrivableWebSocket.OPEN);
+
+            // On the next connection only the next commit goes.
+            const replaced: RoutedBody[] = [];
+            client.restartConnection(new Error("replace the connection"));
+            const restored = client.restoreConnection();
+            await sockets.dialed(2);
+            await routerPeer(sockets.dials[1], audience, advertised, replaced);
+            await restored;
+            expect((await session.transact(commitOf(3, "small"))).seq).toBe(1);
+            expect(replaced.filter((body) => body.type === "transact"))
+              .toHaveLength(1);
+          } finally {
+            await client.close();
+          }
+        },
+        undefined,
+        sockets.createSocket,
+      );
+    });
+
     it("keeps sending a refused control's remaining body records after the refusal arrives mid-body", async () => {
       const audience = (await Identity.fromPassphrase("credit-refusal")).did();
       await withTransport(async (transport, socket) => {
@@ -770,6 +1042,9 @@ describe("WebSocketTransport failure signaling", () => {
           },
           routerTransport: 1,
           routerUploadWindow: ROUTER_CHUNK_BYTES + 5,
+          // A router that takes requests past 4 MiB, and still reads a
+          // control whole within 4 MiB.
+          routerRequestBytes: 8 * 1024 * 1024,
         }));
         const client = await connecting;
         try {

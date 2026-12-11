@@ -90,7 +90,9 @@ export function isPermanentAuthorizationRefusal(
  *   (storage/v2.ts `toRejectedError`). The memory client gives a commit the
  *   same name when it refuses it, unsent, for an encoding past the bounds its
  *   connection holds one request to (memory/v2/client.ts,
- *   `oversizedCommitRefusal`), and the same write is refused again there too.
+ *   `oversizedCommitRefusal`), and a routed transport gives it the name too
+ *   when the body it would send passes its connection's wire bound
+ *   (`oversizedRequestError`); the same write is refused again there too.
  * - `UnencodableValueError` (either side): the boundary codec refused a value
  *   the commit holds, such as a record key past the format's length limit
  *   (`@commonfabric/data-model`). The memory client refuses it, unsent, when

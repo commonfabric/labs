@@ -203,9 +203,10 @@ followed by a `setsrc` attaches the same bytes.
 
 Nothing caps a file on its own. What bounds assets is the request that carries
 the program. Under server execution, `upload` and `setsrc` send the whole
-program in one request, which takes at most 8 MiB, and 4 MiB on a connection
-through the memory router; the client refuses a larger one with
-`payload-too-large` before sending
+program in one request, which takes at most 8 MiB, and on a connection through
+the memory router at most the smaller of that and the router's wire bound, 4 MiB
+unless the deployment configures more for streamed connections; the client
+refuses a larger one with `payload-too-large` before sending
 (`docs/features/server-pattern-lifecycle.md`). A binary file counts at four
 thirds of its size, so on a routed deployment a program's code and assets
 together have room for about 3 MiB of image, font, and audio bytes. Part 7

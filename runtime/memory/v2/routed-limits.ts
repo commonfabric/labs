@@ -19,18 +19,41 @@ export const ROUTED_HOLDINGS_LIMIT = 8192;
 export const ROUTED_DEFAULT_SLOT_LIMIT = 150_000;
 
 /**
- * Maximum queued bytes on one ticketed data socket, and the most one routed
- * request may take: the router's `QUEUE_LIMIT`.
+ * Maximum queued bytes on one ticketed data socket by default, and the
+ * default bound on one routed request, on the wire and expanded alike: a
+ * toolshed's default `limits.requestBytes` and `limits.requestExpandedBytes`,
+ * the SDK's bound when the router advertises none, and the bound on a request
+ * sent in legacy (unstreamed) routed framing. The router's `QUEUE_LIMIT`.
  */
 export const ROUTED_QUEUE_LIMIT = 4 * 1024 * 1024;
+
+/**
+ * Most bytes one streamed routed request may take on the wire, whatever a
+ * router advertises: the router protocol's `ROUTER_BODY_LIMIT`, repeated here so
+ * that the client does not import the router protocol; a test holds the two
+ * equal.
+ */
+export const ROUTED_BODY_LIMIT = 64 * 1024 * 1024;
+
+/** Byte bounds on one routed request, on the wire and expanded. */
+export interface RoutedRequestBounds {
+  /**
+   * Most bytes of the body on the wire: a text body's UTF-8, or the routed
+   * compression envelope.
+   */
+  readonly raw: number;
+
+  /** Most UTF-8 bytes of the text the body expands to; at least `raw`. */
+  readonly expanded: number;
+}
 
 /**
  * Most encoded bytes of one part of a message split for a routed peer: a sync
  * the toolshed splits for a client that takes one in parts (`syncPartsV1`),
  * and a watch set the SDK stages in parts (`watchSetPartsV1`). A message is
  * split only when it could not go whole, past the bytes a response (16 MiB
- * expanded when compressed, 8 MiB as text) or a request (4 MiB) may take, or
- * past the frame cap; a part is well under
+ * expanded when compressed, 8 MiB as text) or a request (its connection's
+ * request bound) may take, or past the frame cap; a part is well under
  * those, so that the router can send other toolsheds' messages to the client
  * between one sync's parts. A toolshed sends a sync's parts back to back on
  * its socket.

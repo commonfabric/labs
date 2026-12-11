@@ -11,10 +11,17 @@ describe("routed-host-limits", () => {
   it("uses defaults for omitted fields and preserves explicit disabled quotas", () => {
     expect(routedHostLimits()).toEqual(DEFAULT_ROUTED_HOST_LIMITS);
     for (const key of Object.keys(DEFAULT_ROUTED_HOST_LIMITS)) {
-      expect(routedHostLimitsFor({ [key]: null }, 1)).toEqual({
-        ...DEFAULT_ROUTED_HOST_LIMITS,
-        [key]: null,
-      });
+      // No request is unbounded, so the request bounds take no `null`.
+      if (key === "requestBytes" || key === "requestExpandedBytes") {
+        expect(() => routedHostLimitsFor({ [key]: null }, 1)).toThrow(
+          `invalid routed limit: ${key}`,
+        );
+      } else {
+        expect(routedHostLimitsFor({ [key]: null }, 1)).toEqual({
+          ...DEFAULT_ROUTED_HOST_LIMITS,
+          [key]: null,
+        });
+      }
     }
     expect(routedHostLimits({ viewsPerSession: 100, holdingsPerSession: 9000 }))
       .toMatchObject({ viewsPerSession: 100, holdingsPerSession: 9000 });

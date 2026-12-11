@@ -31,10 +31,11 @@ export const MAX_BLOB_FILE_NAME_BYTES = 1024;
  * bound of its own, so the memory client then sends the same commit again on
  * each new connection: a record of 64 MiB of incompressible bytes takes the
  * connection down again and again, for up to two minutes, before its commit
- * fails. A routed connection takes 4 MiB in one request
- * (`ROUTED_QUEUE_LIMIT`), and the memory client refuses a commit past what its
- * connection takes, unsent, so there an upload of a record past about 4 MiB is
- * refused that way.
+ * fails. A streamed routed connection takes in one request what its router
+ * advertises, 4 MiB by default (`ROUTED_QUEUE_LIMIT`), and legacy routed
+ * framing takes 4 MiB whatever the router advertises. The memory client
+ * refuses a commit past what its connection takes, unsent, so there an upload
+ * of a record past that bound is refused that way.
  */
 export const MAX_BLOB_RECORD_BYTES = 10 * 1024 * 1024;
 

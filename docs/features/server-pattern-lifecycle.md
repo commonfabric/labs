@@ -40,8 +40,10 @@ runs several toolshed processes routes each space's memory WebSocket, by its
 `space=<did>` query parameter, to one process, and the serving loop serves the
 space on that process. A request takes at most 8 MiB in UTF-8
 (`PATTERN_LIFECYCLE_MAX_BYTES`). On a connection through the memory router a
-request takes at most 4 MiB, the router's request bound, and the client refuses
-a larger one before sending it.
+request takes at most the smaller of 8 MiB and the router's wire bound: the
+bound it advertises to a streamed connection, 4 MiB unless the deployment
+configures more, and 4 MiB on legacy routed framing. The client refuses a larger
+one before sending it.
 
 The request is `{ type: "pattern.lifecycle", requestId, space, sessionId, verb,
 body }`, where `verb` is `upload`, `instantiate`, `setsrc`, or `follow`, and
@@ -124,7 +126,7 @@ stable and is what a client branches on; its `message` is prose for a person.
 | `lifecycle-unsupported`                          | raised by the client before sending: the memory server does not advertise `patternLifecycle`                                                                                                                                             |
 | `origin-unsupported`                             | raised by the client before sending: the memory server does not advertise `patternLifecycleOrigins`, so a `follow`, or a `setsrc` carrying an origin, is not sent                                                                        |
 | `scope-unsupported`                              | raised by the client before sending: the memory server does not advertise `patternLifecycleScopes`, so a `setsrc` or `follow` for a piece addressed at a user or session scope is not sent                                               |
-| `payload-too-large`                              | the message takes more than 8 MiB in UTF-8; the client refuses before sending past that, or past 4 MiB on a routed connection                                                                                                            |
+| `payload-too-large`                              | the message takes more than 8 MiB in UTF-8; the client refuses before sending past that, or past the wire bound on a routed connection                                                                                                   |
 | `invalid-request`                                | `body` does not match the verb's schema, including a body naming both `program` and `pattern`, or neither                                                                                                                                |
 | `forbidden`                                      | the caller is not a writer of the space, or there is no such space                                                                                                                                                                       |
 | `pattern-not-found`, `piece-not-found`           | the named pattern, or the named piece, is not in the space                                                                                                                                                                               |

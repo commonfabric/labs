@@ -35,6 +35,9 @@ import {
   decodeRoutedFrame,
   decodeRoutedFrameAsync,
   encodeRoutedFrame,
+  ROUTED_HOLDINGS_LIMIT,
+  ROUTED_RAW_LIMIT,
+  type RoutedRequestBounds,
 } from "@commonfabric/memory/v2/routed-parser";
 import {
   isRouterControl,
@@ -85,6 +88,15 @@ export const ROUTER_CREDIT_WAIT_MS = 60_000;
  * drain, so this check is live only for a streaming selection that has none.
  */
 const ROUTER_NATIVE_QUEUE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * The bounds on one request a streamed selection sends when its client gives
+ * none: `ROUTED_RAW_LIMIT` on the wire and expanded.
+ */
+const ROUTED_REQUEST_BOUNDS: RoutedRequestBounds = {
+  raw: ROUTED_RAW_LIMIT,
+  expanded: ROUTED_RAW_LIMIT,
+};
 
 /** Credit accounting for one selection on one socket. */
 type RouterUploadCredits = {
@@ -656,6 +668,8 @@ export class WebSocketTransport implements MemoryClient.Transport {
   #routerStreaming = false;
   /** Streamed bodies use the routed compression envelope, both ways. */
   #routedCompression = false;
+  /** The bounds on one request a streamed selection sends. */
+  #routedRequestBounds = ROUTED_REQUEST_BOUNDS;
   #uploadCredits: RouterUploadCredits | undefined;
   #sending: Promise<void> = Promise.resolve();
   #receiving: Promise<void> = Promise.resolve();
@@ -744,8 +758,12 @@ export class WebSocketTransport implements MemoryClient.Transport {
    * enables peer credit for every logical message after the text selection.
    * `frameSlots` defaults to `ROUTED_FRAME_SLOTS`; `null` disables slot counting.
    * `compressedBodies` selects end-to-end body compression, negotiated as
-   * `routedCompressionV1`, on a streamed selection.
-   * Throws if a supplied bound is not a positive safe integer or `null`.
+   * `routedCompressionV1`, on a streamed selection. `requestBounds` bound
+   * each request a streamed selection sends, by default
+   * `ROUTED_REQUEST_BOUNDS`: its text is checked and compressed up to the
+   * expanded bound, and one whose body would exceed the wire bound is
+   * rejected unsent with `MemoryClient.oversizedRequestError()`.
+   * Throws if a supplied slot bound is not a positive safe integer or `null`.
    */
   setRoutedMessagesEnabled(
     enabled: boolean,
@@ -753,6 +771,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
     uploadWindow?: number,
     frameSlots?: number | null,
     compressedBodies?: boolean,
+    requestBounds?: RoutedRequestBounds,
   ): void {
     if (
       frameSlots !== undefined && frameSlots !== null &&
@@ -767,6 +786,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
       : ROUTED_FRAME_SLOTS;
     this.#routerStreaming = false;
     this.#routedCompression = false;
+    this.#routedRequestBounds = requestBounds ?? ROUTED_REQUEST_BOUNDS;
     if (enabled && transportVersion === 1) {
       if (
         typeof uploadWindow === "number" &&
@@ -827,7 +847,10 @@ export class WebSocketTransport implements MemoryClient.Transport {
    * unsent (`unsentConnectionError()`, `markUnsent()`): no server holds it.
    * One lost once a frame of it reached the socket (a write that fails, or a
    * socket replaced between a routed payload's records), or one sent on a
-   * socket that fails to open, rejects with a plain `ConnectionError`. As
+   * socket that fails to open, rejects with a plain `ConnectionError`. A
+   * streamed payload whose body would exceed the selection's wire bound
+   * rejects, unsent, with `MemoryClient.oversizedRequestError()`, which is no
+   * `ConnectionError`: the client does not send it again. As
    * `MemoryClient.Transport.send()` says, a response that arrives before the
    * rejection answers the request, whatever the rejection.
    */
@@ -838,11 +861,17 @@ export class WebSocketTransport implements MemoryClient.Transport {
     const frameSlots = this.#routedFrameSlots;
     const streaming = this.#routerStreaming;
     const routedCompression = this.#routedCompression;
+    const bounds = this.#routedRequestBounds;
     const credits = this.#uploadCredits;
     const send = this.#sending.then(async () => {
       const connection = await opening;
+      // The text is checked up to the expanded bound, which a body it is
+      // compressed to may stand for, and the body sent up to the wire bound.
       const decoded = streaming
-        ? decodeRoutedFrame(payload, false, frameSlots)
+        ? decodeRoutedFrame(payload, false, frameSlots, ROUTED_HOLDINGS_LIMIT, {
+          raw: bounds.expanded,
+          expanded: bounds.expanded,
+        })
         : undefined;
       const control = decoded !== undefined &&
         isRouterControl(decoded.body.type);
@@ -856,6 +885,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
             payload,
             new TextEncoder().encode(payload),
             decoded.space,
+            bounds.expanded,
           )
           : payload
         : compressionEnabled
@@ -865,6 +895,14 @@ export class WebSocketTransport implements MemoryClient.Transport {
         : routed
         ? checkedRoutedText(payload, frameSlots)
         : payload;
+      if (decoded !== undefined) {
+        const bytes = typeof frame === "string"
+          ? utf8ByteLength(frame)
+          : frame.length;
+        if (bytes > bounds.raw) {
+          throw MemoryClient.oversizedRequestError(bytes, bounds.raw);
+        }
+      }
       if (this.#socket !== connection.socket) {
         throw MemoryClient.unsentConnectionError(
           "Memory websocket changed before send",
@@ -949,6 +987,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
     this.#routedFrameSlots = ROUTED_FRAME_SLOTS;
     this.#routerStreaming = false;
     this.#routedCompression = false;
+    this.#routedRequestBounds = ROUTED_REQUEST_BOUNDS;
     this.#clearUploadCredits(error);
     this.#rejectCompressionRequests(error);
     return socket;
@@ -1005,6 +1044,7 @@ export class WebSocketTransport implements MemoryClient.Transport {
     this.#routedFrameSlots = ROUTED_FRAME_SLOTS;
     this.#routerStreaming = false;
     this.#routedCompression = false;
+    this.#routedRequestBounds = ROUTED_REQUEST_BOUNDS;
     // A detach ends the wait, so the dial is still this transport's when
     // either callback runs.
     const silence = new SocketSilence(() => {
