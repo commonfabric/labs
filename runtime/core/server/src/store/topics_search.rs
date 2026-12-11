@@ -230,16 +230,13 @@ impl TopicSearch {
     }
 }
 
-fn projection(document: Document<'_>, body: bool) -> Value {
-    let mut value = json!({
+fn projection(document: Document<'_>) -> Value {
+    json!({
         "key": document.key,
         "number": document.position,
         "title": document.title,
-    });
-    if body {
-        value["body"] = json!(document.body);
-    }
-    value
+        "body": document.body,
+    })
 }
 
 pub(super) fn is_archived(connection: &Connection, key: &str) -> Result<bool> {
@@ -263,7 +260,7 @@ pub(super) fn detail(
     ).optional()?;
     let row: Value =
         serde_json::from_str(&source.ok_or_else(|| Failure::new(404, "Unknown topic"))?)?;
-    let mut topic = projection(document(key, &row)?, true);
+    let mut topic = projection(document(key, &row)?);
     let archived: Option<String> = connection
         .prepare_cached("SELECT detail FROM public_topic_archive WHERE row_key=?1")?
         .query_row([key], |r| r.get(0))
@@ -320,45 +317,25 @@ fn archive_summaries(connection: &Connection, topics: &mut [Value], key: &str) -
     Ok(())
 }
 
-/// Supply off-window reference titles without expanding the board's own window.
-pub(super) fn reference_titles(connection: &Connection, view: &mut Value) -> Result<()> {
+pub(super) fn board_archive(connection: &Connection, view: &mut Value) -> Result<()> {
     if let Some(topics) = view["topics"].as_array_mut() {
         archive_summaries(connection, topics, "$key")?;
     }
-    let displayed = view["topics"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|topic| topic["$key"].as_str())
-        .collect::<BTreeSet<_>>();
-    let related = view["references"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|link| {
-            link["sourceId"]
-                .as_str()
-                .is_some_and(|id| displayed.contains(id))
-        })
-        .filter_map(|link| link["targetId"].as_str())
-        .filter(|key| !displayed.contains(key))
-        .collect::<BTreeSet<_>>();
-    if related.is_empty() {
-        return Ok(());
-    }
-    let mut select = connection.prepare_cached(
-        "SELECT body FROM rows WHERE workload='topics' AND scope='' AND relation='topics' AND row_key=?1",
-    )?;
-    let mut summaries = Vec::with_capacity(related.len());
-    for key in related {
-        let source: Option<String> = select.query_row([key], |row| row.get(0)).optional()?;
-        if let Some(source) = source {
-            let row: Value = serde_json::from_str(&source)?;
-            summaries.push(projection(document(key, &row)?, false));
-        }
-    }
-    if !summaries.is_empty() {
-        view["referencedTopics"] = json!(summaries);
+    Ok(())
+}
+
+// Archived plans predate authored lookups. Bind their reviewed declaration at
+// load time; their views use the same verified lookup as the source successor.
+pub(super) fn bind_retained_reference_lookup(program: &mut Program) -> Result<()> {
+    if program.reference_lookup.is_none() && supported(program) {
+        let declaration = json!({
+            "window":"topics", "links":"references", "sourceKey":"sourceId",
+            "targetKey":"targetId", "output":"referencedTopics", "fields":["number","title"],
+        });
+        program.reference_lookup = Some(super::reference_lookup::Lookup::verify(
+            &declaration,
+            program,
+        )?);
     }
     Ok(())
 }

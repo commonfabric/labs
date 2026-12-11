@@ -311,3 +311,19 @@ room against the current session on each read. A copied link keeps the same
 address when a room is renamed. A visitor needs membership to read a shared room
 and the owner's local identity to read a personal room. The directory name
 `spaces` retains its existing `/spaces/spaces/` entry point.
+
+The template renderer can sum up to eight numeric fields in an authorized
+projected collection with `sumRows`. It accepts safe integers and returns an
+empty value for malformed input or overflow. `civilDate` formats an ISO civil
+date or an integral Unix day with an explicit UTC presentation. `calendarField`
+reads the date or timezone already published by the host for the authorized
+view. A browser's timezone does not shift the displayed day.
+
+### Reviewed pattern styles
+
+A packaged entry can name its reviewed stylesheet at
+`row-patterns/playable/<workload>.css` in the source catalog. The build adds the
+file to the existing `/style.css` payload under a CSS scope. An authorized
+template descriptor selects the matching scope on mount. Navigation clears it
+before presenting a different workload. Locally installed artifacts have no
+stylesheet registration capability. This path is for static release assets.

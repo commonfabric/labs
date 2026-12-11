@@ -38,7 +38,7 @@ enum Entry {
 }
 
 pub(crate) enum HostInput {
-    Undo(crate::store::checklist_undo::Request),
+    Undo(crate::store::boolean_undo::Request),
     ConfirmTool(String),
 }
 
@@ -205,12 +205,13 @@ impl Sequencer {
     pub(crate) async fn undo(
         &self,
         token: Option<String>,
-        request: crate::store::checklist_undo::Request,
+        workload: String,
+        request: crate::store::boolean_undo::Request,
     ) -> Result<Turn> {
         let event = Event {
             id: request.id,
-            workload: "checklist".into(),
-            action: "check".into(),
+            workload,
+            action: String::new(),
             args: serde_json::json!({}),
             instance: None,
         };

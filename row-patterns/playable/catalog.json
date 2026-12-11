@@ -1,6 +1,11 @@
 [
   {
     "id": "lunch_poll",
+    "stylesheet": "row-patterns/playable/lunch_poll.css",
+    "displayFloor": {
+      "lineage": "compiled-row-local/lunch_poll",
+      "revision": 16
+    },
     "civilCalendar": true,
     "title": "Lunch Poll",
     "source": "row-patterns/playable/lunch_poll.tsx",
@@ -103,6 +108,7 @@
   },
   {
     "id": "home",
+    "stylesheet": "row-patterns/playable/home.css",
     "title": "Home",
     "source": "row-patterns/playable/home.tsx",
     "displayFloor": {

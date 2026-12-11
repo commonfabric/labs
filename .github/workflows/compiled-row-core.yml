@@ -137,7 +137,6 @@ jobs:
           python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_remove.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_period.py target/debug/commonfabric-row-server
-          python3 -B server/tests/civil_calendar.py target/debug/commonfabric-row-server
           python3 -B server/tests/trusted_day.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_demand.py target/debug/commonfabric-row-server
@@ -146,6 +145,7 @@ jobs:
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/checklist_lifecycle.py target/debug/commonfabric-row-server
           python3 -B server/tests/checklist_batch_undo.py target/debug/commonfabric-row-server
+          python3 -B server/tests/boolean_undo.py target/debug/commonfabric-row-server
           python3 -B server/tests/labeled_vote.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
@@ -193,8 +193,10 @@ jobs:
           python3 -B server/tests/lunch_visits.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_card.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_history.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/civil_calendar.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_title.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/public_reference_lookup.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server

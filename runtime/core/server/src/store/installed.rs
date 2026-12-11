@@ -79,6 +79,7 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
         let mut program = artifact.verified_program(owner.is_some(), false)?;
         super::embedding::restore_identity(&mut program, &digest)?;
         super::embedding::pin(&tx, &name, &program)?;
+        super::boolean_undo::adopt_legacy(&tx, &name, &mut program)?;
         if owner.is_some() != program.observation.is_some() {
             return Err(Failure::new(
                 409,
@@ -309,6 +310,7 @@ impl Store {
         }
         self.link_child(&mut artifact)?;
         let mut program = artifact.verified_program(observation_owner.is_some(), false)?;
+        super::boolean_undo::adopt_legacy(&self.db, name, &mut program)?;
         let encoded = serde_json::to_string(&artifact)?;
         let tx = self
             .db

@@ -76,11 +76,31 @@ fn main() {
     let mut catalog: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(catalog_path).expect("Read demo catalog"))
             .expect("Parse demo catalog");
+    let shell_style = repository.join("runtime/row-client/style.css");
+    println!("cargo:rerun-if-changed={}", shell_style.display());
+    let mut stylesheet = fs::read_to_string(shell_style).expect("Read the shell stylesheet");
     for entry in &mut catalog {
         let workload = entry["id"]
             .as_str()
             .expect("Read demo pattern ID")
             .to_owned();
+        if let Some(path) = entry["stylesheet"].as_str() {
+            assert!(
+                !workload.is_empty()
+                    && workload.bytes().all(|byte| byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'_')),
+                "Invalid catalog style scope"
+            );
+            assert_eq!(path, format!("row-patterns/playable/{workload}.css"));
+            let path = repository.join(path);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let rules = fs::read_to_string(path).expect("Read reviewed catalog CSS");
+            stylesheet.push_str(&format!(
+                "\n@scope (body[data-presentation-style=\"{workload}\"]) {{\n{rules}}}\n"
+            ));
+            entry["presentationStyle"] = workload.clone().into();
+        }
         let title = entry["title"].as_str().expect("Read demo title");
         let source = entry["source"]
             .as_str()
@@ -174,6 +194,7 @@ fn main() {
         }
         entry["artifact"] = artifact;
     }
+    fs::write(out_dir.join("style.css"), stylesheet).expect("Write the release stylesheet");
     fs::write(
         out_dir.join("demo-catalog.json"),
         serde_json::to_vec(&catalog).expect("Encode demo catalog"),

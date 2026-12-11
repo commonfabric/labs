@@ -119,6 +119,11 @@ def check(binary, browser=False):
                     "node", ROOT / "runtime/row-client/test/release-bundle.cjs",
                     f"http://127.0.0.1:{port}", kernel,
                 ], cwd=start, check=True)
+                subprocess.run(
+                    ["node", ROOT / "runtime/row-client/test/presentation-style.cjs",
+                     f"http://127.0.0.1:{port}"],
+                    cwd=start, check=True,
+                )
                 subprocess.run(["node", ROOT / "runtime/row-client/test/first-screen-probe.cjs"],
                                cwd=start, env={**os.environ, "ROW_SMOKE_PORT": str(port), "ROW_REQUIRE_GZIP": "1"},
                                check=True)

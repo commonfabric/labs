@@ -114,6 +114,11 @@ async function open(browser, cookie, timezoneId) {
               .height,
         };
       });
+    const pollMeta = host.locator(".poll-meta");
+    const confirmedDay = await pollMeta.locator("[data-poll-period]")
+      .innerText();
+    assert.match(confirmedDay, /Asia\/Tokyo$/);
+    assert.match(await pollMeta.innerText(), /0 votes today$/);
     const neutral = host.getByRole("heading", { name: "No votes yet" });
     const winner = host.getByRole("region", { name: "Top choice" });
     await neutral.waitFor();
@@ -160,6 +165,15 @@ async function open(browser, cookie, timezoneId) {
           ) > 0,
         );
         await heading.waitFor();
+        assert.equal(
+          await pollMeta.locator("[data-poll-period]").innerText(),
+          confirmedDay,
+        );
+        assert.equal(await field.getAttribute("max"), today);
+        assert.match(
+          await pollMeta.innerText(),
+          action === "cast" ? /1 vote today$/ : /0 votes today$/,
+        );
         assert.deepEqual(await geometry(), before);
         await host.getByRole("region", { name: "Lunch stats" }).getByText(
           "Pizza",

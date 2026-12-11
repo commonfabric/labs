@@ -109,6 +109,8 @@ pub(crate) struct Artifact {
     pub(super) embedding: Option<super::embedding::Declaration>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) civil_calendar: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) boolean_undo: Option<Box<super::boolean_undo::Declaration>>,
 }
 
 struct Change {
@@ -940,6 +942,10 @@ impl Artifact {
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
             program.dialogs = super::dialog::bindings(display, &program.plan);
+            if let Some(lookup) = display.get("publicReferenceLookup") {
+                program.reference_lookup =
+                    Some(super::reference_lookup::Lookup::verify(lookup, &program)?);
+            }
             if super::child_viewers::enabled(&program)
                 && (program.private_space
                     || program.predict
@@ -947,6 +953,9 @@ impl Artifact {
             {
                 return Err(refused("Viewer-owned children require a shared local view"));
             }
+        }
+        if trusted == Some("topics") {
+            super::topics_search::bind_retained_reference_lookup(&mut program)?;
         }
         let lock = check_lock(&self.field_lock, &program)?;
         check_child_sites(&lock, &program)?;
@@ -968,6 +977,10 @@ impl Artifact {
             program.plan["embedding"] = serde_json::to_value(binding)?;
             program.digest = super::hash(program.plan.to_string().as_bytes());
             program.embedding = Some(binding.clone());
+        }
+        if let Some(binding) = &self.boolean_undo {
+            binding.verify(&program)?;
+            program.boolean_undo = Some(binding.clone());
         }
         Ok(program)
     }
@@ -994,6 +1007,15 @@ impl Artifact {
         {
             candidate.bind_civil_calendar()?;
         }
+        if installed.legacy_undo {
+            if candidate.digest == super::lifecycle::PLAN && candidate.boolean_undo.is_none() {
+                candidate.boolean_undo = installed.boolean_undo.clone();
+            }
+            candidate.legacy_undo = true;
+        }
+        if installed.boolean_undo != candidate.boolean_undo {
+            return Err(refused("The upgrade changes the declared boolean inverse"));
+        }
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
                 installed
@@ -1004,7 +1026,13 @@ impl Artifact {
         {
             return Err(refused("The upgrade changes a child owner binding"));
         }
+        if installed.reference_lookup.is_some() {
+            super::topics_search::bind_retained_reference_lookup(&mut candidate)?;
+        }
         candidate.minimum_display_revision = installed.minimum_display_revision;
+        candidate
+            .presentation_style
+            .clone_from(&installed.presentation_style);
         Ok(candidate)
     }
 }
@@ -1322,6 +1350,7 @@ fn serialized(program: &Program) -> Result<String> {
         "source": program.source.as_deref(),
         "display": program.display.as_ref(),
         "civilCalendar": program.civil_calendar,
+        "booleanUndo": program.boolean_undo,
     }).to_string())
 }
 

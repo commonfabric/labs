@@ -12,7 +12,7 @@ import tempfile
 from unittest.mock import patch
 from uuid import uuid4
 
-from http_acceptance import Actor, running_server
+from http_acceptance import Actor, call, running_server
 from lunch_card import ROOT, WORKLOAD, backup, durable
 
 V7 = "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
@@ -60,6 +60,13 @@ def check(server_or_before, after, browser):
             copyfile(str(original) + ".restore.sqlite", str(copied) + ".restore.sqlite")
 
         with candidate_env:
+            # Current releases can still open the predecessor data and replay
+            # immutable receipts while requiring a verified screen upgrade.
+            with running_server(candidate, copied, port):
+                blocked, _ = call(port, "/api/descriptor?workload=lunch_poll", owner.cookie, status=409)
+                assert "newer presentation" in blocked["error"]["message"]
+                assert owner.event(WORKLOAD, "logVisit", {"optionId": "pizza"},
+                                   event_id=original_event) == old_receipt
             report = json.loads(subprocess.check_output(
                 [candidate, "--upgrade-workload", copied, WORKLOAD], text=True,
             ))

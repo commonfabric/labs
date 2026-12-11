@@ -186,7 +186,14 @@ impl Inputs {
                 (*file).into(),
                 (
                     *mime,
-                    self.read_file(file, || Self::client().join(file))?.into(),
+                    self.read_file(file, || {
+                        if *file == "style.css" {
+                            PathBuf::from(env!("OUT_DIR")).join(file)
+                        } else {
+                            Self::client().join(file)
+                        }
+                    })?
+                    .into(),
                 ),
             );
         }

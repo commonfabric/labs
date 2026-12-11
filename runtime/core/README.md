@@ -143,6 +143,23 @@ can only change the tab parameter on the current workload and workspace address.
 Normal links retain their own destinations. The server continues to authorize
 every projected row and room request.
 
+## Labels for references outside a public window
+
+An authored `publicReferenceLookup` names a bounded public row window, a public
+projected link collection, its source and destination key fields, and the
+supplemental output and label fields. Both projections must use direct row
+reads. The source key must appear in the actor's current window. Already visible
+destinations are omitted. The lookup uses one scoped primary-key seek per
+distinct off-window target and returns only the requested scalar fields from the
+window's field set. It never reads from a private relation or changes the set of
+links published by the view.
+
+Topics uses this lookup for explicit reference labels. Archived metadata and the
+activity ordering still come from the archive-aware board reader. Older Topics
+artifacts use a reviewed declaration at load time. The same generic lookup
+handles the result. This slice still scans the projected link collection and
+does not introduce a general indexed join or text search.
+
 ## Restoring an installed relation's typed layout
 
 Stop the compiled server and back up the database before converting a populated

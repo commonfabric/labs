@@ -39,6 +39,7 @@ const ATTRS: &[&str] = &[
     "disabled",
     "required",
     "maxlength",
+    "max",
     "role",
     "target",
     "rel",
@@ -663,6 +664,33 @@ impl<'a> Validator<'a> {
                     "not" => 1,
                     "and" | "eq" | "add" | "coalesce" | "get" => 2,
                     "if" => 3,
+                    "sumRows" if !row && !matching && only(object, &["op", "array", "fields"]) => {
+                        let fields = value["fields"].as_array().ok_or_else(invalid)?;
+                        let mut distinct = std::collections::BTreeSet::new();
+                        if slot(&value["array"]).is_none()
+                            || !(1..=8).contains(&fields.len())
+                            || fields.iter().any(|field| {
+                                !field
+                                    .as_str()
+                                    .is_some_and(|name| safe_name(name) && distinct.insert(name))
+                            })
+                        {
+                            return Err(invalid());
+                        }
+                        return self.value(&value["array"], depth + 1, row, false);
+                    }
+                    "calendarField"
+                        if only(object, &["op", "field"])
+                            && matches!(value["field"].as_str(), Some("date" | "timezone")) =>
+                    {
+                        return Ok(());
+                    }
+                    "civilDate"
+                        if only(object, &["op", "value", "style"])
+                            && matches!(value["style"].as_str(), Some("full" | "medium")) =>
+                    {
+                        return self.value(&value["value"], depth + 1, row, matching);
+                    }
                     "some" if !matching && only(object, &["op", "array", "test"]) => {
                         let array = &value["array"];
                         if slot(array).is_none() && array["root"].as_str().is_none() {
@@ -928,6 +956,8 @@ impl<'a> Validator<'a> {
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
             });
             if name == "data-browser-activation"
+                || name == "max"
+                    && (tag != "input" || attrs.get("type").and_then(Value::as_str) != Some("date"))
                 || !(ATTRS.contains(&name.as_str())
                     || custom
                     || tag == "cf-checkbox" && name == "checked")
@@ -1155,6 +1185,35 @@ pub(crate) fn check_display(
 mod tests {
     use super::check_display;
     use serde_json::json;
+
+    #[test]
+    fn calendar_and_row_total_only_accept_their_declared_bindings() {
+        let plan = json!({"view":{"totals":{"$":"rows","table":"t"}}});
+        let check = |child| {
+            check_display(
+                &json!({"template":[{"tag":"p","attrs":{},"children":[child]}]}),
+                &plan,
+                None,
+            )
+            .is_ok()
+        };
+        assert!(check(
+            json!({"op":"civilDate","value":{"op":"calendarField","field":"date"},"style":"medium"})
+        ));
+        assert!(check(
+            json!({"op":"sumRows","array":{"slot":"totals"},"fields":["amount"]})
+        ));
+        assert!(!check(json!({"op":"calendarField","field":"principal"})));
+        assert!(!check(
+            json!({"op":"civilDate","value":0,"style":"relative"})
+        ));
+        assert!(!check(
+            json!({"op":"sumRows","array":{"slot":"totals"},"fields":["amount","amount"]})
+        ));
+        assert!(!check(
+            json!({"op":"sumRows","array":{"slot":"hidden"},"fields":["amount"]})
+        ));
+    }
 
     #[test]
     fn native_date_field_is_bound_to_an_integer_argument() {

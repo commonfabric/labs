@@ -71,6 +71,34 @@ const isBinding = (value) =>
 const own = (scope, key) =>
   scope && Object.hasOwn(scope, key) ? scope[key] : undefined;
 
+const civilFormats = new Map();
+
+function formatCivilDate(value, style) {
+  if (typeof value === "string" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    return "";
+  }
+  if (typeof value !== "string" && !Number.isSafeInteger(value)) return "";
+  const date = typeof value === "string"
+    ? new Date(value + "T00:00:00Z")
+    : new Date(value * 86_400_000);
+  if (
+    !Number.isFinite(date.valueOf()) ||
+    typeof value === "string" && date.toISOString().slice(0, 10) !== value
+  ) {
+    return "";
+  }
+  if (!civilFormats.has(style)) {
+    civilFormats.set(
+      style,
+      new Intl.DateTimeFormat("en-US", {
+        dateStyle: style,
+        timeZone: "UTC",
+      }),
+    );
+  }
+  return civilFormats.get(style).format(date);
+}
+
 function read(value, scope, candidate) {
   if (!isBinding(value)) return value;
   if (Object.hasOwn(value, "recordField")) {
@@ -98,6 +126,28 @@ function read(value, scope, candidate) {
       return own(readArg(0), readArg(1)) ?? null;
     case "coalesce":
       return readArg(0) ?? readArg(1);
+    case "sumRows": {
+      const rows = read(value.array, scope, candidate);
+      if (!Array.isArray(rows)) return null;
+      let sum = 0;
+      for (const row of rows) {
+        for (const field of value.fields) {
+          const item = own(row, field);
+          if (
+            !Number.isSafeInteger(item) || !Number.isSafeInteger(sum + item)
+          ) return null;
+          sum += item;
+        }
+      }
+      return sum;
+    }
+    case "calendarField": {
+      const period = own(scope?.[rowContext]?.root ?? scope, "period");
+      const field = own(period, value.field);
+      return typeof field === "string" ? field : "";
+    }
+    case "civilDate":
+      return formatCivilDate(read(value.value, scope, candidate), value.style);
     case "some": {
       const rows = read(value.array, scope, candidate);
       return Array.isArray(rows) &&
@@ -157,7 +207,7 @@ function compileElement(template) {
   const { children, tag, attrs = {}, action, field } = template;
   for (const name of Object.keys(attrs)) {
     if (
-      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role|target|rel)$/
+      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|max|role|target|rel)$/
         .test(name) && !(tag === "cf-checkbox" && name === "checked")
     ) {
       throw new Error(`Unsupported template attribute ${name}`);

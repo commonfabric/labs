@@ -60,7 +60,7 @@ def check(binary):
                 ]
                 ingresses = [
                     int.from_bytes(ingress)
-                    for ingress, in db.execute("SELECT ingress FROM crr_checklist_event_changes WHERE direct_check=1")
+                    for ingress, in db.execute("SELECT ingress FROM crr_boolean_event_changes WHERE direct=1")
                 ]
                 assert len(ingresses) == count
                 multi = {event for batch in batches if len(batch) > 1 for event in batch}

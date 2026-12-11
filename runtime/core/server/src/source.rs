@@ -70,10 +70,14 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
             verbs.push(json!({"name":name,"args":args}));
         }
     }
-    Ok(json!({
+    let mut descriptor = json!({
         "id":id,"title":title(id,program),"digest":program.digest,
         "verbs":verbs,"template":program.display["template"]
-    }))
+    });
+    if let Some(style) = &program.presentation_style {
+        descriptor["presentationStyle"] = json!(style);
+    }
+    Ok(descriptor)
 }
 
 pub(crate) fn navigation(

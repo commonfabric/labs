@@ -1,0 +1,81 @@
+{
+  "format": 1,
+  "lineage": "equipment-inventory",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "8e8579145f416b7caabebe3c60655011d9bbca596e70e1707b002f4f89853a0d",
+      "name": "equipment",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "3474655f7e5a0ad3c4699f17f679e44d9dfd79d9a9c80425f7b2e3d0a4ae9a91",
+          "name": "available",
+          "storage": "available",
+          "type": "boolean"
+        },
+        {
+          "id": "36133d52b80127215fedd78e03c9a0e969917f038c8c32fe54102a5cd675bc45",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "9e86d3875f7b16af12d4112e6ee02837c13c3c711e212b21c0a47045fd5ae306",
+      "path": [
+        "output",
+        "inventory"
+      ]
+    },
+    {
+      "id": "cd3d83220cbe4fd0f61796dc3e4f85c648110c72194cf77e6b35425cc23943f1",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "2fe59b91ab91d44c0795ea4f17833d9845baf13cd4ce1a72763a567c1d8fdd69",
+      "path": [
+        "verb",
+        "rename"
+      ]
+    },
+    {
+      "id": "e3c18ee70e23fae0da59e2b236fa773ae00b9665f006dccfee71bdaf78f7ffa7",
+      "path": [
+        "verb",
+        "reserve"
+      ]
+    },
+    {
+      "id": "27e5d725650124cab890a06ed6aa8a5cfb4ac1632d48f62441dbcb0af3a22aad",
+      "path": [
+        "write",
+        "add",
+        "equipment"
+      ]
+    },
+    {
+      "id": "dee3d4c806346a6278f605ced058a7659929c407105631e6f93603084e9ddd1a",
+      "path": [
+        "write",
+        "rename",
+        "equipment"
+      ]
+    },
+    {
+      "id": "87067e6b466749c282959ff287b0f5d37b16587bcfa15f0768e069c600f2a2a8",
+      "path": [
+        "write",
+        "reserve",
+        "equipment"
+      ]
+    }
+  ]
+}

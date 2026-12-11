@@ -532,7 +532,10 @@ function predict(name, room, id, action, args, state) {
       selected.pending.prediction !== current?.identity ||
       !matchesPredictionDescriptor(name, data.digest)
     ) return;
-    selected.pending.view = data.view;
+    selected.pending.view = Object.hasOwn(selected.view, "period") &&
+        !Object.hasOwn(data.view, "period")
+      ? { ...data.view, period: selected.view.period }
+      : data.view;
     selected.wasmEvaluations = (selected.wasmEvaluations ?? 0) + 1;
     render();
   };
@@ -1059,70 +1062,7 @@ function linkCanonicalDestinations() {
   }
 }
 
-const pollDateLabel = new Intl.DateTimeFormat("en-US", {
-  dateStyle: "full",
-  timeZone: "UTC",
-});
-
-function showPollPeriod(period) {
-  const label = content.querySelector("[data-poll-period]");
-  if (!label || !period) return;
-  // The server supplies a calendar date. UTC here formats that date without
-  // shifting it into the browser's device timezone.
-  const date = new Date(period.date + "T00:00:00Z");
-  if (!Number.isFinite(date.valueOf())) return;
-  const dateField = content.querySelector("[data-poll-visit-date]");
-  if (dateField && dateField.max !== period.date) dateField.max = period.date;
-  const text = pollDateLabel.format(date) + " · " + period.timezone;
-  if (label.textContent !== text) label.textContent = text;
-  const days = content.querySelectorAll("[data-visit-day]");
-  if (days.length === 0) return;
-  const visitDate = new Intl.DateTimeFormat("en-US", {
-    dateStyle: "medium",
-    timeZone: "UTC",
-  });
-  for (const day of days) {
-    const calendarDay = Number(day.dataset.visitDay);
-    if (!Number.isSafeInteger(calendarDay) || calendarDay <= 0) continue;
-    const text = visitDate.format(calendarDay * 86_400_000);
-    if (day.textContent !== text) day.textContent = text;
-  }
-}
-
-function showPollVoteCount(view) {
-  const count = content.querySelector("[data-poll-vote-count]");
-  if (count && Array.isArray(view.ranking)) {
-    const total = view.ranking.reduce(
-      (sum, row) => sum + row.green + row.yellow + row.red,
-      0,
-    );
-    const text = " · " + total + (total === 1 ? " vote today" : " votes today");
-    if (Number.isSafeInteger(total) && count.textContent !== text) {
-      count.textContent = text;
-    }
-  }
-}
-
-// Retained ballot descriptors predate the authored text list.
-function archivedPollParticipants(nodes) {
-  return nodes.map((node) => {
-    if (node?.tag === "ol" && node.attrs?.["data-poll-participants"] === "") {
-      return {
-        ...node,
-        children: [{
-          rows: { slot: "participants" },
-          textKey: "name",
-          key: "$key",
-          item: { tag: "li", attrs: {}, children: [{ slot: "name" }] },
-        }],
-      };
-    }
-    return Array.isArray(node?.children)
-      ? { ...node, children: archivedPollParticipants(node.children) }
-      : node;
-  });
-}
-
+// Retained descriptors used empty elements for fields that are now bound.
 function render() {
   const state = record(workload, instance);
   if (!state.view) return;
@@ -1248,10 +1188,6 @@ function render() {
     );
     content.dataset.template = "built-in";
   } else mounted.update(legacyTemplates.models[workload](view, context));
-  if (workload === "lunch_poll") {
-    showPollPeriod(state.view.period);
-    showPollVoteCount(view);
-  }
   showShellTabs(content, new URL(location.href), addressSpace, followPath);
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
@@ -1377,6 +1313,7 @@ function changeRoute() {
     }
     return;
   }
+  delete document.body.dataset.presentationStyle;
   workload = next;
   showSharedChat(workload === "fabrichat");
   if (!workload) {
@@ -1478,12 +1415,14 @@ async function prepareRenderer(name, descriptor, current) {
         composeChatBody = adapters.composeChatBody;
       }
     }
+    if (display.presentationStyle === name) {
+      document.body.dataset.presentationStyle = name;
+    } else {
+      delete document.body.dataset.presentationStyle;
+    }
     installed = {
       descriptor: presentation
         ? { ...display, template: wrapper.children }
-        : name === "lunch_poll" && Array.isArray(display.template) &&
-            rendererKey.includes('"data-poll-participants"')
-        ? { ...display, template: archivedPollParticipants(display.template) }
         : display,
       mount: mountInstalled,
       key: rendererKey,

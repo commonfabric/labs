@@ -12,7 +12,13 @@ import {
   search,
 } from "./authoring-modules.ts";
 import { type Collections, deriveAppendCollections } from "./collections.ts";
-import { type InputDescriptor, Lowering, type Plan, Refusal } from "./lower.ts";
+import {
+  type InputDescriptor,
+  Lowering,
+  type Plan,
+  type PublicReferenceLookup,
+  Refusal,
+} from "./lower.ts";
 import {
   bindEffectSites,
   bindFieldLock,
@@ -57,6 +63,7 @@ export type CompileResult =
     sourceModules?: Record<string, string>;
     debugSites?: DebugSite[];
     template?: TemplateNode[];
+    publicReferenceLookup?: PublicReferenceLookup;
     childApplications: ReturnType<typeof bindChildSites>["applications"];
   }
   | { ok: false; diagnostics: Diagnostic[] };
@@ -272,6 +279,9 @@ function checkPattern(
         ? { sourceModules: compiler.sourceModules }
         : {}),
       ...(template ? { template } : {}),
+      ...(compiler.publicReferenceLookup
+        ? { publicReferenceLookup: compiler.publicReferenceLookup }
+        : {}),
       ...(debug
         ? {
           debugSites: Object.entries(raw.events).flatMap(([event, steps]) =>

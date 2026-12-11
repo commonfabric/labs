@@ -125,6 +125,7 @@ if __name__ == "__main__":
     parser.add_argument("--id", required=True)
     parser.add_argument("--title", required=True)
     parser.add_argument("--source-debug", action="store_true")
+    parser.add_argument("--boolean-undo", type=Path, help="verified boolean inverse declaration JSON")
     parser.add_argument("--expected-digest")
     parser.add_argument("--expected-lock-revision", type=int)
     parser.add_argument("--defaults", type=Path)
@@ -140,6 +141,10 @@ if __name__ == "__main__":
             parser.error("Provide all of --child-provider, --child-artifact, and --child-site")
         artifact = link_child(artifact, args.child_artifact.read_bytes(),
                               args.child_provider, args.child_site)
+    if args.boolean_undo:
+        payload = json.loads(artifact)
+        payload["booleanUndo"] = json.loads(args.boolean_undo.read_text())
+        artifact = json.dumps(payload)
     online = args.expected_digest is not None or args.expected_lock_revision is not None
     if online:
         if args.expected_digest is None or args.expected_lock_revision is None:

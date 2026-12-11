@@ -7,6 +7,8 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
+  calendarField,
+  civilDate,
   compareRowKeys,
   compareText,
   compositeKey,
@@ -20,6 +22,7 @@ import {
   rowKey,
   seedRows,
   submit,
+  sumRows,
   template,
   textRows,
 } from "@commonfabric/pattern-language/prototype";
@@ -515,13 +518,24 @@ export default pattern<Poll, Output>((
             {view.canManage && <span className="poll-host-badge">Host</span>}
           </div>
           <p className="poll-meta">
-            <span className="poll-period" data-poll-period=""></span>
+            <span className="poll-period" data-poll-period="">
+              {calendarField("date")
+                ? civilDate(calendarField("date"), "full") + " · " +
+                  calendarField("timezone")
+                : ""}
+            </span>
             <span>
               {view.participants.length}
               {" joined · "}
               {view.options.length}
               {" options"}
-              <span data-poll-vote-count=""></span>
+              <span>
+                {" · "}
+                {sumRows(view.ranking, ["green", "yellow", "red"])}
+                {sumRows(view.ranking, ["green", "yellow", "red"]) === 1
+                  ? " vote today"
+                  : " votes today"}
+              </span>
             </span>
           </p>
           <ol
@@ -649,7 +663,9 @@ export default pattern<Poll, Output>((
                 <li key={visit.$key}>
                   <div>
                     <h3>{visit.title}</h3>
-                    <p className="meta" data-visit-day={visit.day}></p>
+                    <p className="meta" data-visit-day={visit.day}>
+                      {civilDate(visit.day, "medium")}
+                    </p>
                     <p className="meta">
                       {visit.green}
                       {" liked · "}
@@ -749,7 +765,7 @@ export default pattern<Poll, Output>((
                           type="date"
                           name="day"
                           required
-                          data-poll-visit-date=""
+                          max={calendarField("date")}
                         />
                       </label>
                       <button type="submit" className="primary">

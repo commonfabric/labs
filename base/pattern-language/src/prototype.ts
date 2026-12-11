@@ -46,6 +46,16 @@ export type LocalRelation<
   deleteKey(key: LocalKey, when?: boolean): void;
 };
 
+/** Finds compact public labels for links from the current collection window. */
+export declare function publicReferenceLookup(
+  window: string,
+  links: string,
+  sourceKey: string,
+  targetKey: string,
+  output: string,
+  fields: readonly string[],
+): void;
+
 /** Declares deterministic initial records for a local synthetic workload. */
 export declare function seedRows<Seed extends object>(rows: Seed): Seed;
 
@@ -217,6 +227,21 @@ export declare function textRows<Field extends string>(
   rows: readonly Record<Field, string>[],
   field: Field,
 ): (Record<Field, string> & { $key: string })[];
+
+/** Adds selected safe-integer fields of already projected rows. */
+export declare function sumRows<Field extends string>(
+  rows: readonly Record<Field, number>[],
+  fields: readonly Field[],
+): number;
+
+/** Reads an already-authorized civil-calendar field supplied by the host. */
+export declare function calendarField(field: "date" | "timezone"): string;
+
+/** Formats a civil date received as ISO text or as an integer Unix day. */
+export declare function civilDate(
+  day: string | number,
+  style: "full" | "medium",
+): string;
 
 /** Binds a template form's named string fields to an exported verb. */
 export declare function submit<Event>(

@@ -12,6 +12,7 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  publicReferenceLookup,
   requestId,
   require,
   rowKey,
@@ -277,6 +278,15 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
       removedAt: time,
     });
   },
+);
+
+export const offWindowTopics = publicReferenceLookup(
+  "topics",
+  "references",
+  "sourceId",
+  "targetId",
+  "referencedTopics",
+  ["number", "title"],
 );
 
 export default pattern<Board, Output>((

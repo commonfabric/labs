@@ -16,7 +16,10 @@ type Value =
     op: "not" | "and" | "eq" | "if" | "add" | "get" | "coalesce";
     args: Value[];
   }
-  | { op: "some"; array: Value; test: Value };
+  | { op: "some"; array: Value; test: Value }
+  | { op: "sumRows"; array: Value; fields: string[] }
+  | { op: "calendarField"; field: "date" | "timezone" }
+  | { op: "civilDate"; value: Value; style: "full" | "medium" };
 
 export type TemplateNode =
   | Value
@@ -154,7 +157,7 @@ const allowedTags = new Set([
   "textarea",
 ]);
 const allowedAttribute =
-  /^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role|target|rel)$/;
+  /^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|max|role|target|rel)$/;
 
 type Refuse = (node: ts.Node, message: string) => never;
 
@@ -299,6 +302,64 @@ export function lowerTemplate(
       symbol(expression) === scope.index
     ) {
       return { index: true };
+    }
+    if (
+      ts.isCallExpression(expression) && ts.isIdentifier(expression.expression)
+    ) {
+      const args = expression.arguments;
+      const [first, second] = args;
+      if (intrinsic(expression.expression, "sumRows")) {
+        if (
+          scope.current !== model || scope.candidate || args.length !== 2 ||
+          !ts.isArrayLiteralExpression(second) || second.elements.length < 1 ||
+          second.elements.length > 8 ||
+          !second.elements.every(ts.isStringLiteral)
+        ) {
+          return refuse(
+            expression,
+            "Sum projected rows by one to eight literal fields",
+          );
+        }
+        const rows = scalar(first, scope);
+        if (!rows || typeof rows !== "object" || !("slot" in rows)) {
+          return refuse(first, "Bind a projected row collection");
+        }
+        const fields = second.elements.map((field) =>
+          (field as ts.StringLiteral).text
+        );
+        if (new Set(fields).size !== fields.length) {
+          return refuse(second, "Use each sum field once");
+        }
+        return { op: "sumRows", array: rows, fields };
+      }
+      if (intrinsic(expression.expression, "calendarField")) {
+        if (
+          args.length !== 1 || !ts.isStringLiteral(first) ||
+          (first.text !== "date" && first.text !== "timezone")
+        ) {
+          return refuse(
+            expression,
+            "Bind the authorized calendar date or timezone",
+          );
+        }
+        return { op: "calendarField", field: first.text };
+      }
+      if (intrinsic(expression.expression, "civilDate")) {
+        if (
+          args.length !== 2 || !ts.isStringLiteral(second) ||
+          (second.text !== "full" && second.text !== "medium")
+        ) {
+          return refuse(
+            expression,
+            "Format a civil date using full or medium style",
+          );
+        }
+        return {
+          op: "civilDate",
+          value: scalar(first, scope),
+          style: second.text,
+        };
+      }
     }
     if (
       ts.isPrefixUnaryExpression(expression) &&

@@ -19,7 +19,7 @@ mod event_source;
 mod fabrichat_reactions;
 mod image;
 pub(crate) use image::Candidate as ImageCandidate;
-pub(crate) mod checklist_undo;
+pub(crate) mod boolean_undo;
 pub(crate) mod civil_calendar;
 mod ingress;
 mod installed;
@@ -31,6 +31,7 @@ pub(crate) mod lunch_period;
 mod nearest;
 mod peer_generation;
 mod public_rules;
+mod reference_lookup;
 pub(crate) mod room_access;
 mod row_storage;
 mod scalar_observation;
@@ -95,6 +96,8 @@ pub(crate) struct Program {
     pub(crate) source_file: Option<String>,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
+    reference_lookup: Option<reference_lookup::Lookup>,
+    pub(crate) presentation_style: Option<String>,
     pub(crate) minimum_display_revision: Option<std::num::NonZeroU64>,
     pub(crate) dialogs: BTreeMap<String, dialog::Binding>,
     child_bindings: BTreeMap<String, crate::template::ChildBinding>,
@@ -108,6 +111,8 @@ pub(crate) struct Program {
     observation: Option<Arc<scalar_observation::Observation>>,
     embedding: Option<embedding::Declaration>,
     civil_calendar: bool,
+    boolean_undo: Option<Box<boolean_undo::Declaration>>,
+    legacy_undo: bool,
 }
 
 impl Program {
@@ -184,9 +189,13 @@ impl Program {
             observation: None,
             embedding: None,
             civil_calendar: false,
+            boolean_undo: None,
+            legacy_undo: false,
             source_file: None,
             source: None,
             display: Arc::default(),
+            reference_lookup: None,
+            presentation_style: None,
             minimum_display_revision: None,
             dialogs: BTreeMap::new(),
             child_bindings: BTreeMap::new(),
@@ -262,7 +271,8 @@ impl Store {
         installed::check_catalog(&db, &programs)?;
         installed::restore(&db, &mut programs)?;
         upgrade::restore_programs(&db, &mut programs)?;
-        if let Some(program) = programs.get("topics") {
+        if let Some(program) = programs.get_mut("topics") {
+            topics_search::bind_retained_reference_lookup(program)?;
             topics_search::install(&mut db, program)?;
         }
 
@@ -599,7 +609,7 @@ impl Store {
                FOREIGN KEY(workload,scope) REFERENCES spaces(workload,scope)
              );",
         )?;
-        checklist_undo::install(&db)?;
+        boolean_undo::install(&db)?;
         scalar_observation::install_schema(&db)?;
         crate::effects::tools::install(&db)?;
         embedding::install(&db)?;
@@ -1144,7 +1154,10 @@ fn read_view(
             view["topics"] = json!(topics);
             view["topicPaging"] = paging;
         }
-        topics_search::reference_titles(tx, &mut view)?;
+        topics_search::board_archive(tx, &mut view)?;
+    }
+    if let Some(lookup) = &program.reference_lookup {
+        lookup.project(tx, name, scope, &mut view)?;
     }
     let revision = child_viewers::revision(tx, program, name, scope, actor, revision)?;
     let revision = actor_positions::revision(tx, program, name, scope, &actor.id, revision)?;
@@ -1440,6 +1453,19 @@ fn apply_event(
         Some(HostInput::Undo(request)) => Some(request),
         _ => None,
     };
+    let undo_target = boolean_undo::Target {
+        workload: name,
+        scope,
+        program,
+    };
+    let action = if undo.is_some() {
+        program
+            .boolean_undo
+            .as_ref()
+            .map_or("", |binding| binding.verb.as_str())
+    } else {
+        event.action.as_str()
+    };
     let tool = match input {
         Some(HostInput::ConfirmTool(id)) => Some(id.as_str()),
         _ => None,
@@ -1468,11 +1494,11 @@ fn apply_event(
             || admission.fence.is_some()
             || admission.attachments.is_some()
             || !rules.is_empty()
-            || !checklist_undo::allowed(tx, program, name)?)
+            || !boolean_undo::allowed(tx, program, name)?)
     {
         return Err(Failure::new(
             403,
-            "Undo requires the local public Checklist fixture",
+            "Undo requires a declared local public boolean write",
         ));
     }
     let attachments = admission.attachments.as_ref();
@@ -1499,11 +1525,7 @@ fn apply_event(
     let receipt_sql = "SELECT request,status,response FROM receipts
                         WHERE workload=? AND scope=? AND actor=? AND action=? AND event_id=?";
     let prior: Option<(String, u16, String)> = if undo.is_some() {
-        tx.query_row(
-            "SELECT request,status,response FROM crr_checklist_undo_receipts WHERE actor=? AND event_id=?",
-            params![actor.id,event.id.to_string()],
-            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-        ).optional()?
+        undo_target.receipt(tx, &actor.id, &event.id.to_string())?
     } else if tool.is_some() {
         None
     } else {
@@ -1542,12 +1564,12 @@ fn apply_event(
         None
     };
     let undo_outcome = undo
-        .map(|request| checklist_undo::prepare(tx, &actor.id, request))
+        .map(|request| undo_target.prepare(tx, &actor.id, request))
         .transpose()?;
-    let restored = matches!(undo_outcome, Some(checklist_undo::Outcome::Restore(_)));
-    let skipped = matches!(undo_outcome, Some(checklist_undo::Outcome::Changed));
+    let restored = matches!(undo_outcome, Some(boolean_undo::Outcome::Restore(_)));
+    let skipped = matches!(undo_outcome, Some(boolean_undo::Outcome::Changed));
     let args = match (undo_outcome, tool_args) {
-        (Some(checklist_undo::Outcome::Restore(args)), _) | (_, Some(args)) => Cow::Owned(args),
+        (Some(boolean_undo::Outcome::Restore(args)), _) | (_, Some(args)) => Cow::Owned(args),
         _ => bind_child_args(tx, program, name, scope, actor, event)?,
     };
     let home_target = args.get("roomId").and_then(Value::as_str).filter(|_| {
@@ -1565,7 +1587,7 @@ fn apply_event(
     let ingress = writer.take();
     #[cfg(test)]
     crash_tests::point("assigned");
-    let allocation = allocation_id(tx, name, scope, &event.action, ingress)?;
+    let allocation = allocation_id(tx, name, scope, action, ingress)?;
     log.image.get_mut().at(name, scope, revision);
     let has_topic_activity =
         name == "topics" && scope.is_empty() && topics_activity::supported(program);
@@ -1577,7 +1599,7 @@ fn apply_event(
             .map(|key| topics_search::is_archived(tx, key))
             .transpose()?
             .unwrap_or(false);
-    let time = if program.compiled.event_uses_admission_time(&event.action)
+    let time = if program.compiled.event_uses_admission_time(action)
         || has_topic_activity && (event.action == "file" || topic_edit)
     {
         Some(writer.admission_time(
@@ -1618,7 +1640,7 @@ fn apply_event(
             },
             &actor.id,
             actor.role.wire(),
-            &event.action,
+            action,
             &args,
             commonfabric_core_engine::EventStamp {
                 allocation: &allocation,
@@ -1669,18 +1691,19 @@ fn apply_event(
         if program.embedding.is_some() {
             embedding::remove_deleted(tx, name, &output["patches"])?;
         }
-        if name == "checklist" && scope.is_empty() && program.digest == lifecycle::PLAN {
-            checklist_undo::record(
-                tx,
-                ingress,
-                &output["patches"],
-                input.is_none()
-                    && admission.incoming.is_none()
-                    && admission.fence.is_none()
-                    && rules.is_empty()
-                    && event.action == "check",
-            )?;
-        }
+        undo_target.record(
+            tx,
+            ingress,
+            &output["patches"],
+            input.is_none()
+                && admission.incoming.is_none()
+                && admission.fence.is_none()
+                && rules.is_empty()
+                && program
+                    .boolean_undo
+                    .as_ref()
+                    .is_some_and(|binding| binding.verb == action),
+        )?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if changed {
             kept_rows::apply(tx, program, name, scope, &output["patches"])?;
@@ -1766,8 +1789,8 @@ fn apply_event(
         )?;
     } else if undo.is_some() {
         tx.execute(
-            "INSERT INTO crr_checklist_undo_receipts(actor,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?)",
-            params![actor.id,event.id.to_string(),request,status,reply.to_string(),ingress.to_be_bytes()],
+            "INSERT INTO crr_boolean_undo_receipts(workload,scope,actor,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?,?,?)",
+            params![name,scope,actor.id,event.id.to_string(),request,status,reply.to_string(),ingress.to_be_bytes()],
         )?;
     } else {
         tx.execute(

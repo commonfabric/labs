@@ -64,6 +64,15 @@ export type Plan = {
   view: Record<string, Expr>;
 };
 
+export interface PublicReferenceLookup {
+  window: string;
+  links: string;
+  sourceKey: string;
+  targetKey: string;
+  output: string;
+  fields: string[];
+}
+
 export class Refusal extends Error {
   constructor(readonly node: ts.Node, code: string, message: string) {
     super(message);
@@ -131,6 +140,7 @@ export class Lowering {
     { args: Record<string, InputDescriptor> }
   > = Object.create(null);
   template?: TemplateNode[];
+  publicReferenceLookup?: PublicReferenceLookup;
   readonly sourceModules: Record<string, string> = Object.create(null);
   readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
@@ -292,6 +302,54 @@ export class Lowering {
         for (const declaration of statement.declarationList.declarations) {
           if (!declaration.initializer) {
             refuse(declaration, "Initialize the handler");
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicReferenceLookup",
+              prototype,
+              6,
+            )
+          ) {
+            if (this.publicReferenceLookup) {
+              refuse(declaration, "Declare one public reference lookup");
+            }
+            const values = declaration.initializer.arguments;
+            const names = values.slice(0, 5).map((value) =>
+              this.#referenceName(value)
+            );
+            const projection = values[5];
+            if (
+              !ts.isArrayLiteralExpression(projection) ||
+              !projection.elements.length ||
+              projection.elements.length > 8
+            ) {
+              refuse(
+                projection,
+                "Declare one to eight public reference fields",
+              );
+            }
+            const [window, links, sourceKey, targetKey, output] = names;
+            const fields = projection.elements.map((value) =>
+              this.#referenceName(value)
+            );
+            if (
+              new Set(fields).size !== fields.length || fields.includes("key")
+            ) {
+              refuse(
+                projection,
+                "Choose distinct fields apart from the reference key",
+              );
+            }
+            this.publicReferenceLookup = {
+              window,
+              links,
+              sourceKey,
+              targetKey,
+              output,
+              fields,
+            };
+            continue;
           }
           if (this.#isCall(declaration.initializer, "seedRows", prototype)) {
             if (seed) refuse(declaration, "Declare a single initial row set");
@@ -782,6 +840,19 @@ export class Lowering {
       if (mode) return mode;
     }
     return refuse(node, "Declare a supported literal storage access mode");
+  }
+
+  #referenceName(node: ts.Node): string {
+    if (
+      !ts.isStringLiteral(node) ||
+      !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(node.text)
+    ) {
+      return refuse(
+        node,
+        "Use a literal public reference field or output name",
+      );
+    }
+    return node.text;
   }
 
   #seed(node: ts.Expression): Plan["initial"] {

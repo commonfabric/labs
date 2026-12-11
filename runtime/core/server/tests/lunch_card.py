@@ -14,7 +14,7 @@ import tempfile
 from unittest.mock import patch
 from uuid import uuid4
 
-from http_acceptance import Actor, running_server
+from http_acceptance import Actor, call, running_server
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backup import backup
 from shutil import copyfile
@@ -122,7 +122,14 @@ def check(binary, browser):
             assert guest.view(WORKLOAD)["ownVotes"] == [yellow]
             assert durable(db) == old and durable(original) == old
             assert host.view(WORKLOAD)["recentVisits"][0]["title"] == "Salad"
-            if browser:
+            call(port, "/api/descriptor?workload=lunch_poll", host.cookie, status=409)
+        if browser:
+            # The current browser supports the authored presentation. Rehearse
+            # the stopped cutover before opening its controls on the copied data.
+            report = json.loads(subprocess.check_output([binary, "--upgrade-workload", db, WORKLOAD]))
+            assert report["rewrittenRows"] == 0 and durable(db) == old
+            with running_server(binary, db, port):
+                assert host.event(WORKLOAD, "cast", green, event_id=green_id) == cast_receipt
                 subprocess.run(
                     ["node", "runtime/row-client/test/lunch-card.cjs", f"http://127.0.0.1:{port}/"],
                     input=json.dumps({"host": host.cookie, "guest": guest.cookie}),

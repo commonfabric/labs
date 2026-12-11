@@ -184,7 +184,7 @@ def undo(binary):
             assert rows(author)["Restore this"]["done"] is False
             assert rows(author)["Keep their change"]["done"] is True
             with sqlite3.connect(store) as db:
-                pending = db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone()
+                pending = db.execute("SELECT count(*) FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope=''").fetchone()
                 assert pending == (3,)
                 history_plan = db.execute(
                     """EXPLAIN QUERY PLAN
@@ -193,18 +193,18 @@ def undo(binary):
                        WHERE batch.workload='checklist' AND batch.scope=''
                        ORDER BY batch.sequence DESC LIMIT 257"""
                 ).fetchall()
-                assert any("crr_checklist_batch_history" in row[-1] for row in history_plan), history_plan
+                assert any("crr_partition_batch_history" in row[-1] for row in history_plan), history_plan
                 db.execute("INSERT INTO session_observers(actor) VALUES(?)", (author.id,))
             assert "undo" not in reverse(author, first, event_id=undo_id, status=403)
             assert "undo" not in reverse(author, changed, event_id=skipped_id, status=403)
             assert "undo" not in reverse(author, changed, status=403)
             with sqlite3.connect(store) as db:
-                assert db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone() == pending
+                assert db.execute("SELECT count(*) FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope=''").fetchone() == pending
                 db.execute("DELETE FROM session_observers WHERE actor=?", (author.id,))
                 db.execute("INSERT INTO crr_label_position(space,policy,grant) VALUES ('checklist',1,0)")
             reverse(author, first, status=403)
             with sqlite3.connect(store) as db:
-                assert db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone() == pending
+                assert db.execute("SELECT count(*) FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope=''").fetchone() == pending
                 db.execute("DELETE FROM crr_label_position WHERE space='checklist'")
             expiry = str(uuid4())
             author.event("checklist", "check", first_args, event_id=expiry)

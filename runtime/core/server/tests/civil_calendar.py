@@ -11,13 +11,13 @@ import tempfile
 from uuid import uuid4
 
 from http_acceptance import Actor
-from installed_pattern import host, loader
+from installed_pattern import ROOT, host, loader
 
 WORKLOAD = "equipment-checkouts"
-SOURCE = Path(__file__).parent / "fixtures/equipment-checkouts.ts"
+SOURCE = Path(__file__).parent / "fixtures/equipment-checkouts.tsx"
 
 
-def check(binary):
+def check(binary, browser):
     with tempfile.TemporaryDirectory(prefix="row-civil-") as folder:
         database = Path(folder) / "calendar.sqlite"
         operator = Path(folder) / "op"
@@ -76,6 +76,13 @@ def check(binary):
             assert [row["day"] for row in ada.view(WORKLOAD)["mine"]] == [day, day + 2]
             assert ben.view(WORKLOAD)["mine"] == [{"day": day, "tool": "Camera"}]
             assert ada.view("lunch_poll")["period"] == poll
+            if browser:
+                period = ada.view(WORKLOAD)["period"]
+                subprocess.run(
+                    ["node", "runtime/row-client/test/civil-calendar.cjs",
+                     f"http://127.0.0.1:{port}", period["date"], period["timezone"]],
+                    cwd=ROOT, check=True, timeout=30,
+                )
 
     print("Installed calendar keeps disjoint timezones, monotone dates and actor-bound exact receipts")
 
@@ -83,4 +90,6 @@ def check(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path)
-    check(parser.parse_args().server.resolve())
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    check(args.server.resolve(), args.browser)

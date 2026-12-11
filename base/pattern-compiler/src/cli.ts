@@ -61,6 +61,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     verbInputs,
     template,
     debugSites,
+    publicReferenceLookup,
   } = checked(
     compilePattern(option, fieldLock, false, debug),
   );
@@ -86,7 +87,7 @@ if (source === "--array-kernel" && option && value === undefined) {
       collections,
       fieldLock,
       source: authoringSource,
-      ...(title || template || debugSection
+      ...(title || template || debugSection || publicReferenceLookup
         ? {
           display: {
             title,
@@ -94,6 +95,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             template,
             sourceModules,
             debug: debugSection,
+            publicReferenceLookup,
           },
         }
         : {}),

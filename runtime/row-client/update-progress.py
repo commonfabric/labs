@@ -127,7 +127,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
 P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. Catalogs select verified intermediate upgrades by digest. General transforms, undo and retention decisions remain open.
-P An operator can checkpoint, fork and compare a public Checklist. Its current writer can undo their own retained check even when several users wrote in the same batch. A later change to that row prevents undo. The history window is 257 Checklist batches. Labeled undo, merge and general branches remain open.
+P An operator can checkpoint, fork and compare a public Checklist. Checklist and Equipment Inventory can declare a conditional inverse for one public boolean column. The original writer can undo a retained update in a shared batch. An intervening change blocks undo. The history window is 257 batches per partition. Labeled undo, merge and general branches remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.
 P Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.

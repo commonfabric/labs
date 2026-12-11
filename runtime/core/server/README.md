@@ -243,6 +243,40 @@ This fixture rehearsal materializes a copy. Copy-on-write overlays, protected
 workloads, live grant propagation, effect simulation, merge, undo, and in-place
 recovery are deferred.
 
+## Undo a verified boolean write
+
+An operator can pass an inverse declaration through
+`install-pattern.py
+--boolean-undo DECLARATION.json`. The declaration names one
+authored verb, the relation and boolean field it changes, and the key and value
+arguments.
+
+```json
+{
+  "verb": "reserve",
+  "relation": "equipment",
+  "field": "available",
+  "keyArgument": "key",
+  "valueArgument": "open"
+}
+```
+
+The verifier accepts the local public shape that first requires the row to
+exist, then sets that boolean and copies every other column from the same row.
+The declaration follows the installed artifact and must stay equal through
+upgrades. A writer submits `POST /api/{workload}/undo` with an `id` and their
+own `originalEventId`. The host checks the current session, partition and
+policy, looks back at most 257 committed batches of that partition, then runs
+the same authored verb with the eligible prior value. The request gets an exact
+replay receipt. A subsequent change to the boolean, including a change away and
+back, yields a skipped outcome. Another column's edit is preserved. A reader or
+a protected, fenced, effectful or remote operation is outside this route.
+
+The previous Checklist route resolves through the same handler. Previously
+stored Checklist undo receipts and per-event evidence remain readable. This
+declaration does not grant label restoration, cross-space undo, or effect
+reversal.
+
 ## Clock-dependent views
 
 Authored views can read the host's UTC day. The host records that day for each
