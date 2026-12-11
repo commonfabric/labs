@@ -1,0 +1,55 @@
+name: Compiled row core
+
+on:
+  pull_request:
+    paths: &core-paths
+      - "runtime/core/**"
+      - "base/pattern-language/**"
+      - "base/pattern-compiler/**"
+      - "docs/specs/compiled-row-runtime/**"
+      - "docs/plans/compiled-row-runtime/**"
+      - ".github/workflows/compiled-row-core.yml"
+  push:
+    branches: [main]
+    paths: *core-paths
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the workspace toolchain
+        run: rustup show
+
+      - name: Check the catalog and results script
+        run: |
+          python3 -B check-test-catalog.py
+          python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check native and WebAssembly lints
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
+
+      - name: Run native and WebAssembly tests
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+      - name: Report WebAssembly wire size against the proposed budget
+        run: |
+          cargo build --locked --package commonfabric-core-floors --target wasm32-unknown-unknown --profile wasm-release --lib
+          ./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm
