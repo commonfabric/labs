@@ -3338,8 +3338,9 @@ export class RuntimeProcessor {
   /**
    * Joins the user to the space `request` names, a space they visit, as
    * `PiecesController.joinVisitedRoom()` says: Home lists a social space its
-   * catalog holds no entry for, and the user's chat manager is told of the
-   * room the space declares. Returns what came of it. A user with no Home
+   * catalog holds no entry for, the user is listed on the roster of one it
+   * holds an entry for where none of their profiles is, and the user's chat
+   * manager is told of the room the space declares. Returns what came of it. A user with no Home
    * gets nothing done and no decision: Home is never created for it, and an
    * existing Home is brought up as any other bring-up does.
    */

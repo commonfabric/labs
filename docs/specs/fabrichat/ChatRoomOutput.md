@@ -700,7 +700,10 @@ takes no `requestId`: a profile already listed is not added again, so a repeat
 changes nothing. Like them, and like `addMember`, it is in `[VIEWS]`. Any
 participant may add any profile, so an entry is a claim. A member's chat
 manager adds its user when it creates or accepts the room, and a host lists its
-user with [`joinAsViewer`](#joinasviewer).
+user with [`joinAsViewer`](#joinasviewer), or by sending their profile here, as
+the labs shell does when they open a room whose participants list none of
+their profiles
+([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 
 - **Admitted:** without a reviewed gesture.
 - **Effect:** adds the profile to the room's participants, unless it is listed

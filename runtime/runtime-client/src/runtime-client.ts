@@ -1048,7 +1048,9 @@ export class RuntimeClient extends EventEmitter<RuntimeClientEvents> {
   /**
    * Joins the user to `space`, a space they visit. Home lists a FabriChat
    * room or a Loom its catalog holds no entry for, as joining it by an
-   * invitation does, and the user's chat manager is told of the room `space`
+   * invitation does; where its catalog holds an entry for the space, the
+   * user's profile goes onto the space's roster if none of their profiles is
+   * there already; and the user's chat manager is told of the room `space`
    * declares: the writable standalone root or the writable container root's
    * explicit `chatRoom`. The manager makes the room one of the user's chats,
    * lists a forgotten one again, and records nothing for one their chats

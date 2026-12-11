@@ -81,6 +81,16 @@ instead of its profile, with the same presence check and re-send.
 - Home's shared-space catalog, invitation redemption and the pattern docs are
   untouched.
 
+## The labs shell
+
+The labs shell lists its user without `joinAsViewer`. On opening a social space
+Home lists, it reads the root's stored `participants` as links and, where none
+is one of the user's profiles, sends the profile Home's `#profile` puts first
+to `addParticipant`, so the profile it checks for is the one it sends, served
+or not. It loads no profile the roster names, and writes nothing for a user the
+roster lists
+([`private-inbox.md`](../features/private-inbox.md#joining-a-space-the-user-visits)).
+
 ## Held for later
 
 - A paragraph in the pattern docs telling hosts to send `joinAsViewer`. It
@@ -89,12 +99,6 @@ instead of its profile, with the same presence check and re-send.
   profile today, and a host's preferred profile does not reach a served
   handler.
 - One join for every social space, Looms and chat-only spaces alike.
-- The labs shell sending `joinAsViewer` when it opens a social space whose
-  `members` shows the viewer with no profile of theirs. A host can't make that
-  check by reading one document: `members` is derived for each reader, absent
-  until a runtime has derived it, and deriving it reads the profile document
-  of every roster entry, each in its owner's space. Under server execution the
-  host also can't tell which of several profiles a served `#profile` lists.
 
 ## Stages
 

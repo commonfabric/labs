@@ -1144,9 +1144,10 @@ export class XAppView extends BaseView {
    * and the view has settled. The worker joins the user only to a space they
    * can write to, and does nothing for a user with no Home, so every space
    * shown is asked about. Joining lists a FabriChat room or a Loom Home does
-   * not list yet, makes the room a space declares one of the user's chats,
-   * and lists a forgotten room again: in this shell, visiting a social space
-   * is joining it.
+   * not list yet, puts the user on the roster of one Home lists where none of
+   * their profiles is, makes the room a space declares one of the user's
+   * chats, and lists a forgotten room again: in this shell, visiting a social
+   * space is joining it.
    *
    * A request the worker answers is done, whatever it decided, a refusal
    * included. One that fails is forgotten, so that the next update showing
