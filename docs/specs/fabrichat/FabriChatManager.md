@@ -157,9 +157,12 @@ the outcome, a membership or a refusal, once per revision. A joined room joins
 the user to it, as a visit does: a user who saved a room has joined it. A
 space that declares no room, or that vetting refuses, is sent a `joinRoom`
 naming no room, which the manager refuses without reading anything, and which
-keeps the entry from being tried again until it changes; a visit to the room
-still joins it. An entry whose vetting fails otherwise is tried again at a
-later bring-up, and holds back no other entry. A membership adopted this way
+keeps the entry from being tried again until it changes, or until the manager
+discards the refusal
+([how long outcomes are kept](#how-long-outcomes-are-kept)), after which the
+next bring-up tries it once more; a visit to the room still joins it. An
+entry whose vetting fails otherwise is tried again at a later bring-up, and
+holds back no other entry. A membership adopted this way
 keeps the catalog entry's admission time as its `since`, so the room keeps its
 place in the list. The manager's handling of the join adds the user to the
 room's roster, and that event starts the room's piece on the host, as an event
@@ -228,6 +231,41 @@ before the user's profile resolves is recorded all the same, and the user
 isn't added.
 Offering a new room to a member adds that member's profile the same way (see
 [first contact](#first-contact)).
+
+### How long outcomes are kept
+
+Every outcome the manager records in `requests` is dated with the handler
+clock's reading, as `at`. Each time it records one, by any act, it sends an
+event of its own (`pruneOutcomes`) that discards each `done` or `refused`
+outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
+`manager.tsx`), and, of those left, all but the latest 200 with the new one
+among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
+outcomes dated alike, the greatest ids. The new one is never discarded. An
+outcome it finds undated is dated then, so it is kept for fifteen days from
+that event, unless the count discards it at once. A `pending` outcome is
+neither dated nor discarded. So `requests` holds at most a little over 200
+outcomes, and two records apart by more than fifteen days leave none of the
+earlier's outcomes behind. Discarding reads every outcome, and an outcome
+recorded from labeled data carries that label, so it runs apart from the act
+that sent it: a start that read every outcome would be held to each one's
+label, and refused its write into the new room's space.
+
+What reads a discarded outcome reads it as never recorded. A start sent again
+under its id starts afresh, as
+[`ChatManagerOutput`](ChatManagerOutput.md#facts) says. A room's add whose
+verdict is discarded shows no `delivery` again
+([`ChatRoomOutput`](ChatRoomOutput.md#facts)). A catalog entry whose adoption
+refusal is discarded is tried again at the next bring-up
+([adopting](#adopting-the-catalogs-rooms)), and its refusal recorded anew.
+
+Each start's outcome is also shown to the session that sent it, in that
+session's `startOutcomes`, which holds the latest sixteen
+(`START_OUTCOMES_KEPT`), each a copy of the outcome as recorded. The start
+sends it there in an event of its own (`listStartOutcome`), which runs as the
+session that sent the start, so that no start reads the outcomes listed
+before it, for the same reason. A start sent again under an id already
+decided changes nothing else, and is shown its outcome again, so a session
+that resends a start learns its outcome there while `requests` keeps it.
 
 ## Creating a room
 
