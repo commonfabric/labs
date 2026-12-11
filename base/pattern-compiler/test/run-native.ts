@@ -6,7 +6,7 @@ import { fromFileUrl } from "@std/path";
 import ts from "typescript";
 import { compilePattern } from "../src/compile.ts";
 import { parseFieldLock } from "../src/field-lock.ts";
-import type { PublicReferenceLookup } from "../src/lower.ts";
+import type { Lowering, PublicReferenceLookup } from "../src/lower.ts";
 
 const [executable, wasmPath] = Deno.args;
 assert(
@@ -128,6 +128,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     output: string;
     clock?: string;
   } | undefined;
+  let childWindow: Lowering["publicItemChildWindow"];
+  let editedWindow: Lowering["publicItemEditedWindow"];
   let itemArchive: {
     output: string;
     fields: string[];
@@ -231,6 +233,34 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         output,
         ...(clock === undefined ? {} : { clock }),
       };
+    },
+    publicItemChildWindow: (
+      relation: string,
+      parent: string,
+      order: string,
+      retiredAt: string,
+      output: string,
+      collection: string,
+      fields: string[],
+      limit: number,
+    ) => {
+      assert(childWindow === undefined);
+      childWindow = {
+        relation,
+        parent,
+        order,
+        retiredAt,
+        output,
+        collection,
+        fields,
+        limit,
+      };
+    },
+    publicItemEditedWindow: (
+      binding: NonNullable<Lowering["publicItemEditedWindow"]>,
+    ) => {
+      assert(editedWindow === undefined);
+      editedWindow = binding;
     },
     publicItemArchive: (
       output: string,
@@ -429,6 +459,8 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     recordLookup,
     itemRoute,
     activityWindow,
+    childWindow,
+    editedWindow,
     itemArchive,
     searchLookup,
     textIndex,
@@ -501,6 +533,8 @@ async function check(fixture: Fixture) {
   assertEquals(reference.recordLookup, compiled.publicRecordLookup);
   assertEquals(reference.itemRoute, compiled.publicItemRoute);
   assertEquals(reference.activityWindow, compiled.publicActivityWindow);
+  assertEquals(reference.childWindow, compiled.publicItemChildWindow);
+  assertEquals(reference.editedWindow, compiled.publicItemEditedWindow);
   assertEquals(reference.itemArchive, compiled.publicItemArchive);
   assertEquals(reference.searchLookup, compiled.publicSearchLookup);
   assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
