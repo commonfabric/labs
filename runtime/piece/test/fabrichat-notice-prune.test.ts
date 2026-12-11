@@ -10,7 +10,7 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 import { type Stub, stub } from "@std/testing/mock";
 
-import { createSession, Identity } from "@commonfabric/identity";
+import { createSession, type DID, Identity } from "@commonfabric/identity";
 import { type Cell, Runtime, type URI } from "@commonfabric/runner";
 import {
   markRendererTrustedEvent,
@@ -28,6 +28,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { joinVisitedSpaceOf } from "../src/ops/join-social-space.ts";
 import { PiecesController } from "../src/ops/pieces-controller.ts";
 
 const sender = await Identity.fromPassphrase("FabriChat notice prune sender");
@@ -256,16 +257,12 @@ describe("fabrichat-notice-prune", () => {
     const cancel = roster.sink((members) => {
       if ((members ?? []).length > before) heard.resolve();
     });
-    await send(
+    // The recipient opens the room, which lists them on its roster.
+    await joinVisitedSpaceOf(
       recipients.runtime,
       recipients.home,
-      ["chatManager", "joinRoom"],
-      {
-        requestId: "recipient-join",
-        room: recipients.runtime.getCellFromLink(
-          room.getAsNormalizedFullLink(),
-        ),
-      },
+      recipient.did(),
+      room.space as DID,
     );
     await heard.promise;
     cancel();
@@ -448,22 +445,15 @@ describe("fabrichat-notice-prune", () => {
       client = undefined;
     });
 
-    /** Has the recipient's manager join `room`, as accepting its offer does. */
-    const recipientJoins = async (
-      requestId: string,
-      room: Cell<unknown>,
-    ): Promise<void> => {
-      await send(
+    /** Has the recipient open `room`, which lists them on its roster. */
+    const recipientJoins = async (room: Cell<unknown>): Promise<void> => {
+      await joinVisitedSpaceOf(
         recipients.runtime,
         recipients.home,
-        ["chatManager", "joinRoom"],
-        {
-          requestId,
-          room: recipients.runtime.getCellFromLink(
-            room.getAsNormalizedFullLink(),
-          ),
-        },
+        recipient.did(),
+        room.space as DID,
       );
+      await recipients.runtime.idle();
       await recipients.storage.synced();
       await senders.runtime.idle();
       await senders.storage.synced();
@@ -494,7 +484,7 @@ describe("fabrichat-notice-prune", () => {
 
     it("reads the recipient on the room's roster", async () => {
       const room = await createGroup("read-after-join", [recipient.did()]);
-      await recipientJoins("read-after-join-accept", room);
+      await recipientJoins(room);
       const { runtime } = await newClient();
 
       expect(await rosterOf(runtime, room)).toEqual([
@@ -505,7 +495,7 @@ describe("fabrichat-notice-prune", () => {
 
     it("drops the notice when the sender joins the room", async () => {
       const room = await createGroup("joined-unread", [recipient.did()]);
-      await recipientJoins("joined-unread-accept", room);
+      await recipientJoins(room);
       const { runtime, home } = await newClient();
       expect(await storedNoticesOf(room, home)).toEqual([recipient.did()]);
 
@@ -539,7 +529,7 @@ describe("fabrichat-notice-prune", () => {
       const room = outcome!.entry!.room!;
       await senders.runtime.idle();
       expect(await storedNoticesOf(room)).toEqual([recipient.did()]);
-      await recipientJoins("direct-unread-accept", room);
+      await recipientJoins(room);
       const { runtime, home } = await newClient();
       expect(await storedNoticesOf(room, home)).toEqual([recipient.did()]);
 
