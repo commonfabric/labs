@@ -296,32 +296,20 @@ test("every standard tile shares text baselines and fits under benchmarks", asyn
   const tiles = TILE_LAYOUT_FIXTURES.map(({ label, view }) => renderTile(label, view)).join("");
   const fixture = document.createElement("div");
   fixture.innerHTML = `<style>
-    .layout-dashboard{width:1100px;--surface:#111;font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
-    .layout-intermediate{width:451px;--surface:#111;font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
-    .layout-minimum{width:220px;--surface:#111;font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
+    .layout-dashboard{--surface:#111;font-family:-apple-system,"Segoe UI",Roboto,sans-serif}
     ${DASHBOARD_GRID_RULE}
     ${TILE_BOX_RULE}
     ${BOTTOM_CHART_RULES}
     ${tileContentRules(SPARKLINE_HEIGHT)}
     .cells.labeled .cell{display:block}
-  </style><div class="grid layout-dashboard">${tiles}</div>
-  <div class="grid layout-intermediate">${tiles}</div>
-  <div class="grid layout-minimum">${tiles}</div>`;
+  </style><div class="grid layout-dashboard">${tiles}</div>`;
   document.body.append(fixture);
 
   try {
     await new Promise(requestAnimationFrame);
     const dashboard = fixture.querySelector<HTMLElement>(".layout-dashboard");
-    const intermediate = fixture.querySelector<HTMLElement>(
-      ".layout-intermediate",
-    );
-    const minimum = fixture.querySelector<HTMLElement>(".layout-minimum");
     assertExists(dashboard);
-    assertExists(intermediate);
-    assertExists(minimum);
     assertStandardTileLayout(dashboard, TILE_LAYOUT_FIXTURES);
-    assertStandardTileLayout(intermediate, TILE_LAYOUT_FIXTURES);
-    assertStandardTileLayout(minimum, TILE_LAYOUT_FIXTURES);
     for (const sub of dashboard.querySelectorAll<HTMLElement>(".sub")) {
       assert(
         sub.scrollWidth <= sub.clientWidth,

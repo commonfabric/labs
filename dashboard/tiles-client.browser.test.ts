@@ -4,10 +4,11 @@ import { reconcileTiles } from "./tiles-client.ts";
 import type { TileView } from "./types.ts";
 import { test } from "@commonfabric/test-support/test";
 
-function rendering(...tiles: [string, TileView][]): HTMLElement[] {
+function rendering(...tiles: [string, TileView, number?][]): HTMLElement[] {
   const template = document.createElement("template");
-  template.innerHTML = tiles.map(([label, view]) => renderTile(label, view))
-    .join("");
+  template.innerHTML = tiles.map(([label, view, copy]) =>
+    renderTile(label, view, copy)
+  ).join("");
   return [...template.content.children] as HTMLElement[];
 }
 
@@ -59,6 +60,36 @@ test("an update keeps an unchanged tile's element and replaces a changed tile wh
     expect(nextLoom.querySelector(".big")?.textContent).toBe("failure");
     expect(nextDau).toBe(dau);
   });
+});
+
+test("an update keeps each copy of a tile as its own element", () => {
+  const copies = (value: string) =>
+    rendering(
+      ...[0, 1, 2].map((copy): [string, TileView, number] => [
+        "your metric here",
+        { status: "unknown", value },
+        copy,
+      ]),
+    );
+  const container = document.createElement("div");
+  container.append(...copies("—"));
+  document.body.append(container);
+  try {
+    const before = [...container.children];
+    reconcileTiles(container, copies("—"));
+    expect([...container.children]).toEqual(before);
+    reconcileTiles(container, copies("42"));
+    expect(container.children).toHaveLength(3);
+    for (const [index, tile] of [...container.children].entries()) {
+      expect(tile).not.toBe(before[index]);
+      expect(tile.querySelector(".big")?.textContent).toBe("42");
+    }
+    reconcileTiles(container, copies("42").slice(0, 1));
+    expect(container.children).toHaveLength(1);
+    expect(container.children[0].hasAttribute("data-tile-copy")).toBe(false);
+  } finally {
+    container.remove();
+  }
 });
 
 test("an update adds, removes and reorders tiles by label, keeping the elements of tiles it keeps", () => {

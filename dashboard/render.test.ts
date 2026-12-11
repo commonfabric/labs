@@ -32,9 +32,12 @@ import { reconcileTiles } from "./tiles-client.ts";
 import { type SentText, textToSend } from "./sent-text.ts";
 import { Window } from "happy-dom";
 import { TILE_LABEL_RULE } from "./chart-layout.ts";
+import type { Arrangements, Labeled } from "./board-fit.ts";
 import { DASHBOARD_HEADER_RULES } from "./dashboard-header.ts";
 import { test } from "@commonfabric/test-support/test";
 
+// The arrangement a page whose tiles need none is put in.
+const ARRANGED: Arrangements<Labeled> = [[]];
 const TEST_VERSION = "1".repeat(40);
 
 function view(over: Partial<TileView> = {}): TileView {
@@ -237,7 +240,7 @@ test("renderTile: the body order is label, headline, sub, chart", () => {
 });
 
 test("shell: the foot of the page links to the repository pages, before the theme switch", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "good");
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", ARRANGED);
   assertStringIncludes(
     html,
     `<div class="foot"><a class="pill" href="/repos">▤ Repositories</a><a class="pill" href="/runners">● Runners</a><button class="theme-toggle"`,
@@ -249,7 +252,7 @@ test("shell: the foot of the page links to the repository pages, before the them
 });
 
 test("shell: the foot links to the page of each tile shown on its own, in order", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "good", null, null, undefined, [
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", ARRANGED, null, null, undefined, [
     { path: "/commits", title: "Recent commits", icon: "≡" },
     { path: "/a&b", title: "<b>", icon: "*" },
   ]);
@@ -259,6 +262,31 @@ test("shell: the foot links to the page of each tile shown on its own, in order"
   );
 });
 
+test("shell: the grid takes each arrangement by its index", () => {
+  const [a, b, c] = ["a", "b", "c"].map((label) => ({ label }));
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", [
+    [[a, b], [c, a]],
+    [[a], [b], [c]],
+  ]);
+  assertStringIncludes(html, `.grid>[data-tile-label="b"]{grid-area:t1}`);
+  assertStringIncludes(
+    html,
+    `.grid[data-arrangement="0"]{grid-template-areas:"t0 t1" "t2 t0-1"}`,
+  );
+  assertStringIncludes(
+    html,
+    `.grid[data-arrangement="1"]{grid-template-areas:"t0" "t1" "t2"}`,
+  );
+  assert(!html.includes(`data-arrangement="2"`), "only the two given");
+  // The tile filling two cells of the first has a second copy, which the
+  // second, with one cell for it, hides.
+  const copy = `>[data-tile-label="a"][data-tile-copy="1"]`;
+  assertStringIncludes(html, `.grid${copy}{grid-area:t0-1}`);
+  assertStringIncludes(html, `.grid[data-arrangement="1"]${copy}{display:none}`);
+  assert(!html.includes(`.grid[data-arrangement="0"]${copy}{display:none}`));
+  assert(!html.includes(`[data-tile-label="b"][data-tile-copy`), "b has one");
+});
+
 test("shell: the grid lands in its slot", () => {
   const html = shell(
     `<div class="tile good">g</div>`,
@@ -266,10 +294,11 @@ test("shell: the grid lands in its slot", () => {
     30_000,
     TEST_VERSION,
     "bad",
+    ARRANGED,
   );
   assertStringIncludes(
     html,
-    `<div class="grid" id="dashboard-grid"><div class="tile good">g</div></div>`,
+    `<div class="grid" id="dashboard-grid" data-arrangement="0"><div class="tile good">g</div></div>`,
   );
   assert(html.startsWith("<!doctype html>"), "a whole page, not a fragment");
   assertStringIncludes(html, "<title>Dashboard — LIVE</title>");
@@ -281,7 +310,7 @@ test("shell: the grid lands in its slot", () => {
 });
 
 test("shell: labeled cell grids share the sparkline label baseline", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "good");
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", ARRANGED);
   assertStringIncludes(
     html,
     `.cells.labeled{margin-top:9px;height:28px;align-content:end;align-items:start;transform:translateY(-2px)}`,
@@ -318,6 +347,7 @@ test("shell: the shared message is directly editable in the header center", () =
     45_000,
     TEST_VERSION,
     "good",
+    ARRANGED,
     null,
     null,
     {
@@ -380,7 +410,7 @@ test("shell: the shared message is directly editable in the header center", () =
 });
 
 test("shell: the freshness age and the refresh interval reach both the text and the script", () => {
-  const html = shell("", 7, 45_000, TEST_VERSION, "good");
+  const html = shell("", 7, 45_000, TEST_VERSION, "good", ARRANGED);
   assertStringIncludes(html, `<span id="agotext">updated 7s ago</span>`);
   assertStringIncludes(html, "const REFRESH = 45000;");
   assertStringIncludes(
@@ -414,7 +444,7 @@ test("shell: the freshness age and the refresh interval reach both the text and 
 });
 
 test("shell: the page watches its own stream and reopens one that stops delivering", () => {
-  const html = shell("", 0, 45_000, TEST_VERSION, "good");
+  const html = shell("", 0, 45_000, TEST_VERSION, "good", ARRANGED);
   // The silence the page reconnects on is the silence that turns the dot red.
   assertStringIncludes(html, "const RED_AFTER = REFRESH + 10000;");
   assertStringIncludes(html, `ago * 1000 <= RED_AFTER ? 'amber' : 'red'`);
@@ -434,7 +464,7 @@ test("shell: the injected script is JavaScript, and each injected function stand
   // anything outside the function is a name the page does not have. Neither
   // property is visible to a test that only looks for substrings.
 
-  const scripts = [...shell("", 0, 45_000, TEST_VERSION, "good")
+  const scripts = [...shell("", 0, 45_000, TEST_VERSION, "good", ARRANGED)
     .matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
   // Parses every script without running it, which is where a leftover type
   // annotation or generic parameter would show up.
@@ -493,11 +523,13 @@ test("shell: the page applies each update's edits to the markup it was sent befo
   const tiles = (b: string) =>
     renderTile("a", { status: "good", value: "1" }) +
     renderTile("b", { status: "good", value: b });
-  const html = shell(tiles("1"), 0, 45_000, TEST_VERSION, "good");
+  const html = shell(tiles("1"), 0, 45_000, TEST_VERSION, "good", [[[{ label: "a" }, { label: "b" }]]]);
   const window = new Window({ url: "http://localhost/" });
   try {
     const page = new window.DOMParser().parseFromString(html, "text/html");
+    page.getElementById("dashboard-grid")?.removeAttribute("data-arrangement");
     const listeners = new Map<string, (event: { data: string }) => void>();
+    let resized = () => {};
     class FakeSource {
       readonly readyState = 1;
       addEventListener(type: string, listener: (event: { data: string }) => void) {
@@ -513,7 +545,25 @@ test("shell: the page applies each update's edits to the markup it was sent befo
       "addEventListener",
       "location",
       script,
-    )(page, FakeSource, () => 0, () => {}, { reload: () => {} });
+    )(page, FakeSource, () => 0, (type: string, listener: () => void) => {
+      if (type === "resize") resized = listener;
+    }, { reload: () => {} });
+    // The page fits itself to its window as it loads, and again as the window
+    // changes size and as each update arrives, each of which puts the grid
+    // in an arrangement.
+    const grid = page.getElementById("dashboard-grid");
+    assertExists(grid);
+    assertEquals(grid.getAttribute("data-arrangement"), "0");
+    const refits = (change: () => void) => {
+      grid.removeAttribute("data-arrangement");
+      change();
+      return grid.getAttribute("data-arrangement") === "0";
+    };
+    assert(refits(() => resized()), "a change of window size fits the page");
+    assert(
+      !refits(() => listeners.get("ping")!({ data: "1" })),
+      "a heartbeat from the server leaves the page as it is",
+    );
 
     const deliver = (gridHtml: SentText) =>
       listeners.get("update")!({
@@ -530,7 +580,7 @@ test("shell: the page applies each update's edits to the markup it was sent befo
     const tile = (label: string) => page.querySelector(`[data-tile-label="${label}"]`);
     const value = (label: string) => tile(label)?.querySelector(".big")?.textContent;
 
-    deliver(tiles("1"));
+    assert(refits(() => deliver(tiles("1"))), "an update fits the page");
     const a = tile("a");
     assertExists(a);
     assertEquals(value("b"), "1");
@@ -574,6 +624,7 @@ test("shell: live data and runtime settings keep the compatibility version", () 
     30_000,
     TEST_VERSION,
     "good",
+    ARRANGED,
   );
   const second = shell(
     `<div class="tile bad">second</div>`,
@@ -581,6 +632,7 @@ test("shell: live data and runtime settings keep the compatibility version", () 
     30_000,
     TEST_VERSION,
     "bad",
+    ARRANGED,
     123,
     456,
   );
@@ -590,6 +642,7 @@ test("shell: live data and runtime settings keep the compatibility version", () 
     60_000,
     TEST_VERSION,
     "good",
+    ARRANGED,
   );
   const embedded = (html: string): string =>
     html.match(/const SHELL_VERSION = "([^"]+)";/)?.[1] ?? "";
@@ -611,7 +664,7 @@ test("formatViewerTimes: the viewer's formatter replaces the UTC fallback", () =
 });
 
 test("shell: the browser runs the viewer-time formatter", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "good");
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", ARRANGED);
   const source = formatViewerTimes.toString();
   assertStringIncludes(source, `time[data-viewer-time][datetime]`);
   assert(
@@ -634,7 +687,7 @@ test("shell: the browser runs the viewer-time formatter", () => {
 });
 
 test("shell: the texture fades out towards the bottom of its own tile", () => {
-  const html = shell(renderTile("labs ci", view({ status: "bad" })), 0, 30_000, TEST_VERSION, "bad");
+  const html = shell(renderTile("labs ci", view({ status: "bad" })), 0, 30_000, TEST_VERSION, "bad", ARRANGED);
   assertStringIncludes(html, `<div class="texture"></div>`);
   // Measured against the tile: whole for its top seventh, gone seven tenths
   // of the way down. A tile taller than the turned layer is sized for has its
@@ -700,7 +753,7 @@ test("shell: the texture fades out towards the bottom of its own tile", () => {
 });
 
 test("shell: the turned texture layer still covers a tile far wider than it is tall", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "bad");
+  const html = shell("", 0, 30_000, TEST_VERSION, "bad", ARRANGED);
   const layer = /\.texture::before\{[^}]*width:(\d+)%[^}]*\}/.exec(html);
   assert(layer, "the texture layer sets its own size");
   assertStringIncludes(layer[0], "aspect-ratio:1");
@@ -723,7 +776,7 @@ test("shell: the turned texture layer still covers a tile far wider than it is t
 });
 
 test("shell: the header dot takes a shape per status, not just a color", () => {
-  const html = shell(renderTile("labs ci", view()), 0, 30_000, TEST_VERSION, "good");
+  const html = shell(renderTile("labs ci", view()), 0, 30_000, TEST_VERSION, "good", ARRANGED);
   // The dot is empty and its shape is drawn by a layer inside it.
   assertStringIncludes(html, `.dot::before{content:"";position:absolute;inset:0}`);
   const shapes = (["good", "warn", "bad", "unknown"] as Status[]).map((status) => {
@@ -747,7 +800,7 @@ test("shell: the header dot takes a shape per status, not just a color", () => {
 });
 
 test("shell: a tile's wash and border grow with the seriousness of its status", () => {
-  const html = shell("", 0, 30_000, TEST_VERSION, "good");
+  const html = shell("", 0, 30_000, TEST_VERSION, "good", ARRANGED);
   const alphas = (["good", "warn", "bad"] as Status[]).map((status) => {
     const rule = new RegExp(
       `\\.tile\\.${status}\\{border-color:color-mix\\(in srgb,var\\(--status-${status}\\) ([\\d.]+)%,transparent\\);background:color-mix\\(in srgb,var\\(--status-${status}\\) ([\\d.]+)%,transparent\\)\\}`,
@@ -771,7 +824,7 @@ test("shell: a tile's wash and border grow with the seriousness of its status", 
 });
 
 test("shell: server-measured red age changes the favicon after one hour", () => {
-  const html = shell("", 0, 1000, TEST_VERSION, "good");
+  const html = shell("", 0, 1000, TEST_VERSION, "good", ARRANGED);
   assertStringIncludes(
     html,
     `const FAVICON_CRY_AFTER_MS = ${FAVICON_CRY_AFTER_MS}`,
@@ -784,6 +837,7 @@ test("shell: server-measured red age changes the favicon after one hour", () => 
     1000,
     TEST_VERSION,
     "bad",
+    ARRANGED,
     1_234,
     567,
   );
@@ -832,7 +886,7 @@ test("shell: server-measured red age changes the favicon after one hour", () => 
 });
 
 test("shell: the header carries the shortcut and no name of its own", () => {
-  const html = shell("", 0, 1000, TEST_VERSION, "good");
+  const html = shell("", 0, 1000, TEST_VERSION, "good", ARRANGED);
   const brand = html.match(/<div class="brand">(.*?)<\/div>/s);
   assertExists(brand, "the header's brand row");
   assertEquals(

@@ -162,14 +162,16 @@ function updateReader(): (event: string) => TestUpdate {
   };
 }
 
-// The rendered markup for one tile, found by its label. The returned string
-// starts with the tile's status classes.
+// The rendered markup for one tile, found by its label, leaving out the copies
+// of it a grid arrangement can show. The returned string starts with the
+// tile's status classes.
 function tileHtml(label: string, html = page()): string {
   const attribute = `" data-tile-label="${label}"`;
   const parts = html.split(/<(?:div|a) class="tile /);
   const hit = parts.filter((p) => {
     const at = p.indexOf(attribute);
-    return at !== -1 && at === p.indexOf('"');
+    return at !== -1 && at === p.indexOf('"') &&
+      !p.startsWith(" data-tile-copy=", at + attribute.length);
   });
   assertEquals(hit.length, 1, `expected exactly one tile labeled "${label}"`);
   assertStringIncludes(hit[0], `</span> ${label}<span class="spacer">`);
@@ -220,6 +222,14 @@ boardTest("registered tiles render before their first collection completes", asy
     assert(placeholder.startsWith(`unknown"`), placeholder);
     assert(!placeholder.includes(`class="big`), "a placeholder has no headline");
   }
+});
+
+boardTest("the page carries a copy of a tile for each further cell an arrangement gives it", () => {
+  // Five across shows the placeholder twice, and no arrangement shows any
+  // other tile more than once.
+  const copies = [...page(new Map()).matchAll(/data-tile-label="([^"]*)" data-tile-copy="(\d+)" inert/g)]
+    .map(([, label, copy]) => `${label} ${copy}`);
+  assertEquals(copies, ["your metric here 1"]);
 });
 
 boardTest("a tile with a page of its own is shown there, and the dashboard links to it", async () => {

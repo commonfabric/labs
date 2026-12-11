@@ -31,7 +31,7 @@ export const DASHBOARD_HEADER_RULES = `
   .message-input:focus{outline:none}
   .message-input[aria-invalid="true"]{border-color:var(--status-bad)}
   .message-status{position:absolute;top:100%;left:9px;right:9px;color:var(--status-bad-text);font-size:11px;text-align:center}
-  @media(max-width:560px){.top{grid-template-columns:minmax(0,1fr) max-content;gap:8px 12px}.top-actions{gap:8px}.message-form{grid-column:1/-1;grid-row:2}.message-input{font-size:14px;padding-inline:5px}}`;
+  @media(max-width:560px){.top{grid-template-columns:max-content max-content;justify-content:space-between;gap:8px 12px}.top-actions{gap:8px}.message-form{grid-column:1/-1;grid-row:2}.message-input{font-size:14px;padding-inline:5px}}`;
 
 export function dashboardHeader(
   message: string,

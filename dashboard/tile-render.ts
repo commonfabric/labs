@@ -48,11 +48,18 @@ export function linkedBox(
     : `<a ${attributes} ${target}>${texture}${head}${chart}</a>`;
 }
 
-export function renderTile(label: string, v: TileView): string {
+/**
+ * The markup of the tile `label` showing `v`. A grid arrangement can show a
+ * tile in more than one cell; each copy after the first carries its number,
+ * and is inert, since it repeats the first for the eye alone.
+ */
+export function renderTile(label: string, v: TileView, copy = 0): string {
   const cls = `tile ${v.status}${v.href ? " link" : ""}${
     v.alignChartBottom ? " bottom-chart" : ""
   }`;
-  const attributes = `class="${cls}" data-tile-label="${escapeHtml(label)}"`;
+  const attributes = `class="${cls}" data-tile-label="${escapeHtml(label)}"${
+    copy > 0 ? ` data-tile-copy="${copy}" inert` : ""
+  }`;
   const dot = `<span class="dot ${STATUS_DOT[v.status]}"></span>`;
   const hint = v.hint
     ? `<span class="drill" title="${escapeHtml(v.hint)}" aria-hidden="true">↗</span>`

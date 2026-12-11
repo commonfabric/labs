@@ -34,7 +34,8 @@ import type { GitHubDelivery } from "@commonfabric/github-webhooks/relay";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { CI_WORKFLOW, PORT, REPO, TICK_MS } from "./config.ts";
-import { latestCiJobs, TILES } from "./registry.ts";
+import { ARRANGEMENTS, latestCiJobs, TILES } from "./registry.ts";
+import { tileCopies } from "./board-fit.ts";
 import { changesRunSource, makeCtx } from "./ctx.ts";
 import { RunLists } from "./github-runs.ts";
 import { type GitHubWebhooks, githubWebhooks } from "./github-webhooks.ts";
@@ -78,6 +79,8 @@ import {
 // The tiles the dashboard shows, and the pages of those it leaves to pages of
 // their own, with their labels.
 const DASHBOARD_TILES = TILES.filter((tile) => !tile.page);
+// How many times the page shows each of them at once.
+const TILE_COPIES = tileCopies(ARRANGEMENTS);
 const TILE_PAGES = TILES.flatMap((tile) => tile.page ? [tile.page] : []);
 const PAGE_TILE_LABELS = new Set(
   TILES.flatMap((tile) => tile.page ? [tile.label] : []),
@@ -157,7 +160,9 @@ function dashboardUpdate(currentViews: ReadonlyMap<string, TileView> = views): D
   for (const t of DASHBOARD_TILES) {
     const v = activeTileView(t, currentViews.get(t.label) ?? { status: "unknown" });
     statuses.push(v.status);
-    grid.push(renderTile(t.label, v));
+    for (let copy = 0; copy < (TILE_COPIES.get(t.label) ?? 1); copy++) {
+      grid.push(renderTile(t.label, v, copy));
+    }
   }
   const now = Date.now();
   const ageSeconds = lastChange
@@ -808,6 +813,7 @@ export function page(currentViews: ReadonlyMap<string, TileView> = views): strin
     REFRESH_MS,
     SERVING_VERSION,
     update.faviconStatus,
+    ARRANGEMENTS,
     update.faviconRedSince,
     update.faviconRedAgeMs,
     update.message,
