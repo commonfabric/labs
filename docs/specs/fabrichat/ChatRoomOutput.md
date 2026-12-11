@@ -681,13 +681,15 @@ with them.
   resolved yet. Nothing is ever offered for such an add, even once a manager
   resolves, since nothing runs then to send it. Otherwise
   `delivery` is the manager's verdict, which `addRequests` reads from the
-  manager's `requests` once it is recorded, and is absent until then. A
+  manager's `requests` while the manager keeps it, and is absent until it is
+  recorded and once the manager has discarded it
+  ([`ChatManagerOutput`](ChatManagerOutput.md#facts)). A
   manager that refuses to tell anyone of the room, as it does for a room its
   catalog doesn't list, makes it `access-only`, with the manager's `reason` as
   `deliveryRefusal`. The manager records a verdict for every `offerRoom` it
   receives, so every add that is done gets a `delivery` eventually, either at
-  once or when the verdict lands, and an absent one always means the verdict
-  is still coming.
+  once or when the verdict lands, and an absent one means the verdict is still
+  coming or has been discarded.
 
 ### `addParticipant(profile: Cell<ChatProfile>)`
 

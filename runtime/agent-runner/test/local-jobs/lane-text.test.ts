@@ -81,6 +81,7 @@ describe("local-jobs/lane text", () => {
       token: "test",
       kick: () => lane.kick(),
       cancel: (id) => lane.cancel(id),
+      wantChanged: (change) => lane.wantChanged(change),
     });
     const call = (path: string, body?: unknown) =>
       api(

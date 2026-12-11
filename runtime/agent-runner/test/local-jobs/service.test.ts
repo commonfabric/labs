@@ -265,6 +265,18 @@ describe("startLocalJobs()", () => {
         method: "POST",
         path: "/jobs/:id/browser/result",
       });
+      expect(health.routes).toContainEqual({
+        method: "POST",
+        path: "/jobs/:id/browser/detach",
+      });
+      expect(health.routes).toContainEqual({
+        method: "POST",
+        path: "/wants/:id/changed",
+      });
+      expect(health.routes).toContainEqual({
+        method: "POST",
+        path: "/wants/delivered",
+      });
       const again = (await call("/health")).body;
       expect(again.readiness).toEqual(health.readiness);
       running.setFabricLane(true);
@@ -500,6 +512,20 @@ describe("startLocalJobs()", () => {
           }),
         })).status,
       ).toBe(503);
+      // What the command host says of a want is taken while the runner starts.
+      expect(
+        (await call("/wants/want_1/changed", {
+          method: "POST",
+          body: JSON.stringify({
+            person: "did:key:zPerson",
+            live: false,
+            grant: null,
+          }),
+        })).status,
+      ).toBe(200);
+      expect(
+        (await call("/wants/delivered", { method: "POST", body: "{}" })).status,
+      ).toBe(200);
     } finally {
       finish.resolve();
       await rejected;
@@ -511,6 +537,25 @@ describe("startLocalJobs()", () => {
     }
     const next = await start().service;
     await next.stop();
+  });
+
+  it("replaces a token a stopped runner left behind with a whole new one, leaving no other file of its writing", async () => {
+    const tokenPath = join(dir, "jobs.sock.token");
+    await Deno.writeTextFile(tokenPath, "stale");
+
+    const service = await start().service;
+    try {
+      const token = await Deno.readTextFile(tokenPath);
+      const names = [];
+      for await (const { name } of Deno.readDir(dir)) names.push(name);
+
+      expect(token).not.toBe("stale");
+      expect(token.length).toBeGreaterThan(0);
+      expect(names.filter((name) => name.startsWith("jobs.sock.token")))
+        .toEqual(["jobs.sock.token"]);
+    } finally {
+      await service.stop();
+    }
   });
 
   for (const kind of ["directory", "dangling symlink"] as const) {
@@ -711,7 +756,7 @@ describe("startLocalJobs()", () => {
           // A context that nobody reads is not malformed.
           expect(malformed.status === 400).toBe(sessions);
 
-          expect((await ran.promise).includes("browser_sessions")).toBe(
+          expect((await ran.promise).includes("start_browsing")).toBe(
             sessions,
           );
           expect((await ran.promise).includes("delegate_task")).toBe(!sessions);

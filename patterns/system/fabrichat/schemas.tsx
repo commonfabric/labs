@@ -609,6 +609,9 @@ export type ChatRequestOutcome =
 
     /** How `offerRoom` told the member of the room; absent for the others. */
     delivery?: ChatOfferDelivery;
+
+    /** When the manager recorded the outcome, where it has dated it. */
+    at?: FabricEpochNsec;
   }
   | {
     /** The request was refused. */
@@ -622,7 +625,19 @@ export type ChatRequestOutcome =
      * take; absent for the others.
      */
     code?: ChatRefusalCode;
+
+    /** When the manager recorded the outcome, where it has dated it. */
+    at?: FabricEpochNsec;
   };
+
+/** The outcome of one of a session's starts, under the start's `requestId`. */
+export interface ChatStartOutcome {
+  /** The `requestId` the start was sent under. */
+  requestId: string;
+
+  /** The start's outcome, as `requests` records it. */
+  outcome: ChatRequestOutcome;
+}
 
 /**
  * A refusal a client can act on, which stays the same whatever its `reason`

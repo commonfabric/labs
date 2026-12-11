@@ -1,12 +1,13 @@
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 
+import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import { describe, it } from "@commonfabric/test-support/test";
-import { dirname, join } from "@std/path";
+import { join } from "@std/path";
 
 import type {
   HarnessJobOptions,
@@ -15,9 +16,8 @@ import type {
 } from "../../src/harness-job.ts";
 import {
   browsingInputsOf,
-  browsingJobSpecOf,
-  jobBrowses,
   LOCAL_JOB_ERROR_MAX_LENGTH,
+  LOCAL_JOB_START_BROWSING_TOOL,
   localJobEventsOf,
   LocalJobLane,
   localJobSpecOf,
@@ -117,8 +117,9 @@ const laneWith = (
       space: string,
       identityKeyPath: string,
     ) => Promise<ACL | null>;
-    canContinueBrowsing?: boolean;
     store?: LocalJobStore;
+    hostSendsWants?: boolean;
+    workRoot?: string;
   } = {},
 ) => {
   const store = options.store ?? LocalJobStore.open(":memory:");
@@ -128,10 +129,11 @@ const laneWith = (
     store,
     profiles: options.profiles ?? new Map([["ask", ASK]]),
     maxConcurrent: options.maxConcurrent ?? 2,
-    workRoot: "/work/local",
-    canContinueBrowsing: () =>
-      Promise.resolve(options.canContinueBrowsing ?? true),
+    workRoot: options.workRoot ?? "/work/local",
     ...(options.report !== undefined ? { report: options.report } : {}),
+    ...(options.hostSendsWants !== undefined
+      ? { hostSendsWants: options.hostSendsWants }
+      : {}),
     ...(options.readSpaceAcl !== undefined
       ? { readSpaceAcl: options.readSpaceAcl }
       : {}),
@@ -230,6 +232,7 @@ describe("local-jobs/lane", () => {
       token: "test",
       kick: () => lane.kick(),
       cancel: (id) => lane.cancel(id),
+      wantChanged: (change) => lane.wantChanged(change),
     });
     const instructions = "Reply in the chat channel.";
     let path = "/jobs";
@@ -420,6 +423,7 @@ describe("local-jobs/lane", () => {
           token: "test",
           kick: () => lane.kick(),
           cancel: (id) => lane.cancel(id),
+          wantChanged: (change) => lane.wantChanged(change),
         });
         const send = async (id: string, key: string, instructions?: string) => {
           const response = await api(
@@ -563,9 +567,25 @@ describe("local-jobs/lane", () => {
       }
     });
 
+    it("returns the scope the command host names in place of the want the job runs", () => {
+      expect(of({ browsingScope: "want-0", wants: ["want-1"] })).toEqual({
+        browsingScope: "want-0",
+      });
+    });
+
     it("returns no grant for a job that follows another, which runs no want", () => {
       expect(browsingInputsOf({
         continues: "job-before",
+        request: { ...REQUEST, context: CONSENT },
+      }, "job-root")).toEqual({
+        browsingScope: "job-root",
+        person: "did:key:zPerson",
+      });
+    });
+
+    it("returns no grant for a job whose grant ended while it was queued", () => {
+      expect(browsingInputsOf({
+        standingGrantEnded: true,
         request: { ...REQUEST, context: CONSENT },
       }, "job-root")).toEqual({
         browsingScope: "job-root",
@@ -582,146 +602,6 @@ describe("local-jobs/lane", () => {
       expect(of({ standingGrants: [{ want: "want-1" }] }))
         .toEqual({ browsingScope: "job-root" });
       expect(of("context")).toEqual({ browsingScope: "job-root" });
-    });
-  });
-
-  describe("jobBrowses()", () => {
-    const { person } = CONSENT;
-    const consent = { authorizedBy: "intent_1", person };
-    const TASK = "Buy me blue socks.";
-    const granted = (text: string) => ({
-      person,
-      standingGrants: [{ want: "want-1", text }],
-    });
-
-    it("returns `true` for web work the person consented to, by an intent or as the want of a standing grant", () => {
-      expect(jobBrowses(TASK, consent)).toBe(true);
-      expect(jobBrowses(TASK, granted(TASK))).toBe(true);
-    });
-
-    it("returns `false` without consent, without a person, or for words the standing grant does not name", () => {
-      expect(jobBrowses(TASK, { person })).toBe(false);
-      expect(jobBrowses(TASK, { authorizedBy: "intent_1" })).toBe(false);
-      expect(jobBrowses(TASK, granted("reorder socks"))).toBe(false);
-    });
-
-    it("returns `false` for a task that needs the person's data", () => {
-      expect(jobBrowses("Buy what Sam emailed.", consent)).toBe(false);
-    });
-
-    it("returns `true` for consented words with no sign of the web that follow a job that browsed, and `false` for ones without consent, or that hold a sign of the person's own", () => {
-      const words = "What did you find?";
-
-      expect(jobBrowses(words, consent, true)).toBe(true);
-      expect(jobBrowses(words, consent)).toBe(false);
-      expect(jobBrowses(words, { person }, true)).toBe(false);
-      expect(jobBrowses("Did my sister order the cake?", consent, true))
-        .toBe(false);
-    });
-  });
-
-  describe("browsingJobSpecOf()", () => {
-    const job = {
-      id: "job-test",
-      request: {
-        ...REQUEST,
-        instructions: "Answer briefly.",
-        context: { originLoom: { id: "loom-0123456789abcdef" } },
-      },
-    } as LocalJob;
-
-    it("starts a job that browses with its task and the browsing tools, and nothing else of the request, its conversation or the profile", async () => {
-      const image = { mediaType: "image/png" as const, base64: "iVBORw0KGgoA" };
-      const given = {
-        ...job,
-        continues: "job-before",
-        openedBy: {
-          instructions: "Their other wants.",
-          inputs: { Panel: "x" },
-        },
-        request: {
-          ...job.request,
-          task: "Buy me blue socks.",
-          depth: "deep",
-          tags: ["act"],
-          domains: ["personal"],
-          context: {
-            ...CONSENT,
-            recentRequests: ["reorder my prescription"],
-            previous: "Their last answer.",
-            wants: ["want-1"],
-          },
-          quotedContext: { document: "Private open document." },
-          imageAttachments: [image],
-          inputs: { Panel: "of:fid1:panel" },
-        },
-      } as unknown as LocalJob;
-      const profile: LocalJobProfile = {
-        ...ASK,
-        browserHost: true,
-        taskDelivery: "file",
-        loomRetrievalConfig: "/profile/retrieval.json",
-        hostMounts: [{ name: "cabinet", source: "/cabinet" }] as never,
-        patternIndexUrl: "https://index.example",
-        patternIndexPublish: true,
-        commands: COMMANDS,
-        subagentProfiles: ["default"],
-        fabric: {
-          host: "https://toolshed.example",
-          space: SPACE,
-          identityKeyPath: "/never/read",
-        },
-      };
-
-      expect(
-        await browsingJobSpecOf(given, profile, {
-          earlierPrompts: ["Find me blue socks online.", "Cheap\nones."],
-        }),
-      ).toEqual({
-        task: "Buy me blue socks.",
-        taskRole: "direct-command",
-        instructions: expect.stringMatching(
-          /earlier requests.*> Find me blue socks online\.\n\n> Cheap\n> ones\.$/s,
-        ),
-        tools: [
-          "browser_sessions",
-          "browser_act",
-          "ask_agent",
-          "loom_search_released",
-          "state_need",
-        ],
-        subagentProfiles: [],
-        maxModelTurns: 24,
-        commands: { ...COMMANDS, runId: "job-test" },
-      });
-    });
-
-    it("gives a job that browses no fabric session, so no observation policy, under a profile that admits the page caveats", async () => {
-      // The profile's admitted caveat kinds reach an ordinary job (see
-      // "admits the unscreened caveat beside the ceiling ..."). They must not
-      // reach the main agent of a run that browses, which refuses the
-      // unscreened caveat (commonfabric/specs#113, BD22).
-      const spec = await browsingJobSpecOf(
-        { ...job, request: { ...job.request, task: "Buy me blue socks." } },
-        {
-          ...ASK,
-          browserHost: true,
-          fabric: {
-            host: "https://toolshed.example",
-            space: SPACE,
-            identityKeyPath: "/never/read",
-            admitsUnscreened: true,
-          },
-        },
-        {},
-      );
-      expect(spec).not.toHaveProperty("fabric");
-      expect(JSON.stringify(spec)).not.toContain(
-        CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
-      );
-      expect(JSON.stringify(spec)).not.toContain(
-        CFC_CONCEPT_KIND.PromptInfluence,
-      );
     });
   });
 
@@ -1234,6 +1114,15 @@ describe("local-jobs/lane", () => {
       ).not.toHaveProperty("action");
     });
 
+    it("reports the depth the harness gives a loop below a child, and depth `1` where it gives none", () => {
+      const step = (subagent: HarnessTranscriptEvent["subagent"]) =>
+        localJobEventsOf({ ...event(calling("browser_act")), subagent })[0]
+          .body.child;
+
+      expect(step({ ...browserChild, depth: 2 })).toMatchObject({ depth: 2 });
+      expect(step(browserChild)).toMatchObject({ depth: 1 });
+    });
+
     it("reports each executed call of a batch a child ran with the child's context", () => {
       const call = {
         role: "assistant" as const,
@@ -1361,6 +1250,7 @@ describe("local-jobs/lane", () => {
         token: "test",
         kick: () => lane.kick(),
         cancel: (id) => lane.cancel(id),
+        wantChanged: (change) => lane.wantChanged(change),
       });
       const enqueue = async (profile: string, modelProvider: string) => {
         const response = await api(
@@ -2152,12 +2042,81 @@ describe("local-jobs/lane", () => {
         browserHost: { sessions: true },
       };
 
+      /** The tools of a job under `ASK` that may start browsing runs. */
+      const STARTING_TOOLS = [...ASK.tools, LOCAL_JOB_START_BROWSING_TOOL];
+
       const done = {
         outcome: "completed" as const,
         structuredResult: {},
         handleTable: {} as never,
         recordedRun: true,
       };
+
+      /** A receipt of a browsing run the job's agent asked to start. */
+      const startReceipt = (
+        outcome: "started" | "refused",
+      ): BrowsingReceipt => ({
+        type: "start",
+        at: "2026-12-10T00:00:00.000Z",
+        run: "job-run",
+        ...(outcome === "started" ? { id: "job-run.browsing.1" } : {}),
+        task: "Find blue socks.",
+        request: true,
+        continues: false,
+        needs: [],
+        basis: "prompt",
+        outcome,
+      });
+
+      /**
+       * Helper for tests, which writes the state of job `id`'s recorded run,
+       * marked as browsing in sessions as the job's own main agent where
+       * `browsed` says, as a runner that decided before a job started whether
+       * it browsed left it, and records that the job browses.
+       */
+      const recordRun = async (
+        store: LocalJobStore,
+        id: string,
+        browsed: boolean,
+      ) => {
+        store.recordBrowses(id);
+        const runRef = store.get(id)?.report?.runRef;
+        if (typeof runRef !== "string") throw new Error("no recorded run");
+        await Deno.mkdir(runRef, { recursive: true });
+        await Deno.writeTextFile(
+          join(runRef, "run-state.json"),
+          JSON.stringify(
+            browsed
+              ? {
+                browses: { person: "did:key:zPerson", browsingScope: id },
+              }
+              : {},
+          ),
+        );
+      };
+
+      /**
+       * Helper for tests, which runs `test` with a lane over a work root of
+       * its own, and afterwards ends every run it holds and removes the work
+       * root.
+       */
+      const withWorkRoot = async (
+        test: (lane: ReturnType<typeof laneWith>) => Promise<void>,
+      ) => {
+        const workRoot = await Deno.makeTempDir();
+        const lane = laneWith({ profiles: BROWSING, workRoot });
+        try {
+          await lane.lane.start();
+          await test(lane);
+        } finally {
+          // A run a failed assertion left open would hold the stop forever.
+          for (const run of lane.runs) run.settle({ outcome: "cancelled" });
+          await lane.lane.stop();
+          lane.store.close();
+          await Deno.remove(workRoot, { recursive: true });
+        }
+      };
+
       for (
         const [why, browserHost, context] of [
           ["for a host that says nothing of sessions", {}, CONSENT],
@@ -2199,7 +2158,7 @@ describe("local-jobs/lane", () => {
         });
       }
 
-      it("shows the command host's consent and person to a job whose host keeps no sessions, as before sessions, and keeps them out of one that does not browse in its host's sessions", async () => {
+      it("shows the command host's consent and person to a job whose host keeps no sessions, as before sessions, and keeps them out of one that does not browse in its host's sessions, and the browsing scope out of both", async () => {
         for (
           const [browserHost, shown] of [
             [{}, true],
@@ -2210,6 +2169,7 @@ describe("local-jobs/lane", () => {
           await lane.start();
           enqueue("a", {
             ...DECLARED,
+            context: { ...CONSENT, browsingScope: "want-1" },
             task: "What's in my inbox?",
             browserHost,
           });
@@ -2244,57 +2204,48 @@ describe("local-jobs/lane", () => {
         return { store: LocalJobStore.open(path), id: added.job.id };
       };
 
-      it("lets a job that follows one which a runner that predates sessions gave a child browse in sessions, without that run, and one that does not browse go on from it", async () => {
-        for (
-          const [then, browses] of [
-            ["Now buy red ones online.", true],
-            ["What's in my inbox?", false],
-          ] as const
-        ) {
-          const path = await Deno.makeTempFile({ suffix: ".sqlite" });
-          const { store, id } = enqueuedBefore(path, DECLARED);
-          try {
-            const first = laneWith({ profiles: BROWSING, store });
-            await first.lane.start();
-            const child = await first.nextRun(0);
-            expect(child.spec.subagentProfiles).toEqual(["browser"]);
-            child.settle(done);
-            await reached(store, id, "completed");
-            await first.lane.stop();
-            store.acceptMessage(id, {
-              caller: "cfs:weaver",
-              idempotencyKey: "then",
-              message: then,
-              directCommand: { person: "did:key:zPerson" },
-            });
-            const next = laneWith({ profiles: BROWSING, store });
-            await next.lane.start();
-            const run = await next.nextRun(0);
-            let taken: unknown;
-            if (!browses) {
-              const followUp = store.get(id)!.continuedBy!;
-              store.acceptMessage(followUp, {
-                caller: "cfs:weaver",
-                idempotencyKey: "more",
-                message: "And my calendar?",
-              });
-              taken = await run.options.takeMessages!(2);
-            }
-            run.settle({ outcome: "cancelled" });
-            await next.lane.stop();
+      it("lets a job that follows one which a runner that predates sessions gave a child start browsing runs in sessions, going on from that run", async () => {
+        const path = await Deno.makeTempFile({ suffix: ".sqlite" });
+        const { store, id } = enqueuedBefore(path, DECLARED);
+        try {
+          const first = laneWith({ profiles: BROWSING, store });
+          await first.lane.start();
+          const child = await first.nextRun(0);
+          expect(child.spec.subagentProfiles).toEqual(["browser"]);
+          child.settle(done);
+          await reached(store, id, "completed");
+          await first.lane.stop();
+          store.acceptMessage(id, {
+            caller: "cfs:weaver",
+            idempotencyKey: "then",
+            message: "What's in my inbox?",
+            directCommand: { person: "did:key:zPerson" },
+          });
+          const next = laneWith({ profiles: BROWSING, store });
+          await next.lane.start();
+          const run = await next.nextRun(0);
+          const followUp = store.get(id)!.continuedBy!;
+          store.acceptMessage(followUp, {
+            caller: "cfs:weaver",
+            idempotencyKey: "more",
+            message: "And my calendar?",
+          });
+          const taken = await run.options.takeMessages!(2);
+          run.settle({ outcome: "cancelled" });
+          await next.lane.stop();
 
-            expect(store.get(id)?.browses).toBeUndefined();
-            expect(run.options.browsing !== undefined).toBe(browses);
-            expect(run.options.browserHost !== undefined).toBe(browses);
-            expect(run.spec.subagentProfiles).toEqual([]);
-            expect(run.spec.continueFrom).toEqual(
-              browses ? undefined : { runRoot: store.get(id)?.report?.runRef },
-            );
-            expect(taken).toEqual(browses ? undefined : ["And my calendar?"]);
-          } finally {
-            store.close();
-            await Deno.remove(path);
-          }
+          expect(store.get(id)?.browses).toBeUndefined();
+          expect(run.options.browsing?.person).toBe("did:key:zPerson");
+          expect(run.options.browserHost).toBeDefined();
+          expect(run.spec.tools).toEqual(STARTING_TOOLS);
+          expect(run.spec.subagentProfiles).toEqual([]);
+          expect(run.spec.continueFrom).toEqual({
+            runRoot: store.get(id)?.report?.runRef,
+          });
+          expect(taken).toEqual(["And my calendar?"]);
+        } finally {
+          store.close();
+          await Deno.remove(path);
         }
       });
 
@@ -2317,6 +2268,59 @@ describe("local-jobs/lane", () => {
             await Deno.remove(path);
           }
         }
+      });
+
+      it("gives a job in sessions whose context names nobody no host, no browsing inputs and no `start_browsing`", async () => {
+        const path = await Deno.makeTempFile({ suffix: ".sqlite" });
+        const { store } = enqueuedBefore(path, {
+          ...DECLARED,
+          context: { originLoom: {} },
+        });
+        const database = new Database(path);
+        database.exec("UPDATE jobs SET reads_consent = 1");
+        database.close();
+        try {
+          const { lane, nextRun } = laneWith({ profiles: BROWSING, store });
+          await lane.start();
+          const run = await nextRun(0);
+          run.settle({ outcome: "cancelled" });
+          await lane.stop();
+
+          expect(run.options.browserHost).toBeUndefined();
+          expect(run.options.browsing).toBeUndefined();
+          expect(run.spec.tools).toEqual(ASK.tools);
+          expect(run.spec.subagentProfiles).toEqual([]);
+        } finally {
+          store.close();
+          await Deno.remove(path);
+        }
+      });
+
+      it("keeps the record of the scope the command host names, in place of the want the job runs", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const id = enqueue("a", {
+          ...DECLARED,
+          context: { ...CONSENT, wants: ["want-2"], browsingScope: "want-1" },
+        });
+        const run = await nextRun(0);
+        run.options.browsing!.scopeRecord!.join(undefined, ["a"]);
+        run.settle(done);
+        await reached(store, id, "completed");
+
+        expect(run.options.browsing!.browsingScope).toBe("want-1");
+        expect(
+          store.openBrowsingScope("did:key:zPerson", "want-1").labelOf(
+            undefined,
+          ),
+        ).toEqual(["a"]);
+        expect(
+          store.openBrowsingScope("did:key:zPerson", "want-2").labelOf(
+            undefined,
+          ),
+        ).toEqual([]);
       });
 
       it("keeps the record of the scope of the want the job runs", async () => {
@@ -2344,69 +2348,44 @@ describe("local-jobs/lane", () => {
         ).toEqual([]);
       });
 
-      it("quotes each earlier request of a conversation once", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-          canContinueBrowsing: false,
-        });
-        await lane.start();
-        let id = enqueue("a", DECLARED);
-        const words = ["Now buy red ones online.", "Buy green ones online."];
-        for (const [index, message] of words.entries()) {
-          (await nextRun(index)).settle(done);
-          await reached(store, id, "completed");
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: message,
-            message,
-            directCommand: { person: "did:key:zPerson" },
-          });
-          lane.kick();
-          id = store.get(id)!.continuedBy!;
-        }
-
-        const { spec } = await nextRun(2);
-        expect(spec.instructions?.split("> ").slice(1)).toEqual([
-          "Buy me blue socks.\n\n",
-          "Now buy red ones online.",
-        ]);
-      });
-
       it("hands an ordinary job what the messages to the jobs it passes over handed the conversation", async () => {
+        // Only a job whose recorded run browsed as the job's own main agent
+        // is passed over.
+
         const image = (byte: string) => ({
           mediaType: "image/png" as const,
           base64: byte,
         });
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        let id = enqueue("a", { ...DECLARED, task: "What's in my inbox?" });
-        for (
-          const [index, message, images] of [
-            [0, "Now buy red ones online.", [image("AAAA")]],
-            [1, "What's on my calendar?", [image("BBBB")]],
-          ] as const
-        ) {
-          (await nextRun(index)).settle(done);
-          await reached(store, id, "completed");
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: message,
-            message,
-            imageAttachments: [...images],
-            directCommand: { person: "did:key:zPerson" },
-          });
-          lane.kick();
-          id = store.get(id)!.continuedBy!;
-        }
-        const run = await nextRun(2);
+        await withWorkRoot(async ({ store, nextRun, enqueue, lane }) => {
+          let id = enqueue("a", { ...DECLARED, task: "What's in my inbox?" });
+          for (
+            const [index, message, images] of [
+              [0, "Now buy red ones online.", [image("AAAA")]],
+              [1, "What's on my calendar?", [image("BBBB")]],
+            ] as const
+          ) {
+            (await nextRun(index)).settle(done);
+            await reached(store, id, "completed");
+            if (index === 1) await recordRun(store, id, true);
+            store.acceptMessage(id, {
+              caller: "cfs:weaver",
+              idempotencyKey: message,
+              message,
+              imageAttachments: [...images],
+              directCommand: { person: "did:key:zPerson" },
+            });
+            lane.kick();
+            id = store.get(id)!.continuedBy!;
+          }
+          const run = await nextRun(2);
 
-        expect(run.spec.continueFrom).toBeDefined();
-        expect(run.spec.imageAttachments).toEqual([
-          image("AAAA"),
-          image("BBBB"),
-        ]);
+          expect(run.spec.continueFrom).toBeDefined();
+          expect(run.spec.imageAttachments).toEqual([
+            image("AAAA"),
+            image("BBBB"),
+          ]);
+          run.settle({ outcome: "cancelled" });
+        });
       });
 
       it("hands an ordinary job that starts afresh, after jobs that all browsed, every image the conversation was handed", async () => {
@@ -2414,41 +2393,116 @@ describe("local-jobs/lane", () => {
           mediaType: "image/png" as const,
           base64: byte,
         });
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        let id = enqueue("a", {
-          ...DECLARED,
-          imageAttachments: [image("ROOT")],
-        });
-        for (
-          const [index, message, images] of [
-            [0, "Now buy red ones online.", [image("AAAA")]],
-            [1, "What's on my calendar?", [image("BBBB")]],
-          ] as const
-        ) {
-          (await nextRun(index)).settle(done);
-          await reached(store, id, "completed");
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: message,
-            message,
-            imageAttachments: [...images],
-            directCommand: { person: "did:key:zPerson" },
+        await withWorkRoot(async ({ store, nextRun, enqueue, lane }) => {
+          let id = enqueue("a", {
+            ...DECLARED,
+            imageAttachments: [image("ROOT")],
           });
-          lane.kick();
-          id = store.get(id)!.continuedBy!;
-        }
-        const run = await nextRun(2);
+          for (
+            const [index, message, images] of [
+              [0, "Now buy red ones online.", [image("AAAA")]],
+              [1, "What's on my calendar?", [image("BBBB")]],
+            ] as const
+          ) {
+            (await nextRun(index)).settle(done);
+            await reached(store, id, "completed");
+            await recordRun(store, id, true);
+            store.acceptMessage(id, {
+              caller: "cfs:weaver",
+              idempotencyKey: message,
+              message,
+              imageAttachments: [...images],
+              directCommand: { person: "did:key:zPerson" },
+            });
+            lane.kick();
+            id = store.get(id)!.continuedBy!;
+          }
+          const run = await nextRun(2);
 
-        expect(run.spec.continueFrom).toBeUndefined();
-        expect(run.spec.imageAttachments).toEqual([
-          image("ROOT"),
-          image("AAAA"),
-          image("BBBB"),
-        ]);
+          expect(run.spec.continueFrom).toBeUndefined();
+          expect(run.spec.imageAttachments).toEqual([
+            image("ROOT"),
+            image("AAAA"),
+            image("BBBB"),
+          ]);
+          run.settle({ outcome: "cancelled" });
+        });
       });
+
+      it("gives an ordinary job after one that browsed the run of the nearest ordinary job before it", async () => {
+        await withWorkRoot(async ({ store, nextRun, enqueue, lane }) => {
+          let id = enqueue("a", { ...DECLARED, task: "What's in my inbox?" });
+          const ids = [id];
+          for (
+            const [index, words] of [
+              "Now buy red socks online.",
+              "Buy blue ones on amazon.com.",
+              "What's on my calendar?",
+            ].entries()
+          ) {
+            (await nextRun(index)).settle(done);
+            await reached(store, id, "completed");
+            if (index > 0) await recordRun(store, id, true);
+            store.acceptMessage(ids[0], {
+              caller: "cfs:weaver",
+              idempotencyKey: `m${index}`,
+              message: words,
+              directCommand: { person: "did:key:zPerson" },
+            });
+            lane.kick();
+            id = store.get(id)!.continuedBy!;
+            ids.push(id);
+          }
+          const last = await nextRun(3);
+
+          expect(ids.map((job) => store.get(job)?.browses)).toEqual([
+            undefined,
+            true,
+            true,
+            undefined,
+          ]);
+          expect(last.spec.continueFrom).toEqual({
+            runRoot: store.get(ids[0])?.report?.runRef,
+          });
+          last.settle({ outcome: "cancelled" });
+        });
+      });
+
+      for (const recorded of [true, false]) {
+        it(
+          `goes on from the run of a job whose agent started browsing runs, ${
+            recorded
+              ? "whose recorded state says nothing of browsing"
+              : "though its run root is gone"
+          }`,
+          async () => {
+            await withWorkRoot(async ({ store, nextRun, enqueue, lane }) => {
+              const id = enqueue("a", DECLARED);
+              (await nextRun(0)).settle(done);
+              await reached(store, id, "completed");
+              if (recorded) {
+                await recordRun(store, id, false);
+              } else {
+                store.recordBrowses(id);
+              }
+              store.acceptMessage(id, {
+                caller: "cfs:weaver",
+                idempotencyKey: "then",
+                message: "What did you find?",
+                directCommand: { person: "did:key:zPerson" },
+              });
+              lane.kick();
+              const run = await nextRun(1);
+
+              expect(store.get(id)?.browses).toBe(true);
+              expect(run.spec.continueFrom).toEqual({
+                runRoot: store.get(id)?.report?.runRef,
+              });
+              run.settle({ outcome: "cancelled" });
+            });
+          },
+        );
+      }
 
       it("fails a job whose conversation cannot be read, and goes on", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
@@ -2471,31 +2525,35 @@ describe("local-jobs/lane", () => {
         expect((await nextRun(0)).spec.task).toBe(REQUEST.task);
       });
 
-      it("gives an ordinary job whose host keeps sessions all that a job with no host is given but the command host's consent and person", async () => {
+      it("gives a job that may start browsing runs all that a job with no host is given, and `start_browsing`, but the command host's consent and person", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,
         });
         await lane.start();
-        const ordinary = {
+        const starting = {
           ...DECLARED,
           task: "What's in my inbox?",
           instructions: "Answer briefly.",
         };
-        const id = enqueue("a", ordinary);
+        const id = enqueue("a", starting);
         const withHost = await nextRun(0);
+        const host = lane.browserHost(id);
         withHost.settle({ outcome: "cancelled" });
         await reached(store, id, "cancelled");
-        const { browserHost: _host, ...hostless } = ordinary;
+        const { browserHost: _host, ...hostless } = starting;
         enqueue("b", hostless);
         const without = await nextRun(1);
 
         expect(withHost.spec).toEqual({
           ...without.spec,
+          tools: STARTING_TOOLS,
           instructions: "Answer briefly.",
         });
         // A job with no host is shown its context, as before sessions.
         expect(without.spec.instructions).toContain(JSON.stringify(CONSENT));
-        expect(withHost.options.browserHost).toBeUndefined();
+        expect(without.spec.tools).toEqual(ASK.tools);
+        expect(withHost.options.browserHost).toBe(host);
+        expect(without.options.browserHost).toBeUndefined();
       });
 
       it("runs a job that declared one with its host, and closes the host when the job ends", async () => {
@@ -2509,13 +2567,7 @@ describe("local-jobs/lane", () => {
         const host = lane.browserHost(id)!;
         expect(run.options.browserHost).toBe(host);
         expect(run.spec).toMatchObject({
-          tools: [
-            "browser_sessions",
-            "browser_act",
-            "ask_agent",
-            "loom_search_released",
-            "state_need",
-          ],
+          tools: STARTING_TOOLS,
           subagentProfiles: [],
         });
         const open = host.perform({
@@ -2553,6 +2605,7 @@ describe("local-jobs/lane", () => {
           subagent: "run-1.subagent.1",
           status: "answered",
           value: true,
+          label: { confidentiality: ["did:key:zSpace"] },
         });
         expect(store.get(id)?.receipts).toEqual([{
           type: "answer",
@@ -2561,346 +2614,458 @@ describe("local-jobs/lane", () => {
           subagent: "run-1.subagent.1",
           status: "answered",
           value: true,
+          label: { confidentiality: ["did:key:zSpace"] },
         }]);
+        // Its agent never started a browsing run.
+        expect(store.get(id)?.browses).toBeUndefined();
         run.settle({ outcome: "cancelled" });
         await reached(store, id, "cancelled");
       });
 
-      it("gives a job whose task needs the person's data, or that they did not consent to, no host and no browsing tools, though it declared one", async () => {
-        for (
-          const ordinary of [
-            { task: "What's in my inbox?" },
-            { context: { person: "did:key:zPerson" } },
-          ]
-        ) {
-          const { lane, nextRun, enqueue } = laneWith({ profiles: BROWSING });
-          await lane.start();
-          enqueue("a", { ...DECLARED, ...ordinary });
-          const run = await nextRun(0);
+      it("ends the standing grant, and the browsing scope, of a running job when the command host says they end, and of no other job", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+          // Both jobs are background jobs, and one slot is held for a person.
+          maxConcurrent: 3,
+        });
+        await lane.start();
+        const first = enqueue("a", {
+          ...DECLARED,
+          context: { ...CONSENT, wants: ["want-1"] },
+        });
+        const second = enqueue("b", {
+          ...DECLARED,
+          context: {
+            ...CONSENT,
+            wants: ["want-2"],
+            standingGrants: [{ want: "want-2", text: "reorder socks" }],
+          },
+        });
+        const [one, two] = [await nextRun(0), await nextRun(1)];
+        const change = { want: "want-1", person: "did:key:zPerson" };
+        const [oneEnds, twoEnds] = [one, two].map(({ options }) => ({
+          grant: options.browsing!.standingGrantEnds!,
+          scope: options.browsing!.scopeEnds!,
+        }));
 
-          expect(run.options.browserHost).toBeUndefined();
-          expect(run.options.browsing).toBeUndefined();
-          expect(run.spec.tools).toEqual(ASK.tools);
+        lane.wantChanged({ ...change, live: true, grant: "reorder socks" });
+        expect(oneEnds.grant.aborted).toBe(false);
+        lane.wantChanged({ ...change, live: true, grant: null });
+        expect(oneEnds.grant.aborted).toBe(true);
+        expect(twoEnds.grant.aborted).toBe(false);
+        expect(oneEnds.scope.aborted).toBe(false);
+        lane.wantChanged({
+          ...change,
+          want: "want-2",
+          live: false,
+          grant: null,
+        });
+        expect(twoEnds).toMatchObject({
+          grant: { aborted: true },
+          scope: { aborted: true },
+        });
+        expect(oneEnds.scope.aborted).toBe(false);
+        one.settle({ outcome: "cancelled" });
+        two.settle({ outcome: "cancelled" });
+        await reached(store, first, "cancelled");
+        await reached(store, second, "cancelled");
+      });
+
+      it("holds a job it finds queued at its start until the command host has sent what it owed, when launched to say it sends wants, and only then", async () => {
+        for (const hostSendsWants of [true, false]) {
+          const store = LocalJobStore.open(":memory:");
+          const added = store.enqueue("cfs:weaver", "ask", "a", {
+            ...DECLARED,
+            context: CONSENT,
+          });
+          if (!("job" in added)) throw new Error("the job was not added");
+          const { lane, nextRun } = laneWith({
+            profiles: BROWSING,
+            store,
+            hostSendsWants,
+          });
+
+          await lane.start();
+          const state = store.get(added.job.id)?.state;
+          if (store.wantsDelivered()) lane.kick();
+          const run = await nextRun(0);
+          run.settle({ outcome: "cancelled" });
+          await lane.stop();
+
+          expect(state).toBe(hostSendsWants ? "queued" : "running");
         }
       });
 
-      for (
-        const { first, then, consented, browses, continues } of [
-          // Words that lean on what was said need the earlier run, and words
-          // that ask for the web by themselves do not.
-          { first: "Buy me blue socks.", then: "What did you find?" },
-          { first: "Buy me blue socks.", then: "Now buy the second one." },
-          {
-            first: "Buy me blue socks.",
-            then: "Now buy red ones.",
-            continues: false,
-          },
-          // Without consent of their own, words hold nothing a job read.
-          {
-            first: "Buy me blue socks.",
-            then: "What did you find?",
-            consented: false,
-            browses: false,
-            continues: false,
-          },
-          // The web, then the person's data.
-          {
-            first: "Buy me blue socks.",
-            then: "Put it on my calendar.",
-            browses: false,
-            continues: false,
-          },
-          // The web, then the fabric.
-          {
-            first: "Buy me blue socks.",
-            then: "Make me a pomodoro timer.",
-            browses: false,
-            continues: false,
-          },
-          // The person's data, then the web, which starts anew.
-          {
-            first: "What's in my inbox?",
-            then: "Buy me blue socks.",
-            continues: false,
-          },
-          {
-            first: "What's in my inbox?",
-            then: "What did you find?",
-            browses: false,
-          },
-        ].map((given) => ({
-          consented: true,
-          browses: true,
-          continues: true,
-          ...given,
-        }))
-      ) {
-        it(
-          `runs "${then}"${
-            consented ? "" : ", without consent,"
-          } after "${first}" as a job that ${
-            browses ? "browses" : "does not browse"
-          }, ${continues ? "continuing" : "without"} the earlier run`,
-          async () => {
-            const { store, lane, nextRun, enqueue } = laneWith({
-              profiles: BROWSING,
-            });
-            await lane.start();
-            const id = enqueue("a", { ...DECLARED, task: first });
-            (await nextRun(0)).settle({
-              outcome: "completed",
-              structuredResult: {},
-              handleTable: {} as never,
-              recordedRun: true,
-            });
-            await reached(store, id, "completed");
-            const accepted = store.acceptMessage(id, {
+      it("starts no job while it starts, though the command host says it has sent what it owed then, and starts the held job once it has started", async () => {
+        const store = LocalJobStore.open(":memory:");
+        const added = store.enqueue("cfs:weaver", "ask", "a", {
+          ...DECLARED,
+          context: CONSENT,
+        });
+        if (!("job" in added)) throw new Error("the job was not added");
+        const { lane, nextRun } = laneWith({
+          profiles: BROWSING,
+          store,
+          hostSendsWants: true,
+        });
+
+        const starting = lane.start();
+        const held = store.wantsDelivered();
+        lane.kick();
+        const whileStarting = store.get(added.job.id)?.state;
+        await starting;
+        const run = await nextRun(0);
+        run.settle({ outcome: "cancelled" });
+        await lane.stop();
+
+        expect(held).toBe(true);
+        expect(whileStarting).toBe("queued");
+      });
+
+      it("starts a job whose browsing scope or grant has already ended without them, and keeps no record for it", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        store.wantChanged({
+          want: "want-1",
+          person: "did:key:zPerson",
+          live: false,
+          grant: null,
+        });
+        const ended = enqueue("a", {
+          ...DECLARED,
+          context: { ...CONSENT, wants: ["want-1"] },
+        });
+        const run = await nextRun(0);
+        const browsing = run.options.browsing!;
+        run.settle({ outcome: "cancelled" });
+        await reached(store, ended, "cancelled");
+
+        expect(browsing.scopeEnds?.aborted).toBe(true);
+        expect(browsing.scopeRecord).toBeUndefined();
+        expect(browsing.standingGrants).toBeUndefined();
+        expect(browsing.authorizedBy).toBe(store.get(ended)?.authorizedBy);
+      });
+
+      it("records that a job browses when its agent starts a browsing run, before that receipt or anything after it reaches the job's record, and not for a refused start or any other receipt", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const id = enqueue("a", DECLARED);
+        const run = await nextRun(0);
+        const seen: [string, boolean][] = [];
+        const stop = store.subscribe((jobId, event) => {
+          if (jobId === id) {
+            seen.push([event.kind, store.get(id)?.browses === true]);
+          }
+        });
+        const { onReceipt } = run.options.browsing!;
+        await onReceipt!({
+          type: "answer",
+          at: "2026-12-10T00:00:00.000Z",
+          run: "job-run.browsing.1",
+          subagent: "job-run.browsing.1.subagent.1",
+          status: "answered",
+          value: true,
+        });
+        await onReceipt!(startReceipt("refused"));
+        const message = { role: "assistant" as const, content: "Looking." };
+        await run.options.onEvent?.({ message, transcript: [message] });
+        expect(store.get(id)?.browses).toBeUndefined();
+        await onReceipt!(startReceipt("started"));
+        await run.options.onEvent?.({
+          message,
+          transcript: [message, message],
+        });
+        stop();
+        run.settle({ outcome: "cancelled" });
+        await reached(store, id, "cancelled");
+
+        expect(seen).toEqual([
+          ["receipt", false],
+          ["receipt", false],
+          ["text", false],
+          ["receipt", true],
+          ["text", true],
+        ]);
+        expect(
+          store.get(id)?.receipts?.map(({ type, outcome }) => ({
+            type,
+            outcome,
+          })),
+        ).toEqual([
+          { type: "answer", outcome: undefined },
+          { type: "start", outcome: "refused" },
+          { type: "start", outcome: "started" },
+        ]);
+      });
+
+      it("gives a job `start_browsing`, its host and its person whatever its words ask for, with the intent of the person's consent where they gave it", async () => {
+        for (
+          const [words, context, consented] of [
+            ["What's in my inbox?", CONSENT, true],
+            ["Buy me blue socks.", { person: "did:key:zPerson" }, false],
+          ] as const
+        ) {
+          const { lane, nextRun, enqueue } = laneWith({ profiles: BROWSING });
+          await lane.start();
+          const id = enqueue("a", { ...DECLARED, task: words, context });
+          const run = await nextRun(0);
+          const host = lane.browserHost(id);
+          run.settle({ outcome: "cancelled" });
+          await lane.stop();
+
+          expect(run.options.browserHost).toBe(host);
+          expect(run.options.browsing?.person).toBe("did:key:zPerson");
+          expect(run.options.browsing?.authorizedBy !== undefined).toBe(
+            consented,
+          );
+          expect(run.spec.tools).toEqual(STARTING_TOOLS);
+          expect(run.spec.subagentProfiles).toEqual([]);
+        }
+      });
+
+      for (const started of [true, false]) {
+        for (const consented of [true, false]) {
+          it(
+            `runs a follow-up${
+              consented ? "" : ", without consent,"
+            } to a job whose agent started ${
+              started ? "a browsing run" : "none"
+            } as a job that may start them, going on from the earlier run in the conversation's workspace`,
+            async () => {
+              const { store, lane, nextRun, enqueue } = laneWith({
+                profiles: BROWSING,
+              });
+              await lane.start();
+              const id = enqueue("a", DECLARED);
+              const first = await nextRun(0);
+              if (started) {
+                await first.options.browsing!.onReceipt!(
+                  startReceipt("started"),
+                );
+              }
+              first.settle(done);
+              await reached(store, id, "completed");
+              const accepted = store.acceptMessage(id, {
+                caller: "cfs:weaver",
+                idempotencyKey: "then",
+                message: "What did you find?",
+                ...(consented
+                  ? { directCommand: { person: "did:key:zPerson" } }
+                  : {}),
+              });
+              expect(accepted).toMatchObject({ created: true });
+              lane.kick();
+              const run = await nextRun(1);
+              const followUp = store.get(id)!.continuedBy!;
+
+              expect(store.get(id)?.browses).toBe(started ? true : undefined);
+              expect(store.get(followUp)?.browses).toBeUndefined();
+              expect(run.options.browserHost).toBe(lane.browserHost(followUp));
+              expect(run.options.browsing?.person).toBe("did:key:zPerson");
+              expect(run.options.browsing?.authorizedBy !== undefined).toBe(
+                consented,
+              );
+              expect(run.spec.tools).toEqual(STARTING_TOOLS);
+              expect(run.spec.task).toBe("What did you find?");
+              expect(run.spec.continueFrom).toEqual({
+                runRoot: store.get(id)?.report?.runRef,
+              });
+              expect(run.options.workspace).toBe(
+                join("/work/local", id, "workspace"),
+              );
+              expect(first.options.workspace).toBe(run.options.workspace);
+              run.settle({ outcome: "cancelled" });
+              await lane.stop();
+            },
+          );
+        }
+      }
+
+      it("keeps the label of every job's result beside it, and none for a result the run gave no label", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        for (
+          const [key, task, label] of [
+            ["a", "Buy me blue socks.", { confidentiality: ["did:key:zA"] }],
+            ["b", "What's in my inbox?", { confidentiality: ["did:key:zB"] }],
+            ["c", "What's in my inbox?", undefined],
+          ] as const
+        ) {
+          const id = enqueue(key, { ...DECLARED, task });
+          const run = await nextRun(["a", "b", "c"].indexOf(key));
+          run.settle({
+            outcome: "completed",
+            structuredResult: "Done.",
+            ...(label !== undefined
+              ? { label: { confidentiality: [...label.confidentiality] } }
+              : {}),
+            handleTable: {} as never,
+            recordedRun: true,
+          });
+          await reached(store, id, "completed");
+
+          expect(store.get(id)?.report?.resultLabel).toEqual(label);
+        }
+      });
+
+      it("lists the passages a completed result cites on the job, and none for a result that cites none", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const passage = {
+          ref: "passage-1",
+          site: "https://dentists.example",
+          text: "Dr. Lee, 1 Main St",
+          label: { confidentiality: ["did:key:zSpace"] },
+        };
+        const cited = enqueue("a", DECLARED);
+        const first = await nextRun(0);
+        first.settle({
+          outcome: "completed",
+          structuredResult: "Try [[passage-1]].",
+          passages: [passage],
+          handleTable: {} as never,
+          recordedRun: true,
+        });
+        await reached(store, cited, "completed");
+        const plain = enqueue("b", DECLARED);
+        const second = await nextRun(1);
+        second.settle(done);
+        await reached(store, plain, "completed");
+
+        expect(store.get(cited)?.passages).toEqual([passage]);
+        expect(store.get(plain)?.passages).toBeUndefined();
+      });
+
+      it("stores the text, the tool steps and the commands of each turn with the label they were written under, and none where the run gave none", async () => {
+        const { store, lane, nextRun, enqueue } = laneWith({
+          profiles: BROWSING,
+        });
+        await lane.start();
+        const id = enqueue("a", DECLARED);
+        const run = await nextRun(0);
+        const message = { role: "assistant" as const, content: "Found it." };
+        const label = { confidentiality: ["did:key:zSpace"] };
+
+        const step = {
+          role: "assistant" as const,
+          content: "",
+          toolCalls: [{
+            id: "c",
+            type: "function" as const,
+            function: { name: "ask_agent", arguments: "{}" },
+          }],
+        };
+        await run.options.onEvent?.({
+          message,
+          transcript: [message],
+          label,
+        });
+        await run.options.onEvent?.({
+          message: step,
+          transcript: [message, step],
+          label,
+        });
+        const ran = {
+          role: "tool" as const,
+          toolCallId: "c",
+          toolName: "run_command",
+          content: JSON.stringify({
+            status: "executed",
+            outcome: { ok: true, id: "search.query" },
+            entry: { status: "admitted", value: { outputs: { hits: 1 } } },
+          }),
+        };
+        await run.options.onEvent?.({
+          message: ran,
+          transcript: [message, step, ran],
+          label,
+        });
+        await run.options.onEvent?.({
+          message,
+          transcript: [message, step, ran, message],
+        });
+        run.settle({ outcome: "cancelled" });
+        await reached(store, id, "cancelled");
+
+        expect(
+          store.events(id).filter((event) => event.kind === "text").map((
+            event,
+          ) => event.body),
+        ).toEqual([
+          { turn: 1, text: "Found it.", label },
+          { turn: 3, text: "Found it." },
+        ]);
+        expect(
+          store.events(id).filter((event) => event.kind === "step").map((
+            event,
+          ) => event.body),
+        ).toEqual([
+          { turn: 2, tool: "ask_agent", label },
+          { turn: 2, tool: "ask_agent", label, returned: true },
+        ]);
+        expect(
+          store.events(id).filter((event) => event.kind === "command").map((
+            event,
+          ) => event.body),
+        ).toEqual([{
+          command: "search.query",
+          ok: true,
+          outputs: { hits: 1 },
+          label,
+        }]);
+      });
+
+      it("gives a job that may start browsing runs every message, each with the intent minted over it where the person consented, and one that may not only the words", async () => {
+        for (const role of ["direct-command", "context"] as const) {
+          const { store, lane, nextRun, enqueue } = laneWith({
+            profiles: new Map([["ask", {
+              ...ASK,
+              browserHost: true,
+              taskRole: role,
+            }]]),
+          });
+          await lane.start();
+          const id = enqueue("a", DECLARED);
+          const run = await nextRun(0);
+          const send = (key: string, message: string, consented: boolean) =>
+            store.acceptMessage(id, {
               caller: "cfs:weaver",
-              idempotencyKey: "then",
-              message: then,
+              idempotencyKey: key,
+              message,
               ...(consented
                 ? { directCommand: { person: "did:key:zPerson" } }
                 : {}),
             });
-            expect(accepted).toMatchObject({ created: true });
-            lane.kick();
-            const run = await nextRun(1);
+          send("m1", "Wool ones.", true);
+          send("m2", "Did my sister order the cake?", false);
+          send("m3", "And red ones.", true);
+          const taken = await run.options.takeMessages!(2);
+          run.settle({ outcome: "cancelled" });
+          await lane.stop();
 
-            expect(run.options.browserHost !== undefined).toBe(browses);
-            expect(run.spec.continueFrom).toEqual(
-              continues
-                ? { runRoot: store.get(id)?.report?.runRef }
-                : undefined,
-            );
-            expect(run.spec.task).toBe(then);
-            const followUp = store.get(id)!.continuedBy!;
-            expect(store.get(followUp)?.browses).toBe(
-              browses ? true : undefined,
-            );
-            // No job that browses shares a workspace with one that does not.
-            expect(run.options.workspace).toBe(
-              join(
-                dirname(run.options.workspace!),
-                browses ? "browsing-workspace" : "workspace",
-              ),
-            );
-          },
-        );
-      }
-
-      it("keeps the label of a browsing job's result beside it, and no other job's", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        for (
-          const [key, task, browses] of [
-            ["a", "Buy me blue socks.", true],
-            ["b", "What's in my inbox?", false],
-          ] as const
-        ) {
-          const id = enqueue(key, { ...DECLARED, task });
-          const run = await nextRun(key === "a" ? 0 : 1);
-          run.settle({
-            outcome: "completed",
-            structuredResult: "Done.",
-            label: { confidentiality: ["did:key:zSpace"] },
-            handleTable: {} as never,
-            recordedRun: true,
-          });
-          await reached(store, id, "completed");
-
-          expect(store.get(id)?.report?.resultLabel).toEqual(
-            browses ? { confidentiality: ["did:key:zSpace"] } : undefined,
+          const intent = expect.stringMatching(/^intent_/);
+          expect(taken).toEqual(
+            role === "direct-command"
+              ? [
+                { content: "Wool ones.", authorizedBy: intent },
+                "Did my sister order the cake?",
+                { content: "And red ones.", authorizedBy: intent },
+              ]
+              : [
+                "Wool ones.",
+                "Did my sister order the cake?",
+                "And red ones.",
+              ],
           );
         }
-      });
-
-      it("starts a follow-up to a run it may not go on from with the words of the conversation's jobs that browsed, messages to them included, and no others", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-          canContinueBrowsing: false,
-        });
-        await lane.start();
-        const id = enqueue("a", { ...DECLARED, task: "Buy me blue socks." });
-        const settle = (run: HeldRun) =>
-          run.settle({
-            outcome: "completed",
-            structuredResult: {},
-            handleTable: {} as never,
-            recordedRun: true,
-          });
-        const message = (key: string, words: string) =>
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: key,
-            message: words,
-            directCommand: { person: "did:key:zPerson" },
-          });
-        const first = await nextRun(0);
-        message("m1", "Wool ones.");
-        await first.options.takeMessages!(2);
-        settle(first);
-        await reached(store, id, "completed");
-        message("m2", "What is on my calendar?");
-        lane.kick();
-        const second = await nextRun(1);
-        settle(second);
-        const secondId = store.get(id)!.continuedBy!;
-        await reached(store, secondId, "completed");
-        message("m3", "Now buy red ones online.");
-        lane.kick();
-        const third = await nextRun(2);
-
-        expect(second.spec.instructions ?? "").not.toContain("blue socks");
-        expect(third.spec.continueFrom).toBeUndefined();
-        expect(third.spec.instructions).toContain(
-          "> Buy me blue socks.\n\n> Wool ones.",
-        );
-        expect(third.spec.instructions).not.toContain("calendar");
-      });
-
-      it("gives an ordinary job after one that browsed the run of the nearest ordinary job before it", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        let id = enqueue("a", { ...DECLARED, task: "What's in my inbox?" });
-        const ids = [id];
-        for (
-          const [index, words] of [
-            "Now buy red socks online.",
-            "Buy blue ones on amazon.com.",
-            "What's on my calendar?",
-          ].entries()
-        ) {
-          (await nextRun(index)).settle({
-            outcome: "completed",
-            structuredResult: {},
-            handleTable: {} as never,
-            recordedRun: true,
-          });
-          await reached(store, id, "completed");
-          store.acceptMessage(ids[0], {
-            caller: "cfs:weaver",
-            idempotencyKey: `m${index}`,
-            message: words,
-            directCommand: { person: "did:key:zPerson" },
-          });
-          lane.kick();
-          id = store.get(id)!.continuedBy!;
-          ids.push(id);
-        }
-        const last = await nextRun(3);
-
-        expect(ids.map((job) => store.get(job)?.browses)).toEqual([
-          undefined,
-          true,
-          true,
-          undefined,
-        ]);
-        expect(last.spec.continueFrom).toEqual({
-          runRoot: store.get(ids[0])?.report?.runRef,
-        });
-      });
-
-      it("quotes to a follow-up no words of an ordinary job, nor a message only it took", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-          canContinueBrowsing: false,
-        });
-        await lane.start();
-        const id = enqueue("a", { ...DECLARED, task: "Buy me blue socks." });
-        const first = await nextRun(0);
-        const message = (key: string, words: string) =>
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: key,
-            message: words,
-            directCommand: { person: "did:key:zPerson" },
-          });
-        message("m1", "Did my sister order the cake?");
-        message("m2", "Wool ones.");
-        first.settle({
-          outcome: "completed",
-          structuredResult: {},
-          handleTable: {} as never,
-          recordedRun: true,
-        });
-        await reached(store, id, "completed");
-        lane.kick();
-        const second = await nextRun(1);
-        await second.options.takeMessages!(2);
-        second.settle({
-          outcome: "completed",
-          structuredResult: {},
-          handleTable: {} as never,
-          recordedRun: true,
-        });
-        const secondId = store.get(id)!.continuedBy!;
-        await reached(store, secondId, "completed");
-        message("m3", "Now buy red ones online.");
-        lane.kick();
-        const third = await nextRun(2);
-
-        // The ordinary job took "Wool ones.", which the first never did.
-        expect(third.spec.instructions).toContain("> Buy me blue socks.");
-        expect(third.spec.instructions).not.toContain("Wool");
-        expect(third.spec.instructions).not.toContain("sister");
-      });
-
-      it("gives a job that browses only messages that may browse, and lets the first that may not, and all after it, open a follow-up", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        const id = enqueue("a", { ...DECLARED, task: "Buy me blue socks." });
-        const run = await nextRun(0);
-        const send = (key: string, message: string, consented = true) =>
-          store.acceptMessage(id, {
-            caller: "cfs:weaver",
-            idempotencyKey: key,
-            message,
-            ...(consented
-              ? { directCommand: { person: "did:key:zPerson" } }
-              : {}),
-          });
-        send("m1", "Wool ones.");
-        send("m2", "Did my sister order the cake?");
-        send("m3", "And red ones.");
-        const taken = await run.options.takeMessages!(2);
-
-        expect(taken).toEqual([{
-          content: "Wool ones.",
-          authorizedBy: expect.stringMatching(/^intent_/),
-        }]);
-        run.settle({
-          outcome: "completed",
-          structuredResult: {},
-          handleTable: {} as never,
-          recordedRun: true,
-        });
-        await reached(store, id, "completed");
-        lane.kick();
-        const next = await nextRun(1);
-        expect(next.spec.task).toBe("Did my sister order the cake?");
-        expect(next.options.browserHost).toBeUndefined();
-      });
-
-      it("gives a job that browses no message the person did not consent with", async () => {
-        const { store, lane, nextRun, enqueue } = laneWith({
-          profiles: BROWSING,
-        });
-        await lane.start();
-        const id = enqueue("a", { ...DECLARED, task: "Buy me blue socks." });
-        const run = await nextRun(0);
-        store.acceptMessage(id, {
-          caller: "cfs:weaver",
-          idempotencyKey: "m1",
-          message: "Wool ones.",
-        });
-
-        expect(await run.options.takeMessages!(2)).toEqual([]);
       });
 
       it("keeps the record of the job's browsing scope in the store", async () => {
@@ -2937,10 +3102,24 @@ describe("local-jobs/lane", () => {
         });
         await lane.start();
         enqueue("a", DECLARED);
+        const run = await nextRun(0);
 
-        expect((await nextRun(0)).options.browserHost).toBeUndefined();
+        expect(run.options.browserHost).toBeUndefined();
+        expect(run.options.browsing).toBeUndefined();
+        expect(run.spec.tools).toEqual(ASK.tools);
+        expect(run.spec.subagentProfiles).toEqual([]);
       });
 
+      it("fails a job whose profile admits no browser host before running it", async () => {
+        const { store, lane, runs, enqueue } = laneWith();
+        await lane.start();
+        const id = enqueue("a", DECLARED);
+
+        expect(await reached(store, id, "failed")).toMatchObject({
+          errorCode: PROFILE_UNAVAILABLE,
+        });
+        expect(runs).toEqual([]);
+      });
       it("gives a job that declared none no host, and no browsing tools", async () => {
         const { lane, nextRun, enqueue } = laneWith({ profiles: BROWSING });
         await lane.start();

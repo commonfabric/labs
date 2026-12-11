@@ -205,11 +205,11 @@ describe("fabrichat-manager", () => {
       string,
       unknown
     >;
-    expect(requests["d-linked"]).toEqual({
+    expect(requests["d-linked"]).toMatchObject({
       status: "refused",
       reason: "The counterpart is this user.",
     });
-    expect(requests["d-text"]).toEqual({
+    expect(requests["d-text"]).toMatchObject({
       status: "refused",
       reason: "The counterpart is not a principal.",
     });

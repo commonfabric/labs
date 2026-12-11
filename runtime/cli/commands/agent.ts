@@ -89,6 +89,7 @@ export interface AgentRunnerCommandOptions {
   localJobsStore?: string;
   maxConcurrentLocal?: number;
   localOnly?: boolean;
+  hostSendsWants?: boolean;
 }
 
 /**
@@ -518,6 +519,7 @@ export function resolveLocalJobsConfig(
       ["--local-jobs-store", options.localJobsStore],
       ["--max-concurrent-local", options.maxConcurrentLocal],
       ["--local-only", options.localOnly],
+      ["--host-sends-wants", options.hostSendsWants],
     ].find(([, value]) => value !== undefined);
     if (stray !== undefined) {
       throw new ValidationError(
@@ -547,6 +549,7 @@ export function resolveLocalJobsConfig(
       ? { storePath: absPath(options.localJobsStore) }
       : {}),
     maxConcurrent,
+    ...(options.hostSendsWants === true ? { hostSendsWants: true } : {}),
     workRoot: join(
       absPath(
         options.workRoot ??
@@ -931,6 +934,12 @@ export const createAgentCommand = (
     .option(
       "--local-only",
       "Serve local jobs and start no Fabric lane; needs no identity or API URL.",
+    )
+    .option(
+      "--host-sends-wants",
+      "The command host sends each change to its wants, and " +
+        "POST /wants/delivered after each start, which queued jobs that read " +
+        "the person's consent wait for.",
     )
     .action((options) => agentRunnerAction(options, deps));
 

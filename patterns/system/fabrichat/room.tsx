@@ -380,7 +380,8 @@ export type AddRequestsCell = Writable<
  * the one the viewer's manager decided for it, which `requests` records under
  * `addMemberOfferId()`: its `delivery`, or, where the manager refused to tell
  * the member, `access-only`, with the manager's reason as
- * `deliveryRefusal`. An add whose verdict hasn't landed keeps none.
+ * `deliveryRefusal`. An add whose verdict hasn't landed, or that the
+ * manager has discarded, keeps none.
  *
  * Every outcome is a copy of the viewer's record, never the record itself,
  * which would be stored as a link into the viewer's records. CFC derives a

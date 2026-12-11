@@ -163,9 +163,12 @@ the outcome, a membership or a refusal, once per revision. A user who saved a
 room has joined it, so the room is listed as a visit's join lists it. A
 space that declares no room, or that vetting refuses, is sent a `joinRoom`
 naming no room, which the manager refuses without reading anything, and which
-keeps the entry from being tried again until it changes; a visit to the room
-still joins it. An entry whose vetting fails otherwise is tried again at a
-later bring-up, and holds back no other entry. A membership adopted this way
+keeps the entry from being tried again until it changes, or until the manager
+discards the refusal
+([how long outcomes are kept](#how-long-outcomes-are-kept)), after which the
+next bring-up tries it once more; a visit to the room still joins it. An
+entry whose vetting fails otherwise is tried again at a later bring-up, and
+holds back no other entry. A membership adopted this way
 keeps the catalog entry's admission time as its `since`, so the room keeps its
 place in the list. The manager's handling of the join writes only Home's
 records and sends the room no event, so adopting starts no room's piece; the
@@ -228,6 +231,53 @@ the room's space and needs no profile: a member offered the room by a profile
 is on its roster already, and a host lists a member the roster misses when
 they open the room
 ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
+
+### How long outcomes are kept
+
+Every outcome the manager records in `requests` is dated with the handler
+clock's reading, as `at`. Each time it records one, by any act, it sends an
+event of its own (`pruneOutcomes`) that discards each `done` or `refused`
+outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
+`manager.tsx`), and, of those left, all but the latest 200 with the new one
+among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
+outcomes dated alike, the greatest ids. The new one is never discarded. The
+outcome of a catalog entry's adoption, under the adoption request id for the
+entry the catalog holds at its current revision (`marksAdoption()`), is not
+counted, and is discarded only by age: it marks the entry tried, and an account
+with more such entries than the count would otherwise discard its markers, and
+every other outcome, as each bring-up tried the entries again. An outcome under
+an id of that form that marks no entry the catalog holds, at a revision it no
+longer has or for a space it doesn't list, is counted like any other, so the
+outcomes left uncounted are at most one per catalog entry. Discarding reads the
+catalog for that. An outcome it finds undated is dated then, so it is kept for
+fifteen days from that event, unless the count discards it at once; for such an
+outcome, `at` is when it was found. A `pending` outcome is neither dated nor
+discarded. So `requests` holds at most a little over 200 outcomes besides
+adoptions', and two records apart by more than fifteen days leave none of the
+earlier's outcomes behind. Discarding reads every outcome, and an outcome
+recorded from labeled data carries that label, so it runs apart from the act
+that sent it: a start that read every outcome would be held to each one's label,
+and refused its write into the new room's space.
+
+What reads a discarded outcome reads it as never recorded. A start sent again
+under its id starts afresh, as
+[`ChatManagerOutput`](ChatManagerOutput.md#facts) says. A room's add whose
+verdict is discarded shows no `delivery` again
+([`ChatRoomOutput`](ChatRoomOutput.md#facts)). A catalog entry whose adoption
+refusal is discarded, fifteen days after it was recorded, is tried again at
+the next bring-up ([adopting](#adopting-the-catalogs-rooms)), and its refusal
+recorded anew.
+
+Each start's outcome is also shown to the session that sent it, in that
+session's `startOutcomes`, which holds the latest sixteen
+(`START_OUTCOMES_KEPT`), each a copy of the outcome as recorded. The start
+sends it there in an event of its own (`listStartOutcome`), which runs as the
+session that sent the start, so that no start reads the outcomes listed
+before it, for the same reason. A start sent again under an id already
+decided changes nothing else, and is shown its outcome again, so a session
+that resends a start learns its outcome there while `requests` keeps it; a
+refusal shows the recorded reason, which for a counterpart that is no
+principal leaves out the text the session sent.
 
 ## Creating a room
 
