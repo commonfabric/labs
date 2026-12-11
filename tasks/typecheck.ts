@@ -167,6 +167,7 @@ const DIRS = [
   "runtime/state-inspector",
   "base/static/scripts",
   "base/static/test",
+  "base/ci",
   "base/test-support",
   "base/text",
   "runtime/toolshed",

@@ -40,8 +40,7 @@ import {
   type RecordSurface,
   type Suite,
   type UnitRequest,
-} from "./suite.ts";
-import type { CapabilityId } from "../ci-capabilities.ts";
+} from "@commonfabric/ci/suite";
 import {
   collectVintages,
   VINTAGE_GATE,
@@ -528,6 +527,28 @@ export const HISTORY_GATES: readonly Gate[] = [
 ];
 
 /**
+ * The command that runs `deno <run…>` under `run-recorded`, which records
+ * the run as the identity `name` of kind `kind` in the `repo` scope.
+ */
+export function recordedCommand(
+  kind: string,
+  name: string,
+  run: readonly string[],
+): string[] {
+  return [
+    Deno.execPath(),
+    "task",
+    "run-recorded",
+    kind,
+    "repo",
+    name,
+    "--",
+    Deno.execPath(),
+    ...run,
+  ];
+}
+
+/**
  * A suite of repository gates. Each gate is one unit holding one
  * identity, and running it is the whole of what a lane does with it, so
  * there is nothing finer to reach.
@@ -535,7 +556,7 @@ export const HISTORY_GATES: readonly Gate[] = [
 function gateSuite(
   id: string,
   gates: readonly Gate[],
-  needs: readonly CapabilityId[],
+  needs: readonly string[],
 ): Suite {
   const byName = new Map(gates.map((gate) => [gate.name, gate]));
   const recordSurfaces: RecordSurface[] = [
@@ -571,18 +592,10 @@ function gateSuite(
         const gate = byName.get(request.unit);
         if (gate === undefined) continue;
         invocations.push({
-          command: [
-            Deno.execPath(),
-            "task",
-            "run-recorded",
-            gate.kind,
-            "repo",
-            gate.name,
-            "--",
-            Deno.execPath(),
+          command: recordedCommand(gate.kind, gate.name, [
             ...gate.run,
             ...gate.args?.({ base }) ?? [],
-          ],
+          ]),
           cwd: gate.cwd === undefined
             ? context.root
             : `${context.root}/${gate.cwd}`,
@@ -695,19 +708,11 @@ async function cfcheckSuite(root: string): Promise<Suite> {
         .filter((unit) => known.has(unit));
       if (chosen.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "typecheck",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("typecheck", name, [
           "task",
           name,
           ...onlyArguments(chosen, chosen.length === units.length),
-        ],
+        ]),
         cwd: context.root,
       }]);
     },
@@ -762,22 +767,11 @@ async function patternCompatSuite(root: string): Promise<Suite> {
       if (keys.length === 0) return Promise.resolve([]);
       const whole = keys.length === units.length;
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("gate", name, [
           "task",
           name,
-          ...onlyArguments(
-            keys.map((key) => byKey.get(key)!),
-            whole,
-          ),
-        ],
+          ...onlyArguments(keys.map((key) => byKey.get(key)!), whole),
+        ]),
         cwd: context.root,
       }]);
     },
@@ -889,19 +883,11 @@ async function patternVintageSuite(root: string): Promise<Suite> {
         .filter((unit) => known.has(unit));
       if (chosen.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          VINTAGE_GATE,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("gate", VINTAGE_GATE, [
           "task",
           VINTAGE_GATE,
           ...onlyArguments(chosen, chosen.length === units.length),
-        ],
+        ]),
         cwd: context.root,
       }]);
     },

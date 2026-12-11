@@ -131,10 +131,26 @@ that is when none is named. The same rename applies to every variant.
   is otherwise under the user cache directory
   (`~/.cache/common-fabric/test-records`). The root is deliberately not in
   the temporary directory: a spool must survive a reboot to be swept.
-- `TEST_RECORDS_BUCKET` / `TEST_RECORDS_PREFIX` — the store coordinates,
-  defaulting to the infra-managed `cf-ci-metadata` bucket and this
-  repository's `labs/test-records` dataset. The workflows read them from
-  Actions variables managed by the infra repository.
+
+Where records go is not read from the environment. Every repository's record
+store is the `store` of its `Repository` value. A repository of the
+`commonfabric` organization builds it with `commonfabricStore()` in
+`base/ci/src/record-store.ts`, the organization's shared store: a repository
+named `commonfabric/<key>` keeps its records in the `<key>/test-records` dataset
+area of the `cf-ci-metadata` bucket, and its manifests in the
+`<key>/test-selection` area beside it. This repository's name is `REPO` in
+`tasks/test-records-config.ts`, so its areas are `labs/test-records` and
+`labs/test-selection` (`LABS_STORE` there), and a workflow and a workstation
+both write and read there.
+
+The machinery that moves and reads records in continuous integration, the lanes,
+the relay, the compactor, the report and the test-selection publisher among it,
+is the workspace package `@commonfabric/ci` (`base/ci`). A repository describes
+itself to it with one `Repository` value (`base/ci/src/repository.ts`), and this
+repository's is `LABS` in `tasks/ci-repository.ts`, which its entry scripts under
+`tasks/` hand the package. [The test-selection
+guide](test-selection.md#where-the-machinery-lives) says what that value
+holds.
 
 ## Getting a key
 
@@ -317,9 +333,10 @@ workflow — the only CI principal that can write to the store — runs once per
 attempt, composes each of that attempt's artifacts' context from the
 trusted event payload, and creates one object per artifact, dated by that
 attempt's start.
-Same-repository runs always ship. A fork run ships only when its actor is on the
-infra-managed team member list, which is what lets team members' personal-fork
-pull requests report while the store accepts nothing authored by anyone else;
+Same-repository runs always ship. A fork run ships only when both the account
+that owns the fork and the run's actor are on the infra-managed team member
+list, which is what lets team members' personal-fork pull requests report while
+the store accepts nothing authored by anyone else;
 other fork runs still run their tests normally and ship no records. Re-running
 the relay, or dispatching it with a run id and an attempt number, re-ships that
 attempt idempotently; a dispatch naming no attempt re-ships the run's latest.
@@ -351,7 +368,7 @@ Objects are gzip-encoded NDJSON served with transcoding, so a plain fetch
 receives text. `base/test-support/src/records/store-reader.ts` is the
 validating reader; the readers built on it:
 
-- `tasks/test-records-report.ts` — collisions, high-churn identity
+- `tasks/ci.ts records-report` — collisions, high-churn identity
   families, and the over-sixty-seconds list (`--gate` turns that list into
   the ratchet's exit status). A single day holds tens of thousands of
   objects, so it reads them several at a time, and a day it cannot list or
@@ -365,7 +382,7 @@ validating reader; the readers built on it:
   for a window read in part, which is a ratchet that could not check
   rather than one that failed. It is run by hand: no workflow and no
   `deno task` entry invokes it.
-- `tasks/test-records-compact.ts` — rewrites each closed day of raw
+- `tasks/ci.ts records-compact` — rewrites each closed day of raw
   records as a manifest and a few tens of rollup shards under
   `aggregated/`, sized so that a shard is a string a reader can hold;
   `--plan` reads the listing alone and shows what it would do without
@@ -383,9 +400,11 @@ validating reader; the readers built on it:
 - `dashboard/test-records-history.ts` — the dashboard's collector:
   cached per-identity daily series shaped for `trend.ts`.
 
-Readers that join history across renames apply the alias file through
-`loadAliasResolver` in `@commonfabric/test-support/records`, which the
-report tool and the dashboard collector already do. A duration a consumer
+Readers that join history across renames apply the alias files through
+`loadAliasResolver` in `@commonfabric/test-support/records`, handed the
+repository's alias directory (`ALIAS_DIRECTORY` in
+`tasks/test-records-config.ts` here), as the report tool and the dashboard
+collector do. A duration a consumer
 reports or fits comes from passing records alone, for the reason the
 specification gives; run, failure and skip counts come from every record.
 
@@ -410,7 +429,7 @@ uncovered lines, and three things read them back: the test-selection
 publisher's coverage baselines, the dashboard's coverage debt tile, and the
 report a `main` run posts on its pull request. ["Coverage figures in the
 record store"](COVERAGE.md#coverage-figures-in-the-record-store) says how.
-`tasks/lane-measurement.ts` composes the lane's names this recognizes. The
+`base/ci/src/lane-measurement.ts` composes the lane's names this recognizes. The
 normative account is ["Recording" in the
 specification](../specs/test-records.md#recording).
 
@@ -491,7 +510,7 @@ Three callers go through `recordingArguments()`. `tasks/workspace-tests.ts`
 appends its result to each member's `deno task test`, with the member's own
 records directory as the spool and a `CF_TEST_SKIP_LIST` the run inherits
 resolved to an absolute path. The two topology suites — `fileSuite` in
-`tasks/test-topology/suite.ts` and `unitSuite` in
+`base/ci/src/test-topology/suite.ts` and `unitSuite` in
 `tasks/test-topology/unit.ts` — reach it through `denoTestCommand()`,
 which builds every `deno test` command line they run and is handed the
 skip list `writeBatchSkipList()` wrote into the batch's own directory.
@@ -521,7 +540,9 @@ step. The lanes run every test and gate the topology declares, so a step that
 records by hand either records a check a suite already runs a second time
 against one commit, or records one no lane will ever run or select. `deno task
 check-test-topology` fails every such step, and says which of the two it is, on
-the pull request that adds it. A command with no suite to register it under is
+the pull request that adds it. It finds them through the repository's
+`recordedByHand()`, which here is `workflowRecords` in `tasks/ci-repository.ts`:
+every step under `.github` that wraps a command in `deno task run-recorded`. A command with no suite to register it under is
 one to leave unwrapped: ["Recording" in the
 specification](../specs/test-records.md#recording) says that a check no lane can
 be asked to run is not recorded.
@@ -576,8 +597,10 @@ is the work queue for that. The list is built from passing executions, so
 a failure that a wait's safety net ended at its bound does not put a test
 on it.
 
-A suite names the setup it needs in `needs`, from the capabilities in
-`tasks/ci-capabilities.ts`. A lane opens the union of what its batches need,
+A suite names the setup it needs in `needs`, from the capabilities of its
+repository. This repository's are `CAPABILITIES` in `tasks/ci-capabilities.ts`,
+which joins the common capabilities `@commonfabric/ci/capabilities` exports,
+such as `deno` and `browser`, to this repository's own. A lane opens the union of what its batches need,
 each capability once, and every capability is idempotent. Several ways of
 providing one thing are separate capabilities, and a suite names the one it
 needs. `toolshed` runs a server from source, which serves the API and no shell,

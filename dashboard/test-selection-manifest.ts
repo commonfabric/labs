@@ -41,11 +41,14 @@ import {
   MANIFEST_SCHEMA_VERSION,
   objectUrl,
   parseManifest,
-  SELECTION_AREA,
   testIdentityKey,
   type WithheldEntry,
   writtenAhead,
 } from "@commonfabric/test-support/records";
+import {
+  generatedAtOf,
+  manifestPrefix,
+} from "@commonfabric/ci/selection/store";
 
 import type { CiDataset } from "./config.ts";
 
@@ -56,14 +59,7 @@ import type { CiDataset } from "./config.ts";
  * listing inside the folder, since a bare "v1" prefix also matches "v10".
  */
 export function selectionPrefix(dataset: CiDataset): string {
-  return `${dataset.store.selection}/${SELECTION_AREA}/`;
-}
-
-/** The generation time in a manifest's object name, when it is one. */
-export function generatedAtOf(objectName: string): string | undefined {
-  return objectName.match(
-    /\/manifest-(\d{4}-\d{2}-\d{2}T[0-9:.]+Z)-[^/]*\.json\.gz$/,
-  )?.[1];
+  return `${manifestPrefix(dataset.store)}/`;
 }
 
 /**

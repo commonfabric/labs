@@ -49,7 +49,6 @@ export {
 } from "./paths.ts";
 export type { Environment } from "./paths.ts";
 export {
-  ALIAS_DIRECTORY,
   ALIAS_FILE_SUFFIX,
   aliasGraphProblems,
   aliasKeyOf,

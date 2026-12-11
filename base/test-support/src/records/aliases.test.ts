@@ -469,16 +469,35 @@ describe("aliases", () => {
       ).toEqual({ k: "unit", s: "patisserie", n: "glaze > cures" });
     });
 
-    it("returns an empty resolver for a missing directory", async () => {
-      const resolver = await loadAliasResolver(join(directory, "absent"));
+    it("returns an empty resolver for an empty directory", async () => {
+      const resolver = await loadAliasResolver(directory);
       expect(resolver.empty).toBe(true);
     });
 
-    it("finds the repository's own alias directory with no path given", async () => {
-      const resolver = await loadAliasResolver();
-      expect(resolver.empty).toBe(false);
-      const identity = { k: "unit", s: "bakery", n: "unmapped" };
-      expect(resolver.resolve(identity, "2026/08/10")).toEqual(identity);
+    it("refuses a missing directory", async () => {
+      await expect(loadAliasResolver(join(directory, "absent"))).rejects
+        .toThrow("is not an alias directory");
+    });
+
+    it("refuses a file where the directory should be", async () => {
+      const file = join(directory, "aliases");
+      await Deno.writeTextFile(file, "");
+      await expect(loadAliasResolver(file)).rejects
+        .toThrow("is not an alias directory");
+    });
+
+    it("throws a failure to look at the path rather than reading it as absent", async () => {
+      // A directory nobody may enter hides what is inside it, which is not
+      // the same as there being nothing there.
+      const locked = join(directory, "locked");
+      await Deno.mkdir(join(locked, "aliases"), { recursive: true });
+      await Deno.chmod(locked, 0o000);
+      try {
+        await expect(loadAliasResolver(join(locked, "aliases"))).rejects
+          .toThrow(Deno.errors.PermissionDenied);
+      } finally {
+        await Deno.chmod(locked, 0o700);
+      }
     });
   });
 });

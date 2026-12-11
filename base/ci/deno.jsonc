@@ -1,0 +1,57 @@
+{
+  // Dependency guide: ../../docs/development/DEPENDENCIES.md
+  "name": "@commonfabric/ci",
+  "version": "0.1.0",
+  "exports": {
+    "./capabilities": "./src/ci-capabilities.ts",
+    "./check-topology": "./src/check-test-topology.ts",
+    "./coverage-comment": "./src/post-coverage-comment.ts",
+    "./coverage-gate": "./src/coverage-gate.ts",
+    "./coverage-gates": "./src/test-topology/coverage-gates.ts",
+    "./coverage-metrics": "./src/coverage-metrics.ts",
+    "./coverage-report": "./src/coverage-report.ts",
+    "./explain": "./src/test-selection.ts",
+    "./for-testing-only": "./src/for-testing-only.ts",
+    "./github": "./src/ci-check-lib.ts",
+    "./lane": "./src/ci-lane.ts",
+    "./lane-measurement": "./src/lane-measurement.ts",
+    "./lcov": "./src/lcov.ts",
+    "./main-report": "./src/post-main-report.ts",
+    "./publish": "./src/test-selection-publish.ts",
+    "./records-compact": "./src/test-records-compact.ts",
+    "./records-gather": "./src/test-records-gather.ts",
+    "./records-relay": "./src/test-records-relay.ts",
+    "./records-report": "./src/test-records-report.ts",
+    "./record-store": "./src/record-store.ts",
+    "./repository": "./src/repository.ts",
+    "./selection/census": "./src/test-selection/census.ts",
+    "./selection/duration": "./src/test-selection/duration.ts",
+    "./selection/manifest": "./src/test-selection/manifest.ts",
+    "./selection/plan": "./src/test-selection/plan.ts",
+    "./selection/policy": "./src/test-selection/policy.ts",
+    "./selection/store": "./src/test-selection/store.ts",
+    "./step-summary": "./src/step-summary.ts",
+    "./suite": "./src/test-topology/suite.ts",
+    "./test-summary": "./src/test-summary.ts",
+    "./topology": "./src/test-topology.ts",
+    "./working-tree": "./src/working-tree.ts",
+    "./write-coverage-lcov": "./src/write-coverage-lcov.ts"
+  },
+  "tasks": {
+    "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    // The tests start Deno, git and unzip, serve and fetch from local
+    // servers, and read and write temporary trees, so they run with every
+    // permission, as the repository tools they serve do.
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --frozen=true -A src/",
+    "check": "deno check src/",
+    "fmt": "deno fmt src/",
+    "lint": "deno lint src/"
+  },
+  "compilerOptions": {
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": true
+  }
+}

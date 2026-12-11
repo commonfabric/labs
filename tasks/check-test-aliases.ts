@@ -31,7 +31,6 @@
 import { existsSync } from "@std/fs/exists";
 import { basename, dirname } from "@std/path";
 import {
-  ALIAS_DIRECTORY,
   ALIAS_FILE_SUFFIX,
   type AliasDirectory,
   aliasGraphProblems,
@@ -40,6 +39,7 @@ import {
   readAliasDirectory,
 } from "@commonfabric/test-support/records";
 import { defaultBase, git } from "./repository-files.ts";
+import { ALIAS_DIRECTORY } from "./test-records-config.ts";
 
 /** What the gate compares: the alias directory now, and at the merge base. */
 export type AliasDirectoryState = {

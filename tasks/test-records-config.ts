@@ -1,18 +1,26 @@
 /**
- * Repository-owned constants for test-run recording. The canonical
- * repository name is a constant rather than something derived from git
- * remotes, because clones and forks carry misleading remote names; the
- * store coordinates default to the infra-managed bucket and can be
- * overridden through the environment the workflows set from the
- * infra-managed Actions variables.
+ * Repository-owned constants for test-run recording and the personal keys
+ * that let a person's runs report. The canonical repository name is a
+ * constant rather than something derived from git remotes, because clones
+ * and forks carry misleading remote names. This module reaches nothing of
+ * the continuous-integration machinery but the record-store leaf, so the
+ * test runners that record a run load none of the rest through it.
  */
 
 import { basename, dirname, join } from "@std/path";
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
+import {
+  commonfabricStore,
+  type RecordsRepository,
+  type RecordStore,
+} from "@commonfabric/ci/record-store";
 
 /** Canonical name of this repository in every record context. */
 export const REPO = "commonfabric/labs";
+
+/** The workflow, under `.github/workflows`, whose runs hold the lanes. */
+export const CI_WORKFLOW = "deno.yml";
 
 /**
  * GCP project holding the per-person service accounts, and nothing else:
@@ -92,47 +100,33 @@ export function movedKeyPath(path: string): string | undefined {
  */
 export const REPORTING_REPOSITORIES = ["commonfabric/labs", "commonfabric/cfs"];
 
-/** A repository's dataset prefix: its name, then the dataset. */
-export function datasetPrefix(repository: string): string {
-  return `${repository.slice(repository.indexOf("/") + 1)}/test-records`;
-}
+/** Where this repository keeps its test-identity aliases, from its root. */
+export const ALIAS_DIRECTORY = "tasks/test-identity-aliases";
+
+/** Where this repository's runs' records go. */
+export const LABS_STORE: RecordStore = commonfabricStore(REPO);
 
 /**
- * The dataset prefixes of REPORTING_REPOSITORIES. This list must contain
- * the effective storePrefix() — the minting workflow checks that and
- * refuses to issue keys that could not write where uploads go.
+ * This repository, as the record tools see it. `LABS` spreads it, and a
+ * script holding a write token is handed this alone, loading none of the
+ * topology.
  */
-export const DATASET_PREFIXES = REPORTING_REPOSITORIES.map(datasetPrefix);
+export const LABS_RECORDS: RecordsRepository = {
+  name: REPO,
+  store: LABS_STORE,
+  aliases: ALIAS_DIRECTORY,
+};
 
 /**
- * The store bucket; TEST_RECORDS_BUCKET overrides. An unset Actions
- * variable interpolates as an empty string, which means the default.
+ * Dataset prefixes whose submissions/local/<username>/ folders in
+ * `LABS_STORE`'s bucket a minted key can write: the records area of each of
+ * `REPORTING_REPOSITORIES`, this repository's among them, so a minted key
+ * can always write where its uploads go. The minting workflow creates the
+ * key holder's folder under each prefix.
  */
-export function storeBucket(env: Environment = Deno.env.get): string {
-  const bucket = readEnv("TEST_RECORDS_BUCKET", env);
-  return bucket !== undefined && bucket.length > 0 ? bucket : "cf-ci-metadata";
-}
-
-/** This repository's dataset prefix; TEST_RECORDS_PREFIX overrides. */
-export function storePrefix(env: Environment = Deno.env.get): string {
-  const prefix = readEnv("TEST_RECORDS_PREFIX", env);
-  return prefix !== undefined && prefix.length > 0
-    ? prefix
-    : datasetPrefix(REPO);
-}
-
-/** Where this repository's relay creates CI objects. */
-export function ciSubmissionsPrefix(env: Environment = Deno.env.get): string {
-  return `${storePrefix(env)}/submissions/ci`;
-}
-
-/** Where a person's uploader creates local objects. */
-export function localSubmissionsPrefix(
-  username: string,
-  env: Environment = Deno.env.get,
-): string {
-  return `${storePrefix(env)}/submissions/local/${username}`;
-}
+export const DATASET_PREFIXES: readonly string[] = REPORTING_REPOSITORIES.map(
+  (name) => commonfabricStore(name).records,
+);
 
 /**
  * A personal key file is the service-account key JSON with one extra

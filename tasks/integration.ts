@@ -1,19 +1,8 @@
 #!/usr/bin/env -S deno run --allow-read --allow-write --allow-run --allow-env --allow-net
 
 /**
- * Integration test runner for the entire monorepo.
- *
- * Usage:
- *   deno task integration [package] [filter]
- *
- * Examples:
- *   deno task integration              # Run all integration tests
- *   deno task integration cli          # Run only cli integration tests
- *   deno task integration patterns counter  # Run patterns tests matching "counter"
- *
- * Environment:
- *   PORT_OFFSET - If set, uses this offset and stops existing servers first.
- *                 If not set, picks a random offset and cleans up after.
+ * Integration test runner for the entire monorepo, whose usage
+ * `deno task integration --help` prints.
  */
 
 import { walk } from "@std/fs/walk";
@@ -47,7 +36,7 @@ import {
   shellQuote,
   type TestResult,
   testResults,
-} from "./test-summary.ts";
+} from "@commonfabric/ci/test-summary";
 import {
   matchesPatternFilter,
   normalizePatternPath,
@@ -326,6 +315,44 @@ export function readPatternTestList(text: string): string[] {
   );
 }
 
+/**
+ * Runs `cf test` with `flags` over `files`, which share one program root,
+ * from `rootDir`. The orchestrator records pattern tests itself, so the
+ * child records nothing, and pattern tests run the OFF arm of the
+ * server-execution posture in every lane, whatever the lane's own. A child
+ * that cannot even spawn comes back as a failure, so whatever runs the
+ * files after it still runs.
+ */
+async function runCfTest(
+  cfCmd: string[],
+  rootDir: string,
+  flags: readonly string[],
+  files: readonly string[],
+  run: typeof runCommand,
+): Promise<Awaited<ReturnType<typeof runCommand>>> {
+  try {
+    return await run(
+      [
+        ...cfCmd,
+        "test",
+        ...flags,
+        "--root",
+        path.join(rootDir, patternRoot(files[0])),
+        ...files,
+      ],
+      {
+        cwd: rootDir,
+        env: {
+          CF_TEST_RECORDS_DIR: "",
+          EXPERIMENTAL_SERVER_EXECUTION: "false",
+        },
+      },
+    );
+  } catch (error) {
+    return { success: false, code: 127, stderr: String(error) };
+  }
+}
+
 /** How many `cf test --compile-only` processes the precompile runs at once. */
 const PRECOMPILE_PROCESSES = 5;
 
@@ -349,13 +376,7 @@ export async function precompilePatternTests(
   concurrency: number,
   run: typeof runCommand,
 ): Promise<void> {
-  const filesByRoot = new Map<string, string[]>();
-  for (const testFile of testFiles) {
-    const root = patternRoot(testFile);
-    const files = filesByRoot.get(root);
-    if (files === undefined) filesByRoot.set(root, [testFile]);
-    else files.push(testFile);
-  }
+  const filesByRoot = Map.groupBy(testFiles, (file) => patternRoot(file));
   const groups: string[][] = [];
   const perGroup = Math.ceil(testFiles.length / concurrency);
   for (const files of filesByRoot.values()) {
@@ -373,31 +394,14 @@ export async function precompilePatternTests(
   const compileNext = async (): Promise<void> => {
     while (nextIndex < groups.length) {
       const files = groups[nextIndex++];
-      // A child that cannot spawn is this group's failure, and its files are
-      // then compiled by their own runs; it does not end the pass, nor the
-      // test pool after it.
-      let result: Awaited<ReturnType<typeof runCommand>>;
-      try {
-        result = await run(
-          [
-            ...cfCmd,
-            "test",
-            "--compile-only",
-            "--root",
-            path.join(rootDir, patternRoot(files[0])),
-            ...files,
-          ],
-          {
-            cwd: rootDir,
-            env: {
-              CF_TEST_RECORDS_DIR: "",
-              EXPERIMENTAL_SERVER_EXECUTION: "false",
-            },
-          },
-        );
-      } catch (error) {
-        result = { success: false, code: 127, stderr: String(error) };
-      }
+      // A group that fails has its files compiled by their own runs.
+      const result = await runCfTest(
+        cfCmd,
+        rootDir,
+        ["--compile-only"],
+        files,
+        run,
+      );
       if (!result.success) {
         failed++;
         console.log(
@@ -470,31 +474,7 @@ async function runPatternTests(
 
   for (const testFile of shuffledPaths(testFiles, seed)) {
     const startMs = performance.now();
-    // A child that cannot even spawn is that file's failure, so the files
-    // after it still run and the fragment is still closed.
-    let result: Awaited<ReturnType<typeof runCommand>>;
-    try {
-      result = await host.run(
-        [
-          ...cfCmd,
-          "test",
-          "--root",
-          path.join(rootDir, patternRoot(testFile)),
-          testFile,
-        ],
-        {
-          cwd: rootDir,
-          env: {
-            CF_TEST_RECORDS_DIR: "",
-            // Pattern tests run the OFF arm in every lane, whatever the
-            // lane's own posture.
-            EXPERIMENTAL_SERVER_EXECUTION: "false",
-          },
-        },
-      );
-    } catch (error) {
-      result = { success: false, code: 127, stderr: String(error) };
-    }
+    const result = await runCfTest(cfCmd, rootDir, [], [testFile], host.run);
     const durationMs = performance.now() - startMs;
     const record = {
       line: "record" as const,
@@ -603,11 +583,7 @@ export function filteredTestCommand(
     args.push("--trace-leaks", "--parallel");
   }
 
-  for (const name of testFiles) {
-    args.push(`./${relDir}/${name}`);
-  }
-
-  return args;
+  return [...args, ...testFiles.map((name) => `./${relDir}/${name}`)];
 }
 
 /**
@@ -778,17 +754,12 @@ export async function runPackageIntegration(
     : undefined;
   env.CF_TEST_RECORDS_VARIANT = variant ?? "";
 
-  // For browser test packages, pass through HEADLESS and PIPE_CONSOLE
+  // A browser test package runs headless unless the environment says
+  // otherwise, and takes `PIPE_CONSOLE` where it is set.
   if (HEADLESS_PACKAGES.includes(pkg)) {
-    // Default HEADLESS to "1" unless explicitly set in environment
-    const headlessEnv = host.env.get("HEADLESS");
-    env.HEADLESS = headlessEnv ?? "1";
-
-    // Pass through PIPE_CONSOLE if set
-    const pipeConsoleEnv = host.env.get("PIPE_CONSOLE");
-    if (pipeConsoleEnv) {
-      env.PIPE_CONSOLE = pipeConsoleEnv;
-    }
+    env.HEADLESS = host.env.get("HEADLESS") ?? "1";
+    const pipeConsole = host.env.get("PIPE_CONSOLE");
+    if (pipeConsole) env.PIPE_CONSOLE = pipeConsole;
   }
 
   const result = await runPackageCommand(pkg, packageDir, env, run);
@@ -831,29 +802,15 @@ async function runPackageCommand(
   run: PackageRun,
 ): Promise<{ success: boolean; code: number }> {
   const { filter, host } = run;
-  if (pkg === "cli") {
-    // CLI uses a special shell script
+  if (pkg === "cli" || pkg === "cli-fuse") {
     env.CF_CLI_INTEGRATION_USE_LOCAL = "1";
-    return await host.run(
-      ["bash", "./integration/integration.sh"],
-      { cwd: packageDir, env, inheritStdio: true },
-    );
-  } else if (pkg === "cli-fuse") {
+  }
+  if (pkg === "cli-fuse") {
     // Mirror the dedicated GitHub Actions FUSE suite, but keep it opt-in
     // locally because it depends on platform-specific FUSE setup.
-    env.CF_CLI_INTEGRATION_USE_LOCAL = "1";
     env.FUSE_DEEP_ENTITY_PROBE = host.env.get("FUSE_DEEP_ENTITY_PROBE") ?? "0";
-    return await host.run(
-      ["bash", "./integration/fuse-exec.sh"],
-      { cwd: packageDir, env, inheritStdio: true },
-    );
-  } else if (pkg === "patterns-reload") {
-    return await host.run(["deno", "task", "integration:reload"], {
-      cwd: packageDir,
-      env,
-      inheritStdio: true,
-    });
-  } else if (filter) {
+  }
+  if (filter && !UNFILTERED_PACKAGES.includes(pkg)) {
     return await runFilteredIntegration(
       pkg,
       packageDir,
@@ -862,14 +819,17 @@ async function runPackageCommand(
       run.seed,
       host.run,
     );
-  } else {
-    // Run the standard integration task
-    return await host.run(["deno", "task", "integration"], {
-      cwd: packageDir,
-      env,
-      inheritStdio: true,
-    });
   }
+  const command = pkg === "cli"
+    ? ["bash", "./integration/integration.sh"]
+    : pkg === "cli-fuse"
+    ? ["bash", "./integration/fuse-exec.sh"]
+    : [
+      "deno",
+      "task",
+      pkg === "patterns-reload" ? "integration:reload" : "integration",
+    ];
+  return await host.run(command, { cwd: packageDir, env, inheritStdio: true });
 }
 
 function printUsage(): void {
@@ -912,6 +872,8 @@ Notes:
   Use them explicitly when your machine is set up similarly to CI.
 
 Environment:
+  PORT_OFFSET    - As --port-offset, which takes precedence over it.
+                   Either stops existing servers on that offset first.
   CF_BINARY      - Path to the cf binary (for pattern-tests target).
                    Falls back to running runtime/cli/mod.ts via deno.
 Server ports (with offset):

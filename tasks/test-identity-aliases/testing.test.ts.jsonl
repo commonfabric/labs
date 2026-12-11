@@ -1,0 +1,2 @@
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"testing > repositoryCommittedAt() > makes the repository under the directory it is given"},"to":{"k":"unit","s":"ci","n":"testing > repositoryCommittedAt() > makes the repository under the directory it is given"}}
+{"date":"2026-12-08","from":{"k":"unit","s":"tasks","n":"testing > repositoryCommittedAt() > throws where git refuses the commit, having removed the directory"},"to":{"k":"unit","s":"ci","n":"testing > repositoryCommittedAt() > throws where git refuses the commit, having removed the directory"}}

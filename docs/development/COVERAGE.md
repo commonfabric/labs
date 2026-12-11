@@ -12,6 +12,33 @@ compares one suite's tests over one workspace member's lines against what the
 same set measured on `main`, and each is a test a pull request runs when its
 score earns it a place.
 
+The lanes that measure, the scoring, the gate, and the report are the workspace
+package `@commonfabric/ci` (`base/ci`), which holds nothing particular to one
+repository. Like every other workspace member, `base/ci` carries a measured set
+over its own tests and is a source group of its own in the figures, and
+`tasks/typecheck.ts` checks it, so the continuous-integration code is gated as
+the rest of the repository is. A repository describes its coverage in the `coverage` field of the
+one `Repository` value (`base/ci/src/repository.ts`) it hands every entry
+point. `members()` lists each `CoverageMember` a measured set may be declared
+over: a name, the identity scope its gate records under, and the directories
+holding its source. `excluded` names the members that carry no measured set,
+each with why. `sources` is the repository's `CoverageSources`, which says
+which files the figures count (`tracks()` for one path, over the `roots` the
+library walks for a tree's list, entering no directory `skippedDirectories`
+names), which source group a file's figure rolls up into (`group()`, which may
+not name `workspace`, the group of the repository-wide figure, so reading a
+counted file given it throws), which `TN:` names of an LCOV report its own instrumentation
+writes (`instrumented()`, so a report naming any other fails loudly), and
+whether a counted file that a report holds no record of owes its lines
+(`owes()`). The lines of a counted file that count are the library's rule for
+JavaScript and TypeScript. This repository's value is `LABS` in
+`tasks/ci-repository.ts`, which takes its members from `coverageMembers()` and
+its exclusions from `EXCLUDED_FROM_COVERAGE_GATE`, both in
+`tasks/test-topology/unit.ts`. Its source rules are `LABS.coverage.sources`,
+which states `owes()` itself and takes its path rules from
+`tasks/coverage-paths.ts`. The rules this document states about which files
+and lines count are those.
+
 ## Two kinds of code, two coverage mechanisms
 
 ### Runtime and framework code is measured by Deno's V8 coverage
@@ -24,7 +51,7 @@ variable. A suite whose runner is `deno test` over files sets it to a directory
 for that suite and that workspace member. `pattern-unit` and `pattern-reload`
 build their own command lines and set it to one directory named for the suite.
 After the batch finishes, the lane converts each such directory into one LCOV
-report with `writeLcovReport()` from `tasks/write-coverage-lcov.ts`, and the
+report with `writeLcovReport()` from `base/ci/src/write-coverage-lcov.ts`, and the
 lane job uploads its reports as the `lane-coverage-tests-<lane>` artifact.
 [Which suite collects which coverage](#which-suite-collects-which-coverage) says
 which batches a lane measures.
@@ -62,7 +89,8 @@ file that has no report entry, such a drop reads downstream as a coverage
 regression that no change in the tree explains.
 
 `deno coverage` says which of two things happened, in two different messages,
-and `tasks/write-coverage-lcov.ts` acts on the difference:
+and the conversion in `base/ci/src/write-coverage-lcov.ts`, which
+`tasks/ci.ts write-coverage-lcov` runs as a script, acts on the difference:
 
 - `Missing transpiled source code for: "<url>"` — the source is on disk but the
   cache holds no transpiled form of it. For a file the debt metric tracks that is
@@ -84,7 +112,9 @@ and `tasks/write-coverage-lcov.ts` acts on the difference:
 
 A file the metric does not track is only ever warned about, whichever message it
 came with, because its absence from the report costs nothing. The conversion asks
-the metric's own `isTrackedSourcePath`, so the two cannot drift apart. That
+the repository's `CoverageSources.tracks()`, the rule the metric counts by, so
+the two cannot drift apart; this repository's is `isTrackedSourcePath` in
+`tasks/coverage-paths.ts`. That
 covers a file outside the repository, which is what a test that copies a fixture
 project into a temporary directory and runs Deno there produces, as well as one
 inside it that the metric never charges for — anything under `docs/` or
@@ -209,9 +239,11 @@ suites collect authored-pattern coverage").
 
 ## How the two are scored
 
-`tasks/coverage-metrics.ts` scores LCOV reports. It walks the tracked source
-files under the package directories `LAYOUT.md` names and under `tasks`, and
-counts, for each file, how many lines no test covered. The top-level `scripts`
+`base/ci/src/coverage-metrics.ts` scores LCOV reports against the repository's
+`CoverageSources`, and `tasks/ci.ts coverage-metrics` runs it as a script over
+this repository. It walks the tracked source files, which here are those under
+the package directories `LAYOUT.md` names and under `tasks`, and counts, for
+each file, how many lines no test covered. The top-level `scripts`
 directory is left out, and so is an iframe pattern's `guest.js`: that file is
 the bundle `deno bundle` writes from the `guest.ts` or `guest.tsx` beside it,
 and the metric counts the source instead. [Testing an iframe
@@ -225,7 +257,7 @@ counting serves both readers:
   and rolls the counts up into `coverage-debt: <group> uncovered lines` metrics,
   for example `coverage-debt: patterns uncovered lines`, and a
   `workspace` total. `Status` measures it on a push with
-  `tasks/coverage-report.ts`, and it is a trend: nothing fails on it.
+  `tasks/ci.ts coverage-report`, and it is a trend: nothing fails on it.
 - **A measured set's figure** reads only the reports that set's suite wrote for
   its member, and counts only that member's own source files. That is what the
   [measured-set gate](#the-measured-set-gate-and-accepting-debt) compares.
@@ -283,14 +315,16 @@ the lines Deno's records name. Each of them is covered when a record from
 either producer shows a hit on it. A line that only the instrumentation names
 belongs to a statement whose first line Deno's coverage names, so that
 statement is charged, or not, on Deno's lines rather than a second time on its
-last line. `tasks/lcov.ts` holds the rule, which makes the repository-wide
-figure, the measured-set gate, and the combined report all apply it. It tells
-the producers' records apart by their `TN:` line: every record the
-instrumentation writes carries `pattern-runtime`, alone or followed by a hyphen
-and the name of the path that collected it, and Deno's records carry no test
-name. The type of the runner's `patternCoverageReportToLcov()` parameter
-admits no other name, and the reader refuses a record carrying one, since it
-cannot tell which lines that record's producer counts.
+last line. `base/ci/src/lcov.ts` holds the rule, which makes the
+repository-wide figure, the measured-set gate, and the combined report all
+apply it. It tells the producers' records apart by their `TN:` line: Deno's
+records carry no test name, and a record whose test name the repository's
+`instrumented()` accepts is taken for an instrumenting producer's. A record
+carrying any other name throws, since which lines it means cannot be known.
+Every record the pattern instrumentation writes
+carries `pattern-runtime`, alone or followed by a hyphen and the name of the
+path that collected it, and the type of the runner's
+`patternCoverageReportToLcov()` parameter admits no other name.
 
 Take a `throw new RangeError(...)` on lines 278 to 280 of a module, closing
 with `);` on line 280, which a Deno test runs and no pattern test reaches.
@@ -716,7 +750,7 @@ ends on a failed write to a pipe this process owns is stopped by closing that
 pipe — which is a property of that child, held by the ones that write their
 output and die on `SIGPIPE`, and not by one that ignores a failed write or has
 handed the write end to a child of its own. `nearestOnBranch()` in
-`tasks/coverage-gate.ts` reads `git rev-list` until the commit it was asked
+`base/ci/src/coverage-gate.ts` reads `git rev-list` until the commit it was asked
 about appears, and leaving the loop that reads it cancels the stream, so git
 ends at its next write and `await child.status` reaps it. Its own
 [investigation record](../history/development/coverage-flake-gate-git-walk-2026-09-17.md)
@@ -740,7 +774,7 @@ The coverage readers merge the reports a run's lanes upload by adding each
 line's counts together, so a line one lane reaches is covered however many lanes
 missed it. A shared line is not settled that way. It needs one report in which
 both callbacks ran. Which test files a report holds is decided by how
-`tasks/ci-lane.ts` packs tests into lanes, and that packing changes from run to
+`base/ci/src/ci-lane.ts` packs tests into lanes, and that packing changes from run to
 run. Nothing asserts that packing: it places
 each test by its measured cost, so one new file, or one test that got slower,
 moves whatever lands after it.
@@ -954,7 +988,7 @@ counts on a re-run.
 The gate reports a set's total rather than a per-line diff, so localizing a rise
 means measuring the same tests twice: once with the branch's tree, once with the
 tree it will merge onto. Set `DENO_COVERAGE_DIR` for each run and convert with
-`tasks/write-coverage-lcov.ts`, as a lane does, then compare the two LCOV
+`tasks/ci.ts write-coverage-lcov`, as a lane does, then compare the two LCOV
 reports' zero-hit lines across the files the branch changed. Point `DENO_DIR` at
 a new empty directory for each run, since each lane starts without V8's code
 cache. With your usual Deno cache directory, a module that a test runs in a
@@ -972,8 +1006,7 @@ To see the per-group counts of a local run, score its profile directory:
 
 ```bash
 DENO_COVERAGE_DIR="$(pwd)/coverage-raw/local" deno task test
-deno run --allow-read --allow-run --allow-env \
-  tasks/coverage-metrics.ts \
+deno task ci coverage-metrics \
   --profile-dir="$(pwd)/coverage-raw/local" --root="$(pwd)"
 ```
 
@@ -1012,8 +1045,7 @@ looks like, and what a report read against the wrong root looks like.
 
 ```bash
 gsutil cp gs://commontools-build-artifacts/workspace-artifacts/labs-<commit-sha>.lcov .
-deno run --allow-read --allow-run --allow-env \
-  tasks/coverage-metrics.ts \
+deno task ci coverage-metrics \
   --lcov=labs-<commit-sha>.lcov --root="$(pwd)" \
   --by-file --under=runtime/memory
 ```
@@ -1022,22 +1054,22 @@ deno run --allow-read --allow-run --allow-env \
 
 A run's coverage figures travel to the
 [test-run record store](test-records.md) as records. On a push, `Status` scores
-them with `tasks/coverage-report.ts`, which writes each figure into the job's
+them with `tasks/ci.ts coverage-report`, which writes each figure into the job's
 record spool as a measurement named `ci-lane coverage …`, the way a lane records
 measurements of itself: a count of uncovered lines per source group, `workspace`
-among them, and per measured set, and a mark where the compile byte cache was
-cold. [The record spec](../specs/test-records.md#recording) defines the names.
+among them, and per measured set, and a `cold` mark where some lane's coverage
+was incomparable. [The record spec](../specs/test-records.md#recording) defines the names.
 Its shipping step gathers them, and the relay stores them under the context it
 composes for the job, which names the commit, the run, and whether the run was a
 push to `main`. Every reader that builds anything per test already passes over
-such measurements. `tasks/coverage-records.ts` is the writer.
+such measurements. `base/ci/src/coverage-report.ts` is the writer.
 
 `Status` ships them only from a push, under the artifact suffix `coverage`
 (`COVERAGE_ARTIFACT` in `@commonfabric/test-support/records`), which the
 shipping action uploads as `test-records-coverage-a<attempt>`. It runs after
 every lane has finished, whether the lanes passed or failed, unless the run was
 cancelled, so a run that failed elsewhere still has its figures read.
-`tasks/coverage-report.ts` publishes no figure for a measured set that a lane
+`tasks/ci.ts coverage-report` publishes no figure for a measured set that a lane
 marked as measured through a failure, so no baseline comes from a failing
 run. The relay names the object
 after the artifact, so a reader finds a day's figures with one listing that the
@@ -1053,25 +1085,43 @@ Three things read them:
   default branch, and keeps one per set per commit, the later run's where
   two measured the same commit. It carries the previous manifest's baselines forward and
   drops any older than `LOCAL_COVERAGE_BASELINE_DAYS`.
-  `tasks/test-selection/baselines.ts` is where that happens.
+  `base/ci/src/test-selection/baselines.ts` is where that happens.
 - The dashboard's coverage debt tile
   (`dashboard/coverage-debt-history.ts`) takes the `workspace`
-  figure of every `main` run attempt of a day that has one, was not
-  measured on a cold compile cache, passed, is its run's latest attempt,
+  figure of every `main` run attempt of a day that has one, carries no
+  `cold` mark, passed, is its run's latest attempt,
   and belongs to a run created no more than a day before that day, and
   charts the mean of each day's figures. The record store
   does not say whether an attempt passed, so the tile reads that from the
   dashboard's shared lists of GitHub workflow runs, and asks GitHub for
   the record of a run whose attempt is newer than those lists hold.
 - The report a `main` run posts on the pull request behind it
-  (`tasks/post-main-report.ts`) reads the figures out of the newest coverage
+  (`tasks/ci.ts main-report`) reads the figures out of the newest coverage
   artifact of the run and of the run before it, and compares the two. A run
-  whose compile cache was cold is compared only with another cold one, since
-  a cold run's group figures sit lower with nothing about the tests changed.
+  marked `cold` is compared only with another such run, since its group
+  figures differ with nothing about the tests changed.
 
-## Compile cache state and cold runs
+## Incomparable coverage and cold runs
 
-The pattern suites open a pattern compile byte cache, which the lane job
+Setup can change what a run's tests reach with nothing about the tests
+changed, and a trend that took such a run's figure beside an ordinary run's
+would show a movement the next ordinary run takes back. A capability whose setup
+can do that says so when it opens: its `open()` may return `incomparable`, a
+word saying why the coverage measured under it cannot be compared with that of a
+run that found it as most runs do (`OpenCapability` in
+`base/ci/src/ci-capabilities.ts`). The lane collects what its capabilities said,
+and `writeIncomparable()` in `base/ci/src/ci-lane.ts` writes one
+`<capability>: <why>` line for each to `coverage-incomparable.txt` at the top of
+the lane's report directory, where the lane's coverage artifact carries it. A
+lane none of whose capabilities said anything writes no such file.
+
+`tasks/ci.ts coverage-report` marks the run's coverage measurements `cold` when any
+lane's artifact holds that file, and not otherwise. The dashboard's
+repository-wide trend leaves such a run out, and the report a `main` run posts
+compares it only with another such run.
+
+In this repository the capability that reports it is `compile-cache`, in
+`tasks/ci-capabilities.ts`. The pattern suites open a pattern compile byte cache, which the lane job
 restores from `.ci-cache/compile` under a key that names the compiler
 fingerprint. A change that moves the fingerprint runs cold: every pattern
 compiles from scratch. A cold run covers compile branches that only execute on a
@@ -1091,24 +1141,16 @@ which holds only what that worker compiled. Setting
 bytes; a runtime uses those bytes only when it receives the cache through its
 `moduleByteCache` option.
 
-Each lane records the state of the compile byte cache it restores
-(`COMPILE_CACHE_FILE` in `tasks/ci-capabilities.ts`) itself. A lane whose
-batches open that cache checks whether the file exists before its first batch
-runs, because the first pattern a batch compiles writes the file whatever the
-cache held. `writeCompileCacheState()` in `tasks/ci-lane.ts` writes `cold` or
-`warm` to `compile-cache-state.txt` at the top of the lane's report directory,
-where the lane's coverage artifact carries it. A file that exists reads as warm.
+The capability asks whether the cache file (`COMPILE_CACHE_FILE` in
+`tasks/ci-capabilities.ts`) exists when it opens, which is before the lane's
+first batch runs, because the first pattern a batch compiles writes the file
+whatever the cache held. It reports `incomparable: "cold"` where the file is
+absent, and nothing where it exists. A file that exists reads as warm.
 That is sound only while the workflow keys the lanes' cache, and every restore
 key for it, on the compiler fingerprint. A file restored from a run of another
 compiler holds no bytes this one can use, and would read as warm all the same.
 A partial hit through the restore prefix counts as warm, since the prefix
 carries the fingerprint too.
-
-`tasks/coverage-report.ts` reads every such record and marks the run's coverage
-measurements cold when any record says `cold` or says something it does not
-recognize, and not when every record says `warm` or no lane opened the cache.
-The dashboard's repository-wide trend leaves a cold run out, and the report a
-`main` run posts compares a cold run only with another cold one.
 
 ## A combined report for IDEs
 
@@ -1169,11 +1211,17 @@ suites, which the topology declares:
 | `pattern-integration`, the arm with server execution off | yes | yes (browser worker collector) |
 | `pattern-reload` | yes | yes (browser worker collector) |
 
-In the full run, `tasks/ci-lane.ts` hands each measured batch a pattern
-coverage directory, `lcov/pattern-runtime/<suite>` under the lane's coverage
-directory, and these three suites write their LCOV there. The lane's upload
-carries it to the repository-wide figure. A pull request's lanes collect no
-authored-pattern coverage, because no measured set is scored from it.
+A suite whose runner writes LCOV reports of its own declares the environment
+variable the runner reads the directory for them from, its
+`unscoredCoverageVariable` (`FileSuiteOptions` in
+`base/ci/src/test-topology/suite.ts`); these three suites declare
+`CF_PATTERN_COVERAGE_DIR`. In the full run, the lane
+(`base/ci/src/ci-lane.ts`) hands each measured batch of such a suite an
+unscored coverage directory, `lcov/unscored/<suite>` under the lane's coverage
+directory, through that variable, and rewrites the reports written there to
+name files relative to the checkout. The lane's upload carries them to the
+repository-wide figure, and no measured set is scored from them, so a pull
+request's lanes collect none.
 
 The pattern unit suite runs each `patterns/**/*.test.tsx` file through
 `cf test` in-process. The two integration suites run browser-driven `deno test`

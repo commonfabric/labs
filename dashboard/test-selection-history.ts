@@ -18,6 +18,7 @@
 import { pooledMap } from "@std/async/pool";
 import { z } from "zod";
 
+import { generatedAtOf } from "@commonfabric/ci/selection/store";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   type Manifest,
@@ -29,7 +30,6 @@ import { datasetCacheFile } from "./history-files.ts";
 import { escapeHtml, friendlyError, memo, multiSparkline } from "./lib.ts";
 import {
   flakyCount,
-  generatedAtOf,
   MANIFEST_SHARE_MS,
   ManifestSchemaError,
   manifestNames,

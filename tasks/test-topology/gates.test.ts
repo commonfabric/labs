@@ -19,7 +19,7 @@ import {
   REACHED_BY_ABSENT_PATHS,
   WORKING_TREE_GATES,
 } from "./gates.ts";
-import { entryNames, type Suite } from "./suite.ts";
+import { entryNames, type Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const gates: readonly Gate[] = [...WORKING_TREE_GATES, ...HISTORY_GATES];
@@ -693,7 +693,7 @@ describe("the repository's gate suites", () => {
     // in a temporary directory, and the record store carries executions
     // under them. An identity a suite claims is one a published manifest
     // carries and the publisher scores on every run, and `departed` in
-    // `tasks/test-selection/build.ts` drops an identity from the
+    // `base/ci/src/test-selection/build.ts` drops an identity from the
     // aggregate only while no suite claims it.
     const vintage = byId("pattern-vintage");
     const stamp = "2026-07-29T12-00-00.000Z";

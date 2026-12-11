@@ -5,6 +5,7 @@
     "./base/felt",
     "./base/github-webhooks",
     "./base/test-support",
+    "./base/ci",
     "./base/async",
     "./base/bytes",
     "./base/collections",
@@ -78,7 +79,7 @@
     "check-cause-assignments": "deno run -A ./tasks/check-cause-assignments.ts",
     "check-bench-workflow": "deno run --allow-read ./tasks/check-bench-workflow.ts",
     "check-test-aliases": "deno run --allow-read --allow-run=git ./tasks/check-test-aliases.ts",
-    "check-test-topology": "deno run --allow-read --allow-env --allow-net --allow-run=git ./tasks/check-test-topology.ts",
+    "check-test-topology": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net --allow-run=git ./tasks/ci.ts check-topology",
     "check-pattern-tiers": "deno run --allow-read ./tasks/check-pattern-tiers.ts",
     // The gate above is what CI runs, and it cannot write. Applying a marker is
     // this separate task, so the permission to rewrite a pattern comes with
@@ -116,9 +117,14 @@
     "test-all": "echo \"Use 'deno task test' instead.\" && exit 1",
     "run-recorded": "./tasks/run-recorded.ts",
     "test-records-key": "./tasks/test-records-key.ts",
-    "test-records-compact": "./tasks/test-records-compact.ts",
-    "test-selection": "./tasks/test-selection.ts",
+    "test-records-compact": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net ./tasks/ci.ts records-compact",
+    // Every mode of test selection: the `explain` tool takes the mode
+    // after it, so `deno task test-selection explain <identity>` names
+    // `explain` once as the tool and once as the mode.
+    "test-selection": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net --allow-run=git ./tasks/ci.ts explain",
     "test-gap": "./tasks/test-gap.ts",
+    // A continuous-integration tool by name, as `tasks/ci.ts` lists them.
+    "ci": "deno run -A --unstable-lazy-dynamic-imports ./tasks/ci.ts",
     "build-binaries": "./tasks/build-binaries.ts",
     "install-hooks": "./scripts/install-git-hooks.sh",
     "install-cf": "./scripts/install-cf.sh",

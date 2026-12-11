@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
 import { loadBinarySuites } from "./binaries.ts";
-import type { Suite } from "./suite.ts";
+import type { Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const suites = loadBinarySuites();

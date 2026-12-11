@@ -26,8 +26,7 @@ import {
 import {
   DATASET_PREFIXES,
   KEY_HOLDER_PROJECT,
-  storeBucket,
-  storePrefix,
+  LABS_STORE,
 } from "./test-records-config.ts";
 
 /**
@@ -347,9 +346,6 @@ export interface MintRunOptions {
 
   /** GITHUB_OUTPUT file to append the fingerprint line to, when set. */
   githubOutput?: string;
-
-  /** Where the store's bucket and prefix are read from. */
-  env?: Environment;
 }
 
 /**
@@ -359,7 +355,6 @@ export interface MintRunOptions {
  */
 export async function runMint(options: MintRunOptions): Promise<string> {
   const { recipient, out, client } = options;
-  const env = options.env ?? Deno.env.get;
   if (!isRecipient(recipient)) {
     throw new Error(
       "the recipient input is not a cfr1 delivery recipient; " +
@@ -374,18 +369,9 @@ export async function runMint(options: MintRunOptions): Promise<string> {
   // display name, and the key's cf_username all agree however the person
   // typed it into the dispatch form.
   const username = options.username.toLowerCase();
-  const prefix = storePrefix(env);
-  if (!DATASET_PREFIXES.includes(prefix)) {
-    throw new Error(
-      `the configured store prefix ${prefix} is not in ` +
-        "DATASET_PREFIXES; a key minted now could not write where " +
-        "uploads go",
-    );
-  }
-
   const email = await ensureServiceAccount(client, username);
   console.log(`service account: ${email}`);
-  const bucket = storeBucket(env);
+  const { bucket } = LABS_STORE;
   for (const dataset of DATASET_PREFIXES) {
     await ensurePersonFolder(client, bucket, dataset, username, email);
     console.log(`folder ready: ${dataset}/submissions/local/${username}/`);
@@ -468,7 +454,6 @@ export async function runMintCommand(
       fetchImpl,
       awaitVisibility: () => wait(VISIBILITY_INTERVAL_MS),
     },
-    env,
   };
   const githubOutput = readEnv("GITHUB_OUTPUT", env);
   if (githubOutput !== undefined) runOptions.githubOutput = githubOutput;

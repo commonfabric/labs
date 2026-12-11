@@ -1,5 +1,4 @@
 import { expect } from "@std/expect";
-import { REPO, WORKFLOW_FILE } from "./ci-check-lib.ts";
 import {
   commitIsGreen,
   decide,
@@ -10,6 +9,7 @@ import {
   orderJobName,
   seedHasRun,
 } from "./test-order-tomorrow.ts";
+import { CI_WORKFLOW, REPO } from "./test-records-config.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { fromFileUrl } from "@std/path";
@@ -19,6 +19,9 @@ const COMMIT = "60cd866374f5b59bdf16c8469ad3f71cd35ac040";
 const SELF = 900;
 const NOW = new Date("2026-10-28T18:00:00Z");
 const SINCE = new Date("2026-10-26T18:00:00Z");
+
+/** The repository a run is hosted in, a fork of this one. */
+const HOST = "someone/labs-fork";
 
 interface Run {
   id: number;
@@ -37,22 +40,24 @@ function going(id: number): Run {
 }
 
 /**
- * A GitHub that knows the CI runs of `COMMIT`, the runs of this workflow
- * created since `SINCE`, and each of those runs' jobs. It answers a path
- * it does not know by throwing, and records every path it is asked.
+ * A GitHub that knows, of the repository `repo`, the CI runs of `COMMIT`,
+ * the runs of this workflow created since `SINCE`, and each of those runs'
+ * jobs. It answers a path it does not know by throwing, and records every
+ * path it is asked.
  */
 function github(
   ciRuns: Run[],
   orderRuns: Run[],
   jobs: Record<number, Job[]>,
+  repo = HOST,
 ): { get: Get; asked: string[] } {
   const pages = new Map<string, unknown>();
   const workflowRuns = (file: string, params: Record<string, string>) =>
-    `/repos/${REPO}/actions/workflows/${file}/runs?${new URLSearchParams(
+    `/repos/${repo}/actions/workflows/${file}/runs?${new URLSearchParams(
       { ...params, per_page: "100", page: "1" },
     )}`;
   pages.set(
-    workflowRuns(WORKFLOW_FILE, { event: "push", head_sha: COMMIT }),
+    workflowRuns(CI_WORKFLOW, { event: "push", head_sha: COMMIT }),
     { workflow_runs: ciRuns },
   );
   pages.set(
@@ -60,7 +65,7 @@ function github(
     { workflow_runs: orderRuns },
   );
   for (const [id, list] of Object.entries(jobs)) {
-    pages.set(`/repos/${REPO}/actions/runs/${id}/jobs?per_page=100&page=1`, {
+    pages.set(`/repos/${repo}/actions/runs/${id}/jobs?per_page=100&page=1`, {
       jobs: list,
     });
   }
@@ -100,9 +105,10 @@ describe("test-order-tomorrow", () => {
           [going(1), finished(2, "success")],
         ]
       ) {
-        expect(await commitIsGreen(COMMIT, github(runs, [], {}).get)).toBe(
-          true,
-        );
+        expect(await commitIsGreen(HOST, COMMIT, github(runs, [], {}).get))
+          .toBe(
+            true,
+          );
       }
     });
 
@@ -115,15 +121,16 @@ describe("test-order-tomorrow", () => {
           [finished(1, "cancelled"), going(2)],
         ]
       ) {
-        expect(await commitIsGreen(COMMIT, github(runs, [], {}).get)).toBe(
-          false,
-        );
+        expect(await commitIsGreen(HOST, COMMIT, github(runs, [], {}).get))
+          .toBe(
+            false,
+          );
       }
     });
 
     it("throws for an answer that lists no runs", async () => {
       const get: Get = <T>() => Promise.resolve({ total_count: 0 } as T);
-      await expect(commitIsGreen(COMMIT, get)).rejects.toThrow(
+      await expect(commitIsGreen(HOST, COMMIT, get)).rejects.toThrow(
         'has no "workflow_runs"',
       );
     });
@@ -134,7 +141,7 @@ describe("test-order-tomorrow", () => {
         (_, id) => finished(id, "failure"),
       );
       const second =
-        `/repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs?${new URLSearchParams(
+        `/repos/${HOST}/actions/workflows/${CI_WORKFLOW}/runs?${new URLSearchParams(
           {
             event: "push",
             head_sha: COMMIT,
@@ -147,7 +154,7 @@ describe("test-order-tomorrow", () => {
         path === second
           ? Promise.resolve({ workflow_runs: [finished(100, "success")] } as T)
           : get<T>(path);
-      expect(await commitIsGreen(COMMIT, paged)).toBe(true);
+      expect(await commitIsGreen(HOST, COMMIT, paged)).toBe(true);
     });
   });
 
@@ -157,7 +164,7 @@ describe("test-order-tomorrow", () => {
         const { get } = github([], [{ id: 1, conclusion }], {
           1: ranUnder(SEED, conclusion),
         });
-        expect(await seedHasRun(SEED, SELF, SINCE, get)).toBe(true);
+        expect(await seedHasRun(HOST, SEED, SELF, SINCE, get)).toBe(true);
       }
     });
 
@@ -176,7 +183,7 @@ describe("test-order-tomorrow", () => {
         2: [],
         3: ranUnder(SEED - 1, "failure"),
       });
-      expect(await seedHasRun(SEED, SELF, SINCE, get)).toBe(false);
+      expect(await seedHasRun(HOST, SEED, SELF, SINCE, get)).toBe(false);
       expect(asked.some((path) => path.includes(`/runs/${SELF}/`))).toBe(
         false,
       );
@@ -190,7 +197,7 @@ describe("test-order-tomorrow", () => {
           { name: "Tomorrow's order ()", conclusion: "skipped" },
         ],
       });
-      expect(await seedHasRun(SEED, SELF, SINCE, get)).toBe(false);
+      expect(await seedHasRun(HOST, SEED, SELF, SINCE, get)).toBe(false);
     });
 
     it("stops at the first run that ran the seed", async () => {
@@ -198,7 +205,7 @@ describe("test-order-tomorrow", () => {
         { id: 2, conclusion: "success" },
         { id: 1, conclusion: "success" },
       ], { 2: ranUnder(SEED, "success"), 1: ranUnder(SEED, "success") });
-      expect(await seedHasRun(SEED, SELF, SINCE, get)).toBe(true);
+      expect(await seedHasRun(HOST, SEED, SELF, SINCE, get)).toBe(true);
       expect(asked.some((path) => path.includes("/runs/1/"))).toBe(false);
     });
   });
@@ -206,7 +213,7 @@ describe("test-order-tomorrow", () => {
   describe("decide()", () => {
     it("runs the seed at a green head no other run ran it at", async () => {
       const { get } = github([finished(1, "success")], [], {});
-      expect(await decide(SEED, COMMIT, SELF, NOW, get)).toEqual({
+      expect(await decide(HOST, SEED, COMMIT, SELF, NOW, get)).toEqual({
         run: true,
         reason: `Running seed ${SEED} at ${COMMIT}.`,
       });
@@ -215,7 +222,7 @@ describe("test-order-tomorrow", () => {
     it("does not run the seed at a head CI has not passed on", async () => {
       for (const run of [finished(1, "failure"), going(1)]) {
         const { get, asked } = github([run], [], {});
-        expect(await decide(SEED, COMMIT, SELF, NOW, get)).toEqual({
+        expect(await decide(HOST, SEED, COMMIT, SELF, NOW, get)).toEqual({
           run: false,
           reason: `CI has not passed on the head of main, ${COMMIT}; a ` +
             `later green head runs seed ${SEED}.`,
@@ -229,7 +236,7 @@ describe("test-order-tomorrow", () => {
         id: 2,
         conclusion: "failure",
       }], { 2: ranUnder(SEED, "failure") });
-      expect(await decide(SEED, COMMIT, SELF, NOW, get)).toEqual({
+      expect(await decide(HOST, SEED, COMMIT, SELF, NOW, get)).toEqual({
         run: false,
         reason: `Another run has run seed ${SEED}.`,
       });
@@ -238,7 +245,11 @@ describe("test-order-tomorrow", () => {
 
   describe("main()", () => {
     const env = (name: string) =>
-      ({ GITHUB_SHA: COMMIT, GITHUB_RUN_ID: `${SELF}` })[name];
+      ({
+        GITHUB_SHA: COMMIT,
+        GITHUB_RUN_ID: `${SELF}`,
+        GITHUB_REPOSITORY: HOST,
+      })[name];
 
     it("prints the decision and says why", async () => {
       const { get } = github([finished(1, "success")], [], {});
@@ -256,6 +267,22 @@ describe("test-order-tomorrow", () => {
       ).toBe(0);
       expect(printed).toEqual(["true"]);
       expect(announced).toEqual([`Running seed ${SEED} at ${COMMIT}.`]);
+    });
+
+    it("reads the runs of this repository where no run names a host", async () => {
+      const { get } = github([finished(1, "success")], [], {}, REPO);
+      const printed: string[] = [];
+      expect(
+        await main(
+          [`${SEED}`],
+          (name) => name === "GITHUB_REPOSITORY" ? undefined : env(name),
+          NOW,
+          get,
+          (line) => printed.push(line),
+          () => {},
+        ),
+      ).toBe(0);
+      expect(printed).toEqual(["true"]);
     });
 
     it("prints false when the head is not green", async () => {
