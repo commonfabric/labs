@@ -6,6 +6,7 @@ import { hasIntegrity } from "@commonfabric/pattern-language";
 import {
   checkPlainEvalIntegrity,
   type PlainEvalIntegrityGuard,
+  type PlainFieldRead,
 } from "@commonfabric/pattern-language/plain-eval";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
@@ -88,11 +89,18 @@ function fieldRead(
     path.unshift(name);
     row = unwrapExpression(row.expression);
   }
-  return path.length === 0 ? undefined : { row, path };
+  return path.length === 0 || row.kind === ts.SyntaxKind.SuperKeyword
+    ? undefined
+    : { row, path };
 }
 
-/** Reads a field once and passes its row and path to the fixture's guard. */
-function checkFieldIntegrity(row: unknown, path: readonly string[]): boolean {
+interface FieldValue {
+  readonly value: unknown;
+  readonly origin: PlainFieldRead;
+}
+
+/** Captures the field's value and its origin at the point of the read. */
+function readField(row: unknown, path: readonly string[]): FieldValue {
   let value = row;
   for (const name of path) {
     value = (value as Record<string, unknown>)[name];
@@ -100,14 +108,96 @@ function checkFieldIntegrity(row: unknown, path: readonly string[]): boolean {
   const field = path.map((name) => name.replaceAll(/([.\\])/g, "\\$1")).join(
     ".",
   );
-  return checkPlainEvalIntegrity(value, { row, field });
+  return { value, origin: { row, field } };
+}
+
+/** Checks the captured value against the fixture's guard. */
+function checkFieldIntegrity({ value, origin }: FieldValue): boolean {
+  return checkPlainEvalIntegrity(value, origin);
+}
+
+/** Resolves lexical bindings within a single fixture source file. */
+function bindingChecker(file: ts.SourceFile): ts.TypeChecker {
+  const options = { noLib: true, noResolve: true };
+  return ts.createProgram([file.fileName], options, {
+    getSourceFile: (name) => name === file.fileName ? file : undefined,
+    getDefaultLibFileName: () => "",
+    writeFile: () => {},
+    getCurrentDirectory: () => "/",
+    getCanonicalFileName: (name) => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => "\n",
+    fileExists: (name) => name === file.fileName,
+    readFile: (name) => name === file.fileName ? file.text : undefined,
+  }).getTypeChecker();
+}
+
+/** Finds the constant whose value came directly from a statically named field. */
+function localFieldRead(
+  argument: ts.Identifier,
+  checker: ts.TypeChecker,
+): ts.VariableDeclaration | undefined {
+  const declaration = checker.getSymbolAtLocation(argument)?.valueDeclaration;
+  if (
+    declaration && ts.isVariableDeclaration(declaration) &&
+    ts.isIdentifier(declaration.name) && declaration.initializer &&
+    ts.isVariableDeclarationList(declaration.parent) &&
+    (declaration.parent.flags & ts.NodeFlags.BlockScoped) ===
+      ts.NodeFlags.Const &&
+    fieldRead(declaration.initializer)
+  ) return declaration;
 }
 
 /** Lowers ordering and guarded field reads in a fixture function. */
 const transformExpression: ts.TransformerFactory<ts.SourceFile> =
   (context) => (file) => {
+    const statement = file.statements[0];
+    if (file.statements.length !== 1 || !ts.isExpressionStatement(statement)) {
+      throw new SyntaxError("Expected a plain evaluation function expression");
+    }
+
     const { factory } = context;
     const helpers = factory.createUniqueName("__plainEval");
+    const localReads = new Map<ts.VariableDeclaration, ts.Identifier>();
+    const localChecks = new Map<ts.CallExpression, ts.Identifier>();
+    let checker: ts.TypeChecker | undefined;
+    const collectLocalChecks = (node: ts.Node): void => {
+      if (
+        ts.isCallExpression(node) && node.arguments.length === 1 &&
+        ts.isIdentifier(unwrapExpression(node.expression))
+      ) {
+        const argument = unwrapExpression(node.arguments[0]);
+        if (ts.isIdentifier(argument)) {
+          const declaration = localFieldRead(
+            argument,
+            checker ??= bindingChecker(file),
+          );
+          if (declaration) {
+            const capture = localReads.get(declaration) ??
+              factory.createUniqueName("__fieldRead");
+            localReads.set(declaration, capture);
+            localChecks.set(node, capture);
+          }
+        }
+      }
+      ts.forEachChild(node, collectLocalChecks);
+    };
+    collectLocalChecks(statement.expression);
+
+    const captureRead = (
+      { row, path }: NonNullable<ReturnType<typeof fieldRead>>,
+    ) =>
+      factory.createCallExpression(
+        factory.createPropertyAccessExpression(helpers, "readField"),
+        undefined,
+        [
+          row,
+          factory.createArrayLiteralExpression(
+            path.map((name) => factory.createStringLiteral(name)),
+          ),
+        ],
+      );
+
     const {
       LessThanToken,
       LessThanEqualsToken,
@@ -116,6 +206,34 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
     } = ts.SyntaxKind;
     const visit = (node: ts.Node): ts.VisitResult<ts.Node> => {
       const visited = ts.visitEachChild(node, visit, context);
+      if (
+        ts.isVariableDeclarationList(node) &&
+        ts.isVariableDeclarationList(visited)
+      ) {
+        return factory.updateVariableDeclarationList(
+          visited,
+          visited.declarations.flatMap((declaration, index) => {
+            const capture = localReads.get(node.declarations[index]);
+            if (!capture) return [declaration];
+            const read = fieldRead(declaration.initializer!)!;
+            return [
+              factory.createVariableDeclaration(
+                capture,
+                undefined,
+                undefined,
+                captureRead(read),
+              ),
+              factory.updateVariableDeclaration(
+                declaration,
+                declaration.name,
+                declaration.exclamationToken,
+                declaration.type,
+                factory.createPropertyAccessExpression(capture, "value"),
+              ),
+            ];
+          }),
+        );
+      }
       if (ts.isBinaryExpression(visited)) {
         const kind = visited.operatorToken.kind;
         if (
@@ -150,7 +268,11 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
       }
       if (ts.isIdentifier(callee) && visited.arguments.length === 1) {
         const read = fieldRead(visited.arguments[0]);
-        if (read !== undefined) {
+        const capture = ts.isCallExpression(node)
+          ? localChecks.get(node)
+          : undefined;
+        const source = read === undefined ? capture : captureRead(read);
+        if (source !== undefined) {
           return factory.createConditionalExpression(
             factory.createStrictEquality(
               callee,
@@ -163,12 +285,7 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
                 "checkFieldIntegrity",
               ),
               undefined,
-              [
-                read.row,
-                factory.createArrayLiteralExpression(
-                  read.path.map((name) => factory.createStringLiteral(name)),
-                ),
-              ],
+              [source],
             ),
             undefined,
             visited,
@@ -178,10 +295,6 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
       return visited;
     };
 
-    const statement = file.statements[0];
-    if (file.statements.length !== 1 || !ts.isExpressionStatement(statement)) {
-      throw new SyntaxError("Expected a plain evaluation function expression");
-    }
     const expression = ts.visitNode(
       statement.expression,
       visit,
@@ -228,6 +341,7 @@ export function evaluatePlainSource<Inputs extends readonly unknown[]>(
       compare,
       sortArguments,
       hasIntegrity,
+      readField,
       checkFieldIntegrity,
     });
     if (typeof expression !== "function") {

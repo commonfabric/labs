@@ -11,9 +11,41 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
 
+import { searchLog } from "../src/search-log.ts";
 import { tokenize } from "../src/tokenizer.ts";
 
 describe("Search reference", () => {
+  describe("searchLog()", () => {
+    it("computes the logarithm of exact powers of two", () => {
+      expect([1, 2, 8].map(searchLog)).toEqual([
+        0,
+        0.6931471805599453,
+        2.0794415416798357,
+      ]);
+    });
+
+    it("distinguishes representable inputs immediately around powers of two", () => {
+      expect([
+        searchLog(1 + Number.EPSILON),
+        searchLog(2 - Number.EPSILON),
+        searchLog(2 + 2 * Number.EPSILON),
+      ]).toEqual([
+        2.2204460492503128e-16,
+        0.6931471805599452,
+        0.6931471805599455,
+      ]);
+    });
+
+    it("computes logarithms for arguments away from powers of two", () => {
+      expect([1.25, 1.3984375, 4.25, 5.59375].map(searchLog)).toEqual([
+        0.22314355131420976,
+        0.3353555419211378,
+        1.4469189829363254,
+        1.7216499030410284,
+      ]);
+    });
+  });
+
   it("normalizes and folds tokens with spans in original UTF-16 coordinates", () => {
     expect(tokenize("É cafe\u0301 ß 𐐀 中あカ กข \ud800")).toEqual([
       { term: "e", start: 0, end: 1 },

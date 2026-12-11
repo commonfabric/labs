@@ -15,9 +15,12 @@ it into stored state. Creation inputs may omit fields whose types include
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
-annotated body. The `pattern<Input>(body)` spelling can type-check a standalone
-body. TypeScript uses the default output type when the caller supplies only the
-first type argument.
+annotated body. With `pattern<Input>(body)`, TypeScript checks the returned
+record against a recursive type for data without `null` and exposes the output
+as `object`. For interface-typed output records, supply `Output` explicitly or
+let TypeScript infer it.
+
+A handler body finishes synchronously and returns `void` or `undefined`.
 
 TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
 package's JSX declarations. Put an instance from `Members<Interface>` in JSX as

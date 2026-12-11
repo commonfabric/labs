@@ -1,5 +1,6 @@
 /** TypeScript authoring declarations and availability guards for compiled rows. */
 
+import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 import { checkPlainEvalIntegrity } from "./plain-eval.ts";
@@ -32,8 +33,12 @@ export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 export type PerSession<T extends NonNullValue> = Scope<T, "session">;
 
 /** A field whose value starts at `Value`. */
-export type Default<T extends NonNullValue, Value extends T> =
+export type Default<
+  T extends NonNullValue,
+  Value extends T & StoredTypeCheck<T>,
+> =
   & T
+  & StoredTypeCheck<Value>
   & ({ readonly [defaultValue]?: Value } | undefined);
 
 /** The compiler's request to keep a derived collection. */
@@ -156,19 +161,23 @@ export function hasIntegrity<Requirement extends readonly unknown[]>(
   return checkPlainEvalIntegrity(value);
 }
 
-/** Declares a handler with a caller-supplied event and runtime-supplied context. */
+/**
+ * Declares a synchronous handler with a caller-supplied event and runtime-supplied
+ * context. The return type union also accepts callbacks explicitly typed as void.
+ */
 export declare function handler<Event, State extends object>(
   body:
     & ((
       event: Event,
       state: PatternState<State>,
       context: HandlerContext,
-    ) => void)
+    ) => void | undefined)
     & StoredTypeCheck<NoInfer<Event>>
     & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
 
 type PatternInput<Input> =
+  & StoredTypeCheck<Input>
   & Omit<Input, OptionalCreationFields<Input>>
   & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
@@ -185,7 +194,7 @@ type BoundInputs<Input, Bound> = {
 export interface PatternRef<Input, Output extends object> {
   (input: PatternInput<Input>): InstanceRef<Output>;
   bind<const Bound extends object>(
-    inputs: Bound & BoundInputs<Input, Bound>,
+    inputs: Bound & BoundInputs<Input, Bound> & StoredTypeCheck<NoInfer<Bound>>,
   ): PatternRef<Omit<Input, keyof Bound>, Output>;
 }
 
@@ -195,16 +204,39 @@ export type PerRowRef<Input, Output extends object> = PatternRef<Input, Output>;
 /** A declared pattern is itself a reference to that pattern. */
 export type Pattern<Input, Output extends object> = PatternRef<Input, Output>;
 
+type StoredOutputValue =
+  | string
+  | number
+  | boolean
+  | bigint
+  | symbol
+  | undefined
+  | ((...args: never[]) => unknown)
+  | { readonly [field]: true; get(): StoredOutputValue }
+  | readonly StoredOutputValue[]
+  | StoredOutput;
+
+/** The contextual return type when a caller supplies only the input type. */
+interface StoredOutput {
+  readonly [key: string]: StoredOutputValue;
+  readonly [key: symbol]: StoredOutputValue | JSXElement;
+}
+
+type CheckedPatternOutput<Output> = StoredOutput extends Output ? StoredOutput
+  : StoredTypeCheck<Output>;
+
 /** Declares a pattern whose body can be evaluated for a viewer. */
 export declare function pattern<
   Input extends object,
-  Output extends object = object,
+  Output extends object = StoredOutput,
 >(
   body:
-    & ((input: PatternState<Input>, context: PatternContext) => Output)
-    & StoredTypeCheck<NoInfer<Input>>
-    & StoredTypeCheck<NoInfer<Output>>,
-): Pattern<Input, Output>;
+    & ((
+      input: PatternState<Input>,
+      context: PatternContext,
+    ) => Output & CheckedPatternOutput<NoInfer<Output>>)
+    & StoredTypeCheck<NoInfer<Input>>,
+): Pattern<Input, StoredOutput extends Output ? object : Output>;
 
 const unavailableValue: unique symbol = Symbol();
 

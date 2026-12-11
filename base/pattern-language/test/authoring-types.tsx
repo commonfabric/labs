@@ -204,6 +204,10 @@ export type NullDefault = Default<null, null>;
 export type NullableDefault = Default<string | null, "untitled">;
 // @ts-expect-error The only empty default is undefined.
 export type NullDefaultValue = Default<string | undefined, null>;
+// @ts-expect-error A defaulted record cannot contain a nullable field.
+export type NestedNullDefault = Default<{ title: string | null }, {
+  title: null;
+}>;
 // @ts-expect-error A scoped field type cannot include null.
 export type NullableScope = PerSpace<string | null>;
 
@@ -230,6 +234,42 @@ export const nullableOutput = pattern<object, { text: string | null }>(
 );
 // @ts-expect-error Inferred pattern outputs cannot contain null either.
 export const inferredNullableOutput = pattern(() => ({ text: null }));
+export const standalone = pattern<{ id: string }>(({ id }) => ({
+  details: [{ id, note: undefined }],
+  [UI]: <span>{id}</span>,
+}));
+export const standaloneNullableOutput = pattern<{ id: string }>(
+  // @ts-expect-error A pattern with only its input type specified still checks its output.
+  ({ id }) => ({ id, title: null }),
+);
+export const standaloneNestedNullableOutput = pattern<{ id: string }>(
+  // @ts-expect-error A standalone pattern also checks fields in nested records.
+  ({ id }) => ({ details: [{ id, title: null }] }),
+);
+export const broadNullableOutput = pattern<{ id: string }, object>(
+  // @ts-expect-error An explicit object output still checks its data fields.
+  ({ id }) => ({ id, title: null }),
+);
+
+export function nullableReference(
+  reference: PatternRef<{ title: string | null }, object>,
+) {
+  // @ts-expect-error Creation through a pattern reference cannot store null.
+  reference({ title: null });
+  // @ts-expect-error Binding a creation input cannot store null.
+  reference.bind({ title: null });
+}
+
+export const asyncBody = handler<void, object>(
+  // @ts-expect-error Handlers must finish synchronously.
+  async () => {
+    await Promise.resolve();
+  },
+);
+export const thenableBody = handler<void, object>(
+  // @ts-expect-error Handlers cannot return thenables.
+  (): PromiseLike<unknown> => Promise.resolve(),
+);
 export const nullableEvent = handler<{ text: string | null }, object>(
   // @ts-expect-error An event payload type cannot contain null.
   () => {},

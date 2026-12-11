@@ -321,6 +321,63 @@ describe("plain-eval", () => {
       )).toBe("Same");
     });
 
+    it("keeps the origin of equal field values in local constants", () => {
+      const verified = { title: "Same" };
+      const unverified = { title: "Same" };
+      const context = createPlainEvalContext({
+        rowLabels: new Map([
+          [verified, new Map([["title", "reviewed"]])],
+          [unverified, new Map([["title", "unreviewed"]])],
+        ]),
+        meetsIntegrity: (label, required: string) => label === required,
+      });
+      const guard = context.integrityGuard((_, read) =>
+        read && { ...read, requirement: "reviewed" }
+      );
+      expect(evaluatePlainSource(
+        [verified, unverified, hasIntegrity],
+        `(first, second, check) => {
+          const a = first.title, b = second["title"];
+          return [check(a), check(b)];
+        }`,
+        guard,
+      )).toEqual([true, false]);
+    });
+
+    it("uses the captured field value and resolves each constant in its own scope", () => {
+      let reads = 0;
+      const verified = {
+        get title() {
+          reads++;
+          return "Original";
+        },
+      };
+      const unverified = { title: "Original" };
+      const context = createPlainEvalContext({
+        rowLabels: new Map([[verified, new Map([["title", "reviewed"]])]]),
+        meetsIntegrity: (label, required: string) => label === required,
+      });
+      const guard = context.integrityGuard((value, read) =>
+        value === "Original" && read
+          ? { ...read, requirement: "reviewed" }
+          : undefined
+      );
+      expect(evaluatePlainSource(
+        [verified, unverified, hasIntegrity],
+        `(first, second, check) => {
+          const checkOuter = () => check(title);
+          const title = first.title;
+          const checkInner = () => {
+            const title = second.title;
+            return check(title);
+          };
+          return [checkOuter(), checkInner(), title];
+        }`,
+        guard,
+      )).toEqual([true, false, "Original"]);
+      expect(reads).toBe(1);
+    });
+
     it("keeps every readable occurrence and checks all required fields", () => {
       const first = { title: "Aster" };
       const second = { title: "Birch" };

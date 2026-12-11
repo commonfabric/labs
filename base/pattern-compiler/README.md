@@ -42,10 +42,11 @@ row object and field path, and pass the kernel's integrity comparison as
 `context.integrityGuard(resolve)` as the third argument. For direct reads
 through statically named properties, the harness supplies the originating row
 and field path as the resolver's second argument and uses that origin for the
-label lookup. Use dot-separated paths for nested fields and escape literal dots
-and backslashes with a backslash. The resolver supplies the integrity
-requirement erased by TypeScript. For fixture callbacks and other arguments, the
-resolver also supplies the row and field path. Use
+label lookup. A local constant initialized by such a read keeps the value and
+origin captured when the declaration runs. Use dot-separated paths for nested
+fields and escape literal dots and backslashes with a backslash. The resolver
+supplies the integrity requirement erased by TypeScript. For fixture callbacks
+and other arguments, the resolver also supplies the row and field path. Use
 `context.readRows(occurrences, { mode, checks })` for a row-set read with
 required integrity. Each occurrence supplies either the viewer's row or its
 unavailable reason, plus the owning schema's permission to skip. Strict mode is
