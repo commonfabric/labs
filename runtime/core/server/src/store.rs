@@ -1,5 +1,6 @@
 //! SQLite-backed turns. The evaluator alone constructs row patches and views.
 
+mod activity_rank;
 mod actor_positions;
 mod batch_log;
 mod child_viewers;
@@ -110,6 +111,7 @@ pub(crate) struct Program {
     pub(crate) item_key: Option<ItemKey>,
     pub(crate) related_collection: Option<String>,
     item_archive: Option<item_archive::Projection>,
+    activity_window: Option<activity_rank::Window>,
     topics_item_discussion: bool,
     public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
@@ -147,6 +149,16 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    pub(crate) fn activity_paging_field(&self) -> Option<&'static str> {
+        self.activity_window
+            .as_ref()
+            .map(activity_rank::Window::paging_field)
+    }
+
+    pub(crate) fn supports_public_search(&self) -> bool {
+        self.public_search.is_some()
+    }
+
     pub(crate) fn bind_item_detail_addon(&mut self, name: &str) -> Result<()> {
         if name != "topics-discussion-v1"
             || !topics_search::supported(self)
@@ -247,6 +259,7 @@ impl Program {
             item_key: None,
             related_collection: None,
             item_archive: None,
+            activity_window: None,
             topics_item_discussion: false,
             public_search: None,
             startup_description: String::new(),
@@ -367,6 +380,7 @@ impl Store {
             mixed_rows::install_program(&tx, name, program)?;
             locked_text::install_program(&tx, name, program)?;
             public_search::install(&tx, name, program)?;
+            activity_rank::bind(&tx, name, program)?;
             if name == "topics" {
                 topics_search::retire_legacy_index(&tx, program)?;
             }
@@ -744,17 +758,36 @@ impl Store {
         Ok(reply)
     }
 
-    pub(crate) fn set_topic_card_limit(&mut self, actor: &Session, shown: i64) -> Result<bool> {
-        if !self
+    pub(crate) fn set_activity_page(
+        &mut self,
+        workload: &str,
+        actor: &Session,
+        shown: i64,
+    ) -> Result<bool> {
+        let window = self
             .programs
-            .get("topics")
-            .is_some_and(topics_activity::supported)
-        {
-            return Err(Failure::new(404, "Topics paging is unavailable"));
-        }
+            .get(workload)
+            .and_then(|program| program.activity_window.as_ref())
+            .ok_or_else(|| Failure::new(404, "No checked activity window"))?;
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let changed = topics_activity::set_card_limit(&tx, &actor.id, shown)?;
+        let changed = window.set_limit(&tx, workload, &actor.id, shown)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub(crate) fn set_topic_card_limit(&mut self, actor: &Session, shown: i64) -> Result<bool> {
+        let program = self
+            .programs
+            .get("topics")
+            .filter(|p| topics_activity::supported(p))
+            .ok_or_else(|| Failure::new(404, "Topics paging is unavailable"))?;
+        let tx = self.db.transaction()?;
+        self.writer.check_epoch(&tx)?;
+        let changed = match &program.activity_window {
+            Some(window) => window.set_limit(&tx, "topics", &actor.id, shown)?,
+            None => topics_activity::set_card_limit(&tx, &actor.id, shown)?,
+        };
         tx.commit()?;
         Ok(changed)
     }
@@ -879,6 +912,7 @@ impl Store {
         view_clock::install(&tx)?;
         room_access::install(&tx)?;
         item_archive::install(&tx)?;
+        activity_rank::install(&tx)?;
         chat_files::install(&tx)?;
         upgrade::install(&tx)?;
         transform::install(&tx)?;
@@ -1381,7 +1415,11 @@ fn read_view(
         view["composeFiles"] = json!(true);
     }
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
-    if name == "topics" && scope.is_empty() && topics_activity::supported(program) {
+    if scope.is_empty()
+        && let Some(window) = &program.activity_window
+    {
+        window.project(tx, name, &actor.id, &mut view)?;
+    } else if name == "topics" && scope.is_empty() && topics_activity::supported(program) {
         let (topics, paging) = topics_activity::board(tx, &actor.id)?;
         view["topics"] = json!(topics);
         view["topicPaging"] = paging;
@@ -2008,6 +2046,12 @@ fn apply_event(
             })
             .transpose()?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
+        if changed
+            && scope.is_empty()
+            && let Some(window) = &program.activity_window
+        {
+            window.apply(tx, name, &output["patches"])?;
+        }
         if changed {
             kept_rows::apply(tx, program, name, scope, &output["patches"])?;
         }
@@ -2243,6 +2287,11 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
     )?;
     nearest::apply(tx, name, scope, program, &result["patches"])?;
     apply(tx, name, scope, &result["patches"], None)?;
+    if scope.is_empty()
+        && let Some(window) = &program.activity_window
+    {
+        window.apply(tx, name, &result["patches"])?;
+    }
     kept_rows::apply(tx, program, name, scope, &result["patches"])?;
     if scope.is_empty() && program.public_search.is_some() {
         public_search::apply(tx, name, program, &result["patches"])?;

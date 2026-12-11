@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const { randomUUID } = require("node:crypto");
 const { chromium, request } = require("playwright");
 
-const { origin, owner, member, room, grant, historical } = JSON.parse(
+const { origin, owner, member, reader, room, grant, historical } = JSON.parse(
   fs.readFileSync(0),
 );
 
@@ -30,15 +30,49 @@ async function session(browser, cookie) {
         }
       });
       await archive.goto(origin + "/default/fabrichat");
+      await archive.getByRole("button", { name: "Edit message", exact: true })
+        .click();
+      await archive.getByLabel("Edit message body").fill(
+        "Archived display edit",
+      );
+      await archive.getByRole("button", { name: "Save edit", exact: true })
+        .click();
+      await archive.getByText("Archived display edit", { exact: true })
+        .waitFor();
+      await archive.getByText("Edited", { exact: true }).waitFor();
+      await archive.getByText("You", { exact: true }).waitFor();
       await archive.getByRole("button", { name: "Reply", exact: true }).click();
       const oldThread = archive.getByRole("region", { name: "Message thread" });
-      await oldThread.getByText("Replying to: Archived display root").waitFor();
+      await oldThread.getByText("Replying to: Archived display edit").waitFor();
       await oldThread.getByRole("button", { name: "Close thread" }).click();
       await oldThread.waitFor({ state: "detached" });
       assert.deepEqual(indexedReads, []);
       return;
     }
     await archive.goto(origin + "/default/field-specimens");
+    await archive.getByText("Recorded by you", { exact: true }).first()
+      .waitFor();
+    assert.equal(
+      await archive.getByText("Recorded by you", { exact: true }).count(),
+      2,
+    );
+    await archive.getByText("Writer mode", { exact: true }).waitFor();
+    await archive.getByText("Quartz is visible", { exact: true }).waitFor();
+    await archive.getByText("💙 Δ", { exact: true }).waitFor();
+    await archive.getByText("💙 …", { exact: true }).waitFor();
+    const [readerContext, readOnly] = await session(browser, reader);
+    await readOnly.goto(origin + "/default/field-specimens");
+    await readOnly.getByText("Reader mode", { exact: true }).waitFor();
+    assert.equal(
+      await readOnly.getByText("Recorded by you", { exact: true }).count(),
+      0,
+    );
+    assert.equal(
+      await readOnly.getByText("Recorded by another visitor", { exact: true })
+        .count(),
+      2,
+    );
+    await readerContext.close();
     const granite = archive.getByRole("button", {
       name: "Granite",
       exact: true,
@@ -143,11 +177,31 @@ async function session(browser, cookie) {
     const receipt = await sent;
     assert.equal(receipt.status(), 200, await receipt.text());
     await panel.getByText("First reply", { exact: true }).waitFor();
+    assert.equal(
+      await chat.locator("article.chat-message").getByRole("button", {
+        name: "Edit message",
+      }).count(),
+      0,
+    );
     await panel.getByRole("button", { name: "Edit message" }).click();
-    const editor = panel.locator('textarea[name="text"]').first();
+    const editor = panel.getByLabel("Edit message body");
+    await editor.fill("Unsaved temporary text");
+    await panel.getByRole("button", { name: "Cancel edit" }).click();
+    await panel.getByRole("button", { name: "Edit message" }).click();
+    assert.equal(await editor.inputValue(), "First reply");
+    await editor.fill("   ");
+    const refused = chat.waitForResponse((response) =>
+      response.status() === 422 &&
+      response.request().postDataJSON()?.action === "editMessage"
+    );
+    await panel.getByRole("button", { name: "Save edit" }).click();
+    await refused;
+    assert.equal(await editor.inputValue(), "   ");
     await editor.fill("Revised reply");
     await panel.getByRole("button", { name: "Save edit" }).click();
     await panel.getByText("Revised reply", { exact: true }).waitFor();
+    await panel.getByText("Edited", { exact: true }).waitFor();
+    assert.equal(await panel.locator('[data-own-message="true"]').count(), 1);
     await memberContext.setOffline(true);
     await panel.waitFor({ state: "detached" });
     await memberContext.setOffline(false);

@@ -283,9 +283,10 @@ pub(super) fn summary(connection: &Connection, key: &str) -> Result<Option<Value
         .optional()?)
 }
 
-const BOARD: IndexedWindow = IndexedWindow {
+const BOARD: IndexedWindow<'static> = IndexedWindow {
     name: "board",
     page_size: 50,
+    by_workload: false,
     select: "SELECT a.row_key,a.filed_at,a.activity,a.comment_count,a.comment_revision,r.body
              FROM row_topic_activity AS a INDEXED BY row_topic_activity_order
              JOIN rows AS r ON r.workload='topics' AND r.scope=?1 AND r.relation='topics' AND r.row_key=a.row_key
@@ -350,4 +351,35 @@ pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) 
         TOPICS_V4 | TOPICS_V5 | TOPICS_V6
     ));
     Ok(metadata)
+}
+
+// The legacy discussion tables retain the original filing clocks. Match
+// those clocks and derived metadata in the shared read index in one transaction.
+pub(super) fn bind_rank(tx: &Transaction<'_>) -> Result<()> {
+    let metadata = |row: &str| {
+        format!(
+        "json_patch(json_object('commentCount',{row}.comment_count,'commentRevision',{row}.comment_revision),
+          json_object('createdAt',CASE WHEN {row}.filed_at>0 THEN {row}.filed_at END,
+                      'lastActivityAt',CASE WHEN {row}.activity>0 THEN {row}.activity END))"
+    )
+    };
+    let write_rank = format!(
+        "INSERT INTO row_activity_rank(workload,row_key,position,stamp,metadata)
+           VALUES('topics',NEW.row_key,NEW.number,NEW.activity,{})
+           ON CONFLICT(workload,row_key) DO UPDATE SET
+             position=excluded.position,stamp=excluded.stamp,metadata=excluded.metadata;",
+        metadata("NEW")
+    );
+    tx.execute_batch(&format!(
+        "INSERT INTO row_activity_rank(workload,row_key,position,stamp,metadata)
+           SELECT 'topics',a.row_key,a.number,a.activity,{metadata} FROM row_topic_activity AS a;
+         CREATE TRIGGER row_topic_rank_insert AFTER INSERT ON row_topic_activity
+         BEGIN {write_rank} END;
+         CREATE TRIGGER row_topic_rank_update AFTER UPDATE ON row_topic_activity
+         BEGIN {write_rank} END;
+         CREATE TRIGGER row_topic_rank_delete AFTER DELETE ON row_topic_activity
+         BEGIN DELETE FROM row_activity_rank WHERE workload='topics' AND row_key=OLD.row_key; END;",
+        metadata = metadata("a"),
+    ))?;
+    Ok(())
 }

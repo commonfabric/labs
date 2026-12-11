@@ -219,9 +219,13 @@ pub(crate) async fn subscribe(
                 let consumer = db.retain_shared_view(&query.workload, actor, query.instance);
                 let (scope, turn) =
                     db.read_scoped_with_image(&query.workload, actor, query.instance, candidate)?;
+                let paging = db
+                    .programs
+                    .get(&query.workload)
+                    .and_then(|program| program.activity_paging_field())
+                    .or_else(|| (query.workload == "topics").then_some("topicPaging"));
                 let has_paging = scope.scope.is_empty()
-                    && query.workload == "topics"
-                    && turn.reply["view"].get("topicPaging").is_some();
+                    && paging.is_some_and(|field| turn.reply["view"].get(field).is_some());
                 // The writer cannot change state between this read and registration.
                 let clock = db.uses_day_clock(&query.workload);
                 let watch = watches.register_scoped(scope, clock)?;

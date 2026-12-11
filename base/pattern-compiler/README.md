@@ -40,6 +40,15 @@ viewer can see and compares the views and rows with native results after each
 event. With the WebAssembly build supplied, it also compares each raw response
 across the two engines. It does not load arbitrary source as JavaScript.
 
+## Relation quantifiers
+
+`some` and `every` can compare a declared scalar field of a visible local
+relation using `===` or `!==`. The predicate takes one row and compares the
+field with a compatible scalar literal. A statement's `issuer` can be compared
+with the runtime viewer. The verified evaluator stops at the first witness or
+counterexample without building a projected list. Empty visible relations
+produce false for `some` and true for `every`.
+
 ## Supported source
 
 - A default pattern with named handlers exposed as bound verbs. A parent can
@@ -53,6 +62,12 @@ across the two engines. It does not load arbitrary source as JavaScript.
   or event field values.
 - Named scalar view fields, immutable derived values, collection counts, and
   counts filtered by a strict equality over one row field.
+- A sorted row projection can compute safe integer fields with addition,
+  subtraction, multiplication, remainder, and unary negation. The Line Prices
+  fixture computes a price and its remainder in cents.
+- `some` and `every` test a scalar equality or inequality over admitted rows.
+  `joinRows` matches two public relations on scalar keys. Its result keeps both
+  input row keys, including when several pairs project identical values.
 
 Type errors and unsupported constructs report a file, line and column and
 produce no plan. All four local service workloads compile from source at Cargo

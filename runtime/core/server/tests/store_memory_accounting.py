@@ -160,7 +160,12 @@ def sampled(pid, heap):
 
 
 def writer_free(database):
-    with Path(f"{database}.writer.lock").open("rb") as lock:
+    # A cold, newly cloned database acquires its first writer lock on wake.
+    try:
+        handle = Path(f"{database}.writer.lock").open("rb")
+    except FileNotFoundError:
+        return True
+    with handle as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -251,8 +256,8 @@ def check(binary, root, seed_inputs, layout, count, heap, sqlite_cli):
     operator = root / f"op-{layout}-{count}"
     measures = {}
     with host(binary, directory, operator, port) as (child, _):
-        assert not open_databases(child.pid, directory)
-        measures["cold"] = sampled(child.pid, heap)
+        # Operator startup briefly opens each stored space to discover pending transforms.
+        measures["cold"] = parked(child.pid, directory, database, heap)
         for workload in TABLES:
             with ExitStack() as cleanup:
                 watchers = [

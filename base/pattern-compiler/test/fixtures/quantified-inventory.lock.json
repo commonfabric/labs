@@ -1,0 +1,58 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-tests/quantified-inventory",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "b8224c4f12959d8ef053825f20c45fab49acb2f361f070e1a56fd4e9ef1f3981",
+      "name": "instruments",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "cbe4b1c7604a380e705aff65fd9d22e7c202dc0ee687b5d4949e753d71581b88",
+          "name": "reviewed",
+          "storage": "reviewed",
+          "type": "boolean"
+        },
+        {
+          "id": "81370d3e38bf847f60303ed0ae196be2d13fdcdae251e3168432151ed9069a65",
+          "name": "status",
+          "storage": "status",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "7b01f754cc9be801ba046c7da8c1a88b16c88429a3d00139af9a092a03656656",
+      "path": [
+        "output",
+        "allReviewed"
+      ]
+    },
+    {
+      "id": "aebe998e25e291fff08d01aa4dcb87578060b84127beb6bf4cb8f12f94145c8c",
+      "path": [
+        "output",
+        "someAvailable"
+      ]
+    },
+    {
+      "id": "a7b3206e33d5a2fa36ce4eb5dd214e4f5a7855aff00573464fa5b64e7bbcc657",
+      "path": [
+        "verb",
+        "put"
+      ]
+    },
+    {
+      "id": "4fe0576a80a1ad71751db2cf92f7763c83f3b8176cbf53126d1ed0e1609f8025",
+      "path": [
+        "write",
+        "put",
+        "instruments"
+      ]
+    }
+  ]
+}

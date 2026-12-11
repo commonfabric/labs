@@ -119,6 +119,35 @@ def check(binary):
     print("Checklist checkpoint and branch: immutable bytes, isolated events, overlap, reopen and refusal")
 
 
+def park_legacy_undo_evidence(store):
+    with sqlite3.connect(store) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS crr_checklist_undo_receipts(
+                actor TEXT NOT NULL, event_id TEXT NOT NULL, request TEXT NOT NULL,
+                status INTEGER NOT NULL, response TEXT NOT NULL,
+                ingress BLOB NOT NULL CHECK(length(ingress)=8),
+                PRIMARY KEY(actor,event_id)
+            ) STRICT, WITHOUT ROWID;
+            INSERT INTO crr_checklist_undo_receipts
+                SELECT actor,event_id,request,status,response,ingress
+                FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope='';
+            DELETE FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope='';
+            CREATE TABLE IF NOT EXISTS crr_checklist_event_changes(
+                ingress BLOB PRIMARY KEY CHECK(length(ingress)=8),
+                row_key TEXT NOT NULL, before_done INTEGER CHECK(before_done IN (0,1)),
+                after_done INTEGER CHECK(after_done IN (0,1)),
+                direct_check INTEGER NOT NULL CHECK(direct_check IN (0,1))
+            ) STRICT, WITHOUT ROWID;
+            INSERT INTO crr_checklist_event_changes
+                SELECT e.ingress,e.row_key,e.before_value,e.after_value,e.direct
+                FROM crr_boolean_event_changes e JOIN receipts r USING(ingress)
+                WHERE r.workload='checklist' AND r.scope='';
+            DELETE FROM crr_boolean_event_changes WHERE ingress IN (
+                SELECT ingress FROM crr_checklist_event_changes
+            );
+        """)
+
+
 def undo(binary):
     with TemporaryDirectory(prefix="row-checklist-undo-", dir="/tmp") as tmp:
         folder = Path(tmp)
@@ -175,17 +204,50 @@ def undo(binary):
             assert {title: row["done"] for title, row in rows(other).items()} == {
                 "Restore this": False, "Keep their change": True,
             }
+            author.event("checklist", "add", {"title": "Retained evidence"})
+            retained = rows(author)["Retained evidence"]["$key"]
+            retained_id, retained_skip = str(uuid4()), str(uuid4())
+            author.event("checklist", "check", {"id": retained, "done": True}, event_id=retained_id)
+            # A second actor changes the value away and back.
+            other.event("checklist", "check", {"id": retained, "done": False})
+            other.event("checklist", "check", {"id": retained, "done": True}, event_id=retained_skip)
             process.kill()
             process.wait(timeout=5)
+        park_legacy_undo_evidence(store)
         with host(binary, store, operator, port):
             assert reverse(author, first, event_id=undo_id) == restored
+            assert reverse(author, changed, event_id=skipped_id) == skipped
+            assert reverse(other, retained_id, status=422)["error"]["code"] == "undo_unavailable"
+            assert reverse(author, retained_id)["undo"] == "skipped"
+            restored_latest = reverse(other, retained_skip)
+            assert restored_latest["undo"] == "restored"
+            assert rows(author)["Retained evidence"]["done"] is False
+            assert author.view("author-undo")["items"][0]["done"] is True
+            call(port, "/api/author-undo/undo", author.cookie, {
+                "id": undo_id, "originalEventId": retained_id,
+            }, status=403)
             reverse(author, changed, event_id=undo_id, status=409)
             assert author.event("checklist", "check", first_args, event_id=first) == original
             assert rows(author)["Restore this"]["done"] is False
             assert rows(author)["Keep their change"]["done"] is True
             with sqlite3.connect(store) as db:
                 pending = db.execute("SELECT count(*) FROM crr_boolean_undo_receipts WHERE workload='checklist' AND scope=''").fetchone()
-                assert pending == (3,)
+                assert pending == (6,)
+                archived = db.execute(
+                    """SELECT old.status,old.response,new.status,new.response
+                       FROM crr_checklist_undo_receipts old
+                       JOIN crr_boolean_undo_receipts new USING(actor,event_id)
+                       WHERE new.workload='checklist' AND new.scope=''"""
+                ).fetchall()
+                assert len(archived) == 3
+                assert all((status, reply) == (copied_status, copied_reply)
+                           for status, reply, copied_status, copied_reply in archived)
+                uncopied = db.execute(
+                    """SELECT count(*) FROM crr_checklist_event_changes old
+                       LEFT JOIN crr_boolean_event_changes new USING(ingress,row_key)
+                       WHERE new.ingress IS NULL"""
+                ).fetchone()
+                assert uncopied == (0,)
                 history_plan = db.execute(
                     """EXPLAIN QUERY PLAN
                        SELECT batch.events,batch.prior_rows,plan.digest FROM event_batches batch

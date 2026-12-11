@@ -1,7 +1,7 @@
 //! Validates the bounded DOM descriptor stored with a compiled-row artifact.
 
 use crate::{Failure, Result};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,11 +92,16 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "threads",
             "messageLabel",
             "threadPanel",
+            "messageEdits",
+            "selectedMessageEdits",
         ],
         ("fabrichat", true) => &[
             "$key",
             "author",
+            "issuer",
             "shortAuthor",
+            "memberLabel",
+            "memberInitials",
             "ownMessage",
             "text",
             "replyLabel",
@@ -780,6 +785,11 @@ impl<'a> Validator<'a> {
         self.remaining -= 1;
         if let Some(object) = value.as_object() {
             if object.len() == 1 {
+                if value["editorActive"] == true {
+                    return (row && self.projected("$key", row))
+                        .then_some(())
+                        .ok_or_else(invalid);
+                }
                 if let Some(name) = value["recordField"].as_str() {
                     if self.record.is_some_and(|record| record.contains_key(name)) {
                         return Ok(());
@@ -807,6 +817,30 @@ impl<'a> Validator<'a> {
                     "not" => 1,
                     "and" | "eq" | "add" | "coalesce" | "get" => 2,
                     "if" => 3,
+                    "viewerIs" if self.record.is_none() && only(object, &["op", "value"]) => {
+                        return self.value(&value["value"], depth + 1, row, matching);
+                    }
+                    "viewerCanWrite" if self.record.is_none() && only(object, &["op"]) => {
+                        return Ok(());
+                    }
+                    "textExcerpt"
+                        if only(object, &["op", "value", "limit"])
+                            && value["limit"]
+                                .as_u64()
+                                .is_some_and(|n| (1..=256).contains(&n)) =>
+                    {
+                        return self.value(&value["value"], depth + 1, row, matching);
+                    }
+                    "hasProjectedKey"
+                        if !matching
+                            && only(object, &["op", "rows", "field", "key"])
+                            && value["field"].as_str().is_some_and(safe_name)
+                            && (slot(&value["rows"]).is_some()
+                                || value["rows"]["root"].is_string()) =>
+                    {
+                        self.value(&value["rows"], depth + 1, row, false)?;
+                        return self.value(&value["key"], depth + 1, row, false);
+                    }
                     "sumRows" if !row && !matching && only(object, &["op", "array", "fields"]) => {
                         let fields = value["fields"].as_array().ok_or_else(invalid)?;
                         let mut distinct = std::collections::BTreeSet::new();
@@ -1162,6 +1196,26 @@ impl<'a> Validator<'a> {
                 return Err(invalid());
             }
         }
+        let editor_toggle = attrs.get("data-editor-toggle");
+        let editor_save = attrs.get("data-editor-save");
+        if let Some(key) = editor_toggle.or(editor_save)
+            && (!row
+                || slot(key) != Some("$key")
+                || if editor_toggle.is_some() {
+                    editor_save.is_some()
+                        || tag != "button"
+                        || attrs.get("type").and_then(Value::as_str) != Some("button")
+                        || object.contains_key("action")
+                } else {
+                    tag != "form"
+                        || node["action"].get("local").is_some()
+                        || !node["action"]["args"].as_object().is_some_and(|args| {
+                            args.values().any(|argument| slot(argument) == Some("$key"))
+                        })
+                })
+        {
+            return Err(invalid());
+        }
         let external = self.presentation == Some("topics")
             && tag == "a"
             && attrs.get("href").and_then(slot) == Some("safeUrl")
@@ -1235,6 +1289,33 @@ impl<'a> Validator<'a> {
         {
             return Err(invalid());
         }
+        let activity_page = attrs.get("data-activity-page");
+        if let Some(page) = activity_page
+            && (self.display.get("publicActivityWindow").is_none()
+                || tag != "button"
+                || !matches!(
+                    (page.as_str(), node["action"]["verb"].as_str()),
+                    (Some("more"), Some("activityPageMore"))
+                        | (Some("fewer"), Some("activityPageFewer"))
+                ))
+        {
+            return Err(invalid());
+        }
+        let search_control = attrs.get("data-public-search");
+        if let Some(control) = search_control
+            && (self.display.get("publicSearchLookup").is_none()
+                || !match (control.as_str(), tag) {
+                    (Some("form"), "form") => node["action"]["verb"] == "searchPublicRows",
+                    (Some("clear"), "button") => node["action"]["verb"] == "clearPublicSearch",
+                    (Some("results"), "div") => {
+                        !object.contains_key("action")
+                            && node["children"].as_array().is_some_and(Vec::is_empty)
+                    }
+                    _ => false,
+                })
+        {
+            return Err(invalid());
+        }
         if let Some(action) = object.get("action") {
             let spec = action.as_object().ok_or_else(invalid)?;
             let verb = action["verb"]
@@ -1255,11 +1336,23 @@ impl<'a> Validator<'a> {
                 return Err(invalid());
             }
             if spec.contains_key("local") {
-                if action["local"] != true || !local_action(self.presentation, tag, verb, args) {
+                let public_search = matches!(
+                    (search_control.and_then(Value::as_str), verb),
+                    (Some("form"), "searchPublicRows") | (Some("clear"), "clearPublicSearch")
+                ) && args.is_empty();
+                let activity_page = activity_page.is_some() && args.is_empty();
+                if action["local"] != true
+                    || !(public_search
+                        || activity_page
+                        || local_action(self.presentation, tag, verb, args))
+                {
                     return Err(invalid());
                 }
             } else {
-                if self.plan["events"].get(verb).is_none() {
+                if search_control.is_some()
+                    || activity_page.is_some()
+                    || self.plan["events"].get(verb).is_none()
+                {
                     return Err(invalid());
                 }
                 let signature = self.display["verbs"][verb]["args"]
@@ -1287,6 +1380,74 @@ impl<'a> Validator<'a> {
         let result = self.list(&node["children"], depth + 1, row_depth);
         self.text_form = previous_form;
         result
+    }
+}
+
+/// Translate retained FabriChat display slots to the checked template bindings.
+pub(crate) fn bridge_retained_chat_projection(template: &mut Value) {
+    fn bridge(node: &mut Value, in_editor: bool, selected: bool) {
+        let own = || json!({"op":"viewerIs","value":{"slot":"issuer"}});
+        let replacement = match slot(node) {
+            Some("editing") => json!({"editorActive":true}),
+            Some("ownMessage") => own(),
+            Some("author") => json!({"op":"if","args":[own(),"You",{"slot":"memberLabel"}]}),
+            Some("shortAuthor") => json!({"op":"if","args":[own(),"Y",{"slot":"memberInitials"}]}),
+            Some("threadPreview") => {
+                json!({"op":"add","args":["Replying to: ",{"op":"textExcerpt","value":{"slot":"text"},"limit":180}]})
+            }
+            Some("canEdit") => json!({"op":"and","args":[{"op":"viewerCanWrite"}, own()]}),
+            Some("edited") => {
+                let source = if selected {
+                    "selectedMessageEdits"
+                } else {
+                    "messageEdits"
+                };
+                json!({"op":"hasProjectedKey","rows":{"root":source},"field":"messageId","key":{"slot":"$key"}})
+            }
+            _ => Value::Null,
+        };
+        if !replacement.is_null() {
+            *node = replacement;
+            return;
+        }
+        if let Some(nodes) = node.as_array_mut() {
+            for node in nodes {
+                bridge(node, in_editor, selected);
+            }
+        } else if let Some(fields) = node.as_object_mut() {
+            let toggle = fields.get("action").is_some_and(|action| {
+                action["verb"] == "toggleMessageEditor"
+                    && action["local"] == true
+                    && slot(&action["args"]["row"]) == Some("$key")
+            });
+            let save = in_editor
+                && fields.get("action").is_some_and(|action| {
+                    action["verb"] == "editMessage"
+                        && slot(&action["args"]["messageId"]) == Some("$key")
+                });
+            if toggle {
+                fields.remove("action");
+                if let Some(attrs) = fields.get_mut("attrs").and_then(Value::as_object_mut) {
+                    attrs.insert("data-editor-toggle".into(), json!({"slot":"$key"}));
+                }
+            } else if save
+                && let Some(attrs) = fields.get_mut("attrs").and_then(Value::as_object_mut)
+            {
+                attrs.insert("data-editor-save".into(), json!({"slot":"$key"}));
+            }
+            let editing = fields.get("test").and_then(slot) == Some("editing");
+            let replies = fields.get("rows").and_then(slot) == Some("replies");
+            for (key, value) in fields.iter_mut() {
+                bridge(
+                    value,
+                    in_editor || editing && key == "yes",
+                    selected || replies && key == "item",
+                );
+            }
+        }
+    }
+    if template[0]["presentation"] == "fabrichat" {
+        bridge(template, false, false);
     }
 }
 

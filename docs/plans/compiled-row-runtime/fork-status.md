@@ -8,6 +8,11 @@ uses the numbered headings from each plan. Update the evidence notes in
 `runtime/row-client/update-progress.py` and run that script to refresh the
 standalone HTML. Its `--check` option verifies the saved chart.
 
+The fork prioritizes author-visible language capabilities and measured performance.
+Implement and measure the ordinary path first. Record additional access-change
+and update combinations as follow-up work. Replace workload-specific behavior
+when the general capability can express it.
+
 The owner asked the fork to continue implementation across milestone boundaries
 with outside decisions recorded. A runnable slice in this table does not close
 the milestone's acceptance gate. The

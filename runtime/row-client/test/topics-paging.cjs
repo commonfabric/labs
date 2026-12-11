@@ -77,7 +77,7 @@ async function run(origin) {
     });
 
     const commit = viewer.waitForResponse((response) =>
-      new URL(response.url()).pathname.endsWith("/api/topics/page")
+      new URL(response.url()).pathname.endsWith("/api/activity/page")
     );
     await more(viewer).click();
     assert.equal((await commit).status(), 200);

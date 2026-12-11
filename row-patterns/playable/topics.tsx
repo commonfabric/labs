@@ -12,6 +12,7 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  publicActivityWindow,
   publicItemArchive,
   publicItemRoute,
   publicRecordLookup,
@@ -126,13 +127,6 @@ interface Verbs {
   addLink: Verb<AddLink>;
   retractLink: Verb<RetractLink>;
 }
-
-type BoardActions = Verbs & {
-  searchTopics: Verb<{ query: string }>;
-  clearTopicSearch: Verb<Record<string, never>>;
-  showMoreCards: Verb<Record<string, never>>;
-  showFewerCards: Verb<Record<string, never>>;
-};
 
 type Output = Visible & Verbs & { [UI]: unknown };
 export const initial = seedRows({ numbers: { last: { number: 0 } } });
@@ -284,6 +278,11 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
   },
 );
 
+export const boardActivity = publicActivityWindow(
+  "topics",
+  "number",
+  "activity",
+);
 export const selectedScreen = publicItemRoute("number");
 export const capturedHistory = publicItemArchive(
   "archive",
@@ -351,7 +350,7 @@ export default pattern<Board, Output>((
   retractLink: retractLink({ topicLinks }),
   [UI]: template(
     "topics",
-    (view: TopicsPresentation, verbs: BoardActions) => (
+    (view: TopicsPresentation, verbs: Verbs) => (
       <div className="topics topics-editorial">
         {view.detailScreen
           ? (
@@ -701,7 +700,7 @@ export default pattern<Board, Output>((
             >
               <div className="topic-board-header">
                 <h2>Board</h2>
-                <form className="form" onSubmit={submit(verbs.searchTopics)}>
+                <form className="form" data-public-search="form">
                   <label className="field">
                     Search topics<input
                       name="query"
@@ -718,7 +717,7 @@ export default pattern<Board, Output>((
                   <button
                     type="button"
                     className="text-button"
-                    onClick={() => verbs.clearTopicSearch({})}
+                    data-public-search="clear"
                   >
                     Clear search
                   </button>
@@ -757,7 +756,7 @@ export default pattern<Board, Output>((
                   {view.moreCards && (
                     <button
                       type="button"
-                      onClick={() => verbs.showMoreCards({})}
+                      data-activity-page="more"
                     >
                       Show more…
                     </button>
@@ -765,7 +764,7 @@ export default pattern<Board, Output>((
                   {view.fewerCards && (
                     <button
                       type="button"
-                      onClick={() => verbs.showFewerCards({})}
+                      data-activity-page="fewer"
                     >
                       Show fewer
                     </button>

@@ -204,6 +204,15 @@ def main():
     result, matched = re.subn(pattern, render, old, flags=re.S)
     if matched != len(plans) or {m[1] for m in re.findall(pattern, old, re.S)} != plans:
         raise SystemExit("The milestone sections and progress assessments disagree")
+    totals = Counter(state for key in plans for _, _, state, _ in packages(key))
+    overview = (
+        f'{totals["D"]} of {totals.total()} packages demonstrated. '
+        f'{totals["P"]} partial, {totals["O"]} open, {totals["X"]} at outside gates.'
+    )
+    result, summaries = re.subn(r'<p\s+id="package-totals">[^<]*</p>',
+                                f'<p id="package-totals">{overview}</p>', result)
+    if summaries != 1:
+        raise SystemExit("The tracker needs one overall package count")
     repo = PLANS.parents[2]
     pin = re.search(r'^deno = "([^"]+)"$', (repo / "mise.toml").read_text(), re.M)[1]
     actual = subprocess.check_output(["deno", "--version"], cwd=repo, text=True).splitlines()[0].split()[1]

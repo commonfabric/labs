@@ -5,12 +5,13 @@ use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-pub(super) struct IndexedWindow {
-    pub(super) name: &'static str,
+pub(super) struct IndexedWindow<'a> {
+    pub(super) name: &'a str,
     pub(super) page_size: i64,
     /// Returns the authorized ordered rows. Binds scope, limit, and offset
     /// in that order. Read and advance use the same row membership.
-    pub(super) select: &'static str,
+    pub(super) select: &'a str,
+    pub(super) by_workload: bool,
 }
 
 /// The host constructs this after it has admitted the viewer to the scope.
@@ -31,7 +32,15 @@ pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-impl IndexedWindow {
+impl IndexedWindow<'_> {
+    fn partition<'a>(&self, viewer: &WindowViewer<'a>) -> &'a str {
+        if self.by_workload {
+            viewer.workload
+        } else {
+            viewer.scope
+        }
+    }
+
     fn limit(&self, db: &Connection, viewer: &WindowViewer<'_>) -> Result<i64> {
         Ok(db
             .prepare_cached(
@@ -63,9 +72,11 @@ impl IndexedWindow {
             )?;
         } else {
             if current.checked_add(self.page_size) != Some(shown)
-                || !tx
-                    .prepare_cached(self.select)?
-                    .exists(params![viewer.scope, 1, current])?
+                || !tx.prepare_cached(self.select)?.exists(params![
+                    self.partition(viewer),
+                    1,
+                    current
+                ])?
             {
                 return Err(Failure::new(
                     422,
@@ -89,7 +100,7 @@ impl IndexedWindow {
     ) -> Result<(Vec<T>, Value)> {
         let shown = self.limit(db, viewer)?;
         let mut select = db.prepare_cached(self.select)?;
-        let mut rows = select.query(params![viewer.scope, shown.saturating_add(1), 0])?;
+        let mut rows = select.query(params![self.partition(viewer), shown.saturating_add(1), 0])?;
         let mut values = Vec::new();
         let mut more = false;
         while let Some(row) = rows.next()? {
@@ -126,6 +137,7 @@ mod tests {
         let window = IndexedWindow {
             name: "reading-list",
             page_size: 2,
+            by_workload: false,
             select: "SELECT title FROM books WHERE scope=?1 ORDER BY position DESC LIMIT ?2 OFFSET ?3",
         };
         let alice = WindowViewer {

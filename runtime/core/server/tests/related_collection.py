@@ -21,7 +21,9 @@ def notebook(directory):
     fixture = Path(__file__).parent / "fixtures/specimen-notebook.ts"
     source = fixture.read_text()
     source = source.replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  rowKey,", "  rowKey,\n  template,")
+    source = source.replace("  rowKey,", "  hasProjectedKey,\n  rowKey,\n  template,\n  textExcerpt,\n  viewerCanWrite,\n  viewerIs,")
+    source = source.replace("entries: { $key: string; label: string }[];", "entries: { $key: string; label: string; issuer: Specimen[\"issuer\"] }[];")
+    source = source.replace("    label: row.label,", "    label: row.label,\n    issuer: row.issuer,")
     source = source.replace("  recordPhotographed: Verb<RecordSpecimen>;", "  recordPhotographed: Verb<Followup>;\n  [UI]: unknown;")
     source = source.replace("const recordPhotographed = handler<RecordSpecimen, Notebook>(", """interface Followup extends RecordSpecimen {
   parent: string;
@@ -33,10 +35,15 @@ const recordPhotographed = handler<Followup, Notebook>(""")
   [UI]: template((view: Pick<View, "entries">, _verbs: Pick<View, "record">) => (
     <section data-related-collection="specimens">
       <h2>Field specimens</h2>
+      <p>{viewerCanWrite() ? "Writer mode" : "Reader mode"}</p>
+      <p>{hasProjectedKey(view.entries, "label", "Quartz") ? "Quartz is visible" : "Quartz is outside the window"}</p>
+      <p>{textExcerpt("  💙  Δ  ", 3)}</p>
+      <p>{textExcerpt("  💙  Δ  ζ  ", 3)}</p>
       {view.entries.map((entry) => (
-        <button key={entry.$key} type="button" data-related-select={entry.$key}>
-          {entry.label}
-        </button>
+        <article key={entry.$key}>
+          <button type="button" data-related-select={entry.$key}>{entry.label}</button>
+          <span>{viewerIs(entry.issuer) ? "Recorded by you" : "Recorded by another visitor"}</span>
+        </article>
       ))}
     </section>
   )),
@@ -71,6 +78,18 @@ def watch(actor, workload, relation, root, *, instance=None, status=200, bound=T
         connection.close()
 
 
+def expression(value, operation):
+    if isinstance(value, dict):
+        if value.get("op") == operation:
+            return value
+        children = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
+        return None
+    return next((found for child in children if (found := expression(child, operation))), None)
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-related-") as folder:
         directory = Path(folder)
@@ -86,6 +105,18 @@ def check(binary):
                 assert "checked indexed collection" in str(error)
             else:
                 raise AssertionError("Accepted an unverified collection marker")
+            for suffix, operation, replacement in (
+                ("excerpt", "textExcerpt", {"limit": 257}),
+                ("membership", "hasProjectedKey", {"rows": {"match": "entries"}}),
+            ):
+                malformed = json.loads(source)
+                expression(malformed["display"]["template"], operation).update(replacement)
+                try:
+                    loader.install(operator, "default", "invalid-" + suffix, json.dumps(malformed))
+                except ValueError as error:
+                    assert "template" in str(error).lower()
+                else:
+                    raise AssertionError("An unverified display derivation was accepted")
             owner, member, outside = (Actor(port) for _ in range(3))
             owner.event("field-specimens", "record", {"label": "Granite"})
             owner.event("field-specimens", "record", {"label": "Quartz"})
@@ -120,8 +151,10 @@ def check(binary):
             owner.event("fabrichat", "send", {"text": "Shared root"}, instance=instance)
             shared = owner.view("fabrichat", instance=instance)["messages"][0]["$key"]
             thread(port, outside.cookie, "fabrichat", "messages", shared, 404, instance)
+            _, reader = call(port, "/api/session?role=reader")
             payload = {"origin": f"http://127.0.0.1:{port}", "owner": owner.cookie,
-                       "member": member.cookie, "room": room, "root": shared, "grant": grant}
+                       "member": member.cookie, "reader": reader.split(";")[0],
+                       "room": room, "root": shared, "grant": grant}
             with watch(outside, "fabrichat", "messages", shared, instance=instance, status=404):
                 pass
             with watch(member, "fabrichat", "messages", shared, instance=instance) as selected:
@@ -174,6 +207,8 @@ def check(binary):
             writer = Actor(port)
             descriptor, _ = call(port, "/api/descriptor?workload=fabrichat", writer.cookie)
             assert descriptor["digest"] == version_digest
+            assert "toggleMessageEditor" in json.dumps(previous["artifact"]["display"]["template"])
+            assert "toggleMessageEditor" not in json.dumps(descriptor["template"])
             assert "toggleReply" in json.dumps(descriptor["template"])
             assert "relatedCollection" not in descriptor
             writer.event("fabrichat", "send", {"text":"Archived display root"})

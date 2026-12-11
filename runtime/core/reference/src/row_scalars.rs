@@ -6,7 +6,7 @@ use commonfabric_core_ir::function::{
     Arithmetic, Block, Exit, Function, FunctionId, Instruction, Operation, Program, Type, Value,
     ValueId, codec,
 };
-use commonfabric_core_oplib::{Fuel, collections::MAX_ELEMENTS};
+use commonfabric_core_oplib::{Fuel, collections::MAX_ELEMENTS, numeric};
 use commonfabric_core_verify::{InstalledProgram, VerifiedFunction};
 
 use super::{ConfidentialityKernel, Labeled, RunFault, interpret};
@@ -59,13 +59,39 @@ fn single(parameters: Vec<Type>, result: Type, operation: Operation) -> Function
     }
 }
 
-static ADD: LazyLock<Operator> = LazyLock::new(|| {
-    Operator::install(single(
+// The row adapter supplies two decoded integers and consumes only the scalar
+// result. Resolve the verified one-instruction entry once, then call the
+// interpreter's numeric kernel directly for each row.
+fn binary_integer(operation: Arithmetic) -> numeric::Arithmetic {
+    let operator = Operator::install(single(
         vec![Type::Int, Type::Int],
         Type::Int,
-        Operation::IntArithmetic(Arithmetic::Add, ValueId(0), ValueId(1)),
-    ))
-});
+        Operation::IntArithmetic(operation, ValueId(0), ValueId(1)),
+    ));
+    let entry = operator
+        .program
+        .entry(FunctionId(0))
+        .expect("built-in integer entry");
+    let [
+        Instruction {
+            operation: Operation::IntArithmetic(op, ValueId(0), ValueId(1)),
+            ..
+        },
+    ] = entry.function().body.instructions.as_slice()
+    else {
+        unreachable!("built-in integer entry has one binary instruction")
+    };
+    super::numeric_op(*op)
+}
+
+static ADD: LazyLock<numeric::Arithmetic> = LazyLock::new(|| binary_integer(Arithmetic::Add));
+static SUBTRACT: LazyLock<numeric::Arithmetic> =
+    LazyLock::new(|| binary_integer(Arithmetic::Subtract));
+static MULTIPLY: LazyLock<numeric::Arithmetic> =
+    LazyLock::new(|| binary_integer(Arithmetic::Multiply));
+static REMAINDER: LazyLock<numeric::Arithmetic> =
+    LazyLock::new(|| binary_integer(Arithmetic::Remainder));
+static DIVIDE: LazyLock<numeric::Arithmetic> = LazyLock::new(|| binary_integer(Arithmetic::Divide));
 static NOT: LazyLock<Operator> = LazyLock::new(|| {
     Operator::install(single(
         vec![Type::Bool],
@@ -76,10 +102,19 @@ static NOT: LazyLock<Operator> = LazyLock::new(|| {
 
 /// Evaluates addition after the caller has checked and decoded JSON arguments.
 pub fn add_integer(left: i64, right: i64) -> Option<i64> {
-    let Value::Int(result) = ADD.run([Value::Int(left), Value::Int(right)])? else {
-        unreachable!("verified addition returns an integer");
+    integer_arithmetic(Arithmetic::Add, left, right)
+}
+
+/// Evaluates one verified integer operation on decoded row operands.
+pub fn integer_arithmetic(operation: Arithmetic, left: i64, right: i64) -> Option<i64> {
+    let operator = match operation {
+        Arithmetic::Add => &ADD,
+        Arithmetic::Subtract => &SUBTRACT,
+        Arithmetic::Multiply => &MULTIPLY,
+        Arithmetic::Divide => &DIVIDE,
+        Arithmetic::Remainder => &REMAINDER,
     };
-    Some(result)
+    operator.integer(left, right, &mut Fuel::new(32)).ok()
 }
 
 /// Failure of a verified binary64 array fold.

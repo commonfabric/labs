@@ -1093,6 +1093,11 @@ impl Artifact {
                     lookup, &program,
                 )?));
             }
+            if let Some(window) = display.get("publicActivityWindow") {
+                program.activity_window = Some(super::activity_rank::Window::verify(
+                    window, &program, trusted,
+                )?);
+            }
             if let Some(lookup) = display.get("publicRecordLookup") {
                 program.public_record =
                     Some(super::public_record::Lookup::verify(lookup, &program)?);
@@ -1715,6 +1720,11 @@ pub(super) fn restore_programs(
                 let mut expected = release_lock.clone();
                 expected["revision"] = old_lock["revision"].clone();
                 if &expected == old_lock {
+                    if updated.activity_window.is_none()
+                        && old_lock["revision"].as_u64() < release_lock["revision"].as_u64()
+                    {
+                        updated.activity_window.clone_from(&program.activity_window);
+                    }
                     updated.item_key = program.item_key;
                     if old_lock["revision"].as_u64() < release_lock["revision"].as_u64() {
                         updated.item_archive.clone_from(&program.item_archive);
@@ -2327,6 +2337,7 @@ impl Store {
                 super::topics_links::install(&tx)?;
             }
         }
+        super::activity_rank::bind(&tx, workload, &next)?;
         let rebuilt = rebuild
             .then(|| super::kept_rows::rebuild(&tx, workload, &next))
             .transpose()?;

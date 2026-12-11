@@ -1,0 +1,86 @@
+{
+  "format": 1,
+  "lineage": "room-assignments",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "d31e9d5432383d97154604d0e465e93093c94f4c597b24baaf21b88de40fb51f",
+      "name": "reservations",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "39818cd5bdfbcefa813e52f9399110380d36e888daa2ea73421c5a2a9ece5b3c",
+          "name": "attendee",
+          "storage": "attendee",
+          "type": "string"
+        },
+        {
+          "id": "df5f78817675ec5504d6aff2a89cb1275f804fb9197f83fb5b675ea6244b3e77",
+          "name": "roomCode",
+          "storage": "roomCode",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "2a6247fa8251d4772de429a80566526ebc0101e8614e07067426f20fb14ad78a",
+      "name": "rooms",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "0d30d008664d9ec73cf21c2dc20a983b1a70c7aed1ab9a8a9d75706975d86311",
+          "name": "code",
+          "storage": "code",
+          "type": "string"
+        },
+        {
+          "id": "f7d5082f05aa925dbd246a08ac9f781cbec5b59dc9146583a302ed85863eab60",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "6035ac82a089ef67d275f7c7b37d61b1a54af336a2db05cf9d54b7ac8c35edc6",
+      "path": [
+        "output",
+        "assignments"
+      ]
+    },
+    {
+      "id": "1e9acf6ed53fc15f92dba598389fad1fcbc54b049c2b7216ff396d1e7063ea2a",
+      "path": [
+        "verb",
+        "addRoom"
+      ]
+    },
+    {
+      "id": "f72334f75918b52d17c4a9c739807227493c3344e7a2ffeb1baab18c8faf69f8",
+      "path": [
+        "verb",
+        "reserve"
+      ]
+    },
+    {
+      "id": "ae21606d36a3cd0a13747944d50c1ffec4ac5d312cefc42c361962e3b6ea965d",
+      "path": [
+        "write",
+        "addRoom",
+        "rooms"
+      ]
+    },
+    {
+      "id": "4e03a27a53083c421a3a336a35c4664077ca32c332a2b94f5e343b6a4998e126",
+      "path": [
+        "write",
+        "reserve",
+        "reservations"
+      ]
+    }
+  ]
+}

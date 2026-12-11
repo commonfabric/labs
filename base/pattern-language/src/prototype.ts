@@ -63,6 +63,27 @@ export declare function publicRecordLookup(
 ): void;
 
 /** Enables selection and reload of a declared public record. */
+/** Reads browser-local editor state for the current projected row. */
+export declare function rowEditing(key: string): boolean;
+
+/** Compares a projected principal with the current authenticated viewer. */
+export declare function viewerIs(principal: Principal): boolean;
+
+/** Reports whether the current view may show writer affordances. */
+export declare function viewerCanWrite(): boolean;
+
+/** Collapses whitespace and shortens projected text to 1–256 code points. */
+export declare function textExcerpt(text: string, limit: number): string;
+
+/** Tests string membership in a projected collection field. */
+export declare function hasProjectedKey<Row extends object>(
+  rows: readonly Row[],
+  field: {
+    [Key in keyof Row]-?: Row[Key] extends string ? Key : never;
+  }[keyof Row],
+  key: string,
+): boolean;
+
 export declare function publicItemRoute(keyFormat: "key" | "number"): void;
 
 /** Selects captured public metadata for a checked point result. */
@@ -75,6 +96,14 @@ export declare function publicItemArchive(
   fields: readonly string[],
   window: string,
   summaryFields: readonly string[],
+): void;
+
+/** Orders a bounded public window by a stored integer clock and position. */
+export declare function publicActivityWindow(
+  window: string,
+  position: string,
+  output: string,
+  clock?: string,
 ): void;
 
 /** Searches two text fields in a bounded public row view. */
@@ -99,6 +128,20 @@ export declare function mixedIssuerStorage(
 
 /** Declares deterministic initial records for a local synthetic workload. */
 export declare function seedRows<Seed extends object>(rows: Seed): Seed;
+
+/** Projects a bounded public equijoin in input row-key order. */
+export declare function joinRows<
+  Left extends object,
+  Right extends object,
+  Result extends object,
+>(
+  left: readonly Left[],
+  leftKey: keyof Left | "$key",
+  right: readonly Right[],
+  rightKey: keyof Right | "$key",
+  limit: number,
+  project: (left: Left, right: Right) => Result,
+): (Result & { readonly $key: string })[];
 
 /** Reads the locally bound request identifier inside a compiled handler. */
 export declare function requestId(): string;
@@ -134,13 +177,10 @@ interface ReactionControl {
 
 interface MessageView {
   $key: string;
-  author: string;
-  shortAuthor: string;
-  ownMessage: boolean;
+  issuer: Principal;
+  memberLabel: string;
+  memberInitials: string;
   text: string;
-  canEdit: boolean;
-  edited: boolean;
-  editing: boolean;
   reactionChoices: ReactionControl[];
   reactions: ReactionControl[];
 }
@@ -149,7 +189,6 @@ interface ThreadView extends MessageView {
   alsoToMain: boolean;
   opened: boolean;
   replyLabel: string;
-  threadPreview: string;
   replies: MessageView[];
 }
 export interface FabriChatPresentation {
@@ -159,6 +198,8 @@ export interface FabriChatPresentation {
   messageLabel: string;
   threads: ThreadView[];
   threadPanel: ThreadView[];
+  messageEdits: { messageId: string }[];
+  selectedMessageEdits: { messageId: string }[];
 }
 interface TopicLink {
   $key: string;

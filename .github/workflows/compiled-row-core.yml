@@ -162,6 +162,7 @@ jobs:
           python3 -B server/tests/store_memory_accounting.py target/debug/commonfabric-row-server
           python3 -B server/tests/private_totals.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
+          python3 -B server/tests/activity_rank.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_edit.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/topics_snapshot.py target/debug/commonfabric-row-server
@@ -191,6 +192,7 @@ jobs:
           python3 -B server/tests/actor_private_revision.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
           python3 -B tests/composition/kept_flat_map.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/keyed_join.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server
@@ -217,9 +219,10 @@ jobs:
           python3 -B server/tests/topics_mentions.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/public_reference_lookup.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_record.py target/debug/commonfabric-row-server
-          python3 -B server/tests/public_search.py target/debug/commonfabric-row-server
+          python3 -B server/tests/public_search.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/activity_rank.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
@@ -234,6 +237,8 @@ jobs:
           python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
           python3 -B server/tests/item_route.py target/debug/commonfabric-row-server
           python3 -B server/tests/related_collection.py target/debug/commonfabric-row-server
+          python3 -B server/tests/row_quantifiers.py target/debug/commonfabric-row-server
+          python3 -B server/tests/row_editor.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser

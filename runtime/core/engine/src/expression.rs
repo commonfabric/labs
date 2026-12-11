@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use commonfabric_core_ir::function::Arithmetic;
 use serde_json::{Value, json};
 
 use super::{
@@ -28,9 +29,17 @@ pub(super) enum Expr {
         query: Query,
     },
     Nearest(Box<crate::Nearest>),
+    Join(Box<crate::join::Join>),
     #[cfg(feature = "flat-map")]
     FlatMap(Box<crate::flat_map::FlatMap>),
     Count(Box<Self>),
+    Quantify {
+        table: String,
+        field: String,
+        value: Box<Self>,
+        all: bool,
+        unequal: bool,
+    },
     Aggregate {
         source: Box<Self>,
         field: String,
@@ -57,7 +66,7 @@ pub(super) enum Expr {
     },
     Eq(Box<Self>, Box<Self>),
     Less(Box<Self>, Box<Self>),
-    Add(Box<Self>, Box<Self>),
+    Arithmetic(Arithmetic, Box<Self>, Box<Self>),
 }
 
 impl Expr {
@@ -68,7 +77,7 @@ impl Expr {
             }
             Self::Arg(_) => true,
             Self::Trim(value) | Self::Not(value) => value.only_request_scalars(),
-            Self::Eq(left, right) | Self::Add(left, right) => {
+            Self::Eq(left, right) | Self::Arithmetic(_, left, right) => {
                 left.only_request_scalars() && right.only_request_scalars()
             }
             _ => false,
@@ -188,6 +197,23 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
             name.clone(),
             Expr::FlatMap(Box::new(crate::flat_map::FlatMap::compile(tables, source)?)),
         )]));
+    }
+    if let Some(fields) = expression.as_object()
+        && fields.values().any(|value| value["$"] == "joinRows")
+    {
+        return Ok(Expr::Object(
+            fields
+                .iter()
+                .map(|(name, value)| {
+                    let field = if value["$"] == "joinRows" {
+                        Expr::Join(Box::new(crate::join::Join::compile(tables, value)?))
+                    } else {
+                        lower(tables, value, false)?
+                    };
+                    Ok((name.clone(), field))
+                })
+                .collect::<Result<_>>()?,
+        ));
     }
     compile(tables, expression)
 }
@@ -367,6 +393,39 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
                 columns: sort_columns(object)?,
             }
         }
+        "quantify" => {
+            verify_keys(object, &["$", "table", "field", "value", "all", "unequal"])?;
+            let name = string(object, "table")?;
+            let column = string(object, "field")?;
+            let schema = table(tables, name)?;
+            let issuer = column == "issuer" && matches!(schema.write, super::Write::Issuer);
+            let value = member("value")?;
+            let valid = match (value.as_ref(), schema.fields.get(column)) {
+                (Expr::Actor, Some(FieldType::String)) if issuer => true,
+                (Expr::Literal(value), Some(FieldType::String)) if !issuer => value.is_string(),
+                (Expr::Literal(value), Some(FieldType::Integer)) => safe_integer(value).is_some(),
+                (Expr::Literal(value), Some(FieldType::Boolean)) => value.is_boolean(),
+                _ => false,
+            };
+            if !valid {
+                return Err(invalid(
+                    "Quantifier requires a declared field and compatible scalar operand",
+                ));
+            }
+            let flag = |name| {
+                object
+                    .get(name)
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| invalid("Quantifier flags must be booleans"))
+            };
+            Expr::Quantify {
+                table: name.into(),
+                field: column.into(),
+                value,
+                all: flag("all")?,
+                unequal: flag("unequal")?,
+            }
+        }
         "count" => {
             verify_keys(object, &["$", "rows"])?;
             Expr::Count(member("rows")?)
@@ -528,13 +587,16 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
                 no: member("else")?,
             }
         }
-        "add" | "eq" | "lt" => {
+        "add" | "sub" | "mul" | "rem" | "eq" | "lt" => {
             verify_keys(object, &["$", "left", "right"])?;
             let (left, right) = (member("left")?, member("right")?);
             match operator {
                 "eq" => Expr::Eq(left, right),
                 "lt" => Expr::Less(left, right),
-                _ => Expr::Add(left, right),
+                "add" => Expr::Arithmetic(Arithmetic::Add, left, right),
+                "sub" => Expr::Arithmetic(Arithmetic::Subtract, left, right),
+                "mul" => Expr::Arithmetic(Arithmetic::Multiply, left, right),
+                _ => Expr::Arithmetic(Arithmetic::Remainder, left, right),
             }
         }
         _ => return Err(invalid(format!("Unknown expression operator `{operator}`"))),
@@ -551,6 +613,7 @@ fn trusted_time(context: &Context) -> Result<i64> {
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
     let evaluate = |expression| eval(context, expression);
     match expression {
+        Expr::Join(join) => join.evaluate(context),
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Array(items) => Ok(Value::Array(
             items.iter().map(evaluate).collect::<Result<_>>()?,
@@ -636,6 +699,28 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             Ok(Value::Array(rows))
         }
         Expr::Count(source) => Ok(json!(values(&evaluate(source)?)?.len())),
+        Expr::Quantify {
+            table: name,
+            field,
+            value,
+            all,
+            unequal,
+        } => {
+            let schema = table(&context.plan.tables, name)?;
+            let value = evaluate(value)?;
+            if let Some(rows) = context.relation(name)? {
+                for (key, row) in rows.iter() {
+                    if schema.allows_read(context.actor, key, row) {
+                        let matches = (row[field] == value) != *unequal;
+                        if matches != *all {
+                            return Ok(Value::Bool(!*all));
+                        }
+                    }
+                }
+            }
+            Ok(Value::Bool(*all))
+        }
+
         Expr::Aggregate {
             source,
             field,
@@ -697,11 +782,20 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
         Expr::Less(left, right) => Ok(json!(
             integer(&evaluate(left)?)? < integer(&evaluate(right)?)?
         )),
-        Expr::Add(left, right) => {
-            integer_result(commonfabric_core_reference::row_scalars::add_integer(
-                integer(&evaluate(left)?)?,
-                integer(&evaluate(right)?)?,
-            ))
+        Expr::Arithmetic(operation, left, right) => {
+            let left = integer(&evaluate(left)?)?;
+            let right = integer(&evaluate(right)?)?;
+            if matches!(operation, Arithmetic::Remainder) && right == 0 {
+                return Err(failure(
+                    "invalid_value",
+                    "Integer remainder requires a nonzero divisor",
+                ));
+            }
+            integer_result(
+                commonfabric_core_reference::row_scalars::integer_arithmetic(
+                    *operation, left, right,
+                ),
+            )
         }
     }
 }
@@ -1226,7 +1320,7 @@ impl super::CompiledPlan {
                             && match expr { Expr::Arg(_) => true, Expr::Literal(value) => value.as_str() == Some(""), _ => false })
                         && fields.iter().any(|(field, expr)| field == order_field && matches!(
                             expr,
-                            Expr::Add(left, right) if matches!(right.as_ref(), Expr::Literal(value) if value.as_i64() == Some(1))
+                            Expr::Arithmetic(Arithmetic::Add, left, right) if matches!(right.as_ref(), Expr::Literal(value) if value.as_i64() == Some(1))
                                 && matches!(left.as_ref(), Expr::Aggregate {source,field,kind:Aggregate::Max}
                                     if field == order_field && scans_collection(source, name))
                         ))
@@ -1446,5 +1540,73 @@ mod held_row_tests {
         let mut bounded = plan;
         bounded["view"]["items"]["limit"] = json!(64);
         assert!(compile(bounded).held_row_prediction().is_none());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "local release-mode relation quantifier benchmark"]
+fn measure_quantified_reads() {
+    use std::{hint::black_box, time::Instant};
+
+    let make = |view| {
+        super::CompiledPlan::compile(json!({
+            "tables":{"items":{"fields":{"available":"boolean"},"write":"writer"}},
+            "events":{}, "view":{"available":view}
+        }))
+        .unwrap()
+    };
+    let quantifier = make(
+        json!({"$":"quantify","table":"items","field":"available","value":true,
+        "all":false,"unequal":false}),
+    );
+    let legacy = make(json!({"$":"lt","left":0,"right":{"$":"count","rows":{
+        "$":"rows","table":"items","where":{"available":true},"project":["available"]
+    }}}));
+    let actor = super::Actor {
+        id: "ada".into(),
+        role: super::Role::Reader,
+    };
+    let args = Row::new();
+    for length in [10_000, 100_000] {
+        for first_hit in [true, false] {
+            let rows = (0..length)
+                .map(|key| {
+                    (
+                        format!("{key:08}"),
+                        Row::from_iter([("available".into(), json!(first_hit && key == 0))]),
+                    )
+                })
+                .collect();
+            let snapshot = BTreeMap::from([("items".into(), rows)]);
+            let sample = |plan: &super::CompiledPlan| {
+                let context = Context {
+                    plan,
+                    actor: &actor,
+                    snapshot: &snapshot,
+                    args: &args,
+                    id: None,
+                    time: None,
+                    item: None,
+                    base: None,
+                    fold_fuel: None,
+                };
+                assert_eq!(eval(&context, &plan.view).unwrap()["available"], first_hit);
+                let mut durations: Vec<_> = (0..21)
+                    .map(|_| {
+                        let start = Instant::now();
+                        black_box(eval(black_box(&context), &plan.view).unwrap());
+                        start.elapsed().as_secs_f64() * 1_000_000.0
+                    })
+                    .collect();
+                durations.sort_by(f64::total_cmp);
+                durations[10]
+            };
+            let base = sample(&legacy);
+            let selected = sample(&quantifier);
+            println!(
+                "{length} rows, early match {first_hit}: filter/count {base:.3} µs, quantified read {selected:.3} µs"
+            );
+        }
     }
 }

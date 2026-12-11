@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "lineage": "row-server-test/maintenance-ranking",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "59048b77d6514b59bf641a9fceb14d92ecca0bf0b2d96a4a5e71b4f919bec32a",
+      "name": "equipment",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "babc082dfaa03f4bbc7a9e009cde9372b5e036bbe2a01590c11ab7b0ab0f13cd",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "7392bb077300414bc9058707a17d2c04ecd01f31d709873b9337dbdf7945c9f4",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "bbe790c2cbc68dd05b9a0cdc6d6cf8f766f9f29cddec91af46f0a1f993cc3827",
+          "name": "serial",
+          "storage": "serial",
+          "type": "integer"
+        },
+        {
+          "id": "f9d6d8e29f0148066b757b4277f62dcddc95cc941957ddd358d66e71921008fd",
+          "name": "serviced",
+          "storage": "serviced",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "f191ac88b462a6e47b2f6527baf81ce2d09503c0788031dc3726fe0dff99ec75",
+      "path": [
+        "output",
+        "cabinet"
+      ]
+    },
+    {
+      "id": "94d5a9ca55a3678d70bf4194feb424b833f2d201c3d2371560a6bb9639cae8ba",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "d6a19260917635a20a649ad2467929746001d0d1418bb598c5b9129a9420746e",
+      "path": [
+        "verb",
+        "service"
+      ]
+    },
+    {
+      "id": "c801d3c20a7672197574b7ed4568e84b799b11560b90d04779b30e7314b634d2",
+      "path": [
+        "write",
+        "service",
+        "equipment"
+      ]
+    }
+  ]
+}

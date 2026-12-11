@@ -189,7 +189,6 @@ let relatedRead;
 let relatedStream;
 
 let replyOpener;
-let chatEditor;
 let itemListScroll = 0;
 let itemScope;
 let worker;
@@ -445,6 +444,8 @@ function disconnected(name, room, message) {
   clearItems();
   status(message);
   const state = record(name, room);
+  closePublicSearch();
+  state.search = undefined;
   state.fresh = false;
   if (state.pending) {
     state.pending.view = undefined;
@@ -604,7 +605,7 @@ function subscribe(name, room, recovered = false) {
           (frame.actor.id !== actor?.id || frame.actor.role !== actor?.role)
         ) {
           events.close();
-          closeTopicSearch();
+          closePublicSearch();
           clearItems();
           subscription = undefined;
           actor = undefined;
@@ -853,11 +854,11 @@ function itemPreview(key) {
 }
 
 function showItemScreen(key, seed) {
-  if (installed?.descriptor.id === "topics") {
-    if (key !== undefined) closeTopicSearch();
+  if (installed?.descriptor.publicSearch === true) {
+    if (key !== undefined) closePublicSearch();
     else {
       const query = record(workload, instance).search?.query;
-      if (query !== undefined && !searchStream) searchTopics(query, true);
+      if (query !== undefined && !searchStream) searchPublicRows(query, true);
     }
   }
   void items.select(key, seed, itemPreview(key));
@@ -882,52 +883,55 @@ function itemHref(name, format, value) {
   return url.href;
 }
 
-function closeTopicSearch() {
+function closePublicSearch() {
   searchStream?.close();
   searchStream = undefined;
 }
 
-function clearTopicSearch() {
-  items.reset();
-  const state = record("topics");
-  closeTopicSearch();
+function clearPublicSearch() {
+  const state = record(workload, instance);
+  closePublicSearch();
   state.search = undefined;
-  drafts.delete("topic-search");
-  if (workload === "topics") {
-    mounted?.resetLocalForm?.("searchTopics");
-    render();
-  }
+  mounted?.resetLocalForm?.("searchPublicRows");
+  mounted?.resetLocalForm?.("searchTopics"); // Retained presentation.
+  render();
 }
 
-function setTopicPage(more) {
-  const state = record("topics");
-  const paging = state.view?.topicPaging;
-  if (!state.fresh || !paging || !(more ? paging.more : paging.fewer)) return;
-  const shown = more ? paging.shown + paging.pageSize : paging.pageSize;
-  void request("api/topics/page", {
+function setActivityPage(direction, legacy = false) {
+  const name = workload;
+  const room = instance;
+  const state = record(name, room);
+  const field = legacy ? "topicPaging" : installed?.descriptor.activityPaging;
+  const paging = field && state.view?.[field];
+  if (!state.fresh || room || !paging?.[direction]) return;
+  const shown = direction === "more"
+    ? paging.shown + paging.pageSize
+    : paging.pageSize;
+  void request(legacy ? "api/topics/page" : "api/activity/page", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ shown }),
+    body: JSON.stringify(legacy ? { shown } : { shown, workload: name }),
   }).catch((error) => {
-    if (workload === "topics") showNotice(error.message, true);
+    if (isCurrent(name, room)) showNotice(error.message, true);
   });
 }
 
-function searchTopics(query, resume = false) {
-  const state = record("topics");
-  if (!state.fresh) return;
-  closeTopicSearch();
-  if (!resume) items.reset();
+function searchPublicRows(query, resume = false) {
+  const name = workload;
+  const room = instance;
+  const viewer = actor;
+  const state = record(name, room);
+  if (!state.fresh || room || !viewer || !installed?.descriptor.publicSearch) {
+    return;
+  }
+  closePublicSearch();
   const params = new URLSearchParams({ workload, query, prefix: "true" });
   const stream = new EventSource(`api/search/subscribe?${params}`);
   searchStream = stream;
-  const active = () => searchStream === stream && workload === "topics";
-  state.search = {
-    ...(resume ? state.search : undefined),
-    query,
-    error: undefined,
-    loading: true,
-  };
+  const active = () =>
+    searchStream === stream && isCurrent(name, room) &&
+    state.fresh && actor?.id === viewer.id && actor?.role === viewer.role;
+  state.search = { query, loading: true };
   render();
   if (!resume && globalThis.Worker && query.length <= 512) {
     try {
@@ -958,29 +962,20 @@ function searchTopics(query, resume = false) {
       ) throw new Error("The search response could not be verified.");
       state.search = { query, hits: result.hits };
     } catch (error) {
-      closeTopicSearch();
+      closePublicSearch();
       state.search = { query, error: error.message };
     }
     render();
   };
-  stream.onerror = async () => {
+  stream.onerror = () => {
     if (!active()) return;
-    if (stream.readyState !== EventSource.CLOSED) {
-      state.search = { ...state.search, error: "Reconnecting to search…" };
-      render();
-      return;
-    }
-    try {
-      const result = await request(`api/search?${params}`);
-      if (active()) state.search = { query, hits: result.hits };
-    } catch (error) {
-      if (active()) state.search = { query, error: error.message };
-    } finally {
-      if (active()) {
-        closeTopicSearch();
-        render();
-      }
-    }
+    const closed = stream.readyState === EventSource.CLOSED;
+    state.search = {
+      query,
+      error: closed ? "Search unavailable." : "Reconnecting to search…",
+    };
+    if (closed) closePublicSearch();
+    render();
   };
 }
 
@@ -1187,9 +1182,9 @@ const templateHost = {
     if (verb === "toggleReply") {
       toggleReply(args.row);
     } else if (verb === "searchTopics") {
-      searchTopics(args.query);
+      searchPublicRows(args.query);
     } else if (verb === "clearTopicSearch") {
-      clearTopicSearch();
+      clearPublicSearch();
     } else if (verb === "openTopic") {
       if (record("topics").fresh) openItemLink(args.row);
     } else {
@@ -1198,7 +1193,7 @@ const templateHost = {
         args,
         key,
         verb === "file"
-          ? clearTopicSearch
+          ? clearPublicSearch
           : ["addComment", "editComment", "retractComment"].includes(verb)
           ? () => {
             if (
@@ -1214,26 +1209,25 @@ const templateHost = {
   },
 };
 
-function invokePresentationAction(verb, args) {
-  if (
+function invokeLocalAction(verb, args) {
+  if (verb === "searchPublicRows" && typeof args.query === "string") {
+    searchPublicRows(args.query);
+  } else if (verb === "clearPublicSearch") {
+    clearPublicSearch();
+  } else if (verb === "activityPageMore" || verb === "activityPageFewer") {
+    setActivityPage(verb === "activityPageMore" ? "more" : "fewer");
+  } else if (
     workload === "fabrichat" && verb === "toggleReply" &&
     typeof args.row === "string"
   ) {
     templateHost.action(verb, args);
-  } else if (
-    workload === "fabrichat" && verb === "toggleMessageEditor" &&
-    typeof args.row === "string" && actor?.role === "writer"
-  ) {
-    if (chatEditor) mounted?.discardDraft?.("edit-" + chatEditor);
-    chatEditor = chatEditor === args.row ? undefined : args.row;
-    render();
   } else if (workload === "topics") {
     if (verb === "searchTopics" && typeof args.query === "string") {
-      searchTopics(args.query);
+      searchPublicRows(args.query);
     } else if (verb === "clearTopicSearch") {
-      clearTopicSearch();
+      clearPublicSearch();
     } else if (verb === "showMoreCards" || verb === "showFewerCards") {
-      setTopicPage(verb === "showMoreCards");
+      setActivityPage(verb === "showMoreCards" ? "more" : "fewer", true);
     } else if (
       verb === "openTopic" && typeof args.row === "string" &&
       record("topics").fresh
@@ -1316,7 +1310,6 @@ function render() {
     room,
     replyRoot,
     related,
-    chatEditor,
     items.key,
     view !== state.view,
   ];
@@ -1355,7 +1348,6 @@ function render() {
       : replyRoot,
     selectedRelated: related?.view,
     relatedCollection: installed?.descriptor.relatedCollection,
-    editor: chatEditor,
     selectedTopic: items.key,
   };
   const focused = document.activeElement;
@@ -1369,15 +1361,8 @@ function render() {
     (verb, args, reset, attachments) => {
       mutate(verb, args, undefined, (receipt) => {
         reset?.(receipt);
-        if (
-          workload === "fabrichat" && verb === "editMessage" &&
-          chatEditor === args.messageId
-        ) {
-          chatEditor = undefined;
-          render();
-        }
         if (workload === "topics") {
-          if (verb === "file") clearTopicSearch();
+          if (verb === "file") clearPublicSearch();
           else if (
             [
               "addComment",
@@ -1393,17 +1378,28 @@ function render() {
       }, attachments);
     },
     (message) => showNotice(message, true),
-    installed.presentation ? invokePresentationAction : undefined,
+    installed.presentation || installed.descriptor.publicSearch ||
+      installed.descriptor.activityPaging
+      ? invokeLocalAction
+      : undefined,
     installed.bindComposer,
+    () => {
+      rendered = undefined;
+      render();
+    },
   );
   mounted.update({
     view: installed.presentation ? installed.presentation(view, context) : view,
     allowAttachments: state.fresh && context.canWrite &&
       view.composeFiles === true,
     canWrite: context.canWrite,
+    viewer: actor?.id,
     fresh: state.fresh,
     saving,
     busy,
+    search: state.fresh ? state.search : undefined,
+    activityPaging: state.fresh &&
+      view[installed.descriptor.activityPaging],
     item: items.key === undefined ? undefined : items.detail,
   });
   if (installed.descriptor.itemRoute && !installed.presentation) {
@@ -1506,7 +1502,7 @@ function route() {
     addressDestination = undefined;
     workload = undefined;
     instance = undefined;
-    closeTopicSearch();
+    closePublicSearch();
     clearItems();
     subscription?.events?.close();
     subscription = undefined;
@@ -1576,7 +1572,7 @@ function changeRoute() {
   showSharedChat(workload === "fabrichat");
   if (!workload) {
     clearTemplate();
-    closeTopicSearch();
+    closePublicSearch();
     clearItems();
     subscription?.events?.close();
     subscription = undefined;
@@ -1588,8 +1584,7 @@ function changeRoute() {
   document.getElementById("pattern-source").href = "./source/" + workload;
   instance = nextInstance;
   replyRoot = undefined;
-  chatEditor = undefined;
-  closeTopicSearch();
+  closePublicSearch();
   clearItems();
   subscription?.events?.close();
   subscription = undefined;
@@ -1767,7 +1762,6 @@ async function boot(name, room, generation) {
       drafts.clear();
       clearTemplate();
       replyRoot = undefined;
-      chatEditor = undefined;
     }
     actor = initial.actor;
     startItems(name, room, initial.actor, firstItem, initial.itemDetail);
@@ -1784,10 +1778,11 @@ async function boot(name, room, generation) {
       subscribe(name, room);
       const query = record(name, room).search?.query;
       if (
-        name === "topics" && items.key === undefined && query !== undefined &&
+        installed?.descriptor.publicSearch && items.key === undefined &&
+        query !== undefined &&
         !searchStream
       ) {
-        searchTopics(query, true);
+        searchPublicRows(query, true);
       }
     }
   } catch (error) {
@@ -1810,7 +1805,7 @@ addEventListener("pagehide", (event) => {
   discardFirstPreload();
   if (!event.persisted) return;
   routeGeneration++;
-  closeTopicSearch();
+  closePublicSearch();
   clearItems();
   subscription?.events?.close();
   subscription = undefined;
@@ -1833,7 +1828,7 @@ addEventListener("pageshow", (event) => {
 addEventListener("offline", () => {
   discardFirstPreload();
   routeGeneration++;
-  closeTopicSearch();
+  closePublicSearch();
   clearItems();
   subscription?.events?.close();
   subscription = undefined;

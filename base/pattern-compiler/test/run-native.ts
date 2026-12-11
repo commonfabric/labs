@@ -121,6 +121,12 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     body: string;
   } | undefined;
   let itemRoute: "key" | "number" | undefined;
+  let activityWindow: {
+    window: string;
+    position: string;
+    output: string;
+    clock?: string;
+  } | undefined;
   let itemArchive: {
     output: string;
     fields: string[];
@@ -210,6 +216,20 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     publicItemRoute: (format: "key" | "number") => {
       assert(itemRoute === undefined);
       itemRoute = format;
+    },
+    publicActivityWindow: (
+      window: string,
+      position: string,
+      output: string,
+      clock?: string,
+    ) => {
+      assert(activityWindow === undefined);
+      activityWindow = {
+        window,
+        position,
+        output,
+        ...(clock === undefined ? {} : { clock }),
+      };
     },
     publicItemArchive: (
       output: string,
@@ -357,6 +377,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     referenceLookup,
     recordLookup,
     itemRoute,
+    activityWindow,
     itemArchive,
     searchLookup,
     textIndex,
@@ -428,6 +449,7 @@ async function check(fixture: Fixture) {
   assertEquals(reference.textIndex, compiled.publicTextIndex);
   assertEquals(reference.recordLookup, compiled.publicRecordLookup);
   assertEquals(reference.itemRoute, compiled.publicItemRoute);
+  assertEquals(reference.activityWindow, compiled.publicActivityWindow);
   assertEquals(reference.itemArchive, compiled.publicItemArchive);
   assertEquals(reference.searchLookup, compiled.publicSearchLookup);
   assertEquals(reference.mixedLayout, compiled.mixedIssuerStorage);
@@ -577,6 +599,27 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL(
+      "../../../row-patterns/samples/line-prices.ts",
+      import.meta.url,
+    ),
+    tables: { lines: "public" },
+    events: [
+      ["ada", "quote", {
+        sku: "notebook",
+        units: 3,
+        unitCents: 175,
+        discountCents: 20,
+      }],
+      ["bea", "quote", {
+        sku: "credit",
+        units: -2,
+        unitCents: 75,
+        discountCents: 5,
+      }],
+    ],
+  },
   {
     source: new URL("./fixtures/clock-check.ts", import.meta.url),
     tables: { witnesses: "public" },

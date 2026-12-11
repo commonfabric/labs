@@ -372,6 +372,35 @@ async fn search_public(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ActivityPage {
+    workload: String,
+    shown: i64,
+}
+
+async fn set_activity_page(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(input): Json<ActivityPage>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let workload = input.workload;
+    let requested = workload.clone();
+    let actor = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            Ok(db
+                .set_activity_page(&requested, &actor, input.shown)?
+                .then_some(actor.id))
+        })
+        .await?;
+    if let Some(scope) = actor {
+        app.changes.publish(Change { workload, scope });
+    }
+    session_response(&app, json!({"ok":true}), None)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TopicCardLimit {
     shown: i64,
 }
@@ -1472,6 +1501,7 @@ fn routes(app: App) -> Router {
         .route("/api/item/subscribe", get(subscription::item))
         .route("/api/topic/subscribe", get(subscription::topic))
         .route("/api/topics/page", post(set_topic_card_limit))
+        .route("/api/activity/page", post(set_activity_page))
         .route("/api/search", get(search_public))
         .route("/api/search/subscribe", get(subscription::search))
         .route("/api/event", post(commit))

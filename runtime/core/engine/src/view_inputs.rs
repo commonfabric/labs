@@ -76,6 +76,14 @@ impl ViewInputs {
                     self.visit(tables, value);
                 }
             }
+            Expr::Join(join) => {
+                self.relation(tables, &join.left.table);
+                self.relation(tables, &join.right.table);
+            }
+            Expr::Quantify { table, value, .. } => {
+                self.relation(tables, table);
+                self.visit(tables, value);
+            }
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
             #[cfg(feature = "flat-map")]
             Expr::FlatMap(flat) => self.relation(tables, &flat.table),
@@ -94,7 +102,7 @@ impl ViewInputs {
                 self.visit(tables, yes);
                 self.visit(tables, no);
             }
-            Expr::Eq(left, right) | Expr::Less(left, right) | Expr::Add(left, right) => {
+            Expr::Eq(left, right) | Expr::Less(left, right) | Expr::Arithmetic(_, left, right) => {
                 self.visit(tables, left);
                 self.visit(tables, right);
             }

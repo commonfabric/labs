@@ -178,6 +178,9 @@ export function flowReport(
         case "groupCount":
         case "numberSum":
         case "add":
+        case "sub":
+        case "mul":
+        case "rem":
         case "eq":
         case "not":
         case "if":

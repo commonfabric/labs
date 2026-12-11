@@ -1,4 +1,4 @@
-import { mountTemplate } from "./template.js";
+import { editingRow, mountTemplate, templateViewer } from "./template.js";
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -137,6 +137,7 @@ function mountAuthored(
   fail,
   invokeLocal,
   bindComposer,
+  onLocalUpdate,
 ) {
   const visible = element("section");
   visible.setAttribute("aria-label", "Pattern view");
@@ -153,6 +154,35 @@ function mountAuthored(
   const dialogs = new Set();
   let state;
   let mounted;
+  let activeEditor;
+  let editorEpoch = 0;
+
+  function editorElements(marker, owner, root = visible) {
+    return [...root.querySelectorAll(
+      `[data-editor-${marker}="${CSS.escape(owner.key)}"]`,
+    )].filter((element) => element[editingRow] === owner.group);
+  }
+
+  function changeEditor(next) {
+    for (const key of activeEditor?.draftKeys ?? []) drafts.delete(key);
+    activeEditor = next && { ...next, draftKeys: new Set() };
+    editorEpoch++;
+  }
+
+  function trackEditor() {
+    if (!activeEditor) return;
+    const forms = editorElements("save", activeEditor);
+    if (!forms.length) {
+      changeEditor(undefined);
+      return;
+    }
+    for (const form of forms) {
+      for (const field of form.querySelectorAll("[data-draft-key]")) {
+        activeEditor.draftKeys.add(field.dataset.draftKey);
+      }
+    }
+  }
+
   function registerEffect(verb, connect) {
     let generation = 0;
     let close;
@@ -178,12 +208,48 @@ function mountAuthored(
   }
   const host = {
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
+    toggleEditor(key, control) {
+      if (
+        typeof key !== "string" || !state.fresh || !state.canWrite ||
+        state.saving
+      ) return;
+      const row = control.closest("article,li") ?? visible;
+      const owner = { key, group: control[editingRow] };
+      const opened = activeEditor?.key !== key ||
+        activeEditor.group !== owner.group;
+      changeEditor(opened ? owner : undefined);
+      onLocalUpdate?.();
+      const focus = opened
+        ? editorElements("save", owner, row)[0]?.querySelector(
+          "textarea,input,select,cf-input",
+        )
+        : editorElements("toggle", owner, row)[0];
+      focus?.focus();
+    },
+    editorReceipt(key, form) {
+      const epoch = editorEpoch;
+      const row = form.closest("article,li") ?? visible;
+      const owner = { key, group: form[editingRow] };
+      return () => {
+        if (
+          key !== activeEditor?.key || owner.group !== activeEditor.group ||
+          epoch !== editorEpoch
+        ) return;
+        const focused = form.contains(form.ownerDocument.activeElement);
+        changeEditor(undefined);
+        onLocalUpdate?.();
+        if (focused) editorElements("toggle", owner, row)[0]?.focus();
+      };
+    },
+
     bindComposer(verb, form) {
       if (attachmentVerbs.has(verb)) return bindComposer?.(form);
     },
     allowAttachments: () => state.allowAttachments,
     reportUnavailable: fail,
     saving: () => state.saving,
+    search: () => state.search,
+    canPage: (direction) => Boolean(state.activityPaging?.[direction]),
     busy: () => state.busy,
     // Authored forms keep native input values until their action is accepted.
     getDraft: (key, field) => drafts.get(key)?.get(field),
@@ -348,24 +414,29 @@ function mountAuthored(
   return {
     update(next) {
       state = next;
+      if (activeEditor !== undefined && (!next.fresh || !next.canWrite)) {
+        changeEditor(undefined);
+      }
       if (!next.fresh) { for (const show of effectSlots.values()) show(); }
       for (const refresh of dialogs) refresh();
       visible.dataset.canWrite = String(next.canWrite);
-      if (mounted) mounted.update(next.view);
-      else {mounted = mountTemplate(
-          visible,
-          descriptor.template,
-          next.view,
-          host,
-        );}
+      const model = {
+        ...next.view,
+        [templateViewer]: {
+          id: next.viewer,
+          canWrite: next.fresh && next.canWrite,
+        },
+        [editingRow]: activeEditor,
+      };
+      if (mounted) mounted.update(model);
+      else mounted = mountTemplate(visible, descriptor.template, model, host);
+      trackEditor();
     },
     resetLocalForm(verb) {
       localForms.get(verb)?.();
     },
-    discardDraft(key) {
-      drafts.delete(key);
-    },
     dispose() {
+      editorEpoch++;
       mounted?.dispose();
       visible.remove();
     },
@@ -438,6 +509,7 @@ export function mountInstalled(
   fail,
   invokeLocal,
   bindComposer,
+  onLocalUpdate,
 ) {
   if (Array.isArray(descriptor.template)) {
     return mountAuthored(
@@ -447,6 +519,7 @@ export function mountInstalled(
       fail,
       invokeLocal,
       bindComposer,
+      onLocalUpdate,
     );
   }
   const visible = element("section", undefined, "panel");

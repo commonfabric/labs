@@ -598,10 +598,30 @@ function rewriteExpression(
       }
     }
   } else if (
-    expression.$ === "get" && typeof expression.table === "string" &&
+    (expression.$ === "get" || expression.$ === "quantify") &&
+    typeof expression.table === "string" &&
     typeof expression.field === "string"
   ) {
     record.field = storedField(aliases, expression.table, expression.field);
+  } else if (expression.$ === "joinRows") {
+    const left = object(expression.left);
+    const right = object(expression.right);
+    const alias = (input: Record<string, unknown>, key: string) =>
+      storedField(aliases, String(input.table), key);
+    record.left = { ...left, key: alias(left, String(left.key)) };
+    record.right = { ...right, key: alias(right, String(right.key)) };
+    record.columns = Object.fromEntries(
+      Object.entries(object(expression.columns)).map(([name, value]) => {
+        const column = object(value);
+        return [name, {
+          ...column,
+          field: alias(
+            column.side === "left" ? left : right,
+            String(column.field),
+          ),
+        }];
+      }),
+    );
   } else if (
     expression.$ === "flatMapRows" && typeof expression.table === "string"
   ) {

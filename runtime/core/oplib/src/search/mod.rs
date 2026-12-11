@@ -41,7 +41,7 @@ pub fn inverse_frequencies(rows: usize, documents: &[usize]) -> Result<Vec<f64>,
 
 /// Score one row in query term order and then field order.
 pub fn bm25(
-    frequencies: &[Vec<usize>],
+    frequencies: &[impl AsRef<[usize]>],
     lengths: &[usize],
     averages: &[f64],
     weights: &[f64],
@@ -52,7 +52,7 @@ pub fn bm25(
     if averages.len() != fields
         || weights.len() != fields
         || inverse.len() != frequencies.len()
-        || frequencies.iter().any(|term| term.len() != fields)
+        || frequencies.iter().any(|term| term.as_ref().len() != fields)
         || weights
             .iter()
             .any(|weight| !weight.is_finite() || *weight <= 0.0)
@@ -64,7 +64,7 @@ pub fn bm25(
     let mut score = 0.0;
     for (term, inverse_frequency) in frequencies.iter().zip(inverse) {
         let mut weighted = 0.0;
-        for (field, frequency) in term.iter().enumerate() {
+        for (field, frequency) in term.as_ref().iter().enumerate() {
             if averages[field] != 0.0 {
                 let frequency = *frequency as f64;
                 weighted += weights[field] * frequency * (k1 + 1.0)

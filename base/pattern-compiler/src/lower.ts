@@ -73,6 +73,30 @@ export interface PublicReferenceLookup {
   fields: string[];
 }
 
+const scalarProjectionOps = new Set([
+  "item",
+  "add",
+  "sub",
+  "mul",
+  "rem",
+  "lt",
+  "eq",
+  "if",
+  "not",
+  "trim",
+  "key",
+  "actor",
+  "time",
+  "utcDay",
+]);
+
+const integerOperators = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.PlusToken, "add"],
+  [ts.SyntaxKind.MinusToken, "sub"],
+  [ts.SyntaxKind.AsteriskToken, "mul"],
+  [ts.SyntaxKind.PercentToken, "rem"],
+]);
+
 export class Refusal extends Error {
   constructor(readonly node: ts.Node, code: string, message: string) {
     super(message);
@@ -142,6 +166,12 @@ export class Lowering {
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
   publicItemRoute?: "key" | "number";
+  publicActivityWindow?: {
+    window: string;
+    position: string;
+    output: string;
+    clock?: string;
+  };
   publicItemArchive?: {
     output: string;
     fields: string[];
@@ -421,6 +451,33 @@ export class Lowering {
               );
             }
             this.publicItemRoute = key.text;
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicActivityWindow",
+              prototype,
+              3,
+            ) ||
+            this.#isCall(
+              declaration.initializer,
+              "publicActivityWindow",
+              prototype,
+              4,
+            )
+          ) {
+            const [window, position, output, clock] =
+              declaration.initializer.arguments;
+            if (this.publicActivityWindow) {
+              refuse(declaration, "Declare one public activity window");
+            }
+            this.publicActivityWindow = {
+              window: this.#referenceName(window),
+              position: this.#referenceName(position),
+              output: this.#referenceName(output),
+              ...(clock && { clock: this.#referenceName(clock) }),
+            };
             continue;
           }
           if (
@@ -729,6 +786,20 @@ export class Lowering {
         (value.$ === "flatMapRows" ||
           Object.values(value).some(containsFlatMap));
     };
+    const containsJoin = (value: Expr): boolean => {
+      if (Array.isArray(value)) return value.some(containsJoin);
+      return !!value && typeof value === "object" &&
+        (value.$ === "joinRows" || Object.values(value).some(containsJoin));
+    };
+    for (const [, value] of view) {
+      if (
+        containsJoin(value) &&
+        !(value && typeof value === "object" && !Array.isArray(value) &&
+          value.$ === "joinRows")
+      ) {
+        refuse(source, "Export joinRows directly as a view field");
+      }
+    }
     const direct = view[0]?.[1];
     if (
       view.some(([, value]) => containsFlatMap(value)) &&
@@ -801,6 +872,8 @@ export class Lowering {
             )
           ),
         ),
+        this.publicSearchLookup !== undefined,
+        this.publicActivityWindow !== undefined,
       );
     }
     for (const declaration of children.values()) {
@@ -1369,6 +1442,72 @@ export class Lowering {
     };
   }
 
+  #quantifier(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+  ): Expr | undefined {
+    const all = this.#libraryMethod(node, "every");
+    if (
+      (!all && !this.#libraryMethod(node, "some")) ||
+      !ts.isPropertyAccessExpression(node.expression) ||
+      !ts.isIdentifier(node.expression.expression)
+    ) return undefined;
+    const relation = this.#binding(node.expression.expression, bindings);
+    if (relation?.kind !== "table") return undefined;
+    if (node.arguments.length !== 1) {
+      return refuse(node, "Use one relation quantifier predicate");
+    }
+    const predicate = callback(node.arguments[0]);
+    const [parameter] = predicate.parameters;
+    const comparison = predicate.body;
+    if (
+      predicate.parameters.length !== 1 || !ts.isIdentifier(parameter.name) ||
+      !ts.isBinaryExpression(comparison) ||
+      (comparison.operatorToken.kind !==
+          ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        comparison.operatorToken.kind !==
+          ts.SyntaxKind.ExclamationEqualsEqualsToken) ||
+      !ts.isPropertyAccessExpression(comparison.left) ||
+      !ts.isIdentifier(comparison.left.expression) ||
+      this.#symbol(comparison.left.expression) !== this.#symbol(parameter.name)
+    ) {
+      return refuse(
+        predicate,
+        "Compare one projected row field using === or !==",
+      );
+    }
+    const field = comparison.left.name.text;
+    const table = this.#tables[relation.name];
+    const type = table.fields[field];
+    const issuer = field === "issuer" && table.write === "issuer";
+    const value = this.#expr(comparison.right, bindings, event, {
+      allowActor: issuer,
+    });
+    const actor = value && typeof value === "object" && !Array.isArray(value) &&
+      value.$ === "actor";
+    const valid = issuer
+      ? actor
+      : (type === "string" && typeof value === "string") ||
+        (type === "integer" && typeof value === "number") ||
+        (type === "boolean" && typeof value === "boolean");
+    if (!valid) {
+      return refuse(
+        comparison.right,
+        "Use a compatible scalar literal or compare issuer with the viewer",
+      );
+    }
+    return {
+      $: "quantify",
+      table: relation.name,
+      field,
+      value,
+      all,
+      unequal: comparison.operatorToken.kind ===
+        ts.SyntaxKind.ExclamationEqualsEqualsToken,
+    };
+  }
+
   #numberFold(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
     if (
       !this.#libraryMethod(node, "reduce") || node.arguments.length !== 2 ||
@@ -1742,6 +1881,87 @@ export class Lowering {
     };
   }
 
+  #join(node: ts.CallExpression, bindings: Bindings): Expr {
+    const [left, leftKey, right, rightKey, limit, body] = node.arguments;
+    const source = (rows: ts.Expression, key: ts.Expression) => {
+      const query = this.#rows(rows, bindings);
+      if (!query || query.where || !ts.isStringLiteral(key)) {
+        return refuse(rows, "Join two stored relations by named scalar fields");
+      }
+      const table = this.#tables[query.table];
+      const type = key.text === "$key" ? "string" : table.fields[key.text];
+      if (
+        table.read !== "all" || this.fieldPolicies.has(query.table) ||
+        (type !== "string" && type !== "integer")
+      ) {
+        return refuse(key, "Join by a public string or Integer field");
+      }
+      return { table: query.table, key: key.text, type };
+    };
+    const { type: leftType, ...leftInput } = source(left, leftKey);
+    const { type: rightType, ...rightInput } = source(right, rightKey);
+    if (leftType !== rightType) {
+      return refuse(rightKey, "Join keys must have the same scalar type");
+    }
+    if (
+      !ts.isNumericLiteral(limit) || !Number.isInteger(Number(limit.text)) ||
+      Number(limit.text) < 1 || Number(limit.text) > 4096
+    ) {
+      return refuse(limit, "Set a literal join limit from 1 to 4096");
+    }
+    const project = callback(body);
+    const [l, r] = project.parameters;
+    if (
+      project.parameters.length !== 2 || !ts.isIdentifier(l.name) ||
+      !ts.isIdentifier(r.name) || ts.isBlock(project.body)
+    ) {
+      return refuse(project, "Project two joined rows as a scalar record");
+    }
+    const fields = object(project.body).properties;
+    if (fields.length < 1 || fields.length > 32) {
+      return refuse(project.body, "Project 1 to 32 join fields");
+    }
+    const columns = Object.fromEntries(fields.map((property) => {
+      if (!ts.isPropertyAssignment(property)) {
+        return refuse(property, "Name each projected join field");
+      }
+      const { initializer: value } = property;
+      const output = propertyName(property.name);
+      if (
+        output.startsWith("$") || !ts.isPropertyAccessExpression(value) ||
+        !ts.isIdentifier(value.expression)
+      ) {
+        return refuse(
+          property,
+          "Project a scalar field from either joined row",
+        );
+      }
+      const receiver = this.#symbol(value.expression);
+      const side = receiver === this.#symbol(l.name)
+        ? "left"
+        : receiver === this.#symbol(r.name)
+        ? "right"
+        : undefined;
+      const input = side === "left" ? leftInput : rightInput;
+      const field = value.name.text;
+      const type = this.#tables[input.table].fields[field];
+      if (!side || !["string", "integer", "boolean"].includes(type)) {
+        return refuse(
+          value,
+          "Project a declared scalar field from either joined row",
+        );
+      }
+      return [output, { side, field }];
+    }));
+    return {
+      $: "joinRows",
+      left: leftInput,
+      right: rightInput,
+      columns,
+      limit: Number(limit.text),
+    };
+  }
+
   #orderedProjection(
     node: ts.CallExpression,
     bindings: Bindings,
@@ -1786,45 +2006,51 @@ export class Lowering {
     if (!parameter || !ts.isIdentifier(parameter) || ts.isBlock(map.body)) {
       return refuse(map, "Project named fields of the sorted row");
     }
-    const projected = object(map.body).properties.map((property) => {
-      if (!ts.isPropertyAssignment(property)) {
-        return refuse(property, "Name each projected field");
+    const scope = new Map(bindings);
+    scope.set(this.#symbol(parameter), { kind: "item", table: query.table });
+    const projected = new Set<string>();
+    // Each cell in this projection depends only on the current row and scalars.
+    const collect = (part: Expr, initializer: ts.Expression): void => {
+      if (part === null || typeof part !== "object") return;
+      if (Array.isArray(part) || !scalarProjectionOps.has(String(part.$))) {
+        return refuse(
+          initializer,
+          "Project a scalar expression over the sorted row",
+        );
       }
-      const field = propertyName(property.name);
-      if (
-        field === "$key" &&
-        this.#isCall(property.initializer, "rowKey", prototype) &&
-        this.#symbol(property.initializer.arguments[0]) ===
-          this.#symbol(parameter)
-      ) {
-        return [field, field];
+      if (part.$ === "item" && typeof part.field === "string") {
+        projected.add(part.field);
       }
-      if (
-        !ts.isPropertyAccessExpression(property.initializer) ||
-        this.#symbol(property.initializer.expression) !==
-          this.#symbol(parameter) ||
-        !Object.hasOwn(
-          this.#tables[query.table].fields,
-          property.initializer.name.text,
-        )
-      ) {
-        return refuse(property, "Project a named field from the sorted row");
-      }
-      return [field, property.initializer.name.text];
-    });
-    const source: Expr = this.#readAt({
+      for (const child of Object.values(part)) collect(child, initializer);
+    };
+    let direct = true;
+    const value = Object.fromEntries(
+      object(map.body).properties.map((property) => {
+        if (!ts.isPropertyAssignment(property)) {
+          return refuse(property, "Name each projected field");
+        }
+        const name = propertyName(property.name);
+        if (name === "$") {
+          return refuse(property.name, "Reserve $ for the expression opcode");
+        }
+        const initializer = property.initializer;
+        const expression = this.#expr(initializer, scope);
+        collect(expression, initializer);
+        if (
+          !expression || typeof expression !== "object" ||
+          Array.isArray(expression) ||
+          expression.$ !== "item" || expression.field !== name
+        ) direct = false;
+        return [name, expression];
+      }),
+    );
+    const source = this.#readAt({
       ...query,
-      project: [...new Set(projected.map(([, field]) => field))],
+      project: [...projected],
       sort,
       ...(limit !== undefined ? { limit } : {}),
     }, sorted.expression.expression);
-    return projected.every(([name, field]) => name === field) ? source : {
-      $: "map",
-      rows: source,
-      value: Object.fromEntries(
-        projected.map(([name, field]) => [name, { $: "item", field }]),
-      ),
-    };
+    return direct ? source : { $: "map", rows: source, value };
   }
 
   #columns(
@@ -2148,6 +2374,20 @@ export class Lowering {
         allowActor,
       });
     }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      node.operator === ts.SyntaxKind.MinusToken &&
+      this.#checker.isTypeAssignableTo(
+        this.#checker.getTypeAtLocation(node.operand),
+        this.#checker.getNumberType(),
+      )
+    ) {
+      return {
+        $: "sub",
+        left: 0,
+        right: this.#expr(node.operand, bindings, event),
+      };
+    }
     if (ts.isStringLiteral(node)) return node.text;
     if (ts.isNumericLiteral(node) && Number.isSafeInteger(Number(node.text))) {
       return Number(node.text);
@@ -2283,6 +2523,10 @@ export class Lowering {
       }
       return refuse(node, "Count groups by a declared field on visible rows");
     }
+    if (ts.isCallExpression(node)) {
+      const result = this.#quantifier(node, bindings, event);
+      if (result) return result;
+    }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       const symbol = this.#symbol(node.expression);
       const helper = this.#helpers.get(symbol);
@@ -2352,6 +2596,11 @@ export class Lowering {
           }),
           field: node.arguments[1].text,
         };
+      }
+      if (this.#isCall(node, "joinRows", prototype, 6)) {
+        return event
+          ? refuse(node, "Export joinRows directly as a view")
+          : this.#join(node, bindings);
       }
       const sorted = this.#derivedSort(node, bindings);
       if (sorted) return sorted;
@@ -2430,6 +2679,22 @@ export class Lowering {
     }
     if (ts.isBinaryExpression(node)) {
       const kind = node.operatorToken.kind;
+      const arithmetic = integerOperators.get(kind);
+      if (
+        arithmetic &&
+        [node.left, node.right].every((operand) =>
+          this.#checker.isTypeAssignableTo(
+            this.#checker.getTypeAtLocation(operand),
+            this.#checker.getNumberType(),
+          )
+        )
+      ) {
+        return {
+          $: arithmetic,
+          left: this.#expr(node.left, bindings, event),
+          right: this.#expr(node.right, bindings, event),
+        };
+      }
       if (
         kind === ts.SyntaxKind.LessThanToken ||
         kind === ts.SyntaxKind.GreaterThanToken ||

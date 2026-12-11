@@ -91,6 +91,30 @@ fn indexed_visible_ranking_matches_reference_bits_and_ignores_denied_statistics(
 }
 
 #[test]
+fn broad_rank_window_keeps_key_ties_and_missing_or_phrases() {
+    let mut db = database();
+    let tx = db.transaction().unwrap();
+    for (index, key) in ["z", "a", "c"].into_iter().enumerate() {
+        let title = if index == 2 { "Tea" } else { "Café" };
+        insert(&tx, key, 1, 4, title, "");
+    }
+    tx.commit().unwrap();
+    let query = Query::new("café te", true).unwrap();
+    let classes = BTreeSet::from([1]);
+    let ranked = ranks(&db, &classes, &query, true, 20).unwrap();
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|hit| hit.key.as_str())
+            .collect::<Vec<_>>(),
+        ["c", "a", "z"],
+    );
+    assert_eq!(ranked[1].score.to_bits(), ranked[2].score.to_bits());
+    assert_eq!(ranks(&db, &classes, &query, true, 2).unwrap(), ranked[..2]);
+    assert!(ranks(&db, &classes, &query, false, 20).unwrap().is_empty());
+}
+
+#[test]
 fn deletion_replacement_rollback_and_literal_query_syntax() {
     let mut db = database();
     let tx = db.transaction().unwrap();

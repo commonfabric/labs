@@ -147,6 +147,24 @@ explicit subset of summary fields. The board and matching public search results
 attach those fields only to keys admitted by the existing view or index. The
 selected item retains its separate detail projection.
 
+A local shared pattern can declare
+`publicActivityWindow(window, position,
+output, clock)` for a bounded public
+keyed projection. The declared Integer columns rank the current rows by clock
+descending, position descending, then row key. Handlers can record the
+host-admitted event time in the clock column. The host maintains one indexed
+rank per workload and row and seeks only the selected window. Generic activity
+overlays pause in stores with label metadata. Topics uses the same ranking read
+with retained filing, archive and discussion timestamps maintained by its
+existing discussion index.
+
+A template backed by a declared activity window can mark buttons with
+`data-activity-page="more"` or `data-activity-page="fewer"`. The host saves the
+size per authenticated viewer and per installed workload. Browsers can advance a
+page or reset to the starting size. Independently installed windows show up to
+256 accumulated rows. The retained Topics window keeps its established paging
+and viewer preferences.
+
 ### Converting historical archive storage
 
 Stop the owner of each database containing historical item archives and keep a
@@ -189,6 +207,30 @@ most 1 MiB. An over-budget projection is unavailable. A room change, transport
 loss, or revoked view clears the selection. Archived displays retain their local
 selection controls.
 
+## Edit one projected row
+
+An authored row can bind a native button with `data-editor-toggle={row.$key}`
+and render its editor with `rowEditing(row.$key)`. A normal event form marked
+`data-editor-save={row.$key}` closes when the host accepts the event. Both
+controls bind to the current keyed row. Each mounted list has its own identity
+even when a second list renders the same row keys.
+
+The editor is browser-local. Leaving its scope, canceling, or losing a fresh
+writer view clears its draft and selection. A refused save keeps the draft. The
+form still uses ordinary host admission and row-write checks.
+
+## Derive display values from an authorized view
+
+An authored template can compare an opaque projected principal with the
+authenticated viewer using `viewerIs(principal)`. `viewerCanWrite()` lets it
+show controls while the view has a fresh writer session. Event admission still
+checks the current actor, role, and row authorization.
+
+`hasProjectedKey(rows, field, key)` checks a string field in an authorized
+projected collection. The renderer indexes each received collection once per
+referenced field. `textExcerpt(text, limit)` collapses whitespace and limits an
+excerpt by Unicode code points, including the final ellipsis.
+
 ## Search a declared public projection
 
 An authored pattern can declare
@@ -206,6 +248,13 @@ only changes to that workload. Restarts keep the index, and checkpoint forks
 rebuild the branch's index from its saved rows. A changed binding requires a
 separate installation. Adding a declaration to a populated workload uses a
 stopped upgrade to build its index.
+
+A template with this binding can mark a form with `data-public-search="form"`
+and give it a single text field named `query`. A button marked
+`data-public-search="clear"` resets the query. An optional empty `div` marked
+`data-public-search="results"` displays the current match titles and snippets.
+These controls use the viewer's search subscription and clear results when its
+session or transport is interrupted.
 
 Topics declares the same binding and retains its archive and activity
 projections. During the stopped upgrade to its current lock revision, the host
@@ -406,9 +455,10 @@ back, yields a skipped outcome. Another column's edit is preserved. A reader or
 a protected, fenced, effectful or remote operation is outside this route.
 
 The previous Checklist route resolves through the same handler. Previously
-stored Checklist undo receipts and per-event evidence remain readable. This
-declaration does not grant label restoration, cross-space undo, or effect
-reversal.
+stored Checklist undo receipts and per-event evidence are copied at reopen to
+the same scoped receipt and evidence tables used by declared inverses. The
+original tables remain available to a compatible prior host. This declaration
+does not grant label restoration, cross-space undo, or effect reversal.
 
 ## Clock-dependent views
 

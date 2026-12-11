@@ -81,6 +81,7 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
         super::embedding::restore_identity(&mut program, &digest)?;
         super::embedding::pin(&tx, &name, &program)?;
         super::boolean_undo::adopt_legacy(&tx, &name, &mut program)?;
+        super::boolean_undo::import_legacy_evidence(&tx, &name, &program)?;
         if owner.is_some() != program.observation.is_some() {
             return Err(Failure::new(
                 409,
@@ -377,6 +378,7 @@ impl Store {
         super::room_access::pin(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         super::public_search::install(&tx, name, &program)?;
+        super::activity_rank::bind(&tx, name, &program)?;
         open_space(&tx, name, observation_owner.unwrap_or(""), &program)?;
         super::embedding::pin(&tx, name, &program)?;
         tx.execute(

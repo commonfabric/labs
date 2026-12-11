@@ -125,6 +125,51 @@ pub(super) fn adopt_legacy(db: &Connection, name: &str, program: &mut Program) -
     Ok(())
 }
 
+/// Import owner-scoped predecessor evidence before accepting requests.
+pub(super) fn import_legacy_evidence(
+    tx: &Transaction<'_>,
+    workload: &str,
+    program: &Program,
+) -> Result<()> {
+    if !program.legacy_undo {
+        return Ok(());
+    }
+    let has_table = |name: &str| {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if has_table("crr_checklist_undo_receipts")? {
+        tx.execute(
+            "INSERT INTO crr_boolean_undo_receipts
+             SELECT ?1,'',actor,event_id,request,status,response,ingress
+             FROM crr_checklist_undo_receipts WHERE true
+             ON CONFLICT(workload,scope,actor,event_id) DO NOTHING",
+            [workload],
+        )?;
+    }
+    if has_table("crr_checklist_event_changes")? {
+        // The shared evidence table keys by host ingress. Store only evidence
+        // backed by an event or inverse receipt in the imported scope.
+        tx.execute(
+            "INSERT INTO crr_boolean_event_changes
+             SELECT old.ingress,old.row_key,old.before_done,old.after_done,old.direct_check
+             FROM crr_checklist_event_changes AS old
+             WHERE EXISTS (
+                 SELECT 1 FROM receipts
+                 WHERE ingress=old.ingress AND workload=?1 AND scope=''
+             ) OR old.ingress IN (
+                 SELECT ingress FROM crr_boolean_undo_receipts WHERE workload=?1 AND scope=''
+             )
+             ON CONFLICT(ingress,row_key) DO NOTHING",
+            [workload],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) enum Outcome {
     Restore(Map<String, Value>),
     Changed,
@@ -199,21 +244,10 @@ impl Target<'_> {
                 direct: row.get(2)?,
             })
         };
-        let change = tx
-            .query_row(
-                "SELECT before_value,after_value,direct FROM crr_boolean_event_changes
-             WHERE ingress=?1 AND row_key=?2",
-                params![ingress, key],
-                read,
-            )
-            .optional()?;
-        if change.is_some() || !self.program.legacy_undo {
-            return Ok(change);
-        }
         Ok(tx
             .query_row(
-                "SELECT before_done,after_done,direct_check FROM crr_checklist_event_changes
-             WHERE ingress=?1 AND row_key=?2",
+                "SELECT before_value,after_value,direct FROM crr_boolean_event_changes
+                 WHERE ingress=?1 AND row_key=?2",
                 params![ingress, key],
                 read,
             )
@@ -347,22 +381,14 @@ impl Target<'_> {
         id: &str,
     ) -> Result<Option<(String, u16, String)>> {
         let read = |row: &rusqlite::Row<'_>| Ok((row.get(0)?, row.get(1)?, row.get(2)?));
-        let receipt = tx
+        Ok(tx
             .query_row(
                 "SELECT request,status,response FROM crr_boolean_undo_receipts
-             WHERE workload=?1 AND scope=?2 AND actor=?3 AND event_id=?4",
+                 WHERE workload=?1 AND scope=?2 AND actor=?3 AND event_id=?4",
                 params![self.workload, self.scope, actor, id],
                 read,
             )
-            .optional()?;
-        if receipt.is_some() || !self.program.legacy_undo {
-            return Ok(receipt);
-        }
-        Ok(tx.query_row(
-            "SELECT request,status,response FROM crr_checklist_undo_receipts WHERE actor=?1 AND event_id=?2",
-            params![actor, id],
-            read,
-        ).optional()?)
+            .optional()?)
     }
 }
 
@@ -387,17 +413,6 @@ pub(super) fn install(db: &Connection) -> Result<()> {
              actor TEXT NOT NULL, event_id TEXT NOT NULL, request TEXT NOT NULL,
              status INTEGER NOT NULL, response TEXT NOT NULL, ingress BLOB NOT NULL CHECK(length(ingress)=8),
              PRIMARY KEY(workload,scope,actor,event_id)
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS crr_checklist_event_changes(
-             ingress BLOB PRIMARY KEY CHECK(length(ingress)=8),
-             row_key TEXT NOT NULL, before_done INTEGER CHECK(before_done IN (0,1)),
-             after_done INTEGER NOT NULL CHECK(after_done IN (0,1)),
-             direct_check INTEGER NOT NULL CHECK(direct_check IN (0,1))
-         ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS crr_checklist_undo_receipts(
-             actor TEXT NOT NULL, event_id TEXT NOT NULL, request TEXT NOT NULL,
-             status INTEGER NOT NULL, response TEXT NOT NULL, ingress BLOB NOT NULL CHECK(length(ingress)=8),
-             PRIMARY KEY(actor,event_id)
          ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())

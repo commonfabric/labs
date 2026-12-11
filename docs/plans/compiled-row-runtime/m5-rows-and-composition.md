@@ -167,6 +167,18 @@ the same number of rows to open as a room with 120.
   delegated authority nor transfer across spaces. Shared-resource timing was
   outside this evidence.
 
+The [Room Assignments pattern](../../../row-patterns/samples/room-assignments.tsx)
+has an authored public inner join over stored string keys. Integer keys are
+also accepted. Each projected row has a key encoded from the ordered pair of
+input row keys. Duplicate values remain separate pairs. The declaration
+sets a result limit and projects named scalar fields from either side.
+The evaluator groups the right relation once and walks the left relation in
+row-key order. The native and Wasm profiles run the same evaluator. The
+[installed and wire comparison](../../../runtime/core/tests/composition/keyed_join.py)
+measures a fixed result at three input sizes. This join reads its input
+snapshots when evaluated. Index-backed storage execution, maintained results,
+outer joins, protected inputs and child state on join pairs remain open.
+
 ### M5.4 Collections of instances
 
 - [ ] **Goal.** A collection whose elements are instances of different

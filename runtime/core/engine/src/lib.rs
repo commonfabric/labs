@@ -15,6 +15,7 @@ pub use view_inputs::{ReadClass, ViewInputs};
 mod expression;
 #[cfg(feature = "flat-map")]
 mod flat_map;
+mod join;
 #[cfg(feature = "flat-map")]
 pub use flat_map::KeptFlatMap;
 mod row_source;

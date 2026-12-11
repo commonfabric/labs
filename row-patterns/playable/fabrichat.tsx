@@ -11,15 +11,20 @@ import {
   compareRowKeys,
   compositeKey,
   type FabriChatPresentation,
+  hasProjectedKey,
   type Integer,
   type LocalRelation,
   type LocalRowLink,
   publicTextIndex,
   requestId,
   require,
+  rowEditing,
   rowKey,
   submit,
   template,
+  textExcerpt,
+  viewerCanWrite,
+  viewerIs,
 } from "@commonfabric/pattern-language/prototype";
 
 interface Message extends Statement {
@@ -102,10 +107,6 @@ interface Verbs {
   setReaction: Verb<ReactionInput>;
   editMessage: Verb<EditMessage>;
 }
-
-type RoomActions = Verbs & {
-  toggleMessageEditor: Verb<{ row: string }>;
-};
 
 type Output = Visible & Verbs & { [UI]: unknown };
 const cleanText = (value: string): string => value.trim();
@@ -295,7 +296,7 @@ export default pattern<Room, Output>((
   editMessage: editMessage({ messages, messageEdits }),
   [UI]: template(
     "fabrichat",
-    (view: FabriChatPresentation, verbs: RoomActions) => (
+    (view: FabriChatPresentation, verbs: Verbs) => (
       <section className="panel chat" data-related-collection="messages">
         <div className="chat-room-header">
           <h2>{view.room}</h2>
@@ -315,16 +316,19 @@ export default pattern<Room, Output>((
                     <span
                       className="chat-author-badge"
                       aria-hidden="true"
-                      data-own-message={thread.ownMessage}
+                      data-own-message={viewerIs(thread.issuer)}
                     >
-                      {thread.shortAuthor}
+                      {viewerIs(thread.issuer) ? "Y" : thread.memberInitials}
                     </span>
                     <div>
-                      <span className="author">{thread.author}</span>
-                      {thread.editing
+                      <span className="author">
+                        {viewerIs(thread.issuer) ? "You" : thread.memberLabel}
+                      </span>
+                      {rowEditing(thread.$key)
                         ? (
                           <form
                             className="form chat-editor"
+                            data-editor-save={thread.$key}
                             onSubmit={submit(verbs.editMessage, {
                               messageId: thread.$key,
                             })}
@@ -342,10 +346,7 @@ export default pattern<Room, Output>((
                               </button>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  verbs.toggleMessageEditor({
-                                    row: thread.$key,
-                                  })}
+                                data-editor-toggle={thread.$key}
                               >
                                 Cancel edit
                               </button>
@@ -355,17 +356,16 @@ export default pattern<Room, Output>((
                         : (
                           <div>
                             <p className="message-text">{thread.text}</p>
-                            {thread.edited && (
-                              <span className="meta">Edited</span>
-                            )}
-                            {thread.canEdit && (
+                            {hasProjectedKey(
+                              view.messageEdits,
+                              "messageId",
+                              thread.$key,
+                            ) && <span className="meta">Edited</span>}
+                            {viewerCanWrite() && viewerIs(thread.issuer) && (
                               <button
                                 type="button"
                                 className="text-button"
-                                onClick={() =>
-                                  verbs.toggleMessageEditor({
-                                    row: thread.$key,
-                                  })}
+                                data-editor-toggle={thread.$key}
                               >
                                 Edit message
                               </button>
@@ -375,7 +375,7 @@ export default pattern<Room, Output>((
                       <div
                         className="chat-files"
                         data-row-files={thread.$key}
-                        data-row-file-upload={thread.editing}
+                        data-row-file-upload={rowEditing(thread.$key)}
                       />
                       <div className="chat-reactions">
                         <details
@@ -471,7 +471,9 @@ export default pattern<Room, Output>((
                 Close thread
               </button>
             </div>
-            <p className="chat-thread-preview">{thread.threadPreview}</p>
+            <p className="chat-thread-preview">
+              {"Replying to: " + textExcerpt(thread.text, 180)}
+            </p>
             {thread.replies.map((reply) => (
               <article
                 key={reply.$key}
@@ -482,16 +484,19 @@ export default pattern<Room, Output>((
                 <span
                   className="chat-author-badge"
                   aria-hidden="true"
-                  data-own-message={reply.ownMessage}
+                  data-own-message={viewerIs(reply.issuer)}
                 >
-                  {reply.shortAuthor}
+                  {viewerIs(reply.issuer) ? "Y" : reply.memberInitials}
                 </span>
                 <div>
-                  <span className="author">{reply.author}</span>
-                  {reply.editing
+                  <span className="author">
+                    {viewerIs(reply.issuer) ? "You" : reply.memberLabel}
+                  </span>
+                  {rowEditing(reply.$key)
                     ? (
                       <form
                         className="form chat-editor"
+                        data-editor-save={reply.$key}
                         onSubmit={submit(verbs.editMessage, {
                           messageId: reply.$key,
                         })}
@@ -509,8 +514,7 @@ export default pattern<Room, Output>((
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              verbs.toggleMessageEditor({ row: reply.$key })}
+                            data-editor-toggle={reply.$key}
                           >
                             Cancel edit
                           </button>
@@ -520,13 +524,16 @@ export default pattern<Room, Output>((
                     : (
                       <div>
                         <p className="message-text">{reply.text}</p>
-                        {reply.edited && <span className="meta">Edited</span>}
-                        {reply.canEdit && (
+                        {hasProjectedKey(
+                          view.selectedMessageEdits,
+                          "messageId",
+                          reply.$key,
+                        ) && <span className="meta">Edited</span>}
+                        {viewerCanWrite() && viewerIs(reply.issuer) && (
                           <button
                             type="button"
                             className="text-button"
-                            onClick={() =>
-                              verbs.toggleMessageEditor({ row: reply.$key })}
+                            data-editor-toggle={reply.$key}
                           >
                             Edit message
                           </button>
@@ -536,7 +543,7 @@ export default pattern<Room, Output>((
                   <div
                     className="chat-files"
                     data-row-files={reply.$key}
-                    data-row-file-upload={reply.editing}
+                    data-row-file-upload={rowEditing(reply.$key)}
                   />
                   <div className="chat-reactions">
                     <details

@@ -39,8 +39,36 @@ def read_frame(response):
     return json.loads(line[6:])
 
 
-def artifact():
-    return loader.compile_source(SOURCE, SOURCE.with_suffix(".lock.json"), "Workshop handbook")
+def artifact(directory):
+    source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
+    source = source.replace("  seedRows,", "  seedRows,\n  template,")
+    source = source.replace("pattern<Ledger, Visible>", "pattern<Ledger, Visible & { [UI]: unknown }>")
+    display = """
+    [UI]: template(
+      (
+        _view: Pick<Visible, "entries">,
+        _verbs: Pick<Visible, "put" | "erase">,
+      ) => (
+        <section aria-label="Workshop handbook">
+          <h2>Workshop handbook</h2>
+          <form data-public-search="form">
+            <label>
+              Search the handbook<input name="query" maxLength={500} required />
+            </label>
+            <button type="submit">Find entries</button>
+          </form>
+          <button type="button" data-public-search="clear">
+            Clear matches
+          </button>
+          <div data-public-search="results" />
+        </section>
+      ),
+    ),
+"""
+    source = source.replace("    erase: erase({ entries }),", "    erase: erase({ entries }),\n" + display)
+    path = directory / "workshop-public-search.tsx"
+    path.write_text(source)
+    return loader.compile_source(path, SOURCE.with_suffix(".lock.json"), "Workshop handbook")
 
 
 def install(operator, compiled):
@@ -48,11 +76,30 @@ def install(operator, compiled):
         assert loader.install(operator, "default", name, compiled)["installed"]
 
 
+def browser(binary, directory, compiled):
+    operator = directory / "browser-op"
+    with host(binary, directory / "browser.sqlite", operator, 0) as (_, port):
+        install(operator, compiled)
+        subprocess.run(
+            ["node", "runtime/row-client/test/public-search.cjs", f"http://127.0.0.1:{port}/"],
+            check=True, timeout=60, cwd=SOURCE.parents[5],
+        )
+    print("Authored public search verified live match updates, deletion, and alias isolation")
+
+
 def exercise(binary, directory, compiled):
     database = directory / "workshop.sqlite"
     operator = directory / "op"
     with host(binary, database, operator, 0) as (_, port):
         install(operator, compiled)
+        missing_lookup = json.loads(compiled)
+        del missing_lookup["display"]["publicSearchLookup"]
+        try:
+            loader.install(operator, "default", "unbound-search-controls", json.dumps(missing_lookup))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("Unbound template search controls were accepted")
         invalid = json.loads(compiled)
         invalid["display"]["publicSearchLookup"]["body"] = "title"
         try:
@@ -210,6 +257,7 @@ def archive(binary, directory, snapshot, old_release, compiled):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--browser", action="store_true")
     parser.add_argument("--copy-archive", type=Path)
     parser.add_argument("--previous-release", type=Path)
     args = parser.parse_args()
@@ -217,7 +265,9 @@ if __name__ == "__main__":
         parser.error("supply both --copy-archive and --previous-release")
     with tempfile.TemporaryDirectory(prefix="row-public-search-") as root:
         directory = Path(root)
-        compiled = artifact()
+        compiled = artifact(directory)
         exercise(args.binary.resolve(), directory, compiled)
+        if args.browser:
+            browser(args.binary.resolve(), directory, compiled)
         if args.copy_archive:
             archive(args.binary.resolve(), directory, args.copy_archive.resolve(), args.previous_release.resolve(), compiled)

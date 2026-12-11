@@ -76,12 +76,19 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     let mut template = program.display["template"].clone();
     program.bridge_retained_file_controls(&mut template);
+    crate::template::bridge_retained_chat_projection(&mut template);
     let mut descriptor = json!({
         "id":id,"title":title(id,program),"digest":program.digest,
         "verbs":verbs,"template":template
     });
     if let Some(binding) = program.file_controls() {
         descriptor["fileControls"] = binding;
+    }
+    if let Some(field) = program.activity_paging_field() {
+        descriptor["activityPaging"] = json!(field);
+    }
+    if program.supports_public_search() {
+        descriptor["publicSearch"] = json!(true);
     }
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);

@@ -508,3 +508,67 @@ fn rollup_is_bounded_and_aggregates_only_the_viewers_rows() {
     authored["view"]["rollup"]["totals"] = json!(["body"]);
     assert!(CompiledPlan::compile(authored).is_err());
 }
+
+#[test]
+fn relation_quantifiers_use_only_visible_rows_and_check_inputs() {
+    let quantified = json!({
+        "tables":{
+            "audits":{"write":"issuer","read":"issuer",
+                "fields":{"issuer":"string","flag":"boolean"}},
+            "labels":{"write":"writer","fields":{"issuer":"string"}}
+        },
+        "events":{},
+        "view":{
+            "some":{"$":"quantify","table":"audits","field":"flag","value":true,"all":false,"unequal":false},
+            "every":{"$":"quantify","table":"audits","field":"flag","value":false,"all":true,"unequal":true},
+            "mine":{"$":"quantify","table":"audits","field":"issuer","value":{"$":"actor"},"all":false,"unequal":false},
+            "label":{"$":"quantify","table":"labels","field":"issuer","value":"ordinary string","all":false,"unequal":false}
+        },
+        "viewInputs":{"relations":{"audits":"issuer","labels":"public"},"timeBucket":false,"request":false,"viewer":true}
+    });
+    let rows = json!({
+        "audits":{"[\"ada\",1]":{"issuer":"ada","flag":true},
+                  "[\"bea\",1]":{"issuer":"bea","flag":false}},
+        "labels":{"gauge":{"issuer":"ordinary string"}}
+    });
+    for (actor, expected) in [
+        (
+            "ada",
+            json!({"some":true,"every":true,"mine":true,"label":true}),
+        ),
+        (
+            "bea",
+            json!({"some":false,"every":false,"mine":true,"label":true}),
+        ),
+        (
+            "cy",
+            json!({"some":false,"every":true,"mine":false,"label":true}),
+        ),
+    ] {
+        assert_eq!(
+            evaluate(request(
+                "read",
+                quantified.clone(),
+                rows.clone(),
+                actor,
+                "reader"
+            ))["view"],
+            expected
+        );
+    }
+    let mut missing = quantified.clone();
+    missing["viewInputs"]["relations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("audits");
+    let mut incompatible = quantified.clone();
+    incompatible["view"]["some"]["value"] = json!("true");
+    let mut mistaken_principal = quantified;
+    mistaken_principal["view"]["mine"]["value"] = json!("ada");
+    for refused in [missing, incompatible, mistaken_principal] {
+        assert_eq!(
+            evaluate(request("read", refused, rows.clone(), "ada", "reader"))["error"]["code"],
+            json!("invalid_plan")
+        );
+    }
+}

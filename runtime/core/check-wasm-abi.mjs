@@ -92,6 +92,98 @@ assert.equal(JSON.parse(exchange(install, JSON.stringify(plan))).ok, false);
 assert.equal(runPrepared(turn).error.code, "invalid_plan");
 assert.equal(roundTrip("{broken json").error.code, "invalid_request");
 
+const quantified = {
+  op: "read",
+  actor: { id: "ada", role: "reader" },
+  snapshot: {
+    checks: {
+      '["ada","1"]': { issuer: "ada", done: true },
+      '["bea","1"]': { issuer: "bea", done: false },
+    },
+  },
+  plan: {
+    tables: {
+      checks: {
+        fields: { issuer: "string", done: "boolean" },
+        write: "issuer",
+        read: "issuer",
+      },
+    },
+    events: {},
+    view: {
+      some: {
+        $: "quantify",
+        table: "checks",
+        field: "done",
+        value: true,
+        all: false,
+        unequal: false,
+      },
+      every: {
+        $: "quantify",
+        table: "checks",
+        field: "done",
+        value: false,
+        all: true,
+        unequal: true,
+      },
+    },
+  },
+};
+assert.deepEqual(roundTrip(JSON.stringify(quantified)).view, {
+  some: true,
+  every: true,
+});
+quantified.actor.id = "bea";
+assert.deepEqual(roundTrip(JSON.stringify(quantified)).view, {
+  some: false,
+  every: false,
+});
+quantified.actor.id = "no visible rows";
+assert.deepEqual(roundTrip(JSON.stringify(quantified)).view, {
+  some: false,
+  every: true,
+});
+quantified.plan.view.some.value = 1;
+assert.equal(roundTrip(JSON.stringify(quantified)).error.code, "invalid_plan");
+
+const repo = fileURLToPath(new URL("../../", import.meta.url));
+const quantifierSource =
+  "base/pattern-compiler/test/fixtures/quantified-inventory";
+const compiledQuantifier = spawnSync("deno", [
+  "run",
+  "--frozen",
+  "--no-prompt",
+  "--allow-read",
+  "--allow-env",
+  "base/pattern-compiler/src/cli.ts",
+  "--view-inputs",
+  quantifierSource + ".tsx",
+  quantifierSource + ".lock.json",
+], { cwd: repo, encoding: "utf8" });
+assert.equal(compiledQuantifier.status, 0, compiledQuantifier.stderr);
+const authoredQuantifier = JSON.parse(compiledQuantifier.stdout);
+for (const length of [0, 1, 1000]) {
+  const instruments = Array.from({ length }, (_, index) => ({
+    status: index === 0 ? "available" : "in use",
+    reviewed: index < 1,
+  }));
+  const output = roundTrip(JSON.stringify({
+    op: "read",
+    plan: authoredQuantifier,
+    actor: { id: "ada", role: "reader" },
+    snapshot: {
+      instruments: Object.fromEntries(
+        instruments.map((row, index) => [String(index), row]),
+      ),
+    },
+  }));
+  assert.deepEqual(output.view, {
+    someAvailable: instruments.some((row) => row.status === "available"),
+    allReviewed: instruments.every((row) => row.reviewed !== false),
+  });
+}
+
 const actor = { $: "actor" };
 const arg = (name) => ({ $: "arg", name });
 const generatedPlan = {

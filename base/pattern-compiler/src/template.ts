@@ -12,6 +12,11 @@ type Value =
   | { root: string }
   | { match: string }
   | { index: true }
+  | { editorActive: true }
+  | { op: "viewerIs"; value: Value }
+  | { op: "viewerCanWrite" }
+  | { op: "textExcerpt"; value: Value; limit: number }
+  | { op: "hasProjectedKey"; rows: Value; field: string; key: Value }
   | {
     op: "not" | "and" | "eq" | "if" | "add" | "get" | "coalesce";
     args: Value[];
@@ -109,11 +114,12 @@ const presentations = {
       "messageLabel",
       "threadPanel",
       "hasFileDirectory",
+      "messageEdits",
+      "selectedMessageEdits",
     ],
     actions: {
       toggleReply: { args: { row: textInput } },
       toggleReactionPicker: { args: { row: textInput } },
-      toggleMessageEditor: { args: { row: textInput } },
     },
   },
   topics: {
@@ -196,6 +202,8 @@ export function lowerTemplate(
     string,
     Readonly<Record<string, "string" | "number" | "boolean">>
   >,
+  publicSearch: boolean,
+  activityPaging: boolean,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -334,6 +342,67 @@ export function lowerTemplate(
     ) {
       const args = expression.arguments;
       const [first, second] = args;
+      if (
+        intrinsic(expression.expression, "viewerIs") && args.length === 1 &&
+        !scope.record
+      ) {
+        return { op: "viewerIs", value: scalar(first, scope) };
+      }
+      if (
+        intrinsic(expression.expression, "viewerCanWrite") && !args.length &&
+        !scope.record
+      ) {
+        return { op: "viewerCanWrite" };
+      }
+      if (intrinsic(expression.expression, "textExcerpt")) {
+        const limit = second && ts.isNumericLiteral(second)
+          ? Number(second.text)
+          : 0;
+        if (
+          args.length !== 2 || !Number.isInteger(limit) || limit < 1 ||
+          limit > 256
+        ) {
+          return refuse(
+            expression,
+            "Use a literal text excerpt limit of 1 to 256",
+          );
+        }
+        return { op: "textExcerpt", value: scalar(first, scope), limit };
+      }
+      if (intrinsic(expression.expression, "hasProjectedKey")) {
+        const rows = args.length === 3 && scalar(first, scope);
+        if (
+          !rows || typeof rows !== "object" ||
+          !("slot" in rows || "root" in rows) ||
+          !ts.isStringLiteral(second) ||
+          !/^[a-zA-Z_$][a-zA-Z0-9_$-]{0,63}$/.test(second.text)
+        ) {
+          return refuse(
+            expression,
+            "Test a projected collection's literal string field",
+          );
+        }
+        return {
+          op: "hasProjectedKey",
+          rows,
+          field: second.text,
+          key: scalar(args[2], scope),
+        };
+      }
+      if (intrinsic(expression.expression, "rowEditing")) {
+        const key = args.length === 1 && scalar(first, scope);
+        if (
+          scope.current === model || scope.candidate || scope.child ||
+          !key || typeof key !== "object" || !("slot" in key) ||
+          key.slot !== "$key"
+        ) {
+          return refuse(
+            expression,
+            "Bind local editing to the current projected row key",
+          );
+        }
+        return { editorActive: true };
+      }
       if (intrinsic(expression.expression, "sumRows")) {
         if (
           scope.current !== model || scope.candidate || args.length !== 2 ||
@@ -1056,10 +1125,75 @@ export function lowerTemplate(
           : refuse(initializer, "Use a static or scalar-bound attribute");
       }
     }
+    const page = attrs["data-activity-page"];
+    if (page !== undefined) {
+      if (
+        !activityPaging || action || tag !== "button" ||
+        attrs.type !== "button" || (page !== "more" && page !== "fewer")
+      ) {
+        return refuse(
+          opening,
+          "Bind an activity page button to a declared activity window",
+        );
+      }
+      action = {
+        verb: page === "more" ? "activityPageMore" : "activityPageFewer",
+        args: {},
+        local: true,
+      };
+    }
+    const searchControl = attrs["data-public-search"];
+    if (searchControl !== undefined) {
+      if (
+        !publicSearch || action || !(
+          searchControl === "form" && tag === "form" ||
+          searchControl === "clear" && tag === "button" &&
+            attrs.type === "button" ||
+          searchControl === "results" && tag === "div"
+        )
+      ) {
+        return refuse(
+          opening,
+          "Bind a public search control to a declared public search lookup",
+        );
+      }
+      if (searchControl !== "results") {
+        action = {
+          verb: searchControl === "form"
+            ? "searchPublicRows"
+            : "clearPublicSearch",
+          args: {},
+          local: true,
+        };
+      }
+    }
     if (
       Object.hasOwn(attrs, "max") && (tag !== "input" || attrs.type !== "date")
     ) {
       return refuse(opening, "Bind max only on a date input");
+    }
+    const editorToggle = attrs["data-editor-toggle"];
+    const editorSave = attrs["data-editor-save"];
+    if (editorToggle !== undefined || editorSave !== undefined) {
+      const key = editorToggle ?? editorSave;
+      if (
+        scope.current === model || scope.child || !key ||
+        typeof key !== "object" ||
+        !("slot" in key) || key.slot !== "$key" ||
+        (editorToggle !== undefined
+          ? editorSave !== undefined || tag !== "button" ||
+            attrs.type !== "button" || action
+          : tag !== "form" || !action || action.local ||
+            !Object.values(action.args).some((arg) =>
+              arg && typeof arg === "object" && "slot" in arg &&
+              arg.slot === "$key"
+            ))
+      ) {
+        return refuse(
+          opening,
+          "Bind a local editor button or save form to the current row key",
+        );
+      }
     }
     if (browserActivation) {
       if (
@@ -1526,6 +1660,9 @@ export function lowerTemplate(
         "Lazy disclosure requires details with a leading summary",
       );
     }
+    if (searchControl === "results" && children.length) {
+      return refuse(opening, "Use an empty public search result outlet");
+    }
     const result: Extract<TemplateNode, { tag: string }> = {
       tag,
       attrs,
@@ -1534,7 +1671,9 @@ export function lowerTemplate(
       ...(action ? { action } : {}),
     };
     if (tag === "form" && action) {
-      const inputs = actions[action.verb].args;
+      const inputs = searchControl === "form"
+        ? { query: textInput } as Record<string, Input>
+        : actions[action.verb].args;
       const found = new Set(Object.keys(action.args));
       const formFields = (children: TemplateNode[]): void => {
         for (const child of children) {

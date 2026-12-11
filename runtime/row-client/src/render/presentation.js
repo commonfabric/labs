@@ -1,4 +1,5 @@
 // Client presentation state over authorized projections and scoped read results.
+import { textExcerpt } from "./template.js";
 export const formModel = (formKey, saving, fields = {}) => ({
   formKey,
   saving,
@@ -29,9 +30,9 @@ function namedMessage(actor, message, counts) {
   }
   return {
     key,
-    author: issuer === actor ? "You" : `Member ${issuer.slice(-8)}`,
-    shortAuthor: issuer === actor ? "Y" : issuer.slice(-2).toUpperCase(),
-    ownMessage: issuer === actor,
+    issuer,
+    memberLabel: `Member ${issuer.slice(-8)}`,
+    memberInitials: issuer.slice(-2).toUpperCase(),
     text,
     reactions,
     reactionChoices,
@@ -46,7 +47,6 @@ export function chatModel(
     instance,
     actor,
     replyRoot,
-    editor,
     canWrite,
   },
 ) {
@@ -54,26 +54,13 @@ export function chatModel(
   const main = [];
   const crossPosts = new Set((view.mainReplies ?? []).map((row) => row.$key));
   const reactions = new Map();
-  const edited = new Set(
-    (view.messageEdits ?? []).map(({ messageId }) => messageId),
-  );
   for (const { messageId, emoji, issuer } of view.reactions ?? []) {
     if (!reactions.has(messageId)) reactions.set(messageId, new Map());
     const group = reactions.get(messageId);
     if (!group.has(emoji)) group.set(emoji, new Set());
     group.get(emoji).add(issuer);
   }
-  const present = (row) => ({
-    ...namedMessage(
-      actor,
-      row,
-      reactions.get(row.$key),
-    ),
-    canEdit: canWrite && Array.isArray(view.messageEdits) &&
-      row.issuer === actor,
-    editing: canWrite && row.issuer === actor && editor === row.$key,
-    edited: edited.has(row.$key),
-  });
+  const present = (row) => namedMessage(actor, row, reactions.get(row.$key));
   for (const row of view.messages) {
     if (!row.replyTo || crossPosts.has(row.$key)) main.push(row);
     if (row.replyTo) {
@@ -121,14 +108,6 @@ function dateLabel(value) {
   if (typeof value !== "number" && typeof value !== "string") return "";
   const time = new Date(value);
   return Number.isFinite(time.getTime()) ? archiveWhen.format(time) : "";
-}
-
-function topicSnippet(body) {
-  const text = typeof body === "string" ? body.replace(/\s+/g, " ").trim() : "";
-  const characters = Array.from(text);
-  return characters.length > 180
-    ? characters.slice(0, 179).join("") + "…"
-    : text;
 }
 
 function archivalLink(link) {
@@ -234,7 +213,7 @@ export function topicModel(
         ...item(topic),
         badge: `#${topic.number}`,
         cardTitle: topic.title,
-        snippet: topicSnippet(topic.body ?? topic.snippet),
+        snippet: textExcerpt(topic.body ?? topic.snippet, 180),
         cardMeta: [
           comments,
           author ? "by " + author : "",
@@ -352,9 +331,9 @@ export const authoredModels = {
     const threadPresentation = (
       {
         key,
-        author,
-        shortAuthor,
-        ownMessage,
+        issuer,
+        memberLabel,
+        memberInitials,
         text,
         opened,
         replyLabel,
@@ -363,27 +342,20 @@ export const authoredModels = {
         replies,
         reactionChoices,
         reactions,
-        canEdit,
-        editing,
-        edited,
       },
     ) => ({
       $key: key,
-      author,
-      shortAuthor,
-      ownMessage,
+      issuer,
+      memberLabel,
+      memberInitials,
       text,
       opened,
       replyLabel,
       rootKey,
       alsoToMain,
-      threadPreview: `Replying to: ${topicSnippet(text)}`,
       replies: replies.map(projected),
       reactionChoices,
       reactions,
-      canEdit,
-      editing,
-      edited,
     });
     const threads = model.threads.map(threadPresentation);
     const selected = context.selectedRelated &&
@@ -394,6 +366,9 @@ export const authoredModels = {
       room: model.room,
       hasFileDirectory: context.filesAvailable,
       hasMessages: model.hasMessages,
+      messageEdits: view.messageEdits ?? [],
+      selectedMessageEdits: context.selectedRelated?.messageEdits ??
+        (context.relatedCollection ? [] : view.messageEdits ?? []),
       messageLabel: model.send.label,
       threads,
       threadPanel: context.relatedCollection

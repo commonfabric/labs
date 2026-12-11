@@ -28,6 +28,13 @@ export function viewInputs(plan: Plan) {
       expr.forEach(visit);
     } else if (expr && typeof expr === "object") {
       switch (expr.$) {
+        case "joinRows":
+          for (const input of [expr.left, expr.right]) {
+            if (input && typeof input === "object" && !Array.isArray(input)) {
+              add(input.table);
+            }
+          }
+          break;
         case "rows": {
           if (
             expr.requireKey && typeof expr.requireKey === "object" &&
@@ -41,6 +48,7 @@ export function viewInputs(plan: Plan) {
         case "get":
         case "exists":
         case "nearest":
+        case "quantify":
         case "flatMapRows":
           add(expr.table);
           break;

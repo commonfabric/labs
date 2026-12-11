@@ -368,7 +368,7 @@ pub(crate) fn compare(path: &Path, main: &Path, branch: &Path) -> Result<Value> 
         || if point.format == FORMAT {
             serde_json::to_value(&before.artifact)? != artifact
         } else {
-            verified(&before.artifact)?.digest != PLAN
+            before.artifact.plan != point.artifact.plan
         }
     {
         return Err("The comparison requires the checkpoint's installed artifact".into());

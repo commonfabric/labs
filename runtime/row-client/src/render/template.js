@@ -62,16 +62,52 @@ const nodes = new Set([
 ]);
 
 const rowContext = Symbol("template row context");
+export const editingRow = Symbol("template active editor");
+export const templateViewer = Symbol("template viewer");
 const isBinding = (value) =>
   value && typeof value === "object" &&
   (Object.hasOwn(value, "slot") || Object.hasOwn(value, "root") ||
     Object.hasOwn(value, "index") || Object.hasOwn(value, "match") ||
     Object.hasOwn(value, "recordField") ||
+    Object.hasOwn(value, "editorActive") ||
     Object.hasOwn(value, "op"));
 const own = (scope, key) =>
   scope && Object.hasOwn(scope, key) ? scope[key] : undefined;
 
 const civilFormats = new Map();
+const projectedKeys = new WeakMap();
+
+function hasProjectedKey(rows, field, key) {
+  if (!Array.isArray(rows) || typeof key !== "string") return false;
+  let byField = projectedKeys.get(rows);
+  if (!byField) {
+    byField = new Map();
+    projectedKeys.set(rows, byField);
+  }
+  let keys = byField.get(field);
+  if (!keys) {
+    keys = new Set();
+    for (const row of rows) {
+      const value = own(row, field);
+      if (typeof value === "string") keys.add(value);
+    }
+    byField.set(field, keys);
+  }
+  return keys.has(key);
+}
+
+export function textExcerpt(body, limit) {
+  const text = typeof body === "string" ? body.replace(/\s+/g, " ").trim() : "";
+  const characters = [];
+  for (const codePoint of text) {
+    if (characters.length === limit) {
+      characters[limit - 1] = "…";
+      return characters.join("");
+    }
+    characters.push(codePoint);
+  }
+  return text;
+}
 
 function formatCivilDate(value, style) {
   if (typeof value === "string" && !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
@@ -101,6 +137,14 @@ function formatCivilDate(value, style) {
 
 function read(value, scope, candidate) {
   if (!isBinding(value)) return value;
+  if (value.editorActive === true) {
+    const row = scope?.[rowContext];
+    const active = row?.root?.[editingRow];
+    return Boolean(
+      active && active.group === row.editorGroup &&
+        active.key === own(scope, "$key"),
+    );
+  }
   if (Object.hasOwn(value, "recordField")) {
     return own(scope?.value, value.recordField);
   }
@@ -112,6 +156,22 @@ function read(value, scope, candidate) {
   if (Object.hasOwn(value, "match")) return own(candidate, value.match);
   const readArg = (index) => read(value.args[index], scope, candidate);
   switch (value.op) {
+    case "viewerIs": {
+      const principal = read(value.value, scope, candidate);
+      const viewer = (scope?.[rowContext]?.root ?? scope)?.[templateViewer];
+      return typeof principal === "string" && principal === viewer?.id;
+    }
+    case "viewerCanWrite":
+      return (scope?.[rowContext]?.root ?? scope)?.[templateViewer]
+        ?.canWrite === true;
+    case "textExcerpt":
+      return textExcerpt(read(value.value, scope, candidate), value.limit);
+    case "hasProjectedKey":
+      return hasProjectedKey(
+        read(value.rows, scope, candidate),
+        value.field,
+        read(value.key, scope, candidate),
+      );
     case "not":
       return !readArg(0);
     case "and":
@@ -339,6 +399,13 @@ function compileElement(template) {
         );
       });
     }
+    const editorToggle = Object.hasOwn(attrs, "data-editor-toggle");
+    const editorSave = Object.hasOwn(attrs, "data-editor-save");
+    if (editorToggle) {
+      element.addEventListener("click", () => {
+        host.toggleEditor?.(read(attrs["data-editor-toggle"], scope), element);
+      });
+    }
     if (action) {
       if (tag === "form") actionForms.add(element);
       if (tag === "form" && host.permitsAction) {
@@ -346,6 +413,10 @@ function compileElement(template) {
         element.addEventListener("compositionend", () => composing = false);
       }
       const activate = (event) => {
+        if (
+          attrs["data-activity-page"] !== undefined &&
+          !host.canPage?.(attrs["data-activity-page"])
+        ) return;
         if (tag === "form") {
           event.preventDefault();
           if (composing || element.dataset.composing) return;
@@ -388,6 +459,12 @@ function compileElement(template) {
             args[date.name] = day;
           }
         }
+        const afterEdit = editorSave
+          ? host.editorReceipt?.(
+            read(attrs["data-editor-save"], scope),
+            element,
+          )
+          : undefined;
         const disclosure = closesDisclosure ? element.closest("details") : null;
         const beganFocused = element.contains(
           element.ownerDocument.activeElement,
@@ -401,6 +478,7 @@ function compileElement(template) {
             ? () => {
               clearFormDraft();
               element.reset();
+              afterEdit?.();
               if (disclosure) {
                 const active = element.ownerDocument.activeElement;
                 closeDisclosure(
@@ -443,6 +521,37 @@ function compileElement(template) {
     const composer = tag === "form" && action && !action.local
       ? host.bindComposer?.(action.verb, element)
       : undefined;
+    let renderedSearch;
+    function showSearch() {
+      const search = host.search?.();
+      if (renderedSearch === search) return;
+      renderedSearch = search;
+      element.replaceChildren();
+      if (!search) return;
+      const add = (parent, tag, label) => {
+        const child = document.createElement(tag);
+        child.textContent = label;
+        parent.append(child);
+        return child;
+      };
+      const count = search.hits?.length ?? 0;
+      const status = add(
+        element,
+        "p",
+        search.error ??
+          (search.loading
+            ? "Searching…"
+            : `${count} ${count === 1 ? "match" : "matches"}`),
+      );
+      status.setAttribute("role", "status");
+      if (!count) return;
+      const list = add(element, "ul", "");
+      for (const hit of search.hits) {
+        const item = add(list, "li", "");
+        add(item, "strong", hit.title);
+        if (hit.snippet) add(item, "p", hit.snippet);
+      }
+    }
     let disclosureMounts = [];
     function toggleDisclosure() {
       if (element.open) {
@@ -458,6 +567,16 @@ function compileElement(template) {
     if (lazyDisclosure) element.addEventListener("toggle", toggleDisclosure);
     function update(next) {
       scope = next;
+      if (editorToggle || editorSave) {
+        element[editingRow] = scope[rowContext]?.editorGroup;
+      }
+      if (editorToggle && host.permitsAction) {
+        const writable = host.permitsAction(false);
+        element.hidden = !writable && attrs["data-readonly"] !== "disabled";
+        element.disabled = !writable || host.saving() ||
+          Boolean(read(attrs.disabled, scope));
+      }
+      if (attrs["data-public-search"] === "results") showSearch();
       composer?.permit(host.allowAttachments());
       checkboxPort?.publish(Boolean(read(attrs.checked, scope)));
       bindProperties(
@@ -470,7 +589,9 @@ function compileElement(template) {
       );
       if (action && host.permitsAction) {
         const writable = host.permitsAction(action.local === true);
-        element.hidden = !writable && attrs["data-readonly"] !== "disabled";
+        element.hidden = !writable && attrs["data-readonly"] !== "disabled" ||
+          attrs["data-activity-page"] !== undefined &&
+            !host.canPage?.(attrs["data-activity-page"]);
         if (tag === "form") element.inert = !writable || host.saving();
         else {
           const busy = host.busy?.() &&
@@ -677,6 +798,7 @@ function compileList(template) {
     parent.insertBefore(start, before);
     parent.insertBefore(end, before);
     const items = new Map();
+    const editorGroup = {};
     const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
       let rows = read(template.rows, scope) ?? [];
@@ -758,7 +880,11 @@ function compileList(template) {
         const context = template.key
           ? {
             ...row,
-            [rowContext]: { root: scope[rowContext]?.root ?? scope, index },
+            [rowContext]: {
+              root: scope[rowContext]?.root ?? scope,
+              index,
+              editorGroup,
+            },
           }
           : row;
         let item = items.get(key);
@@ -833,10 +959,17 @@ function compileRegion(template) {
 function compileScope({ model, item }) {
   const mount = compile(item);
   return (parent, before, initial, host) => {
-    const element = mount(parent, before, read(model, initial), host);
+    const nested = (scope) => {
+      const value = read(model, scope);
+      const viewer = (scope?.[rowContext]?.root ?? scope)?.[templateViewer];
+      return viewer && value && typeof value === "object"
+        ? { ...value, [templateViewer]: viewer }
+        : value;
+    };
+    const element = mount(parent, before, nested(initial), host);
     return {
       ...element,
-      update: (scope) => element.update(read(model, scope)),
+      update: (scope) => element.update(nested(scope)),
     };
   };
 }

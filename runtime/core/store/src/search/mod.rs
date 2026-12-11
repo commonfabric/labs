@@ -34,12 +34,16 @@ impl PartialOrd for Hit {
 }
 impl Ord for Hit {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .score
-            .total_cmp(&self.score)
-            .then(other.position.cmp(&self.position))
-            .then(self.key.cmp(&other.key))
+        compare_rank(self.score, self.position, &self.key, other)
     }
+}
+
+fn compare_rank(score: f64, position: i64, key: &str, other: &Hit) -> Ordering {
+    other
+        .score
+        .total_cmp(&score)
+        .then(other.position.cmp(&position))
+        .then_with(|| key.cmp(&other.key))
 }
 
 /// Register the pinned tokenizer and FTS5 auxiliary function on this connection.
@@ -285,17 +289,15 @@ pub fn ranks(
             if bytes.len() != query.terms.len() * 8 {
                 return Err(rusqlite::Error::InvalidQuery);
             }
-            let frequencies = bytes
-                .chunks_exact(8)
-                .map(|entry| {
-                    vec![
-                        u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize,
-                        u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize,
-                    ]
-                })
-                .collect::<Vec<_>>();
+            let mut frequencies = [[0; 2]; 32];
+            for (entry, counts) in bytes.chunks_exact(8).zip(&mut frequencies) {
+                *counts = [
+                    u32::from_le_bytes(entry[..4].try_into().unwrap()) as usize,
+                    u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize,
+                ];
+            }
             let score = search::bm25(
-                &frequencies,
+                &frequencies[..query.terms.len()],
                 &lengths,
                 &average,
                 &[1.0, 1.0],
@@ -303,17 +305,22 @@ pub fn ranks(
                 &mut Fuel::new(64),
             )
             .map_err(|_| rusqlite::Error::InvalidQuery)?;
-            let hit = Hit {
-                key: row.get(0)?,
-                position: row.get(1)?,
-                score,
-            };
+            let key = row.get_ref(0)?.as_str()?;
+            let position = row.get(1)?;
             if window.len() < limit {
-                window.push(hit);
+                window.push(Hit {
+                    key: key.to_owned(),
+                    position,
+                    score,
+                });
             } else if let Some(mut worst) = window.peek_mut()
-                && hit < *worst
+                && compare_rank(score, position, key, &worst).is_lt()
             {
-                *worst = hit;
+                *worst = Hit {
+                    key: key.to_owned(),
+                    position,
+                    score,
+                };
             }
         }
     }

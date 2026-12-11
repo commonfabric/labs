@@ -97,34 +97,51 @@ unsafe extern "C" fn frequencies(
 ) {
     // FTS5 calls its auxiliary function with the active row and extension method table.
     let api = unsafe { &*api };
-    let (Some(count), Some(instance), Some(phrase_count)) =
-        (api.xInstCount, api.xInst, api.xPhraseCount)
+    let (Some(first), Some(next), Some(phrase_count)) =
+        (api.xPhraseFirst, api.xPhraseNext, api.xPhraseCount)
     else {
         unsafe { sqlite3_result_error_code(output, SQLITE_ERROR) };
         return;
     };
-    let mut instances = 0;
-    let result = unsafe { count(row, &mut instances) };
     let phrases = unsafe { phrase_count(row) };
-    if result != SQLITE_OK || !(1..=32).contains(&phrases) {
+    if !(1..=32).contains(&phrases) {
         unsafe { sqlite3_result_error_code(output, SQLITE_ERROR) };
         return;
     }
-    let mut terms = [[0_u32; 2]; 32];
-    for index in 0..instances {
-        let (mut phrase, mut column, mut offset) = (0, 0, 0);
-        let result = unsafe { instance(row, index, &mut phrase, &mut column, &mut offset) };
-        if result != SQLITE_OK || !(0..phrases).contains(&phrase) || !(0..2).contains(&column) {
-            unsafe { sqlite3_result_error_code(output, SQLITE_ERROR) };
+    let mut counts = [[[0; 4]; 2]; 32];
+    for (phrase, encoded) in counts.iter_mut().enumerate().take(phrases as usize) {
+        // Read each phrase's position list directly. It is valid during this callback.
+        let mut iterator = Fts5PhraseIter {
+            a: ptr::null(),
+            b: ptr::null(),
+        };
+        let (mut column, mut offset) = (0, 0);
+        let result = unsafe {
+            first(
+                row,
+                phrase as c_int,
+                &mut iterator,
+                &mut column,
+                &mut offset,
+            )
+        };
+        if result != SQLITE_OK {
+            unsafe { sqlite3_result_error_code(output, result) };
             return;
         }
-        terms[phrase as usize][column as usize] += 1;
+        let mut terms = [0_u32; 2];
+        while column >= 0 {
+            let Some(count) = terms.get_mut(column as usize) else {
+                unsafe { sqlite3_result_error_code(output, SQLITE_ERROR) };
+                return;
+            };
+            *count += 1;
+            unsafe { next(row, &mut iterator, &mut column, &mut offset) };
+        }
+        *encoded = terms.map(u32::to_le_bytes);
     }
-    let counts = terms[..phrases as usize]
-        .iter()
-        .flatten()
-        .flat_map(|count| count.to_le_bytes())
-        .collect::<Vec<_>>();
+    let counts = counts[..phrases as usize].as_flattened().as_flattened();
+
     // SQLITE_TRANSIENT makes SQLite copy the result before the Rust buffer is dropped.
     unsafe {
         sqlite3_result_blob(

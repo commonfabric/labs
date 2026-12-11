@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Joins, quantified reads and arithmetic projections](development/2026-12-11-compiled-row-language-performance.md) — 2026-12-11, authored capabilities, local performance measurements and deferred work.
+
 - [Opening keyed records and recovering consumed reviews](development/2026-12-10-compiled-row-keyed-reads-and-review-journal.md) — 2026-12-10, Build 36 candidate evidence for keyed reads, native review recovery and managed-reader regression coverage.
 - [Preserving archived items, room links and nested card state](development/2026-12-10-compiled-row-archive-room-and-nesting.md) — 2026-12-10, Build 35 decision evidence and separate Build 34 managed-reader measurements.
 
