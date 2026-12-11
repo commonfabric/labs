@@ -7,6 +7,7 @@ import type { TemplateNode } from "./template.ts";
 import {
   authoring,
   childImport,
+  helperImport,
   permitted,
   prototype,
   search,
@@ -175,23 +176,36 @@ function checkPattern(
   const sourcePath = ts.sys.resolvePath(path);
   const canonical = (file: string) =>
     host.getCanonicalFileName(ts.sys.resolvePath(file));
+  const sourceDirectory = canonical(dirname(sourcePath));
+  const moduleDiagnostics: Diagnostic[] = [];
   host.resolveModuleNames = (names, containingFile) =>
     names.map((name) => {
+      const child = childImport.test(name);
+      const helper = helperImport.test(name);
       if (
-        canonical(containingFile) === canonical(sourcePath) &&
-        childImport.test(name)
+        canonical(containingFile) === canonical(sourcePath) && (child || helper)
       ) {
         const directory = dirname(containingFile);
         const file = join(directory, name);
-        if (!host.fileExists(file)) return undefined;
-        const actual = ts.sys.realpath?.(file) ?? file;
         if (
-          canonical(dirname(actual)) !==
-            canonical(ts.sys.realpath?.(directory) ?? directory)
+          !host.fileExists(file) || canonical(file) === canonical(sourcePath)
         ) {
           return undefined;
         }
-        return { resolvedFileName: file, extension: ts.Extension.Tsx };
+        const actualDirectory = ts.sys.realpath?.(directory) ?? directory;
+        const actual = ts.sys.realpath?.(file) ?? file;
+        if (
+          canonical(dirname(actual)) !== canonical(actualDirectory) ||
+          helper &&
+            canonical(actual) !==
+              canonical(join(actualDirectory, basename(file)))
+        ) {
+          return undefined;
+        }
+        return {
+          resolvedFileName: file,
+          extension: child ? ts.Extension.Tsx : ts.Extension.Ts,
+        };
       }
       const origin = canonical(containingFile);
       const language = dirname(search);
@@ -242,6 +256,21 @@ function checkPattern(
       return ts.createSourceFile(file, templateDeclaration, target);
     }
     const source = readSource(file, target, onError, fresh);
+    if (
+      source && canonical(file) !== canonical(sourcePath) &&
+      canonical(dirname(file)) === sourceDirectory &&
+      helperImport.test(`./${basename(file)}`) &&
+      (source.referencedFiles.length || source.typeReferenceDirectives.length ||
+        source.libReferenceDirectives.length || source.hasNoDefaultLib)
+    ) {
+      moduleDiagnostics.push(position(
+        source,
+        0,
+        "Unsupported",
+        "A sibling helper module cannot use reference directives",
+      ));
+      return ts.createSourceFile(file, "", target);
+    }
     if (flow && source && canonical(file) === canonical(authoring)) {
       return ts.createSourceFile(
         file,
@@ -253,6 +282,9 @@ function checkPattern(
     return source;
   };
   const program = ts.createProgram([sourcePath, templateTypes], options, host);
+  if (moduleDiagnostics.length) {
+    return { ok: false, diagnostics: moduleDiagnostics };
+  }
   const errors = ts.getPreEmitDiagnostics(program).filter(
     (item) => item.category === ts.DiagnosticCategory.Error,
   );

@@ -154,9 +154,8 @@ keyed projection. The declared Integer columns rank the current rows by clock
 descending, position descending, then row key. Handlers can record the
 host-admitted event time in the clock column. The host maintains one indexed
 rank per workload and row and seeks only the selected window. Generic activity
-overlays pause in stores with label metadata. Topics uses the same ranking read
-with retained filing, archive and discussion timestamps maintained by its
-existing discussion index.
+overlays pause in stores with label metadata. The Topics source maintains its
+admitted activity clock using this indexed ranking path.
 
 Supply a fifth argument, `clockRelation`, to use the Integer field on a
 different public writer relation keyed by the same identity. A handler can
@@ -164,7 +163,10 @@ update this clock under its own declared rules without permission to rewrite the
 ranked row. Changes to either relation update the affected rank in the same
 transaction. Rows without a companion sort behind rows with a clock and have no
 activity timestamp. Matching checked public search results include the same
-activity metadata over their admitted hits.
+activity metadata over their admitted hits. A sixth argument can name three
+Integer companion fields for the creation timestamp, visible comment count and
+discussion revision. The summary preserves a missing pre-capture creation
+timestamp and uses the effective activity clock for ordering.
 
 A template backed by a declared activity window can mark buttons with
 `data-activity-page="more"` or `data-activity-page="fewer"`. The host saves the
@@ -175,27 +177,26 @@ and viewer preferences.
 
 ### Adopting the source-authored Topics clock
 
-The operator can upgrade a stopped revision 29 Topics board to the authored
-companion clock in `row-patterns/playable/topics-activity.tsx`. Keep a private,
-consistent backup of the state database and its matching restore journal. The
-old catalog can still serve unconverted state. Use the approved activity
-artifact, compiled with the source's own lock:
+New Topics boards use the source-authored clock declared in
+`row-patterns/playable/topics.tsx`. Upgrade a stopped revision 29 Topics board
+with a private, consistent backup of the database and its matching restore
+journal:
 
 ```sh
-deno run --frozen --no-prompt --allow-read --allow-env \
-  base/pattern-compiler/src/cli.ts --artifact \
-  row-patterns/playable/topics-activity.tsx \
-  row-patterns/playable/topics-activity.lock.json Topics > /tmp/topics-activity.json
-commonfabric-row-server --upgrade-workload /absolute/path/to/space.sqlite \
-  topics /tmp/topics-activity.json
+commonfabric-row-server --upgrade-workload /absolute/path/to/space.sqlite topics
 ```
 
-The cutover commits the checked relation and indexed rank together, verifies
-correspondence to the retained rows, and preserves prior event receipts and
-captured archive bytes. New filings, edits, comments and links then maintain the
-clock in the authored handler. The old operator snapshot importer prepares a
-retained board before the upgrade. Rollback is restarting with the paired
-pre-upgrade database and journal, including the earlier event horizon.
+The upgrade validates the shipped predecessor and preserves prior event
+receipts, archive bytes and activity order. The previous catalog can still serve
+the pre-upgrade backup. Restoring the paired backup returns to the earlier event
+horizon.
+
+The snapshot importer uses the same migration. It prepares a new database with
+the release's verified public predecessor through
+`--bootstrap-retained-workload NEW_DATABASE WORKLOAD RETAINED_DIGEST`, loads the
+capture, and runs the stopped upgrade before serving the new board. The
+bootstrap command requires a new path with no sidecars, and uses the configured
+release catalog rather than accepting an alternate artifact.
 
 ### Converting historical archive storage
 

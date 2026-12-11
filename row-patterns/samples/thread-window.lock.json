@@ -1,0 +1,152 @@
+{
+  "format": 1,
+  "lineage": "sample:thread-window",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "f67c26b7478a1b6aaaca02f71b403ce3381acb1a175644cfa0c1fb0b2b553dde",
+      "name": "comments",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6ef5026c3f2b166af3758cc53ea6a9408c1d4a146c64ccf8a144278681fc6ece",
+          "name": "body",
+          "storage": "body",
+          "type": "string"
+        },
+        {
+          "id": "1c51c4f5b392217cd9a57ad6ab9363eddfdf133e95bc1d9d2824c7a3e4a61ece",
+          "name": "postedAt",
+          "storage": "postedAt",
+          "type": "integer"
+        },
+        {
+          "id": "be1ead35f211419e9dd80e5a64976b88b8c0dee163b8eafd44ecce59cd8f7a70",
+          "name": "removed",
+          "storage": "removed",
+          "type": "boolean"
+        },
+        {
+          "id": "72219522100172be7cb3a8c155e4df6082d944884222c336b843341e4aa4f55d",
+          "name": "topic",
+          "storage": "topic",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d34b151779e14ee3a92ea12cce734731da8a25668aab41b8a6f491c5245a77da",
+      "name": "drafts",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "1e624e9dbbfb7531b4f2bf154746edf5f90dfaf6f87eee60df108249dbfe562f",
+          "name": "body",
+          "storage": "body",
+          "type": "string"
+        },
+        {
+          "id": "d139a30249dc119f732081f03ceafc9f9dcbb15adac1d9fc4c7d1b370ad53d1d",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "e0c82f42594fe8204349793835d8b57fd376ea95588dcde0766bb082bb18229b",
+          "name": "postedAt",
+          "storage": "postedAt",
+          "type": "integer"
+        },
+        {
+          "id": "4d89d2f49556e3bda9ba1d42dd8097f67753b4021e2635dc55e6ac25d66209e4",
+          "name": "removed",
+          "storage": "removed",
+          "type": "boolean"
+        },
+        {
+          "id": "eb6ffe1202d4434fea703ebcfc588085dfc4064519ecda6fe5e0faa96baeeef2",
+          "name": "topic",
+          "storage": "topic",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "5ee0a2f41ba5b4fee8ef5c0633c6cbd3d6c49422ee6df9c7d330d4465f946ed5",
+      "name": "preferences",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "d8d5b4e193c8de805ec13145043b75af1380a1cf29bbfa7593777457c05b1959",
+          "name": "topic",
+          "storage": "topic",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "cb8430f4f5d7200c74245fd465f0a6fd249a5f8b387184d61c3be81a446cc6f8",
+      "path": [
+        "output",
+        "visibleComments"
+      ]
+    },
+    {
+      "id": "ca13a0b71272f1ef5bd8a6c3f6a52482c140c011bdfd8a7cce054638df0f925c",
+      "path": [
+        "output",
+        "visibleDrafts"
+      ]
+    },
+    {
+      "id": "fc68e8db7b744090d59fe9a89ad6f05a7e7a9466e5fe4f7587462374578c1af6",
+      "path": [
+        "verb",
+        "chooseTopic"
+      ]
+    },
+    {
+      "id": "738959da935726d07a3c5c2b87d603db95306d05bb0b325d52ca47ea8a41c400",
+      "path": [
+        "verb",
+        "recordComment"
+      ]
+    },
+    {
+      "id": "7d497b17b503ae81d93ac490d13de1b97315e42db0333b587cc71d6b746d29be",
+      "path": [
+        "verb",
+        "recordDraft"
+      ]
+    },
+    {
+      "id": "7c83bdc5dcac1166277b0086d3225b1d9660b81e806257a552e9fcc5ad9f80ec",
+      "path": [
+        "write",
+        "chooseTopic",
+        "preferences"
+      ]
+    },
+    {
+      "id": "50a8f9d0549ebacb79181ac4e353319c22ca33b0e0231ac34fd999c55a2cbc68",
+      "path": [
+        "write",
+        "recordComment",
+        "comments"
+      ]
+    },
+    {
+      "id": "d970a448d8fc64fcd218424b862c6fcd9105e8100fa114db5b89dc33a9708c30",
+      "path": [
+        "write",
+        "recordDraft",
+        "drafts"
+      ]
+    }
+  ]
+}

@@ -1,7 +1,11 @@
 //! Packages the default demo catalog as an external compiler artifact.
 
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -152,6 +156,22 @@ fn main() {
                 .as_bytes(),
             source_bytes
         );
+        if let Some(modules) = artifact["display"]["sourceModules"].as_object() {
+            let directory = repository.join(&source);
+            let directory = directory.parent().expect("Read workload source directory");
+            for (name, module) in modules {
+                let name = Path::new(name);
+                assert!(name.components().count() == 1 && name.file_name().is_some());
+                let path = directory.join(name);
+                println!("cargo:rerun-if-changed={}", path.display());
+                assert_eq!(
+                    fs::read(&path).expect("Reread compiled source module"),
+                    module.as_str().expect("Read bundled module").as_bytes(),
+                    "Source module changed during compilation: {}",
+                    path.display()
+                );
+            }
+        }
         for (key, filename) in [
             ("plan", format!("{workload}.json")),
             ("collections", format!("{workload}.collections.json")),

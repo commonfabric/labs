@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import tempfile
 
-from http_acceptance import Actor, call, running_server
+from http_acceptance import Actor, bootstrap_topics_v6, call, running_server
 from view_subscription import read_frame
 
 
@@ -24,7 +24,7 @@ def check(binary, browser):
 
             def check_page(actor, shown, count, more):
                 view = actor.view("topics")
-                assert view["topicPaging"] == {
+                assert view["windowPaging"] == {
                     "shown": shown, "pageSize": 50, "more": more, "fewer": shown > 50,
                 }
                 assert [row["number"] for row in view["topics"]] == list(
@@ -54,20 +54,13 @@ def check(binary, browser):
                     expanded = read_frame(response)
                     assert expanded["kind"] == "snapshot"
                     assert expanded["revision"] == revision
-                    assert expanded["view"]["topicPaging"]["shown"] == 100
+                    assert expanded["view"]["windowPaging"]["shown"] == 100
             check_page(writer, 100, 100, True)
             check_page(other, 50, 50, True)
             call(port, route, writer.cookie, {"shown": 150})
             call(port, route, writer.cookie, {"shown": 200}, status=422)
             check_page(writer, 150, 125, False)
             assert call(port, "/api/view?workload=topics", other.cookie)[0]["revision"] == revision
-
-        with sqlite3.connect(database) as connection:
-            # Re-create the predecessor's expanded preference for the cutover.
-            preference = connection.execute("SELECT actor,shown FROM row_window_page").fetchone()
-            assert preference == (writer.id, 150)
-            connection.execute("INSERT INTO row_topic_page VALUES (?,?)", preference)
-            connection.execute("DROP TABLE row_window_page")
 
         with running_server(binary, database, port):
             check_page(writer, 150, 125, False)
@@ -76,7 +69,6 @@ def check(binary, browser):
             check_page(writer, 50, 50, True)
             check_page(other, 50, 50, True)
             with sqlite3.connect(database) as connection:
-                assert connection.execute("SELECT * FROM row_topic_page").fetchall() == []
                 assert connection.execute("SELECT * FROM row_window_page").fetchall() == []
 
             if browser:
@@ -84,6 +76,21 @@ def check(binary, browser):
                     "node", "runtime/row-client/test/topics-paging.cjs",
                     f"http://127.0.0.1:{port}/",
                 ], cwd=root, check=True)
+
+        retained = Path(directory) / "retained.sqlite"
+        bootstrap_topics_v6(binary, retained)
+        with running_server(binary, retained) as retained_port:
+            reader = Actor(retained_port)
+        with sqlite3.connect(retained) as connection:
+            connection.execute("INSERT INTO row_topic_page VALUES (?,150)", (reader.id,))
+            connection.execute("DROP TABLE row_window_page")
+        with running_server(binary, retained, retained_port):
+            assert reader.view("topics")["topicPaging"]["shown"] == 150
+        subprocess.run(
+            [binary, "--upgrade-workload", retained, "topics"], check=True, stdout=subprocess.DEVNULL,
+        )
+        with running_server(binary, retained, retained_port):
+            assert reader.view("topics")["windowPaging"]["shown"] == 150
 
     print("Topics kept a per-actor limit across restart, paged 50/100/125, and reset independently")
 

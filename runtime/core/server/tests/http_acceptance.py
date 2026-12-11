@@ -71,6 +71,15 @@ def call(port, route, cookie=None, body=None, *, status=200, headers=None):
         connection.close()
 
 
+def bootstrap_topics_v6(binary, database):
+    """Seed the retained fixture format without starting an HTTP listener."""
+    digest = "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
+    output = json.loads(subprocess.check_output(
+        [binary, "--bootstrap-retained-workload", database, "topics", digest], text=True,
+    ))
+    assert output == {"workload": "topics", "digest": digest}
+
+
 class Actor:
     def __init__(self, port):
         self.port = port

@@ -28,7 +28,7 @@ async function run(origin) {
               const frame = JSON.parse(data);
               globalThis.topicPagingFrames.push({
                 kind: frame.kind,
-                paging: frame.view?.topicPaging,
+                paging: frame.view?.windowPaging ?? frame.view?.topicPaging,
               });
             });
           }

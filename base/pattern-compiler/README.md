@@ -84,6 +84,17 @@ loads at most one matching source row. The ordinary evaluator uses the same
 order when it needs to examine the available rows. The compiler accepts scalar
 fields and an explicit scalar fallback for a missing row.
 
+[Thread window](../../row-patterns/samples/thread-window.ts) filters visible
+rows, sorts by their recorded time, projects keyed cards, and takes the first
+three. Stable ties follow the keyed relation's canonical order. For
+`toSorted(...).map(...).slice(0, limit)`, the projection may select or rename
+row fields, preserve identity with `rowKey(row)`, or add a literal. The compiler
+can then take the prefix before evaluating the projection. The installed host
+can combine up to two scalar equalities with a bounded integer order, using the
+caller's authorized point input and literal conditions such as `!row.removed`.
+Public and issuer-only results use the same lowering. Unsupported prepared
+shapes keep ordinary verified evaluation.
+
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
 the exported fields, and a fixed window limit. An `inputQuery` declaration
@@ -246,6 +257,45 @@ start or explicit `undefined` starts at zero. A missing optional needle is
 distinct from a null member. Event admission bounds the dense array before any
 row write. The [dispatch fixture](test/fixtures/dispatch-membership.ts) compares
 the current visible row state to such a list.
+
+Handlers can use `.some(element => condition)` and
+`.every(element => condition)` on required scalar or record event arrays.
+Conditions support Boolean operations, scalar comparisons and integer
+arithmetic. They can read element fields, destructure a record, and capture
+immutable scalar locals or enclosing callback elements. Evaluate elements in
+input order, stopping at the first true result for `some` or the first false
+result for `every`. An empty array gives false for `some` and true for `every`.
+Use at most four nested predicates. Invocations and inspected string bytes use
+the shared handler fuel budget. Read any table values into scalar locals before
+invoking the callback; callback bodies are expressions.
+
+## Sibling helper modules
+
+Import scalar helpers with a named import such as
+`import { eligible } from "./dispatch-policy.ts"`. The pattern entry point and
+helper must be in the same directory. Use a plain `.ts` filename with an ASCII
+letter, digit, hyphen, or underscore stem. Named function declarations and
+`const` arrow functions accept and return checked scalar types. They can call
+other scalar helpers declared in that file. The compiler follows renamed imports
+by TypeScript symbol, checks helper bodies at calls, and bundles the helper
+source in the artifact and its optional debug digest.
+
+To move an existing helper out of a pattern, keep its parameters and callers,
+add a named export in the sibling, and update imports. Run the existing artifact
+command with the root pattern and its field lock. A source-only move that
+preserves the emitted plan keeps relation, field, and write-site identities.
+Check the resulting digest before installation. Start with leaf helpers using
+supported scalar operators. Helper modules contain function and type
+declarations. Their own imports, re-exports, top-level execution, recursion, and
+directory traversal are unsupported. At call sites pass scalar literals, event
+arguments, or current row fields. The compiler bounds inlined sibling calls by
+count and depth. General package imports remain outside this authoring path.
+
+The [parcel dispatch fixture](test/fixtures/dispatch-with-policy.ts) tests two
+helper exports from one sibling module. Workbench's
+[session-key helper](../../patterns/product/workbench/session-key.ts) resolves
+as a sibling but requires lowering for `encodeURIComponent` inside its template
+expression.
 
 ## Handler iteration
 

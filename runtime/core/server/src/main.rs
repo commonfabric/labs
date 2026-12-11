@@ -1249,6 +1249,51 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if env::args().nth(1).as_deref() == Some("--bootstrap-retained-workload") {
+        const USAGE: &str = "Usage: commonfabric-row-server --bootstrap-retained-workload NEW_DATABASE WORKLOAD RETAINED_DIGEST";
+        args.next();
+        let database = PathBuf::from(args.next().ok_or(USAGE)?);
+        let workload = args.next().ok_or(USAGE)?;
+        let digest = args.next().ok_or(USAGE)?;
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        let workloads = load_workloads(&inputs)?;
+        let program = workloads
+            .get(&workload)
+            .ok_or("Unknown workload")?
+            .retained_bootstrap(&digest)
+            .map_err(|error| error.message)?;
+        for suffix in [
+            ".restore.sqlite",
+            ".writer.lock",
+            "-wal",
+            "-shm",
+            "-journal",
+        ] {
+            let mut sidecar = database.as_os_str().to_owned();
+            sidecar.push(suffix);
+            if std::fs::symlink_metadata(sidecar).is_ok() {
+                return Err("Bootstrap requires a new database and no existing sidecars".into());
+            }
+        }
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&database)?;
+        let mut store = Store::open(&database, BTreeMap::from([(workload.clone(), program)]))
+            .map_err(|error| error.message)?;
+        let reader = session_role::Session {
+            id: "retained-bootstrap".into(),
+            role: session_role::Role::Reader,
+        };
+        store
+            .read_as(&workload, &reader, None)
+            .map_err(|error| error.message)?;
+        println!("{}", json!({"workload":workload,"digest":digest}));
+        return Ok(());
+    }
+
     if env::args().nth(1).as_deref() == Some("--upgrade-workload") {
         args.next();
         let database = PathBuf::from(args.next().ok_or("Pass an existing database file")?);

@@ -39,6 +39,21 @@ def check(binary):
                     "key": "p1", "filter": {"states": ["ready", "queued"], "from": offset},
                 }, status=422)
             assert rows() == {"p1": ("ready", False)}
+            def dispatch(routes, embargoes, status=200):
+                return writer.event(name, "dispatch", {
+                    "key": "p1", "routes": routes, "embargoes": embargoes,
+                }, status=status)
+
+            ready = {"state": "ready", "cleared": True}
+            match = {"open": True, "state": "ready", "loads": [ready]}
+            mismatch = {**match, "loads": [{**ready, "state": "queued"}]}
+            malformed = {**match, "loads": [{**ready, "cleared": "yes"}]}
+            for routes, embargoes in (([], []), ([match], ["ready"]), ([mismatch], []),
+                                      ([malformed], []), ([match] * 129, [])):
+                dispatch(routes, embargoes, 422)
+            assert rows() == {"p1": ("ready", False)}
+            dispatch([mismatch] * 127 + [match], [])
+            assert rows() == {"p1": ("ready", True)}
             writer.event(name, "queue", {
                 "key": "p1", "filter": {"states": ["queued"] * 127 + ["ready"], "from": -1},
             })

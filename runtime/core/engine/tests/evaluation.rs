@@ -1119,3 +1119,92 @@ fn array_membership_distinguishes_missing_null_and_signed_zero() {
         json!({"type":"record","fields":{}});
     assert!(CompiledPlan::compile(record_items).is_err());
 }
+
+#[test]
+fn local_array_predicates_short_circuit_and_share_callback_fuel() {
+    let scalar = json!({"$":"input","callback":0,"path":[]});
+    let source = json!({"$":"input","arg":"values","path":[]});
+    let predicate = |method, value| json!({"$":method,"source":source,"predicate":value});
+    let mut plan = json!({
+        "tables":{"result":{"fields":{"matched":"boolean"},"write":"writer"}},
+        "view":{},
+        "events":{"run":[{"op":"put","table":"result","key":"result","fields":{"matched":true}}]},
+        "eventInputs":{"run":{"values":{"required":true,"shape":{
+            "type":"array","items":{"type":"integer"}
+        }}}}
+    });
+    let attempt = |plan, values| {
+        let mut event = request("event", plan, json!({}), "ada", "writer");
+        event["event"] = json!("run");
+        event["id"] = json!("array");
+        event["args"] = json!({"values":values});
+        evaluate(event)
+    };
+
+    for (method, stop) in [("arraySome", true), ("arrayEvery", false)] {
+        // The failing calculation is unreachable if the first element determines the result.
+        let result = predicate(
+            method,
+            json!({
+                "$":"if",
+                "test":{"$":"eq","left":scalar,"right":1},
+                "then":stop,
+                "else":{"$":"eq","left":{"$":"rem","left":1,"right":0},"right":0}
+            }),
+        );
+        plan["events"]["run"][0]["fields"]["matched"] = result;
+        assert_eq!(
+            attempt(plan.clone(), json!([1, 2]))["patches"][0]["row"]["matched"],
+            stop
+        );
+        assert_eq!(
+            attempt(plan.clone(), json!([2, 1]))["error"]["code"],
+            "invalid_value"
+        );
+        assert_eq!(
+            attempt(plan.clone(), json!([]))["patches"][0]["row"]["matched"],
+            !stop
+        );
+    }
+    let nested = predicate(
+        "arrayEvery",
+        predicate("arrayEvery", predicate("arrayEvery", json!(true))),
+    );
+    plan["events"]["run"][0]["fields"]["matched"] = nested;
+    let exhausted = attempt(plan.clone(), json!(vec![0; 128]));
+    assert_eq!(exhausted["error"]["code"], "fuel_exhausted");
+    assert!(exhausted.get("patches").is_none());
+    assert_eq!(
+        attempt(plan.clone(), json!([0, 1]))["patches"][0]["row"]["matched"],
+        true
+    );
+
+    // Repeated string comparisons spend fuel even when the event itself is small.
+    let long = "x".repeat(2048);
+    plan["events"]["run"][0]["fields"]["matched"] =
+        predicate("arrayEvery", json!({"$":"eq","left":long,"right":long}));
+    assert_eq!(
+        attempt(plan.clone(), json!(vec![0; 128]))["error"]["code"],
+        "fuel_exhausted"
+    );
+
+    for bad in [
+        predicate("arrayEvery", json!({"$":"input","callback":1,"path":[]})),
+        predicate(
+            "arrayEvery",
+            json!({"$":"input","callback":0,"arg":"values","path":[]}),
+        ),
+        predicate(
+            "arrayEvery",
+            json!({"$":"get","table":"result","key":"result","field":"matched"}),
+        ),
+        json!({"$":"arraySome","source":[],"predicate":true}),
+        scalar,
+    ] {
+        plan["events"]["run"][0]["fields"]["matched"] = bad;
+        assert_eq!(
+            attempt(plan.clone(), json!([1]))["error"]["code"],
+            "invalid_plan"
+        );
+    }
+}

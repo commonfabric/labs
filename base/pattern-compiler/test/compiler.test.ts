@@ -105,6 +105,139 @@ describe("analyzePatternFlows", () => {
 });
 
 describe("compilePattern", () => {
+  it("checks sibling scalar imports, preserves their exact text, and refuses path or type escapes", async () => {
+    const author = new URL(
+      "./fixtures/dispatch-with-policy.ts",
+      import.meta.url,
+    );
+    const helper = new URL("./fixtures/dispatch-policy.ts", import.meta.url);
+    const helperText = await Deno.readTextFile(helper);
+    const sourceText = await Deno.readTextFile(author);
+    const result = compilePattern(fromFileUrl(author), undefined, false, true);
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.sourceModules, { "dispatch-policy.ts": helperText });
+    assertEquals(
+      result.debugSites?.map(({ event, module }) => [event, module]),
+      [["dispatch", ""]],
+    );
+
+    const directory = await Deno.makeTempDir();
+    const sourcePath = `${directory}/pattern.ts`;
+    const helperPath = `${directory}/dispatch-policy.ts`;
+    try {
+      const helperImport = sourceText.indexOf("import {\n  mayDispatch");
+      assert(helperImport >= 0);
+      const afterImport = sourceText.indexOf(";", helperImport) + 1;
+      const inlineSource = sourceText.slice(0, helperImport) +
+        helperText.replaceAll("export ", "").replace(
+          "mayDispatch",
+          "eligible",
+        ) +
+        sourceText.slice(afterImport);
+      await Deno.writeTextFile(sourcePath, inlineSource);
+      const inline = compilePattern(sourcePath);
+      assert(inline.ok, JSON.stringify(inline));
+      assertEquals(inline.plan, result.plan);
+
+      await Deno.writeTextFile(sourcePath, sourceText);
+      await Deno.symlink(fromFileUrl(helper), helperPath);
+      let refused = compilePattern(sourcePath);
+      assert(!refused.ok);
+      assert(refused.diagnostics.some(({ code }) => code === "TS2307"));
+
+      await Deno.remove(helperPath);
+      await Deno.writeTextFile(
+        helperPath,
+        '/// <reference path="../outside.ts" />\n' + helperText,
+      );
+      refused = compilePattern(sourcePath);
+      assert(!refused.ok);
+      assertEquals(
+        refused.diagnostics[0].message,
+        "A sibling helper module cannot use reference directives",
+      );
+
+      await Deno.writeTextFile(
+        helperPath,
+        helperText.replace(
+          "export const remainingAfterDispatch",
+          "export let remainingAfterDispatch",
+        ),
+      );
+      refused = compilePattern(sourcePath);
+      assert(!refused.ok);
+      assertEquals(refused.diagnostics[0].file, helperPath);
+
+      const expanding = Array.from({ length: 11 }, (_, index) => {
+        const body = index === 0
+          ? "units >= 2"
+          : `check${index - 1}(units) && check${index - 1}(units)`;
+        return `function check${index}(units: number): boolean { return ${body}; }`;
+      }).join("\n");
+      await Deno.writeTextFile(
+        helperPath,
+        helperText.replace(
+          "return hasCapacity(units, 2);",
+          "return check10(units);",
+        ) + expanding,
+      );
+      refused = compilePattern(sourcePath);
+      assert(!refused.ok);
+      assertEquals(
+        refused.diagnostics[0].message,
+        "Sibling helper expansion exceeds its call or depth bound",
+      );
+
+      await Deno.writeTextFile(helperPath, helperText);
+      await Deno.writeTextFile(
+        sourcePath,
+        sourceText.replace(
+          "eligible(enabled, units)",
+          'eligible(enabled, "wrong")',
+        ),
+      );
+      refused = compilePattern(sourcePath);
+      assert(!refused.ok);
+      assert(refused.diagnostics.some(({ code }) => code === "TS2345"));
+    } finally {
+      await Deno.remove(directory, { recursive: true });
+    }
+  });
+
+  it("takes a sorted prefix after projecting stable row identity", async () => {
+    const fixture = new URL(
+      "../../../row-patterns/samples/thread-window.ts",
+      import.meta.url,
+    );
+    const window = compilePattern(fromFileUrl(fixture));
+    assert(window.ok, JSON.stringify(window));
+    await withSource(
+      (source) =>
+        source.replace(/\n\s+\.slice\(0, 3\);/, ";")
+          .replace(".map((row)", ".slice(0, 3).map((row)"),
+      (path) => {
+        const priorSyntax = compilePattern(path);
+        assert(priorSyntax.ok, JSON.stringify(priorSyntax));
+        assertEquals(window.plan, priorSyntax.plan);
+      },
+      fixture,
+    );
+    await withSource(
+      (source) =>
+        source.replace("sentAt: row.postedAt,", "sentAt: row.postedAt + 1,"),
+      (path) => {
+        const unsafe = compilePattern(path);
+        assert(!unsafe.ok);
+        assert(
+          unsafe.diagnostics.some(({ message }) =>
+            message === "Select a row field or literal before taking a prefix"
+          ),
+        );
+      },
+      fixture,
+    );
+  });
+
   it("emits both forms of a public item archive declaration", async () => {
     const detail = ["edition", "notes"];
     for (const withSummary of [false, true]) {

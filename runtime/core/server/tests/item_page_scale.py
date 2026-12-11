@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 import json
 import math
 import sqlite3
-from http_acceptance import Actor
+from http_acceptance import Actor, bootstrap_topics_v6
 from installed_pattern import host
 from public_search import artifact, install, NAMES
 
@@ -45,6 +45,7 @@ def identities(reply, workload):
 def exercise(binary, path, count, compiled):
     database = path / "scale.sqlite"
     operator = path / "op"
+    bootstrap_topics_v6(binary, database)
     with host(binary, database, operator, 0) as (_, port):
         install(operator, compiled)
         writer, viewer = Actor(port), Actor(port)
@@ -97,6 +98,7 @@ def exercise(binary, path, count, compiled):
             "UPDATE row_topic_activity SET comment_count=?,local_activity_at=? WHERE row_key='[1]'",
             (len(living), living[-1][1]),
         )
+        db.execute("UPDATE row_public_edited_bindings SET revision=-1 WHERE workload='topics'")
         db.execute(
             "INSERT INTO row_item_archive VALUES ('topics','[1]',?,?)",
             (

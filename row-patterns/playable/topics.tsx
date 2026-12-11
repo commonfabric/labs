@@ -51,6 +51,13 @@ interface Topic extends Statement {
   body: string;
 }
 
+interface ActivityClock {
+  createdAt: Integer;
+  lastActivityAt: Integer;
+  commentCount: Integer;
+  commentRevision: Integer;
+}
+
 interface Reference extends Statement {
   sourceId: string;
   targetId: string;
@@ -109,6 +116,7 @@ interface RetractLink {
 interface Board {
   numbers: PerSpace<LocalRelation<NumberSlot, "writer">>;
   topics: PerSpace<LocalRelation<Topic, "issuer">>;
+  activityClocks: PerSpace<LocalRelation<ActivityClock, "writer">>;
   references: PerSpace<LocalRelation<Reference, "issuer">>;
   topicLinks: PerSpace<LocalRelation<WebLink, "issuer">>;
   comments: PerSpace<LocalRelation<Comment, "issuer">>;
@@ -145,8 +153,11 @@ interface Verbs {
 type Output = Visible & Verbs & { [UI]: unknown };
 export const initial = seedRows({ numbers: { last: { number: 0 } } });
 
-const fileTopic = handler<FileTopic, Pick<Board, "numbers" | "topics">>(
-  (event, { numbers, topics }) => {
+const fileTopic = handler<
+  FileTopic,
+  Pick<Board, "numbers" | "topics" | "activityClocks">
+>(
+  (event, { numbers, topics, activityClocks }, { time }) => {
     const title = event.title.trim();
     require(title !== "");
     const number = numbers.field("last", "number")! + 1;
@@ -156,36 +167,60 @@ const fileTopic = handler<FileTopic, Pick<Board, "numbers" | "topics">>(
       body: event.body,
     });
     numbers.putKey("last", { number: number });
+    activityClocks.putKey(compositeKey(number), {
+      createdAt: time,
+      lastActivityAt: time,
+      commentCount: 0,
+      commentRevision: 0,
+    });
   },
 );
 
 const renameTopic = handler<
   { topicId: string; title: string },
-  Pick<Board, "topics">
+  Pick<Board, "topics" | "activityClocks">
 >(
-  (event, { topics }, { issuer }) => {
+  (event, { topics, activityClocks }, { issuer, time }) => {
     require(topics.field(event.topicId, "issuer") === issuer);
     const title = event.title.trim();
     require(title !== "");
+    const changed = topics.field(event.topicId, "title") !== title;
     topics.putKey(event.topicId, {
       title: title,
       body: topics.field(event.topicId, "body")!,
       number: topics.field(event.topicId, "number")!,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")!,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")! +
+        1,
+    }, changed);
   },
 );
 
 const editTopicBody = handler<
   { topicId: string; body: string },
-  Pick<Board, "topics">
+  Pick<Board, "topics" | "activityClocks">
 >(
-  (event, { topics }, { issuer }) => {
+  (event, { topics, activityClocks }, { issuer, time }) => {
     require(topics.field(event.topicId, "issuer") === issuer);
+    const changed = topics.field(event.topicId, "body") !== event.body;
     topics.putKey(event.topicId, {
       title: topics.field(event.topicId, "title")!,
       body: event.body,
       number: topics.field(event.topicId, "number")!,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")!,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")! +
+        1,
+    }, changed);
   },
 );
 
@@ -202,8 +237,11 @@ const linkTopic = handler<AddReference, Pick<Board, "topics" | "references">>(
   },
 );
 
-const addComment = handler<AddComment, Pick<Board, "topics" | "comments">>(
-  (event, { topics, comments }, { issuer, time }) => {
+const addComment = handler<
+  AddComment,
+  Pick<Board, "topics" | "comments" | "activityClocks">
+>(
+  (event, { topics, comments, activityClocks }, { issuer, time }) => {
     const body = event.body.trim();
     require(body !== "");
     require(topics.hasKey(event.topicId));
@@ -212,13 +250,24 @@ const addComment = handler<AddComment, Pick<Board, "topics" | "comments">>(
       body: body,
       postedAt: time,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")! + 1,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")! +
+        1,
+    });
   },
 );
 
-type CommentState = Pick<Board, "comments" | "commentChanges">;
+type CommentState = Pick<
+  Board,
+  "comments" | "commentChanges" | "activityClocks"
+>;
 
 const editComment = handler<EditComment, CommentState>(
-  (event, { comments, commentChanges }, { issuer, time }) => {
+  (event, { comments, commentChanges, activityClocks }, { issuer, time }) => {
     const body = event.body.trim();
     require(body !== "");
     require(comments.field(event.commentId, "topicId") === event.topicId);
@@ -233,11 +282,19 @@ const editComment = handler<EditComment, CommentState>(
       editedAt: time,
       retracted: false,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")!,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")! +
+        1,
+    });
   },
 );
 
 const retractComment = handler<CommentAddress, CommentState>(
-  (event, { comments, commentChanges }, { issuer, time }) => {
+  (event, { comments, commentChanges, activityClocks }, { issuer, time }) => {
     require(comments.field(event.commentId, "topicId") === event.topicId);
     require(comments.field(event.commentId, "issuer") === issuer);
     const key = compositeKey(issuer, event.commentId);
@@ -256,11 +313,22 @@ const retractComment = handler<CommentAddress, CommentState>(
       editedAt: editedAt,
       retracted: true,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")! - 1,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")! +
+        1,
+    });
   },
 );
 
-const addLink = handler<AddLink, Pick<Board, "topics" | "topicLinks">>(
-  (event, { topics, topicLinks }, { issuer, time }) => {
+const addLink = handler<
+  AddLink,
+  Pick<Board, "topics" | "topicLinks" | "activityClocks">
+>(
+  (event, { topics, topicLinks, activityClocks }, { issuer, time }) => {
     require(topics.hasKey(event.topicId));
     const url = event.url.trim();
     require(url !== "");
@@ -273,11 +341,21 @@ const addLink = handler<AddLink, Pick<Board, "topics" | "topicLinks">>(
       addedAt: time,
       removedAt: 0,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")!,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")!,
+    });
   },
 );
 
-const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
-  (event, { topicLinks }, { issuer, time }) => {
+const retractLink = handler<
+  RetractLink,
+  Pick<Board, "topicLinks" | "activityClocks">
+>(
+  (event, { topicLinks, activityClocks }, { issuer, time }) => {
     require(topicLinks.field(event.linkId, "topicId") === event.topicId);
     require(topicLinks.field(event.linkId, "issuer") === issuer);
     require(topicLinks.field(event.linkId, "removedAt") === 0);
@@ -289,6 +367,13 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
       addedAt: topicLinks.field(event.linkId, "addedAt")!,
       removedAt: time,
     });
+    const last = activityClocks.field(event.topicId, "lastActivityAt")!;
+    activityClocks.putKey(event.topicId, {
+      createdAt: activityClocks.field(event.topicId, "createdAt")!,
+      lastActivityAt: last > time ? last : time,
+      commentCount: activityClocks.field(event.topicId, "commentCount")!,
+      commentRevision: activityClocks.field(event.topicId, "commentRevision")!,
+    });
   },
 );
 
@@ -296,6 +381,9 @@ export const boardActivity = publicActivityWindow(
   "topics",
   "number",
   "activity",
+  "lastActivityAt",
+  "activityClocks",
+  ["createdAt", "commentCount", "commentRevision"],
 );
 export const selectedScreen = publicItemRoute("number");
 export const capturedHistory = publicItemArchive(
@@ -374,7 +462,15 @@ export const offWindowTopics = publicReferenceLookup(
 );
 
 export default pattern<Board, Output>((
-  { numbers, topics, references, comments, commentChanges, topicLinks },
+  {
+    numbers,
+    topics,
+    references,
+    comments,
+    commentChanges,
+    topicLinks,
+    activityClocks,
+  },
 ) => ({
   topics: topics.toSorted((a, b) =>
     (b.number - a.number) || compareRowKeys(a, b)
@@ -390,15 +486,15 @@ export default pattern<Board, Output>((
     compareText(a.targetId, b.targetId) ||
     compareRowKeys(a, b)
   ).map((row) => ({ sourceId: row.sourceId, targetId: row.targetId })),
-  file: fileTopic({ numbers, topics }),
-  renameTopic: renameTopic({ topics }),
-  editTopicBody: editTopicBody({ topics }),
-  addComment: addComment({ topics, comments }),
-  editComment: editComment({ comments, commentChanges }),
-  retractComment: retractComment({ comments, commentChanges }),
+  file: fileTopic({ numbers, topics, activityClocks }),
+  renameTopic: renameTopic({ topics, activityClocks }),
+  editTopicBody: editTopicBody({ topics, activityClocks }),
+  addComment: addComment({ topics, comments, activityClocks }),
+  editComment: editComment({ comments, commentChanges, activityClocks }),
+  retractComment: retractComment({ comments, commentChanges, activityClocks }),
   addReference: linkTopic({ topics, references }),
-  addLink: addLink({ topics, topicLinks }),
-  retractLink: retractLink({ topicLinks }),
+  addLink: addLink({ topics, topicLinks, activityClocks }),
+  retractLink: retractLink({ topicLinks, activityClocks }),
   [UI]: template(
     (_view: Visible, verbs: Verbs) => (
       <div className="topics topics-editorial">

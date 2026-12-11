@@ -2,7 +2,7 @@
 
 import { compilePattern } from "@commonfabric/pattern-compiler";
 import { parseFieldLock } from "@commonfabric/pattern-compiler/field-lock";
-import { join } from "@std/path";
+import { dirname, join } from "@std/path";
 import { REPO_ROOT, ROW_PATTERNS_DIR } from "./pattern-files.ts";
 
 const root = join(REPO_ROOT, ROW_PATTERNS_DIR);
@@ -21,12 +21,26 @@ const files = ["playable", "samples"].flatMap((name) => {
 });
 
 let failures = 0;
+const missingLocks: string[] = [];
+const modules = new Set<string>();
 for (const file of files) {
-  const lock = parseFieldLock(
-    JSON.parse(Deno.readTextFileSync(file.replace(/\.tsx?$/, ".lock.json"))),
-  );
+  const lockPath = file.replace(/\.tsx?$/, ".lock.json");
+  let lockText: string;
+  try {
+    lockText = Deno.readTextFileSync(lockPath);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    missingLocks.push(file);
+    continue;
+  }
+  const lock = parseFieldLock(JSON.parse(lockText));
   const result = compilePattern(file, lock);
-  if (result.ok) continue;
+  if (result.ok) {
+    for (const name of Object.keys(result.sourceModules ?? {})) {
+      modules.add(join(dirname(file), name));
+    }
+    continue;
+  }
   failures++;
   for (const diagnostic of result.diagnostics) {
     console.error(
@@ -34,7 +48,15 @@ for (const file of files) {
     );
   }
 }
-console.log(
-  `Compiled ${files.length - failures}/${files.length} sources in ${root}`,
-);
+let bundled = 0;
+for (const file of missingLocks) {
+  if (modules.has(file)) {
+    bundled++;
+    continue;
+  }
+  failures++;
+  console.error(`Missing field lock for ${file}`);
+}
+const entries = files.length - bundled;
+console.log(`Compiled ${entries - failures}/${entries} sources in ${root}`);
 if (failures) Deno.exit(1);

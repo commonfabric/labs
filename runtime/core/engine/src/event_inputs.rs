@@ -226,21 +226,38 @@ pub(super) struct Variant<'a> {
     pub outer: Option<&'a Variant<'a>>,
 }
 
+/// An immutable lexical callback binding, independent of handler iteration.
+pub(super) struct Callback<'a, T> {
+    pub slot: u8,
+    pub value: &'a T,
+    pub outer: Option<&'a Self>,
+}
+
+impl<'a, T> Callback<'a, T> {
+    fn get(mut scope: Option<&'a Self>, slot: u8) -> Option<&'a T> {
+        while let Some(frame) = scope {
+            if frame.slot == slot {
+                return Some(frame.value);
+            }
+            scope = frame.outer;
+        }
+        None
+    }
+}
+
+pub(super) const MAX_CALLBACK_DEPTH: u8 = 4;
+
 pub(super) struct Access {
     argument: Option<String>,
+    callback: Option<u8>,
     path: Vec<String>,
 }
 
 impl Access {
-    pub(super) fn compile(
-        object: &Row,
-        fields: Option<&EventFields>,
-        item: Option<&Shape>,
-        variant: Option<&Variant<'_>>,
-    ) -> Result<Self> {
-        verify_keys(object, &["$", "arg", "path"])?;
+    pub(super) fn compile(object: &Row, inputs: crate::expression::InputScope<'_>) -> Result<Self> {
+        verify_keys(object, &["$", "arg", "callback", "path"])?;
         let access = Self::path(object)?;
-        if access.shape(fields, item, variant).is_none() {
+        if access.shape(inputs).is_none() {
             return Err(invalid("Unknown event field path or iteration item"));
         }
         Ok(access)
@@ -250,6 +267,16 @@ impl Access {
         let argument = object
             .get("arg")
             .map(|_| string(object, "arg").map(str::to_owned))
+            .transpose()?;
+        let callback = object
+            .get("callback")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .filter(|&slot| slot < u64::from(MAX_CALLBACK_DEPTH) && argument.is_none())
+                    .map(|slot| slot as u8)
+                    .ok_or_else(|| invalid("Invalid array callback binding"))
+            })
             .transpose()?;
         let path = array(object, "path")?;
         if path.len() > MAX_DEPTH {
@@ -264,20 +291,24 @@ impl Access {
                     .ok_or_else(|| invalid("Invalid event field path"))
             })
             .collect::<Result<_>>()?;
-        Ok(Self { argument, path })
+        Ok(Self {
+            argument,
+            callback,
+            path,
+        })
     }
 
     pub(super) fn shape<'a>(
         &self,
-        fields: Option<&'a EventFields>,
-        item: Option<&'a Shape>,
-        variant: Option<&Variant<'_>>,
+        inputs: crate::expression::InputScope<'a>,
     ) -> Option<(&'a Shape, bool)> {
         let (mut shape, mut required) = if let Some(argument) = &self.argument {
-            let field = fields?.get(argument)?;
+            let field = inputs.fields?.get(argument)?;
             (&field.shape, field.required)
+        } else if let Some(slot) = self.callback {
+            (Callback::get(inputs.callback, slot)?, true)
         } else {
-            (item?, true)
+            (inputs.item?, true)
         };
         for (index, part) in self.path.iter().enumerate() {
             let fields = match shape {
@@ -287,11 +318,12 @@ impl Access {
                     continue;
                 }
                 Shape::Tagged(tag, variants) => {
-                    let mut facts = variant;
+                    let mut facts = inputs.variant;
                     let label = loop {
                         let fact = facts?;
                         let selector = fact.selector;
                         if selector.argument == self.argument
+                            && selector.callback == self.callback
                             && selector.path.len() == index + 1
                             && selector.path[index] == *tag
                             && selector.path[..index] == self.path[..index]
@@ -312,12 +344,19 @@ impl Access {
     }
 
     pub(super) fn reads_item(&self) -> bool {
-        self.argument.is_none()
+        self.argument.is_none() && self.callback.is_none()
     }
 
-    pub(super) fn read<'a>(&self, args: &'a Row, item: Option<&'a Value>) -> Option<&'a Value> {
+    pub(super) fn read<'a>(
+        &self,
+        args: &'a Row,
+        item: Option<&'a Value>,
+        callback: Option<&'a Callback<'a, Value>>,
+    ) -> Option<&'a Value> {
         let mut value = if let Some(argument) = &self.argument {
             args.get(argument)?
+        } else if let Some(slot) = self.callback {
+            Callback::get(callback, slot)?
         } else {
             item?
         };

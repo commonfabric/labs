@@ -488,8 +488,8 @@ export default pattern<Poll, Output>((
     ),
     visitCount: visits.length,
     recentVisits: visits.toSorted((a, b) =>
-      (b.day - a.day) || (b.ordinal - a.ordinal) || compareRowKeys(a, b)
-    ).slice(0, 8).map((visit) => ({
+      (b.day - a.day) || (b.ordinal - a.ordinal)
+    ).map((visit) => ({
       $key: rowKey(visit),
       title: visit.title,
       day: visit.day,
@@ -497,7 +497,7 @@ export default pattern<Poll, Output>((
       green: visit.green,
       yellow: visit.yellow,
       red: visit.red,
-    })),
+    })).slice(0, 8),
     logVisit: logVisit({ hosts, options, periodRound, periodVotes, visits }),
     logVisitOn: logVisitOn({
       hosts,

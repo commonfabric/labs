@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/topics",
-  "revision": 29,
+  "revision": 30,
   "relations": [
     {
       "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
@@ -206,6 +206,38 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "id": "22fdd4a07b742ae5dd09f5b8a9d6e01dec3c621e8e68e4975e9ef119334595a0",
+      "name": "activityClocks",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "5bee38d473806001d131ea3a15ff2234c1d2201061f6781665dca8d51046177d",
+          "name": "commentCount",
+          "storage": "commentCount",
+          "type": "integer"
+        },
+        {
+          "id": "624cd1a9caeb633313b5a9138f1aa76bd4307dc527c22bf764a3aebc8bbb7ca6",
+          "name": "commentRevision",
+          "storage": "commentRevision",
+          "type": "integer"
+        },
+        {
+          "id": "822e9204917b2ec3e01f120035ce29977c5c46e329d1fbc89f187ab45a53790c",
+          "name": "createdAt",
+          "storage": "createdAt",
+          "type": "integer"
+        },
+        {
+          "id": "4babb29dfab18472cf632d5e5c91295f7c775fb3e6732dd8217acedaa105b4fc",
+          "name": "lastActivityAt",
+          "storage": "lastActivityAt",
+          "type": "integer"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -364,6 +396,70 @@
         "write",
         "retractLink",
         "topicLinks"
+      ]
+    },
+    {
+      "id": "53dc661d757c52e0c5362544104052bc75dc0341c91186697f9a104092eedf9f",
+      "path": [
+        "write",
+        "addComment",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "96a93c6523eb3e06a2afea320b352d3d85150b2236e0edba0485a79bfc1b0b18",
+      "path": [
+        "write",
+        "addLink",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "73d3a71ffd889202979197d8216258f2b9f1ac1d6934c19821e4e4819682ce78",
+      "path": [
+        "write",
+        "editComment",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "015409cf884b8aa07f518b519592538ef6ab1e02795a79c508d32639691339de",
+      "path": [
+        "write",
+        "editTopicBody",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "5c25ee030f2533f4094b4d4296f781a4fffb30e268446d692b267aa7ec74d1c1",
+      "path": [
+        "write",
+        "file",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "e68e01a41799c69022e2d76057fb591daa89f3f924114f3e5dabe67b9749ffee",
+      "path": [
+        "write",
+        "renameTopic",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "b016c812ded4672308a454157241438de71d576e668a7be40ffe1244c599a346",
+      "path": [
+        "write",
+        "retractComment",
+        "activityClocks"
+      ]
+    },
+    {
+      "id": "bde50597debb391bf50b8e3ed3de100deb6d7299a13a17e617645e033359daa3",
+      "path": [
+        "write",
+        "retractLink",
+        "activityClocks"
       ]
     }
   ]

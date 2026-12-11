@@ -198,6 +198,7 @@ fn view_context<'a>(
         id: None,
         time,
         item: None,
+        callback: None,
         base: None,
         fold_fuel: None,
         locals: &[],

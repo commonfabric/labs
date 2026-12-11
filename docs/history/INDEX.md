@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Default Topics, projected windows and sibling helpers](development/2026-12-11-compiled-row-default-topics-and-windows.md)
+
 - [Serving an authored clock for Topics](development/2026-12-11-compiled-row-authored-topics-clock.md)
 - [Original modules checked against the row compiler](development/2026-12-11-compiled-row-original-corpus.md)
 

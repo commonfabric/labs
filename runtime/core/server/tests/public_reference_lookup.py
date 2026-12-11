@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
-from http_acceptance import Actor, call, running_server
+from http_acceptance import Actor, bootstrap_topics_v6, call, running_server
 from installed_pattern import ROOT, host, loader
 from topics_edit import archive_state
 from topics_mentions import IMPORTER
@@ -20,8 +20,7 @@ from view_subscription import read_frame
 
 def topics(binary, capture, directory):
     database = directory / "topics.sqlite"
-    with running_server(binary, database, startup_timeout=60) as port:
-        call(port, "/api/first?workload=topics&role=reader")
+    bootstrap_topics_v6(binary, database)
     imported = IMPORTER.import_data(database, capture.read_bytes(), True)
     assert imported["topics"] == 4222
     prior_archive = archive_state(database)

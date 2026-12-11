@@ -10,7 +10,8 @@ use crate::{Failure, Result};
 
 use super::{
     Program,
-    prose_spans::{LINK_LIMIT, MAX_NUMBER, excerpt, mentions, render},
+    prose_spans::{LINK_LIMIT, excerpt, mentions, render},
+    public_record::item_number,
     row_storage,
 };
 
@@ -122,7 +123,7 @@ impl Binding {
         }
         let number = row[&self.number].as_i64().ok_or_else(corrupt)?;
         let body = row[&self.body].as_str().ok_or_else(corrupt)?;
-        if !canonical(number, key) {
+        if item_number(key) != Some(number) {
             return Ok(());
         }
         tx.execute(
@@ -185,7 +186,7 @@ impl Binding {
         number: i64,
         key: &str,
     ) -> Result<Option<Value>> {
-        if !canonical(number, key) {
+        if item_number(key) != Some(number) {
             return Ok(None);
         }
         let data = row_storage::seek(db, workload, "", &self.relation, key)?;
@@ -227,7 +228,7 @@ impl Binding {
         }
         let key = item["key"].as_str().ok_or_else(corrupt)?;
         let number = item[&self.number_output].as_i64().ok_or_else(corrupt)?;
-        if !canonical(number, key) {
+        if item_number(key) != Some(number) {
             return Err(corrupt());
         }
         let captured = self
@@ -267,10 +268,6 @@ impl Binding {
 
 fn corrupt() -> Failure {
     Failure::internal("Invalid checked item prose reference")
-}
-
-fn canonical(number: i64, key: &str) -> bool {
-    (1..=MAX_NUMBER).contains(&number) && key == format!("[{number}]")
 }
 
 fn archived(db: &Connection, workload: &str, key: &str) -> Result<bool> {

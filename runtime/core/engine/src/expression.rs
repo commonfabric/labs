@@ -50,6 +50,12 @@ pub(super) enum Expr {
         needle: Box<Self>,
         position: Option<Box<Self>>,
     },
+    ArrayPredicate {
+        source: crate::event_inputs::Access,
+        predicate: Box<Self>,
+        slot: u8,
+        all: bool,
+    },
     Quantify {
         table: String,
         field: String,
@@ -120,12 +126,14 @@ impl Expr {
         }
     }
 
-    pub(super) fn input_loop_scalar(&self, relation: &str) -> bool {
-        let valid = |expr: &Expr| expr.input_loop_scalar(relation);
+    pub(super) fn bounded_input_scalar(&self, relation: Option<&str>) -> bool {
+        let valid = |expr: &Expr| expr.bounded_input_scalar(relation);
         match self {
             Self::Literal(value) => scalar(value),
-            Self::Arg(_) | Self::Input { .. } | Self::Local(_) => true,
-            Self::Get { table, key, .. } if table == relation => matches!(
+            Self::Arg(_) | Self::Input { .. } | Self::Local(_) | Self::ArrayPredicate { .. } => {
+                true
+            }
+            Self::Get { table, key, .. } if Some(table.as_str()) == relation => matches!(
                 key.as_ref(), Self::Input { access, presence: false } if access.reads_item()
             ),
             Self::Not(value) => valid(value),
@@ -242,6 +250,7 @@ fn scalar(value: &Value) -> bool {
 pub(super) struct InputScope<'a> {
     pub fields: Option<&'a crate::event_inputs::EventFields>,
     pub item: Option<&'a crate::event_inputs::Shape>,
+    pub callback: Option<&'a crate::event_inputs::Callback<'a, crate::event_inputs::Shape>>,
     pub variant: Option<&'a crate::event_inputs::Variant<'a>>,
 }
 
@@ -385,12 +394,7 @@ fn lower_scoped(
             Expr::Local(slot as usize)
         }
         "input" | "inputPresent" => Expr::Input {
-            access: crate::event_inputs::Access::compile(
-                object,
-                inputs.fields,
-                inputs.item,
-                inputs.variant,
-            )?,
+            access: crate::event_inputs::Access::compile(object, inputs)?,
             presence: operator == "inputPresent",
         },
         "arg" => {
@@ -549,6 +553,7 @@ fn lower_scoped(
                         fields: inputs.fields,
                         item: None,
                         variant: None,
+                        ..inputs
                     },
                 )?),
             }
@@ -743,9 +748,12 @@ fn lower_scoped(
         }
         "arrayIncludes" => {
             use crate::event_inputs::Shape;
-            verify_keys(object, &["$", "arg", "path", "needle", "position"])?;
+            verify_keys(
+                object,
+                &["$", "arg", "callback", "path", "needle", "position"],
+            )?;
             let source = crate::event_inputs::Access::path(object)?;
-            if !matches!(source.shape(inputs.fields, inputs.item, inputs.variant),
+            if !matches!(source.shape(inputs),
                 Some((Shape::Array(item), true)) if matches!(item.as_ref(), Shape::Scalar { .. }))
             {
                 return Err(invalid("Search a required scalar event array"));
@@ -757,6 +765,48 @@ fn lower_scoped(
                     .get("position")
                     .map(|value| lower(value).map(Box::new))
                     .transpose()?,
+            }
+        }
+        "arraySome" | "arrayEvery" => {
+            use crate::event_inputs::{Access, Callback, MAX_CALLBACK_DEPTH, Shape};
+            verify_keys(object, &["$", "source", "predicate"])?;
+            let source = record(field(object, "source")?)?;
+            if source.get("$").and_then(Value::as_str) != Some("input") {
+                return Err(invalid("Use a declared event array for a callback"));
+            }
+            let source = Access::compile(source, inputs)?;
+            let Some((Shape::Array(element), true)) = source.shape(inputs) else {
+                return Err(invalid("Use a required event array for a callback"));
+            };
+            let slot = inputs.callback.map_or(0, |frame| frame.slot + 1);
+            if slot >= MAX_CALLBACK_DEPTH {
+                return Err(invalid("Event array callback nesting exceeds its bound"));
+            }
+            let callback = Callback {
+                slot,
+                value: element.as_ref(),
+                outer: inputs.callback,
+            };
+            let predicate = lower_scoped(
+                tables,
+                field(object, "predicate")?,
+                item_scope,
+                locals,
+                InputScope {
+                    callback: Some(&callback),
+                    ..inputs
+                },
+            )?;
+            if !predicate.bounded_input_scalar(None) {
+                return Err(invalid(
+                    "Use only bounded scalar operations and captures in an event array predicate",
+                ));
+            }
+            Expr::ArrayPredicate {
+                source,
+                predicate: Box::new(predicate),
+                slot,
+                all: operator == "arrayEvery",
             }
         }
         "stringSlice" | "stringSubstring" => {
@@ -875,7 +925,7 @@ fn array_includes(
     position: Option<&Expr>,
 ) -> Result<Value> {
     let values = source
-        .read(context.args, context.item)
+        .read(context.args, context.item, context.callback)
         .and_then(Value::as_array)
         .ok_or_else(|| failure("invalid_value", "Expected an event array"))?;
     let owned;
@@ -884,7 +934,7 @@ fn array_includes(
         presence: false,
     } = needle
     {
-        access.read(context.args, context.item)
+        access.read(context.args, context.item, context.callback)
     } else {
         owned = eval(context, needle)?;
         Some(&owned)
@@ -913,12 +963,69 @@ fn array_includes(
     Ok(Value::Bool(matched))
 }
 
+fn spend_callback_fuel(context: &Context, amount: u64) -> Result<()> {
+    let budget = context
+        .fold_fuel
+        .ok_or_else(|| invalid("Event callback outside handler"))?;
+    let remaining = budget.get().checked_sub(amount).ok_or_else(|| {
+        failure(
+            "fuel_exhausted",
+            "Event array callback exceeds its fuel bound",
+        )
+    })?;
+    budget.set(remaining);
+    Ok(())
+}
+
+fn clone_expression_value(context: &Context, value: &Value) -> Result<Value> {
+    if context.callback.is_some() {
+        if !scalar(value) {
+            return Err(failure(
+                "invalid_value",
+                "Expected a scalar array predicate operand",
+            ));
+        }
+        spend_callback_fuel(context, value.as_str().map_or(0, |text| text.len() as u64))?;
+    }
+    Ok(value.clone())
+}
+
+fn array_predicate(
+    context: &Context,
+    source: &crate::event_inputs::Access,
+    predicate: &Expr,
+    slot: u8,
+    all: bool,
+) -> Result<Value> {
+    use crate::event_inputs::Callback;
+    let values = source
+        .read(context.args, context.item, context.callback)
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure("invalid_value", "Expected an event array"))?;
+    for value in values {
+        spend_callback_fuel(context, 1)?;
+        let callback = Callback {
+            slot,
+            value,
+            outer: context.callback,
+        };
+        let scoped = Context {
+            callback: Some(&callback),
+            ..*context
+        };
+        if crate::boolean(&eval(&scoped, predicate)?)? != all {
+            return Ok(Value::Bool(!all));
+        }
+    }
+    Ok(Value::Bool(all))
+}
+
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
     let evaluate = |expression| eval(context, expression);
     match expression {
         Expr::Join(join) => join.evaluate(context),
         Expr::Grouped(grouped) => grouped.evaluate(context),
-        Expr::Literal(value) => Ok(value.clone()),
+        Expr::Literal(value) => clone_expression_value(context, value),
         Expr::Array(items) => {
             let mut values = Vec::new();
             for item in items {
@@ -940,20 +1047,25 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .id
             .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
-        Expr::Local(slot) => Ok(context.locals[*slot].clone()),
+        Expr::Local(slot) => clone_expression_value(context, &context.locals[*slot]),
         Expr::Input { access, presence } => {
-            let value = access.read(context.args, context.item);
-            Ok(if *presence {
-                Value::Bool(value.is_some())
+            let value = access.read(context.args, context.item, context.callback);
+            if *presence {
+                Ok(Value::Bool(value.is_some()))
+            } else if let Some(value) = value {
+                clone_expression_value(context, value)
             } else {
-                value.cloned().unwrap_or(Value::Null)
-            })
+                Ok(Value::Null)
+            }
         }
-        Expr::Arg(name) => context
-            .args
-            .get(name)
-            .cloned()
-            .ok_or_else(|| failure("invalid_value", "Required event argument is missing")),
+        Expr::Arg(name) => {
+            let value = context
+                .args
+                .get(name)
+                .ok_or_else(|| failure("invalid_value", "Required event argument is missing"))?;
+            clone_expression_value(context, value)
+        }
+
         Expr::Get {
             table: name,
             key,
@@ -1214,6 +1326,12 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
+        Expr::ArrayPredicate {
+            source,
+            predicate,
+            slot,
+            all,
+        } => array_predicate(context, source, predicate, *slot, *all),
         Expr::ArrayIncludes {
             source,
             needle,
@@ -1611,11 +1729,19 @@ pub struct WindowParameter {
     pub fallback: Option<Value>,
 }
 
+/// An equality operand that can be resolved without reading the selected relation.
+#[derive(Clone)]
+pub enum EqualityOperand {
+    Literal(Value),
+    Parameter(WindowParameter),
+}
+
 /// A bounded equality selection over authorized source rows.
 #[derive(Clone)]
 pub struct EqualityWindow {
     pub table: String,
-    pub filters: Vec<(String, WindowParameter)>,
+    pub filters: Vec<(String, EqualityOperand)>,
+    pub order: Vec<(String, bool)>,
     pub audience: super::ReadClass,
     pub limit: u32,
 }
@@ -1713,7 +1839,12 @@ impl super::CompiledPlan {
             if filter != search(probe)? || self.tables[table].append_order {
                 return None;
             }
-            windows.push(self.equality_window(table, vec![filter], 1)?);
+            windows.push(self.equality_window(
+                table,
+                vec![(filter.0, EqualityOperand::Parameter(filter.1))],
+                vec![],
+                1,
+            )?);
             return Some(());
         }
         let source = if let Expr::Map { source, value } = expr {
@@ -1736,24 +1867,46 @@ impl super::CompiledPlan {
         if !(1..=2).contains(&query.filters.len()) {
             return None;
         }
+        let schema = &self.tables[table];
         let filters = query
             .filters
             .iter()
             .map(|(field, filter)| {
-                Some((field.clone(), self.window_parameter(table, field, filter)?))
+                let operand = match filter {
+                    Expr::Literal(value)
+                        if matches!(
+                            (schema.fields.get(field)?, value),
+                            (FieldType::Boolean, Value::Bool(_))
+                                | (FieldType::String, Value::String(_))
+                        ) || matches!(schema.fields.get(field)?, FieldType::Integer)
+                            && safe_integer(value).is_some() =>
+                    {
+                        EqualityOperand::Literal(value.clone())
+                    }
+                    _ => EqualityOperand::Parameter(self.window_parameter(table, field, filter)?),
+                };
+                Some((field.clone(), operand))
             })
             .collect::<Option<Vec<_>>>()?;
-        let [order] = query.columns.as_slice() else {
-            return None;
-        };
+        let mut order = Vec::new();
+        for (index, column) in query.columns.iter().enumerate() {
+            if column.field == "$key" && !column.descending && index + 1 == query.columns.len() {
+                break;
+            }
+            if !matches!(schema.fields.get(&column.field), Some(FieldType::Integer))
+                || order.len() == 3
+            {
+                return None;
+            }
+            order.push((column.field.clone(), column.descending));
+        }
         if query.require_key.is_some()
-            || order.field != "$key"
-            || order.descending
             || query.limit > 4096
+            || (query.columns.is_empty() && schema.append_order)
         {
             return None;
         }
-        windows.push(self.equality_window(table, filters, query.limit as u32)?);
+        windows.push(self.equality_window(table, filters, order, query.limit as u32)?);
         Some(())
     }
 
@@ -1796,7 +1949,8 @@ impl super::CompiledPlan {
     fn equality_window(
         &self,
         table: &str,
-        filters: Vec<(String, WindowParameter)>,
+        filters: Vec<(String, EqualityOperand)>,
+        order: Vec<(String, bool)>,
         limit: u32,
     ) -> Option<EqualityWindow> {
         let schema = &self.tables[table];
@@ -1813,6 +1967,7 @@ impl super::CompiledPlan {
         Some(EqualityWindow {
             table: table.to_owned(),
             filters,
+            order,
             audience,
             limit,
         })
@@ -1884,6 +2039,7 @@ impl super::CompiledPlan {
                 id: None,
                 time: None,
                 item: None,
+                callback: None,
                 base: None,
                 fold_fuel: None,
                 locals: &[],
@@ -1926,6 +2082,7 @@ impl super::CompiledPlan {
                 id: None,
                 time: request.time,
                 item: None,
+                callback: None,
                 base: None,
                 fold_fuel: None,
                 locals: &[],
@@ -2259,6 +2416,7 @@ fn measure_quantified_reads() {
                     id: None,
                     time: None,
                     item: None,
+                    callback: None,
                     base: None,
                     fold_fuel: None,
                     locals: &[],

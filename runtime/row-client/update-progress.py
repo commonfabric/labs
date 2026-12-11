@@ -143,7 +143,7 @@ O The plan remains active until the production switch and retirement are complet
 """,
     "language": """
 D The four runnable workload sources are checked into row-patterns.
-P Authoring types cover the supported rows, handlers, templates and child bindings.
+D All four survey patterns import only the workspace authoring package. Type checks distinguish issuer, represented principal and writer, and express two alternative tasters with an expiry. Tokenizer and vector search examples agree with the generated vectors.
 P The checker diagnoses unsupported source locations within its current language subset.
 P The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,183 had a directly located diagnostic. Independent per-body verdicts remain open.
 P The language is specified with open constructs and authority decisions.

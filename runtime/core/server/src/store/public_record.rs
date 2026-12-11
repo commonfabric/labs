@@ -37,6 +37,14 @@ pub(crate) enum ItemKey {
     Number,
 }
 
+pub(super) const MAX_ITEM_NUMBER: i64 = (1 << 53) - 1;
+
+pub(super) fn item_number(key: &str) -> Option<i64> {
+    let digits = key.strip_prefix('[')?.strip_suffix(']')?;
+    let number: i64 = digits.parse().ok()?;
+    ((1..=MAX_ITEM_NUMBER).contains(&number) && key == format!("[{number}]")).then_some(number)
+}
+
 impl ItemKey {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -66,13 +74,7 @@ impl ItemKey {
     pub(super) fn valid(self, key: &str) -> bool {
         match self {
             Self::Key => !key.is_empty() && key.len() <= 4096 && !key.chars().any(char::is_control),
-            Self::Number => key
-                .strip_prefix('[')
-                .and_then(|key| key.strip_suffix(']'))
-                .and_then(|number| number.parse::<u64>().ok())
-                .is_some_and(|number| {
-                    number > 0 && number <= 9_007_199_254_740_991 && key == format!("[{number}]")
-                }),
+            Self::Number => item_number(key).is_some(),
         }
     }
 }

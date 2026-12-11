@@ -546,7 +546,9 @@ fn child_binding(
             let path: [String; 3] = serde_json::from_value(path.clone()).map_err(|_| invalid())?;
             if path[0] != collection
                 || !safe_name(&path[2])
-                || path[1] != "." && display["sourceModules"][&path[1]].as_str().is_none()
+                || path[1] != "."
+                    && (!path[1].ends_with(".child.tsx")
+                        || display["sourceModules"][&path[1]].as_str().is_none())
             {
                 return Err(invalid());
             }
@@ -2404,12 +2406,15 @@ pub(crate) fn check_display(
         let modules = modules.as_object().ok_or_else(invalid)?;
         if modules.len() > 32
             || modules.iter().any(|(name, source)| {
-                name.strip_suffix(".child.tsx").is_none_or(|stem| {
-                    stem.is_empty()
-                        || !stem
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                }) || source.as_str().is_none_or(|source| source.len() > 262_144)
+                name.strip_suffix(".child.tsx")
+                    .or_else(|| name.strip_suffix(".ts"))
+                    .is_none_or(|stem| {
+                        stem.is_empty()
+                            || !stem.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                            })
+                    })
+                    || source.as_str().is_none_or(|source| source.len() > 262_144)
             })
             || modules
                 .values()

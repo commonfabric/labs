@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 50 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 51 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -518,14 +518,14 @@
           </div>
           <div
             class="host-count"><dt>Apps needing a named UI adapter</dt><dd>0 <small>/ 4</small></dd><span>All four render authored screens</span></div>
-          <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">22</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">81</b> partial · <b data-count="O">3</b> open</span></div>
+          <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">23</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">80</b> partial · <b data-count="O">3</b> open</span></div>
           <div><dt>Packages at outside gates</dt><dd data-count="X">5</dd><a href="#milestones">See milestones</a></div>
         </dl>
       </section>
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 50. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
+          class="section-note">Serving Build 51. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -543,7 +543,7 @@
             <tr>
               <th scope="row">Topics</th>
               <td><strong>Generic renderer.</strong> The Topics pattern renders board cards, search, discussion, links and related-topic choices. Older displays can still load the named adapter.</td>
-              <td>The live board now maintains activity and comment counts in its compiled handlers. Snapshot import, some search enrichment, Web-link writes, archive-edit checks and historical indexes still use Topics services.</td>
+              <td>New and imported boards use compiled handlers to maintain activity order and comment counts. Snapshot import, some search enrichment, Web-link writes, archive-edit checks and historical indexes still use Topics services.</td>
             </tr>
             <tr>
               <th scope="row">Home</th>
@@ -576,14 +576,21 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>The row checker accepts <strong>40 / 40 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. Unresolved imports were reported in 453 original modules. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-original-corpus.md">Read the census and its limits</a>.</p>
+        <p>The row checker accepts <strong>40 / 40 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. The Build 50 census reported unresolved imports in 453 original modules. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-original-corpus.md">Read the census and its limits</a>.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 50</h3>
+        <h3>New in Build 51</h3>
+        <ul>
+          <li><strong>Show the latest visits.</strong> Lunch Poll filters visits, sorts by recency and selects the fields to display before taking a page. In a separate thread fixture, an indexed hit used 28 SQLite VM steps at 100, 1,000 and 10,000 rows. <a href="/source/lunch_poll">Read the Lunch Poll pattern</a>.</li>
+          <li><strong>Check a list supplied to a handler.</strong> A pattern can ask whether any route qualifies or every route is allowed using <code>some</code> and <code>every</code>. The callback stops once it knows the answer.</li>
+          <li><strong>Share a calculation between patterns.</strong> Patterns can import named scalar helpers from a sibling TypeScript file. The source view includes the helper alongside the pattern.</li>
+          <li><strong>Start a Topics board from a snapshot.</strong> New and imported boards run the same authored activity logic as the 4,222-topic demo. <a href="/default/topics">Open Topics</a> · <a href="/source/topics">Read the pattern</a>.</li>
+        </ul>
+        <h3>Build 50</h3>
         <ul>
           <li><strong>See the Topics board reorder after a comment.</strong> The serving Topics source updates its activity clock, count and revision. The upgrade preserved all 4,222 archived topics, their order and all 75 receipts. <a href="/default/topics">Open Topics</a> · <a href="/source/topics">Read the serving source</a>.</li>
           <li><strong>Show the first departure matching a route.</strong> A view can use <code>find</code>, optional field access and a fallback. A hit in 10,000 rows used 19 SQLite VM steps on a public relation and 21 on an issuer-scoped relation. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/row-patterns/samples/route-headline.ts">Read Route Headline</a>.</li>
@@ -755,7 +762,7 @@
       <section id="milestones">
         <h2>Milestone progress</h2>
         <p
-          id="package-totals">22 of 111 packages demonstrated. 81 partial, 3 open, 5 at outside gates.</p>
+          id="package-totals">23 of 111 packages demonstrated. 80 partial, 3 open, 5 at outside gates.</p>
         <p>Each block represents one numbered work package in the proposal. Open a milestone to see what runs and what remains. Packages vary in size.</p>
         <ul class="progress-legend" aria-label="Progress key">
           <li><i class="state-D"></i><span><b>Demonstrated</b> Main behavior exercised locally</span></li>
@@ -928,7 +935,7 @@
         </details>
         <details
           id="language">
-          <summary><span class="milestone-id">Language</span> <b class="milestone-title">Check a pattern before it runs</b><span class="package-meter" role="img" aria-label="2 demonstrated, 7 partial"><i class="state-D" title="L.1 · Demonstrated"></i><i class="state-P" title="L.2 · Partial"></i><i class="state-P" title="L.3 · Partial"></i><i class="state-P" title="L.4 · Partial"></i><i class="state-P" title="L.5 · Partial"></i><i class="state-P" title="L.6 · Partial"></i><i class="state-D" title="L.7 · Demonstrated"></i><i class="state-P" title="L.8 · Partial"></i><i class="state-P" title="L.9 · Partial"></i></span><small class="package-total">2 of 9 demonstrated</small></summary>
+          <summary><span class="milestone-id">Language</span> <b class="milestone-title">Check a pattern before it runs</b><span class="package-meter" role="img" aria-label="3 demonstrated, 6 partial"><i class="state-D" title="L.1 · Demonstrated"></i><i class="state-D" title="L.2 · Demonstrated"></i><i class="state-P" title="L.3 · Partial"></i><i class="state-P" title="L.4 · Partial"></i><i class="state-P" title="L.5 · Partial"></i><i class="state-P" title="L.6 · Partial"></i><i class="state-D" title="L.7 · Demonstrated"></i><i class="state-P" title="L.8 · Partial"></i><i class="state-P" title="L.9 · Partial"></i></span><small class="package-total">3 of 9 demonstrated</small></summary>
           <p
             class="story">I want a diagnostic that points to the expression my pattern cannot safely use.</p>
           <p><strong>Verified.</strong> The restricted authoring language checks source shapes and emits diagnostics. Original tests have been inventoried across the four workloads.</p>
@@ -939,7 +946,7 @@
           <!-- package assessment -->
           <ol class="package-list" aria-label="Language work packages">
             <li><span class="package-id">L.1</span><span class="package-copy"><b>Four patterns written in the language</b> The four runnable workload sources are checked into row-patterns.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
-            <li><span class="package-id">L.2</span><span class="package-copy"><b>The authoring types</b> Authoring types cover the supported rows, handlers, templates and child bindings.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.2</span><span class="package-copy"><b>The authoring types</b> All four survey patterns import only the workspace authoring package. Type checks distinguish issuer, represented principal and writer, and express two alternative tasters with an expiry. Tokenizer and vector search examples agree with the generated vectors.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">L.3</span><span class="package-copy"><b>The strict checker</b> The checker diagnoses unsupported source locations within its current language subset.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.4</span><span class="package-copy"><b>The census</b> The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,183 had a directly located diagnostic. Independent per-body verdicts remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.5</span><span class="package-copy"><b>The language&#x27;s definition</b> The language is specified with open constructs and authority decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -1111,6 +1118,7 @@
         <h2>Evidence &amp; decision log</h2>
         <nav
           aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-default-topics-and-windows.md">Build 51 language features, Topics import and remaining host code</a>
 <a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-keyed-reads-and-review-journal.md">Build 36 keyed reads, review recovery and CI evidence</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-archive-room-and-nesting.md">Build 35 decisions and Build 34 managed-reader figures</a>

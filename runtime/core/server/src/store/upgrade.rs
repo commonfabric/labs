@@ -1453,6 +1453,20 @@ impl Program {
                 .is_some_and(|prior| prior.program.civil_calendar)
     }
 
+    pub(crate) fn retained_bootstrap(&self, digest: &str) -> Result<Program> {
+        let retained = self
+            .predecessors
+            .get(digest)
+            .map(|prior| &prior.program)
+            .filter(|prior| {
+                !prior.private_space
+                    && prior.compiled.all_rows_visible()
+                    && !prior.has_query_input()
+            })
+            .ok_or_else(|| refused("Bootstrap requires a retained standalone public workload"))?;
+        Ok(retained.clone())
+    }
+
     pub(crate) fn packaged_upgrade(&self, from: &str) -> Result<Artifact> {
         let next = self
             .predecessors
@@ -1475,7 +1489,7 @@ impl Program {
         &mut self,
         digest: &str,
         successor: Option<String>,
-        prior: Program,
+        mut prior: Program,
     ) -> Result<()> {
         if digest != prior.digest || prior.digest == self.digest {
             return Err(refused(
@@ -1484,6 +1498,17 @@ impl Program {
         }
         if self.predecessors.contains_key(digest) {
             return Err(refused("Duplicate retained predecessor digest"));
+        }
+        if self.topics_item_discussion
+            && prior.public_record == self.public_record
+            && prior.item_key.map(super::ItemKey::name) == self.item_key.map(super::ItemKey::name)
+            && prior
+                .item_archive
+                .as_ref()
+                .zip(self.item_archive.as_ref())
+                .is_some_and(|(prior, current)| prior.same_detail(current))
+        {
+            prior.bind_item_detail_addon("topics-discussion-v1")?;
         }
         let lock = |program: &Program| {
             check_lock(

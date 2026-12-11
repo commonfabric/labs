@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_engine::{EqualityWindow, PublicWindow, ReadClass};
+use commonfabric_core_engine::{EqualityOperand, EqualityWindow, PublicWindow, ReadClass};
 use rusqlite::{
     Connection, Row, Statement, StatementStatus, Transaction, params, types::Value as SqlValue,
 };
@@ -194,6 +194,7 @@ impl EqualityRead {
             workload,
             &window.table,
             &fields,
+            &window.order,
             window.audience.clone(),
             window.limit,
             typed,
@@ -227,13 +228,14 @@ impl RangeRead {
         limit: u32,
         typed: Option<&Layout>,
     ) -> Option<Self> {
-        Self::compile_fields(workload, relation, &[field], audience, limit, typed)
+        Self::compile_fields(workload, relation, &[field], &[], audience, limit, typed)
     }
 
     fn compile_fields(
         workload: &str,
         relation: &str,
         fields: &[&str],
+        ordering: &[(String, bool)],
         audience: ReadClass,
         limit: u32,
         typed: Option<&Layout>,
@@ -265,7 +267,21 @@ impl RangeRead {
                 format!(" AND {issuer}=?{actor_parameter}")
             }
         };
-        order.push_str(",row_key");
+        let mut sort = ordering
+            .iter()
+            .map(|(field, descending)| {
+                let field = column(typed, field)?;
+                Some(if *descending {
+                    format!("{field} DESC")
+                } else {
+                    field
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        sort.push("row_key".to_owned());
+        let sort = sort.join(",");
+        order.push(',');
+        order.push_str(&sort);
         let index = hash(format!("{table} {predicate} {order}").as_bytes());
         let bind_blob = fields
             .iter()
@@ -285,10 +301,10 @@ impl RangeRead {
         }
         condition.push_str(&admission);
         let from = format!("{table} INDEXED BY equality_{index} WHERE {condition}");
-        let select = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT {limit}");
+        let select = format!("SELECT row_key,{body} FROM {from} ORDER BY {sort} LIMIT {limit}");
         let count = format!("SELECT count(*) FROM {from}");
         let bounded =
-            format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT ?{actor_parameter}");
+            format!("SELECT row_key,{body} FROM {from} ORDER BY {sort} LIMIT ?{actor_parameter}");
         Some(Self {
             audience,
             index: format!(
@@ -439,7 +455,14 @@ pub(super) fn load_equalities(
     let mut parameters = BTreeMap::new();
     'windows: for read in windows {
         let mut values = Vec::with_capacity(read.window.filters.len());
-        for (_, parameter) in &read.window.filters {
+        for (_, operand) in &read.window.filters {
+            let parameter = match operand {
+                EqualityOperand::Literal(value) => {
+                    values.push(value.clone());
+                    continue;
+                }
+                EqualityOperand::Parameter(parameter) => parameter,
+            };
             let key = parameter.key.as_deref().unwrap_or(actor);
             let locator = (parameter.table.as_str(), key);
             if let std::collections::btree_map::Entry::Vacant(slot) = parameters.entry(locator) {
@@ -539,6 +562,112 @@ mod tests {
         ] {
             bounded_equality_cost(fallback, composite, find);
         }
+    }
+
+    #[test]
+    fn chronological_windows_seek_first_rows_among_matching_history() {
+        let plan = json!({
+            "tables": {
+                "choice": {"fields":{"topic":"string"},"write":"self","read":"self"},
+                "comments": {"fields":{"topic":"string","postedAt":"integer","removed":"boolean"},"write":"writer"},
+            },
+            "events": {},
+            "view": {"comments":{
+                "$":"rows","table":"comments",
+                "where":{"topic":{"$":"get","table":"choice","key":{"$":"actor"},"field":"topic"},"removed":false},
+                "sort":[{"field":"postedAt","desc":true}],"limit":2,"project":["$key","postedAt"],
+            }},
+        });
+        let mut measurements = Vec::new();
+        for size in [100, 1_000, 10_000] {
+            let temp = TempDirectory::new();
+            let mut store = Store::open(
+                &temp.0.join("comments.sqlite"),
+                [(
+                    "comments".into(),
+                    Program::load(plan.clone(), false, false).unwrap(),
+                )]
+                .into(),
+            )
+            .unwrap();
+            store.read("comments", "actor", None).unwrap();
+            let windows = store.programs["comments"]
+                .equality_windows
+                .as_ref()
+                .unwrap();
+            let tx = store.db.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO rows VALUES ('comments','',?,?,?)")
+                    .unwrap();
+                insert
+                    .execute(params!["choice", "actor", json!({"topic":"A"}).to_string()])
+                    .unwrap();
+                for posted in 0..size {
+                    insert
+                        .execute(params![
+                            "comments",
+                            format!("old-{posted:05}"),
+                            json!({"topic":"A","postedAt":posted,"removed":false}).to_string()
+                        ])
+                        .unwrap();
+                }
+                for (key, posted, removed) in [
+                    ("z", size, false),
+                    ("a", size, false),
+                    ("hidden", size + 1, true),
+                ] {
+                    insert
+                        .execute(params![
+                            "comments",
+                            key,
+                            json!({"topic":"A","postedAt":posted,"removed":removed}).to_string()
+                        ])
+                        .unwrap();
+                }
+            }
+            let expected =
+                json!({"comments":[{"$key":"a","postedAt":size},{"$key":"z","postedAt":size}]});
+            for rows in [
+                load_equalities(&tx, "comments", "", "actor", windows).unwrap(),
+                snapshot(&tx, "comments", "").unwrap(),
+            ] {
+                let reply = store.programs["comments"].compiled.evaluate(
+                    json!({"op":"read","snapshot":rows,"actor":{"id":"actor","role":"writer"}}),
+                );
+                assert_eq!(reply["view"], expected, "{reply}");
+            }
+            let range = &windows[0].range;
+            let mut sql = tx.prepare(&range.select).unwrap();
+            let mut counts = Vec::new();
+            for (topic, expected) in [("A", 2), ("Missing", 0)] {
+                for status in [
+                    StatementStatus::VmStep,
+                    StatementStatus::FullscanStep,
+                    StatementStatus::Sort,
+                ] {
+                    sql.reset_status(status);
+                }
+                assert_eq!(
+                    range
+                        .read_bound_rows(
+                            &mut sql,
+                            "",
+                            "actor",
+                            &[json!(false), json!(topic)],
+                            &mut Map::new()
+                        )
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(sql.get_status(StatementStatus::FullscanStep), 0);
+                assert_eq!(sql.get_status(StatementStatus::Sort), 0);
+                counts.push(sql.get_status(StatementStatus::VmStep));
+            }
+            eprintln!("chronological statements for {size} matching historical rows: {counts:?}");
+            measurements.push(counts);
+        }
+        assert!(measurements.windows(2).all(|pair| pair[0] == pair[1]));
     }
 
     fn bounded_equality_cost(fallback: bool, composite: bool, find: bool) {

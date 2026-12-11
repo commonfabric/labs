@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from http_acceptance import Actor, call, running_server
+from http_acceptance import Actor, bootstrap_topics_v6, call, running_server
 from view_subscription import read_frame
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -74,8 +74,7 @@ def archive_hash(db):
 def check(binary, capture=None, browser=False):
     with TemporaryDirectory(prefix="row-topics-mentions-") as folder:
         database = Path(folder) / "mentions.sqlite"
-        with running_server(binary, database, startup_timeout=60 if capture else 10) as port:
-            Actor(port).view("topics")
+        bootstrap_topics_v6(binary, database)
         report = IMPORTER.import_data(
             database, capture.read_bytes() if capture else synthetic_snapshot(),
             inherit_topic_classification=bool(capture),
@@ -187,14 +186,13 @@ def browser_revocation(port, database):
 def crowded_archive(binary):
     with TemporaryDirectory(prefix="row-many-mentions-") as folder:
         database = Path(folder) / "mentions.sqlite"
-        with running_server(binary, database) as port:
-            writer = Actor(port)
-            writer.view("topics")
+        bootstrap_topics_v6(binary, database)
         snapshot = json.loads(synthetic_snapshot())
         for topic in snapshot["topics"][1:]:
             topic["mentions"] = ["top/1"]
         IMPORTER.import_data(database, json.dumps(snapshot).encode())
-        with running_server(binary, database, port):
+        with running_server(binary, database) as port:
+            writer = Actor(port)
             initial = detail(writer, "[1]")
             first = initial["topic"]["backlinks"]
             assert [link["number"] for link in first] == list(range(2, 52))

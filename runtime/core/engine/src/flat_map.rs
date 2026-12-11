@@ -229,6 +229,7 @@ impl CompiledPlan {
             id: None,
             time: None,
             item: None,
+            callback: None,
             base: None,
             fold_fuel: None,
             locals: &[],

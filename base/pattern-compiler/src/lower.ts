@@ -13,6 +13,7 @@ import {
   authoring,
   authoringImport,
   childImport,
+  helperImport,
   prototype,
   prototypeImport,
   search,
@@ -217,14 +218,20 @@ interface QueryBinding {
   scope: Bindings;
 }
 
-type InputPath = { $: "input"; arg?: string; path: string[] };
+type InputPath = {
+  $: "input";
+  arg?: string;
+  callback?: number;
+  path: string[];
+};
 
 function usesInput(node: unknown): boolean {
   if (Array.isArray(node)) return node.some(usesInput);
   if (!node || typeof node !== "object") return false;
   const object = node as Record<string, unknown>;
   return object.$ === "input" || object.$ === "inputPresent" ||
-    object.$ === "arrayIncludes" || object.op === "eachInput" ||
+    object.$ === "arrayIncludes" || object.$ === "arraySome" ||
+    object.$ === "arrayEvery" || object.op === "eachInput" ||
     Object.values(object).some(usesInput);
 }
 
@@ -310,6 +317,8 @@ export class Lowering {
   #program: ts.Program;
   #tables: Record<string, Table> = {};
   #ownedValues = new Set<string>();
+  #arrayCallbackDepth = 0;
+  #capturesArrayPredicates = false;
   readonly verbInputs: Record<
     string,
     { args: Record<string, InputDescriptor> }
@@ -393,8 +402,10 @@ export class Lowering {
   #activeHelpers = new Set<ts.Symbol>();
   #remainingWriteCalls = 0;
   #usedHelpers = new Set<ts.Symbol>();
+  #siblingHelperSymbols = new Set<ts.Symbol>();
+  #remainingSiblingCalls = 1024;
   #capturesNaturalRows = false;
-  #viewFindSources = new Map<string, ts.Node>();
+  #keyOrderedViewSources = new Map<string, ts.Node>();
   #localRelations = new Set<string>();
   #pushSites = new Map<Instruction, { node: ts.Node; label?: string }>();
   #writeNodes = new Map<Put, ts.Node>();
@@ -430,6 +441,106 @@ export class Lowering {
     return symbol.flags & ts.SymbolFlags.Alias
       ? this.#checker.getAliasedSymbol(symbol)
       : symbol;
+  }
+
+  #siblingHelpers(entry: ts.ImportDeclaration, specifier: string): void {
+    const clause = entry.importClause;
+    const named = clause?.namedBindings;
+    if (
+      !named || !ts.isNamedImports(named) || clause?.name ||
+      clause?.isTypeOnly ||
+      !named.elements.length ||
+      named.elements.some((element) => element.isTypeOnly)
+    ) {
+      return refuse(
+        entry,
+        "Use named scalar helper imports from a sibling .ts module",
+      );
+    }
+    const module = this.#definition(entry.moduleSpecifier).valueDeclaration;
+    if (!module || !ts.isSourceFile(module)) {
+      return refuse(entry, "Resolve the sibling helper module");
+    }
+    const name = specifier.slice(2);
+    if (!Object.hasOwn(this.sourceModules, name)) {
+      for (const statement of module.statements) {
+        if (
+          ts.isInterfaceDeclaration(statement) ||
+          ts.isTypeAliasDeclaration(statement)
+        ) {
+          continue;
+        }
+        if (
+          ts.isFunctionDeclaration(statement) && statement.name &&
+          statement.body &&
+          !statement.asteriskToken &&
+          statement.modifiers?.every((modifier) =>
+              modifier.kind === ts.SyntaxKind.ExportKeyword
+            ) !== false
+        ) {
+          this.#registerSiblingHelper(
+            statement.name,
+            statement,
+            statement.body,
+          );
+          continue;
+        }
+        if (
+          ts.isVariableStatement(statement) &&
+          statement.declarationList.flags & ts.NodeFlags.Const &&
+          statement.modifiers?.every((modifier) =>
+              modifier.kind === ts.SyntaxKind.ExportKeyword
+            ) !== false
+        ) {
+          for (const declaration of statement.declarationList.declarations) {
+            if (
+              !ts.isIdentifier(declaration.name) || !declaration.initializer
+            ) {
+              return refuse(declaration, "Declare a named scalar helper");
+            }
+            const arrow = callback(declaration.initializer);
+            this.#registerSiblingHelper(declaration.name, arrow, arrow.body);
+          }
+          continue;
+        }
+        return refuse(
+          statement,
+          "Sibling helper modules contain only types and scalar helper functions",
+        );
+      }
+      this.sourceModules[name] = module.text;
+    }
+    for (const imported of named.elements) {
+      if (!this.#siblingHelperSymbols.has(this.#definition(imported.name))) {
+        refuse(imported, "Import a declared scalar helper function");
+      }
+    }
+  }
+
+  #registerSiblingHelper(
+    name: ts.Identifier,
+    declaration: ts.FunctionDeclaration | ts.ArrowFunction,
+    body: ts.ConciseBody,
+  ): void {
+    const signature = this.#checker.getSignatureFromDeclaration(declaration);
+    if (
+      declaration.typeParameters || !signature ||
+      !isHandlerScalar(this.#checker.getReturnTypeOfSignature(signature)) ||
+      declaration.parameters.some((parameter) =>
+        !ts.isIdentifier(parameter.name) || parameter.name.text === "this" ||
+        parameter.questionToken || parameter.initializer ||
+        parameter.dotDotDotToken ||
+        !isHandlerScalar(this.#checker.getTypeAtLocation(parameter))
+      )
+    ) {
+      return refuse(
+        declaration,
+        "Accept and return explicitly checked scalar values in a sibling helper",
+      );
+    }
+    const symbol = this.#symbol(name);
+    this.#helpers.set(symbol, { parameters: declaration.parameters, body });
+    this.#siblingHelperSymbols.add(symbol);
   }
 
   #childHandlers(
@@ -535,6 +646,13 @@ export class Lowering {
           childImport.test(statement.moduleSpecifier.text)
         ) {
           this.#childHandlers(statement, handlers, children);
+          continue;
+        }
+        if (
+          ts.isStringLiteral(statement.moduleSpecifier) &&
+          helperImport.test(statement.moduleSpecifier.text)
+        ) {
+          this.#siblingHelpers(statement, statement.moduleSpecifier.text);
           continue;
         }
         if (
@@ -1441,7 +1559,10 @@ export class Lowering {
       }
     }
     for (const [symbol, helper] of this.#helpers) {
-      if (!this.#usedHelpers.has(symbol)) {
+      if (
+        !this.#usedHelpers.has(symbol) &&
+        !this.#siblingHelperSymbols.has(symbol)
+      ) {
         refuse(
           helper.body,
           "Remove this unused helper or call it from the pattern",
@@ -1546,11 +1667,11 @@ export class Lowering {
     }
     const initial = seed ? this.#seed(seed) : {};
     this.#prepareAppends(events, initial);
-    for (const [relation, node] of this.#viewFindSources) {
+    for (const [relation, node] of this.#keyOrderedViewSources) {
       if (this.#tables[relation].appendOrder) {
         return refuse(
           node,
-          "Find from a collection with canonical row-key order",
+          "Use a collection with canonical row-key order",
         );
       }
     }
@@ -2585,7 +2706,7 @@ export class Lowering {
         );
       }
       if (event) this.#capturesNaturalRows = true;
-      else this.#viewFindSources.set(table.name, node);
+      else this.#keyOrderedViewSources.set(table.name, node);
       return {
         table: table.name,
         natural: true,
@@ -2731,6 +2852,76 @@ export class Lowering {
       all,
       unequal,
     }, predicate.body);
+  }
+
+  #arrayPredicate(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+  ): Expr | undefined {
+    const all = this.#libraryMethod(node, "every");
+    if (
+      (!all && !this.#libraryMethod(node, "some")) ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) return undefined;
+    const receiver = node.expression.expression;
+    const type = this.#checker.getTypeAtLocation(receiver);
+    if (!this.#checker.isArrayType(type) && !this.#checker.isTupleType(type)) {
+      return undefined;
+    }
+    const source = this.#inputPath(receiver, bindings, event);
+    if (
+      !source || node.questionDotToken || node.expression.questionDotToken ||
+      node.arguments.length !== 1
+    ) {
+      return refuse(node, "Use one predicate on a declared event array");
+    }
+    const predicate = callback(node.arguments[0]);
+    const [parameter] = predicate.parameters;
+    if (
+      predicate.parameters.length > 1 || ts.isBlock(predicate.body) ||
+      !this.#checker.isTypeAssignableTo(
+        this.#checker.getTypeAtLocation(predicate.body),
+        this.#checker.getBooleanType(),
+      )
+    ) {
+      return refuse(
+        predicate,
+        "Return a Boolean expression using at most the element parameter",
+      );
+    }
+    if (this.#arrayCallbackDepth >= 4) {
+      return refuse(predicate, "Nest at most four event array predicates");
+    }
+    const scope = new Map(bindings);
+    const item: InputPath = {
+      $: "input",
+      callback: this.#arrayCallbackDepth,
+      path: [],
+    };
+    if (parameter) {
+      if (ts.isObjectBindingPattern(parameter.name)) {
+        this.#bindEventFields(parameter.name, scope, item);
+      } else if (ts.isIdentifier(parameter.name)) {
+        scope.set(this.#symbol(parameter.name), {
+          kind: "inputPath",
+          value: item,
+        });
+      } else {
+        return refuse(parameter, "Bind the element or its named record fields");
+      }
+    }
+    this.#capturesArrayPredicates = true;
+    this.#arrayCallbackDepth++;
+    try {
+      return {
+        $: all ? "arrayEvery" : "arraySome",
+        source,
+        predicate: this.#expr(predicate.body, scope, event),
+      };
+    } finally {
+      this.#arrayCallbackDepth--;
+    }
   }
 
   #numberFold(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
@@ -3537,31 +3728,35 @@ export class Lowering {
     };
   }
 
-  #orderedProjection(
-    node: ts.CallExpression,
+  #prefixLimit(slice: ts.CallExpression): number {
+    const [start, end] = slice.arguments;
+    if (
+      !start || !end || !ts.isNumericLiteral(start) ||
+      Number(start.text) !== 0 ||
+      !ts.isNumericLiteral(end) || !Number.isSafeInteger(Number(end.text)) ||
+      Number(end.text) > 0xffff_ffff
+    ) {
+      return refuse(slice, "Limit sorted rows with .slice(0, integer)");
+    }
+    return Number(end.text);
+  }
+
+  #sortedRows(
+    expression: ts.Expression,
     bindings: Bindings,
     event: ts.Symbol | undefined,
-  ): Expr | undefined {
-    if (
-      !this.#libraryMethod(node, "map") || node.arguments.length !== 1 ||
-      !ts.isPropertyAccessExpression(node.expression)
-    ) return undefined;
-    let sorted: ts.Expression = node.expression.expression;
+    outputWindow?: ts.CallExpression,
+  ) {
+    let sorted = expression;
     let limit: number | undefined;
     if (
       ts.isCallExpression(sorted) && this.#libraryMethod(sorted, "slice") &&
       ts.isPropertyAccessExpression(sorted.expression) &&
-      sorted.arguments.length === 2
+      sorted.arguments.length === 2 &&
+      ts.isCallExpression(sorted.expression.expression) &&
+      this.#libraryMethod(sorted.expression.expression, "toSorted")
     ) {
-      const [start, end] = sorted.arguments;
-      if (
-        !ts.isNumericLiteral(start) || Number(start.text) !== 0 ||
-        !ts.isNumericLiteral(end) || !Number.isSafeInteger(Number(end.text)) ||
-        Number(end.text) > 0xffff_ffff
-      ) {
-        return refuse(sorted, "Limit sorted rows with .slice(0, integer)");
-      }
-      limit = Number(end.text);
+      limit = this.#prefixLimit(sorted);
       sorted = sorted.expression.expression;
     }
     if (
@@ -3570,6 +3765,10 @@ export class Lowering {
       sorted.arguments.length !== 1 ||
       !ts.isPropertyAccessExpression(sorted.expression)
     ) return undefined;
+    if (outputWindow) {
+      const prefix = this.#prefixLimit(outputWindow);
+      limit = limit === undefined ? prefix : Math.min(limit, prefix);
+    }
     const query = this.#rows(
       sorted.expression.expression,
       bindings,
@@ -3578,25 +3777,79 @@ export class Lowering {
     );
     if (!query) return undefined;
     const sorter = sorted.arguments[0];
-    const sort = ts.isIdentifier(sorter) &&
-        this.#intrinsic(sorter, "compareRowKeys", prototype)
-      ? [{ field: "$key" }]
-      : this.#columns(callback(sorter), this.#tables[query.table].fields);
-    const map = callback(node.arguments[0]);
+    let sort: { field: string; desc?: true }[];
+    if (
+      ts.isIdentifier(sorter) &&
+      this.#intrinsic(sorter, "compareRowKeys", prototype)
+    ) {
+      sort = [{ field: "$key" }];
+    } else {
+      const compare = callback(sorter);
+      const tail = ts.isBlock(compare.body)
+        ? undefined
+        : splitBinary(compare.body, ts.SyntaxKind.BarBarToken).at(-1);
+      const explicitTie = tail !== undefined &&
+        this.#isCall(tail, "compareRowKeys", prototype, 2);
+      const canonical = !event && this.#localRelations.has(query.table);
+      if (canonical && !explicitTie) {
+        this.#keyOrderedViewSources.set(query.table, sorter);
+      }
+      sort = this.#columns(
+        compare,
+        this.#tables[query.table].fields,
+        explicitTie || !canonical,
+      );
+    }
+    return { query, receiver: sorted.expression.expression, sort, limit };
+  }
+
+  #orderedProjection(
+    node: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+  ): Expr | undefined {
+    let projection = node;
+    let outputWindow: ts.CallExpression | undefined;
+    if (
+      !event && this.#libraryMethod(node, "slice") &&
+      node.arguments.length === 2 &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isCallExpression(node.expression.expression) &&
+      this.#libraryMethod(node.expression.expression, "map")
+    ) {
+      projection = node.expression.expression;
+      outputWindow = node;
+    }
+    if (
+      !this.#libraryMethod(projection, "map") ||
+      projection.arguments.length !== 1 ||
+      !ts.isPropertyAccessExpression(projection.expression)
+    ) return undefined;
+    const window = this.#sortedRows(
+      projection.expression.expression,
+      bindings,
+      event,
+      outputWindow,
+    );
+    if (!window) return undefined;
+    const { query, receiver, sort, limit } = window;
+    const map = callback(projection.arguments[0]);
     const parameter = map.parameters[0]?.name;
     if (!parameter || !ts.isIdentifier(parameter)) {
       return refuse(map, "Project named fields of the sorted row");
     }
-    const grouped = this.#correlatedAggregate(
-      query,
-      map,
-      parameter,
-      sort,
-      limit,
-      bindings,
-      event,
-    );
-    if (grouped) return grouped;
+    if (!outputWindow) {
+      const grouped = this.#correlatedAggregate(
+        query,
+        map,
+        parameter,
+        sort,
+        limit,
+        bindings,
+        event,
+      );
+      if (grouped) return grouped;
+    }
     if (ts.isBlock(map.body)) {
       return refuse(map, "Project named fields of the sorted row");
     }
@@ -3635,6 +3888,17 @@ export class Lowering {
         }
         const initializer = property.initializer;
         const expression = this.#expr(initializer, scope);
+        // Taking a prefix can skip projections only when each projection is total.
+        if (
+          outputWindow && expression !== null &&
+          typeof expression === "object" &&
+          (Array.isArray(expression) || expression.$ !== "item")
+        ) {
+          return refuse(
+            initializer,
+            "Select a row field or literal before taking a prefix",
+          );
+        }
         collect(expression, initializer);
         if (
           !expression || typeof expression !== "object" ||
@@ -3649,7 +3913,7 @@ export class Lowering {
       project: [...projected],
       sort,
       ...(limit !== undefined ? { limit } : {}),
-    }, sorted.expression.expression);
+    }, receiver);
     return direct ? source : { $: "map", rows: source, value };
   }
 
@@ -4306,11 +4570,12 @@ export class Lowering {
       return refuse(node, "Count groups by a declared field on visible rows");
     }
     if (ts.isCallExpression(node)) {
-      const result = this.#quantifier(node, bindings, event);
+      const result = this.#quantifier(node, bindings, event) ??
+        this.#arrayPredicate(node, bindings, event);
       if (result) return result;
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-      const symbol = this.#symbol(node.expression);
+      const symbol = this.#definition(node.expression);
       const pattern = this.#readPatterns.get(symbol);
       if (pattern) {
         if (event) {
@@ -4320,6 +4585,16 @@ export class Lowering {
       }
       const helper = this.#helpers.get(symbol);
       if (helper) {
+        const sibling = this.#siblingHelperSymbols.has(symbol);
+        if (
+          sibling &&
+          (this.#remainingSiblingCalls-- <= 0 || this.#activeHelpers.size >= 32)
+        ) {
+          return refuse(
+            node,
+            "Sibling helper expansion exceeds its call or depth bound",
+          );
+        }
         if (this.#writeHelper(node)) {
           return refuse(
             node,
@@ -4339,7 +4614,8 @@ export class Lowering {
           const value = this.#expr(argument, bindings, event);
           // A guard can leave a parameter unused, so inlining must not skip a fallible argument.
           if (
-            ts.isBlock(body) && value !== null && typeof value === "object" &&
+            (ts.isBlock(body) || sibling) &&
+            value !== null && typeof value === "object" &&
             (Array.isArray(value) || value.$ !== "arg" && value.$ !== "item")
           ) {
             return refuse(
@@ -4427,6 +4703,22 @@ export class Lowering {
       if (sorted) return sorted;
       const projection = this.#orderedProjection(node, bindings, event);
       if (projection) return projection;
+      if (
+        !event && (this.#libraryMethod(node, "toSorted") ||
+          this.#libraryMethod(node, "slice"))
+      ) {
+        const window = this.#sortedRows(node, bindings, event);
+        if (window && this.#localRelations.has(window.query.table)) {
+          const { query, sort, limit } = window;
+          this.#keyOrderedViewSources.set(query.table, node);
+          return this.#readAt({
+            ...query,
+            project: Object.keys(this.#tables[query.table].fields),
+            sort,
+            ...(limit === undefined ? {} : { limit }),
+          }, node);
+        }
+      }
       const maximum = this.#max(node, bindings);
       if (maximum) return maximum;
       if (ts.isPropertyAccessExpression(node.expression)) {
@@ -4725,6 +5017,17 @@ export class Lowering {
       (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
         node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken)
     ) {
+      if (
+        this.#arrayCallbackDepth &&
+        [node.left, node.right].some((operand) =>
+          !isHandlerScalar(this.#checker.getTypeAtLocation(operand))
+        )
+      ) {
+        return refuse(
+          node,
+          "Compare scalar callback values after narrowing missing inputs",
+        );
+      }
       const comparison = {
         $: "eq",
         left: this.#expr(node.left, bindings, event, { allowActor: true }),
@@ -5208,10 +5511,12 @@ export class Lowering {
     if (this.#usesWriteHelper(body.body)) {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
+    this.#capturesArrayPredicates = false;
     this.#capturesNaturalRows = false;
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
-    return this.#capturesNaturalRows || readsAfterWrite(instructions, new Set())
+    return this.#capturesArrayPredicates || this.#capturesNaturalRows ||
+        readsAfterWrite(instructions, new Set())
       ? this.#steps(body.body, state, eventSymbol, 0)
       : instructions;
   }

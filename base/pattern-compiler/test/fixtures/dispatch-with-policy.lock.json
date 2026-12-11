@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "lineage": "dispatch-with-policy",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "da45131d04ae98065400582968af147def80fcee74f4f6ed63c74edd978d169b",
+      "name": "parcels",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "f19b90a58966e412d9002e2c5bdc75a892ff00ec3fa37c8aa3033f1d070e5ddf",
+          "name": "remaining",
+          "storage": "remaining",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "4caa4dd34c4ab8bc9c60eefc3637315dcd2738127bd4b6d631cc0970297e34f2",
+      "path": [
+        "output",
+        "parcels"
+      ]
+    },
+    {
+      "id": "7bbf1ed2ccf98f6dea1fdf8e1c811e582b5683d11cbfd2f8bb7921fcb826751d",
+      "path": [
+        "verb",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "5e1b7dbeffe22c17f9b2b430d81b8741645e271916b464d1c7c35536fa434c36",
+      "path": [
+        "write",
+        "dispatch",
+        "parcels"
+      ]
+    }
+  ]
+}

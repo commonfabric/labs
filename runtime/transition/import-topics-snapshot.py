@@ -12,6 +12,10 @@ import subprocess
 from urllib.request import urlopen
 
 
+PREDECESSOR = "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
+AUTHORED = "92dc53cb486fa600859c36f455812e3bd61b1ed7f8b73c8f8c7b141c474aad98"
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -84,7 +88,7 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
             "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
             "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b",
             "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136",
-            "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725",
+            PREDECESSOR,
         }
         if digest != baseline and digest not in activity_plans:
             raise ValueError("The startup catalog does not contain a supported public Topics layout")
@@ -159,12 +163,31 @@ def build(snapshot, directory, binary, *, inherit_topic_classification=False):
         if len(entries) != 1:
             raise ValueError("Provide a catalog containing one Topics entry")
         catalog.write_text(encode(entries), encoding="utf-8")
+        artifact = entries[0]["artifact"]
+        authored = artifact.get("display", {}).get("publicActivityWindow", {}).get("clockRelation") == "activityClocks"
         existing = os.environ.get("CF_ROW_CATALOG")
-        os.environ["CF_ROW_CATALOG"] = str(catalog)
+        pinned = bool(os.environ.get("CF_ROW_RELEASE"))
+        if not pinned:
+            os.environ["CF_ROW_CATALOG"] = str(catalog)
         try:
-            with server(binary, database) as origin:
-                get(origin, "/api/first?workload=topics&role=reader")
+            if authored:
+                boot = json.loads(subprocess.check_output(
+                    [binary, "--bootstrap-retained-workload", database, "topics", PREDECESSOR],
+                    text=True,
+                ))
+                if boot != {"workload": "topics", "digest": PREDECESSOR}:
+                    raise ValueError("Unexpected retained Topics import layout")
+            else:
+                with server(binary, database) as origin:
+                    get(origin, "/api/first?workload=topics&role=reader")
             report = import_data(database, snapshot.read_bytes(), inherit_topic_classification)
+            if authored:
+                upgrade = json.loads(subprocess.check_output(
+                    [binary, "--upgrade-workload", database, "topics"], text=True,
+                ))
+                if (upgrade["from"], upgrade["to"], upgrade["lockRevision"]) != (PREDECESSOR, AUTHORED, 30):
+                    raise ValueError("The snapshot did not adopt the authored Topics clock")
+                report["activityClock"] = upgrade["to"]
             with server(binary, database) as origin:
                 first = get(origin, "/api/first?workload=topics&role=reader")
                 view = first["view"]["topics"]
@@ -175,10 +198,11 @@ def build(snapshot, directory, binary, *, inherit_topic_classification=False):
             subprocess.run([binary, "--verify-database", database], check=True, stdout=subprocess.DEVNULL)
             (directory/"import-report.json").write_text(encode(report)+"\n", encoding="utf-8")
         finally:
-            if existing is None:
-                del os.environ["CF_ROW_CATALOG"]
-            else:
-                os.environ["CF_ROW_CATALOG"] = existing
+            if not pinned:
+                if existing is None:
+                    del os.environ["CF_ROW_CATALOG"]
+                else:
+                    os.environ["CF_ROW_CATALOG"] = existing
     except BaseException:
         shutil.rmtree(directory)
         raise

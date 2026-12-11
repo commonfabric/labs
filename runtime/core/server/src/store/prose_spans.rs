@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-pub(super) const MAX_NUMBER: i64 = (1 << 53) - 1;
+use super::public_record::MAX_ITEM_NUMBER;
+
 const TITLE_LIMIT: usize = 160;
 pub(super) const LINK_LIMIT: usize = 50;
 const INLINE_LIMIT: usize = 100;
@@ -48,7 +49,7 @@ pub(super) fn mentions(body: &str) -> Vec<Mention<'_>> {
                                 && target.as_bytes().get(digits) == Some(&b']')
                                 && !target.starts_with('0')
                                 && let Ok(number) = target[..digits].parse::<i64>()
-                                && (1..=MAX_NUMBER).contains(&number)
+                                && (1..=MAX_ITEM_NUMBER).contains(&number)
                             {
                                 let end = cursor + 4 + digits;
                                 result.push(Mention {

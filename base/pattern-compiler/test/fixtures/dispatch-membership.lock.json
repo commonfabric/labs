@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "dispatch-membership",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "91ad9a0ec828c374a08062e582fbf244236866e79763300ba90980e8c223ecb2",
@@ -59,6 +59,21 @@
       "path": [
         "write",
         "report",
+        "parcels"
+      ]
+    },
+    {
+      "id": "43216b100d7ed9da47c867fcb528afef2e4b1b49309e02ce3d908529102ae75c",
+      "path": [
+        "verb",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "6e69dcc45fa520bd2c03785d82e89c099b94175aa91a0bf21e72dc0a96ba6398",
+      "path": [
+        "write",
+        "dispatch",
         "parcels"
       ]
     }

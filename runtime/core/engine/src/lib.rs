@@ -22,7 +22,9 @@ mod join;
 pub use flat_map::KeptFlatMap;
 mod row_source;
 use event_inputs::{EventFields, Shape};
-pub use expression::{EqualityWindow, HeldRowPrediction, PublicWindow, WindowParameter};
+pub use expression::{
+    EqualityOperand, EqualityWindow, HeldRowPrediction, PublicWindow, WindowParameter,
+};
 use expression::{Expr, InputScope, compile as compile_expr, eval};
 pub use row_source::{RowSource, iteration_row_bytes};
 mod prepared_view;
@@ -359,8 +361,7 @@ impl CompiledPlan {
                 true,
                 InputScope {
                     fields: event_inputs.get(&event),
-                    item: None,
-                    variant: None,
+                    ..InputScope::default()
                 },
             )?;
             events.insert(event, steps);
@@ -465,9 +466,10 @@ fn compile_steps(
                 else {
                     return Err(invalid("Iterate a declared event array"));
                 };
-                let Some((Shape::Array(element), true)) =
-                    source.shape(inputs.fields, None, inputs.variant)
-                else {
+                let Some((Shape::Array(element), true)) = source.shape(InputScope {
+                    item: None,
+                    ..inputs
+                }) else {
                     return Err(invalid("Iterate a required event array"));
                 };
                 let steps = array(object, "steps")?;
@@ -478,7 +480,7 @@ fn compile_steps(
                 let inner = InputScope {
                     fields: inputs.fields,
                     item: Some(element),
-                    variant: None,
+                    ..InputScope::default()
                 };
                 let body = compile_steps(tables, steps, false, locals, None, false, inner)?;
                 let Some((write, setup)) = body.split_last() else {
@@ -508,7 +510,7 @@ fn compile_steps(
                         "Target the update by a String key from the current element",
                     ));
                 };
-                let valid = |expr: &Expr| expr.input_loop_scalar(name);
+                let valid = |expr: &Expr| expr.bounded_input_scalar(Some(name));
                 if !body.iter().all(|step| {
                     step.condition.as_ref().is_none_or(valid)
                         && match &step.operation {
@@ -528,7 +530,7 @@ fn compile_steps(
                 let schema = table(tables, name)?;
                 if !access.reads_item()
                     || !matches!(
-                        access.shape(inputs.fields, Some(element), None),
+                        access.shape(inner),
                         Some((
                             Shape::Scalar {
                                 kind: FieldType::String,
@@ -914,6 +916,7 @@ impl Mutation {
             id: inputs.id,
             time: inputs.time,
             item: item.map(|(projected, _)| projected),
+            callback: None,
             base: inputs.source.map(|s| (s, &*touched)),
             fold_fuel: Some(inputs.fold_fuel),
             locals,
@@ -926,7 +929,7 @@ impl Mutation {
         let (name, key, fields, allocation) = match &self.operation {
             Instruction::EachInput { source, steps } => {
                 let members = source
-                    .read(inputs.args, None)
+                    .read(inputs.args, None, None)
                     .and_then(Value::as_array)
                     .ok_or_else(|| failure("invalid_args", "Expected a validated event array"))?;
                 let outer = locals.len();
@@ -1172,6 +1175,7 @@ struct Context<'a> {
     id: Option<&'a str>,
     time: Option<i64>,
     item: Option<&'a Value>,
+    callback: Option<&'a event_inputs::Callback<'a, Value>>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
     fold_fuel: Option<&'a Cell<u64>>,
     locals: &'a [Value],
@@ -1236,6 +1240,7 @@ impl CompiledPlan {
             id,
             time,
             item: None,
+            callback: None,
             base: None,
             fold_fuel: None,
             locals: &[],

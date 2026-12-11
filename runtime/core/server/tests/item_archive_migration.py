@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 from unittest.mock import patch
 
-from http_acceptance import Actor, call, running_server
+from http_acceptance import Actor, bootstrap_topics_v6, call, running_server
 from shared_chat import backup
 from topics_links import copy_database
 
@@ -46,6 +46,7 @@ def assert_archive_plan(db):
 def check(binary):
     with TemporaryDirectory(prefix="row-item-archive-") as temp:
         database = Path(temp) / "test.sqlite"
+        bootstrap_topics_v6(binary, database)
         with running_server(binary, database) as port:
             writer = Actor(port)
             writer.event("topics", "file", {"title": "Archive candidate", "body": "Durable"})

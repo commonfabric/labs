@@ -165,12 +165,9 @@ def measure_board(binary):
                     if sample >= 3:
                         samples.append(elapsed)
                 with closing(sqlite3.connect(database)) as db:
-                    sql = """SELECT a.row_key,a.stamp,a.metadata,r.body
-                        FROM row_activity_rank AS a INDEXED BY row_activity_rank_order
-                        JOIN row_activity_bindings AS b ON b.workload=a.workload
-                        JOIN rows AS r ON r.workload=a.workload AND r.scope=''
-                          AND r.relation=json_extract(b.descriptor,'$.relation') AND r.row_key=a.row_key
-                        WHERE a.workload=?1 ORDER BY a.stamp DESC,a.position DESC,a.row_key LIMIT ?2 OFFSET ?3"""
+                    sql = """SELECT row_key,stamp,metadata
+                        FROM row_activity_rank INDEXED BY row_activity_rank_order
+                        WHERE workload=?1 ORDER BY stamp DESC,position DESC,row_key LIMIT ?2 OFFSET ?3"""
                     plan = db.execute("EXPLAIN QUERY PLAN " + sql, ("topics", 51, 0)).fetchall()
                     assert any("row_activity_rank_order" in row[-1] for row in plan), plan
                     steps = 0

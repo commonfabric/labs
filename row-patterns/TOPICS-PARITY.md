@@ -12,9 +12,10 @@ references, legacy author migration and original command surfaces remain open.
 The upgraded board records admitted activity, comment counts and revisions in a
 companion relation written by the compiled handlers. The public window reads the
 clock at each item key. The stopped upgrade compares all retained ranks with the
-authored relation and preserves the original archive bytes. The startup catalog
-and original snapshot importer still use the earlier artifact.
-[Authored Topics activity](playable/topics-activity.tsx) ·
+authored relation and preserves the original archive bytes. Fresh boards start
+on this artifact. Snapshot imports stage the retained predecessor, import its
+archive, then adopt the current compiled handlers.
+[Authored Topics activity](playable/topics.tsx) ·
 [Upgrade and browser checks](../runtime/core/server/tests/topics_clock_upgrade.py).
 
 The comments relation is issuer-owned. The writer session and the compiled

@@ -114,6 +114,13 @@ jobs:
           bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           printf "Optional flatMap evaluation profile is %s compressed bytes\n" "$(gzip -n -9 -c target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm | wc -c)"
 
+      - name: Check authoring declarations, four survey sources and search references
+        working-directory: .
+        run: |
+          deno check --frozen base/pattern-language/test/authoring-types.tsx row-patterns/survey/{home,fabrichat,lunch-poll}/main.tsx row-patterns/survey/topics/main.ts
+          deno test --frozen --shuffle=10481 --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_SKIP_LIST base/pattern-language/test/search.test.ts
+          deno run --frozen --allow-read=runtime/core/oplib/vectors runtime/core/oplib/generate-vectors.ts --check
+
       - name: 🧪 Check the playable row sources
         run: deno task check-row-patterns
 
@@ -203,6 +210,7 @@ jobs:
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/composite_query.py target/debug/commonfabric-row-server
           python3 -B tests/composition/view_find.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/thread_window.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
@@ -245,6 +253,7 @@ jobs:
           python3 -B server/tests/public_search.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/topics_clock_upgrade.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/activity_rank.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_clock_upgrade.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server

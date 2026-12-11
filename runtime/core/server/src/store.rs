@@ -1019,6 +1019,7 @@ impl Store {
         room_access::install(&tx)?;
         item_archive::install(&tx)?;
         activity_rank::install(&tx)?;
+        window_pager::install(&tx)?;
         chat_files::install(&tx)?;
         upgrade::install(&tx)?;
         transform::install(&tx)?;
@@ -2232,11 +2233,7 @@ fn apply_event(
             public_search::apply(tx, name, program, &output["patches"])?;
         }
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
-            if !program
-                .activity_window
-                .as_ref()
-                .is_some_and(activity_rank::Window::authored_metadata)
-            {
+            if topics_search::retains_legacy_mentions(program) {
                 topics_search::apply(tx, &output["patches"])?;
             }
             if has_topic_activity {
@@ -2535,7 +2532,7 @@ fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
         (crate::HOME_PLAN, upgrade::HOME_V5, true),
-        (crate::TOPICS_PLAN, topics_activity::TOPICS_V6, false),
+        (crate::TOPICS_PLAN, topics_activity::TOPICS_V7, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V8, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();

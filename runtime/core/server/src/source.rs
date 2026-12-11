@@ -219,7 +219,7 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
     let mut bundle = String::new();
     for (name, source) in modules.as_object().into_iter().flatten() {
         if let Some(source) = source.as_str() {
-            // Verified module names are ASCII file stems followed by .child.tsx.
+            // Verified module names use a safe ASCII stem and a supported source suffix.
             write!(&mut links, r##"<li><a href="#{name}">{name}</a></li>"##)
                 .expect("write module link");
             write!(&mut bundle, "<section id=\"{name}\"><h2>{name}</h2><pre tabindex=\"0\" data-source-module><code>{}</code></pre></section>",

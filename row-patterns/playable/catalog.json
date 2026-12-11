@@ -172,9 +172,14 @@
     "source": "row-patterns/playable/topics.tsx",
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/topics-v6.json",
+        "digest": "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
+      },
+      {
         "path": "row-patterns/playable/history/topics-v5.json",
         "inheritPublicSearch": true,
-        "digest": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136"
+        "digest": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136",
+        "successor": "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
       },
       {
         "path": "row-patterns/playable/history/topics-v4.json",

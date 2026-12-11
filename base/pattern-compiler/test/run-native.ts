@@ -709,7 +709,63 @@ const firstMessage = JSON.stringify(["ada", "open"]);
 const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
+const topics: Fixture = {
+  source: playback("topics"),
+  tables: {
+    activityClocks: "public",
+    numbers: "public",
+    topics: "public-statement",
+    references: "public-statement",
+    comments: "public-statement",
+    commentChanges: "public-statement",
+    topicLinks: "public-statement",
+  },
+  events: [
+    ["ada", "file", { title: "  ", body: "" }],
+    ["ada", "file", { title: " First ", body: "  Text preserved  " }],
+    ["bea", "file", { title: "Second", body: "" }],
+    ["bea", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+    ["ada", "addReference", { sourceId: "[1]", targetId: "[3]" }],
+    ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+    ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
+    ["ada", "renameTopic", { topicId: "[1]", title: "Updated" }],
+    ["ada", "renameTopic", { topicId: "[1]", title: "Updated" }],
+    ["bea", "editTopicBody", { topicId: "[1]", body: "Other writer" }],
+    ["ada", "editTopicBody", { topicId: "[1]", body: "Updated body" }],
+    ["ada", "addComment", { topicId: "[1]", body: "Lunch?" }, "comment"],
+    ["bea", "editComment", {
+      topicId: "[1]",
+      commentId: firstComment,
+      body: "Peer",
+    }],
+    ["ada", "editComment", {
+      topicId: "[1]",
+      commentId: firstComment,
+      body: "Later",
+    }],
+    ["ada", "retractComment", { topicId: "[1]", commentId: firstComment }],
+    ["ada", "addLink", {
+      topicId: "[1]",
+      kind: "pr",
+      url: "https://example.test/pr/1",
+      label: "",
+    }, "link"],
+    ["bea", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
+    ["ada", "retractLink", { topicId: "[2]", linkId: '["ada","link"]' }],
+    ["ada", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
+  ],
+};
+
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/dispatch-with-policy.ts", import.meta.url),
+    tables: { parcels: "public" },
+    events: [
+      ["ada", "dispatch", { id: "cold", enabled: false, units: 10 }],
+      ["bea", "dispatch", { id: "small", enabled: true, units: 1 }],
+      ["bea", "dispatch", { id: "ready", enabled: true, units: 5 }],
+    ],
+  },
   {
     source: new URL("./fixtures/dispatch-membership.ts", import.meta.url),
     tables: { parcels: "public" },
@@ -733,6 +789,33 @@ const fixtures: Fixture[] = [
       ["ada", "queue", {
         key: "p1",
         filter: { states: ["ready"], from: 99 },
+      }],
+      ["ada", "dispatch", {
+        key: "p1",
+        routes: [],
+        embargoes: [],
+      }],
+      ["bea", "dispatch", {
+        key: "p1",
+        routes: [{ open: true, state: "ready", loads: [] }],
+        embargoes: ["ready"],
+      }],
+      ["bea", "dispatch", {
+        key: "p1",
+        routes: [
+          { open: false, state: "ready", loads: [] },
+          {
+            open: true,
+            state: "ready",
+            loads: [{ state: "queued", cleared: true }],
+          },
+          {
+            open: true,
+            state: "ready",
+            loads: [{ state: "ready", cleared: true }],
+          },
+        ],
+        embargoes: ["queued"],
       }],
       ["ada", "report", { key: "missing", filter: { states: [null] } }],
       ["bea", "report", {
@@ -1103,47 +1186,7 @@ const fixtures: Fixture[] = [
       ["bea", "activateRoom", { roomId: "general" }],
     ],
   },
-  {
-    source: playback("topics"),
-    tables: {
-      numbers: "public",
-      topics: "public-statement",
-      references: "public-statement",
-      comments: "public-statement",
-      commentChanges: "public-statement",
-      topicLinks: "public-statement",
-    },
-    events: [
-      ["ada", "file", { title: "  ", body: "" }],
-      ["ada", "file", { title: " First ", body: "  Text preserved  " }],
-      ["bea", "file", { title: "Second", body: "" }],
-      ["bea", "addReference", { sourceId: "[1]", targetId: "[2]" }],
-      ["ada", "addReference", { sourceId: "[1]", targetId: "[3]" }],
-      ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
-      ["ada", "addReference", { sourceId: "[1]", targetId: "[2]" }],
-      ["ada", "addComment", { topicId: "[1]", body: "Lunch?" }, "comment"],
-      ["bea", "editComment", {
-        topicId: "[1]",
-        commentId: firstComment,
-        body: "Peer",
-      }],
-      ["ada", "editComment", {
-        topicId: "[1]",
-        commentId: firstComment,
-        body: "Later",
-      }],
-      ["ada", "retractComment", { topicId: "[1]", commentId: firstComment }],
-      ["ada", "addLink", {
-        topicId: "[1]",
-        kind: "pr",
-        url: "https://example.test/pr/1",
-        label: "",
-      }, "link"],
-      ["bea", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
-      ["ada", "retractLink", { topicId: "[2]", linkId: '["ada","link"]' }],
-      ["ada", "retractLink", { topicId: "[1]", linkId: '["ada","link"]' }],
-    ],
-  },
+  topics,
   {
     source: playback("lunch_poll"),
     rollover: true,
@@ -1295,6 +1338,73 @@ const fixtures: Fixture[] = [
       ["ada", "chooseRoute", { route: "A" }],
       ["bea", "chooseRoute", { route: "B" }],
       ["ada", "chooseRoute", { route: "missing" }],
+    ],
+  },
+  {
+    source: new URL(
+      "../../../row-patterns/samples/thread-window.ts",
+      import.meta.url,
+    ),
+    canonicalRowOrder: true,
+    tables: {
+      comments: "public",
+      drafts: "own-statement",
+      preferences: "self-relation",
+    },
+    events: [
+      ["ada", "recordComment", {
+        key: "z",
+        topic: "A",
+        body: "Second tie",
+        postedAt: 1,
+        removed: false,
+      }],
+      ["bea", "recordComment", {
+        key: "a",
+        topic: "A",
+        body: "First tie",
+        postedAt: 1,
+        removed: false,
+      }],
+      ["ada", "recordComment", {
+        key: "b",
+        topic: "A",
+        body: "Removed",
+        postedAt: 0,
+        removed: true,
+      }],
+      ["ada", "recordComment", {
+        key: "c",
+        topic: "B",
+        body: "Unrelated topic",
+        postedAt: 0,
+        removed: false,
+      }],
+      ["ada", "recordDraft", {
+        key: "a",
+        topic: "A",
+        body: "Early",
+        postedAt: 1,
+        removed: false,
+      }],
+      ["ada", "recordDraft", {
+        key: "b",
+        topic: "A",
+        body: "Late",
+        postedAt: 5,
+        removed: false,
+      }],
+      ["bea", "recordDraft", {
+        key: "a",
+        topic: "A",
+        body: "Private",
+        postedAt: 6,
+        removed: false,
+      }],
+      ["ada", "chooseTopic", { topic: "A" }],
+      ["bea", "chooseTopic", { topic: "A" }],
+      ["ada", "chooseTopic", { topic: "B" }],
+      ["ada", "chooseTopic", { topic: "Missing" }],
     ],
   },
 ];

@@ -1,4 +1,4 @@
-/** Common authoring imports and the name grammar for sibling child modules. */
+/** Common authoring imports and the name grammar for sibling modules. */
 
 import { fromFileUrl } from "@std/path";
 
@@ -16,6 +16,7 @@ export const permitted = new Map([
   ["./authoring.ts", authoring],
 ]);
 
+export const helperImport = /^\.\/[a-zA-Z0-9_-]+\.ts$/;
 export const childImport = /^\.\/[a-zA-Z0-9_-]+\.child\.tsx$/;
 
 export const search = fromFileUrl(

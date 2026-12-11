@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 from http_acceptance import Actor, call
-from installed_pattern import ROOT, host, loader
+from installed_pattern import ROOT, host
 from topics_mentions import IMPORTER, archive_hash, synthetic_snapshot
 
 
@@ -44,11 +44,21 @@ def check(binary, snapshot, browser=False):
     with TemporaryDirectory(dir="/tmp", prefix="crr-clock-") as folder:
         root = Path(folder)
         db, revision, operator = root / "prior.sqlite", root / "next.sqlite", root / "op"
-        source = ROOT / "row-patterns/playable/topics-activity.tsx"
-        artifact = root / "authored.json"
-        artifact.write_bytes(loader.compile_source(source, source.with_suffix(".lock.json"), "Topics"))
-        with host(binary, db, operator, 0) as (_, port):
-            Actor(port).view("topics")
+        subprocess.run(
+            [binary, "--bootstrap-retained-workload", db, "topics", IMPORTER.PREDECESSOR],
+            cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
+        )
+        repeated = subprocess.run(
+            [binary, "--bootstrap-retained-workload", db, "topics", IMPORTER.PREDECESSOR],
+            cwd=ROOT, capture_output=True, timeout=15,
+        )
+        assert repeated.returncode != 0
+        with host(binary, root / "fresh.sqlite", operator, 0) as (_, fresh_port):
+            fresh_actor = Actor(fresh_port)
+            fresh_actor.event("topics", "file", {"title": "Authored default", "body": ""})
+            fresh_frame = call(fresh_port, "/api/first?workload=topics", fresh_actor.cookie)[0]
+            assert fresh_frame["descriptor"]["digest"] == IMPORTER.AUTHORED
+            assert fresh_frame["view"]["topics"][0]["activity"]["createdAt"] > 0
         contents = snapshot.read_bytes() if snapshot else synthetic_snapshot()
         if not snapshot:
             future_capture = json.loads(contents)
@@ -57,7 +67,7 @@ def check(binary, snapshot, browser=False):
         imported = IMPORTER.import_data(db, contents, inherit_topic_classification=bool(snapshot))
         event_id = str(uuid4())
         args = {"title": "An authored activity baseline", "body": "Baseline"}
-        with host(binary, db, operator, port) as (_, port):
+        with host(binary, db, operator, 0) as (_, port):
             owner, peer = Actor(port), Actor(port)
             prior = owner.event("topics", "file", args, event_id=event_id)
             key = f"[{imported['maxNumericId'] + 1}]"
@@ -68,7 +78,7 @@ def check(binary, snapshot, browser=False):
         assert original[1] == imported["topics"]
         backup(db, revision)
         upgrade = json.loads(subprocess.check_output(
-            [binary, "--upgrade-workload", revision, "topics", artifact], cwd=ROOT, text=True,
+            [binary, "--upgrade-workload", revision, "topics"], cwd=ROOT, text=True,
         ))
         assert upgrade["from"] != upgrade["to"]
         assert read_activity(revision) == original
@@ -115,6 +125,13 @@ def check(binary, snapshot, browser=False):
             assert owner.event("topics", "file", args, event_id=event_id) == prior
         assert read_activity(db) == original
         assert read_activity(revision)[:2] == original[:2]
+        seed = root / "capture.json"
+        seed.write_bytes(synthetic_snapshot())
+        imported_board = root / "imported"
+        imported_default = IMPORTER.build(seed, imported_board, binary)
+        assert imported_default["activityClock"] == IMPORTER.AUTHORED
+        migrated = read_activity(imported_board / "topics.sqlite")
+        assert migrated[1] == len(migrated[2]) == imported_default["topics"]
         print(f"Verified retained and authored activity clocks and paired rollback across {original[1]} archived Topics")
 
 

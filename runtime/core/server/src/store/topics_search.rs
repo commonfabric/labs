@@ -26,6 +26,10 @@ pub(super) fn supported(program: &Program) -> bool {
         )
 }
 
+pub(super) fn retains_legacy_mentions(program: &Program) -> bool {
+    program.digest != topics_activity::TOPICS_V7
+}
+
 fn installed_revision(connection: &Connection, program: &Program) -> Result<Option<i64>> {
     let stored: Option<(String, i64)> = connection
         .query_row(
@@ -61,7 +65,7 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     if topics_activity::supported(program) {
         topics_activity::install(&tx)?;
     }
-    if program.digest != topics_activity::TOPICS_V7 {
+    if retains_legacy_mentions(program) {
         topics_mentions::install(&tx)?;
     }
     if super::topics_links::supported(program) && program.digest != topics_activity::TOPICS_V7 {
@@ -269,7 +273,7 @@ pub(super) fn enrich_detail(
             topics_activity::discussion(connection, program, key, discussion_slice)?
         };
     }
-    if program.public_prose_references.is_none() {
+    if program.public_prose_references.is_none() && retains_legacy_mentions(program) {
         topics_mentions::detail(connection, topic)?;
     }
     if super::topics_links::supported(program)

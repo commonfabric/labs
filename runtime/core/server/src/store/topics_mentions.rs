@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-use super::prose_spans::{LINK_LIMIT, MAX_NUMBER, excerpt, mentions, render};
+use super::prose_spans::{LINK_LIMIT, excerpt, mentions, render};
+use super::public_record::item_number;
 const INCOMING: &str = "SELECT m.source_number,r.row_key,json_extract(r.body,'$.number'),substr(json_extract(r.body,'$.title'),1,161)
           FROM row_topic_mentions AS m INDEXED BY row_topic_mentions_target CROSS JOIN rows AS r
             ON r.workload='topics' AND r.scope='' AND r.relation='topics'
@@ -86,10 +87,8 @@ fn corrupt() -> Failure {
 }
 
 fn stored_number(entry: &Value) -> Option<i64> {
-    let number = entry["number"]
-        .as_i64()
-        .filter(|num| (1..=MAX_NUMBER).contains(num))?;
-    (entry["key"] == format!("[{number}]")).then_some(number)
+    let number = item_number(entry["key"].as_str()?)?;
+    (entry["number"].as_i64() == Some(number)).then_some(number)
 }
 
 fn link(row: &rusqlite::Row<'_>) -> Result<(i64, Value)> {

@@ -32,6 +32,16 @@ def check(binary):
     assert debug["planDigest"] == loader.digest(artifact["plan"]) == plan_hash
     assert debug["digest"] == loader.digest({key: value for key, value in debug.items() if key != "digest"})
 
+    sibling_source = ROOT / "base/pattern-compiler/test/fixtures/dispatch-with-policy.ts"
+    sibling_lock = sibling_source.with_suffix(".lock.json")
+    sibling = json.loads(loader.compile_source(sibling_source, sibling_lock, "Parcel dispatch", debug=True))
+    helper_name = "dispatch-policy.ts"
+    assert sibling["display"]["sourceModules"] == {helper_name: sibling_source.with_name(helper_name).read_text()}
+    sibling_debug = sibling["display"]["debug"]
+    assert sibling_debug["sourceDigest"] == loader.digest({
+        "source": sibling["source"], "sourceModules": sibling["display"]["sourceModules"]
+    })
+
     with tempfile.TemporaryDirectory(prefix="row-source-debug-") as folder, \
          tempfile.TemporaryDirectory(prefix="row-op-", dir="/tmp") as operator:
         database = Path(folder, "debug.sqlite")
@@ -59,7 +69,36 @@ def check(binary):
             for name, payload in [("ordinary", ordinary), ("traced", artifact)]:
                 assert loader.install(operator, "default", name, json.dumps(payload))["digest"] == plan_hash
             assert loader.install(operator, "default", "guarded", json.dumps(guarded))["installed"]
+            tampered = deepcopy(sibling)
+            tampered["display"]["sourceModules"][helper_name] += "\n"
+            try:
+                loader.install(operator, "default", "tampered-helper", json.dumps(tampered))
+            except ValueError as error:
+                assert "Invalid source debug map" in str(error), error
+            else:
+                raise AssertionError("Tampered helper source installed with stale debug metadata")
+            malformed = deepcopy(sibling)
+            malformed["display"].pop("debug")
+            malformed["display"]["sourceModules"] = {"../dispatch-policy.ts": ""}
+            try:
+                loader.install(operator, "default", "malformed-helper", json.dumps(malformed))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("An out-of-bundle module name installed")
+            assert loader.install(operator, "default", "parcel-dispatch", json.dumps(sibling))["installed"]
+            with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                client.request("GET", "/source/parcel-dispatch")
+                with client.getresponse() as response:
+                    assert response.status == 200
+                    page = response.read().decode()
+                    assert 'id="dispatch-policy.ts"' in page and "units &gt;= minimum" in page
             actor = Actor(port)
+            blocked = {"id": "blocked", "enabled": False, "units": 5}
+            event_id = str(uuid.uuid4())
+            actor.event("parcel-dispatch", "dispatch", blocked, event_id=event_id, status=422)
+            actor.event("parcel-dispatch", "dispatch", {"id": "allowed", "enabled": True, "units": 5})
+            assert actor.view("parcel-dispatch")["parcels"] == [{"id": "allowed", "remaining": 3}]
             args = {"title": "  "}
             event = str(uuid.uuid4())
             standard = actor.event("ordinary", "add", args, event_id=event, status=422)
@@ -106,6 +145,7 @@ def check(binary):
         with host(binary, database, operator, port):
             assert actor.event("traced", "add", args, event_id=event, status=422) == refusal
             assert operator_get(operator, route, 200) == note
+            assert actor.view("parcel-dispatch")["parcels"] == [{"id": "allowed", "remaining": 3}]
     print("Source debug map exactness, operator attribution, public refusal shape and restart passed")
 
 

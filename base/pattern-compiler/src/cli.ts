@@ -102,7 +102,7 @@ if (source === "--array-kernel" && option && value === undefined) {
       collections,
       fieldLock,
       source: authoringSource,
-      ...(title || template || debugSection || queryBinding ||
+      ...(title || template || sourceModules || debugSection || queryBinding ||
           publicReferenceLookup ||
           publicActivityWindow || publicItemRoute || publicItemArchive ||
           publicItemChildWindow || publicItemEditedWindow ||
