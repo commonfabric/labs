@@ -1,6 +1,7 @@
 //! Space-local label interning and memoization over immutable entries.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +50,7 @@ pub struct MemoPosition {
 pub enum KernelFault {
     UnknownLabel(LabelId),
     LabelIdsExhausted,
+    InvalidExpiryClause,
     StaleMemoPosition {
         current: MemoPosition,
         proposed: MemoPosition,
@@ -64,6 +66,7 @@ impl fmt::Display for KernelFault {
         match self {
             Self::UnknownLabel(id) => write!(formatter, "unknown label ID {id:?}"),
             Self::LabelIdsExhausted => formatter.write_str("label IDs exhausted"),
+            Self::InvalidExpiryClause => formatter.write_str("expiry must be a singleton clause"),
             Self::StaleMemoPosition { current, proposed } => {
                 write!(
                     formatter,
@@ -81,6 +84,12 @@ impl fmt::Display for KernelFault {
 }
 
 impl std::error::Error for KernelFault {}
+
+impl From<Infallible> for KernelFault {
+    fn from(error: Infallible) -> Self {
+        match error {}
+    }
+}
 
 /// In-memory dictionary for one space. Labels retain their meaning as the
 /// policy and grant snapshots advance.
@@ -156,9 +165,12 @@ impl LabelDictionary {
         Ok(())
     }
 
-    /// Interns the class and retains the resolved deadlines on the returned label.
-    pub fn intern(&mut self, label: impl Into<FactoredLabel>) -> Result<TimedLabel, KernelFault> {
-        let label = label.into();
+    /// Interns a validated class and retains the resolved deadlines on the returned label.
+    pub fn intern(
+        &mut self,
+        label: impl TryInto<FactoredLabel, Error: Into<KernelFault>>,
+    ) -> Result<TimedLabel, KernelFault> {
+        let label = label.try_into().map_err(Into::into)?;
         let (shape, resolved) = if label.has_deadlines() {
             (label.class_shape(), Some(Arc::new(label)))
         } else {
@@ -315,6 +327,26 @@ mod tests {
 
     fn expires_at(deadline: u64) -> Label {
         readers(&[Atom::Expires(deadline)])
+    }
+
+    #[test]
+    fn rejects_disjunctive_expiry_before_normalizing_a_label() {
+        let mut dictionary = LabelDictionary::new();
+        let alice = Atom::User("did:key:alice".into());
+        let mixed = vec![alice.clone(), Atom::Expires(30)];
+        for confidentiality in [
+            vec![mixed.clone()],
+            vec![vec![alice], mixed],
+            vec![vec![Atom::Expires(30), Atom::Expires(60)]],
+        ] {
+            assert_eq!(
+                dictionary.intern(Label {
+                    confidentiality,
+                    ..Label::default()
+                }),
+                Err(KernelFault::InvalidExpiryClause)
+            );
+        }
     }
 
     #[test]

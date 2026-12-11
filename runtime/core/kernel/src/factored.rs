@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::{
-    Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal, can_access, can_write,
-    is_more_restrictive_cnf, join_labels,
+    Atom, Clause, Confidentiality, IntegrityAtom, KernelFault, Label, Principal, can_access,
+    can_write, is_more_restrictive_cnf, join_labels,
 };
 
 /// LABEL-62's atomic factor: default ceiling OR (lower ceiling AND release
@@ -24,8 +24,23 @@ struct ExchangeParts {
 }
 
 impl ExchangeUnit {
-    /// Keeps the three components in their separate roles within the factor.
+    /// Validates each component before keeping it in its own role in the factor.
     pub fn new(
+        default_ceiling: Confidentiality,
+        lower_ceiling: Confidentiality,
+        release_condition: Confidentiality,
+    ) -> Result<Self, KernelFault> {
+        validate_expiry_clauses(&default_ceiling)?;
+        validate_expiry_clauses(&lower_ceiling)?;
+        validate_expiry_clauses(&release_condition)?;
+        Ok(Self::canonicalize(
+            default_ceiling,
+            lower_ceiling,
+            release_condition,
+        ))
+    }
+
+    fn canonicalize(
         default_ceiling: Confidentiality,
         lower_ceiling: Confidentiality,
         release_condition: Confidentiality,
@@ -51,7 +66,7 @@ impl ExchangeUnit {
 
     fn class_shape(&self) -> Self {
         let parts = &self.parts;
-        Self::new(
+        Self::canonicalize(
             mask_deadlines(&parts.default_ceiling.confidentiality),
             mask_deadlines(&parts.lower_ceiling.confidentiality),
             mask_deadlines(&parts.release_condition.confidentiality),
@@ -94,8 +109,13 @@ pub struct FactoredLabel {
 }
 
 impl FactoredLabel {
-    /// Canonicalizes the plain part and keeps exchange units intact.
-    pub fn new(mut plain: Label, mut exchange_units: Vec<ExchangeUnit>) -> Self {
+    /// Validates and canonicalizes the plain part and keeps exchange units intact.
+    pub fn new(plain: Label, exchange_units: Vec<ExchangeUnit>) -> Result<Self, KernelFault> {
+        validate_expiry_clauses(&plain.confidentiality)?;
+        Ok(Self::canonicalize(plain, exchange_units))
+    }
+
+    fn canonicalize(mut plain: Label, mut exchange_units: Vec<ExchangeUnit>) -> Self {
         plain.confidentiality = normalize_confidentiality(plain.confidentiality);
         plain.integrity.sort_unstable();
         plain.integrity.dedup();
@@ -128,7 +148,7 @@ impl FactoredLabel {
     }
 
     pub(crate) fn class_shape(&self) -> Self {
-        Self::new(
+        Self::canonicalize(
             Label {
                 confidentiality: mask_deadlines(self.confidentiality()),
                 integrity: self.integrity().to_vec(),
@@ -157,7 +177,7 @@ impl FactoredLabel {
     }
 
     pub(crate) fn join(&self, other: &Self) -> Self {
-        Self::new(
+        Self::canonicalize(
             join_labels(&self.plain, &other.plain),
             self.exchange_units
                 .iter()
@@ -198,10 +218,22 @@ impl FactoredLabel {
     }
 }
 
-impl From<Label> for FactoredLabel {
-    fn from(label: Label) -> Self {
+impl TryFrom<Label> for FactoredLabel {
+    type Error = KernelFault;
+
+    fn try_from(label: Label) -> Result<Self, Self::Error> {
         Self::new(label, Vec::new())
     }
+}
+
+/// Requires expiry to be a separate conjunct as specified by §3.1.8.
+fn validate_expiry_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+    if clauses.iter().any(|clause| {
+        clause.len() > 1 && clause.iter().any(|atom| matches!(atom, Atom::Expires(_)))
+    }) {
+        return Err(KernelFault::InvalidExpiryClause);
+    }
+    Ok(())
 }
 
 pub(crate) fn needs_time(clauses: &[Clause]) -> bool {
@@ -270,6 +302,18 @@ mod tests {
     use crate::LabelDictionary;
 
     #[test]
+    fn rejects_disjunctive_expiry_in_each_exchange_component() {
+        let mixed = vec![vec![Atom::User("did:key:alice".into()), Atom::Expires(30)]];
+        for unit in [
+            ExchangeUnit::new(mixed.clone(), vec![], vec![]),
+            ExchangeUnit::new(vec![], mixed.clone(), vec![]),
+            ExchangeUnit::new(vec![], vec![], mixed),
+        ] {
+            assert_eq!(unit, Err(KernelFault::InvalidExpiryClause));
+        }
+    }
+
+    #[test]
     fn interns_one_exchange_unit_across_different_labels() {
         let unit = || {
             ExchangeUnit::new(
@@ -277,19 +321,23 @@ mod tests {
                 vec![vec![Atom::User("did:key:bob".into())]],
                 vec![vec![Atom::Expires(100)]],
             )
+            .unwrap()
         };
         let mut dictionary = LabelDictionary::new();
         let unit_only = dictionary
-            .intern(FactoredLabel::new(Label::default(), vec![unit()]))
+            .intern(FactoredLabel::new(Label::default(), vec![unit()]).unwrap())
             .unwrap();
         let with_clause = dictionary
-            .intern(FactoredLabel::new(
-                Label {
-                    confidentiality: vec![vec![Atom::User("did:key:carol".into())]],
-                    integrity: Vec::new(),
-                },
-                vec![unit()],
-            ))
+            .intern(
+                FactoredLabel::new(
+                    Label {
+                        confidentiality: vec![vec![Atom::User("did:key:carol".into())]],
+                        integrity: Vec::new(),
+                    },
+                    vec![unit()],
+                )
+                .unwrap(),
+            )
             .unwrap();
         assert_ne!(unit_only.class_id(), with_clause.class_id());
         let first = dictionary.get(unit_only.class_id()).unwrap();

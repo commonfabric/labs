@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use crate::{Atom, ExternalIngest, IngestKind, IntegrityAtom};
+use crate::{Atom, ExternalIngest, IngestKind, IntegrityAtom, RuntimeEnvironment};
 
 /// An integrity requirement after the caller has resolved any policy variables.
 /// A missing field imposes no pattern constraint on that field.
@@ -124,7 +124,11 @@ impl IntegrityPattern {
                 },
             ) => {
                 accepts(policy_id, Some(actual_policy))
-                    && accepts(enforcer, actual_enforcer.as_ref())
+                    && enforcer.as_ref().is_none_or(|pattern| {
+                        actual_enforcer
+                            .as_ref()
+                            .is_some_and(|actual| enforcer_matches(pattern, actual))
+                    })
             }
             (
                 Self::AuthoredBy { sender, message_id },
@@ -190,6 +194,61 @@ impl IntegrityPattern {
             }
             _ => false,
         }
+    }
+}
+
+/// Matches the specified fields of a resolved enforcer pattern (§4.3.3).
+fn enforcer_matches(pattern: &Atom, actual: &Atom) -> bool {
+    let (
+        Atom::Runtime {
+            environment: pattern,
+        },
+        Atom::Runtime {
+            environment: actual,
+        },
+    ) = (pattern, actual)
+    else {
+        return pattern == actual;
+    };
+
+    match (pattern, actual) {
+        (
+            RuntimeEnvironment::Local {
+                device_id,
+                platform,
+                app_id,
+                attestation,
+            },
+            RuntimeEnvironment::Local {
+                device_id: actual_device,
+                platform: actual_platform,
+                app_id: actual_app,
+                attestation: actual_attestation,
+            },
+        ) => {
+            device_id == actual_device
+                && accepts(platform, actual_platform.as_ref())
+                && accepts(app_id, actual_app.as_ref())
+                && accepts(attestation, actual_attestation.as_ref())
+        }
+        (
+            RuntimeEnvironment::Server {
+                operator,
+                image_hash,
+                attestation,
+            },
+            RuntimeEnvironment::Server {
+                operator: actual_operator,
+                image_hash: actual_image,
+                attestation: actual_attestation,
+            },
+        ) => {
+            operator == actual_operator
+                && accepts(image_hash, actual_image.as_ref())
+                && accepts(attestation, actual_attestation.as_ref())
+        }
+        // Confidential environments specify every field.
+        _ => pattern == actual,
     }
 }
 

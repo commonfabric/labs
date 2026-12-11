@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::{
     Atom, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel, FlowVerdict,
-    IntegrityAtom, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern, Label,
+    IntegrityAtom, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern, KernelFault, Label,
     LabelDictionary, LabelExpr, MemoPosition, TimedLabel, UnknownPolicy, check_flows,
     integrity_satisfies_floor, make_principal,
 };
@@ -45,8 +45,10 @@ struct ExchangeVector {
     release_condition: Confidentiality,
 }
 
-impl From<LabelVector> for FactoredLabel {
-    fn from(vector: LabelVector) -> Self {
+impl TryFrom<LabelVector> for FactoredLabel {
+    type Error = KernelFault;
+
+    fn try_from(vector: LabelVector) -> Result<Self, Self::Error> {
         Self::new(
             Label {
                 confidentiality: vector.confidentiality,
@@ -62,7 +64,7 @@ impl From<LabelVector> for FactoredLabel {
                         unit.release_condition,
                     )
                 })
-                .collect(),
+                .collect::<Result<_, _>>()?,
         )
     }
 }
@@ -181,7 +183,7 @@ fn intern_labels(
     let mut dictionary = LabelDictionary::new();
     let ids = labels
         .into_iter()
-        .map(|(name, label)| (name, dictionary.intern(FactoredLabel::from(label)).unwrap()))
+        .map(|(name, label)| (name, dictionary.intern(label).unwrap()))
         .collect();
     (dictionary, ids)
 }
@@ -303,7 +305,7 @@ fn check_flows_matches_kernel_vectors_without_a_space_or_store() {
     } = vectors();
     let labels: BTreeMap<_, _> = labels
         .into_iter()
-        .map(|(name, label)| (name, FactoredLabel::from(label)))
+        .map(|(name, label)| (name, FactoredLabel::try_from(label).unwrap()))
         .collect();
     let policies: Vec<_> = policies
         .iter()

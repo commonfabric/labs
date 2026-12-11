@@ -247,11 +247,19 @@
         }
       ]
     },
+    "untimedUnit": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [[{ "displayable_to_user": "did:key:bob" }]]
+        }
+      ]
+    },
     "flatUnit": {
       "confidentiality": [
         [{ "user": "did:key:alice" }, { "user": "did:key:bob" }],
-        [{ "user": "did:key:alice" }, { "displayable_to_user": "did:key:bob" }],
-        [{ "user": "did:key:alice" }, { "expires": 30 }]
+        [{ "user": "did:key:alice" }, { "displayable_to_user": "did:key:bob" }]
       ]
     },
     "unitWithPlain": {
@@ -437,6 +445,26 @@
                   "kind": "server",
                   "operator": "did:key:operator",
                   "image_hash": "sha256:runtime-image"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "matches a runtime enforcer by server operator alone",
+      "label": "runtimeEnforcedCertification",
+      "required": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": {
+              "runtime": {
+                "environment": {
+                  "kind": "server",
+                  "operator": "did:key:operator"
                 }
               }
             }
@@ -792,7 +820,7 @@
     },
     {
       "name": "compares a factored label with its flat meaning",
-      "left": "mainUnit",
+      "left": "untimedUnit",
       "right": "flatUnit",
       "sameId": false,
       "equivalent": true

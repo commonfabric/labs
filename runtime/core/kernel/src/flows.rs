@@ -77,7 +77,8 @@ fn resolve(
                     }
                     DeclaredPolicy::FactoredConfidentialityOnly(label) => label.static_label(),
                     DeclaredPolicy::Runtime => None,
-                };
+                }
+                .filter(|label| label.integrity.is_empty());
                 match declared {
                     Some(label) if !dynamic => labels.push(label),
                     None => dynamic = true,
@@ -109,7 +110,7 @@ fn join(labels: &[&Label]) -> Label {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Atom;
+    use crate::{Atom, IntegrityAtom};
 
     #[test]
     fn policy_checks_classify_declared_branch_and_call_dependent_writes() {
@@ -157,6 +158,44 @@ mod tests {
                 FlowVerdict::NotStatic,
             ])
         );
+    }
+
+    #[test]
+    fn defers_integrity_bearing_policies_to_runtime() {
+        let certified = Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "safety".into(),
+                enforcer: None,
+            }],
+            ..Label::default()
+        };
+        let factored = FactoredLabel::try_from(certified.clone()).unwrap();
+        let public = Label::default();
+        let policies = [
+            DeclaredPolicy::ConfidentialityOnly(&public),
+            DeclaredPolicy::ConfidentialityOnly(&certified),
+            DeclaredPolicy::FactoredConfidentialityOnly(&factored),
+        ];
+        let public = LabelExpr::Declared(0);
+        for id in [1, 2] {
+            let certified = LabelExpr::Declared(id);
+            let joined = LabelExpr::Join(&[LabelExpr::Declared(0), LabelExpr::Declared(id)]);
+            assert_eq!(
+                check_flows(
+                    &policies,
+                    &[
+                        (&certified, &public),
+                        (&public, &certified),
+                        (&joined, &public)
+                    ]
+                ),
+                Ok(vec![
+                    FlowVerdict::NotStatic,
+                    FlowVerdict::NotStatic,
+                    FlowVerdict::NotStatic,
+                ])
+            );
+        }
     }
 
     #[test]
