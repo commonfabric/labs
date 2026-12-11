@@ -5,11 +5,11 @@ use std::fmt::Write;
 
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldId, FunctionId, IndexDef, NestedMember, Operator, OrderColumn,
-    OrderKey, RelationId, RelationSource, TypeDef, TypeId,
+    OrderKey, RelationId, RelationSource, TypeId,
 };
 use serde::{Deserialize, Serialize};
 
-use super::{Index, RelationKey, Value, key::Kind};
+use super::{Index, RelationKey, Value, key::Kind, semantic::FieldTypeShape};
 
 pub(crate) const METADATA: &str = r"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
@@ -64,6 +64,7 @@ pub(crate) struct Schema {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Field {
     pub(crate) kind: Kind,
+    pub(super) shape: FieldTypeShape,
     pub(crate) column: bool,
     pub(crate) reference: bool,
     pub(crate) path: Option<(u32, Vec<Member>)>,
@@ -112,6 +113,16 @@ pub(crate) fn index_id(name: &str) -> Index {
         Index::Declared(id.parse().expect("generated declared name"))
     } else {
         Index::Owner
+    }
+}
+
+impl Field {
+    pub(crate) fn same_type(&self, other: &Self) -> bool {
+        self.shape == other.shape
+    }
+
+    pub(crate) fn accepts(&self, value: &Value) -> bool {
+        self.shape.ty.accepts(value)
     }
 }
 
@@ -238,7 +249,8 @@ impl Schema {
                 }
                 let mut fields = BTreeMap::new();
                 for (&field, def) in &relation.fields {
-                    let kind = kind(plan, def.ty.ty)?;
+                    let shape = FieldTypeShape::derive(plan, &def.ty)?;
+                    let kind = shape.ty.kind();
                     let column = columns.contains(&field)
                         || def.storage == commonfabric_core_ir::plan::StorageClass::Column;
                     let reference = kind == Kind::Ref;
@@ -274,6 +286,7 @@ impl Schema {
                     fields.insert(
                         field.0,
                         Field {
+                            shape,
                             kind,
                             column,
                             reference,
@@ -301,37 +314,54 @@ impl Schema {
             .collect()
     }
 
-    pub(crate) fn separate_nested(
+    /// Validates the logical values and moves named paths into their own slots.
+    pub(crate) fn normalize_values(
         &self,
-        fields: &mut BTreeMap<u32, Value>,
+        fields: &mut std::borrow::Cow<'_, BTreeMap<u32, Value>>,
     ) -> Result<(), &'static str> {
         let mut paths = self
             .fields
             .iter()
             .filter_map(|(&id, field)| {
-                field
-                    .path
-                    .as_ref()
-                    .map(|(root, path)| (id, *root, path.as_slice()))
+                let (root, path) = field.path.as_ref()?;
+                Some((id, *root, path.as_slice()))
             })
             .collect::<Vec<_>>();
-        // A child must be moved before the enclosing value moves to its own field.
-        paths.sort_by_key(|(_, _, path)| std::cmp::Reverse(path.len()));
-        for (id, root, path) in paths {
-            let Some(value) = fields
+        if paths.is_empty() {
+            return self.validate_values(fields);
+        }
+
+        // Restore parent slots first so newly selected children can be moved
+        // out of an enclosing slot that was already hoisted by an older plan.
+        paths.sort_by_key(|(_, _, path)| path.len());
+        let fields = fields.to_mut();
+        for &(id, root, path) in &paths {
+            if fields.contains_key(&root)
+                && let Some(value) = fields.remove(&id)
+            {
+                restore_nested(fields.get_mut(&root).expect("present root"), path, value)?;
+            }
+        }
+        self.validate_values(fields)?;
+        for (id, root, path) in paths.into_iter().rev() {
+            if let Some(value) = fields
                 .get_mut(&root)
                 .and_then(|root| remove_nested(root, path))
-            else {
-                continue;
-            };
-            match fields.entry(id) {
-                std::collections::btree_map::Entry::Vacant(field) => {
-                    field.insert(value);
-                }
-                std::collections::btree_map::Entry::Occupied(field) if *field.get() == value => {}
-                std::collections::btree_map::Entry::Occupied(_) => {
-                    return Err("Conflicting values for a nested field");
-                }
+            {
+                fields.insert(id, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_values(&self, fields: &BTreeMap<u32, Value>) -> Result<(), &'static str> {
+        for (&id, field) in &self.fields {
+            let value = fields.get(&id).or_else(|| {
+                let (root, path) = field.path.as_ref()?;
+                nested_value(fields.get(root)?, path)
+            });
+            if value.is_some_and(|value| !field.accepts(value)) {
+                return Err("Row value differs from its stored semantic type");
             }
         }
         Ok(())
@@ -396,7 +426,7 @@ impl Schema {
         )];
         for (name, access) in &self.indexes {
             for reversed in [false, true] {
-                let order = self.order(access, reversed);
+                let order = self.order(access, reversed, 0);
                 let index = physical_index(table, name, reversed);
                 indexes.push(format!(
                     "CREATE INDEX {index} ON {table} (v_{name}, {order})"
@@ -406,9 +436,10 @@ impl Schema {
         indexes
     }
 
-    pub(crate) fn order(&self, access: &Access, reversed: bool) -> String {
+    pub(crate) fn order(&self, access: &Access, reversed: bool, prefix: usize) -> String {
         let mut order = Vec::new();
-        for &(column, descending) in &access.keys {
+        // SQLite can scan the index in suffix order once these terms are fixed.
+        for &(column, descending) in &access.keys[prefix..] {
             let (name, key, _) = self.column(column);
             if matches!(column, Column::Field(_) | Column::Occurrence) {
                 order.push(format!("({name} IS NULL) ASC"));
@@ -422,6 +453,15 @@ impl Schema {
         order.join(", ")
     }
 
+    pub(crate) fn indexed_field(&self, field: u32) -> bool {
+        self.indexes.values().any(|access| {
+            access
+                .keys
+                .iter()
+                .any(|(column, _)| *column == Column::Field(field))
+        })
+    }
+
     pub(crate) fn column(&self, column: Column) -> (String, String, Kind) {
         let (name, kind) = match column {
             Column::Field(id) => (format!("f_{id}"), self.fields[&id].kind),
@@ -429,10 +469,12 @@ impl Schema {
             Column::Occurrence => ("occurrence".into(), Kind::Bytes),
             Column::Owner => ("owner".into(), Kind::Ref),
         };
-        let key = if kind == Kind::Number {
-            format!("substr({name}, 1, 8)")
-        } else {
-            name.clone()
+        let key = match column {
+            Column::Field(_) if kind == Kind::Number => format!("substr({name}, 1, 8)"),
+            Column::Field(_) if kind.external_column() => {
+                format!("CAST({name} AS TEXT) COLLATE cf_value")
+            }
+            _ => name.clone(),
         };
         (name, key, kind)
     }
@@ -451,36 +493,6 @@ fn order_column(key: &OrderKey, occurrence: Option<FieldId>) -> (Column, bool) {
         OrderColumn::RowIdentity => Column::Id,
     };
     (column, key.direction == Direction::Descending)
-}
-
-fn kind(plan: &ExecutablePlan, mut id: TypeId) -> Result<Kind, &'static str> {
-    for _ in 0..plan.types.len() {
-        let ty = plan
-            .types
-            .get(id.0 as usize)
-            .ok_or("Unknown stored field type")?;
-        return Ok(match ty {
-            TypeDef::Optional { value } => {
-                id = *value;
-                continue;
-            }
-            TypeDef::Unit => Kind::Unit,
-            TypeDef::Bool => Kind::Bool,
-            TypeDef::Number => Kind::Number,
-            TypeDef::Int | TypeDef::Time | TypeDef::Date => Kind::Int,
-            TypeDef::Decimal { .. } => Kind::Decimal,
-            TypeDef::String => Kind::Text,
-            TypeDef::Bytes => Kind::Bytes,
-            TypeDef::Enum { .. } | TypeDef::UnavailableReason => Kind::Enum,
-            TypeDef::Reference { .. } => Kind::Ref,
-            TypeDef::Principal | TypeDef::Opaque => Kind::Opaque,
-            TypeDef::Signature { .. } | TypeDef::FunctionLocal { .. } => {
-                return Err("A transient type cannot be stored");
-            }
-            _ => Kind::Compound,
-        });
-    }
-    Err("Cyclic or missing stored field type")
 }
 
 fn remove_nested(value: &mut Value, path: &[Member]) -> Option<Value> {
@@ -502,4 +514,55 @@ fn remove_nested(value: &mut Value, path: &[Member]) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn nested_value<'a>(root: &'a Value, path: &[Member]) -> Option<&'a Value> {
+    let Some((first, remaining)) = path.split_first() else {
+        return Some(root);
+    };
+    let child = match (first, root) {
+        (Member::Record(slot), Value::Record(fields)) => fields.get(slot),
+        (Member::Case(wanted), Value::Union(tag, payload)) if wanted == tag => payload.as_deref(),
+        _ => None,
+    }?;
+    nested_value(child, remaining)
+}
+
+fn restore_nested(root: &mut Value, path: &[Member], value: Value) -> Result<(), &'static str> {
+    let (first, remaining) = path.split_first().ok_or("Empty nested field path")?;
+    match (first, root) {
+        (Member::Record(slot), Value::Record(fields)) if remaining.is_empty() => {
+            match fields.entry(*slot) {
+                std::collections::btree_map::Entry::Vacant(field) => {
+                    field.insert(value);
+                    return Ok(());
+                }
+                std::collections::btree_map::Entry::Occupied(field) if *field.get() == value => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        (Member::Record(slot), Value::Record(fields)) => {
+            if let Some(child) = fields.get_mut(slot) {
+                return restore_nested(child, remaining, value);
+            }
+        }
+        (Member::Case(wanted), Value::Union(tag, payload)) if wanted == tag => {
+            if remaining.is_empty() {
+                match payload {
+                    None => {
+                        *payload = Some(Box::new(value));
+                        return Ok(());
+                    }
+                    Some(current) if **current == value => return Ok(()),
+                    _ => {}
+                }
+            } else if let Some(child) = payload {
+                return restore_nested(child, remaining, value);
+            }
+        }
+        _ => {}
+    }
+    Err("Nested field does not match its root value")
 }

@@ -16,7 +16,7 @@ use commonfabric_core_ir::plan::{
 };
 use commonfabric_core_oplib::text::Text;
 use commonfabric_core_store::{
-    binding::{Reader, ReferenceLabels, Row, RowLabels, Store, Window},
+    binding::{Error, Reader, ReferenceLabels, Row, RowLabels, Store, Window},
     schema::{Index, RelationKey, Value},
 };
 use rusqlite::Connection;
@@ -30,6 +30,22 @@ const ORDERED: Index = Index::Declared(17);
 const INVERSE: Index = Index::Inverse(25);
 const GRANTED: u32 = 3;
 const WITHHELD: u32 = 7;
+
+fn relation_table(inspect: &Connection) -> String {
+    inspect
+        .query_row(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'r!_%' ESCAPE '!'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn blob_count(inspect: &Connection) -> u64 {
+    inspect
+        .query_row("SELECT count(*) FROM blobs", [], |row| row.get(0))
+        .unwrap()
+}
 
 fn field_type(ty: u32) -> FieldType {
     FieldType {
@@ -77,13 +93,14 @@ fn plan() -> ExecutablePlan {
             },
             TypeDef::Bytes,
             TypeDef::String,
-            TypeDef::Array { element: TypeId(4) },
+            TypeDef::Array { element: TypeId(8) },
             TypeDef::Union {
                 cases: BTreeMap::from([(1, TypeId(5))]),
             },
             TypeDef::Record {
                 fields: BTreeMap::from([(14, field_type(6)), (82, field_type(4))]),
             },
+            TypeDef::Optional { value: TypeId(4) },
         ],
         relations: BTreeMap::from([(
             RELATION.relation,
@@ -191,27 +208,90 @@ fn measure_windows(store: &Store, indexes: &[Index], checksum: u64) {
 #[test]
 fn t_store_9_window_stays_proportional_to_50_after_restart() {
     let dir = tempfile::tempdir().unwrap();
+    let mut plan = plan();
+    let IndexDef::Ordered { keys } = plan
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .get_mut(&SearchIndexId(17))
+        .unwrap()
+    else {
+        unreachable!("ordered fixture")
+    };
+    keys.push(OrderKey {
+        column: OrderColumn::RowIdentity,
+        direction: Direction::Ascending,
+    });
     for size in [100_u64, 1_000, 10_000] {
         let path = dir.path().join(size.to_string());
         let mut store = Store::open(&path).unwrap();
-        store.install_plan(&plan()).unwrap();
-        store
-            .write(|write| {
-                for number in 0..size {
-                    let class = if number >= size - 50 {
-                        GRANTED
-                    } else {
-                        WITHHELD
-                    };
-                    write.upsert(RELATION, &row(number, class))?;
+        store.install_plan(&plan).unwrap();
+        for start in (0..size).step_by(128) {
+            store
+                .write(|write| {
+                    for number in start..size.min(start + 128) {
+                        let mut row = row(number, GRANTED);
+                        if number % 2 == 0 {
+                            row.fields.insert(2, Value::number(4.0));
+                        } else {
+                            row.fields.remove(&2);
+                        }
+                        write.upsert(RELATION, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let check = |store: &Store| {
+            for (prefix, parity) in [
+                (&[][..], Some(0)),
+                (&[Some(Value::number(4.0))][..], Some(0)),
+                (&[None][..], Some(1)),
+                (&[Some(Value::number(5.0))][..], None),
+            ] {
+                for reverse in [false, true] {
+                    let mut reader = store.reader().unwrap();
+                    reader.read(|_| Ok(())).unwrap();
+                    reader.take_work();
+                    let rows = reader
+                        .read(|snapshot| {
+                            snapshot.window(
+                                RELATION,
+                                Window {
+                                    prefix,
+                                    reverse,
+                                    ..window(ORDERED)
+                                },
+                            )
+                        })
+                        .unwrap();
+                    let expected = parity.map_or_else(Vec::new, |parity| {
+                        (0..50)
+                            .map(|step| {
+                                id(if reverse {
+                                    size - 2 - step * 2
+                                } else {
+                                    step * 2
+                                } + parity)
+                            })
+                            .collect()
+                    });
+                    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+                    let work = reader.take_work();
+                    let n = expected.len() as u64;
+                    assert_eq!((work.rows_read, work.rows_decoded), (n + 1, n), "{work:?}");
+                    assert!((1..=n + 12).contains(&work.pages_read), "{work:?}");
+                    assert!(work.bytes_read > 0, "{work:?}");
+                    assert!(work.read_steps < 100 + n * 80, "{work:?}");
+                    assert_eq!(work.read_sorts, 0, "{work:?}");
                 }
-                Ok(())
-            })
-            .unwrap();
-        let expected = (size - 50..size).sum();
-        measure_windows(&store, &[ORDERED], expected);
+            }
+        };
+        check(&store);
         store.park().unwrap();
-        measure_windows(&Store::open(&path).unwrap(), &[ORDERED], expected);
+        check(&Store::open(&path).unwrap());
     }
 }
 
@@ -227,37 +307,39 @@ fn t_store_24_class_led_indexes_skip_withheld_entries_after_restart() {
         .fields
         .insert(FieldId(77), field(3, StorageClass::Packed));
     store.install_plan(&plan).unwrap();
-    store
-        .write(|write| {
-            for number in 0..5_050 {
-                let mut row = row(number, GRANTED);
-                if number < 5_000 {
-                    if number % 2 == 0 {
-                        row.labels.existence = WITHHELD;
+    for start in (0..5_050).step_by(128) {
+        store
+            .write(|write| {
+                for number in start..5_050.min(start + 128) {
+                    let mut row = row(number, GRANTED);
+                    if number < 5_000 {
+                        if number % 2 == 0 {
+                            row.labels.existence = WITHHELD;
+                        } else {
+                            row.field_labels.insert(2, WITHHELD);
+                            row.reference_labels.insert(
+                                25,
+                                ReferenceLabels {
+                                    link: WITHHELD,
+                                    supplier: GRANTED,
+                                    requirement: GRANTED,
+                                },
+                            );
+                            row.owner = id(187);
+                        }
+                        row.visibility
+                            .values_mut()
+                            .for_each(|class| *class = WITHHELD);
                     } else {
-                        row.field_labels.insert(2, WITHHELD);
-                        row.reference_labels.insert(
-                            25,
-                            ReferenceLabels {
-                                link: WITHHELD,
-                                supplier: GRANTED,
-                                requirement: GRANTED,
-                            },
-                        );
-                        row.owner = id(187);
+                        row.fields.insert(77, Value::Bytes(vec![1, 2, 3]));
+                        row.field_labels.insert(77, WITHHELD);
                     }
-                    row.visibility
-                        .values_mut()
-                        .for_each(|class| *class = WITHHELD);
-                } else {
-                    row.fields.insert(77, Value::Bytes(vec![1, 2, 3]));
-                    row.field_labels.insert(77, WITHHELD);
+                    write.upsert(RELATION, &row)?;
                 }
-                write.upsert(RELATION, &row)?;
-            }
-            Ok(())
-        })
-        .unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
     let check = |store: &Store| {
         measure_windows(
             store,
@@ -377,10 +459,7 @@ fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
             })
             .unwrap();
         let inspect = Connection::open(&path).unwrap();
-        let table: String = inspect.query_row(
-            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'r!_%' ESCAPE '!'",
-            [], |row| row.get(0),
-        ).unwrap();
+        let table = relation_table(&inspect);
         let (is_null, packed): (bool, Vec<u8>) = inspect
             .query_row(
                 &format!("SELECT f_2 IS NULL, rest FROM {table} WHERE id = ?"),
@@ -409,9 +488,8 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
         .insert(FieldId(38), field(4, StorageClass::Packed));
     store.install_plan(&plan).unwrap();
     let mut original = row(1, GRANTED);
-    original
-        .fields
-        .insert(38, Value::text(&Text::from("value")));
+    let promoted_value = Value::text(&Text::from("value".repeat(2000).as_str()));
+    original.fields.insert(38, promoted_value.clone());
     original.expiry = Some(63);
     store
         .write(|write| write.upsert(RELATION, &original))
@@ -471,7 +549,7 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
         .unwrap();
     original.visibility.insert(promoted, GRANTED);
     let check = |reader: &mut Reader| {
-        let prefix = [Some(Value::text(&Text::from("value")))];
+        let prefix = [Some(promoted_value.clone())];
         assert_eq!(
             reader
                 .read(|read| read.window(
@@ -601,7 +679,8 @@ fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
         })
         .unwrap();
     store.park().unwrap();
-    let store = Store::open(path).unwrap();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(blob_count(&Connection::open(&path).unwrap()), 0);
     assert!(
         store
             .reader()
@@ -618,27 +697,33 @@ fn t_store_7_full_durability_settings_and_observed_sync_survive_restart() {
     let path = dir.path().join("space");
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan()).unwrap();
-    store.park().unwrap();
-    for version in [1, 2] {
-        let mut store = Store::open(&path).unwrap();
-        let mut row = row(0, GRANTED);
-        row.version = version;
-        store.write(|tx| tx.upsert(RELATION, &row)).unwrap();
-        let work = store.take_work();
-        assert!(work.syncs >= 1);
-        #[cfg(target_os = "macos")]
-        assert!(work.full_syncs >= 1);
-        assert!(work.bytes_written > 0);
+    let read = |store: &Store, expected: &Row| {
         let mut reader = store.reader().unwrap();
         assert_eq!(
             reader
                 .read(|r| r.window(RELATION, window(ORDERED)))
                 .unwrap(),
-            [row]
+            std::slice::from_ref(expected)
         );
-        drop(reader);
-        store.park().unwrap();
+        let work = reader.take_work();
+        assert!(work.pages_read > 0 && work.bytes_read > 0, "{work:?}");
+    };
+    let mut row = row(0, GRANTED);
+    for version in [1, 2] {
+        if version == 2 {
+            read(&store, &row);
+        }
+        row.version = version;
+        store.take_work();
+        store.write(|tx| tx.upsert(RELATION, &row)).unwrap();
+        let work = store.take_work();
+        assert!(work.syncs >= 1 && work.bytes_written > 0, "{work:?}");
+        #[cfg(target_os = "macos")]
+        assert!(work.full_syncs >= 1, "{work:?}");
+        drop(store);
+        store = Store::open(&path).unwrap();
     }
+    read(&store, &row);
 }
 
 fn commit_with_readers(store: &mut Store, commits: u64) -> (u64, usize) {
@@ -732,4 +817,449 @@ fn t_store_8_bounded_wal_with_readers_and_reopen() {
 #[ignore = "Exercises 100,000 durable commits with concurrent readers"]
 fn t_store_8_stress_100000_commits() {
     verify_wal(100_000);
+}
+
+#[test]
+fn handled_row_failures_roll_back_the_batch_and_blob_references() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("atomic");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(80), field(3, StorageClass::Packed));
+    fields.insert(FieldId(81), field(3, StorageClass::Column));
+    store.install_plan(&plan).unwrap();
+    let mut original = row(1, GRANTED);
+    original.fields.insert(80, Value::Bytes(vec![1; 1024]));
+    original.fields.insert(81, Value::Bytes(vec![2; 1024]));
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+
+    let inspect = Connection::open(&path).unwrap();
+    let table = relation_table(&inspect);
+    inspect
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_row BEFORE INSERT ON {table} WHEN NEW.version = 9
+         BEGIN SELECT RAISE(ABORT, 'row insert refused'); END;"
+        ))
+        .unwrap();
+    let mut refused = original.clone();
+    refused.version = 9;
+    refused.fields.insert(80, Value::Bytes(vec![3; 1024]));
+    assert!(matches!(
+        store.write(|tx| {
+            tx.upsert(RELATION, &row(2, GRANTED))?;
+            assert!(matches!(
+                tx.upsert(RELATION, &refused),
+                Err(Error::Sqlite(_))
+            ));
+            assert!(matches!(
+                tx.delete(RELATION, &original.id),
+                Err(Error::WritePoisoned)
+            ));
+            Ok(())
+        }),
+        Err(Error::WritePoisoned)
+    ));
+
+    inspect
+        .execute_batch(
+            "DROP TRIGGER fail_row;
+         CREATE TRIGGER fail_release BEFORE DELETE ON blobs
+         WHEN (SELECT count(*) FROM blobs) = 1
+         BEGIN SELECT RAISE(ABORT, 'last blob release refused'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        store.write(|tx| {
+            assert!(matches!(
+                tx.delete(RELATION, &original.id),
+                Err(Error::Sqlite(_))
+            ));
+            Ok(())
+        }),
+        Err(Error::WritePoisoned)
+    ));
+    drop(inspect);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    assert_eq!(
+        reader
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original.clone()]
+    );
+    let inspect = Connection::open(&path).unwrap();
+    let (count, references): (u64, u64) = inspect
+        .query_row("SELECT count(*), sum(refs) FROM blobs", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((count, references), (2, 2));
+    inspect.execute_batch("DROP TRIGGER fail_release").unwrap();
+    assert!(store.write(|tx| tx.delete(RELATION, &original.id)).unwrap());
+    assert_eq!(blob_count(&inspect), 0);
+}
+
+#[test]
+fn semantic_types_survive_reopen_and_reject_incompatible_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("types");
+    let mut plan = plan();
+    plan.types.push(TypeDef::Decimal { scale: 2 });
+    let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(32), field(7, StorageClass::Packed));
+    fields.insert(FieldId(53), field(9, StorageClass::Column));
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan).unwrap();
+    let mut original = row(1, GRANTED);
+    original.fields.insert(
+        53,
+        Value::Decimal {
+            coefficient: 123,
+            scale: 2,
+        },
+    );
+    original.fields.insert(
+        32,
+        Value::Record(BTreeMap::from([(
+            14,
+            Value::Union(
+                1,
+                Some(Box::new(Value::Array(vec![
+                    Some(Value::text(&Text::from("right type"))),
+                    None,
+                ]))),
+            ),
+        )])),
+    );
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    for (field, value) in [
+        (53, Value::Int(123)),
+        (
+            53,
+            Value::Decimal {
+                coefficient: 123,
+                scale: 3,
+            },
+        ),
+        (32, Value::Array(Vec::new())),
+        (
+            32,
+            Value::Record(BTreeMap::from([(82, Value::Bytes(vec![42]))])),
+        ),
+        (32, Value::Record(BTreeMap::from([(777, Value::Unit)]))),
+        (
+            32,
+            Value::Record(BTreeMap::from([(14, Value::Union(2, None))])),
+        ),
+        (
+            32,
+            Value::Record(BTreeMap::from([(14, Value::Union(1, None))])),
+        ),
+        (
+            32,
+            Value::Record(BTreeMap::from([(
+                14,
+                Value::Union(1, Some(Box::new(Value::Array(vec![Some(Value::Int(42))])))),
+            )])),
+        ),
+    ] {
+        let mut malformed = original.clone();
+        malformed.fields.insert(field, value);
+        assert!(matches!(
+            store.write(|tx| tx.upsert(RELATION, &malformed)),
+            Err(Error::Format(
+                "Row value differs from its stored semantic type"
+            ))
+        ));
+    }
+
+    for (slot, replacement) in [
+        (9, TypeDef::Decimal { scale: 3 }),
+        (5, TypeDef::Array { element: TypeId(3) }),
+        (
+            6,
+            TypeDef::Union {
+                cases: BTreeMap::from([(2, TypeId(5))]),
+            },
+        ),
+    ] {
+        let mut changed = plan.clone();
+        changed.types[slot] = replacement;
+        assert!(matches!(
+            store.install_plan(&changed),
+            Err(Error::Format(
+                "Removing fields or changing their semantic type requires a lifecycle migration"
+            ))
+        ));
+    }
+
+    // Moving a type to a different plan-local slot preserves the stored type.
+    plan.types.push(plan.types[9].clone());
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(53))
+        .unwrap()
+        .ty
+        .ty = TypeId(10);
+    store.install_plan(&plan).unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
+}
+
+#[test]
+fn t_store_23_external_columns_preserve_full_order_and_release_their_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("column-blobs");
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    for (id, ty) in [(80, 4), (81, 3), (82, 4), (83, 3)] {
+        relation
+            .fields
+            .insert(FieldId(id), field(ty, StorageClass::Column));
+    }
+    let text_index = Index::Declared(80);
+    let bytes_index = Index::Declared(81);
+    for id in [80, 81] {
+        relation.indexes.insert(
+            SearchIndexId(id),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(id) },
+                    direction: Direction::Ascending,
+                }],
+            },
+        );
+    }
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan).unwrap();
+    let text_prefix = "x".repeat(512);
+    let mut rows = BTreeMap::new();
+    for (number, tail, byte) in [(1, "🧵", 255), (2, "", 0), (3, "\0", 1), (4, "🧵", 255)] {
+        let mut row = row(number, GRANTED);
+        row.visibility.insert(text_index, GRANTED);
+        row.visibility.insert(bytes_index, GRANTED);
+        row.fields.insert(
+            80,
+            Value::text(&Text::from(format!("{text_prefix}{tail}").as_str())),
+        );
+        let mut ordered_bytes = vec![0x80; 512];
+        if number != 2 {
+            ordered_bytes.push(byte);
+            ordered_bytes.resize(16 * 1024, byte);
+        }
+        row.fields.insert(81, Value::Bytes(ordered_bytes));
+        row.fields.insert(
+            82,
+            Value::text(&Text::from("unordered".repeat(2000).as_str())),
+        );
+        // The indexed and unindexed columns share one reference per owning row.
+        row.fields.insert(83, row.fields[&81].clone());
+        store.write(|tx| tx.upsert(RELATION, &row)).unwrap();
+        rows.insert(number, row);
+    }
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let inspect = Connection::open(&path).unwrap();
+    let table = relation_table(&inspect);
+    let widths: (u64, u64, u64, u64) = inspect.query_row(
+        &format!("SELECT length(f_80), length(f_81), length(f_82), length(f_83) FROM {table} WHERE id = ?"),
+        [id(1)],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(widths, (545, 545, 33, 33));
+    assert_eq!(blob_count(&inspect), 5);
+    assert_eq!(
+        inspect
+            .query_row("SELECT sum(refs) FROM blobs", [], |row| row
+                .get::<_, u64>(0))
+            .unwrap(),
+        10
+    );
+    let mut reader = store.reader().unwrap();
+    for (index, field) in [(text_index, 80), (bytes_index, 81)] {
+        for (reverse, order) in [(false, [2, 3, 1, 4]), (true, [1, 4, 3, 2])] {
+            let read = |prefix: &[Option<Value>]| {
+                reader.read(|snapshot| {
+                    snapshot.window(
+                        RELATION,
+                        Window {
+                            prefix,
+                            reverse,
+                            ..window(index)
+                        },
+                    )
+                })
+            };
+            let mut read = read;
+            assert_eq!(read(&[]).unwrap(), order.map(|n| rows[&n].clone()));
+            let prefix = [Some(rows[&1].fields[&field].clone())];
+            assert_eq!(read(&prefix).unwrap(), [rows[&1].clone(), rows[&4].clone()]);
+        }
+    }
+    let mut replacement = rows[&1].clone();
+    replacement.fields.insert(80, rows[&3].fields[&80].clone());
+    replacement.fields.insert(81, rows[&3].fields[&81].clone());
+    replacement.fields.insert(83, rows[&3].fields[&83].clone());
+    store.write(|tx| tx.upsert(RELATION, &replacement)).unwrap();
+    store
+        .write(|tx| {
+            for row in rows.values() {
+                assert!(tx.delete(RELATION, &row.id)?);
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(reader);
+    drop(inspect);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(blob_count(&Connection::open(&path).unwrap()), 0);
+    assert!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(text_index)))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn t_store_8_rejects_a_transaction_over_the_frame_budget_and_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("budget");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .insert(FieldId(80), field(3, StorageClass::Column));
+    store.install_plan(&plan).unwrap();
+    let original = row(1, GRANTED);
+    store.write(|tx| tx.upsert(RELATION, &original)).unwrap();
+    let mut oversized = original.clone();
+    oversized.version = 1;
+    oversized
+        .fields
+        .insert(80, Value::Bytes(vec![255; 3 * 1024 * 1024]));
+    store.take_work();
+    assert!(matches!(
+        store.write(|tx| {
+            tx.upsert(RELATION, &row(2, GRANTED))?;
+            tx.upsert(RELATION, &oversized)
+        }),
+        Err(Error::WalBudgetExceeded)
+    ));
+    let work = store.take_work();
+    assert_eq!(work.transactions, 0);
+    // Half of the frame allowance plus one WAL header.
+    assert!(
+        work.bytes_written <= (store.wal_bound_bytes() + 32) / 2,
+        "{work:?}"
+    );
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        std::slice::from_ref(&original)
+    );
+    store
+        .write(|tx| tx.upsert(RELATION, &row(3, GRANTED)))
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|r| r.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original, row(3, GRANTED)]
+    );
+    assert_eq!(blob_count(&Connection::open(&path).unwrap()), 0);
+}
+
+#[test]
+fn t_store_8_rejects_an_oversized_schema_rebuild_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rebuild-budget");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    relation
+        .fields
+        .insert(FieldId(80), field(3, StorageClass::Packed));
+    store.install_plan(&plan).unwrap();
+    for start in (0..1800).step_by(128) {
+        store
+            .write(|tx| {
+                for n in start..1800.min(start + 128) {
+                    let mut row = row(n, GRANTED);
+                    let mut bytes = vec![0; 512];
+                    bytes[..8].copy_from_slice(&n.to_be_bytes());
+                    row.fields.insert(80, Value::Bytes(bytes));
+                    tx.upsert(RELATION, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let index = Index::Declared(80);
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .indexes
+        .insert(
+            SearchIndexId(80),
+            IndexDef::Ordered {
+                keys: vec![OrderKey {
+                    column: OrderColumn::Field { field: FieldId(80) },
+                    direction: Direction::Ascending,
+                }],
+            },
+        );
+    assert!(matches!(
+        store.install_plan_with_visibility(&plan, |_, _, _| Ok(GRANTED)),
+        Err(Error::WalBudgetExceeded)
+    ));
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    let rows = reader
+        .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
+        .unwrap();
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[1].id, id(1));
+    let mut bytes = vec![0; 512];
+    bytes[7] = 1;
+    assert_eq!(rows[1].fields[&80], Value::Bytes(bytes));
+    assert!(
+        reader
+            .read(|snapshot| snapshot.window(RELATION, window(index)))
+            .is_err()
+    );
+    let mut updated = rows[1].clone();
+    updated.version = 1;
+    store.write(|tx| tx.upsert(RELATION, &updated)).unwrap();
 }

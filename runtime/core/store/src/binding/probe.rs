@@ -1,4 +1,4 @@
-//! Reads SQLite pager statistics and the native VFS's write and sync counters.
+//! Installs the store's SQLite collation, WAL guard, and native I/O counters.
 
 #![allow(unsafe_code)]
 
@@ -9,6 +9,10 @@ use rusqlite::{Connection, ffi};
 unsafe extern "C" {
     fn cf_store_install_probe() -> i32;
     fn cf_store_probe_counts(counts: *mut u64);
+    fn cf_store_install_collation(db: *mut ffi::sqlite3) -> i32;
+    fn cf_store_take_comparison_error() -> i32;
+    fn cf_store_budget_begin(db: *mut ffi::sqlite3, page_size: i32, frames: i32) -> i32;
+    fn cf_store_budget_end(db: *mut ffi::sqlite3) -> i32;
 }
 
 pub(super) const VFS: &str = "cf_store_observed";
@@ -19,11 +23,56 @@ pub(super) fn register() -> rusqlite::Result<()> {
     check(*RESULT.get_or_init(|| unsafe { cf_store_install_probe() }))
 }
 
-pub(super) fn io_counts() -> (u64, u64, u64) {
-    let mut counts = [0; 3];
-    // C writes exactly three uint64_t values into this stack array.
+pub(super) fn install_collation(connection: &Connection) -> rusqlite::Result<()> {
+    // The callback and its context live only on this SQLite connection.
+    check(unsafe { cf_store_install_collation(connection.handle()) })
+}
+
+pub(super) fn take_comparison_error() -> bool {
+    // The callback records failure only on the current SQLite thread.
+    unsafe { cf_store_take_comparison_error() != 0 }
+}
+
+pub(super) fn io_counts() -> [u64; 6] {
+    let mut counts = [0; 6];
+    // C writes exactly six uint64_t values into this stack array.
     unsafe { cf_store_probe_counts(counts.as_mut_ptr()) };
-    (counts[0], counts[1], counts[2])
+    counts
+}
+
+pub(super) struct WalBudget<'a> {
+    connection: &'a Connection,
+    active: bool,
+}
+
+impl<'a> WalBudget<'a> {
+    pub(super) fn start(
+        connection: &'a Connection,
+        page_size: i32,
+        frames: i32,
+    ) -> rusqlite::Result<Self> {
+        // SQLite owns the VFS file. C enables the guard on this connection's WAL.
+        check(unsafe { cf_store_budget_begin(connection.handle(), page_size, frames) })?;
+        Ok(Self {
+            connection,
+            active: true,
+        })
+    }
+
+    pub(super) fn finish(mut self) -> bool {
+        self.active = false;
+        // The connection lives through the call and owns its WAL file.
+        unsafe { cf_store_budget_end(self.connection.handle()) != 0 }
+    }
+}
+
+impl Drop for WalBudget<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            // The connection stays live through the guard's drop.
+            unsafe { cf_store_budget_end(self.connection.handle()) };
+        }
+    }
 }
 
 pub(super) fn take_page_reads(connection: &Connection) -> rusqlite::Result<u64> {

@@ -7,6 +7,8 @@ mod read_gate;
 mod rows;
 
 use std::{
+    borrow::Cow,
+    cell::Cell,
     collections::BTreeMap,
     ffi::OsString,
     fmt, io,
@@ -32,7 +34,9 @@ pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
-const FORMAT: &[u8] = b"1";
+const WAL_BATCH_FRAMES: i32 = 512;
+// The format includes semantic type descriptors and tagged column values.
+const FORMAT: &[u8] = b"2";
 
 /// Maximum WAL pages for request-length readers and batches of up to 512 WAL
 /// frames. The writer applies backpressure before beginning at 512 frames.
@@ -47,6 +51,8 @@ pub enum Error {
     Packed(crate::schema::packed::InvalidPacked),
     Key(crate::schema::key::InvalidKey),
     Format(&'static str),
+    WritePoisoned,
+    WalBudgetExceeded,
     CheckpointBusy,
     CheckpointClosed,
 }
@@ -60,6 +66,12 @@ impl fmt::Display for Error {
             Self::Packed(error) => error.fmt(formatter),
             Self::Key(error) => error.fmt(formatter),
             Self::Format(message) => formatter.write_str(message),
+            Self::WritePoisoned => {
+                formatter.write_str("A failed row operation aborted the write batch")
+            }
+            Self::WalBudgetExceeded => {
+                formatter.write_str("A write transaction exceeded the 512-frame WAL budget")
+            }
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
@@ -178,11 +190,17 @@ impl Store {
             return Err(Error::Format("Missing SQLite page size"));
         };
         let page_size = *page_size;
+        let encoding = db.query("PRAGMA encoding", [], |row| row.get::<_, String>(0))?;
+        if encoding.as_slice() != ["UTF-8"] {
+            return Err(Error::Format(
+                "Indexed values require a UTF-8 SQLite database",
+            ));
+        }
         db.db.pragma_update(None, "cache_spill", false)?;
         db.db
             .pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
         probe::watch_wal(&db.db);
-        transaction(&db, |db| {
+        transaction(&db, page_size, |db| {
             db.batch(METADATA)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
@@ -282,7 +300,18 @@ impl Store {
 
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
-        self.transact(|db, catalog| write(&Writer { db, catalog }))
+        self.transact(|db, catalog| {
+            let writer = Writer {
+                db,
+                catalog,
+                failed: Cell::new(false),
+            };
+            let value = write(&writer)?;
+            if writer.failed.get() {
+                return Err(Error::WritePoisoned);
+            }
+            Ok(value)
+        })
     }
 
     /// Opens a separate read-only connection to the same space.
@@ -324,19 +353,23 @@ impl Store {
         Ok(())
     }
 
+    fn wal_at_high_water(&self) -> Result<bool> {
+        let high_water =
+            WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (self.page_size + WAL_FRAME_HEADER);
+        Ok(self.wal_bytes()? >= high_water)
+    }
+
     fn reset_wal(&self) -> Result<()> {
         let _pause = self.readers.pause()?;
         self.checkpointer.truncate()
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
-        let high_water =
-            WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (self.page_size + WAL_FRAME_HEADER);
-        if self.wal_bytes()? >= high_water {
+        if self.wal_at_high_water()? {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
-        let result = transaction(&self.db, |db| f(db, &self.catalog));
+        let result = transaction(&self.db, self.page_size, |db| f(db, &self.catalog));
         if probe::take_wal_frames() >= CHECKPOINT_PAGES {
             self.checkpointer.passive();
         }
@@ -354,10 +387,22 @@ fn wal_bound_bytes(page_size: u64) -> u64 {
     WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
 }
 
-/// A batch in progress. Dropping or returning an error rolls the whole batch back.
+/// A batch in progress. A failed row operation aborts the batch even if handled.
 pub struct Writer<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
+    failed: Cell<bool>,
+}
+
+impl Writer<'_> {
+    fn row_operation<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.failed.get() {
+            return Err(Error::WritePoisoned);
+        }
+        let result = f();
+        self.failed.set(result.is_err());
+        result
+    }
 }
 
 /// A connection that can hold a stable read snapshot for one request.
@@ -414,24 +459,38 @@ pub struct Snapshot<'a> {
     catalog: &'a Catalog,
 }
 
-fn transaction<T>(db: &Database, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+fn transaction<T>(
+    db: &Database,
+    page_size: u64,
+    f: impl FnOnce(&Database) -> Result<T>,
+) -> Result<T> {
     let tx = db.run(|connection| {
         Ok(Transaction::new_unchecked(
             connection,
             TransactionBehavior::Immediate,
         )?)
     })?;
-    match f(db) {
-        Ok(output) => {
-            db.run(|_| Ok(tx.commit()?))?;
-            db.record_commit();
-            Ok(output)
-        }
+    let budget = probe::WalBudget::start(
+        &db.db,
+        i32::try_from(page_size).map_err(|_| Error::Format("Invalid SQLite page size"))?,
+        WAL_BATCH_FRAMES,
+    )?;
+    let result = match f(db) {
+        Ok(output) => db.run(|_| Ok(tx.commit()?)).map(|()| output),
         Err(error) => {
-            db.run(|_| Ok(tx.rollback()?))?;
+            if !db.db.is_autocommit() {
+                db.run(|_| Ok(tx.rollback()?))?;
+            }
             Err(error)
         }
+    };
+    if budget.finish() {
+        return Err(Error::WalBudgetExceeded);
     }
+    if result.is_ok() {
+        db.record_commit();
+    }
+    result
 }
 
 fn migrate(
@@ -447,10 +506,10 @@ fn migrate(
         schema
             .fields
             .get(id)
-            .is_none_or(|next| next.kind != field.kind)
+            .is_none_or(|next| !next.same_type(field))
     }) {
         return Err(Error::Format(
-            "Removing fields or changing their encoding requires a lifecycle migration",
+            "Removing fields or changing their semantic type requires a lifecycle migration",
         ));
     }
     let add_only = previous
@@ -491,9 +550,11 @@ fn migrate(
             .retain(|field, _| schema.fields.contains_key(field));
         row.reference_labels
             .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
+        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
         schema
-            .separate_nested(&mut row.fields)
+            .normalize_values(&mut fields)
             .map_err(Error::Format)?;
+        row.fields = fields.into_owned();
         for (name, index) in &schema.indexes {
             if previous.indexes.get(name) != Some(index) {
                 row.visibility
@@ -506,7 +567,7 @@ fn migrate(
                 .contains_key(&crate::schema::index_name(*index))
         });
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
-        rows::release_payload(db, catalog, table, &raw.payload)?;
+        raw.release_blobs(db, catalog, table, previous)?;
     }
     db.batch(&format!(
         "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
@@ -527,13 +588,19 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
     use super::*;
 
     #[test]
     fn t_store_7_configures_every_connection_after_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings");
-        for _ in 0..2 {
+        for version in [1_u8, 2] {
             let mut store = Store::open(&path).unwrap();
             let reader = store.reader().unwrap();
             // Open another connection through exactly the same path as the worker.
@@ -566,12 +633,106 @@ mod tests {
                 .transact(|db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
-                        [b"confirmed"],
+                        [[version]],
                     )?;
                     Ok(())
                 })
                 .unwrap();
+            store.reset_wal().unwrap();
+            let checkpoint_work = store.take_checkpoint_work().unwrap();
+            assert!(checkpoint_work.syncs > 0, "{checkpoint_work:?}");
+            #[cfg(target_os = "macos")]
+            assert!(checkpoint_work.full_syncs > 0, "{checkpoint_work:?}");
             store.park().unwrap();
         }
+    }
+
+    fn write_position(store: &mut Store, position: u64) -> Result<()> {
+        store.transact(|db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('position', ?)",
+                [position.to_le_bytes()],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn read_position(snapshot: &Snapshot<'_>) -> Result<Vec<[u8; 8]>> {
+        snapshot
+            .db
+            .query("SELECT v FROM meta WHERE k = 'position'", [], |row| {
+                row.get(0)
+            })
+    }
+
+    fn cross_high_water(store: &mut Store) {
+        for position in 1..=WAL_PAGE_BOUND {
+            assert!(!store.wal_at_high_water().unwrap());
+            write_position(store, position).unwrap();
+            if store.wal_at_high_water().unwrap() {
+                return;
+            }
+        }
+        panic!("WAL did not cross high water with readers holding snapshots");
+    }
+
+    #[test]
+    fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("drain")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let mut reader = store.reader().unwrap();
+                let gate = reader.gate.clone();
+                let started = started.clone();
+                scope.spawn(move || {
+                    reader
+                        .read(|snapshot| {
+                            assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                            started.send(()).unwrap();
+                            gate.wait_for_pause();
+                            assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+            drop(started);
+            for _ in 0..2 {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            cross_high_water(&mut store);
+            let before = store.wal_bytes().unwrap();
+            write_position(&mut store, 9000).unwrap();
+            assert!(store.wal_bytes().unwrap() < before);
+        });
+        assert_eq!(
+            store.reader().unwrap().read(read_position).unwrap(),
+            [9000_u64.to_le_bytes()],
+        );
+    }
+
+    #[test]
+    fn t_store_8_a_stuck_reader_returns_checkpoint_busy_and_releases_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("stuck")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut stuck = store.reader().unwrap();
+        stuck
+            .read(|snapshot| {
+                cross_high_water(&mut store);
+                let start = Instant::now();
+                let result = write_position(&mut store, 9000);
+                assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
+                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(!store.readers.is_paused());
+                assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                Ok(())
+            })
+            .unwrap();
+        write_position(&mut store, 9001).unwrap();
+        assert_eq!(stuck.read(read_position).unwrap(), [9001_u64.to_le_bytes()]);
     }
 }

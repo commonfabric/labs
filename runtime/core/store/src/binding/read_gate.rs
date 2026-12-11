@@ -46,6 +46,8 @@ impl ReadGate {
     pub(super) fn pause(&self) -> Result<Pause<'_>> {
         let mut state = self.state.lock().expect("read gate");
         state.paused = true;
+        #[cfg(test)]
+        self.changed.notify_all();
         let pause = Pause(self);
         let (state, _) = self
             .changed
@@ -57,6 +59,21 @@ impl ReadGate {
             return Err(Error::CheckpointBusy);
         }
         Ok(pause)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_pause(&self) {
+        let state = self.state.lock().expect("read gate");
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(30), |state| !state.paused)
+            .expect("read gate");
+        assert!(state.paused, "writer did not pause admission");
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_paused(&self) -> bool {
+        self.state.lock().expect("read gate").paused
     }
 }
 

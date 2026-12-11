@@ -14,7 +14,7 @@ pub enum Kind {
     Bool,
     Number,
     Int,
-    Decimal,
+    Decimal(u32),
     Text,
     Bytes,
     Ref,
@@ -55,11 +55,16 @@ pub fn encode(kind: Kind, value: Option<&Value>, descending: bool) -> Result<Vec
 }
 
 impl Kind {
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(crate) fn external_column(self) -> bool {
+        matches!(self, Self::Text | Self::Bytes)
+    }
+
     pub(crate) fn fixed_width(self) -> Option<usize> {
         match self {
             Self::Unit => Some(0),
             Self::Bool => Some(1),
-            Self::Int | Self::Decimal => Some(8),
+            Self::Int | Self::Decimal(_) => Some(8),
             Self::Ref => Some(32),
             Self::Enum => Some(4),
             _ => None,
@@ -96,8 +101,11 @@ impl Kind {
                 }
                 bytes
             }
-            (Self::Int, Value::Int(value)) | (Self::Decimal, Value::Decimal(value)) => {
-                ((*value as u64) ^ (1 << 63)).to_be_bytes().to_vec()
+            (Self::Int, Value::Int(value)) => signed_bytes(*value),
+            (Self::Decimal(expected), Value::Decimal { coefficient, scale })
+                if expected == *scale =>
+            {
+                signed_bytes(*coefficient)
             }
             (Self::Text, Value::Text(bytes)) => {
                 Text::from_index_key(bytes).map_err(|_| InvalidKey)?;
@@ -108,7 +116,10 @@ impl Kind {
             }
             (Self::Ref, Value::Ref(bytes)) => bytes.to_vec(),
             (Self::Enum, Value::Enum(tag)) => tag.to_be_bytes().to_vec(),
-            (Self::Compound, value) => {
+            (
+                Self::Compound,
+                Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_),
+            ) => {
                 validate_nested(value, 0)?;
                 rmp_serde::to_vec(value).map_err(|_| InvalidKey)?
             }
@@ -139,15 +150,11 @@ impl Kind {
                     Value::Number(bits)
                 }
             }
-            Self::Int | Self::Decimal => {
-                let ordered = u64::from_be_bytes(bytes.try_into().map_err(|_| InvalidKey)?);
-                let value = (ordered ^ (1 << 63)) as i64;
-                if self == Self::Int {
-                    Value::Int(value)
-                } else {
-                    Value::Decimal(value)
-                }
-            }
+            Self::Int => Value::Int(load_signed(bytes)?),
+            Self::Decimal(scale) => Value::Decimal {
+                coefficient: load_signed(bytes)?,
+                scale,
+            },
             Self::Text => Value::text(&Text::from_index_key(bytes).map_err(|_| InvalidKey)?),
             Self::Bytes => Value::Bytes(bytes.to_vec()),
             Self::Opaque => Value::Opaque(bytes.to_vec()),
@@ -162,7 +169,11 @@ impl Kind {
                 if decoder.position() != bytes.len() as u64 {
                     return Err(InvalidKey);
                 }
-                validate_nested(&value, 0)?;
+                // Serde accepts alternate representations, including nil for
+                // unit variant payloads. Only the canonical tagged form is stored.
+                if self.store(&value)? != bytes {
+                    return Err(InvalidKey);
+                }
                 value
             }
             _ => return Err(InvalidKey),
@@ -172,6 +183,15 @@ impl Kind {
         }
         Ok(value)
     }
+}
+
+fn signed_bytes(value: i64) -> Vec<u8> {
+    ((value as u64) ^ (1 << 63)).to_be_bytes().to_vec()
+}
+
+fn load_signed(bytes: &[u8]) -> Result<i64, InvalidKey> {
+    let ordered = u64::from_be_bytes(bytes.try_into().map_err(|_| InvalidKey)?);
+    Ok((ordered ^ (1 << 63)) as i64)
 }
 
 fn validate_nested(value: &Value, depth: usize) -> Result<(), InvalidKey> {

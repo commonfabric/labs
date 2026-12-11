@@ -73,3 +73,68 @@ fn core_91_keys_preserve_scalar_order_and_use_one_absence_marker() {
         );
     }
 }
+
+#[test]
+fn compound_values_use_an_explicit_absence_tag_and_reject_messagepack_nil() {
+    let layout = Layout::new(7, BTreeMap::from([(9, Kind::Compound)]));
+    let fields = BTreeMap::from([(
+        9,
+        Value::Array(vec![None, Some(Value::Unit), Some(Value::Union(1, None))]),
+    )]);
+    let payload = layout.encode(&fields, |_| None).unwrap();
+    assert_eq!(layout.decode(&payload, |_| None).unwrap(), fields);
+
+    let implicit_array = rmp_serde::to_vec(&BTreeMap::from([("Array", [None::<Value>])])).unwrap();
+    let implicit_union =
+        rmp_serde::to_vec(&BTreeMap::from([("Union", (1, None::<Value>))])).unwrap();
+    let nil_unit = rmp_serde::to_vec(&BTreeMap::from([("Unit", ())])).unwrap();
+    let nil_in_record = rmp_serde::to_vec(&BTreeMap::from([(
+        "Record",
+        BTreeMap::from([(1, BTreeMap::from([("Unit", ())]))]),
+    )]))
+    .unwrap();
+    for bytes in [
+        vec![0xc0],
+        implicit_array,
+        implicit_union,
+        nil_unit,
+        nil_in_record,
+    ] {
+        assert!(Kind::Compound.load(&bytes).is_err());
+        let external = layout.encode(&fields, |_| Some([0; 32])).unwrap();
+        assert!(layout.decode(&external, |_| Some(bytes.clone())).is_err());
+    }
+    assert!(
+        layout
+            .encode(&BTreeMap::from([(9, Value::Unit)]), |_| None)
+            .is_err()
+    );
+}
+
+#[test]
+fn packed_decimal_slots_round_trip_their_declared_scale() {
+    let layout = Layout::new(7, BTreeMap::from([(9, Kind::Decimal(2))]));
+    let fields = BTreeMap::from([(
+        9,
+        Value::Decimal {
+            coefficient: -123,
+            scale: 2,
+        },
+    )]);
+    let payload = layout.encode(&fields, |_| None).unwrap();
+    assert_eq!(layout.decode(&payload, |_| None).unwrap(), fields);
+    assert!(
+        layout
+            .encode(
+                &BTreeMap::from([(
+                    9,
+                    Value::Decimal {
+                        coefficient: -123,
+                        scale: 3
+                    }
+                )]),
+                |_| None,
+            )
+            .is_err()
+    );
+}
