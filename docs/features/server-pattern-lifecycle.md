@@ -359,6 +359,13 @@ update `source-moved` too, whether or not the request pinned it. A serving
 runtime from before that refusal was named refuses such an update all the same,
 as `setup-failed`.
 
+The confirmation of a `setsrc` or a `follow` reads the revision the verb's
+transaction appended to the piece's source log, and checks that it names the
+pattern and the origin the receipt names. It does not read the piece's current
+pointer. The log only grows, so a verb that committed is confirmed even when
+another verb in the same cycle, which the confirmation follows, moved the piece
+on.
+
 ### Following an origin
 
 The served `follow` verb makes the `repoint` that `cf piece follow` makes off

@@ -36,6 +36,7 @@ import {
   type NormalizedFullLink,
   type Pattern,
   PIECE_SOURCE_MOVED,
+  type PieceSourceRevision,
   resolveSpaceRootPattern,
   type Runtime,
   type RuntimeProgram,
@@ -1090,8 +1091,14 @@ function setSourceRefusal(error: unknown): ServedLifecycleRefusal {
 /**
  * The durability read behind {@link servedSetPieceSource}: the piece
  * document, at the requester's `instance` when the update named one, holds
- * the pattern pointer the transaction wrote and the revision it appended,
- * with the origin it records when it named one.
+ * in its source log the revision the transaction appended, naming the
+ * pattern the receipt names and the origin it records when it named one.
+ *
+ * What is read is the update's own revision, never the piece's current
+ * pointer: the log only grows, so the revision stays as the commit wrote it
+ * whatever writes after it, and a later write in the same serving cycle, which
+ * this read follows, does not make a committed update look as if it did not
+ * commit.
  */
 export async function confirmServedSetSource(
   runtime: Runtime,
@@ -1101,15 +1108,12 @@ export async function confirmServedSetSource(
 ): Promise<void> {
   const piece = pieceAt(runtime, space, receipt.pieceId, instance);
   await piece.sync();
-  const stored = getPatternIdentityRef(piece);
+  const revision = recordedRevision(piece, receipt.revisionId);
   if (
-    stored === undefined ||
-    stored.identity !== receipt.pattern.identity ||
-    stored.symbol !== receipt.pattern.symbol ||
-    !getPieceSourceRevisions(piece).some((revision) =>
-      revision.revisionId === receipt.revisionId &&
-      (receipt.origin === undefined || revision.origin === receipt.origin)
-    )
+    revision === undefined ||
+    revision.pattern.identity !== receipt.pattern.identity ||
+    revision.pattern.symbol !== receipt.pattern.symbol ||
+    (receipt.origin !== undefined && revision.origin !== receipt.origin)
   ) {
     throw new Error(
       `piece ${receipt.pieceId} does not hold pattern ` +
@@ -1117,6 +1121,16 @@ export async function confirmServedSetSource(
         `${receipt.revisionId}: the source update did not commit`,
     );
   }
+}
+
+/** The revision `revisionId` names in `piece`'s source log, if it holds one. */
+function recordedRevision(
+  piece: Cell<unknown>,
+  revisionId: string,
+): PieceSourceRevision | undefined {
+  return getPieceSourceRevisions(piece).find((revision) =>
+    revision.revisionId === revisionId
+  );
 }
 
 /**
@@ -1263,8 +1277,10 @@ function prepareFollowRefusal(error: unknown): unknown {
 /**
  * The durability read behind {@link servedFollowPieceSource}: the piece
  * document, at the requester's `instance` when the follow named one, holds
- * the pattern pointer and the origin the transition wrote, and the revision
- * it appended.
+ * in its source log the revision the transition appended, naming the
+ * pattern and the origin the receipt names. As in
+ * {@link confirmServedSetSource}, what is read is the follow's own revision,
+ * not the piece's current pointer or origin.
  */
 export async function confirmServedFollow(
   runtime: Runtime,
@@ -1274,15 +1290,12 @@ export async function confirmServedFollow(
 ): Promise<void> {
   const piece = pieceAt(runtime, space, receipt.pieceId, instance);
   await piece.sync();
-  const stored = getPieceSourceSnapshot(piece);
+  const revision = recordedRevision(piece, receipt.revisionId);
   if (
-    stored === undefined ||
-    stored.pattern.identity !== receipt.pattern.identity ||
-    stored.pattern.symbol !== receipt.pattern.symbol ||
-    stored.origin !== receipt.origin ||
-    !getPieceSourceRevisions(piece).some((revision) =>
-      revision.revisionId === receipt.revisionId
-    )
+    revision === undefined ||
+    revision.pattern.identity !== receipt.pattern.identity ||
+    revision.pattern.symbol !== receipt.pattern.symbol ||
+    revision.origin !== receipt.origin
   ) {
     throw new Error(
       `piece ${receipt.pieceId} does not follow ${receipt.origin} on ` +

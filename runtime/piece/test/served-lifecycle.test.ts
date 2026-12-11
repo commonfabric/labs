@@ -1822,6 +1822,38 @@ export default pattern(() => {
           receipt.revisionId,
         );
       });
+
+      it("tells each writer in one batch that its write committed, though a later one moved the piece", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const candidate = await patternOf({
+          program: programOf(RELEASED_SOURCE),
+        });
+
+        // Queued together, so the loop runs both in one cycle and settles
+        // them after it: the first writes the piece's own pattern again, and
+        // the second, pinned to the same pattern, moves it on.
+        const [first, second] = await Promise.all([
+          runSetsrc({
+            pieceId: created.pieceId,
+            pattern: created.pattern,
+            expectedPattern: created.pattern,
+          }),
+          runSetsrc({
+            pieceId: created.pieceId,
+            pattern: candidate,
+            expectedPattern: created.pattern,
+          }),
+        ]);
+
+        expect(first.pattern).toEqual(created.pattern);
+        expect(second.pattern).toEqual(candidate);
+        const reader = await clientPieces();
+        const revisions = getPieceSourceRevisions(
+          (await reader.get(created.pieceId)).getCell(),
+        );
+        expect(revisions.slice(-2).map((revision) => revision.revisionId))
+          .toEqual([first.revisionId, second.revisionId]);
+      });
     });
   });
 
@@ -2130,6 +2162,36 @@ export default pattern(() => {
         const after = await stored(created.pieceId);
         expect(after.origin).toBe("system:followed.tsx");
         expect(after.revisions.at(-1)?.revisionId).toBe(receipt.revisionId);
+      });
+
+      it("confirms a follow by the revision it appended after a later update detached the piece", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const receipt = (await followThrough({
+          pieceId: created.pieceId,
+          origin: "system:followed.tsx",
+        })).receipt as ServedFollowReceipt;
+        const candidate = (await runner().runLifecycleVerb(space, {
+          name: "upload",
+          request: { program: programOf(RELEASED_SOURCE) },
+        })).receipt as { identity: string; symbol: string };
+        await runner().runLifecycleVerb(space, {
+          name: "setsrc",
+          request: {
+            pieceId: created.pieceId,
+            pattern: candidate,
+            actingUser: aliceSigner.did(),
+            start: false,
+          },
+        });
+        const { runtime } = await clientPieces();
+
+        await confirmServedFollow(runtime, space, receipt);
+        await expect(
+          confirmServedFollow(runtime, space, {
+            ...receipt,
+            origin: "system:numeric.tsx",
+          }),
+        ).rejects.toThrow("the follow did not commit");
       });
     });
 
