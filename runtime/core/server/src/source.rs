@@ -89,9 +89,17 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     if program.supports_public_search() {
         descriptor["publicSearch"] = json!(true);
+        if crate::template::uses_operation(&descriptor["template"], &["searchState"]) {
+            descriptor["authoredSearchState"] = json!(true);
+        }
     }
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);
+        if crate::template::uses_operation(&descriptor["template"], &["itemState", "itemValue"])
+            && let Some(projection) = program.item_projection()
+        {
+            descriptor["authoredItemView"] = projection;
+        }
     }
     if let Some(relation) = &program.related_collection {
         descriptor["relatedCollection"] = json!(relation);

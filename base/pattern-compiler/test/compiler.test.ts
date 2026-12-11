@@ -708,6 +708,23 @@ describe("compilePattern", () => {
     );
   });
 
+  it("refuses to interpolate a whole row into a label", async () => {
+    const source = new URL("./fixtures/catalog-labels.ts", import.meta.url);
+    await withSource(
+      (text) => text.replace("${row.text} ·", "${row} ·"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          JSON.stringify(result).includes(
+            "Interpolate a string, number, Boolean, or null",
+          ),
+        );
+      },
+      source,
+    );
+  });
+
   it("refuses unpaired surrogate literals in installed row strings", async () => {
     const source = new URL("./fixtures/catalog-labels.ts", import.meta.url);
     await withSource(
@@ -778,28 +795,24 @@ describe("compilePattern", () => {
     );
   });
 
-  it("refuses to re-read an inlined capture after its table changed", async () => {
-    const source = new URL(
-      "../../../row-patterns/playable/topics.tsx",
-      import.meta.url,
-    );
-    await withSource(
-      (text) =>
-        text.replace(
-          "    topics.putKey(",
-          '    numbers.putKey("last", { number: number });\n    topics.putKey(',
-        ),
-      (path) => {
-        const result = compilePattern(path);
-        assert(!result.ok);
-        assert(
-          result.diagnostics[0].message.includes(
-            "until local slots are supported",
-          ),
-        );
-      },
-      source,
-    );
+  it("captures stock before its write and reads the staged row in a later slot", () => {
+    const source = new URL("./fixtures/stock-adjustment.ts", import.meta.url);
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    const steps = result.plan.events.restock;
+    assertEquals(steps.map(({ op }) => op), [
+      "capture",
+      "put",
+      "capture",
+      "require",
+      "put",
+    ]);
+    const history = steps.at(-1);
+    assert(history?.op === "put");
+    assertEquals(history.fields, {
+      before: { $: "local", slot: 0 },
+      after: { $: "local", slot: 1 },
+    });
   });
 
   it("reports a TypeScript error before running the lowering", async () => {

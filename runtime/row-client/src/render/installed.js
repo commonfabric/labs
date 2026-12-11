@@ -2,6 +2,8 @@ import {
   editingRow,
   formatTimestamp,
   mountTemplate,
+  templateItem,
+  templateSearch,
   templateViewer,
   textExcerpt,
 } from "./template.js";
@@ -303,6 +305,9 @@ function mountAuthored(
     reportUnavailable: fail,
     saving: () => state.saving,
     search: () => state.search,
+    clearSearch() {
+      if (visible.isConnected) invokeLocal?.("clearPublicSearch");
+    },
     canPage: (direction) => Boolean(state.activityPaging?.[direction]),
     busy: () => state.busy,
     // Authored forms keep native input values until their action is accepted.
@@ -481,6 +486,11 @@ function mountAuthored(
           canWrite: next.fresh && next.canWrite,
         },
         [editingRow]: activeEditor,
+        [templateSearch]: next.search,
+        [templateItem]: {
+          active: next.itemActive,
+          detail: next.fresh ? next.item : undefined,
+        },
       };
       if (mounted) mounted.update(model);
       else mounted = mountTemplate(visible, descriptor.template, model, host);

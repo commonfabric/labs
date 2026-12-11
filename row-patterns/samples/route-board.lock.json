@@ -1,0 +1,128 @@
+{
+  "format": 1,
+  "lineage": "route-board",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "bbea2bfe29a74bbaeee25e466c09233948e373ff35d91fb4b930f5c746ac8c6b",
+      "name": "departures",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "006d00e3b87b26c29fc1c1c56bdb6ca0363283192f626e94a83b5324ccde2ae2",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "8a289f265d045c7d6822c9bd131cc19cd0d4dc4d35407a422b1f408eb1113d35",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "e8b1c22e987ae2c83f3ef1f1f943fb4c1c1a8849503d044517123246b3c55116",
+      "name": "preferences",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "5e4f0148e4df99891af018d92051f87646f81981f7eccd80dce1a7d8093c8828",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "498fef7486e7949ec4af5dd1ee9210cc924b49e2a107afbe51e8939adf68f1de",
+      "name": "reminders",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "754e8f7307b8b6f71341840e1d15a1a33bea7eb902db90ed42553c9a8a40126f",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "6537e2c89d8ce7ea308daf029632b32ee2cfa12e0325545d5206532b3e09c461",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "b825426a1f210b3f536e2cb1ad7b999555c987b33e1954f48bb6694d693c7342",
+          "name": "line",
+          "storage": "line",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "5cf5ed2bf01409bf65bae4cc5665491dd73393d38bb61d0fb9b1d441bf9b58fa",
+      "path": [
+        "output",
+        "departures"
+      ]
+    },
+    {
+      "id": "a91190e1e2fa0bea2cb87ff4718c4af661796a460920cc880b050108e3a09533",
+      "path": [
+        "output",
+        "reminders"
+      ]
+    },
+    {
+      "id": "4a3cf2651afae4f592a612915172dae621356835bea183dfc5c0487115bba600",
+      "path": [
+        "verb",
+        "addDeparture"
+      ]
+    },
+    {
+      "id": "48c296f59967d92fdc11586f6a3d6877fcf93cad0e2a03de2e43a8116e024462",
+      "path": [
+        "verb",
+        "addReminder"
+      ]
+    },
+    {
+      "id": "6dfc30e4c56ba79369a0ebadf16642e731cc0c66cc84f5b0022b6b04541e531f",
+      "path": [
+        "verb",
+        "selectRoute"
+      ]
+    },
+    {
+      "id": "90828d9a5414b609df58dc966582d410a95664264eb95ab5261eb931e0a35fb6",
+      "path": [
+        "write",
+        "addDeparture",
+        "departures"
+      ]
+    },
+    {
+      "id": "2c68c4de96575ecc8a024149984ab8a92a7763c3c85b8274b8f6ba211dff9540",
+      "path": [
+        "write",
+        "addReminder",
+        "reminders"
+      ]
+    },
+    {
+      "id": "bf95fdd991f350a49802c3aafdca5cf50a3899996005886f5b1718ef2fc4bdcf",
+      "path": [
+        "write",
+        "selectRoute",
+        "preferences"
+      ]
+    }
+  ]
+}

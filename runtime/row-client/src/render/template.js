@@ -62,13 +62,16 @@ const nodes = new Set([
 ]);
 
 const rowContext = Symbol("template row context");
+const childInputContext = Symbol("template child inputs");
 export const editingRow = Symbol("template active editor");
 export const templateViewer = Symbol("template viewer");
+export const templateSearch = Symbol("template search");
+export const templateItem = Symbol("template item");
 const isBinding = (value) =>
   value && typeof value === "object" &&
   (Object.hasOwn(value, "slot") || Object.hasOwn(value, "root") ||
     Object.hasOwn(value, "index") || Object.hasOwn(value, "match") ||
-    Object.hasOwn(value, "recordField") ||
+    Object.hasOwn(value, "recordField") || Object.hasOwn(value, "childInput") ||
     Object.hasOwn(value, "editorActive") ||
     Object.hasOwn(value, "op"));
 const own = (scope, key) =>
@@ -158,6 +161,9 @@ function read(value, scope, candidate) {
         active.key === own(scope, "$key"),
     );
   }
+  if (Object.hasOwn(value, "childInput")) {
+    return own(scope?.[childInputContext], value.childInput);
+  }
   if (Object.hasOwn(value, "recordField")) {
     return own(scope?.value, value.recordField);
   }
@@ -179,6 +185,15 @@ function read(value, scope, candidate) {
         ?.canWrite === true;
     case "textExcerpt":
       return textExcerpt(read(value.value, scope, candidate), value.limit);
+    case "stringSlice": {
+      const text = readArg(0);
+      return typeof text === "string"
+        ? text.slice(
+          value.args.length > 1 ? readArg(1) : undefined,
+          value.args.length > 2 ? readArg(2) : undefined,
+        )
+        : "";
+    }
     case "hasProjectedKey":
       return hasProjectedKey(
         read(value.rows, scope, candidate),
@@ -213,6 +228,36 @@ function read(value, scope, candidate) {
         }
       }
       return sum;
+    }
+    case "itemState": {
+      const item = (scope?.[rowContext]?.root ?? scope)?.[templateItem];
+      if (value.field === "active") return item?.active === true;
+      if (value.field === "loading") return item?.detail?.loading === true;
+      if (value.field === "ready") return Boolean(item?.detail?.item);
+      if (value.field === "error") return item?.detail?.error ?? "";
+      return false;
+    }
+    case "itemValue": {
+      const item = (scope?.[rowContext]?.root ?? scope)?.[templateItem]?.detail;
+      const field = own(item?.item ?? item?.link, value.field);
+      if (value.type === "integer") {
+        return Number.isSafeInteger(field) ? field : null;
+      }
+      if (value.type === "text") {
+        return typeof field === "string" ? field : null;
+      }
+      if (value.type === "boolean") {
+        return typeof field === "boolean" ? field : null;
+      }
+      return null;
+    }
+    case "searchState": {
+      const search = (scope?.[rowContext]?.root ?? scope)?.[templateSearch];
+      if (value.field === "query") return search?.query ?? "";
+      if (value.field === "active") return Boolean(search);
+      if (value.field === "ready") return Array.isArray(search?.hits);
+      if (value.field === "hasMatches") return Boolean(search?.hits?.length);
+      return false;
     }
     case "calendarField": {
       const period = own(scope?.[rowContext]?.root ?? scope, "period");
@@ -491,6 +536,9 @@ function compileElement(template) {
             ? () => {
               clearFormDraft();
               element.reset();
+              if (attrs["data-clear-public-search"] === "") {
+                host.clearSearch?.();
+              }
               afterEdit?.();
               if (disclosure) {
                 const active = element.ownerDocument.activeElement;
@@ -536,12 +584,13 @@ function compileElement(template) {
       : undefined;
     const hasSearchOutlet = attrs["data-public-search"] === "results" ||
       attrs["data-public-search"] === "status";
-    let renderedSearch;
+    let renderedSearch = null;
     function showSearch() {
       const search = host.search?.();
       if (renderedSearch === search) return;
       renderedSearch = search;
       element.replaceChildren();
+      if (tag === "p") element.hidden = !search;
       if (!search) return;
       const add = (parent, tag, label) => {
         const child = document.createElement(tag);
@@ -550,15 +599,15 @@ function compileElement(template) {
         return child;
       };
       const count = search.hits?.length ?? 0;
-      const status = add(
-        element,
-        "p",
-        search.error ??
-          (search.loading
-            ? "Searching…"
-            : `${count} ${count === 1 ? "match" : "matches"}`),
-      );
-      status.setAttribute("role", "status");
+      const label = search.error ??
+        (search.loading
+          ? "Searching…"
+          : `${count} ${count === 1 ? "match" : "matches"}`);
+      if (tag === "p") {
+        element.textContent = label;
+        return;
+      }
+      add(element, "p", label).setAttribute("role", "status");
       if (!count || attrs["data-public-search"] === "status") return;
       const list = add(element, "ul", "");
       for (const hit of search.hits) {
@@ -899,6 +948,7 @@ function compileList(template) {
             ...row,
             [rowContext]: {
               root: scope[rowContext]?.root ?? scope,
+              ...(template.parentField ? { parent: scope } : {}),
               index,
               editorGroup,
             },
@@ -991,13 +1041,33 @@ function compileScope({ model, item }) {
   };
 }
 
-function compileChild({ child, item }) {
+function compileChild({ child, inputs, item }) {
   const mount = compile(item);
+  const bindings = Object.entries(inputs ?? {});
+  const childScope = (scope) => {
+    if (bindings.length === 0) return scope;
+    const values = Object.create(null);
+    for (const [name, binding] of bindings) {
+      const value = binding && typeof binding === "object" &&
+          Object.hasOwn(binding, "parent")
+        ? own(scope?.[rowContext]?.parent, binding.parent)
+        : read(binding, scope);
+      const kind = child.inputTypes[name];
+      if (
+        kind === "integer" && Number.isSafeInteger(value) ||
+        kind === "boolean" && typeof value === "boolean" ||
+        kind === "string" && typeof value === "string"
+      ) {
+        values[name] = value;
+      }
+    }
+    return { ...scope, [childInputContext]: values };
+  };
   const verbs = new Set([child.verb, ...(child.additionalVerbs ?? [])]);
   return (parent, before, initial, host) => {
     let scope = initial;
     const token = () => own(scope.$childBindings, child.site);
-    const element = mount(parent, before, initial, {
+    const element = mount(parent, before, childScope(initial), {
       ...host,
       bindComposer: undefined,
       permitsAction: (local) =>
@@ -1019,7 +1089,7 @@ function compileChild({ child, item }) {
       ...element,
       update(next) {
         scope = next;
-        element.update(next);
+        element.update(childScope(next));
       },
     };
   };

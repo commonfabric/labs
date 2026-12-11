@@ -163,9 +163,21 @@ export function flowReport(
     fallback: ts.Node,
     declared: Term[],
     influences: Influence[],
+    locals: readonly Expr[],
   ) {
     if (!expr || typeof expr !== "object") return;
     if (!Array.isArray(expr) && typeof expr.$ === "string") {
+      if (expr.$ === "local" && typeof expr.slot === "number") {
+        inspect(
+          locals[expr.slot],
+          kind,
+          fallback,
+          declared,
+          influences,
+          locals,
+        );
+        return;
+      }
       const knownRead = typeof expr.table === "string";
       const field = knownRead && typeof expr.field === "string"
         ? expr.field
@@ -191,6 +203,7 @@ export function flowReport(
         case "sort":
         case "stringLength":
         case "stringMatch":
+        case "textJoin":
         case "trim":
           break;
         default: {
@@ -211,7 +224,7 @@ export function flowReport(
       }
     }
     for (const value of Object.values(expr)) {
-      inspect(value, kind, fallback, declared, influences);
+      inspect(value, kind, fallback, declared, influences, locals);
     }
   }
 
@@ -220,18 +233,26 @@ export function flowReport(
     instructions: Instruction[],
     inherited: Expr[],
     path: string,
+    outerLocals: readonly Expr[] = [],
   ) {
     const guards = [...inherited];
+    const locals = [...outerLocals];
     for (const [index, instruction] of instructions.entries()) {
       const id = `${path}${index}`;
+      if (instruction.op === "capture") {
+        // Reaching a later write also observes that this initializer succeeded.
+        guards.push(instruction.value);
+        locals.push(instruction.value);
+        continue;
+      }
       if (instruction.op === "require") {
         guards.push(instruction.test);
         continue;
       }
       if (instruction.op === "if") {
         const nested = [...guards, instruction.test];
-        stepList(event, instruction.then, nested, `${id}/then/`);
-        stepList(event, instruction.else, nested, `${id}/else/`);
+        stepList(event, instruction.then, nested, `${id}/then/`, locals);
+        stepList(event, instruction.else, nested, `${id}/else/`, locals);
         // A branch can refuse before control reaches a later statement.
         guards.push(instruction.test);
         continue;
@@ -248,17 +269,38 @@ export function flowReport(
           ? instruction.sink
           : instruction.table;
         const target = field ? `${table}.${field}` : table;
-        if (write) inspect(value, "value", node, declared, influences);
+        if (write) inspect(value, "value", node, declared, influences, locals);
         if (instruction.op === "schedule") {
-          inspect(instruction.payload, "value", node, declared, influences);
+          inspect(
+            instruction.payload,
+            "value",
+            node,
+            declared,
+            influences,
+            locals,
+          );
         } else {
-          inspect(instruction.key, "destination", node, declared, influences);
+          inspect(
+            instruction.key,
+            "destination",
+            node,
+            declared,
+            influences,
+            locals,
+          );
           if (instruction.when !== undefined) {
-            inspect(instruction.when, "control", node, declared, influences);
+            inspect(
+              instruction.when,
+              "control",
+              node,
+              declared,
+              influences,
+              locals,
+            );
           }
         }
         for (const guard of guards) {
-          inspect(guard, "control", node, declared, influences);
+          inspect(guard, "control", node, declared, influences, locals);
         }
         const policy = write
           ? compiler.fieldPolicies.get(table)?.get(field)

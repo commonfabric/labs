@@ -37,6 +37,7 @@ const recordPhotographed = handler<Followup, Notebook>(""")
       <h2>Field specimens</h2>
       <p>{viewerCanWrite() ? "Writer mode" : "Reader mode"}</p>
       <p>{hasProjectedKey(view.entries, "label", "Quartz") ? "Quartz is visible" : "Quartz is outside the window"}</p>
+      <p>{`Specimen ${"A💙Z".slice(1, -1)} · ${2}`}</p>
       <p>{textExcerpt("  💙  Δ  ", 3)}</p>
       <p>{textExcerpt("  💙  Δ  ζ  ", 3)}</p>
       {view.entries.map((entry) => (

@@ -155,6 +155,27 @@ impl Program {
             .map(activity_rank::Window::paging_field)
     }
 
+    pub(crate) fn item_projection(&self) -> Option<Value> {
+        self.item_key?;
+        self.public_record.as_ref()?;
+        let lookup = &self.display["publicRecordLookup"];
+        let window = lookup["window"].as_str()?;
+        let mut projection = json!({ "window": window, "fields": lookup["fields"] });
+        let references = &self.display["publicReferenceLookup"];
+        if self.reference_lookup.is_some() && references["window"] == window {
+            projection["references"] = references["output"].clone();
+        }
+        let search = &self.display["publicSearchLookup"];
+        if self.public_search.is_some() && search["window"] == window {
+            projection["search"] = json!({
+                "title": search["title"],
+                "body": search["body"],
+                "number": search["position"],
+            });
+        }
+        Some(projection)
+    }
+
     pub(crate) fn supports_public_search(&self) -> bool {
         self.public_search.is_some()
     }

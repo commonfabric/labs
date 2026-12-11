@@ -135,7 +135,13 @@ export default pattern<Board, Visible & Verbs & { [UI]: unknown }>((
           <h2>{board.title}</h2>
           {keptChildren(view.shown, board.$key, "board", "placement").map((
             task,
-          ) => <Card key={task.$key} item={task} />)}
+          ) => (
+            <Card
+              key={task.$key}
+              item={task}
+              inputs={{ boardTitle: board.title }}
+            />
+          ))}
         </section>
       ))}
     </section>

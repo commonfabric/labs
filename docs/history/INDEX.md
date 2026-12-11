@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Capturing values and passing inputs to patterns](development/2026-12-11-compiled-row-captures-and-bindings.md) — 2026-12-11, source and runtime capabilities, Topics adapter retirement and wire-size comparisons.
+
 - [Compiling ordinary grouped reads, string expressions and authored search cards](development/2026-12-11-compiled-row-grouped-reads.md) — 2026-12-11, source recognition, checked hit fields, benchmark boundaries and size evidence.
 
 - [Joins, quantified reads and arithmetic projections](development/2026-12-11-compiled-row-language-performance.md) — 2026-12-11, authored capabilities, local performance measurements and deferred work.

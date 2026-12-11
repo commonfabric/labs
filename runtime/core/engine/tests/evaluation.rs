@@ -594,3 +594,126 @@ fn string_scalars_follow_utf16_and_reject_invalid_operands() {
     source["view"]["offset"]["method"] = json!("localeCompare");
     assert_eq!(read(source)["error"]["code"], "invalid_plan");
 }
+
+#[test]
+fn handler_captures_read_staged_writes_without_reloading_the_prior_value() {
+    use commonfabric_core_engine::{EventStamp, RowSource};
+    use serde_json::Map;
+    use std::{cell::Cell, collections::BTreeMap};
+
+    struct Stock(Cell<usize>);
+    impl RowSource for Stock {
+        fn seek(&self, table: &str, key: &str) -> Result<Option<Map<String, Value>>, String> {
+            Ok(if (table, key) == ("stock", "notebook") {
+                self.0.set(self.0.get() + 1);
+                Some(Map::from_iter([("units".into(), json!(4))]))
+            } else {
+                None
+            })
+        }
+
+        fn scan(&self, _: &str) -> Result<BTreeMap<String, Map<String, Value>>, String> {
+            panic!("a point capture must not scan")
+        }
+    }
+
+    let get = json!({"$":"get","table":"stock","key":"notebook","field":"units"});
+    let before = json!({"$":"local","slot":0});
+    let after = json!({"$":"local","slot":1});
+    let source = json!({
+        "tables": {
+            "stock":{"fields":{"units":"integer"},"write":"writer"},
+            "history":{"fields":{"before":"integer","after":"integer"},"write":"writer"}
+        },
+        "events":{"restock":[
+            {"op":"capture","value":get},
+            {"op":"put","table":"stock","key":"notebook","fields":{"units":{"$":"arg","name":"units"}}},
+            {"op":"if","test":true,"then":[
+                {"op":"capture","value":get},
+                {"op":"require","test":{"$":"not","value":{"$":"lt","left":after,"right":0}}},
+                {"op":"put","table":"history","key":"inbound","fields":{"before":before,"after":after}}
+            ],"else":[]}
+        ]},
+        "view":{}
+    });
+    let program = CompiledPlan::compile(source.clone()).expect("valid slots");
+    let run = |role, units| {
+        let rows = Stock(Cell::new(0));
+        let reply = program.event_on(
+            &rows,
+            "ada",
+            role,
+            "restock",
+            json!({"units":units}).as_object().unwrap(),
+            EventStamp {
+                allocation: "a",
+                time: None,
+            },
+        );
+        (reply, rows.0.get())
+    };
+
+    let (applied, seeks) = run("writer", 10);
+    assert_eq!(applied["ok"], true);
+    assert_eq!(seeks, 2, "capture plus the put's before-image");
+    assert_eq!(applied["patches"][0]["row"], json!({"before":4,"after":10}));
+    assert_eq!(applied["patches"][1]["row"], json!({"units":10}));
+    let (refused, _) = run("writer", -1);
+    assert_eq!(refused["error"]["code"], "refused");
+    assert!(refused.get("patches").is_none());
+    let (reader, seeks) = run("reader", 10);
+    assert_eq!(reader["error"]["code"], "refused");
+    assert_eq!(seeks, 0);
+
+    let mut future_slot = source.clone();
+    future_slot["events"]["restock"][0]["value"] = before.clone();
+    assert!(CompiledPlan::compile(future_slot).is_err());
+    let mut view_slot = source.clone();
+    view_slot["view"]["invalid"] = before;
+    assert!(CompiledPlan::compile(view_slot).is_err());
+    let mut escaped_slot = source;
+    escaped_slot["events"]["restock"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "op":"require","test":{"$":"eq","left":after,"right":10}
+        }));
+    assert!(CompiledPlan::compile(escaped_slot).is_err());
+}
+
+#[test]
+fn mutation_decoder_requires_exact_operation_fields() {
+    let valid = [
+        json!({"op":"capture","value":"old"}),
+        json!({"op":"put","table":"items","key":"a","fields":{"label":"green"},"when":null}),
+        json!({"op":"delete","table":"items","key":"a","when":false}),
+        json!({"op":"require","test":true}),
+        json!({"op":"if","test":true,"then":[],"else":[]}),
+        json!({"op":"schedule","sink":"loopback","payload":"hello","site":"a".repeat(64)}),
+    ];
+    for (index, operation) in valid.into_iter().enumerate() {
+        let program = |operation| {
+            json!({
+                "tables":{"items":{"fields":{"label":"string"},"write":"writer"}},
+                "events":{"write":[operation]},
+                "view":{}
+            })
+        };
+        assert!(CompiledPlan::compile(program(operation.clone())).is_ok());
+        let mut unknown = operation.clone();
+        unknown["extra"] = Value::Null;
+        assert!(
+            CompiledPlan::compile(program(unknown)).is_err(),
+            "op {index}"
+        );
+        let mut missing = operation;
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove(["value", "fields", "key", "test", "else", "payload"][index]);
+        assert!(
+            CompiledPlan::compile(program(missing)).is_err(),
+            "op {index}"
+        );
+    }
+}

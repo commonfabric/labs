@@ -71,8 +71,29 @@ def check(binary, browser):
 
             rejected(operator, artifact, "forged-placement", epoch_from_argument)
             rejected(operator, artifact, "reused-parent", resurrects_parent)
+            def absent_input(candidate):
+                loader.child_node(candidate["display"]["template"], "Card")["inputs"] = {}
+
+            def hidden_parent_input(candidate):
+                loader.child_node(candidate["display"]["template"], "Card")["inputs"]["boardTitle"] = {
+                    "parent": "issuer"
+                }
+
+            rejected(operator, artifact, "absent-input", absent_input)
+            rejected(operator, artifact, "hidden-parent-input", hidden_parent_input)
             rejected(operator, artifact, "private-parent", private_parent)
             assert loader.install(operator, "default", NAME, json.dumps(artifact))["installed"]
+            sample = Path(scratch) / source.name
+            sample.write_text(source.read_text().replace(
+                "boardTitle: board.title", 'boardTitle: "Separate application"'
+            ))
+            child = source.with_name("nested-task-card.child.tsx")
+            sample.with_name(child.name).write_bytes(child.read_bytes())
+            consumer = loader.compile_source(
+                sample, source.with_suffix(".lock.json"), "Linked nested task board"
+            )
+            linked = loader.link_child(consumer, json.dumps(artifact), NAME, "Card")
+            assert loader.install(operator, "default", "linked-nested-board", linked)["installed"]
             owner, member = Actor(port), Actor(port)
             for title in ("Alpha", "Beta"):
                 owner.event(NAME, "addBoard", {"title": title})
@@ -130,6 +151,11 @@ def check(binary, browser):
                 subprocess.run([
                     "node", ROOT / "runtime/row-client/test/nested-occurrences.cjs",
                     f"http://127.0.0.1:{port}/?plan={NAME}",
+                ], check=True)
+                subprocess.run([
+                    "node", ROOT / "runtime/row-client/test/nested-occurrences.cjs",
+                    f"http://127.0.0.1:{port}/?plan=linked-nested-board",
+                    "Separate application",
                 ], check=True)
     print("Passed nested public placement, actor and owner binding, sparse lifecycle and reopen")
 

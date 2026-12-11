@@ -1,6 +1,7 @@
 /** Lowers verified source constructs into the local row engine plan format. */
 
 import ts from "typescript";
+import { isStringOperand, templateParts } from "./string-template.ts";
 import { lowerTemplate, type TemplateNode } from "./template.ts";
 import {
   authoring,
@@ -39,6 +40,7 @@ export type Instruction =
   | Put
   | { op: "delete"; table: string; key: Expr; when?: Expr }
   | { op: "require"; test: Expr }
+  | { op: "capture"; value: Expr }
   | {
     op: "schedule";
     sink:
@@ -81,6 +83,7 @@ const stringMatchMethods = new Set([
 ]);
 
 const scalarProjectionOps = new Set([
+  "textJoin",
   "stringLength",
   "stringMatch",
   "item",
@@ -117,15 +120,26 @@ function refuse(node: ts.Node, message: string): never {
   throw new Refusal(node, "Unsupported", message);
 }
 
+interface QueryBinding {
+  kind: "query";
+  closure: ts.ArrowFunction;
+  scope: Bindings;
+}
+
 type Bindings = Map<
   ts.Symbol,
-  { kind: "table"; name: string } | { kind: "actor" } | {
+  | { kind: "table"; name: string }
+  | { kind: "actor" }
+  | {
     kind: "item";
     table: string;
-  } | {
+  }
+  | {
     kind: "expression";
     node: ts.Expression;
-  } | { kind: "lowered"; value: Expr }
+  }
+  | { kind: "lowered"; value: Expr }
+  | QueryBinding
 >;
 
 function propertyName(node: ts.PropertyName | ts.BindingName): string {
@@ -197,6 +211,7 @@ export class Lowering {
   mixedIssuerStorage?: { relation: string; columns: Record<string, string> };
   readonly sourceModules: Record<string, string> = Object.create(null);
   readonly rowLinks = new Map<string, string>();
+  #readPatterns = new Map<ts.Symbol, ts.ArrowFunction>();
   #helpers = new Map<ts.Symbol, {
     parameters: readonly ts.ParameterDeclaration[];
     body: ts.ConciseBody;
@@ -689,6 +704,24 @@ export class Lowering {
             children.set(this.#symbol(declaration.name), declaration);
             continue;
           }
+          if (
+            ts.isIdentifier(declaration.name) &&
+            this.#isCall(declaration.initializer, "pattern", authoring)
+          ) {
+            const body = callback(declaration.initializer.arguments[0]);
+            if (
+              body.parameters.length !== 1 ||
+              !ts.isObjectBindingPattern(body.parameters[0].name) ||
+              ts.isBlock(body.body)
+            ) {
+              refuse(
+                body,
+                "Use a read pattern with destructured inputs and an expression result",
+              );
+            }
+            this.#readPatterns.set(this.#symbol(declaration.name), body);
+            continue;
+          }
           const call = this.#call(declaration.initializer, "handler");
           handlers.set(
             this.#symbol(declaration.name),
@@ -871,6 +904,7 @@ export class Lowering {
         templateSource,
         projectedTypes,
         this.#checker,
+        (call, name) => this.#libraryMethod(call, name),
         this.verbInputs,
         (node, name) =>
           this.#intrinsic(
@@ -911,6 +945,7 @@ export class Lowering {
         this.publicSearchLookup !== undefined,
         this.publicActivityWindow !== undefined,
         this.publicItemRoute !== undefined,
+        this.publicItemRoute ? this.publicRecordLookup?.fields : undefined,
         this.publicItemArchive?.summary
           ? {
             output: this.publicItemArchive.output,
@@ -1352,18 +1387,171 @@ export class Lowering {
     return expression;
   }
 
+  #applyReadPattern(
+    node: ts.CallExpression,
+    symbol: ts.Symbol,
+    pattern: ts.ArrowFunction,
+    bindings: Bindings,
+  ): Expr {
+    const inputs = pattern.parameters[0].name;
+    if (!ts.isObjectBindingPattern(inputs) || ts.isBlock(pattern.body)) {
+      return refuse(pattern, "Use a read pattern with named inputs");
+    }
+    if (this.#activeHelpers.has(symbol) || node.arguments.length !== 1) {
+      return refuse(
+        node,
+        "Supply one binding object to a non-recursive read pattern",
+      );
+    }
+    const properties = object(node.arguments[0]).properties;
+    const values = new Map<string, ts.Expression>();
+    for (const property of properties) {
+      if (
+        !ts.isPropertyAssignment(property) &&
+        !ts.isShorthandPropertyAssignment(property)
+      ) {
+        return refuse(property, "Bind each read pattern input by name");
+      }
+      const name = propertyName(property.name);
+      if (values.has(name)) return refuse(property, "Bind each input once");
+      values.set(
+        name,
+        ts.isShorthandPropertyAssignment(property)
+          ? property.name
+          : property.initializer,
+      );
+    }
+    const scope: Bindings = new Map();
+    for (const input of inputs.elements) {
+      if (
+        input.dotDotDotToken || input.initializer ||
+        !ts.isIdentifier(input.name)
+      ) {
+        return refuse(
+          input,
+          "Declare each required read pattern input explicitly",
+        );
+      }
+      const name = propertyName(input.propertyName ?? input.name);
+      const value = values.get(name);
+      if (!value) return refuse(node, `Bind read pattern input ${name}`);
+      values.delete(name);
+      const key = this.#symbol(input.name);
+      if (ts.isArrowFunction(value)) {
+        scope.set(key, {
+          kind: "query",
+          closure: callback(value),
+          scope: bindings,
+        });
+      } else {
+        const scalar = this.#expr(value, bindings);
+        if (
+          scalar !== null && typeof scalar === "object" &&
+          (Array.isArray(scalar) || scalar.$ !== "get" ||
+            typeof scalar.key !== "string" &&
+              (!scalar.key || typeof scalar.key !== "object" ||
+                Array.isArray(scalar.key) || scalar.key.$ !== "actor"))
+        ) {
+          return refuse(
+            value,
+            "Bind a scalar literal or a direct scalar field read",
+          );
+        }
+        scope.set(key, { kind: "lowered", value: scalar });
+      }
+    }
+    if (values.size) {
+      return refuse(node, "Bind only declared read pattern inputs");
+    }
+    this.#activeHelpers.add(symbol);
+    try {
+      return this.#expr(pattern.body, scope);
+    } finally {
+      this.#activeHelpers.delete(symbol);
+    }
+  }
+
+  #queryRows(
+    call: ts.CallExpression,
+    binding: QueryBinding,
+    bindings: Bindings,
+    limit: number | undefined,
+  ): RowQuery {
+    if (call.arguments.length !== 1) {
+      return refuse(call, "Pass one scalar argument to the query");
+    }
+    if (limit === undefined || limit > 4096) {
+      return refuse(
+        call,
+        "Project the query in an explicit sorted window of at most 4096 rows",
+      );
+    }
+    const { closure, scope } = binding;
+    const parameter = closure.parameters[0]?.name;
+    const filter = closure.body;
+    if (
+      closure.parameters.length !== 1 || !parameter ||
+      !ts.isIdentifier(parameter) ||
+      !ts.isCallExpression(filter) ||
+      !ts.isPropertyAccessExpression(filter.expression) ||
+      !ts.isIdentifier(filter.expression.expression) ||
+      !this.#libraryMethod(filter, "filter") || filter.arguments.length !== 1
+    ) {
+      return refuse(
+        closure,
+        "Bind a query of the form (key) => relation.filter(row => row.field === key)",
+      );
+    }
+    const provider = this.#binding(filter.expression.expression, scope);
+    const predicate = callback(filter.arguments[0]);
+    const term = predicate.body;
+    if (
+      provider?.kind !== "table" || this.fieldPolicies.has(provider.name) ||
+      !ts.isBinaryExpression(term) || !ts.isIdentifier(term.right) ||
+      this.#symbol(term.right) !== this.#symbol(parameter) ||
+      !ts.isPropertyAccessExpression(term.left) ||
+      !["string", "integer", "boolean"].includes(
+        this.#tables[provider.name].fields[term.left.name.text],
+      )
+    ) {
+      return refuse(
+        closure,
+        "Bind a declared scalar equality query over a visible relation",
+      );
+    }
+    const local = new Map(scope);
+    local.set(this.#symbol(parameter), {
+      kind: "lowered",
+      value: this.#expr(call.arguments[0], bindings),
+    });
+    return this.#rows(filter, local) ??
+      refuse(closure, "Bind a supported relation query");
+  }
+
   #rows(
     node: ts.Expression,
     bindings: Bindings,
     event?: ts.Symbol,
+    limit?: number,
   ): RowQuery | undefined {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+      const binding = this.#binding(node.expression, bindings);
+      if (binding?.kind === "query") {
+        return this.#queryRows(
+          node,
+          binding,
+          bindings,
+          event ? undefined : limit,
+        );
+      }
+    }
     if (ts.isIdentifier(node)) {
       const binding = this.#binding(node, bindings);
       if (binding?.kind === "table") {
         return this.#readAt<RowQuery>({ $: "rows", table: binding.name }, node);
       }
       if (binding?.kind === "expression") {
-        return this.#rows(binding.node, bindings, event);
+        return this.#rows(binding.node, bindings, event, limit);
       }
     }
     if (
@@ -2391,7 +2579,12 @@ export class Lowering {
       sorted.arguments.length !== 1 ||
       !ts.isPropertyAccessExpression(sorted.expression)
     ) return undefined;
-    const query = this.#rows(sorted.expression.expression, bindings);
+    const query = this.#rows(
+      sorted.expression.expression,
+      bindings,
+      event,
+      limit,
+    );
     if (!query) return undefined;
     const sorter = sorted.arguments[0];
     const sort = ts.isIdentifier(sorter) &&
@@ -2430,6 +2623,10 @@ export class Lowering {
       }
       if (part.$ === "item" && typeof part.field === "string") {
         projected.add(part.field);
+      }
+      if (part.$ === "textJoin" && Array.isArray(part.parts)) {
+        for (const child of part.parts) collect(child, initializer);
+        return;
       }
       for (const child of Object.values(part)) collect(child, initializer);
     };
@@ -2798,7 +2995,18 @@ export class Lowering {
         right: this.#expr(node.operand, bindings, event),
       };
     }
-    if (ts.isStringLiteral(node)) {
+    if (ts.isTemplateExpression(node)) {
+      return {
+        $: "textJoin",
+        parts: templateParts(
+          node,
+          this.#checker,
+          (part) => this.#expr(part, bindings, event),
+          refuse,
+        ),
+      };
+    }
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
       if (!node.text.isWellFormed()) {
         return refuse(
           node,
@@ -2947,6 +3155,13 @@ export class Lowering {
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
       const symbol = this.#symbol(node.expression);
+      const pattern = this.#readPatterns.get(symbol);
+      if (pattern) {
+        if (event) {
+          return refuse(node, "Apply query read patterns only in a view");
+        }
+        return this.#applyReadPattern(node, symbol, pattern, bindings);
+      }
       const helper = this.#helpers.get(symbol);
       if (helper) {
         if (this.#activeHelpers.has(symbol)) {
@@ -3161,6 +3376,31 @@ export class Lowering {
     }
     if (ts.isBinaryExpression(node)) {
       const kind = node.operatorToken.kind;
+      if (kind === ts.SyntaxKind.PlusToken) {
+        const types = [node.left, node.right].map((part) =>
+          this.#checker.getTypeAtLocation(part)
+        );
+        if (
+          types.some((type) =>
+            this.#checker.isTypeAssignableTo(
+              type,
+              this.#checker.getStringType(),
+            )
+          ) &&
+          types.every(isStringOperand)
+        ) {
+          const parts: Expr[] = [];
+          for (const operand of [node.left, node.right]) {
+            const value = this.#expr(operand, bindings, event);
+            if (
+              value && typeof value === "object" && !Array.isArray(value) &&
+              value.$ === "textJoin" && Array.isArray(value.parts)
+            ) { for (const part of value.parts) parts.push(part); } else {parts
+                .push(value);}
+          }
+          return { $: "textJoin", parts };
+        }
+      }
       const arithmetic = integerOperators.get(kind);
       if (
         arithmetic &&
@@ -3433,16 +3673,19 @@ export class Lowering {
         }
       }
     }
-    const instructions = this.#steps(
-      body.body,
-      state,
-      eventSymbol,
-    );
-    checkReadAfterWrite(instructions, new Set(), body);
-    return instructions;
+    const instructions = this.#steps(body.body, state, eventSymbol);
+    // Preserve the wire plans of handlers whose reads can already be inlined.
+    return readsAfterWrite(instructions, new Set())
+      ? this.#steps(body.body, state, eventSymbol, 0)
+      : instructions;
   }
 
-  #steps(step: ts.Statement, state: Bindings, event: ts.Symbol): Instruction[] {
+  #steps(
+    step: ts.Statement,
+    state: Bindings,
+    event: ts.Symbol,
+    nextSlot?: number,
+  ): Instruction[] {
     if (ts.isBlock(step)) {
       const block = new Map(state);
       const output: Instruction[] = [];
@@ -3456,13 +3699,41 @@ export class Lowering {
             if (!local.initializer || !ts.isIdentifier(local.name)) {
               return refuse(local, "Initialize a named immutable binding");
             }
-            if (!this.#find(local.initializer, block, event)) {
-              this.#expr(local.initializer, block, event);
+            const symbol = this.#symbol(local.name);
+            const row = this.#find(local.initializer, block, event);
+            if (nextSlot === undefined) {
+              if (!row) this.#expr(local.initializer, block, event);
+              block.set(symbol, {
+                kind: "expression",
+                node: local.initializer,
+              });
+            } else {
+              const type = this.#checker.getTypeAtLocation(local.initializer);
+              const scalar = (part: ts.Type) =>
+                !!(part.flags & (ts.TypeFlags.StringLike |
+                  ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike |
+                  ts.TypeFlags.Null));
+              if (
+                row ||
+                !(type.isUnion() ? type.types.every(scalar) : scalar(type))
+              ) {
+                return refuse(
+                  local,
+                  "Capture a scalar row field instead of a whole row or collection",
+                );
+              }
+              if (nextSlot >= 32) {
+                return refuse(local, "Use at most 32 in-scope handler locals");
+              }
+              output.push(this.#located({
+                op: "capture",
+                value: this.#expr(local.initializer, block, event),
+              }, local));
+              block.set(symbol, {
+                kind: "lowered",
+                value: { $: "local", slot: nextSlot++ },
+              });
             }
-            block.set(this.#symbol(local.name), {
-              kind: "expression",
-              node: local.initializer,
-            });
           }
         } else if (
           ts.isExpressionStatement(statement) &&
@@ -3485,7 +3756,9 @@ export class Lowering {
               "Put the single append or branch after the validations",
             );
           }
-          for (const instruction of this.#steps(statement, block, event)) {
+          for (
+            const instruction of this.#steps(statement, block, event, nextSlot)
+          ) {
             output.push(instruction);
           }
         }
@@ -3502,9 +3775,9 @@ export class Lowering {
       return [{
         op: "if",
         test: this.#expr(step.expression, state, event),
-        then: this.#steps(step.thenStatement, state, event),
+        then: this.#steps(step.thenStatement, state, event, nextSlot),
         else: step.elseStatement
-          ? this.#steps(step.elseStatement, state, event)
+          ? this.#steps(step.elseStatement, state, event, nextSlot)
           : [],
       }];
     }
@@ -3702,13 +3975,11 @@ function splitBinary(
   return [node];
 }
 
-function checkReadAfterWrite(
+function readsAfterWrite(
   instructions: readonly Instruction[],
   written: Set<string>,
-  node: ts.Node,
 ) {
-  // The prototype evaluates expression trees at each mutation. A captured read
-  // may need a local slot to keep its JavaScript value across an earlier write.
+  let overlap = false;
   const visit = (expression: Expr) => {
     if (!expression || typeof expression !== "object") return;
     if (
@@ -3716,16 +3987,14 @@ function checkReadAfterWrite(
       (expression.$ === "rows" || expression.$ === "get" ||
         expression.$ === "exists") &&
       typeof expression.table === "string" && written.has(expression.table)
-    ) {
-      refuse(
-        node,
-        "Keep a read and a preceding write to the same table in separate handlers until local slots are supported",
-      );
-    }
+    ) overlap = true;
     for (const value of Object.values(expression)) visit(value);
   };
   for (const instruction of instructions) {
     switch (instruction.op) {
+      case "capture":
+        visit(instruction.value);
+        break;
       case "require":
         visit(instruction.test);
         break;
@@ -3745,9 +4014,13 @@ function checkReadAfterWrite(
         break;
       case "if":
         visit(instruction.test);
-        checkReadAfterWrite(instruction.then, new Set(written), node);
-        checkReadAfterWrite(instruction.else, new Set(written), node);
+        if (
+          readsAfterWrite(instruction.then, new Set(written)) ||
+          readsAfterWrite(instruction.else, new Set(written))
+        ) return true;
         break;
     }
+    if (overlap) return true;
   }
+  return false;
 }

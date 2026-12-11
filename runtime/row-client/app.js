@@ -846,7 +846,38 @@ function linkedItem(name, format) {
   );
 }
 
+function publicItemPreview(binding, state, key) {
+  const row = state.view?.[binding.window]?.find((entry) => entry.$key === key);
+  const hit = !row && binding.search &&
+    state.search?.hits?.find((entry) => entry.key === key);
+  const fromSearch = hit && Object.fromEntries(
+    Object.entries(binding.search).map(([field, alias]) => [alias, hit[field]]),
+  );
+  const reference = !row && !fromSearch && binding.references &&
+    state.view?.[binding.references]?.find((entry) => entry.key === key);
+  const source = row || fromSearch || reference;
+  if (source) {
+    return {
+      $key: key,
+      ...Object.fromEntries(
+        binding.fields.filter((field) => Object.hasOwn(source, field))
+          .map((field) => [field, source[field]]),
+      ),
+    };
+  }
+}
+
 function itemPreview(key) {
+  const current = record(workload, instance);
+  if (!current.fresh || typeof key !== "string") return undefined;
+  const binding = installed?.descriptor.authoredItemView;
+  const preview = binding && publicItemPreview(binding, current, key);
+  if (preview) return preview;
+  const hit = !binding &&
+    current.search?.hits?.find((match) => match.key === key);
+  if (hit) {
+    return { $key: key, title: hit.title, body: hit.body, number: hit.number };
+  }
   const previous = items.detail?.item;
   const link = previous?.mentions?.find((row) => row.key === key) ??
     previous?.backlinks?.find((row) => row.key === key);
@@ -1166,49 +1197,6 @@ function toggleReply(root) {
   }
 }
 
-const templateHost = {
-  getDraft(key, field) {
-    return drafts.get(key)?.[field];
-  },
-  setDraft(key, field, value) {
-    if (!drafts.has(key)) drafts.set(key, Object.create(null));
-    drafts.get(key)[field] = value;
-  },
-  saving() {
-    const state = record(workload, instance);
-    return Boolean(state.pending || state.retry || !state.fresh);
-  },
-  action(verb, args, key) {
-    if (verb === "toggleReply") {
-      toggleReply(args.row);
-    } else if (verb === "searchTopics") {
-      searchPublicRows(args.query);
-    } else if (verb === "clearTopicSearch") {
-      clearPublicSearch();
-    } else if (verb === "openTopic") {
-      if (record("topics").fresh) openItemLink(args.row);
-    } else {
-      mutate(
-        verb,
-        args,
-        key,
-        verb === "file"
-          ? clearPublicSearch
-          : ["addComment", "editComment", "retractComment"].includes(verb)
-          ? () => {
-            if (
-              workload === "topics" && items.key === args.topicId &&
-              !items.watching
-            ) {
-              showItemScreen(args.topicId);
-            }
-          }
-          : undefined,
-      );
-    }
-  },
-};
-
 function invokeLocalAction(verb, args) {
   if (verb === "searchPublicRows" && typeof args.query === "string") {
     searchPublicRows(args.query);
@@ -1220,7 +1208,7 @@ function invokeLocalAction(verb, args) {
     workload === "fabrichat" && verb === "toggleReply" &&
     typeof args.row === "string"
   ) {
-    templateHost.action(verb, args);
+    toggleReply(args.row);
   } else if (workload === "topics") {
     if (verb === "searchTopics" && typeof args.query === "string") {
       searchPublicRows(args.query);
@@ -1261,6 +1249,11 @@ function linkCanonicalDestinations() {
     const board = "#" + workload;
     for (const link of content.querySelectorAll("a[href]")) {
       const raw = link.getAttribute("href");
+      if (link.hasAttribute("data-item-board")) {
+        link.href = itemHref(workload, format);
+        if (addressSpace) link.onclick = followPath;
+        continue;
+      }
       const selected = link.getAttribute("data-item-key");
       if (selected === null && raw !== board && !raw.startsWith(prefix)) {
         continue;
@@ -1296,7 +1289,7 @@ function render() {
   const view = state.fresh && pending?.revision === state.revision
     ? pending.view ?? state.view
     : state.view;
-  const saving = templateHost.saving();
+  const saving = Boolean(pending || state.retry || !state.fresh);
   const busy = state.fresh && Boolean(pending);
   const room = workload === "fabrichat" ? roomLabel(view) : undefined;
   const signature = [
@@ -1320,8 +1313,11 @@ function render() {
   retryButton.disabled = !state.fresh;
   if (rendered?.every((part, index) => part === signature[index])) return;
   rendered = signature;
+  const authoredItemView = Boolean(installed?.descriptor.authoredItemView);
   const itemError = items.detail?.error;
-  const topicError = itemError === "Unknown item"
+  const topicError = authoredItemView
+    ? itemError
+    : itemError === "Unknown item"
     ? "Unknown topic"
     : itemError === "Item unavailable."
     ? "Topic unavailable"
@@ -1337,7 +1333,10 @@ function render() {
     instance,
     actor: actor?.id,
     canWrite: actor?.role === "writer",
-    search: state.search,
+    search: installed?.descriptor.authoredSearchState
+      ? undefined
+      : state.search,
+    authoredItemView,
     topicDetail: items.detail && {
       ...items.detail,
       error: topicError,
@@ -1359,21 +1358,23 @@ function render() {
     content,
     installed.descriptor,
     (verb, args, reset, attachments) => {
+      const scope = itemScope;
+      const selected = items.key;
+      const route = routeGeneration;
       mutate(verb, args, undefined, (receipt) => {
         reset?.(receipt);
-        if (workload === "topics") {
-          if (verb === "file") clearPublicSearch();
-          else if (
-            [
-              "addComment",
-              "editComment",
-              "retractComment",
-              "renameTopic",
-              "editTopicBody",
-            ].includes(verb) &&
-            args.topicId === items.key &&
-            !items.watching
-          ) showItemScreen(items.key);
+        if (route !== routeGeneration) return;
+        if (
+          workload === "topics" && verb === "file" &&
+          !installed.descriptor.authoredSearchState
+        ) {
+          clearPublicSearch(); // Retained displays clear this search on filing.
+        }
+        if (
+          scope && itemScope === scope && selected != null &&
+          items.key === selected && !items.watching
+        ) {
+          showItemScreen(selected);
         }
       }, attachments);
     },
@@ -1400,9 +1401,13 @@ function render() {
     search: state.fresh ? state.search : undefined,
     activityPaging: state.fresh &&
       view[installed.descriptor.activityPaging],
+    itemActive: items.key !== undefined,
     item: items.key === undefined ? undefined : items.detail,
   });
-  if (installed.descriptor.itemRoute && !installed.presentation) {
+  if (
+    installed.descriptor.itemRoute && !installed.presentation &&
+    !installed.descriptor.authoredItemView
+  ) {
     installed.renderItemDetail(
       content,
       items.key === undefined ? undefined : items.detail,

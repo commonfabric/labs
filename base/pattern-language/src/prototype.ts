@@ -144,6 +144,32 @@ export declare function publicSearchHits<
   }
 )[];
 
+/** Reads local state from the current authorized public search view. */
+export declare function publicSearchState(field: "query"): string;
+export declare function publicSearchState(
+  field: "active" | "ready" | "hasMatches",
+): boolean;
+
+/** Reads local selection state for the template's checked item route. */
+export declare function selectedItemState(field: "error"): string;
+export declare function selectedItemState(
+  field: "active" | "loading" | "ready",
+): boolean;
+
+/** Reads one declared field of the current public record. */
+export declare function selectedItemValue(
+  field: string,
+  type: "text",
+): string | null;
+export declare function selectedItemValue(
+  field: string,
+  type: "integer",
+): number | null;
+export declare function selectedItemValue(
+  field: string,
+  type: "boolean",
+): boolean | null;
+
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
   relation: string,
@@ -427,6 +453,38 @@ export declare function childPattern<
     perUser?: true;
   },
 ): (input: { item: Omit<Row, keyof State>; key?: string }) => Element;
+
+/** Gives a child explicit scalar presentation inputs from the current view. */
+export declare function childPattern<
+  Row,
+  Verbs,
+  Inputs extends object,
+  Element,
+>(
+  verb: ChildVerbs,
+  ownerArgument: string,
+  render: (item: Row, verbs: Verbs, inputs: Readonly<Inputs>) => Element,
+): (input: { item: Row; inputs: Inputs; key?: string }) => Element;
+
+/** Gives a child presentation inputs and its separately owned state. */
+export declare function childPattern<
+  Row,
+  State extends Partial<Row>,
+  Verbs,
+  Inputs extends object,
+  Element,
+>(
+  verb: ChildVerbs,
+  ownerArgument: string,
+  render: (item: Row, verbs: Verbs, inputs: Readonly<Inputs>) => Element,
+  state: {
+    relation: string;
+    defaults: State & Record<Exclude<keyof State, keyof Row>, never>;
+    perUser?: true;
+  },
+): (
+  input: { item: Omit<Row, keyof State>; inputs: Inputs; key?: string },
+) => Element;
 
 /** Renders an imported item and forwards its actions to parent-owned verbs. */
 export declare function forwardChildPattern<

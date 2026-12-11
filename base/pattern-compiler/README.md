@@ -40,6 +40,26 @@ viewer can see and compares the views and rows with native results after each
 event. With the WebAssembly build supplied, it also compares each raw response
 across the two engines. It does not load arbitrary source as JavaScript.
 
+## Query inputs
+
+A module-local read pattern can take a query along with a scalar input.
+[Route board](../../row-patterns/samples/route-board.ts) applies the same
+results pattern to public departures and issuer-only reminders. Each binding
+supplies an arrow of the form
+`(key) => relation.filter(row => row.field ===
+key)`. The window inside the
+results pattern calls that query with the current viewer’s saved route, then
+sorts, limits, and projects the results. The verified row query reads the
+provider relation under the current viewer’s authority, so two viewers can
+select the same route and see different reminders.
+
+The compiler accepts a statically resolved provider relation and one declared
+scalar equality in these bindings. Consumers call them inside an explicit sorted
+window of at most 4096 rows. Each result has that output bound. The current
+installed host still scans the visible input relation for this dynamic equality.
+Persisted, independently installed or cross-space callbacks and protected field
+policies are outside this subset.
+
 ## Scalar helpers
 
 Call a module-local function or arrow with named parameters from a row
@@ -54,6 +74,18 @@ event fields, rename them locally, and use shorthand fields in row writes. A
 switch in a scalar helper accepts a scalar argument or row field. Mutable locals
 and recursion remain outside this subset.
 
+## Handler captures
+
+A handler can capture a scalar row value in a `const` before writing and use
+that original value after the write. A new read in the same handler sees the
+staged write. Refusal discards the whole transaction, including its captures.
+
+When a write overlaps a relation read, the compiler emits local slots in
+declaration order. Local slots are confined to the handler and branch where they
+are bound. The evaluator permits up to 32 active slots. Use scalar fields for
+captures that cross a write. A whole row or collection is outside this subset.
+Handlers whose reads can be inlined keep their existing plans.
+
 ## String scalars
 
 A row projection or handler expression can read a string's `.length` or call
@@ -65,6 +97,12 @@ position uses a numeric value available in the row subset.
 Installed row strings use the JSON string representation and require well-formed
 Unicode. The standalone portable operation library also handles unpaired UTF-16
 surrogates.
+
+String interpolation and string addition combine well-formed text, safe
+integers, Booleans and null in a handler or projection. JSX text also accepts
+interpolation and `slice(start, end)` using UTF-16 offsets. String operations on
+a projected text field never grant access to the representation of a
+`Principal`.
 
 ## Relation quantifiers
 

@@ -200,6 +200,7 @@ fn view_context<'a>(
         item: None,
         base: None,
         fold_fuel: None,
+        locals: &[],
     }
 }
 

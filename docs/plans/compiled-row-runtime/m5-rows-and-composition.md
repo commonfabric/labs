@@ -161,6 +161,14 @@ the same number of rows to open as a room with 120.
   actions. A leaf retains its state when it is detached or reparented.
   Removing the leaf retires its state. Chromium covers two viewers and both
   scoped card verbs.
+- **Scalar child inputs.** A nested card can bind named scalar
+  presentation arguments from its authorized current row, parent row, root
+  view or a literal. The imported task card receives its board's title.
+  Renaming the parent changes the argument while preserving the child token
+  and its saved state. A separately installed consumer can bind a different
+  value to the same pinned card fragment. The linker checks the parameter
+  types and keeps each application's binding.
+  [Nested card fixture](../../../runtime/core/tests/composition/nested_occurrences.py)
 - **Open.** Independent value, query, and reference bindings, joins and groups
   as owners, dynamic instance collections, and D6-governed reference writes
   still need executable evidence. The local public input requires neither

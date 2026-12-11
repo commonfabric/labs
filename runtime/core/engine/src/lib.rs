@@ -28,6 +28,7 @@ use prepared_view::evaluate_view;
 pub use prepared_view::{ParkedView, PreparedView};
 
 const NUMBER_FOLD_FUEL: u64 = 131_072;
+const MAX_HANDLER_LOCALS: usize = 32;
 
 type Tables = BTreeMap<String, Table>;
 type Row = Map<String, Value>;
@@ -177,7 +178,7 @@ struct Plan {
     tables: Tables,
     #[serde(default)]
     initial: Snapshot,
-    events: BTreeMap<String, Vec<SourceMutation>>,
+    events: BTreeMap<String, Vec<Value>>,
     view: Value,
     #[serde(
         default,
@@ -318,7 +319,7 @@ impl CompiledPlan {
         let public = tables.values().all(|table| matches!(table.read, Read::All));
         let events = events
             .into_iter()
-            .map(|(event, mutations)| Ok((event, compile_steps(&tables, mutations, public)?)))
+            .map(|(event, mutations)| Ok((event, compile_steps(&tables, &mutations, public, 0)?)))
             .collect::<Result<_>>()?;
         Ok(Self {
             tables,
@@ -332,47 +333,13 @@ impl CompiledPlan {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-enum SourceMutation {
-    Schedule {
-        sink: String,
-        site: String,
-        payload: Value,
-        #[cfg(feature = "typed-effects")]
-        response: Option<Value>,
-    },
-    Put {
-        table: String,
-        key: Value,
-        fields: Row,
-        when: Option<Value>,
-    },
-    Delete {
-        table: String,
-        key: Value,
-        when: Option<Value>,
-    },
-    If {
-        test: Value,
-        #[serde(rename = "then")]
-        then_steps: Vec<SourceMutation>,
-        #[serde(rename = "else")]
-        else_steps: Vec<SourceMutation>,
-        when: Option<Value>,
-    },
-    Require {
-        test: Value,
-        when: Option<Value>,
-    },
-}
-
 struct Mutation {
     condition: Option<Expr>,
     operation: Instruction,
 }
 
 enum Instruction {
+    Capture(Expr),
     Schedule {
         sink: ScheduledSink,
         site: String,
@@ -401,22 +368,48 @@ enum Instruction {
 
 fn compile_steps(
     tables: &Tables,
-    steps: Vec<SourceMutation>,
+    steps: &[Value],
     allow_schedule: bool,
+    mut locals: usize,
 ) -> Result<Vec<Mutation>> {
+    use expression::{array, field, record, string, verify_keys};
+
     let mut can_schedule = allow_schedule;
-    let compile = |expression| compile_expr(tables, expression);
     steps
-        .into_iter()
+        .iter()
         .map(|step| {
-            let (when, operation) = match step {
-                SourceMutation::Schedule {
-                    sink,
-                    site,
-                    payload,
+            let object = record(step)?;
+            let compile = |expression| compile_expr(tables, expression, locals);
+            let operand = |name| compile(field(object, name)?);
+            let operation = match string(object, "op")? {
+                "capture" => {
+                    verify_keys(object, &["op", "value"])?;
+                    if locals == MAX_HANDLER_LOCALS {
+                        return Err(invalid("Too many handler locals"));
+                    }
+                    let initial = operand("value")?;
+                    locals += 1;
+                    return Ok(Mutation {
+                        condition: None,
+                        operation: Instruction::Capture(initial),
+                    });
+                }
+                "schedule" => {
+                    verify_keys(
+                        object,
+                        &[
+                            "op",
+                            "sink",
+                            "site",
+                            "payload",
+                            #[cfg(feature = "typed-effects")]
+                            "response",
+                        ],
+                    )?;
+                    let sink = string(object, "sink")?;
+                    let site = string(object, "site")?;
                     #[cfg(feature = "typed-effects")]
-                    response,
-                } => {
+                    let response = object.get("response").filter(|value| !value.is_null());
                     if !can_schedule
                         || site.len() != 64
                         || !site
@@ -427,7 +420,7 @@ fn compile_steps(
                             "Scheduled effects require a single public handler site",
                         ));
                     }
-                    let sink = match sink.as_str() {
+                    let sink = match sink {
                         "loopback" => ScheduledSink::Loopback,
                         "loopback-record" => ScheduledSink::LoopbackRecord,
                         #[cfg(feature = "typed-effects")]
@@ -437,7 +430,7 @@ fn compile_steps(
                         _ => return Err(invalid("Unknown scheduled sink")),
                     };
                     #[cfg(feature = "typed-effects")]
-                    if match &response {
+                    if match response {
                         Some(fields) => {
                             !matches!(sink, ScheduledSink::LoopbackTypedRecord)
                                 || response_fields(fields).is_none()
@@ -446,89 +439,75 @@ fn compile_steps(
                     } {
                         return Err(invalid("Invalid scheduled response contract"));
                     }
-                    let payload = compile(payload)?;
+                    let payload = operand("payload")?;
                     if !payload.is_explicit_effect_text() {
                         return Err(invalid(
                             "Scheduled effect text must be explicit handler input",
                         ));
                     }
                     can_schedule = false;
-                    (
-                        None,
-                        Instruction::Schedule {
-                            sink,
-                            site,
-                            payload,
-                            #[cfg(feature = "typed-effects")]
-                            response,
-                        },
-                    )
+                    Instruction::Schedule {
+                        sink,
+                        site: site.to_owned(),
+                        payload,
+                        #[cfg(feature = "typed-effects")]
+                        response: response.cloned(),
+                    }
                 }
-                SourceMutation::Put {
-                    table: name,
-                    key,
-                    fields,
-                    when,
-                } => {
-                    let schema = table(tables, &name)?;
-                    let fields = fields
-                        .into_iter()
+                "put" => {
+                    verify_keys(object, &["op", "table", "key", "fields", "when"])?;
+                    let name = string(object, "table")?;
+                    let schema = table(tables, name)?;
+                    let fields = record(field(object, "fields")?)?
+                        .iter()
                         .map(|(field, value)| {
-                            if !schema.fields.contains_key(&field)
+                            if !schema.fields.contains_key(field)
                                 || (field == "issuer" && schema.write == Write::Issuer)
                             {
                                 return Err(invalid(format!(
                                     "Unwritable field `{field}` in `{name}`"
                                 )));
                             }
-                            Ok((field, compile(value)?))
+                            Ok((field.clone(), compile(value)?))
                         })
                         .collect::<Result<_>>()?;
-                    (
-                        when,
-                        Instruction::Put {
-                            table: name,
-                            key: compile(key)?,
-                            fields,
-                        },
-                    )
+                    Instruction::Put {
+                        table: name.to_owned(),
+                        key: operand("key")?,
+                        fields,
+                    }
                 }
-                SourceMutation::Delete {
-                    table: name,
-                    key,
-                    when,
-                } => {
-                    table(tables, &name)?;
-                    (
-                        when,
-                        Instruction::Delete {
-                            table: name,
-                            key: compile(key)?,
-                        },
-                    )
+                "delete" => {
+                    verify_keys(object, &["op", "table", "key", "when"])?;
+                    let name = string(object, "table")?;
+                    table(tables, name)?;
+                    Instruction::Delete {
+                        table: name.to_owned(),
+                        key: operand("key")?,
+                    }
                 }
-                SourceMutation::If {
-                    test,
-                    then_steps,
-                    else_steps,
-                    when,
-                } => (
-                    when,
+                "if" => {
+                    verify_keys(object, &["op", "test", "then", "else", "when"])?;
                     Instruction::If {
-                        test: compile(test)?,
-                        then_steps: compile_steps(tables, then_steps, false)?,
-                        else_steps: compile_steps(tables, else_steps, false)?,
-                    },
-                ),
-                SourceMutation::Require { test, when } => (
-                    when,
+                        test: operand("test")?,
+                        then_steps: compile_steps(tables, array(object, "then")?, false, locals)?,
+                        else_steps: compile_steps(tables, array(object, "else")?, false, locals)?,
+                    }
+                }
+                "require" => {
+                    verify_keys(object, &["op", "test", "when"])?;
                     Instruction::Require {
-                        test: compile(test)?,
-                    },
-                ),
+                        test: operand("test")?,
+                    }
+                }
+                _ => return Err(invalid("Unknown mutation operation")),
             };
             Ok(Mutation {
-                condition: when.map(compile).transpose()?,
+                condition: object
+                    .get("when")
+                    .filter(|value| !value.is_null())
+                    .map(compile)
+                    .transpose()?,
                 operation,
             })
         })
@@ -605,6 +584,7 @@ impl Mutation {
         snapshot: &mut Snapshot,
         touched: &mut TouchedRows,
         scheduled: &mut Option<ScheduledEffect>,
+        locals: &mut Vec<Value>,
     ) -> Result<()> {
         let plan = inputs.plan;
         let actor = inputs.actor;
@@ -618,6 +598,7 @@ impl Mutation {
             item: None,
             base: inputs.source.map(|s| (s, &*touched)),
             fold_fuel: Some(inputs.fold_fuel),
+            locals,
         };
         if let Some(condition) = &self.condition
             && !boolean(&eval(&context, condition)?)?
@@ -625,6 +606,29 @@ impl Mutation {
             return Ok(());
         }
         let (name, key, fields) = match &self.operation {
+            Instruction::Capture(value) => {
+                let value = eval(&context, value)?;
+                if value.is_array() || value.is_object() {
+                    return Err(failure(
+                        "invalid_value",
+                        "Handler locals require a scalar value",
+                    ));
+                }
+                if let Some(text) = value.as_str() {
+                    let retained: usize =
+                        locals.iter().filter_map(Value::as_str).map(str::len).sum();
+                    if retained.saturating_add(text.len())
+                        > commonfabric_core_oplib::collections::MAX_VALUE_BYTES
+                    {
+                        return Err(failure(
+                            "invalid_value",
+                            "Handler local storage limit exceeded",
+                        ));
+                    }
+                }
+                locals.push(value);
+                return Ok(());
+            }
             Instruction::If {
                 test,
                 then_steps,
@@ -636,9 +640,11 @@ impl Mutation {
                 } else {
                     else_steps
                 };
+                let outer = locals.len();
                 for step in steps {
-                    step.apply(inputs, snapshot, touched, scheduled)?;
+                    step.apply(inputs, snapshot, touched, scheduled, locals)?;
                 }
+                locals.truncate(outer);
                 return Ok(());
             }
             Instruction::Schedule {
@@ -766,6 +772,7 @@ struct Context<'a> {
     item: Option<&'a Value>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
     fold_fuel: Option<&'a Cell<u64>>,
+    locals: &'a [Value],
 }
 
 impl CompiledPlan {
@@ -827,6 +834,7 @@ impl CompiledPlan {
             item: None,
             base: None,
             fold_fuel: None,
+            locals: &[],
         };
         let view = evaluate_view(&context, &self.view, None)?;
         let patches = patches(&snapshot, touched);
@@ -878,8 +886,9 @@ impl CompiledPlan {
         let steps = event
             .and_then(|event| self.events.get(event))
             .ok_or_else(|| failure("unknown_event", "Unknown event"))?;
+        let mut locals = Vec::new();
         for (index, step) in steps.iter().enumerate() {
-            if let Err(mut error) = step.apply(inputs, snapshot, touched, scheduled) {
+            if let Err(mut error) = step.apply(inputs, snapshot, touched, scheduled, &mut locals) {
                 if error.code == "refused" && steps[..=index].iter().all(|earlier| {
                     earlier.condition.is_none()
                         && matches!(&earlier.operation, Instruction::Require { test } if test.only_request_scalars())

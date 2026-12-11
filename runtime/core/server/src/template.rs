@@ -221,6 +221,7 @@ struct Validator<'a> {
     root_collection: Option<&'a str>,
     search_hit: bool,
     search_fields: Option<&'a Map<String, Value>>,
+    child_inputs: Option<&'a Map<String, Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -639,6 +640,7 @@ fn child_binding(
             "collection",
             "verb",
             "additionalVerbs",
+            "inputTypes",
             "owner",
             "state",
         ],
@@ -800,6 +802,18 @@ fn supported_search_field(display: &Value, binding: &Value) -> bool {
 }
 
 impl<'a> Validator<'a> {
+    fn item_fields(&self) -> Option<&[Value]> {
+        if !matches!(
+            self.display["publicItemRoute"].as_str(),
+            Some("key" | "number")
+        ) {
+            return None;
+        }
+        self.display["publicRecordLookup"]["fields"]
+            .as_array()
+            .map(Vec::as_slice)
+    }
+
     fn projected(&self, field: &str, row: bool) -> bool {
         if self.search_hit && row {
             return base_search_field(field)
@@ -829,6 +843,13 @@ impl<'a> Validator<'a> {
                         .then_some(())
                         .ok_or_else(invalid);
                 }
+                if let Some(name) = value["childInput"].as_str() {
+                    return self
+                        .child_inputs
+                        .is_some_and(|inputs| inputs.contains_key(name))
+                        .then_some(())
+                        .ok_or_else(invalid);
+                }
                 if let Some(name) = value["recordField"].as_str() {
                     if self.record.is_some_and(|record| record.contains_key(name)) {
                         return Ok(());
@@ -853,6 +874,11 @@ impl<'a> Validator<'a> {
             }
             if let Some(operation) = value["op"].as_str() {
                 let arity = match operation {
+                    "stringSlice" => value["args"]
+                        .as_array()
+                        .map(Vec::len)
+                        .filter(|len| (1..=3).contains(len))
+                        .ok_or_else(invalid)?,
                     "not" => 1,
                     "and" | "eq" | "add" | "coalesce" | "get" => 2,
                     "if" => 3,
@@ -894,6 +920,39 @@ impl<'a> Validator<'a> {
                             return Err(invalid());
                         }
                         return self.value(&value["array"], depth + 1, row, false);
+                    }
+                    "itemState"
+                        if self.item_fields().is_some()
+                            && only(object, &["op", "field"])
+                            && matches!(
+                                value["field"].as_str(),
+                                Some("active" | "loading" | "ready" | "error")
+                            ) =>
+                    {
+                        return Ok(());
+                    }
+                    "itemValue"
+                        if only(object, &["op", "field", "type"])
+                            && matches!(
+                                value["type"].as_str(),
+                                Some("text" | "integer" | "boolean")
+                            )
+                            && value["field"].as_str().is_some()
+                            && self
+                                .item_fields()
+                                .is_some_and(|fields| fields.contains(&value["field"])) =>
+                    {
+                        return Ok(());
+                    }
+                    "searchState"
+                        if self.display.get("publicSearchLookup").is_some()
+                            && only(object, &["op", "field"])
+                            && matches!(
+                                value["field"].as_str(),
+                                Some("query" | "active" | "ready" | "hasMatches")
+                            ) =>
+                    {
+                        return Ok(());
                     }
                     "calendarField"
                         if only(object, &["op", "field"])
@@ -947,6 +1006,58 @@ impl<'a> Validator<'a> {
             self.node(node, depth, rows)?;
         }
         Ok(())
+    }
+
+    fn child_input_types(
+        &mut self,
+        node: &'a Value,
+        child: &'a Value,
+        depth: usize,
+        nested: bool,
+    ) -> Result<Option<&'a Map<String, Value>>> {
+        let (declared, values) = match (child.get("inputTypes"), node.get("inputs")) {
+            (None, None) => return Ok(None),
+            (Some(declared), Some(values)) => (
+                declared.as_object().ok_or_else(invalid)?,
+                values.as_object().ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        if !(1..=8).contains(&declared.len()) || !declared.keys().eq(values.keys()) {
+            return Err(invalid());
+        }
+        for (name, kind) in declared {
+            let value = &values[name];
+            if !safe_name(name) || !matches!(kind.as_str(), Some("string" | "integer" | "boolean"))
+            {
+                return Err(invalid());
+            }
+            let one_field = value.as_object().is_some_and(|binding| binding.len() == 1);
+            if let Some(field) = value["parent"].as_str().filter(|_| one_field) {
+                let parent = self
+                    .root_collection
+                    .filter(|_| nested)
+                    .ok_or_else(invalid)?;
+                if !safe_name(field)
+                    || !self.plan["view"][parent]["project"]
+                        .as_array()
+                        .is_some_and(|fields| fields.iter().any(|column| column == field))
+                    || self.remaining == 0
+                    || depth == 24
+                {
+                    return Err(invalid());
+                }
+                self.remaining -= 1;
+            } else {
+                if !(primitive_field(value, kind)
+                    || one_field && (slot(value).is_some() || value["root"].is_string()))
+                {
+                    return Err(invalid());
+                }
+                self.value(value, depth, true, false)?;
+            }
+        }
+        Ok(Some(declared))
     }
 
     fn node(&mut self, node: &'a Value, depth: usize, row_depth: usize) -> Result<()> {
@@ -1172,7 +1283,7 @@ impl<'a> Validator<'a> {
                     || self.presentation.is_some()
                     || !node["item"]
                         .as_object()
-                        .is_some_and(|item| only(item, &["child", "item"]))
+                        .is_some_and(|item| only(item, &["child", "inputs", "item"]))
                 {
                     return Err(invalid());
                 }
@@ -1199,7 +1310,11 @@ impl<'a> Validator<'a> {
                     }
                 }
                 let content = node["item"].get("item").ok_or_else(invalid)?;
-                return self.node(content, depth + 1, row_depth + 1);
+                let inputs = self.child_input_types(&node["item"], child, depth + 1, nested)?;
+                let previous = std::mem::replace(&mut self.child_inputs, inputs);
+                let result = self.node(content, depth + 1, row_depth + 1);
+                self.child_inputs = previous;
+                return result;
             }
             let prior = self.root_collection;
             if !row {
@@ -1349,7 +1464,11 @@ impl<'a> Validator<'a> {
                     ) || name.starts_with("aria-"))
                         || match name.as_str() {
                             "type" => value != "text",
-                            "value" => !value.is_string() && slot(value).is_none(),
+                            "value" => {
+                                !value.is_string()
+                                    && slot(value).is_none()
+                                    && (value["op"] != "itemValue" || value["type"] != "text")
+                            }
                             "data-draft-key" => false,
                             _ => !value.is_boolean() && !value.is_string(),
                         }
@@ -1399,12 +1518,33 @@ impl<'a> Validator<'a> {
                 || !match (control.as_str(), tag) {
                     (Some("form"), "form") => node["action"]["verb"] == "searchPublicRows",
                     (Some("clear"), "button") => node["action"]["verb"] == "clearPublicSearch",
-                    (Some("results" | "status"), "div") => {
+                    (Some("results"), "div") | (Some("status"), "div" | "p") => {
                         !object.contains_key("action")
                             && node["children"].as_array().is_some_and(Vec::is_empty)
                     }
                     _ => false,
                 })
+        {
+            return Err(invalid());
+        }
+        if let Some(board) = attrs.get("data-item-board")
+            && (board != ""
+                || self.item_fields().is_none()
+                || tag != "a"
+                || attrs.get("href").and_then(Value::as_str) != Some("#")
+                || attrs.contains_key("data-item-key"))
+        {
+            return Err(invalid());
+        }
+        if let Some(clear) = attrs.get("data-clear-public-search")
+            && (clear != ""
+                || self.display.get("publicSearchLookup").is_none()
+                || tag != "form"
+                || attrs
+                    .get("data-retain-input")
+                    .is_some_and(|value| value == "")
+                || node["action"].get("local").is_some()
+                || node["action"]["verb"].as_str().is_none())
         {
             return Err(invalid());
         }
@@ -1562,6 +1702,20 @@ pub(crate) fn related_collection(display: &Value) -> Result<Option<&str>> {
         .transpose()
 }
 
+pub(crate) fn uses_operation(node: &Value, names: &[&str]) -> bool {
+    match node {
+        Value::Array(nodes) => nodes.iter().any(|node| uses_operation(node, names)),
+        Value::Object(object) => {
+            object
+                .get("op")
+                .and_then(Value::as_str)
+                .is_some_and(|op| names.contains(&op))
+                || object.values().any(|node| uses_operation(node, names))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn check_display(
     display: &Value,
     plan: &Value,
@@ -1617,6 +1771,7 @@ pub(crate) fn check_display(
         root_collection: None,
         search_hit: false,
         search_fields: None,
+        child_inputs: None,
     };
     validator.list(template, 0, 0)?;
     check_child_placement(template, &validator.children, None)?;

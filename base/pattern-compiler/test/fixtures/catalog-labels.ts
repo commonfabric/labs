@@ -32,6 +32,7 @@ interface View {
     sku: string;
     units: number;
     markerOffset: number;
+    caption: string;
     hasMarker: boolean;
     suffixAtEnd: boolean;
     containsSeparator: boolean;
@@ -57,6 +58,7 @@ export default pattern<State, View>(({ labels }) => ({
     sku: rowKey(row),
     units: row.text.length,
     markerOffset: row.text.indexOf(row.marker),
+    caption: `${row.text} · ${row.end} · ${row.marked}` + " / " + row.marker,
     hasMarker: row.text.includes(row.marker, 1),
     suffixAtEnd: row.text.endsWith(row.marker, row.end),
     containsSeparator: row.text.includes(":"),

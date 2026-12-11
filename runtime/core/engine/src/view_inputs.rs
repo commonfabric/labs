@@ -53,10 +53,10 @@ impl ViewInputs {
     fn visit(&mut self, tables: &Tables, expr: &Expr) {
         match expr {
             Expr::Actor => self.viewer = true,
-            Expr::Arg(_) | Expr::EventId | Expr::Time => self.request = true,
+            Expr::Arg(_) | Expr::Local(_) | Expr::EventId | Expr::Time => self.request = true,
             Expr::UtcDay => self.time_bucket = true,
             Expr::Literal(_) | Expr::Item(_) => {}
-            Expr::Array(items) | Expr::Key(items) => {
+            Expr::Array(items) | Expr::Key(items) | Expr::TextJoin(items) => {
                 for value in items {
                     self.visit(tables, value);
                 }

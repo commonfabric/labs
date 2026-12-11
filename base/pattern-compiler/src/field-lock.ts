@@ -747,6 +747,8 @@ export function bindFieldLock(plan: Plan, value: FieldLock): Plan {
   const steps = (items: Instruction[]): Instruction[] =>
     items.map((item) => {
       switch (item.op) {
+        case "capture":
+          return { ...item, value: expr(item.value) };
         case "require":
           return { ...item, test: expr(item.test) };
         case "schedule":

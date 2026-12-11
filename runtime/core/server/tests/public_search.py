@@ -41,7 +41,7 @@ def read_frame(response):
 
 def artifact(directory):
     source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  template,")
+    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  selectedItemState,\n  selectedItemValue,\n  template,")
     source = source.replace("pattern<Ledger, Visible>", "pattern<Ledger, Visible & { [UI]: unknown }>")
     display = """
     [UI]: template(
@@ -49,17 +49,27 @@ def artifact(directory):
         _view: Pick<Visible, "entries">,
         _verbs: Pick<Visible, "put" | "erase">,
       ) => (
+        <div>
+        {selectedItemState("active") ? (
+          <section data-item-detail="" aria-label="Handbook entry">
+            <a href="#" data-item-board="">Back to records</a>
+            {selectedItemState("error") && <p role="status">{selectedItemState("error")}</p>}
+            {selectedItemState("loading") && !selectedItemValue("title", "text") && <p role="status">Opening entry…</p>}
+            {selectedItemValue("title", "text") && <h2>{selectedItemValue("title", "text")}</h2>}
+            {selectedItemValue("content", "text") && <p>{selectedItemValue("content", "text")}</p>}
+          </section>
+        ) : (
         <section aria-label="Workshop handbook" data-item-list="">
           <h2>Workshop handbook</h2>
           <form data-public-search="form">
             <label>
-              Search the handbook<input name="query" maxLength={500} required />
+              Search the handbook<input name="query" value={publicSearchState("query")} maxLength={500} required />
             </label>
             <button type="submit">Find entries</button>
           </form>
-          <button type="button" data-public-search="clear">
+          {publicSearchState("active") && <button type="button" data-public-search="clear">
             Clear matches
-          </button>
+          </button>}
           <div data-public-search="status" />
           <section aria-label="Handbook matches">
             {publicSearchHits({
@@ -75,6 +85,8 @@ def artifact(directory):
             ))}
           </section>
         </section>
+        )}
+        </div>
       ),
     ),
 """
@@ -93,6 +105,17 @@ def item_links(value):
     elif isinstance(value, list):
         for member in value:
             yield from item_links(member)
+
+
+def binding_nodes(value, condition):
+    if isinstance(value, dict):
+        if condition(value):
+            yield value
+        for member in value.values():
+            yield from binding_nodes(member, condition)
+    elif isinstance(value, list):
+        for member in value:
+            yield from binding_nodes(member, condition)
 
 
 def install(operator, compiled):
@@ -130,8 +153,7 @@ def exercise(binary, directory, compiled):
         else:
             raise AssertionError("Unbound template search controls were accepted")
         unsafe_metadata = json.loads(compiled)
-        section = unsafe_metadata["display"]["template"][0]["children"][-1]
-        mapped = section["children"][0]
+        [mapped] = binding_nodes(unsafe_metadata["display"]["template"], lambda node: "searchFields" in node)
         mapped["searchFields"]["edition"] = ["provenance", "notes", "text"]
         try:
             loader.install(operator, "default", "undeclared-hit-fields", json.dumps(unsafe_metadata))
@@ -139,6 +161,15 @@ def exercise(binary, directory, compiled):
             assert "template" in str(error)
         else:
             raise AssertionError("A detail-only archive field appeared in search")
+        private_field = json.loads(compiled)
+        item_field = next(binding_nodes(private_field["display"]["template"], lambda node: node.get("op") == "itemValue"))
+        item_field["field"] = "issuer"
+        try:
+            loader.install(operator, "default", "unchecked-item-field", json.dumps(private_field))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("An unprojected field appeared on an item screen")
         wrong_link = json.loads(compiled)
         [link] = item_links(wrong_link["display"]["template"])
         link["data-item-key"] = {"slot": "body"}

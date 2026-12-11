@@ -1,6 +1,7 @@
 /** Lowers the local JSX template subset into scalar bindings over authorized output. */
 
 import ts from "typescript";
+import { templateParts } from "./string-template.ts";
 import { basename } from "@std/path";
 import type { ChildPath } from "./child-sites.ts";
 
@@ -8,6 +9,8 @@ type Scalar = string | number | boolean | null;
 type Value =
   | Scalar
   | { slot: string }
+  | { childInput: string }
+  | { parent: string }
   | { recordField: string }
   | { root: string }
   | { match: string }
@@ -18,11 +21,22 @@ type Value =
   | { op: "textExcerpt"; value: Value; limit: number }
   | { op: "hasProjectedKey"; rows: Value; field: string; key: Value }
   | {
-    op: "not" | "and" | "eq" | "if" | "add" | "get" | "coalesce";
+    op:
+      | "not"
+      | "and"
+      | "eq"
+      | "if"
+      | "add"
+      | "get"
+      | "coalesce"
+      | "stringSlice";
     args: Value[];
   }
   | { op: "some"; array: Value; test: Value }
   | { op: "sumRows"; array: Value; fields: string[] }
+  | { op: "itemState"; field: "active" | "loading" | "ready" | "error" }
+  | { op: "itemValue"; field: string; type: "text" | "integer" | "boolean" }
+  | { op: "searchState"; field: "query" | "active" | "ready" | "hasMatches" }
   | { op: "calendarField"; field: "date" | "timezone" }
   | { op: "civilDate"; value: Value; style: "full" | "medium" };
 
@@ -60,12 +74,14 @@ export type TemplateNode =
       verb: string;
       additionalVerbs?: string[];
       owner: string;
+      inputTypes?: Record<string, "string" | "integer" | "boolean">;
       state?: {
         relation: string;
         defaults: Record<string, Scalar>;
         perUser?: true;
       };
     };
+    inputs?: Record<string, Value>;
     item: TemplateNode;
   }
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
@@ -201,6 +217,7 @@ export function lowerTemplate(
   input: ts.Expression,
   outputs: ReadonlyMap<string, ts.Type>,
   checker: ts.TypeChecker,
+  libraryMethod: (call: ts.CallExpression, name: string) => boolean,
   verbs: Record<string, { args: Record<string, Input> }>,
   intrinsic: (node: ts.Identifier, name: string) => boolean,
   symbol: (node: ts.Node) => ts.Symbol,
@@ -216,6 +233,7 @@ export function lowerTemplate(
   publicSearch: boolean,
   activityPaging: boolean,
   itemRoute: boolean,
+  itemFields: readonly string[] | undefined,
   searchArchive: { output: string; fields: string[] } | undefined,
   discussionActivity: string | undefined,
 ): TemplateNode[] {
@@ -319,6 +337,7 @@ export function lowerTemplate(
     current: ts.Symbol;
     index?: ts.Symbol;
     model?: ts.Symbol;
+    parent?: ts.Symbol;
     record?: Readonly<Record<string, "string" | "number" | "boolean">>;
     candidate?: ts.Symbol;
     textForm?: string;
@@ -329,12 +348,65 @@ export function lowerTemplate(
       methods: Map<string, string>;
       owner: string;
       forwarded?: true;
+      inputs?: { parameter: ts.Symbol; fields: ReadonlySet<string> };
     };
   };
 
   function scalar(expression: ts.Expression, scope: Scope): Value {
     if (ts.isParenthesizedExpression(expression)) {
       return scalar(expression.expression, scope);
+    }
+    if (ts.isTemplateExpression(expression)) {
+      const [head, ...parts] = templateParts(
+        expression,
+        checker,
+        (part) => scalar(part, scope),
+        refuse,
+      );
+      return parts.reduce<Value>(
+        (left, right) => ({ op: "add", args: [left, right] }),
+        head,
+      );
+    }
+    if (ts.isNoSubstitutionTemplateLiteral(expression)) return expression.text;
+    if (
+      ts.isPrefixUnaryExpression(expression) &&
+      expression.operator === ts.SyntaxKind.MinusToken &&
+      ts.isNumericLiteral(expression.operand) &&
+      Number.isSafeInteger(Number(expression.operand.text))
+    ) {
+      return -Number(expression.operand.text);
+    }
+    if (
+      ts.isCallExpression(expression) &&
+      ts.isPropertyAccessExpression(expression.expression) &&
+      libraryMethod(expression, "slice") &&
+      checker.isTypeAssignableTo(
+        checker.getTypeAtLocation(expression.expression.expression),
+        checker.getStringType(),
+      )
+    ) {
+      if (
+        expression.arguments.length > 2 ||
+        !expression.arguments.every((offset) =>
+          checker.isTypeAssignableTo(
+            checker.getTypeAtLocation(offset),
+            checker.getNumberType(),
+          )
+        )
+      ) {
+        return refuse(
+          expression,
+          "Slice text with an optional start and end position",
+        );
+      }
+      return {
+        op: "stringSlice",
+        args: [
+          scalar(expression.expression.expression, scope),
+          ...expression.arguments.map((offset) => scalar(offset, scope)),
+        ],
+      };
     }
     if (ts.isStringLiteral(expression)) return expression.text;
     if (ts.isNumericLiteral(expression)) return Number(expression.text);
@@ -441,6 +513,46 @@ export function lowerTemplate(
           return refuse(second, "Use each sum field once");
         }
         return { op: "sumRows", array: rows, fields };
+      }
+      if (intrinsic(expression.expression, "selectedItemState")) {
+        if (
+          !itemFields || args.length !== 1 || !ts.isStringLiteral(first) ||
+          (first.text !== "active" && first.text !== "loading" &&
+            first.text !== "ready" && first.text !== "error")
+        ) {
+          return refuse(
+            expression,
+            "Read selection state from a declared public item route",
+          );
+        }
+        return { op: "itemState", field: first.text };
+      }
+      if (intrinsic(expression.expression, "selectedItemValue")) {
+        if (
+          args.length !== 2 || !ts.isStringLiteral(first) ||
+          !itemFields?.includes(first.text) || !ts.isStringLiteral(second) ||
+          (second.text !== "text" && second.text !== "integer" &&
+            second.text !== "boolean")
+        ) {
+          return refuse(
+            expression,
+            "Read a declared scalar field of the selected public record",
+          );
+        }
+        return { op: "itemValue", field: first.text, type: second.text };
+      }
+      if (intrinsic(expression.expression, "publicSearchState")) {
+        if (
+          !publicSearch || args.length !== 1 || !ts.isStringLiteral(first) ||
+          (first.text !== "query" && first.text !== "active" &&
+            first.text !== "ready" && first.text !== "hasMatches")
+        ) {
+          return refuse(
+            expression,
+            "Read a local public search state field from a declared lookup",
+          );
+        }
+        return { op: "searchState", field: first.text };
       }
       if (intrinsic(expression.expression, "calendarField")) {
         if (
@@ -597,6 +709,13 @@ export function lowerTemplate(
     }
     const parent = symbol(expression.expression);
     const name = expression.name.text;
+    if (scope.child?.inputs?.parameter === parent) {
+      if (!scope.child.inputs.fields.has(name)) {
+        return refuse(expression, "Bind a declared child input");
+      }
+      return { childInput: name };
+    }
+
     if (parent === model || parent === scope.model) {
       if (adapter ? !adapter.fields.includes(name) : !outputs.has(name)) {
         return refuse(expression, "Bind an exported output field");
@@ -817,9 +936,10 @@ export function lowerTemplate(
     const [actionName, ...additionalVerbs] = wireNames;
     if (
       !ts.isArrowFunction(render) || ts.isBlock(render.body) ||
-      render.parameters.length !== 2 ||
+      (render.parameters.length !== 2 && render.parameters.length !== 3) ||
       !ts.isIdentifier(render.parameters[0].name) ||
-      !ts.isIdentifier(render.parameters[1].name)
+      !ts.isIdentifier(render.parameters[1].name) ||
+      (render.parameters[2] && !ts.isIdentifier(render.parameters[2].name))
     ) {
       return refuse(
         call,
@@ -840,7 +960,93 @@ export function lowerTemplate(
         "The child's projected collection must be declared Kept",
       );
     }
-    if (childProps(opening, scope).size !== 2) {
+    const props = childProps(opening, scope);
+    const inputParameter = render.parameters[2];
+    const inputObject = props.get("inputs");
+    let values: Record<string, Value> | undefined;
+    let inputTypes:
+      | Record<string, "string" | "integer" | "boolean">
+      | undefined;
+    if (inputParameter && ts.isIdentifier(inputParameter.name)) {
+      if (
+        props.size !== 3 || !inputObject ||
+        !ts.isObjectLiteralExpression(inputObject)
+      ) {
+        return refuse(opening, "Supply an explicit record of child inputs");
+      }
+      const shape = checker.getTypeAtLocation(inputParameter);
+      const properties = checker.getPropertiesOfType(shape);
+      if (
+        properties.length < 1 || properties.length > 8 ||
+        checker.getIndexInfosOfType(shape).length
+      ) {
+        return refuse(
+          inputParameter,
+          "Declare 1 to 8 named scalar child inputs",
+        );
+      }
+      const types: NonNullable<typeof inputTypes> = Object.create(null);
+      const bindings: Record<string, Value> = Object.create(null);
+      for (const property of properties) {
+        const type = checker.getTypeOfSymbolAtLocation(
+          property,
+          inputParameter,
+        );
+        const exact = (primitive: ts.Type) =>
+          checker.isTypeAssignableTo(type, primitive) &&
+          checker.isTypeAssignableTo(primitive, type);
+        const kind = exact(checker.getStringType())
+          ? "string"
+          : exact(checker.getBooleanType())
+          ? "boolean"
+          : exact(checker.getNumberType())
+          ? "integer"
+          : undefined;
+        if (
+          !kind || property.flags & ts.SymbolFlags.Optional ||
+          type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Never)
+        ) {
+          return refuse(
+            inputParameter,
+            "Child inputs require a string, Integer, or Boolean type",
+          );
+        }
+        types[property.getName()] = kind;
+      }
+      for (const member of inputObject.properties) {
+        if (
+          !ts.isPropertyAssignment(member) || !ts.isIdentifier(member.name) ||
+          !Object.hasOwn(types, member.name.text) ||
+          Object.hasOwn(bindings, member.name.text)
+        ) return refuse(member, "Bind each declared child input once");
+        const source = member.initializer;
+        const projected =
+          scope.parent && ts.isPropertyAccessExpression(source) &&
+            ts.isIdentifier(source.expression) &&
+            symbol(source.expression) === scope.parent &&
+            !["__proto__", "constructor", "prototype"].includes(
+              source.name.text,
+            )
+            ? { parent: source.name.text }
+            : scalar(source, scope);
+        if (
+          projected === null ||
+          (typeof projected === "object" && !("slot" in projected) &&
+            !("root" in projected) && !("parent" in projected))
+        ) {
+          return refuse(
+            member,
+            "Bind a literal or an authorized scalar projection",
+          );
+        }
+        bindings[member.name.text] = projected;
+      }
+      if (Object.keys(bindings).length !== properties.length) {
+        return refuse(inputObject, "Bind every declared child input");
+      }
+      inputTypes = types;
+      values = bindings;
+    } else if (props.size !== 2) {
       return refuse(opening, "Supply the kept item and its key");
     }
     let owned:
@@ -940,14 +1146,24 @@ export function lowerTemplate(
         verb: actionName,
         ...(additionalVerbs.length ? { additionalVerbs } : {}),
         owner: owner.text,
+        ...(inputTypes ? { inputTypes } : {}),
         ...(owned ? { state: owned } : {}),
       },
+      ...(values ? { inputs: values } : {}),
       item: node(render.body, {
         current: symbol(render.parameters[0].name),
         child: {
           verbs: symbol(render.parameters[1].name),
           methods,
           owner: owner.text,
+          ...(inputParameter && inputTypes
+            ? {
+              inputs: {
+                parameter: symbol(inputParameter.name),
+                fields: new Set(Object.keys(inputTypes)),
+              },
+            }
+            : {}),
         },
       }),
     };
@@ -1243,8 +1459,8 @@ export function lowerTemplate(
           searchControl === "form" && tag === "form" ||
           searchControl === "clear" && tag === "button" &&
             attrs.type === "button" ||
-          (searchControl === "results" || searchControl === "status") &&
-            tag === "div"
+          searchControl === "results" && tag === "div" ||
+          searchControl === "status" && (tag === "p" || tag === "div")
         )
       ) {
         return refuse(
@@ -1261,6 +1477,25 @@ export function lowerTemplate(
           local: true,
         };
       }
+    }
+    if (
+      Object.hasOwn(attrs, "data-clear-public-search") &&
+      (!publicSearch || tag !== "form" || !action || action.local ||
+        attrs["data-retain-input"] === "" ||
+        attrs["data-clear-public-search"] !== "")
+    ) {
+      return refuse(
+        opening,
+        "Clear public search on a committed form action from a declared lookup",
+      );
+    }
+    if (
+      Object.hasOwn(attrs, "data-item-board") &&
+      (!itemFields || tag !== "a" || attrs.href !== "#" ||
+        attrs["data-item-board"] !== "" ||
+        Object.hasOwn(attrs, "data-item-key"))
+    ) {
+      return refuse(opening, "Link to the board of a declared item route");
     }
     if (
       Object.hasOwn(attrs, "max") && (tag !== "input" || attrs.type !== "date")
@@ -1338,6 +1573,16 @@ export function lowerTemplate(
     if (item && !key) {
       return refuse(opening, "A mapped template item requires key={row.$key}");
     }
+    // A text input already displays an absent value as the empty string.
+    // Keep the checked field binding when authors spell that fallback in JSX.
+    const fieldValue = attrs.value;
+    if (
+      tag === "cf-input" && fieldValue && typeof fieldValue === "object" &&
+      "op" in fieldValue && fieldValue.op === "coalesce" &&
+      fieldValue.args[1] === ""
+    ) {
+      attrs.value = fieldValue.args[0];
+    }
     if (
       tag === "cf-input" &&
       (!scope.textForm || typeof attrs.name !== "string" ||
@@ -1351,7 +1596,10 @@ export function lowerTemplate(
             ? value !== "text"
             : name === "value"
             ? typeof value !== "string" &&
-              (typeof value !== "object" || !value || !("slot" in value))
+              (typeof value !== "object" || !value ||
+                !("slot" in value ||
+                  "op" in value && value.op === "itemValue" &&
+                    value.type === "text"))
             : name !== "data-draft-key" && typeof value === "object")
         ) || ts.isJsxElement(expression))
     ) {
@@ -1698,6 +1946,7 @@ export function lowerTemplate(
             mapper.body,
             {
               current: symbol(mapper.parameters[0].name),
+              ...(nested ? { parent: scope.current } : {}),
               ...(!searchHits && !nested && scope.current === model
                 ? { collection }
                 : {}),

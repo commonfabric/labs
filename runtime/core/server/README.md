@@ -264,6 +264,20 @@ open the existing checked record with an anchor using `href="#"` and
 `data-public-search="status"` to place the pending and match status separately
 from the authored results.
 
+A declared public item route can render its own detail screen with
+`selectedItemState("active")`, `"ready"`, `"loading"`, or `"error"`. Read a
+declared scalar using `selectedItemValue("title", "text")`. Missing or
+wrong-kind values return null. During the checked item read the browser can seed
+these fields from the matching public board row, approved search aliases or a
+declared public reference summary. An anchor with `href="#"` and
+`data-item-board=""` returns to this workload's board.
+
+Use `publicSearchState("query")` for the current input value and
+`publicSearchState("active")`, `"ready"`, or `"hasMatches"` to select authored
+content. A form with `data-clear-public-search=""` clears the local search after
+its durable action succeeds. A refused action keeps the current query and
+results.
+
 The hit mapper can name up to eight scalar addon fields with
 `publicSearchHits({ edition: ["archive", "edition", "text"] })`. The host checks
 the projection and field against the declared public archive summary. Scalar

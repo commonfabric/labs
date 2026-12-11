@@ -19,10 +19,13 @@ import {
   publicReferenceLookup,
   publicSearchHits,
   publicSearchLookup,
+  publicSearchState,
   requestId,
   require,
   rowKey,
   seedRows,
+  selectedItemState,
+  selectedItemValue,
   submit,
   template,
   type TopicsPresentation,
@@ -353,22 +356,41 @@ export default pattern<Board, Output>((
     "topics",
     (view: TopicsPresentation, verbs: Verbs) => (
       <div className="topics topics-editorial">
-        {view.detailScreen
+        {selectedItemState("active")
           ? (
             <section
               className="topic-detail"
               data-item-detail=""
               aria-label="Topic detail"
             >
-              <a className="topic-back" href="#topics">Back to board</a>
-              {view.topicNotice && (
-                <p className="meta" role="status">{view.topicNotice}</p>
+              <a className="topic-back" href="#" data-item-board="">
+                Back to board
+              </a>
+              {selectedItemState("error") && (
+                <p className="meta" role="status">
+                  {selectedItemState("error") === "Unknown item"
+                    ? "Unknown topic"
+                    : selectedItemState("error") === "Item unavailable."
+                    ? "Topic unavailable"
+                    : selectedItemState("error")}
+                </p>
+              )}
+              {selectedItemState("loading") &&
+                !selectedItemValue("title", "text") && (
+                <p className="meta" role="status">Loading topic…</p>
               )}
               {view.detail.map((topic) => (
                 <article key={topic.$key} className="topic-detail-item">
                   <div className="topic-detail-header">
-                    <span className="topic-badge">{topic.badge}</span>
-                    <h2 aria-label={topic.title}>{topic.heading}</h2>
+                    <span className="topic-badge">
+                      {"#" + selectedItemValue("number", "integer")}
+                    </span>
+                    <h2
+                      aria-label={"#" + selectedItemValue("number", "integer") +
+                        " " + selectedItemValue("title", "text")}
+                    >
+                      {selectedItemValue("title", "text")}
+                    </h2>
                   </div>
                   {topic.canEdit && (
                     <details>
@@ -385,7 +407,7 @@ export default pattern<Board, Output>((
                             name="title"
                             aria-label="Topic title"
                             data-draft-key={"topic-title-" + topic.$key}
-                            value={topic.heading}
+                            value={selectedItemValue("title", "text") ?? ""}
                             required
                           />
                         </label>
@@ -403,7 +425,7 @@ export default pattern<Board, Output>((
                   )}
                   <section className="topic-section">
                     <h3>Body</h3>
-                    {topic.body
+                    {selectedItemValue("body", "text")
                       ? (
                         <p className="message-text">
                           {topic.hasBodyParts
@@ -425,7 +447,7 @@ export default pattern<Board, Output>((
                                 ))}
                               </span>
                             )
-                            : <span>{topic.body}</span>}
+                            : <span>{selectedItemValue("body", "text")}</span>}
                         </p>
                       )
                       : <p className="empty">No body yet.</p>}
@@ -443,7 +465,7 @@ export default pattern<Board, Output>((
                             Topic body<textarea
                               name="body"
                               aria-label="Topic body"
-                              value={topic.body}
+                              value={selectedItemValue("body", "text") ?? ""}
                             />
                             <span className="meta">
                               Link a topic with [label][#42].
@@ -705,16 +727,15 @@ export default pattern<Board, Output>((
                   <label className="field">
                     Search topics<input
                       name="query"
-                      value={view.searchQuery}
+                      value={publicSearchState("query")}
                       maxLength={500}
                       required
                     />
                   </label>
                   <button type="submit">Search</button>
                 </form>
-                {view.searchNotice &&
-                  <p className="meta" role="status">{view.searchNotice}</p>}
-                {view.searching && (
+                <p className="meta" role="status" data-public-search="status" />
+                {publicSearchState("active") && (
                   <button
                     type="button"
                     className="text-button"
@@ -724,7 +745,7 @@ export default pattern<Board, Output>((
                   </button>
                 )}
               </div>
-              {view.searching && view.hasTopics && (
+              {publicSearchState("hasMatches") && (
                 <div className="topic-cards">
                   {publicSearchHits({
                     archiveAuthor: ["archive", "authorName", "text"],
@@ -785,7 +806,7 @@ export default pattern<Board, Output>((
                   ))}
                 </div>
               )}
-              {!view.searching && view.hasTopics && (
+              {!publicSearchState("active") && view.hasTopics && (
                 <div className="topic-cards">
                   {view.rows.map((topic) => (
                     <article key={topic.$key} className="topic-card">
@@ -811,8 +832,13 @@ export default pattern<Board, Output>((
                   ))}
                 </div>
               )}
-              {!view.hasTopics && <p className="empty">{view.emptyNotice}</p>}
-              {(view.moreCards ? true : view.fewerCards) && (
+              {publicSearchState("ready") && !publicSearchState("hasMatches") &&
+                <p className="empty">No matching topics.</p>}
+              {!publicSearchState("active") && !view.hasTopics && (
+                <p className="empty">No topics have been filed.</p>
+              )}
+              {!publicSearchState("active") &&
+                (view.moreCards ? true : view.fewerCards) && (
                 <div className="actions">
                   {view.moreCards && (
                     <button
@@ -834,7 +860,11 @@ export default pattern<Board, Output>((
               )}
               <section className="topic-filing" data-writer-only="">
                 <h3>File a topic</h3>
-                <form className="form" onSubmit={submit(verbs.file)}>
+                <form
+                  className="form"
+                  data-clear-public-search=""
+                  onSubmit={submit(verbs.file)}
+                >
                   <label className="field">
                     Title<input
                       name="title"

@@ -20,6 +20,7 @@ pub(super) enum Expr {
     Time,
     UtcDay,
     Arg(String),
+    Local(usize),
     Get {
         table: String,
         key: Box<Self>,
@@ -57,6 +58,7 @@ pub(super) enum Expr {
         columns: Vec<SortColumn>,
     },
     Key(Vec<Self>),
+    TextJoin(Vec<Self>),
     Text(Box<Self>, TextOperation),
     #[cfg(feature = "flat-map")]
     CallbackTrim(Box<Self>),
@@ -148,7 +150,7 @@ fn operator(object: &Row) -> Result<Option<&str>> {
         .transpose()
 }
 
-fn field<'a>(object: &'a Row, name: &str) -> Result<&'a Value> {
+pub(super) fn field<'a>(object: &'a Row, name: &str) -> Result<&'a Value> {
     object
         .get(name)
         .ok_or_else(|| invalid(format!("Missing expression field `{name}`")))
@@ -160,7 +162,7 @@ pub(super) fn string<'a>(object: &'a Row, name: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("Expression field `{name}` must be a string")))
 }
 
-fn array<'a>(object: &'a Row, name: &str) -> Result<&'a [Value]> {
+pub(super) fn array<'a>(object: &'a Row, name: &str) -> Result<&'a [Value]> {
     field(object, name)?
         .as_array()
         .map(Vec::as_slice)
@@ -184,8 +186,8 @@ fn scalar(value: &Value) -> bool {
     value.is_null() || value.is_boolean() || value.is_string() || safe_integer(value).is_some()
 }
 
-pub(super) fn compile(tables: &Tables, expression: Value) -> Result<Expr> {
-    lower(tables, &expression, false)
+pub(super) fn compile(tables: &Tables, expression: &Value, locals: usize) -> Result<Expr> {
+    lower_scoped(tables, expression, false, locals)
 }
 
 pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
@@ -235,11 +237,20 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
                 .collect::<Result<_>>()?,
         ));
     }
-    compile(tables, expression)
+    compile(tables, &expression, 0)
 }
 
 pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
-    let lower = |expression| self::lower(tables, expression, item_scope);
+    lower_scoped(tables, expression, item_scope, 0)
+}
+
+fn lower_scoped(
+    tables: &Tables,
+    expression: &Value,
+    item_scope: bool,
+    locals: usize,
+) -> Result<Expr> {
+    let lower = |expression| lower_scoped(tables, expression, item_scope, locals);
     let object = match expression {
         Value::Object(object) => object,
         Value::Array(items) => {
@@ -273,6 +284,14 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
             } else {
                 Expr::EventId
             }
+        }
+        "local" => {
+            verify_keys(object, &["$", "slot"])?;
+            let slot = field(object, "slot")?
+                .as_u64()
+                .filter(|&slot| slot < locals as u64)
+                .ok_or_else(|| invalid("Handler local is not bound in this scope"))?;
+            Expr::Local(slot as usize)
         }
         "arg" => {
             verify_keys(object, &["$", "name"])?;
@@ -403,7 +422,7 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
             verify_keys(object, &["$", "rows", "value"])?;
             Expr::Map {
                 source: member("rows")?,
-                value: Box::new(self::lower(tables, field(object, "value")?, true)?),
+                value: Box::new(lower_scoped(tables, field(object, "value")?, true, locals)?),
             }
         }
         "sort" => {
@@ -582,14 +601,17 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
                 kind,
             }
         }
-        "key" => {
+        "key" | "textJoin" => {
             verify_keys(object, &["$", "parts"])?;
-            Expr::Key(
-                array(object, "parts")?
-                    .iter()
-                    .map(lower)
-                    .collect::<Result<_>>()?,
-            )
+            let parts = array(object, "parts")?
+                .iter()
+                .map(lower)
+                .collect::<Result<_>>()?;
+            if operator == "key" {
+                Expr::Key(parts)
+            } else {
+                Expr::TextJoin(parts)
+            }
         }
         "stringMatch" => {
             verify_keys(object, &["$", "method", "value", "needle", "position"])?;
@@ -689,6 +711,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .id
             .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
+        Expr::Local(slot) => Ok(context.locals[*slot].clone()),
         Expr::Arg(name) => context
             .args
             .get(name)
@@ -808,6 +831,27 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             aggregate(kind, &values, context.fold_fuel)
+        }
+        Expr::TextJoin(parts) => {
+            let mut result = String::new();
+            for part in parts {
+                let value = evaluate(part)?;
+                let number;
+                let text = match &value {
+                    Value::String(text) => text.as_str(),
+                    Value::Bool(true) => "true",
+                    Value::Bool(false) => "false",
+                    Value::Null => "null",
+                    Value::Number(_) => {
+                        number = integer(&value)?.to_string();
+                        &number
+                    }
+                    _ => return Err(failure("invalid_value", "Expected a scalar string operand")),
+                };
+                string_budget(result.len().saturating_add(text.len()))?;
+                result.push_str(text);
+            }
+            Ok(Value::String(result))
         }
         Expr::Key(parts) => {
             let parts = parts.iter().map(evaluate).collect::<Result<Vec<_>>>()?;
@@ -1317,6 +1361,7 @@ impl super::CompiledPlan {
                 item: None,
                 base: None,
                 fold_fuel: None,
+                locals: &[],
             },
             expr,
         )
@@ -1358,6 +1403,7 @@ impl super::CompiledPlan {
                 item: None,
                 base: None,
                 fold_fuel: None,
+                locals: &[],
             };
             let fields = expressions
                 .iter()
@@ -1428,7 +1474,7 @@ impl super::CompiledPlan {
                     validate(then_steps, name, order_field, parent_field, found)
                         && validate(else_steps, name, order_field, parent_field, found)
                 }
-                Instruction::Require { .. } => true,
+                Instruction::Require { .. } | Instruction::Capture(_) => true,
                 Instruction::Schedule { .. } => false,
             })
         }
@@ -1688,6 +1734,7 @@ fn measure_quantified_reads() {
                     item: None,
                     base: None,
                     fold_fuel: None,
+                    locals: &[],
                 };
                 assert_eq!(eval(&context, &plan.view).unwrap()["available"], first_hit);
                 let mut durations: Vec<_> = (0..21)

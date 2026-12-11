@@ -53,9 +53,11 @@ export const Card = childPattern(
       complete: Verb<Record<string, never>>;
       clear: Verb<Record<string, never>>;
     },
+    inputs: { boardTitle: string },
   ) => (
     <article>
       <h3>{item.title}</h3>
+      <p>Board: {inputs.boardTitle}</p>
       <p>{item.done ? "Completed" : "Open"}</p>
       <button type="button" onClick={() => verbs.complete({})}>Complete</button>
       <button type="button" onClick={() => verbs.clear({})}>Clear</button>

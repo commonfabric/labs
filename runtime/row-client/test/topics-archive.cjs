@@ -216,11 +216,34 @@ async function run(origin) {
       await oldCard.waitFor();
     }
 
-    await page.getByLabel("Title", { exact: true }).fill("Local cedar");
+    const query = page.getByRole("textbox", { name: "Search topics" });
+    await query.fill("workshop");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    await oldCard.waitFor();
+    assert.equal(await query.inputValue(), "workshop");
+    const filingTitle = page.getByLabel("Title", { exact: true });
+    const fileTopic = page.getByRole("button", { name: "File topic" });
+    await filingTitle.fill("   ");
+    const refused = page.waitForResponse((response) =>
+      new URL(response.url()).pathname.endsWith("/api/event") &&
+      response.request().postDataJSON()?.action === "file"
+    );
+    await fileTopic.click();
+    assert.equal((await refused).status(), 422);
+    await page.locator("#content:not([aria-busy])").waitFor();
+    await oldCard.waitFor();
+    assert.equal(await query.inputValue(), "workshop");
+    await filingTitle.fill("Local cedar");
     await page.getByLabel("Description").fill("Initial local text");
     await page.getByRole("button", { name: "File topic" }).click();
     const cedar = page.getByRole("link", { name: "#3 Local cedar" });
     await cedar.waitFor();
+    assert.equal(await query.inputValue(), "");
+    assert.equal(
+      await page.getByRole("button", { name: "Clear search" }).count(),
+      0,
+    );
     const address = await cedar.getAttribute("href");
     await cedar.click();
     await page.getByRole("heading", { name: "#3 Local cedar" }).waitFor();

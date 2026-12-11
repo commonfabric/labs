@@ -75,8 +75,10 @@ def link_child(consumer, provider, provider_name, site):
         mutations[verb] = body
 
     def code(node):
-        return {**node, "child": {key: value for key, value in node["child"].items()
-                                  if key not in ("siteId", "path")}}
+        compatible = {key: value for key, value in node.items() if key != "inputs"}
+        compatible["child"] = {key: value for key, value in node["child"].items()
+                               if key not in ("siteId", "path")}
+        return compatible
 
     if code(target) != code(origin):
         raise ValueError("The standalone child does not match the compiled binding")

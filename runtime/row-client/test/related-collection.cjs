@@ -58,6 +58,7 @@ async function session(browser, cookie) {
     );
     await archive.getByText("Writer mode", { exact: true }).waitFor();
     await archive.getByText("Quartz is visible", { exact: true }).waitFor();
+    await archive.getByText("Specimen 💙 · 2", { exact: true }).waitFor();
     await archive.getByText("💙 Δ", { exact: true }).waitFor();
     await archive.getByText("💙 …", { exact: true }).waitFor();
     const [readerContext, readOnly] = await session(browser, reader);

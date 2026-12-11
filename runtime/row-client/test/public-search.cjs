@@ -104,8 +104,11 @@ async function check(origin) {
     assert.equal(namedLink.pathname, "/default/equipment-bulletins");
     assert.equal(namedLink.searchParams.get("item"), "customer-tool");
     await hit.click();
-    await reader.getByRole("region", { name: "Record detail" })
-      .getByText("Blue hexagonal gauge", { exact: true }).waitFor();
+    const authored = reader.getByRole("region", { name: "Handbook entry" });
+    await authored.getByRole("heading", { name: "Blue hexagonal gauge" })
+      .waitFor();
+    await authored.getByText("Precision tooling", { exact: true }).waitFor();
+    assert.equal(await reader.locator("[data-installed-item]").count(), 0);
     await reader.getByRole("link", { name: "Back to records" }).click();
     await outlet.getByText("Blue hexagonal gauge", { exact: true }).waitFor();
     await reader.getByRole("button", { name: "Clear matches" }).click();

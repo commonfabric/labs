@@ -31,7 +31,6 @@ function namedMessage(actor, message, counts) {
   return {
     key,
     issuer,
-    memberLabel: `Member ${issuer.slice(-8)}`,
     memberInitials: issuer.slice(-2).toUpperCase(),
     text,
     reactions,
@@ -132,7 +131,16 @@ function archivalLink(link) {
 
 export function topicModel(
   view,
-  { actor, saving, selectedTopic, canWrite, search, topicDetail, fresh },
+  {
+    actor,
+    saving,
+    selectedTopic,
+    canWrite,
+    search,
+    topicDetail,
+    fresh,
+    authoredItemView,
+  },
 ) {
   const all = view.topics;
   const matches = search?.hits?.map(({ key, ...hit }) => ({
@@ -150,11 +158,17 @@ export function topicModel(
     : undefined;
   const waitingForDetail = typeof selectedTopic === "string" && !detailError &&
     loaded?.key !== selectedTopic;
+  const linkPreview = topicDetail?.key === selectedTopic
+    ? topicDetail?.link
+    : undefined;
   const boardRow = waitingForDetail && fresh && !detailError
-    ? all.find(({ $key }) => $key === selectedTopic) ??
-      matches?.find(({ $key }) => $key === selectedTopic) ??
-      supplemental.find(({ $key }) => $key === selectedTopic) ??
-      (topicDetail?.key === selectedTopic ? topicDetail.link : undefined)
+    ? authoredItemView
+      ? linkPreview
+      : all.find(({ $key }) => $key === selectedTopic) ??
+        matches?.find(({ $key }) => $key === selectedTopic) ??
+        (linkPreview?.body !== undefined ? linkPreview : undefined) ??
+        supplemental.find(({ $key }) => $key === selectedTopic) ??
+        linkPreview
     : undefined;
   const preview = boardRow && {
     $key: boardRow.$key,
@@ -179,14 +193,16 @@ export function topicModel(
     routeNumber: String(number),
   });
   const model = {
-    detailScreen: selectedTopic !== undefined,
+    ...(!authoredItemView && {
+      detailScreen: selectedTopic !== undefined,
+      topicNotice: detailError ??
+        (waitingForDetail && !preview ? "Loading topic…" : ""),
+    }),
     searchQuery: search?.query ?? "",
     file: formModel("file", saving),
     searchForm: formModel("topic-search", saving || Boolean(search?.loading)),
     searching: Boolean(search),
     searchNotice,
-    topicNotice: detailError ??
-      (waitingForDetail && !preview ? "Loading topic…" : ""),
     canWrite,
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
@@ -240,16 +256,18 @@ export function topicModel(
       .map(item);
     model.detail.push({
       key,
-      title: item(current).label,
-      body: current.body,
+      ...(!authoredItemView && {
+        title: item(current).label,
+        body: current.body,
+        heading: current.title,
+        badge: `#${current.number}`,
+      }),
       bodyParts: (current.bodyParts ?? []).map((part) => ({
         $key: part.key,
         text: part.text,
         link: Number.isSafeInteger(part.number) && part.number > 0,
         routeNumber: String(part.number ?? ""),
       })),
-      heading: current.title,
-      badge: `#${current.number}`,
       byline: [
         current.archive?.authorName
           ? "Started by " + current.archive.authorName

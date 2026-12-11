@@ -309,18 +309,18 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   const pattern = exports.default;
   assert(pattern);
   let committed = structuredClone(exports.initial ?? {});
-  const readRows = (table: string, source: Snapshot, actor: string) => {
+  const canRead = (table: string, actor: string, key: string, row: Row) => {
     const access = fixture.tables[table];
-    return Object.fromEntries(
+    return access === "self" || access === "self-relation"
+      ? key === actor
+      : access !== "own-statement" || row.issuer === actor;
+  };
+  const readRows = (table: string, source: Snapshot, actor: string) =>
+    Object.fromEntries(
       Object.entries(source[table] ?? {}).filter(([key, row]) =>
-        access === "self" || access === "self-relation"
-          ? key === actor
-          : access === "own-statement"
-          ? row.issuer === actor
-          : true
+        canRead(table, actor, key, row)
       ),
     );
-  };
 
   const state = (source: Snapshot, actor: string) =>
     Object.fromEntries(
@@ -334,6 +334,20 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
             }),
         );
         const visible = Object.values(current);
+        const updateVisible = (key: string, row?: Row) => {
+          const prior = current[key];
+          const index = prior ? visible.indexOf(prior) : -1;
+          if (row && canRead(table, actor, key, row)) {
+            const value = { ...row };
+            keys.set(value, key);
+            current[key] = value;
+            if (index === -1) visible[visible.length] = value;
+            else visible[index] = value;
+          } else {
+            delete current[key];
+            if (index !== -1) visible.splice(index, 1);
+          }
+        };
         const putKey = (key: string, row: Row, when = true) => {
           if (!when) return;
           if (access === "self-relation" && key !== actor) throw new Refused();
@@ -342,6 +356,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
               ? { ...row, issuer: actor }
               : { ...row };
           (source[table] ??= {})[key] = stamped;
+          updateVisible(key, stamped);
         };
         if (access === "self") {
           return [table, {
@@ -362,11 +377,12 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
                 access === "self-relation" && key !== actor
               ) throw new Refused();
               delete source[table]?.[key];
+              updateVisible(key);
             },
             push: (row: Row) => {
               const key = JSON.stringify([actor, prototype.requestId()]);
               putKey(key, row);
-              return visible.length + 1;
+              return visible.length;
             },
           }),
         ];
@@ -599,6 +615,15 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/stock-adjustment.ts", import.meta.url),
+    tables: { stock: "public", history: "public" },
+    events: [
+      ["ada", "restock", { movement: "inbound-1", units: 10 }],
+      ["bea", "restock", { movement: "refused", units: -1 }],
+      ["bea", "restock", { movement: "inbound-2", units: 12 }],
+    ],
+  },
   {
     source: new URL("./fixtures/catalog-labels.ts", import.meta.url),
     tables: { labels: "public" },
