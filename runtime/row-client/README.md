@@ -36,31 +36,48 @@ prediction metadata stay opaque to the renderer.
 ## Applying changes
 
 `apply(changes)` processes a batch in order and returns diagnostics with the
-command index and, for a sink violation, the template key and hole ID when
-available. Rejected sink values are omitted or cleared. The shell can receive
-core refusals through `onRefused`.
+command index. Invalid templates include the template key and a diagnostic
+message. Sink violations include the template key and the hole ID when
+available. A rejected sink write leaves the rest of the batch running. The shell
+can receive core refusals through `onRefused`.
 
 `ListMove` moves existing node ranges with the DOM's state-preserving move
-operation where available. On hosts with ordinary insertion, a move of the
-focused or composing item rotates the intervening siblings around it. `Rekey`
-only changes the list's key lookup.
+operation where available and restores live selection boundaries inside moved
+subtrees. On hosts with ordinary insertion, a move of the focused or composing
+item rotates the intervening siblings around it to preserve its editing state.
+`Rekey` only changes the list's key lookup.
 [DOM move behavior](https://developer.mozilla.org/en-US/docs/Web/API/Element/moveBefore)
 
 `onEvent` receives the instance reference, binding index, event type, and
-declared handle values. The renderer suppresses composition-related input events
-and value writes during active editing. `ComponentBindingRegistry` can bind
-registered component properties and supply handle values. Its property writer
-receives `undefined` for a reset. Bindings can manage component-owned DOM while
-leaving template-owned children in place.
+declared handle values. During IME composition the renderer suppresses editing
+and submit events, including `cf-submit`, `keydown`, and `keypress`. It keeps
+the latest core value write for each composing control's destination and applies
+it on `compositionend`. The optional `onDeferredIssue` callback receives sink
+violations from these deferred writes.
+
+`ComponentBindingRegistry` can bind component properties and supply handle
+values. A property writer receives `undefined` for a reset. Bindings can manage
+component-owned DOM while leaving template-owned children in place. Bindings
+with subscriptions or other resources can return `{ write, dispose }`. The
+renderer calls `dispose` when it removes the instance or rolls back a failed
+mount. A handle reader returns `{ handled: true, value }` to supply a value,
+including `undefined`, or `{ handled: false }` to use the default DOM reader.
 
 Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
 explicit relative paths or fragments, including the empty string. Style writes
 accept checked CSS declarations and individual properties from the same safe
-subset. A trusted sink checks the policy on a host-created `TrustedValue` before
-writing its string to a text or checked attribute destination. Document-wide
-configuration, script, stylesheet, and plugin tags (`base`, `script`, `style`,
-`embed`, and `object`) are refused during template compilation. Core-side
-clearance, transport, and event prediction are separate from this DOM boundary.
+subset. A trusted sink checks the policy on a `TrustedValue` before writing its
+string to a text or checked attribute destination. Only the core ABI or boundary
+decoder may mint a `TrustedValue`, after verifying kernel clearance. Host and
+user code must pass those markers through unchanged and leave arbitrary values
+unwrapped.
+
+Template compilation rejects document-wide configuration, script, stylesheet,
+plugin, and raw frame tags, including `base`, `meta`, `script`, `style`, `link`,
+`embed`, `object`, and `iframe`. Guest frames use a `cf-iframe` component. Forms
+use event bindings for submission. The renderer cancels native submission and
+rejects template-defined `action` and `formaction` destinations and `form`
+associations on buttons and inputs.
 
 ## Tests
 

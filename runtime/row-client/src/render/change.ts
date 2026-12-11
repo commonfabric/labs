@@ -94,8 +94,14 @@ export interface RenderEvent {
 /** A rejected command or sink write, with addresses in place of data values. */
 export type RenderIssue =
   | {
-    readonly kind: "unknown-target" | "invalid-change" | "invalid-template";
+    readonly kind: "unknown-target" | "invalid-change";
     readonly changeIndex: number;
+  }
+  | {
+    readonly kind: "invalid-template";
+    readonly changeIndex: number;
+    readonly templateKey: TemplateKey;
+    readonly message: string;
   }
   | {
     readonly kind: "sink-violation";

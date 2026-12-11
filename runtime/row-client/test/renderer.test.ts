@@ -26,6 +26,41 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("patches children of a component that exposes a string content property", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: "cf-chat-message",
+          properties: new Map(),
+          events: new Map(),
+          children: [{ kind: "Hole", hole: 0 }],
+        }, [{ kind: "Text" }]),
+      );
+      expect(renderer.apply([mount(1, 1), setHole(1, 0, "patched")]))
+        .toEqual([]);
+      const [message] = root.elements("cf-chat-message");
+      expect(message.content).toBe("");
+      expect(message.textContent).toBe("patched");
+    });
+
+    it("patches children within a native template fragment", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("template", [{ kind: "Hole", hole: 0 }]),
+          [{ kind: "Text" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1), setHole(1, 0, "inert")])).toEqual([]);
+      const [node] = root.elements("template");
+      expect(node.childNodes).toEqual([]);
+      expect(typeof node.content === "object" && node.content.textContent)
+        .toBe("inert");
+    });
+
     it("clones one blueprint across 100 mounts and applies five independent view columns", () => {
       const { document, root, renderer } = fixture();
       const values = ["one", "two", "", "\ud800", "é\udc00😀"];
@@ -111,6 +146,69 @@ describe("Renderer", () => {
 
   describe("keyed lists", () => {
     for (const atomic of [true, false]) {
+      for (const fragmented of [false, true]) {
+        const shape = fragmented ? "fragment" : "single element";
+        const method = atomic ? "atomic" : "ordinary";
+        it(`keeps a live selection and nested component state in a ${shape} with ${method} moves`, () => {
+          const { document, root, renderer } = fixture(undefined, atomic);
+          const children = [
+            element("cf-test-state", [{ kind: "Text", value: "first" }]),
+            element("span", [{ kind: "Text", value: "second" }]),
+          ];
+          renderer.registerTemplate(key(1), template(listNode));
+          renderer.registerTemplate(
+            key(2),
+            template(
+              fragmented
+                ? {
+                  kind: "Fragment",
+                  children: [element("div", [children[0]]), children[1]],
+                }
+                : element("div", children),
+            ),
+          );
+          expect(renderer.apply([
+            mount(1, 1),
+            ...insert(list, 2, "a"),
+            ...insert(list, 3, "b"),
+          ])).toEqual([]);
+          const [first, second] = root.elements("div");
+          const [state] = first.elements("cf-test-state");
+          const label = fragmented
+            ? root.elements("span")[0]
+            : first.elements("span")[0];
+          state.value = "local state";
+          const start = state.childNodes[0];
+          const end = label.childNodes[0];
+          const selected = document.select(start, 1, end, 3);
+          document.reset();
+
+          expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
+            .toEqual([]);
+          expect(root.elements("div")[0]).toBe(second);
+          expect(root.elements("div")[1]).toBe(first);
+          expect(first.elements("cf-test-state")[0]).toBe(state);
+          expect(state.value).toBe("local state");
+          expect(selected.startContainer).toBe(start);
+          expect(selected.endContainer).toBe(end);
+          expect([selected.startOffset, selected.endOffset]).toEqual([1, 3]);
+          expect(
+            atomic ? document.operations.moves : document.operations.inserts,
+          )
+            .toBeGreaterThan(0);
+          expect(
+            atomic ? document.operations.inserts : document.operations.moves,
+          )
+            .toBe(0);
+
+          document.reset();
+          expect(renderer.apply([{ kind: "ListMove", list, key: "a" }]))
+            .toEqual([]);
+          expect(document.operations.moves).toBe(0);
+          expect(document.operations.inserts).toBe(0);
+        });
+      }
+
       it(`preserves the edited fragment and nested application with ${atomic ? "atomic" : "ordinary"} DOM moves`, () => {
         const { document, root, renderer } = fixture(undefined, atomic);
         renderer.registerTemplate(key(1), template(listNode));
@@ -150,6 +248,8 @@ describe("Renderer", () => {
         input.selectionEnd = 5;
         input.scrollTop = 17;
         input.dispatch(new Event("compositionstart", { bubbles: true }));
+        const selectedText = root.elements("span")[1].childNodes[0];
+        const selected = document.select(selectedText, 0, selectedText, 3);
         document.reset();
 
         expect(renderer.apply([{ kind: "ListMove", list, key: "provisional" }]))
@@ -166,6 +266,9 @@ describe("Renderer", () => {
         expect(root.elements("span")[1]).toBe(label);
         expect(root.elements("b")[0]).toBe(nested);
         expect(document.activeElement).toBe(input);
+        expect(selected.startContainer).toBe(selectedText);
+        expect(selected.endContainer).toBe(selectedText);
+        expect([selected.startOffset, selected.endOffset]).toEqual([0, 3]);
         expect([
           input.value,
           input.selectionStart,
@@ -257,6 +360,162 @@ describe("Renderer", () => {
   });
 
   describe("region and slot lifecycle", () => {
+    it("disposes constant and hole subscriptions on ListRemove, SetRegion, and Unmount", () => {
+      const callbacks = new Set<() => void>();
+      const calls: string[] = [];
+      const disposals: string[] = [];
+      const { renderer } = fixture({
+        components: {
+          bindProperty: (_element, property) => {
+            let label = "";
+            const callback = () => calls.push(label);
+            callbacks.add(callback);
+            return {
+              write(value) {
+                label = `${property} ${value}`;
+              },
+              dispose() {
+                disposals.push(label);
+                callbacks.delete(callback);
+              },
+            };
+          },
+        },
+      });
+      const region: InstanceRef = { instance: 1, region: 0 };
+      const setArm = (arm: number | undefined): Change => ({
+        kind: "SetRegion",
+        instance: 1,
+        region: 0,
+        arm,
+      });
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Fragment",
+          children: [listNode, {
+            kind: "Region",
+            selector: 0,
+            arms: new Map([[0, 2]]),
+          }],
+        }),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template({
+          kind: "Component",
+          component: "cf-subscription",
+          children: [],
+          events: new Map(),
+          properties: new Map([
+            ["label", { kind: "Hole", hole: 0 }],
+            ["caption", { kind: "Constant", value: 0 }],
+          ]),
+        }, [{ kind: "ComponentProperty", property: "label" }]),
+        new Map([[0, "fixed"]]),
+      );
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "removed"),
+        ...insert(list, 3, "unmounted"),
+        setArm(0),
+        setHole(2, 0, "removed"),
+        setHole(3, 0, "unmounted"),
+        setHole(region, 0, "replaced"),
+      ])).toEqual([]);
+      const publish = () => {
+        calls.length = 0;
+        for (const callback of callbacks) callback();
+        return calls;
+      };
+      expect(publish()).toEqual([
+        "label removed",
+        "caption fixed",
+        "label unmounted",
+        "caption fixed",
+        "label replaced",
+        "caption fixed",
+      ]);
+
+      expect(renderer.apply([{ kind: "ListRemove", list, key: "removed" }]))
+        .toEqual([]);
+      expect(publish()).toEqual([
+        "label unmounted",
+        "caption fixed",
+        "label replaced",
+        "caption fixed",
+      ]);
+      expect(renderer.apply([setArm(undefined)])).toEqual([]);
+      expect(publish()).toEqual(["label unmounted", "caption fixed"]);
+      expect(renderer.apply([{ kind: "Unmount", instance: 1 }])).toEqual([]);
+      expect(publish()).toEqual([]);
+      expect(disposals).toEqual([
+        "label removed",
+        "caption fixed",
+        "label replaced",
+        "caption fixed",
+        "label unmounted",
+        "caption fixed",
+      ]);
+    });
+
+    for (const failure of ["bind", "insert"] as const) {
+      it(`disposes bindings and releases the instance ID when a mount fails to ${failure}`, () => {
+        const subscriptions = new Set<string>();
+        let fail = failure === "bind";
+        const { root, renderer } = fixture({
+          components: {
+            bindProperty: (_element, property) => {
+              if (fail && property === "caption") {
+                throw new Error("binding failed");
+              }
+              subscriptions.add(property);
+              return {
+                write() {},
+                dispose: () => {
+                  subscriptions.delete(property);
+                },
+              };
+            },
+          },
+        });
+        renderer.registerTemplate(
+          key(1),
+          template({
+            kind: "Component",
+            component: "cf-subscription",
+            children: [],
+            events: new Map(),
+            properties: new Map([
+              ["label", { kind: "Hole", hole: 0 }],
+              ["caption", { kind: "Constant", value: 0 }],
+            ]),
+          }, [{ kind: "ComponentProperty", property: "label" }]),
+          new Map([[0, "fixed"]]),
+        );
+        const insertBefore = root.insertBefore.bind(root);
+        if (failure === "insert") {
+          root.insertBefore = (node, before) => {
+            insertBefore(node, before);
+            throw new Error("insertion failed");
+          };
+        }
+        expect(renderer.apply([mount(1, 1)])).toEqual([{
+          kind: "invalid-template",
+          changeIndex: 0,
+          templateKey: key(1),
+          message: `Could not ${failure} template`,
+        }]);
+        expect([...subscriptions]).toEqual([]);
+        expect(root.childNodes).toEqual([]);
+
+        fail = false;
+        root.insertBefore = insertBefore;
+        expect(renderer.apply([mount(1, 1)])).toEqual([]);
+        expect([...subscriptions]).toEqual(["label", "caption"]);
+      });
+    }
+
     it("keeps the same arm and recursively replaces it when the arm changes", () => {
       const events: RenderEvent[] = [];
       const { document, root, renderer } = fixture({

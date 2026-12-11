@@ -25,6 +25,19 @@ class TestNode implements DomNode {
     }
   }
 
+  get nodeType(): number {
+    switch (this.kind) {
+      case "element":
+        return 1;
+      case "text":
+        return 3;
+      case "comment":
+        return 8;
+      default:
+        return 11;
+    }
+  }
+
   get nextSibling(): TestNode | null {
     const siblings = this.parentNode?.childNodes;
     return siblings?.[siblings.indexOf(this) + 1] ?? null;
@@ -90,6 +103,7 @@ class TestNode implements DomNode {
   #detach(node: TestNode): void {
     const index = this.childNodes.indexOf(node);
     if (index < 0) throw new Error("Expected a child node");
+    this.dom.selection?.beforeRemove(node, this, index);
     this.childNodes.splice(index, 1);
     node.parentNode = null;
   }
@@ -100,6 +114,7 @@ class TestNode implements DomNode {
       ? this.childNodes.indexOf(before)
       : this.childNodes.length;
     if (index < 0) throw new Error("Expected a reference child");
+    this.dom.selection?.beforeInsert(this, index);
     this.childNodes.splice(index, 0, node);
     node.parentNode = this;
   }
@@ -109,8 +124,8 @@ class TestElement extends TestNode implements DomElement {
   readonly attributes = new Map<string, string>();
   readonly properties = new Map<string, string>();
   readonly listeners = new Map<string, Set<EventListener>>();
-  readonly content?: TestNode;
-  value = "";
+  readonly content?: TestNode | string;
+  #value = "";
   checked = false;
   selectionStart = 0;
   selectionEnd = 0;
@@ -133,6 +148,37 @@ class TestElement extends TestNode implements DomElement {
     if (localName === "template" && dom.templateContent) {
       this.content = new TestNode(dom, "fragment");
     }
+    if (localName === "cf-chat-message") this.content = "";
+  }
+
+  get value(): string {
+    return this.#value;
+  }
+
+  set value(value: string) {
+    if (
+      this.localName === "input" && this.attributes.get("type") === "file" &&
+      value !== ""
+    ) {
+      throw new DOMException(
+        "File input only accepts an empty value",
+        "InvalidStateError",
+      );
+    }
+    this.#value = value;
+  }
+
+  override cloneNode(deep: boolean): TestElement {
+    const clone = super.cloneNode(deep) as TestElement;
+    if (
+      deep && this.content instanceof TestNode &&
+      clone.content instanceof TestNode
+    ) {
+      for (const child of this.content.childNodes) {
+        clone.content.insertBefore(child.cloneNode(true), null);
+      }
+    }
+    return clone;
   }
 
   override copy(): TestElement {
@@ -191,8 +237,51 @@ class TestElement extends TestNode implements DomElement {
   }
 }
 
+/** Models the DOM's live range boundary adjustments during node moves. */
+class TestRange {
+  constructor(
+    public startContainer: DomNode,
+    public startOffset: number,
+    public endContainer: DomNode,
+    public endOffset: number,
+  ) {}
+
+  setStart(node: DomNode, offset: number): void {
+    this.startContainer = node;
+    this.startOffset = offset;
+  }
+
+  setEnd(node: DomNode, offset: number): void {
+    this.endContainer = node;
+    this.endOffset = offset;
+  }
+
+  beforeRemove(node: DomNode, parent: DomNode, index: number): void {
+    if (node.contains(this.startContainer)) {
+      this.setStart(parent, index);
+    } else if (this.startContainer === parent && this.startOffset > index) {
+      this.startOffset--;
+    }
+    if (node.contains(this.endContainer)) {
+      this.setEnd(parent, index);
+    } else if (this.endContainer === parent && this.endOffset > index) {
+      this.endOffset--;
+    }
+  }
+
+  beforeInsert(parent: DomNode, index: number): void {
+    if (this.startContainer === parent && this.startOffset > index) {
+      this.startOffset++;
+    }
+    if (this.endContainer === parent && this.endOffset > index) {
+      this.endOffset++;
+    }
+  }
+}
+
 class TestDocument implements DomHost {
   activeElement: TestElement | null = null;
+  selection?: TestRange;
   operations: Operations = {
     elements: [],
     clones: 0,
@@ -206,6 +295,15 @@ class TestDocument implements DomHost {
     readonly atomicMoves: boolean,
     readonly templateContent: boolean,
   ) {}
+
+  select(start: DomNode, from: number, end: DomNode, to: number): TestRange {
+    return this.selection = new TestRange(start, from, end, to);
+  }
+
+  getSelection() {
+    const range = this.selection;
+    return range ? { rangeCount: 1, getRangeAt: () => range } : null;
+  }
 
   reset(): void {
     this.operations = {

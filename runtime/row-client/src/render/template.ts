@@ -6,7 +6,7 @@ import type {
   TemplateDef,
   TemplateNode,
 } from "./ir.ts";
-import { writeAttribute } from "./sinks.ts";
+import { isFormDestination, writeAttribute } from "./sinks.ts";
 
 type Path = readonly number[];
 
@@ -42,9 +42,27 @@ interface Blueprint {
   readonly lists: readonly Path[];
   readonly slots: readonly Path[];
   readonly events: readonly EventTarget[];
+  readonly forms: readonly Path[];
 }
 
-const BLOCKED_TAGS = new Set(["base", "embed", "object", "script", "style"]);
+const BLOCKED_TAGS = new Set([
+  "applet",
+  "base",
+  "embed",
+  "fencedframe",
+  "frame",
+  "frameset",
+  "iframe",
+  "link",
+  "meta",
+  "object",
+  "portal",
+  "script",
+  "style",
+]);
+
+/** A compilation failure whose message identifies a rejected destination. */
+export class TemplateCompileError extends Error {}
 
 /** Builds a reusable DOM blueprint and records the structural paths it owns. */
 export function compileTemplate(
@@ -52,8 +70,11 @@ export function compileTemplate(
   definition: TemplateDef,
   constants: ReadonlyMap<number, unknown>,
 ): Blueprint {
-  const tree = document.createElement("template").content ??
-    document.createDocumentFragment();
+  const template = document.createElement("template");
+  const container = childContainer(template);
+  const tree = container === template
+    ? document.createDocumentFragment()
+    : container;
   const dom = tree.ownerDocument ?? document;
   const holes = new Map<HoleId, Target[]>();
   const properties: ConstantTarget[] = [];
@@ -61,11 +82,14 @@ export function compileTemplate(
   const lists: Path[] = [];
   const slots: Path[] = [];
   const events: EventTarget[] = [];
+  const forms: Path[] = [];
   let rejectedConstants = false;
 
   function addHole(hole: HoleId, path: Path, name?: string, component = false) {
     const declaration = definition.holes.get(hole);
-    if (!declaration) throw new Error("Template references an undeclared hole");
+    if (!declaration) {
+      throw new TemplateCompileError("Template references an undeclared hole");
+    }
     const targets = holes.get(hole) ?? [];
     targets.push({ path, name, component, sink: declaration.sink });
     holes.set(hole, targets);
@@ -105,20 +129,34 @@ export function compileTemplate(
       case "Component": {
         const component = node.kind === "Component";
         const tag = component ? node.component : node.tag;
-        if (BLOCKED_TAGS.has(tag.toLowerCase())) {
-          throw new Error("Template tag is outside the HTML render surface");
+        const lowerTag = tag.toLowerCase();
+        if (BLOCKED_TAGS.has(lowerTag)) {
+          throw new TemplateCompileError(
+            `Template tag <${lowerTag}> is outside the HTML render surface`,
+          );
+        }
+        if (lowerTag === "cf-iframe" && !component) {
+          throw new TemplateCompileError(
+            "Template guest frames require a Component",
+          );
         }
         const element = dom.createElement(tag);
+        if (lowerTag === "form") forms.push(path);
         for (
           const [name, attribute] of component
             ? node.properties
             : node.attributes
         ) {
+          if (isFormDestination(lowerTag, name.toLowerCase())) {
+            throw new TemplateCompileError(
+              "Template cannot set a native form submission destination",
+            );
+          }
           if (attribute.kind === "Hole") {
             addHole(attribute.hole, path, name, component);
           } else {
             if (!constants.has(attribute.value)) {
-              throw new Error("Missing template constant");
+              throw new TemplateCompileError("Missing template constant");
             }
             const value = constants.get(attribute.value);
             if (component) {
@@ -156,6 +194,7 @@ export function compileTemplate(
     lists,
     slots,
     events,
+    forms,
   };
 }
 
@@ -166,8 +205,19 @@ export function atPath(root: DomNode, path: Path): DomNode {
   return node;
 }
 
+/** Resolves inert children only for an HTML template with a fragment. */
 function childContainer(node: DomNode): DomNode {
-  return (node as DomElement).content ?? node;
+  if (
+    node.nodeType === 1 && "localName" in node && node.localName === "template"
+  ) {
+    const content = (node as DomElement).content;
+    if (
+      typeof content === "object" && content !== null &&
+      "nodeType" in content && content.nodeType === 11 &&
+      "childNodes" in content && content.childNodes != null
+    ) return content as DomNode;
+  }
+  return node;
 }
 
 /** Collects declared handles from the gesture and its lookup arguments. */

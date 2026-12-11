@@ -25,4 +25,9 @@ export type {
   TemplateNode,
 } from "./ir.ts";
 export { Renderer, type RendererOptions } from "./renderer.ts";
-export { type ComponentBindingRegistry, TrustedValue } from "./sinks.ts";
+export {
+  type ComponentBinding,
+  type ComponentBindingRegistry,
+  type HandleRead,
+  TrustedValue,
+} from "./sinks.ts";

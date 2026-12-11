@@ -2,7 +2,7 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import type { Change, RenderEvent } from "../src/mod.ts";
+import type { Change, RenderEvent, RenderIssue } from "../src/mod.ts";
 import {
   binding,
   element,
@@ -91,7 +91,7 @@ describe("events", () => {
     ]);
   });
 
-  it("retains composed text and suppresses input and submit during IME composition", () => {
+  it("suppresses editing and submit events during IME composition even without a value handle", () => {
     const events: RenderEvent[] = [];
     const { root, renderer } = fixture({
       onEvent: (event) => events.push(event),
@@ -105,10 +105,15 @@ describe("events", () => {
             element("input", [], [["value", { kind: "Hole", hole: 0 }]], [
               ["input", binding("value")],
               ["keydown", binding("key")],
+              ["keypress", binding("key")],
+              ["beforeinput", binding()],
+              ["change", binding()],
+              ["cf-input", binding()],
+              ["cf-change", binding()],
             ]),
           ],
           [],
-          [["submit", binding()]],
+          [["submit", binding()], ["cf-submit", binding()]],
         ),
         [{ kind: "ComponentProperty", property: "value" }],
       ),
@@ -118,12 +123,34 @@ describe("events", () => {
     const [input] = form.elements("input");
     input.value = "編";
     input.dispatch(new Event("compositionstart", { bubbles: true }));
-    input.dispatch(new Event("input", { bubbles: true }));
-    form.dispatch(new Event("submit"));
-    expect(renderer.apply([setHole(1, 0, "old core value")])).toEqual([]);
+    for (
+      const type of [
+        "input",
+        "change",
+        "beforeinput",
+        "cf-input",
+        "cf-change",
+        "keydown",
+        "keypress",
+      ]
+    ) {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, "key", { value: "Enter" });
+      input.dispatch(event);
+    }
+    for (const type of ["submit", "cf-submit"]) {
+      const event = new Event(type, { cancelable: true });
+      form.dispatch(event);
+      expect(event.defaultPrevented).toBe(true);
+    }
+    expect(renderer.apply([
+      setHole(1, 0, "old core value"),
+      setHole(1, 0, ""),
+    ])).toEqual([]);
     expect(input.value).toBe("編");
     expect(events).toEqual([]);
     input.dispatch(new Event("compositionend", { bubbles: true }));
+    expect(input.value).toBe("");
     const composing = new Event("keydown");
     Object.defineProperty(composing, "isComposing", { value: true });
     input.dispatch(composing);
@@ -134,22 +161,83 @@ describe("events", () => {
     const keydown = new Event("keydown");
     Object.defineProperty(keydown, "key", { value: "Enter" });
     input.dispatch(keydown);
-    expect(renderer.apply([setHole(1, 0, "")])).toEqual([]);
-    expect(input.value).toBe("");
+    form.dispatch(new Event("cf-submit"));
     expect(events).toEqual([
       {
         instance: 1,
-        bindingIndex: 1,
+        bindingIndex: 2,
         eventType: "input",
         handles: { value: "編集" },
       },
       {
         instance: 1,
-        bindingIndex: 2,
+        bindingIndex: 3,
         eventType: "keydown",
         handles: { key: "Enter" },
       },
+      { instance: 1, bindingIndex: 1, eventType: "cf-submit", handles: {} },
     ]);
+  });
+
+  it("uses a registered absent handle value and falls back for an unhandled name", () => {
+    const events: RenderEvent[] = [];
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+      components: {
+        readHandle: (_element, _event, name) =>
+          name === "value"
+            ? { handled: true, value: undefined }
+            : { handled: false },
+      },
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("input", [], [], [["input", binding("value", "checked")]]),
+      ),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("input");
+    input.value = "stale";
+    input.checked = true;
+    input.dispatch(new Event("input"));
+    expect(events.length).toBe(1);
+    expect(Object.entries(events[0].handles)).toEqual([
+      ["value", undefined],
+      ["checked", true],
+    ]);
+  });
+
+  it("reports a rejected deferred write when composition ends", () => {
+    const issues: RenderIssue[] = [];
+    const { root, renderer } = fixture({
+      onDeferredIssue: (issue) => issues.push(issue),
+      components: {
+        bindProperty: () => ({
+          write(value) {
+            if (value === "invalid") throw new Error("rejected value");
+          },
+        }),
+      },
+    });
+    renderer.registerTemplate(
+      key(1),
+      template(element("input", [], [["value", { kind: "Hole", hole: 0 }]]), [
+        { kind: "ComponentProperty", property: "value" },
+      ]),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("input");
+    input.dispatch(new Event("compositionstart", { bubbles: true }));
+    expect(renderer.apply([setHole(1, 0, "invalid")])).toEqual([]);
+    expect(issues).toEqual([]);
+    input.dispatch(new Event("compositionend", { bubbles: true }));
+    expect(issues).toEqual([{
+      kind: "sink-violation",
+      changeIndex: 0,
+      templateKey: key(1),
+      hole: 0,
+    }]);
   });
 
   it("forwards refusals in order while continuing a batch with an unknown target", () => {

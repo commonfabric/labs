@@ -6,6 +6,117 @@ import { TrustedValue } from "../src/mod.ts";
 import { element, fixture, key, mount, setHole, template } from "./fixtures.ts";
 
 describe("sinks", () => {
+  describe("the template render surface", () => {
+    for (
+      const tag of [
+        "link",
+        "iframe",
+        "script",
+        "style",
+        "object",
+        "embed",
+        "base",
+        "meta",
+      ]
+    ) {
+      it(`rejects <${tag}> before creating the element`, () => {
+        const { document, root, renderer } = fixture();
+        renderer.registerTemplate(
+          key(1),
+          template(element(
+            tag,
+            [],
+            tag === "link"
+              ? [
+                ["rel", { kind: "Constant", value: 0 }],
+                ["href", { kind: "Constant", value: 1 }],
+              ]
+              : [],
+          )),
+          new Map([[0, "stylesheet"], [1, "https://example.test/style.css"]]),
+        );
+        expect(renderer.apply([mount(1, 1), mount(2, 1)])).toEqual(
+          [0, 1].map((changeIndex) => ({
+            kind: "invalid-template",
+            changeIndex,
+            templateKey: key(1),
+            message: `Template tag <${tag}> is outside the HTML render surface`,
+          })),
+        );
+        expect(document.operations.elements).not.toContain(tag);
+        expect(root.childNodes).toEqual([]);
+      });
+    }
+
+    it("rejects form submission destinations from constants and holes", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("form", [], [["action", { kind: "Constant", value: 0 }]]),
+        ),
+        new Map([[0, "https://example.test/submit"]]),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(
+          element("form", [
+            element("button", [], [["formAction", { kind: "Hole", hole: 0 }]]),
+          ]),
+          [{ kind: "Url" }],
+        ),
+      );
+      renderer.registerTemplate(
+        key(3),
+        template(
+          element("button", [], [["form", { kind: "Constant", value: 0 }]]),
+        ),
+        new Map([[0, "host-form"]]),
+      );
+      expect(renderer.apply([mount(1, 1), mount(2, 2), mount(3, 3)])).toEqual(
+        [0, 1, 2].map((changeIndex) => ({
+          kind: "invalid-template",
+          changeIndex,
+          templateKey: key(changeIndex + 1),
+          message: "Template cannot set a native form submission destination",
+        })),
+      );
+      expect(root.childNodes).toEqual([]);
+    });
+
+    it("cancels native form submission when the template has no submit binding", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(key(1), template(element("form")));
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const [form] = root.elements("form");
+      const submit = new Event("submit", { cancelable: true });
+      form.dispatch(submit);
+      expect(submit.defaultPrevented).toBe(true);
+    });
+
+    it("requires guest frames to use a Component node", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(key(1), template(element("cf-iframe")));
+      renderer.registerTemplate(
+        key(2),
+        template({
+          kind: "Component",
+          component: "cf-iframe",
+          children: [],
+          properties: new Map(),
+          events: new Map(),
+        }),
+      );
+      expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual([{
+        kind: "invalid-template",
+        changeIndex: 0,
+        templateKey: key(1),
+        message: "Template guest frames require a Component",
+      }]);
+      expect(root.elements("cf-iframe").length).toBe(1);
+    });
+  });
+
   it("writes literal text and preserves JS code units through DOM text and attributes", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(
@@ -92,11 +203,11 @@ describe("sinks", () => {
     renderer.registerTemplate(
       key(1),
       template(
-        element("iframe", [], [
+        element("a", [], [
           ["onCLick", { kind: "Hole", hole: 0 }],
           ["onerror", { kind: "Hole", hole: 0 }],
           ["srcdoc", { kind: "Hole", hole: 0 }],
-          ["src", { kind: "Hole", hole: 1 }],
+          ["href", { kind: "Hole", hole: 1 }],
           ["innerHTML", { kind: "Hole", hole: 2 }],
           ["onload", { kind: "Constant", value: 1 }],
         ]),
@@ -123,9 +234,40 @@ describe("sinks", () => {
         hole,
       })),
     ]);
-    const [frame] = root.elements("iframe");
-    expect([...frame.attributes]).toEqual([]);
-    expect("innerHTML" in frame).toBe(false);
+    const [link] = root.elements("a");
+    expect([...link.attributes]).toEqual([]);
+    expect("innerHTML" in link).toBe(false);
+  });
+
+  it("reports a rejected file input value and applies the next command in the batch", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template(
+        element("div", [
+          element("input", [], [
+            ["type", { kind: "Constant", value: 0 }],
+            ["value", { kind: "Hole", hole: 0 }],
+          ]),
+          element("span", [{ kind: "Hole", hole: 1 }]),
+        ]),
+        [
+          { kind: "ComponentProperty", property: "value" },
+          { kind: "Text" },
+        ],
+      ),
+      new Map([[0, "file"]]),
+    );
+    expect(renderer.apply([
+      mount(1, 1),
+      setHole(1, 0, "invalid"),
+      setHole(1, 1, "applied"),
+    ])).toEqual([
+      { kind: "sink-violation", changeIndex: 1, templateKey: key(1), hole: 0 },
+    ]);
+    const [input, label] = root.elements("div")[0].elements();
+    expect(input.value).toBe("");
+    expect(label.textContent).toBe("applied");
   });
 
   it("checks style declarations and clears an invalid CSS value", () => {

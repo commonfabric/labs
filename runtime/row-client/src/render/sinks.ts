@@ -1,11 +1,16 @@
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
 
-/** A policy-tagged string supplied by the trusted host boundary. */
+/**
+ * A policy-tagged string minted exclusively by the core ABI or boundary
+ * decoder after verifying kernel clearance. Host and user code must pass
+ * these markers through unchanged.
+ */
 export class TrustedValue {
   readonly #policy: number;
   readonly #text: string;
 
+  /** Constructs an instance from a kernel-cleared policy and string. */
   constructor(policy: number, text: string) {
     this.#policy = policy;
     this.#text = text;
@@ -24,18 +29,45 @@ export class TrustedValue {
 
 /** Host hooks for properties and handles on registered components. */
 export interface ComponentBindingRegistry {
+  /** Creates an instance-local binding for a declared property. */
   bindProperty?(
     element: DomElement,
     property: string,
-  ): ((value: unknown) => void) | undefined;
+  ): ComponentBinding | ComponentBinding["write"] | undefined;
+
+  /** Reads a handle or delegates to the renderer's default handle reader. */
   readHandle?(
     element: DomElement,
     event: Event,
     name: string,
-  ): unknown;
+  ): HandleRead;
 }
 
-type Writer = (value: unknown) => boolean;
+/** Host property writer with optional instance-local teardown. */
+export interface ComponentBinding {
+  /** Applies a value or resets the property when passed `undefined`. */
+  write(value: unknown): void;
+
+  /** Releases binding-owned resources before the instance is removed. */
+  dispose?(): void;
+}
+
+/** Result of a registered handle read, including handled absence. */
+export type HandleRead =
+  | { readonly handled: true; readonly value: unknown }
+  | { readonly handled: false };
+
+/** A sink write that reports whether the destination accepted the value. */
+type Write = (value: unknown) => boolean;
+
+/** An instance-local sink and its optional teardown. */
+interface Writer {
+  /** Writes a value, returning false on a sink rejection. */
+  readonly write: Write;
+
+  /** Releases resources held by the sink. */
+  readonly dispose?: () => void;
+}
 
 const NAME = /^[a-z_][a-z0-9_.:-]*$/i;
 const URL_ATTRIBUTES = new Set([
@@ -132,7 +164,7 @@ const CSS_PROPERTIES = new Set([
   "width",
 ]);
 
-/** Creates a writer for a text position, an attribute, or a property. */
+/** Creates a writer that reports DOM write failures as sink rejections. */
 export function makeWriter(
   node: DomNode,
   name: string | undefined,
@@ -140,6 +172,27 @@ export function makeWriter(
   registry: ComponentBindingRegistry | undefined,
   component: boolean,
 ): Writer {
+  const writer = name !== undefined && sink.kind === "ComponentProperty"
+    ? propertyWriter(node as DomElement, sink.property, registry, component)
+    : { write: textOrAttributeWriter(node, name, sink) };
+  return {
+    dispose: writer.dispose,
+    write(value) {
+      try {
+        return writer.write(value);
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+/** Selects the value check for a text position or named attribute. */
+function textOrAttributeWriter(
+  node: DomNode,
+  name: string | undefined,
+  sink: SinkClass,
+): Write {
   if (name === undefined) {
     return (value) => {
       const text = sink.kind === "Trusted"
@@ -156,6 +209,7 @@ export function makeWriter(
   const element = node as DomElement;
   switch (sink.kind) {
     case "Text":
+    case "ComponentProperty":
       return () => false;
     case "Attribute":
       return (value) => writeAttribute(element, name, value, "Attribute");
@@ -172,9 +226,14 @@ export function makeWriter(
         }
         return writeAttribute(element, name, text);
       };
-    case "ComponentProperty":
-      return propertyWriter(element, sink.property, registry, component);
   }
+}
+
+/** Identifies attributes that redirect submission to a URL or another form. */
+export function isFormDestination(tag: string, name: string): boolean {
+  return (tag === "form" && name === "action") ||
+    ((tag === "input" || tag === "button") &&
+      (name === "formaction" || name === "form"));
 }
 
 /** Writes a checked HTML attribute and clears it when a value is refused. */
@@ -185,7 +244,9 @@ export function writeAttribute(
   sink?: "Attribute" | "Url",
 ): boolean {
   const lower = name.toLowerCase();
-  if (blockedAttribute(lower)) return false;
+  if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
+    return false;
+  }
   if (lower === "style") {
     return sink === undefined && writeStyle(element, lower, value);
   }
@@ -285,32 +346,45 @@ function propertyWriter(
   const lower = property.toLowerCase();
   if (
     blockedAttribute(lower) || BLOCKED_PROPERTIES.has(lower) ||
-    URL_ATTRIBUTES.has(lower)
-  ) return () => false;
+    URL_ATTRIBUTES.has(lower) || isFormDestination(element.localName, lower)
+  ) return { write: () => false };
 
   const binding = registry?.bindProperty?.(element, property);
   if (binding) {
-    return (value) => {
-      binding(value);
-      return true;
+    if (typeof binding === "function") {
+      return {
+        write(value) {
+          binding(value);
+          return true;
+        },
+      };
+    }
+    return {
+      write(value) {
+        binding.write(value);
+        return true;
+      },
+      dispose: binding.dispose?.bind(binding),
     };
   }
   const custom = component && element.localName.includes("-");
-  if (!custom && !SAFE_PROPERTIES.has(property)) return () => false;
+  if (!custom && !SAFE_PROPERTIES.has(property)) return { write: () => false };
   const existed = property in element;
   const initial = Reflect.get(element, property);
-  if (typeof initial === "function") return () => false;
-  return (value) => {
-    if (value === undefined && !existed) {
-      return Reflect.deleteProperty(element, property);
-    }
-    if (!custom && value !== undefined && scalarText(value) === undefined) {
-      return false;
-    }
-    return Reflect.set(
-      element,
-      property,
-      value === undefined ? initial : value,
-    );
+  if (typeof initial === "function") return { write: () => false };
+  return {
+    write(value) {
+      if (value === undefined && !existed) {
+        return Reflect.deleteProperty(element, property);
+      }
+      if (!custom && value !== undefined && scalarText(value) === undefined) {
+        return false;
+      }
+      return Reflect.set(
+        element,
+        property,
+        value === undefined ? initial : value,
+      );
+    },
   };
 }

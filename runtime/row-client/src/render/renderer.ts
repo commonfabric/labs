@@ -8,21 +8,42 @@ import type {
   RenderEvent,
   RenderIssue,
 } from "./change.ts";
-import type { DomContainer, DomElement, DomHost, DomNode } from "./dom.ts";
+import type {
+  DomContainer,
+  DomElement,
+  DomHost,
+  DomNode,
+  DomSelection,
+} from "./dom.ts";
 import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
 import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
-import { atPath, compileTemplate } from "./template.ts";
+import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
 
 type Blueprint = ReturnType<typeof compileTemplate>;
+type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
 type Report = (
-  issue: Omit<Extract<RenderIssue, { kind: "sink-violation" }>, "changeIndex">,
+  issue:
+    | Omit<SinkIssue, "changeIndex">
+    | Omit<Extract<RenderIssue, { kind: "invalid-template" }>, "changeIndex">,
 ) => void;
-type Fault = "unknown-target" | "invalid-change" | "invalid-template";
+type Fault = "unknown-target" | "invalid-change";
+
+const EDITING_EVENTS = new Set([
+  "beforeinput",
+  "cf-change",
+  "cf-input",
+  "cf-submit",
+  "change",
+  "input",
+  "keydown",
+  "keypress",
+  "submit",
+]);
 
 interface TemplateEntry {
   readonly definition: TemplateDef;
   readonly constants: ReadonlyMap<number, unknown>;
-  blueprint?: Blueprint | null;
+  blueprint?: Blueprint | string;
 }
 
 interface MountSlot {
@@ -55,7 +76,7 @@ interface Mounted {
   readonly regions: readonly Region[];
   readonly slots: readonly Slot[];
   readonly lists: readonly List[];
-  readonly listeners: (() => void)[];
+  readonly cleanups: readonly (() => void)[];
   readonly children: Set<Mounted>;
   owner?: Mounted;
   slot?: Slot | Region;
@@ -69,6 +90,24 @@ interface HoleWriter {
   readonly write: (value: unknown) => boolean;
 }
 
+/** A write suspended until the editing control finishes composing. */
+interface DeferredWrite {
+  /** Latest core value for the writer, including resets. */
+  readonly value: unknown;
+
+  /** Address of the command that supplied the deferred value. */
+  readonly issue: SinkIssue;
+}
+
+/** A bound instance whose nodes are still staged in a fragment. */
+interface Prepared {
+  /** The instance to link into the renderer's mount tree. */
+  readonly mounted: Mounted;
+
+  /** The detached range to insert. */
+  readonly fragment: DomNode;
+}
+
 interface Destination {
   readonly owner?: Mounted;
   readonly slot?: Slot | Region;
@@ -79,6 +118,9 @@ interface Destination {
 export interface RendererOptions {
   readonly onEvent?: (event: RenderEvent) => void;
   readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
+  /** Receives rejected writes flushed after an IME composition ends. */
+  readonly onDeferredIssue?: (issue: SinkIssue) => void;
+
   readonly components?: ComponentBindingRegistry;
 }
 
@@ -90,6 +132,7 @@ export class Renderer {
   readonly #templates = new Map<string, Map<number, TemplateEntry>>();
   readonly #instances = new Map<InstanceId, Mounted>();
   readonly #roots = new Set<Mounted>();
+  readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
   readonly #startComposition: EventListener;
   readonly #endComposition: EventListener;
   #composing: DomNode | null = null;
@@ -107,8 +150,8 @@ export class Renderer {
     this.#startComposition = (event) => {
       this.#composing = event.target as DomNode | null;
     };
-    this.#endComposition = () => {
-      this.#composing = null;
+    this.#endComposition = (event) => {
+      if (event.target === this.#composing) this.#finishComposition();
     };
     root.addEventListener("compositionstart", this.#startComposition, true);
     root.addEventListener("compositionend", this.#endComposition, true);
@@ -142,6 +185,7 @@ export class Renderer {
       for (const [changeIndex, change] of changes.entries()) {
         const fault = this.#apply(
           change,
+          changeIndex,
           (issue) => issues.push({ ...issue, changeIndex }),
         );
         if (fault) issues.push({ kind: fault, changeIndex });
@@ -160,6 +204,7 @@ export class Renderer {
     }
     this.#disposed = true;
     this.#composing = null;
+    this.#deferredWrites.clear();
     for (const root of this.#roots) this.#unmount(root);
     this.#root.removeEventListener(
       "compositionstart",
@@ -178,7 +223,11 @@ export class Renderer {
     if (this.#disposed) throw new Error("The renderer is disposed");
   }
 
-  #apply(change: Change, report: Report): Fault | undefined {
+  #apply(
+    change: Change,
+    changeIndex: number,
+    report: Report,
+  ): Fault | undefined {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
@@ -197,7 +246,13 @@ export class Renderer {
         if (change.kind === "SetRegion") {
           return this.#setRegion(mounted, change, report);
         }
-        return this.#setHole(mounted, change.hole, change.value, report);
+        return this.#setHole(
+          mounted,
+          change.hole,
+          change.value,
+          changeIndex,
+          report,
+        );
       }
       case "ListInsert":
       case "ListMove":
@@ -241,7 +296,7 @@ export class Renderer {
     if (destination.slot?.child) return "invalid-change";
     const prepared = this.#prepare(change.instance, change.templateKey, report);
     if (typeof prepared === "string") return prepared;
-    this.#attach(prepared, destination);
+    if (prepared) this.#attach(prepared, destination, report);
   }
 
   /** Clones a blueprint and binds instance-local targets before insertion. */
@@ -249,7 +304,7 @@ export class Renderer {
     instance: InstanceRef,
     templateKey: TemplateKey,
     report: Report,
-  ): { mounted: Mounted; fragment: DomNode } | Fault {
+  ): Prepared | Fault | undefined {
     const entry = this.#templates.get(templateKey.planHash)?.get(
       templateKey.templateId,
     );
@@ -261,12 +316,44 @@ export class Renderer {
           entry.definition,
           entry.constants,
         );
-      } catch {
-        entry.blueprint = null;
+      } catch (error) {
+        entry.blueprint = error instanceof TemplateCompileError
+          ? error.message
+          : "Could not compile template";
       }
     }
     const blueprint = entry.blueprint;
-    if (!blueprint) return "invalid-template";
+    if (typeof blueprint === "string") {
+      report({ kind: "invalid-template", templateKey, message: blueprint });
+      return;
+    }
+    const cleanups: (() => void)[] = [];
+    try {
+      return this.#bindTemplate(
+        blueprint,
+        instance,
+        templateKey,
+        cleanups,
+        report,
+      );
+    } catch {
+      runCleanups(cleanups);
+      report({
+        kind: "invalid-template",
+        templateKey,
+        message: "Could not bind template",
+      });
+    }
+  }
+
+  /** Binds the clone and records each resource as soon as it is acquired. */
+  #bindTemplate(
+    blueprint: Blueprint,
+    instance: InstanceRef,
+    templateKey: TemplateKey,
+    cleanups: (() => void)[],
+    report: Report,
+  ): Prepared {
     const fragment = this.#document.importNode?.(blueprint.tree, true) ??
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
@@ -276,12 +363,20 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
+          const { write, dispose } = makeWriter(
+            node,
+            name,
+            sink,
+            components,
+            component,
+          );
+          if (dispose) cleanups.push(dispose);
           return {
             node,
             editingValue: sink.kind === "ComponentProperty"
               ? sink.property === "value"
               : name?.toLowerCase() === "value",
-            write: makeWriter(node, name, sink, components, component),
+            write,
           };
         }),
       );
@@ -302,30 +397,32 @@ export class Renderer {
       kind: "slot",
       anchor: atPath(fragment, path),
     }));
-    const listeners = blueprint.events.map(
-      ({ path, eventType, names }, bindingIndex) => {
-        const element = atPath(fragment, path) as DomElement;
-        const listener: EventListener = (event) => {
-          this.#dispatch(instance, element, bindingIndex, event, names);
-        };
-        element.addEventListener(eventType, listener);
-        return () => element.removeEventListener(eventType, listener);
-      },
-    );
-
-    const constants = blueprint.constants.map((
-      { path, name, sink, component, value },
-    ) => ({
-      write: makeWriter(
+    for (
+      const [bindingIndex, { path, eventType, names }] of blueprint.events
+        .entries()
+    ) {
+      const element = atPath(fragment, path) as DomElement;
+      const listener: EventListener = (event) => {
+        this.#dispatch(instance, element, bindingIndex, event, names);
+      };
+      element.addEventListener(eventType, listener);
+      cleanups.push(() => element.removeEventListener(eventType, listener));
+    }
+    for (const path of blueprint.forms) {
+      const form = atPath(fragment, path) as DomElement;
+      const preventSubmit: EventListener = (event) => event.preventDefault();
+      form.addEventListener("submit", preventSubmit);
+      cleanups.push(() => form.removeEventListener("submit", preventSubmit));
+    }
+    for (const { path, name, sink, component, value } of blueprint.constants) {
+      const { write, dispose } = makeWriter(
         atPath(fragment, path),
         name,
         sink,
         components,
         component,
-      ),
-      value,
-    }));
-    for (const { write, value } of constants) {
+      );
+      if (dispose) cleanups.push(dispose);
       if (!write(value)) report({ kind: "sink-violation", templateKey });
     }
     if (blueprint.rejectedConstants) {
@@ -345,16 +442,36 @@ export class Renderer {
       regions,
       slots,
       lists,
-      listeners,
+      cleanups,
       children: new Set<Mounted>(),
     };
     return { mounted, fragment };
   }
 
   #attach(
-    { mounted, fragment }: { mounted: Mounted; fragment: DomNode },
+    { mounted, fragment }: Prepared,
     { owner, slot, list }: Destination,
-  ): void {
+    report: Report,
+  ): boolean {
+    if (!list) {
+      const anchor = slot?.anchor ?? null;
+      const parent = anchor ? anchor.parentNode! : this.#root;
+      const nodes = Array.from(fragment.childNodes);
+      try {
+        parent.insertBefore(fragment, anchor);
+      } catch {
+        runCleanups(mounted.cleanups);
+        for (const node of nodes) node.parentNode?.removeChild(node);
+        report({
+          kind: "invalid-template",
+          templateKey: mounted.templateKey,
+          message: "Could not insert template",
+        });
+        return false;
+      }
+    }
+
+    if (slot?.child) this.#unmount(slot.child);
     mounted.owner = owner;
     mounted.slot = slot;
     mounted.list = list;
@@ -363,14 +480,10 @@ export class Renderer {
     if (typeof mounted.instance === "number") {
       this.#instances.set(mounted.instance, mounted);
     }
-    if (!list) {
-      const anchor = slot?.anchor ?? null;
-      const parent = anchor ? anchor.parentNode! : this.#root;
-      parent.insertBefore(fragment, anchor);
-    }
+    return true;
   }
 
-  /** Unlinks a whole instance and cancels each listener that it owns. */
+  /** Unlinks an instance and releases its listeners, bindings, and children. */
   #unmount(mounted: Mounted): void {
     if (typeof mounted.instance === "number") {
       this.#instances.delete(mounted.instance);
@@ -381,7 +494,10 @@ export class Renderer {
       if (mounted.slot.kind === "region") mounted.slot.selection = undefined;
     }
     if (mounted.item) mounted.list!.items.delete(mounted.item.key);
-    for (const stop of mounted.listeners) stop();
+    runCleanups(mounted.cleanups);
+    for (const writers of mounted.holes.values()) {
+      for (const writer of writers) this.#deferredWrites.delete(writer);
+    }
     for (const child of mounted.children) this.#unmount(child);
     for (const node of range(mounted)) {
       if (this.#composing && node.contains(this.#composing)) {
@@ -395,24 +511,45 @@ export class Renderer {
     mounted: Mounted,
     hole: HoleId,
     value: unknown,
+    changeIndex: number,
     report: Report,
   ): Fault | undefined {
     const writers = mounted.holes.get(hole);
     if (!writers) return "unknown-target";
+    const issue = {
+      kind: "sink-violation",
+      templateKey: mounted.templateKey,
+      hole,
+    } as const;
+    const deferredIssue = { ...issue, changeIndex };
     let accepted = true;
-    for (const { node, editingValue, write } of writers) {
+    for (const writer of writers) {
+      const { node, editingValue, write } = writer;
       if (editingValue && this.#composing && node.contains(this.#composing)) {
+        this.#deferredWrites.set(writer, { value, issue: deferredIssue });
         continue;
       }
       if (!write(value)) accepted = false;
     }
-    if (!accepted) {
-      report({
-        kind: "sink-violation",
-        templateKey: mounted.templateKey,
-        hole,
-      });
+    if (!accepted) report(issue);
+  }
+
+  /** Applies the latest suspended value for each editing destination. */
+  #finishComposition(): void {
+    this.#composing = null;
+    const writes = [...this.#deferredWrites];
+    this.#deferredWrites.clear();
+    const rejected = new Set<SinkIssue>();
+    const wasApplying = this.#applying;
+    this.#applying = true;
+    try {
+      for (const [writer, { value, issue }] of writes) {
+        if (!writer.write(value)) rejected.add(issue);
+      }
+    } finally {
+      this.#applying = wasApplying;
     }
+    for (const issue of rejected) this.#options.onDeferredIssue?.(issue);
   }
 
   #setRegion(
@@ -429,14 +566,22 @@ export class Renderer {
     const templateId = arm === undefined
       ? region.fallback
       : region.arms.get(arm);
-    const prepared = templateId === undefined ? undefined : this.#prepare(
-      { instance: mounted.instance, region: change.region },
-      { planHash: mounted.templateKey.planHash, templateId },
-      report,
-    );
-    if (typeof prepared === "string") return prepared;
-    if (region.child) this.#unmount(region.child);
-    if (prepared) this.#attach(prepared, { owner: mounted, slot: region });
+    if (templateId === undefined) {
+      if (region.child) this.#unmount(region.child);
+    } else {
+      const prepared = this.#prepare(
+        { instance: mounted.instance, region: change.region },
+        { planHash: mounted.templateKey.planHash, templateId },
+        report,
+      );
+      if (typeof prepared === "string") return prepared;
+      if (
+        !prepared ||
+        !this.#attach(prepared, { owner: mounted, slot: region }, report)
+      ) {
+        return;
+      }
+    }
     region.selection = { arm };
   }
 
@@ -486,38 +631,48 @@ export class Renderer {
     this.#move(item, before, list.anchor);
   }
 
-  /** Moves a range while retaining focus and IME state on the edited element. */
+  /** Moves a range while retaining focus, IME state, and live selection. */
   #move(item: Mounted, before: DomNode, anchor: DomNode): void {
     const after = item.last.nextSibling!;
     if (before === item.first || before === after) return;
     const parent = before.parentNode!;
-    const nodes = range(item);
-    if (parent.moveBefore) {
-      for (const node of nodes) parent.moveBefore(node, before);
-      return;
+    const root = this.#root.getRootNode?.();
+    let nodes = range(item);
+    if (!parent.moveBefore) {
+      // Rotate the siblings around an edited item to keep it connected.
+      const active = root?.activeElement ?? this.#document.activeElement;
+      if (
+        nodes.some((node) =>
+          node.contains(active) || node.contains(this.#composing)
+        )
+      ) {
+        const following: DomNode[] = [];
+        let cursor = after;
+        while (cursor !== before && cursor !== anchor) {
+          following.push(cursor);
+          cursor = cursor.nextSibling!;
+        }
+        if (cursor === before) {
+          nodes = following;
+          before = item.first;
+        } else {
+          nodes = siblings(before, item.first);
+          before = after;
+        }
+      }
     }
 
-    // With ordinary DOM insertion, rotate the neighboring range around an
-    // edited item so the edited subtree stays connected.
-    const active = this.#root.getRootNode?.().activeElement ??
-      this.#document.activeElement;
-    if (
-      nodes.some((node) =>
-        node.contains(active) || node.contains(this.#composing)
-      )
-    ) {
-      let cursor = after;
-      while (cursor !== before && cursor !== anchor) {
-        cursor = cursor.nextSibling!;
+    const selection = root?.getSelection?.() ?? this.#document.getSelection?.();
+    const restore = selection ? preserveSelection(selection, nodes) : undefined;
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const node = nodes[index];
+      if (node.nextSibling !== before) {
+        if (parent.moveBefore) parent.moveBefore(node, before);
+        else parent.insertBefore(node, before);
       }
-      if (cursor === before) {
-        moveUntil(parent, after, before, item.first);
-      } else {
-        moveUntil(parent, before, item.first, after);
-      }
-      return;
+      before = node;
     }
-    for (const node of nodes) parent.insertBefore(node, before);
+    restore?.();
   }
 
   #dispatch(
@@ -527,24 +682,28 @@ export class Renderer {
     event: Event,
     names: readonly string[],
   ): void {
-    if (this.#applying || !this.#root.contains(element)) return;
+    if (this.#disposed || this.#applying || !this.#root.contains(element)) {
+      return;
+    }
     if (event.type === "submit") event.preventDefault();
     if (
       Reflect.get(event, "isComposing") === true ||
-      (this.#composing && element.contains(this.#composing) &&
-        (event.type === "submit" || event.type === "input" ||
-          event.type === "change" || names.includes("value")))
-    ) return;
+      (this.#composing && (EDITING_EVENTS.has(event.type) ||
+        (names.includes("value") && element.contains(this.#composing))))
+    ) {
+      if (event.type === "cf-submit") event.preventDefault();
+      return;
+    }
 
     const handles = Object.fromEntries(names.map((name) => {
-      const value = this.#options.components?.readHandle?.(
+      const result = this.#options.components?.readHandle?.(
         element,
         event,
         name,
       );
       return [
         name,
-        value === undefined ? handleValue(element, event, name) : value,
+        result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
     this.#options.onEvent?.({
@@ -558,24 +717,81 @@ export class Renderer {
 
 /** Captures the inclusive DOM range of an instance, including nested mounts. */
 function range(mounted: Mounted): DomNode[] {
-  const nodes = [mounted.first];
-  while (nodes[nodes.length - 1] !== mounted.last) {
-    nodes.push(nodes[nodes.length - 1].nextSibling!);
+  return siblings(mounted.first, mounted.last.nextSibling);
+}
+
+/** Collects siblings up to the exclusive boundary. */
+function siblings(start: DomNode, end: DomNode | null): DomNode[] {
+  const nodes: DomNode[] = [];
+  for (let node = start; node !== end; node = node.nextSibling!) {
+    nodes.push(node);
   }
   return nodes;
 }
 
-function moveUntil(
-  parent: DomNode,
-  start: DomNode,
-  end: DomNode,
-  before: DomNode,
-): void {
-  let node = start;
-  while (node !== end) {
-    const next = node.nextSibling!;
-    parent.insertBefore(node, before);
-    node = next;
+/** Saves boundary points that the DOM can relocate when a node moves. */
+function preserveSelection(
+  selection: DomSelection,
+  nodes: readonly DomNode[],
+): () => void {
+  const restorers: (() => void)[] = [];
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    const { startContainer, startOffset, endContainer, endOffset } = range;
+    const restoreStart = nodes.some((node) => node.contains(startContainer));
+    const restoreEnd = nodes.some((node) => node.contains(endContainer));
+    if (!restoreStart && !restoreEnd) continue;
+    const backwards = selection.anchorNode === endContainer &&
+      selection.anchorOffset === endOffset &&
+      (startContainer !== endContainer || startOffset !== endOffset);
+    restorers.push(() => {
+      // A component's move callback can replace the current selection.
+      if (
+        index >= selection.rangeCount || selection.getRangeAt(index) !== range
+      ) {
+        return;
+      }
+      const start = restoreStart ? startContainer : range.startContainer;
+      const from = restoreStart ? startOffset : range.startOffset;
+      const end = restoreEnd ? endContainer : range.endContainer;
+      const to = restoreEnd ? endOffset : range.endOffset;
+      try {
+        if (
+          start !== range.startContainer || from !== range.startOffset ||
+          end !== range.endContainer || to !== range.endOffset
+        ) {
+          range.setStart(start, from);
+          range.setEnd(end, to);
+        }
+        // Relocation can collapse a backwards selection and lose its direction.
+        if (
+          selection.rangeCount === 1 &&
+          (backwards || start !== range.startContainer ||
+            from !== range.startOffset) &&
+          (selection.anchorNode !== (backwards ? end : start) ||
+            selection.anchorOffset !== (backwards ? to : from))
+        ) {
+          if (backwards) selection.setBaseAndExtent?.(end, to, start, from);
+          else selection.setBaseAndExtent?.(start, from, end, to);
+        }
+      } catch {
+        // A component's lifecycle callback can also replace the selected text.
+      }
+    });
+  }
+  return () => {
+    for (const restore of restorers) restore();
+  };
+}
+
+/** Runs each teardown even if another host callback throws. */
+function runCleanups(cleanups: readonly (() => void)[]): void {
+  for (const cleanup of cleanups) {
+    try {
+      cleanup();
+    } catch (error) {
+      globalThis.reportError(error);
+    }
   }
 }
 
