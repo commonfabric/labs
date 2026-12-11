@@ -149,7 +149,8 @@ State is declared by TypeScript types, and by nothing else.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
-  pattern reference (LANG-86), a literal union, a record of
+  pattern reference (LANG-86), a text field and an anchor (LANG-94), a
+  literal union, a record of
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
@@ -417,6 +418,21 @@ ends.
   carries the label of the row's membership in that list. One verb for a
   whole list that takes the item as an argument is therefore as narrow as
   a handler made per item.
+- **LANG-94.** `Text` is the type of a field that several people edit at
+  once (DATA-81). It has every read method of `string`. A handler writes
+  it with `applyChanges`, which takes changes as `{ from, to, insert }`
+  against the text the handler read, or by assignment, which replaces all
+  of it. `Anchor` and `TextRange` are the types of a position and of a
+  span in a text field. A handler makes them with `text.anchor(offset,
+  version)` and `text.range(from, to, version)`, from the selection an
+  editor reports, and reads `range.from` and `range.to` as numbers. The
+  spellings are placeholders.
+- **LANG-95.** An editor is bound to a text field as any input is bound to
+  a field, `<cf-code-editor $value={note.body} />`, and that binding is
+  what makes it a shared editor (CLIENT-81). Its `highlights` attribute
+  takes rows that hold a range, as `comments.map((c) => ({ range:
+  c.range, active: c === selected }))`, and its children that name a range
+  are placed beside the text.
 - **LANG-57.** View state, such as a draft or an expanded flag, is a field
   with a scope type, usually `PerSession`. There is no second kind of state
   for views.

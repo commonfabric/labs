@@ -155,6 +155,13 @@ defined once, here or in the module that owns it, and the module is named.
   syncing, refused, error, or obsolete. A computation that reads it does
   not run, and a guard is the one way to read the reason
   ([07](07-queries-views-and-rules.md)).
+- **Text field.** A field several people edit at once. It reads as a
+  string and is written by edits that the core integrates in order
+  ([05](05-data-model.md)).
+- **Anchor.** A position in a text field that the core moves with every
+  edit. A range is two anchors.
+- **Presence.** Carets, selections, and who is present: shared between
+  sessions and never stored ([09](09-client-and-rendering.md)).
 - **Interface relation.** One row per member of a collection of instances,
   holding the interface fields its reader lists, orders, filters, or
   searches by, so that a listing reads no member's plan

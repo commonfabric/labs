@@ -167,6 +167,24 @@ Conditions:
 - Verifying a plan the process has not seen is measured and printed apart,
   and is not part of a figure.
 
+## Shared-text targets
+
+Taken on the "A shared note" workload: a text of 100,000 characters with
+200 comments, and five people typing five edits a second each.
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| A person's own keystroke shown in their editor | In the same frame, with no round trip | The same |
+| An edit, durable on the server, with the anchors after it moved | 1.5 ms | 4.0 ms |
+| One person's edit shown in another person's editor | 100 ms | 250 ms |
+| A comment added on a selection, shown to both with its highlight | 100 ms | 250 ms |
+| Cold open of the note to an editor that accepts typing | 250 ms | 500 ms |
+| A caret shown in another person's editor | 100 ms | 250 ms |
+
+- The rows written and the bytes written per edit are counted and printed,
+  at 1,000, 100,000, and 1,000,000 characters and at 0, 200, and 5,000
+  comments (STORE-80, DATA-86).
+
 ## What the end-to-end budgets leave
 
 At 50 ms per round trip, most of each budget is network time, so the number of
@@ -250,6 +268,7 @@ name.
 | Two servers | Two server processes with an injected round trip: a mirror, a pushed delta, a read across 20 remote spaces, a fenced commit, and a revocation racing each | The server targets across servers |
 | A mixed list | A chat of 1,000 messages that are instances of 10 plans exporting one interface, with one more plan installed while the chat is open. The plans supply the interface's title differently: one stores it, one computes it, one binds it to another instance's output, and one row has it overridden. Members carry different confidentiality and integrity labels and a nested field with a label of its own. Each member's view has a verb and a writable field. | The mixed-kind targets for a list, with the counts of T-DATA-12, T-DATA-9, and T-LABEL-13 |
 | A mixed board | The Topics board at 1,000 and 10,000 topics, where every topic is an instance of a plan that exports the board's minimum (a title, a status, an order, and a text to show) and may be of a different plan: 1, 10, and 100 plans, and one plan per topic. The board lists, orders, filters, and searches by the minimum, a topic is opened, edited, and created, and one create is of a plan the space does not hold. | The mixed-kind targets for a board, and the board's own targets at each number of plans |
+| A shared note | One Markdown text of 100,000 characters in space scope, edited by five people at once through the code editor, with 200 comments that each hold a range and a thread of replies, a list of the comments beside the text, and a verb that appends a line while people type | The shared-text targets |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
 
 ## How a figure is taken

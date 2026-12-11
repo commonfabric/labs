@@ -39,13 +39,14 @@ the same number of rows to open as a room with 120.
 3. M5.6 runs with them. Its ruling is in.
 4. M5.9 needs M5.4 and M5.5. M5.11 needs M5.2 to M5.4 and M5.6. M5.12
    needs M5.6, M5.11, and [M4.12](m4-views-and-demand.md).
-5. M5.7, M5.8, and M5.10 take the figures.
+5. M5.13 needs M5.2 and runs beside the others.
+6. M5.7, M5.8, and M5.10 take the figures.
 
 ## Work packages
 
 ### M5.1 Tests for composition
 
-- [ ] **Goal.** T-DATA-4 to T-DATA-22 exist. Those a package below names
+- [ ] **Goal.** T-DATA-4 to T-DATA-23 exist. Those a package below names
       fail against M4's engine. The others (T-DATA-4, T-DATA-5, T-DATA-13,
       T-DATA-16, and T-DATA-19 to T-DATA-21) are written here too, and each
       either fails or is recorded as already passing.
@@ -247,6 +248,23 @@ the same number of rows to open as a room with 120.
 - **Files owned.** `runtime/core/exec/src/label_test/`.
 - **Tests.** T-LABEL-29 and T-LABEL-30.
 
+### M5.13 Shared text and anchors
+
+- [ ] **Goal.** A text field with a version, edits that the core maps
+      through the edits committed since their version, anchors and ranges
+      that move in the edit's transaction, and anchors made from a
+      selection at an old version.
+- **Needs.** M5.2, and M2 for the tables.
+- **Read first.** Data model: "Shared text". Store and commit: STORE-79,
+  STORE-80. Labels and policy: LABEL-95, built as proposed and marked.
+- **Files owned.** `runtime/core/exec/src/text/`, and the `text_ops` and
+  `anchors` tables in `runtime/core/store/`.
+- **Rules.** The mapping is written from the specification and compared
+  with CodeMirror's change sets on generated edits. It is the same code in
+  both builds, because the client maps with it too.
+- **Tests.** T-DATA-23 and T-STORE-25. The server row of the shared-text
+  targets, with rows and bytes written per edit at each size.
+
 ### M5.7 The room's plan and figures
 
 - [ ] **Goal.** A FabriChat room as a plan written by hand, with message
@@ -296,5 +314,7 @@ the same number of rows to open as a room with 120.
 - The server rows of the mixed-kind targets hold at each number of plans,
   and a listing of 10,000 members of 10,000 plans loads no member plan.
 - M5.6 is merged.
+- M5.13 is merged with T-DATA-23 and T-STORE-25 passing, and an edit of
+  the shared note is durable within its target.
 - M5.11 is merged with T-DATA-22 passing, and M5.12 with T-LABEL-29 and
   T-LABEL-30 passing.

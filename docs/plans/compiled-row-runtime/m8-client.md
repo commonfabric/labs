@@ -15,7 +15,7 @@ pending-event work can start after Gate A.
 
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
-M8.7 last.
+M8.9 needs M8.3 and M8.4. M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -133,6 +133,24 @@ M8.7 last.
   either tree, and every component's existing tests pass under today's
   renderer through the interface.
 
+### M8.9 The shared editor and presence
+
+- [ ] **Goal.** `cf-code-editor` bound to a text field: local edits as
+      pending events, remote edits delivered as edits and mapped over the
+      pending ones, highlights and margin rows from ranges, selections
+      that carry a version, and presence rooms relayed by the server host.
+- **Needs.** M8.3, M8.4, and [M5.13](m5-rows-and-composition.md).
+- **Read first.** Client and rendering: "A shared editor".
+- **Files owned.** `runtime/row-client/src/bindings/editor/`, and the
+  presence relay in `runtime/core/server/src/presence/`. Changes to
+  `runtime/ui/src/v2/components/cf-code-editor/` are limited to what the
+  binding needs.
+- **Rules.** The editor's existing features (prose Markdown, mentions,
+  backlinks, mathematics) keep their tests. The shared note is written by
+  hand as a plan with its comments.
+- **Tests.** T-CLIENT-21, and the end-to-end rows of the shared-text
+  targets.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
@@ -143,6 +161,8 @@ M8.7 last.
 
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
+- M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
+  hold with five people typing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run
