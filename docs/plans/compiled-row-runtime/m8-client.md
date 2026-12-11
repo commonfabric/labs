@@ -15,7 +15,7 @@ pending-event work can start after Gate A.
 
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
-M8.9 needs M8.3 and M8.4. M8.7 last.
+M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -162,8 +162,10 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
 - [ ] **Goal.** Every scenario and every condition of
       [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
       passing in browsers, on plans compiled from source.
-- **Needs.** M8.9, [M7.9](m7-compiler.md), and
-  [M5.14](m5-rows-and-composition.md).
+- **Needs.** M8.2 to M8.6 and M8.9, [M7.9](m7-compiler.md), and
+  [M5.14](m5-rows-and-composition.md). The suite uses templates, pending
+  events, the first screen, and the trusted surface of R4's confirmation,
+  as well as the shared editor.
 - **Files owned.** The browser suite under
   `runtime/row-client/test/chat-extensions/`.
 - **Rules.** A browser per person, through the proxy, with Bea's

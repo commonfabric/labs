@@ -23,8 +23,8 @@ compiler exists.
 
 ## Work packages
 
-L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
-L.4. L.6 starts with L.2 and generates its search vectors when L.2's reference
+L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1,
+L.4, and L.10. L.6 starts with L.2 and generates its search vectors when L.2's reference
 implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1 and, for each
 workload, the hand-written plan of the milestone that builds it:
 [M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the board,
@@ -145,13 +145,17 @@ and L.9 needs L.8.
 
 ### L.5 The language's definition
 
-- [ ] **Goal.** The Pattern language module is revised from L.1's needs and
-      L.4's counts, and its open questions are answered by the owner.
+- [ ] **Goal.** The Pattern language module is revised from L.1's and
+      L.10's needs and L.4's counts, and its open questions are answered
+      by the owner.
+- **Needs.** L.1, L.4, and L.10.
 - **Files owned.**
   `docs/specs/compiled-row-runtime/02-pattern-language.md`.
-- **Done when.** The module's "Open questions" holds nothing that L.1 or
-  L.4 could have answered, the four patterns are updated to the revised
-  language, and the checker accepts them.
+- **Done when.** The module's "Open questions" holds nothing that L.1,
+  L.4, or L.10 could have answered, every finding in a `NEEDS.md` is
+  answered in the module or decided by the owner, and the four patterns
+  and the chat extensions are updated to the revised language and
+  accepted by the checker.
 
 ### L.6 Vectors for the standard library
 
@@ -264,8 +268,9 @@ and L.9 needs L.8.
 
 - The static flow check passes T-PLAN-19's three acceptance cases,
   T-PLAN-20, and T-PLAN-22, and its records over the tree exist.
-- The four workload patterns are written in the language with nothing
-  encoded around it.
+- The four workload patterns and the chat extensions of L.10 are written
+  in the language with nothing encoded around it, and L.5 has answered
+  every finding of their `NEEDS.md` files.
 - The census finds no existing pattern that needs something the language, a
   guest frame, or a connector cannot express, or each such case has a
   decision by the owner.
