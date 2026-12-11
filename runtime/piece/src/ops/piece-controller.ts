@@ -38,6 +38,7 @@ import {
   isCell,
   isCellResultForDereferencing,
   isLink,
+  isPieceSourceMoved,
   isStoredArgumentOwnData,
   isStream,
   type JSONSchema,
@@ -59,8 +60,6 @@ import {
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
   PIECE_RELEASE_OVERTAKEN,
-  PIECE_SOURCE_MOVED,
-  PIECE_SOURCE_REVISION_EXISTS,
   type PieceReconciliation,
   type PieceSourceRevision,
   type PieceSourceSnapshot,
@@ -495,10 +494,10 @@ export const CALLER_SOURCE_REVISION_ID_FORM =
  * A pinned change is guarded twice: once against the snapshot this call
  * reads, and again inside the transaction that commits it. Only the first
  * throws {@link PieceSourceChangedError} on its own; the second is the
- * runtime's generic error, which a caller would otherwise read as an
- * operational failure of unknown state rather than as a row to refuse. The
- * message is matched against the runner's own exported constant, so the two
- * cannot drift into disagreeing about what this is.
+ * runtime's {@link PieceSourceMovedError}, which a caller would otherwise
+ * read as an operational failure of unknown state rather than as a row to
+ * refuse. It is told by what threw it (`isPieceSourceMoved`), never by its
+ * text, which a compiler diagnostic over the candidate could quote.
  *
  * @internal Exported for a focused contract test; not part of the Piece API.
  */
@@ -507,8 +506,7 @@ export function pinnedSourceMoved(
   pinned: { identity: string; symbol: string } | undefined,
 ): unknown {
   if (pinned === undefined) return error;
-  const message = describeFailure(error);
-  if (!message.includes(PIECE_SOURCE_MOVED)) return error;
+  if (!isPieceSourceMoved(error)) return error;
   // The transaction compares the whole source state it read, so the piece
   // may still be on the pinned pattern: say what is known, which is that
   // another write landed.
@@ -4652,7 +4650,7 @@ export class PieceController<T = unknown> {
           ) as Cell<T>;
         } catch (error) {
           if (error instanceof Error) {
-            if (error.message.includes(PIECE_SOURCE_MOVED)) continue;
+            if (isPieceSourceMoved(error)) continue;
             // Link-schema checking happens before the runner transaction so it
             // can inspect the caller's exact envelopes. If that check raced a
             // source update, retry against the durable winner instead of
@@ -6098,27 +6096,23 @@ export class PieceController<T = unknown> {
           refresh: { status: "failed", warning },
         };
       }
-      if (chosenRevisionId !== undefined) {
-        const failure = describeFailure(error);
-        // A source write landed between this update's read and its commit,
-        // so this one wrote nothing. If that write left the caller's id in
-        // the log, the id is what the caller hears, as it would at the read:
-        // the log only grows, so a held id read now was held when this
-        // update was refused. The runner's own duplicate check, the first
-        // arm, stays as a backstop: its transaction compares the source
-        // state it read before that check, and an append-only log cannot
-        // gain an id without that state changing, so no path reaches it.
-        if (
-          failure.includes(PIECE_SOURCE_REVISION_EXISTS) ||
-          (failure.includes(PIECE_SOURCE_MOVED) &&
-            getPieceSourceRevisions(this.#cell).some((revision) =>
-              revision.revisionId === chosenRevisionId
-            ))
-        ) {
-          throw new PieceSourceRevisionExistsError(
-            revisionExistsMessage(chosenRevisionId),
-          );
-        }
+      // This update's setup did not commit (`commit` is unset). When the
+      // source log holds the caller's id, the id is what the caller hears, as
+      // it would at the read: another write landed it while this update was
+      // in flight, or an earlier attempt did. What decides is the log alone,
+      // never the failure's text, which a compiler diagnostic or a schema
+      // message over the candidate could quote; the log only grows, so an id
+      // it holds now was held when this update failed.
+      if (
+        chosenRevisionId !== undefined &&
+        !(error instanceof PieceSourceRevisionExistsError) &&
+        getPieceSourceRevisions(this.#cell).some((revision) =>
+          revision.revisionId === chosenRevisionId
+        )
+      ) {
+        throw new PieceSourceRevisionExistsError(
+          revisionExistsMessage(chosenRevisionId),
+        );
       }
       throw pinnedSourceMoved(error, proved);
     }

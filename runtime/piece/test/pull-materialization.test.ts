@@ -22,6 +22,7 @@ import {
   Pattern,
   PatternSetupPostCommitError,
   PIECE_SOURCE_MOVED,
+  PieceSourceMovedError,
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
@@ -8401,7 +8402,7 @@ describe("piece pull materialization", () => {
       if (pattern === firstPattern) {
         firstRunEntered.resolve();
         await releaseFirstRun.promise;
-        throw new Error(PIECE_SOURCE_MOVED);
+        throw new PieceSourceMovedError();
       }
       return await originalRunPatternUpdate(
         pattern,

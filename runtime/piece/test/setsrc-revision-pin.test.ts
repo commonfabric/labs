@@ -13,6 +13,7 @@ import {
   getPatternIdentityRef,
   getPieceSourceRevisions,
   getPieceSourceSnapshot,
+  PIECE_SOURCE_MOVED,
   Runtime,
   type RuntimeProgram,
 } from "@commonfabric/runner";
@@ -294,6 +295,62 @@ describe("setsrc revision pin", () => {
       .toHaveLength(1);
     expect(log.find((revision) => revision.revisionId === "write-1")?.pattern)
       .toEqual(landed.ref);
+  });
+
+  it("fails with the update's own error, not `PieceSourceRevisionExistsError`, when that error quotes the held-id text and the log does not hold the id", async () => {
+    const piece = await pieces.create(named("P"), { input: {} });
+    const before = await state(piece);
+    // A candidate the compiler refuses, whose diagnostic quotes the text the
+    // runner's duplicate check throws.
+    const quoting: RuntimeProgram = {
+      main: "/main.tsx",
+      files: [{
+        name: "/main.tsx",
+        contents: [
+          "import { pattern } from 'commonfabric';",
+          "const note: number = 'piece source revision ID already exists';",
+          "export default pattern<{ n?: number }>(({ n }) => ({ n, note }));",
+          "",
+        ].join("\n"),
+      }],
+    };
+
+    const failure = await piece.setPattern(quoting, {
+      revisionId: "cfs-never-written",
+    }).then(() => undefined, (error) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(PieceSourceChangedError);
+    const after = await state(piece);
+    expect(after.revisionId).toBe(before.revisionId);
+    expect(
+      getPieceSourceRevisions(piece.getCell()).map((r) => r.revisionId),
+    ).not.toContain("cfs-never-written");
+  });
+
+  it("fails a pinned update with its own error, not `PieceSourceChangedError`, when that error quotes the moved-source text", async () => {
+    const piece = await pieces.create(named("P"), { input: {} });
+    const read = await state(piece);
+    const quoting: RuntimeProgram = {
+      main: "/main.tsx",
+      files: [{
+        name: "/main.tsx",
+        contents: [
+          "import { pattern } from 'commonfabric';",
+          `const note: number = '${PIECE_SOURCE_MOVED}';`,
+          "export default pattern<{ n?: number }>(({ n }) => ({ n, note }));",
+          "",
+        ].join("\n"),
+      }],
+    };
+
+    const failure = await piece.setPattern(quoting, {
+      expectedPattern: read.pattern,
+      expectedRevision: read.revisionId,
+    }).then(() => undefined, (error) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure).not.toBeInstanceOf(PieceSourceChangedError);
   });
 
   it("refuses an id not in the caller's form before reading the piece", async () => {
