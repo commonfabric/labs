@@ -64,11 +64,12 @@ def check(binary, browser):
                     raise AssertionError("Invalid installation succeeded")
                 except ValueError:
                     pass
+            retained = ROOT / "row-patterns/playable/history/fabrichat-v7.json"
+            wrapper = json.loads(retained.read_text())["display"]["template"][0]
+            assert wrapper["presentation"] == "fabrichat"
             copied = json.loads(artifact)
-            copied["display"]["template"] = call(
-                port, "/api/descriptor?workload=fabrichat"
-            )[0]["template"]
-            assert copied["display"]["template"][0]["presentation"] == "fabrichat"
+            # Keep the checklist bindings valid so only the retained wrapper changes.
+            copied["display"]["template"] = [{**wrapper, "children": copied["display"]["template"]}]
             try:
                 loader.install(operator, "default", "untrusted-adapter", json.dumps(copied))
                 raise AssertionError("A generic installed pattern acquired a built-in presentation")
