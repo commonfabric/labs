@@ -149,7 +149,7 @@ fn decimal(coefficient: i128, scale: u32) -> Result<Value, RunFault> {
     })
 }
 
-fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), RunFault> {
+pub(super) fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), RunFault> {
     let (left, l) = coefficient(left)?;
     let (right, r) = coefficient(right)?;
     let scale = l.max(r);
@@ -160,7 +160,7 @@ fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), RunFault> {
     ))
 }
 
-fn round_ratio(n: i128, d: i128, rounding: Option<&Rounding>) -> Result<i128, RunFault> {
+pub(super) fn round_ratio(n: i128, d: i128, rounding: Option<&Rounding>) -> Result<i128, RunFault> {
     if d == 0 {
         return Err(RunFault::DivisionByZero);
     }

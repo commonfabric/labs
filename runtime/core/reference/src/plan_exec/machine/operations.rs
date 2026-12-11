@@ -231,7 +231,7 @@ impl Machine<'_, '_, '_> {
                 let Value::Union { tag, .. } = &*value.value else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                Value::Enum(*tag)
+                Value::Int(i64::from(*tag))
             }
             UnionGet { union, tag } => {
                 let value = self.arg(frame, *union)?;
@@ -278,6 +278,12 @@ impl Machine<'_, '_, '_> {
             | SetClear { .. } => return self.keyed(frame, instruction),
             RowGet { row, field } => {
                 let link = self.arg(frame, *row)?;
+                if let Value::Record(fields) = &*link.value {
+                    return match fields.get(&field.0) {
+                        Some(value) => self.select(value.clone()),
+                        None => self.result(Value::Undefined, false).map(Some),
+                    };
+                }
                 return Ok(Some(Slot::immutable(self.read_field(
                     Self::row_key(&link)?,
                     *field,
@@ -286,7 +292,7 @@ impl Machine<'_, '_, '_> {
             }
             RowExists { row } => {
                 let link = self.arg(frame, *row)?;
-                Value::Bool(self.exists(&link)?)
+                Value::Bool(matches!(&*link.value, Value::Record(_)) || self.exists(&link)?)
             }
             FieldGet { reference } => {
                 let link = self.arg(frame, *reference)?;
@@ -335,7 +341,12 @@ impl Machine<'_, '_, '_> {
                 cardinality,
             } => {
                 let arguments = self.frozen_args(frame, arguments)?;
-                return self.relational(Read::Query(*query, arguments, cardinality.clone()));
+                return Ok(Some(Slot::immutable(self.query(
+                    *query,
+                    arguments,
+                    cardinality,
+                    calls,
+                )?)));
             }
             QueryRef {
                 reference,
@@ -415,6 +426,7 @@ impl Machine<'_, '_, '_> {
                 let collection = self.arg(frame, *collection)?;
                 let occurrence = self.arg(frame, *occurrence)?;
                 let before = before.map(|value| self.arg(frame, value)).transpose()?;
+                self.branch_on()?;
                 let handle = Self::handle(&collection)?;
                 let edit = CollectionEdit::Move {
                     collection,
@@ -434,6 +446,7 @@ impl Machine<'_, '_, '_> {
             } => {
                 let collection = self.arg(frame, *collection)?;
                 let occurrence = self.arg(frame, *occurrence)?;
+                self.branch_on()?;
                 let handle = Self::handle(&collection)?;
                 let edit = CollectionEdit::Remove {
                     collection,
@@ -635,13 +648,18 @@ impl Machine<'_, '_, '_> {
             }
             Copy { value } => {
                 let datum = self.arg(frame, *value)?;
+                self.branch_on()?;
+                if let Value::Object(fields) = &*datum.value {
+                    self.charge(fields.len() as u64)?;
+                }
+                self.charge(datum.value.allocation_bytes() as u64)?;
+                self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
                 let copy = Datum::new((*datum.value).clone(), datum.label);
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
                 );
-                self.allocate_value(&copy.value)?;
                 return Ok(Some(self.new_slot(copy, mutable)));
             }
             Block { .. } | If { .. } | Switch { .. } | Loop { .. } | Call { .. } => {

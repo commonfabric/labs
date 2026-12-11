@@ -13,6 +13,7 @@ use super::{Datum, Environment, FaultObservation, PolicyError, Run, RunFault, St
 
 mod collections;
 mod operations;
+mod query;
 mod state;
 
 const MAX_CALLS: usize = 16;
@@ -75,6 +76,7 @@ struct Frame<'a> {
     path: Vec<u32>,
     slots: Vec<Slot>,
     next: usize,
+    call_operands: Option<TimedLabel>,
 }
 
 impl<'a> Frame<'a> {
@@ -97,6 +99,7 @@ impl<'a> Frame<'a> {
             path,
             slots: arguments,
             next: 0,
+            call_operands: None,
         })
     }
 
@@ -153,14 +156,11 @@ pub(super) fn execute(
         ignore_branch,
     };
     let arguments = arguments.into_iter().map(Slot::immutable).collect();
-    let result = machine
-        .evaluate(function, arguments, 0)
-        .and_then(|mut result| {
-            result = machine.freeze(result, 0)?;
-            result = machine.with_branch(result)?;
-            machine.commit()?;
-            Ok(result)
-        });
+    let result = machine.evaluate(function, arguments, 0).and_then(|result| {
+        let result = machine.freeze(result, 0)?;
+        machine.commit()?;
+        machine.with_branch(result)
+    });
     let result = match result {
         Ok(value) => Ok(value),
         Err(Failure::Policy(error)) => return Err(error),
@@ -322,17 +322,7 @@ impl<'p> Machine<'p, '_, '_> {
             self.branch_on()?;
             return Err(RunFault::ResourceLimit.into());
         }
-        let size = match value {
-            Value::Text(text) | Value::Principal(text) => text.index_key().len(),
-            Value::Bytes(bytes) | Value::Opaque(bytes) => bytes.0.len(),
-            Value::Record(fields) => fields.len().saturating_mul(64),
-            Value::Object(fields) => fields.len().saturating_mul(64),
-            Value::Array(values) | Value::Set(values) => values.len().saturating_mul(32),
-            Value::Map(entries) => entries.len().saturating_mul(64),
-            Value::Vector { components, .. } => components.len().saturating_mul(4),
-            _ => 0,
-        };
-        self.allocate(size.saturating_add(32))
+        self.allocate(value.allocation_bytes())
     }
 
     fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
@@ -517,7 +507,9 @@ impl<'p> Machine<'p, '_, '_> {
                         }
                         let args = self.branch_arguments(frame, arguments)?;
                         calls += 1;
-                        Some(self.function_frame(*function, args)?)
+                        let mut callee = self.function_frame(*function, args)?;
+                        callee.call_operands = self.operands.clone();
+                        Some(callee)
                     }
                     _ => None,
                 };
@@ -534,7 +526,7 @@ impl<'p> Machine<'p, '_, '_> {
                 continue;
             }
 
-            let (value, target, continuing) = match &frame.block.exit {
+            let (mut value, target, continuing) = match &frame.block.exit {
                 Exit::Yield { value } => (self.exit_value(frame, *value)?, frames.len() - 1, false),
                 Exit::Return { value } => {
                     let value = self.exit_value(frame, *value)?;
@@ -566,6 +558,12 @@ impl<'p> Machine<'p, '_, '_> {
             }
             if matches!(frames[target].kind, FrameKind::Function) {
                 calls -= 1;
+            }
+            if let Some(label) = &frames[target].call_operands {
+                self.operand(label)?;
+                if let Some(slot) = &mut value {
+                    slot.datum.label = self.operation_label()?;
+                }
             }
             frames.truncate(target);
             if let Some(caller) = frames.last_mut() {

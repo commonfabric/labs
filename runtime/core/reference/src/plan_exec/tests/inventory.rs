@@ -2,6 +2,39 @@
 
 use super::*;
 
+const DECIMAL: TypeId = TypeId(7);
+const ARRAY_NUMBER: TypeId = TypeId(8);
+const MAP: TypeId = TypeId(9);
+const SET: TypeId = TypeId(10);
+const OPTIONAL_INT: TypeId = TypeId(11);
+const RECORD: TypeId = TypeId(12);
+const UNION: TypeId = TypeId(13);
+const ENUM: TypeId = TypeId(14);
+const ENTRIES: TypeId = TypeId(15);
+const ARRAY_INT: TypeId = TypeId(16);
+const VECTOR: TypeId = TypeId(17);
+const WRITABLE: TypeId = TypeId(18);
+const COLLECTION: TypeId = TypeId(19);
+const OCCURRENCE: TypeId = TypeId(20);
+const OCCURRENCE_REF: TypeId = TypeId(21);
+const ARRAY_OCCURRENCE: TypeId = TypeId(22);
+const OPTIONAL_OCCURRENCE: TypeId = TypeId(23);
+const ARRAY_ROW: TypeId = TypeId(24);
+const QUERY_REF: TypeId = TypeId(25);
+const OUTPUT: TypeId = TypeId(26);
+const PATTERN: TypeId = TypeId(27);
+const INSTANCE: TypeId = TypeId(28);
+const VERB: TypeId = TypeId(29);
+const AVAILABLE: TypeId = TypeId(30);
+const REASON: TypeId = TypeId(31);
+const TIME: TypeId = TypeId(32);
+const NULL: TypeId = TypeId(33);
+const OCCURRENCES: RelationId = RelationId(1);
+const ORDER: FieldId = FieldId(1);
+const CONTRACT: InterfaceId = InterfaceId(0);
+const RECEIVE: HandlerId = HandlerId(0);
+const REFERENCED: SubPlanUseId = SubPlanUseId(1);
+
 fn variant(value: &impl std::fmt::Debug) -> String {
     format!("{value:?}")
         .split([' ', '{'])
@@ -46,61 +79,87 @@ fn coverage(block: &Block, operations: &mut BTreeSet<String>, exits: &mut BTreeS
 
 fn arithmetic(body: &mut Body, integer: ValueId, number: ValueId, decimal: ValueId) {
     use Operation::*;
-    for operation in [
-        NumberArithmetic {
-            op: Arithmetic::Power,
-            left: number,
-            right: number,
-        },
-        NumberCompare {
-            op: Comparison::Equal,
-            left: number,
-            right: number,
-        },
-        NumberNegate { value: number },
-        IntArithmetic {
-            op: Arithmetic::Add,
-            left: integer,
-            right: integer,
-        },
-        IntCompare {
-            op: Comparison::Equal,
-            left: integer,
-            right: integer,
-        },
-        IntNegate { value: integer },
-        DecimalArithmetic {
-            op: Arithmetic::Divide,
-            left: decimal,
-            right: decimal,
-            scale: 2,
-            rounding: None,
-        },
-        DecimalCompare {
-            op: Comparison::Equal,
-            left: decimal,
-            right: decimal,
-        },
-        DecimalNegate { value: decimal },
-        Convert {
-            from: NumericType::Number,
-            to: NumericType::Int,
-            value: number,
-            loss: ConversionLoss::Fault,
-        },
+    for (operation, ty) in [
+        (
+            NumberArithmetic {
+                op: Arithmetic::Power,
+                left: number,
+                right: number,
+            },
+            NUMBER,
+        ),
+        (
+            NumberCompare {
+                op: Comparison::Equal,
+                left: number,
+                right: number,
+            },
+            BOOL,
+        ),
+        (NumberNegate { value: number }, NUMBER),
+        (
+            IntArithmetic {
+                op: Arithmetic::Add,
+                left: integer,
+                right: integer,
+            },
+            INT,
+        ),
+        (
+            IntCompare {
+                op: Comparison::Equal,
+                left: integer,
+                right: integer,
+            },
+            BOOL,
+        ),
+        (IntNegate { value: integer }, INT),
+        (
+            DecimalArithmetic {
+                op: Arithmetic::Divide,
+                left: decimal,
+                right: decimal,
+                scale: 2,
+                rounding: Some(Rounding::HalfEven),
+            },
+            DECIMAL,
+        ),
+        (
+            DecimalCompare {
+                op: Comparison::Equal,
+                left: decimal,
+                right: decimal,
+            },
+            BOOL,
+        ),
+        (DecimalNegate { value: decimal }, DECIMAL),
+        (
+            Convert {
+                from: NumericType::Number,
+                to: NumericType::Int,
+                value: number,
+                loss: ConversionLoss::Fault,
+            },
+            INT,
+        ),
     ] {
-        body.add(operation, Some(OTHER));
+        body.add(operation, Some(ty));
     }
 }
 
-fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: FunctionId) {
+fn compounds(
+    body: &mut Body,
+    number: ValueId,
+    integer: ValueId,
+    compare: FunctionId,
+) -> (ValueId, ValueId) {
     use Operation::*;
     let zero = body.add(constant(3), Some(INT));
     let a = body.add(
         ArrayNew {
             elements: vec![number, number],
         },
-        Some(OTHER),
+        Some(ARRAY_NUMBER),
     );
     let m = body.add(
         MapNew {
@@ -109,13 +168,13 @@ fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: Functi
                 value: integer,
             }],
         },
-        Some(OTHER),
+        Some(MAP),
     );
-    let s = body.add(SetNew { values: vec![zero] }, Some(OTHER));
-    let o = body.add(OptionalSome { value: integer }, Some(OTHER));
+    let s = body.add(SetNew { values: vec![zero] }, Some(SET));
+    let o = body.add(OptionalSome { value: integer }, Some(OPTIONAL_INT));
     body.add(OptionalIsSome { value: o }, Some(BOOL));
     body.add(OptionalGet { value: o }, Some(INT));
-    body.add(OptionalNone, Some(OTHER));
+    body.add(OptionalNone, Some(OPTIONAL_INT));
     let fields = vec![RecordEntry {
         field: FIELD.0,
         value: integer,
@@ -124,7 +183,7 @@ fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: Functi
         RecordNew {
             fields: fields.clone(),
         },
-        Some(OTHER),
+        Some(RECORD),
     );
     body.add(
         RecordGet {
@@ -133,15 +192,16 @@ fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: Functi
         },
         Some(INT),
     );
-    body.add(RecordWith { record: r, fields }, Some(OTHER));
+    body.add(RecordWith { record: r, fields }, Some(RECORD));
     let u = body.add(
         UnionNew {
             tag: 0,
             value: integer,
         },
-        Some(OTHER),
+        Some(UNION),
     );
-    let tag = body.add(UnionTag { value: u }, Some(OTHER));
+    body.add(UnionTag { value: u }, Some(INT));
+    let tag = body.add(constant(6), Some(ENUM));
     body.add(
         EnumEq {
             left: tag,
@@ -150,90 +210,118 @@ fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: Functi
         Some(BOOL),
     );
     body.add(UnionGet { union: u, tag: 0 }, Some(INT));
-    body.add(
-        Switch {
-            value: tag,
-            arms: BTreeMap::from([(0, *Body::new(&[]).arm(&[], yield_unit()))]),
-            default: None,
-        },
-        None,
-    );
-    for operation in [
-        ArrayLen { array: a },
-        ArrayGet {
-            array: a,
-            index: zero,
-            out_of_range: OutOfRange::Fault,
-        },
-        ArrayPush {
-            array: a,
-            value: number,
-        },
-        ArraySet {
-            array: a,
-            index: zero,
-            value: number,
-        },
-        ArraySlice {
-            array: a,
-            start: zero,
-            end: None,
-        },
-        ArrayConcat { arrays: vec![a] },
-        ArrayPop { array: a },
-        ArrayShift { array: a },
-        ArraySplice {
-            array: a,
-            start: zero,
-            delete: zero,
-            insert: vec![number],
-        },
-        ArrayReverse { array: a },
-        ArrayFill {
-            array: a,
-            value: number,
-            start: zero,
-            end: None,
-        },
-        ArraySort {
-            array: a,
-            compare,
-            captures: Vec::new(),
-        },
-        MapGet { map: m, key: zero },
-        MapSet {
-            map: m,
-            key: integer,
-            value: integer,
-        },
-        MapHas { map: m, key: zero },
-        MapDelete {
-            map: m,
-            key: integer,
-        },
-        MapSize { map: m },
-        MapEntries { map: m },
-        MapClear { map: m },
-        SetAdd {
-            set: s,
-            value: integer,
-        },
-        SetHas {
-            set: s,
-            value: zero,
-        },
-        SetDelete {
-            set: s,
-            value: integer,
-        },
-        SetSize { set: s },
-        SetValues { set: s },
-        SetClear { set: s },
+    for (operation, ty) in [
+        (ArrayLen { array: a }, INT),
+        (
+            ArrayGet {
+                array: a,
+                index: zero,
+                out_of_range: OutOfRange::Fault,
+            },
+            NUMBER,
+        ),
+        (
+            ArrayPush {
+                array: a,
+                value: number,
+            },
+            ARRAY_NUMBER,
+        ),
+        (
+            ArraySet {
+                array: a,
+                index: zero,
+                value: number,
+            },
+            ARRAY_NUMBER,
+        ),
+        (
+            ArraySlice {
+                array: a,
+                start: zero,
+                end: None,
+            },
+            ARRAY_NUMBER,
+        ),
+        (ArrayConcat { arrays: vec![a] }, ARRAY_NUMBER),
+        (ArrayPop { array: a }, ARRAY_NUMBER),
+        (ArrayShift { array: a }, ARRAY_NUMBER),
+        (
+            ArraySplice {
+                array: a,
+                start: zero,
+                delete: zero,
+                insert: vec![number],
+            },
+            ARRAY_NUMBER,
+        ),
+        (ArrayReverse { array: a }, ARRAY_NUMBER),
+        (
+            ArrayFill {
+                array: a,
+                value: number,
+                start: zero,
+                end: None,
+            },
+            ARRAY_NUMBER,
+        ),
+        (
+            ArraySort {
+                array: a,
+                compare,
+                captures: Vec::new(),
+            },
+            ARRAY_NUMBER,
+        ),
+        (MapGet { map: m, key: zero }, OPTIONAL_INT),
+        (
+            MapSet {
+                map: m,
+                key: integer,
+                value: integer,
+            },
+            MAP,
+        ),
+        (MapHas { map: m, key: zero }, BOOL),
+        (
+            MapDelete {
+                map: m,
+                key: integer,
+            },
+            MAP,
+        ),
+        (MapSize { map: m }, INT),
+        (MapEntries { map: m }, ENTRIES),
+        (MapClear { map: m }, MAP),
+        (
+            SetAdd {
+                set: s,
+                value: integer,
+            },
+            SET,
+        ),
+        (
+            SetHas {
+                set: s,
+                value: zero,
+            },
+            BOOL,
+        ),
+        (
+            SetDelete {
+                set: s,
+                value: integer,
+            },
+            SET,
+        ),
+        (SetSize { set: s }, INT),
+        (SetValues { set: s }, ARRAY_INT),
+        (SetClear { set: s }, SET),
     ] {
-        body.add(operation, Some(OTHER));
+        body.add(operation, Some(ty));
     }
-    body.add(Copy { value: a }, Some(OTHER));
-    let vector = body.add(ToVector { numbers: a }, Some(OTHER));
+    body.add(Copy { value: a }, Some(ARRAY_NUMBER));
+    let vector = body.add(ToVector { numbers: a }, Some(VECTOR));
     body.add(
         Distance {
             left: vector,
@@ -242,115 +330,165 @@ fn compounds(body: &mut Body, number: ValueId, integer: ValueId, compare: Functi
         },
         Some(NUMBER),
     );
+    (vector, u)
 }
 
-fn boundaries(body: &mut Body, integer: ValueId) {
+fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation; 9] {
     use Operation::*;
-    let row = v(1);
-    let reference = v(2);
-    let handle = v(3);
-    let query = QueryId(0);
-    let sub_plan = SubPlanUseId(0);
+    let event = v(0);
+    let row = v(2);
+    let reference = v(3);
+    let collection = v(4);
     let cardinality = Cardinality::Many;
-    let record = body.add(
-        RecordNew {
-            fields: vec![RecordEntry {
-                field: FIELD.0,
-                value: integer,
-            }],
-        },
-        Some(OTHER),
-    );
     let new_row = body.add(
         RowCreate {
             relation: RELATION,
             site: SiteId([3; 32]),
-            record,
+            record: event,
         },
         Some(OTHER),
     );
-    let pattern = body.add(PatternRef { sub_plan }, Some(OTHER));
+    let pattern = body.add(
+        PatternRef {
+            sub_plan: SubPlanUseId(0),
+        },
+        Some(PATTERN),
+    );
     let pattern = body.add(
         PatternBind {
             reference: pattern,
-            bindings: BTreeMap::from([(InputId(0), integer)]),
+            bindings: BTreeMap::new(),
         },
-        Some(OTHER),
+        Some(PATTERN),
+    );
+    let entry = body.add(
+        RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: 0,
+                    value: row,
+                },
+                RecordEntry {
+                    field: 1,
+                    value: integer,
+                },
+            ],
+        },
+        Some(OCCURRENCE),
     );
     let occurrence = body.add(
         CollectionAppend {
-            collection: handle,
-            value: row,
+            collection,
+            value: entry,
         },
-        Some(OTHER),
+        Some(OCCURRENCE_REF),
     );
-    for operation in [
-        RefEq {
-            left: row,
-            right: new_row,
-        },
-        RowGet {
-            row: new_row,
-            field: FIELD,
-        },
-        RowExists { row: new_row },
-        FieldGet { reference },
-        Query {
-            query,
-            arguments: Vec::new(),
-            cardinality: cardinality.clone(),
-        },
-        QueryRef {
-            reference: handle,
-            arguments: Vec::new(),
-            cardinality: cardinality.clone(),
-        },
-        TextSearch {
-            query,
-            arguments: Vec::new(),
-        },
-        Nearest {
-            query,
-            arguments: Vec::new(),
-        },
-        CollectionRead { collection: handle },
-        CollectionPointRead {
-            collection: handle,
-            reference: row,
-        },
-        OutputRead {
-            output: handle,
-            cardinality,
-        },
-        LabelMeets {
-            value: integer,
-            requirement: PolicyId(0),
-        },
-        Context {
-            value: ContextValue::Time,
-        },
-        CollectionInsert {
-            collection: handle,
-            value: row,
-            before: occurrence,
-        },
-        InstanceCreate {
-            sub_plan,
-            bindings: BTreeMap::new(),
-        },
-        InstanceCreateRef {
-            sub_plan,
-            reference: pattern,
-            bindings: BTreeMap::new(),
-        },
+    for (operation, ty) in [
+        (
+            RefEq {
+                left: row,
+                right: new_row,
+            },
+            BOOL,
+        ),
+        (
+            RowGet {
+                row: new_row,
+                field: FIELD,
+            },
+            OPTIONAL_INT,
+        ),
+        (RowExists { row: new_row }, BOOL),
+        (FieldGet { reference }, OPTIONAL_INT),
+        (
+            Query {
+                query: QueryId(0),
+                arguments: vec![],
+                cardinality: cardinality.clone(),
+            },
+            ARRAY_ROW,
+        ),
+        (
+            QueryRef {
+                reference: v(5),
+                arguments: vec![],
+                cardinality: cardinality.clone(),
+            },
+            ARRAY_ROW,
+        ),
+        (
+            TextSearch {
+                query: QueryId(1),
+                arguments: vec![],
+            },
+            ARRAY_ROW,
+        ),
+        (
+            Nearest {
+                query: QueryId(2),
+                arguments: vec![vector],
+            },
+            ARRAY_ROW,
+        ),
+        (CollectionRead { collection }, ARRAY_OCCURRENCE),
+        (
+            CollectionPointRead {
+                collection,
+                reference: occurrence,
+            },
+            OPTIONAL_OCCURRENCE,
+        ),
+        (
+            OutputRead {
+                output: v(6),
+                cardinality,
+            },
+            ARRAY_ROW,
+        ),
+        (
+            LabelMeets {
+                value: integer,
+                requirement: PolicyId(0),
+            },
+            BOOL,
+        ),
+        (
+            Context {
+                value: ContextValue::Time,
+            },
+            TIME,
+        ),
+        (
+            CollectionInsert {
+                collection,
+                value: entry,
+                before: occurrence,
+            },
+            OCCURRENCE_REF,
+        ),
+        (
+            InstanceCreate {
+                sub_plan: SubPlanUseId(0),
+                bindings: BTreeMap::new(),
+            },
+            INSTANCE,
+        ),
+        (
+            InstanceCreateRef {
+                sub_plan: REFERENCED,
+                reference: pattern,
+                bindings: BTreeMap::new(),
+            },
+            INSTANCE,
+        ),
     ] {
-        body.add(operation, Some(OTHER));
+        body.add(operation, Some(ty));
     }
     let reason = body.add(
         ReasonOf {
-            input: ParameterId(0),
+            input: ParameterId(9),
         },
-        Some(OTHER),
+        Some(REASON),
     );
     body.add(
         ReasonIs {
@@ -359,7 +497,7 @@ fn boundaries(body: &mut Body, integer: ValueId) {
         },
         Some(BOOL),
     );
-    for operation in [
+    [
         RowSet {
             row: new_row,
             field: FIELD,
@@ -371,39 +509,307 @@ fn boundaries(body: &mut Body, integer: ValueId) {
         },
         RowRemove { row: new_row },
         CollectionMove {
-            collection: handle,
+            collection,
             occurrence,
             before: None,
         },
         CollectionRemove {
-            collection: handle,
+            collection,
             occurrence,
         },
         Send {
-            handler: HandlerId(0),
-            event: integer,
+            handler: RECEIVE,
+            event,
         },
         SendMember {
-            member: handle,
-            interface: InterfaceId(0),
+            member: v(7),
+            interface: CONTRACT,
             verb: VerbId(0),
-            event: integer,
+            event,
         },
         SendVerb {
-            reference: handle,
-            event: integer,
+            reference: v(8),
+            event,
         },
         Enqueue {
             effect: EffectId(0),
             request: integer,
         },
-    ] {
-        body.add(operation, None);
+    ]
+}
+
+fn field(ty: TypeId) -> FieldType {
+    FieldType {
+        ty,
+        optional: false,
+        requires_integrity: None,
     }
 }
 
-fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>) {
+fn reference(kind: RefKind) -> TypeDef {
+    TypeDef::Reference { kind }
+}
+
+fn inventory_types(plan: &mut ExecutablePlan) {
+    let occurrence = BTreeMap::from([(FieldId(0), field(OTHER)), (ORDER, field(INT))]);
+    let pair = TypeDef::Record {
+        fields: BTreeMap::from([(0, field(INT)), (1, field(INT))]),
+    };
+    let pair_id = TypeId(34);
+    let query_signature = TypeId(35);
+    let verb_signature = TypeId(36);
+    for (id, ty) in [
+        (DECIMAL, TypeDef::Decimal { scale: 2 }),
+        (ARRAY_NUMBER, TypeDef::Array { element: NUMBER }),
+        (
+            MAP,
+            TypeDef::Map {
+                key: INT,
+                value: INT,
+            },
+        ),
+        (SET, TypeDef::Set { element: INT }),
+        (OPTIONAL_INT, TypeDef::Optional { value: INT }),
+        (
+            RECORD,
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(INT))]),
+            },
+        ),
+        (
+            UNION,
+            TypeDef::Union {
+                cases: BTreeMap::from([(0, INT)]),
+            },
+        ),
+        (
+            ENUM,
+            TypeDef::Enum {
+                cases: BTreeMap::from([(0, text("zero"))]),
+            },
+        ),
+        (ENTRIES, TypeDef::Array { element: pair_id }),
+        (ARRAY_INT, TypeDef::Array { element: INT }),
+        (
+            VECTOR,
+            TypeDef::Vector {
+                source: VectorSource::Numbers,
+            },
+        ),
+        (
+            WRITABLE,
+            reference(RefKind::Writable {
+                row_type: ROW,
+                field: FIELD,
+            }),
+        ),
+        (
+            COLLECTION,
+            reference(RefKind::Collection {
+                row_type: OCCURRENCE,
+            }),
+        ),
+        (
+            OCCURRENCE,
+            TypeDef::Row {
+                fields: occurrence.clone(),
+            },
+        ),
+        (
+            OCCURRENCE_REF,
+            reference(RefKind::RowRef {
+                row_type: OCCURRENCE,
+            }),
+        ),
+        (
+            ARRAY_OCCURRENCE,
+            TypeDef::Array {
+                element: OCCURRENCE,
+            },
+        ),
+        (OPTIONAL_OCCURRENCE, TypeDef::Optional { value: OCCURRENCE }),
+        (ARRAY_ROW, TypeDef::Array { element: ROW }),
+        (
+            QUERY_REF,
+            reference(RefKind::Query {
+                signature: query_signature,
+            }),
+        ),
+        (OUTPUT, reference(RefKind::Output { row_type: ROW })),
+        (
+            PATTERN,
+            reference(RefKind::PatternRef {
+                interface: CONTRACT,
+            }),
+        ),
+        (
+            INSTANCE,
+            reference(RefKind::Instance {
+                interface: CONTRACT,
+            }),
+        ),
+        (
+            VERB,
+            reference(RefKind::Verb {
+                signature: verb_signature,
+            }),
+        ),
+        (AVAILABLE, TypeDef::Available { value: INT }),
+        (REASON, TypeDef::UnavailableReason),
+        (TIME, TypeDef::Time),
+        (
+            NULL,
+            TypeDef::FunctionLocal {
+                ty: FunctionType::Null,
+            },
+        ),
+        (pair_id, pair),
+        (
+            query_signature,
+            TypeDef::Signature {
+                parameters: vec![],
+                result: ROW,
+            },
+        ),
+        (
+            verb_signature,
+            TypeDef::Signature {
+                parameters: vec![ROW],
+                result: UNIT,
+            },
+        ),
+    ] {
+        assert_eq!(add_type(plan, ty), id);
+    }
+    let mut definition = plan.relations[&RELATION].clone();
+    definition.row_type = OCCURRENCE;
+    definition.source = RelationSource::Occurrences {
+        member: FieldId(0),
+        order: ORDER,
+    };
+    definition.fields = occurrence
+        .into_iter()
+        .map(|(id, ty)| (id, field_def(ty)))
+        .collect();
+    plan.relations.insert(OCCURRENCES, definition);
+}
+
+fn field_def(ty: FieldType) -> FieldDef {
+    FieldDef {
+        ty,
+        nested_path: None,
+        storage: StorageClass::Packed,
+        default: None,
+        floor: None,
+        write_ceiling: None,
+    }
+}
+
+fn inventory_queries(plan: &mut ExecutablePlan, fixture: &mut Fixture) {
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    for (field_id, ty) in [(FieldId(1), TEXT), (FieldId(2), VECTOR)] {
+        let mut ty = field(ty);
+        ty.optional = true;
+        fields.insert(field_id, ty.clone());
+        relation.fields.insert(field_id, field_def(ty));
+        fixture
+            .world
+            .field_labels
+            .insert((RELATION, field_id), fixture.public.clone());
+    }
+    relation.indexes = BTreeMap::from([
+        (
+            SearchIndexId(0),
+            IndexDef::Text {
+                site: SiteId([5; 32]),
+                fields: vec![TextSearchField {
+                    column: FieldId(1),
+                    weight: Number::new(1.0),
+                }],
+                filter: None,
+            },
+        ),
+        (
+            SearchIndexId(1),
+            IndexDef::Vector {
+                site: SiteId([6; 32]),
+                key: FieldId(2),
+                metric: Metric::Euclidean,
+                filter: None,
+            },
+        ),
+    ]);
+    let scan = QueryNode {
+        row_type: ROW,
+        operator: Operator::Scan { relation: RELATION },
+    };
+    let from = QueryEdge {
+        node: NodeId(0),
+        row_type: ROW,
+    };
+    let query = |extra, parameters| {
+        let mut nodes = vec![scan.clone()];
+        if let Some(operator) = extra {
+            nodes.push(QueryNode {
+                row_type: ROW,
+                operator,
+            });
+        }
+        QueryDef {
+            parameters,
+            output: QueryEdge {
+                node: NodeId(nodes.len() as u32 - 1),
+                row_type: ROW,
+            },
+            nodes,
+            viewer_dependent: false,
+            inputs: BTreeSet::from([ViewInput::Relation { relation: RELATION }]),
+            identity: ElementIdentity::Untraced,
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        }
+    };
+    plan.queries = BTreeMap::from([
+        (QueryId(0), query(None, vec![])),
+        (
+            QueryId(1),
+            query(
+                Some(Operator::TextSearch {
+                    from: from.clone(),
+                    index: SearchIndexId(0),
+                    text: QueryArgument::Constant { id: ConstantId(2) },
+                    mode: TextMatch::All,
+                    prefix: false,
+                }),
+                vec![],
+            ),
+        ),
+        (
+            QueryId(2),
+            query(
+                Some(Operator::Nearest {
+                    from,
+                    index: SearchIndexId(1),
+                    target: QueryArgument::Parameter { id: ParameterId(0) },
+                }),
+                vec![Parameter {
+                    id: ParameterId(0),
+                    ty: VECTOR,
+                    source: ParameterSource::Caller,
+                }],
+            ),
+        ),
+    ]);
+}
+
+fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, ExecutablePlan) {
     let mut plan = plan();
+    inventory_types(&mut plan);
+    inventory_queries(&mut plan, fixture);
     plan.constants.extend([
         Constant::Value {
             ty: INT,
@@ -416,38 +822,132 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>) {
             },
         },
         Constant::Value {
-            ty: OTHER,
+            ty: DECIMAL,
             value: Literal::Decimal {
                 coefficient: 200,
                 scale: 2,
             },
         },
         Constant::Value {
-            ty: TEXT,
-            value: Literal::String {
-                value: text("[1,2]"),
-            },
-        },
-        Constant::Regex {
-            source: text("^\\["),
-            global: false,
-            ignore_case: false,
-            multiline: false,
-            dot_all: false,
-            unicode: true,
+            ty: ENUM,
+            value: Literal::Enum { tag: 0 },
         },
     ]);
-    plan.sub_plans.insert(
-        SubPlanUseId(0),
-        SubPlanUse {
-            site: SiteId([4; 32]),
-            target: SubPlanTarget::Plan {
-                hash: PlanHash([0; 32]),
+    plan.policies.insert(
+        PolicyId(0),
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::new(),
             },
-            bindings: BTreeMap::new(),
-            mode: SubPlanMode::Once,
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
         },
     );
+    let contract = MinimumInterface {
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        queries: BTreeMap::new(),
+        allow_skip: false,
+        verbs: BTreeMap::from([(
+            VerbId(0),
+            ContractVerb {
+                name: ExportName {
+                    current: text("receive"),
+                    former: BTreeSet::new(),
+                },
+                argument_row_type: ROW,
+                result: UNIT,
+                caller_requirements: None,
+            },
+        )]),
+    };
+    let receive = typed_function(
+        &mut plan,
+        Body::new(&[ROW]).finish(Exit::Return { value: None }),
+        UNIT,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    assert_eq!(typed_handler(&mut plan, receive, UNIT), RECEIVE);
+    let mut request_body = Body::new(&[]);
+    let request_value = request_body.add(constant(0), Some(INT));
+    let request = typed_function(
+        &mut plan,
+        request_body.finish(ret(request_value.0)),
+        INT,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    plan.effects.insert(
+        EffectId(0),
+        EffectDef {
+            sink: text("example"),
+            request,
+            response: ROW,
+            repeatable: false,
+            receiver: RECEIVE,
+            request_label: LabelExpr::Dynamic,
+        },
+    );
+    let mut imported = plan.clone();
+    imported
+        .interface
+        .provides
+        .insert(CONTRACT, contract.clone());
+    imported.handlers.get_mut(&RECEIVE).unwrap().exported_verb = Some(VerbId(0));
+    imported.interface.verbs.insert(
+        VerbId(0),
+        ExportVerb {
+            name: ExportName {
+                current: text("receive"),
+                former: BTreeSet::new(),
+            },
+            handler: RECEIVE,
+            argument_row_type: ROW,
+            result: UNIT,
+            effects: EffectSummary::default(),
+            caller_requirements: None,
+            work: WorkCounts {
+                rows_returned: false,
+                changes_since_read: false,
+                relations_scanned: BTreeSet::new(),
+                reference_hops: 0,
+                other_spaces: 0,
+                first_result_round_trips: 0,
+            },
+        },
+    );
+    plan.interface.requires.insert(CONTRACT, contract);
+    plan.sub_plans = BTreeMap::from([
+        (
+            SubPlanUseId(0),
+            SubPlanUse {
+                site: SiteId([4; 32]),
+                target: SubPlanTarget::Plan {
+                    hash: executable_hash(&imported).unwrap(),
+                },
+                bindings: BTreeMap::new(),
+                mode: SubPlanMode::Once,
+            },
+        ),
+        (
+            REFERENCED,
+            SubPlanUse {
+                site: SiteId([7; 32]),
+                target: SubPlanTarget::Reference {
+                    interface: CONTRACT,
+                },
+                bindings: BTreeMap::new(),
+                mode: SubPlanMode::Once,
+            },
+        ),
+    ]);
     let mut compare = Body::new(&[NUMBER, NUMBER]);
     let order = compare.add(
         Operation::NumberArithmetic {
@@ -457,83 +957,171 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>) {
         },
         Some(NUMBER),
     );
-    plan.functions.push(function(
+    let compare = typed_function(
+        &mut plan,
         compare.finish(ret(order.0)),
+        NUMBER,
         &[],
         FunctionKind::Pure,
-    ));
-    let mut body = Body::new(&[BOOL, OTHER, OTHER, OTHER]);
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let mut fault = Body::new(&[]);
+    let reason = fault.add(constant(2), Some(TEXT));
+    typed_function(
+        &mut plan,
+        fault.finish(Exit::Fault { reason }),
+        UNIT,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+
+    let mut body = Body::new(&[
+        ROW, BOOL, OTHER, WRITABLE, COLLECTION, QUERY_REF, OUTPUT, INSTANCE, VERB, AVAILABLE,
+    ]);
     let integer = body.add(constant(0), Some(INT));
     let number = body.add(constant(4), Some(NUMBER));
-    let decimal = body.add(constant(5), Some(OTHER));
-    let source = body.add(constant(6), Some(TEXT));
+    let decimal = body.add(constant(5), Some(DECIMAL));
     arithmetic(&mut body, integer, number, decimal);
-    compounds(&mut body, number, integer, FunctionId(0));
-    boundaries(&mut body, integer);
-    for (op, arguments, regex) in [
-        (0, vec![source, number], None),
-        (1, vec![number], None),
-        (2, vec![source], Some(ConstantId(7))),
-        (3, vec![source], None),
-        (4, vec![source], None),
-    ] {
-        body.add(
-            Operation::Library {
-                op: LibraryOpId(op),
-                arguments,
-                regex,
-            },
-            Some(OTHER),
-        );
-    }
-    let null = body.add(Operation::Null, Some(OTHER));
-    body.add(
+    let (vector, union) = compounds(&mut body, number, integer, compare);
+    let writes = boundaries(&mut body, integer, vector);
+    let null = body.add(Operation::Null, Some(NULL));
+    let mut nested = Body::new(&[NULL]);
+    nested.add(
         Operation::LocalSet {
             local: LocalId(0),
-            value: null,
+            value: v(0),
         },
         None,
     );
-    body.add(Operation::LocalGet { local: LocalId(0) }, Some(OTHER));
-    let negated = body.add(Operation::Not { value: v(0) }, Some(BOOL));
+    body.add(
+        Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![null],
+                body: nested.finish_typed(Exit::Yield { value: Some(v(0)) }, Some(NULL)),
+            }),
+        },
+        Some(NULL),
+    );
+    body.add(Operation::LocalGet { local: LocalId(0) }, Some(NULL));
+    let negated = body.add(Operation::Not { value: v(1) }, Some(BOOL));
     let both = body.add(
         Operation::BoolEq {
             left: negated,
-            right: v(0),
+            right: v(1),
         },
         Some(BOOL),
+    );
+    body.add(
+        Operation::Call {
+            function: compare,
+            arguments: vec![number, number],
+        },
+        Some(NUMBER),
+    );
+    for write in writes {
+        body.add(write, None);
+    }
+    body.add(
+        Operation::Switch {
+            value: union,
+            arms: BTreeMap::from([(0, *Body::new(&[]).arm(&[], yield_unit()))]),
+            default: None,
+        },
+        None,
     );
     let leave = Branch {
         depth: 0,
         kind: BranchKind::Leave,
         arguments: Vec::new(),
     };
+    let continue_ = Branch {
+        depth: 0,
+        kind: BranchKind::Continue,
+        arguments: vec![v(0)],
+    };
     body.add(
-        Operation::Block {
-            arm: Body::new(&[BOOL]).arm(
-                &[both],
-                Exit::BranchIf {
-                    condition: v(0),
-                    yes: leave.clone(),
-                    no: leave,
-                },
-            ),
+        Operation::Loop {
+            initial: vec![v(1)],
+            body: Box::new(Body::new(&[BOOL]).finish(Exit::BranchIf {
+                condition: v(0),
+                yes: leave.clone(),
+                no: continue_,
+            })),
         },
         None,
     );
     body.add(
-        Operation::Call {
-            function: FunctionId(0),
-            arguments: vec![number, number],
+        Operation::Block {
+            arm: Body::new(&[BOOL]).arm(&[both], Exit::Branch { target: leave }),
         },
-        Some(NUMBER),
+        None,
     );
-    let main = handler(&mut plan, body.finish(ret(integer.0)), &[OTHER]);
+    body.add(
+        Operation::If {
+            condition: both,
+            yes: Body::new(&[]).arm(&[], yield_unit()),
+            no: Body::new(&[]).arm(&[], yield_unit()),
+        },
+        None,
+    );
+
+    let value = FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    };
+    let effects = EffectSummary {
+        reads: ReadSummary {
+            relations: BTreeSet::from([RELATION, OCCURRENCES]),
+            fields: BTreeSet::from([value.clone()]),
+            through_parameters: BTreeMap::from([(ParameterId(3), BTreeSet::from([FIELD]))]),
+            queries: BTreeSet::from([QueryId(0), QueryId(1), QueryId(2)]),
+            inputs: BTreeSet::from([InputId(3), InputId(4), InputId(5)]),
+        },
+        writes: BTreeSet::from([
+            value,
+            FieldUse {
+                relation: OCCURRENCES,
+                field: ORDER,
+            },
+        ]),
+        writes_through_parameters: BTreeMap::from([(ParameterId(3), BTreeSet::from([FIELD]))]),
+        creates: BTreeSet::from([RELATION, OCCURRENCES]),
+        creates_instances: BTreeSet::from([SubPlanUseId(0), REFERENCED]),
+        removes: BTreeSet::from([RELATION, OCCURRENCES]),
+        sends: BTreeSet::from([
+            EventTarget::Handler { handler: RECEIVE },
+            EventTarget::Member {
+                interface: CONTRACT,
+                verb: VerbId(0),
+            },
+            EventTarget::VerbParameter {
+                parameter: ParameterId(8),
+            },
+        ]),
+        effects: BTreeSet::from([EffectId(0)]),
+        context: BTreeSet::from([ContextValue::Time]),
+    };
+    let main = typed_function(
+        &mut plan,
+        body.finish(ret(integer.0)),
+        INT,
+        &[NULL],
+        FunctionKind::Handler,
+        effects,
+        BTreeSet::from([compare]),
+    );
+    let main = typed_handler(&mut plan, main, INT);
 
     let handle = fixture.row.id;
     for destination in [
         Destination::Collection(handle),
+        Destination::Field(RELATION, FieldId(1)),
+        Destination::Field(RELATION, FieldId(2)),
         Destination::Instance(SubPlanUseId(0)),
+        Destination::Instance(REFERENCED),
         Destination::Member(InterfaceId(0), VerbId(0)),
         Destination::Verb(handle),
     ] {
@@ -566,10 +1154,12 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>) {
         .context
         .insert(ContextValue::Time, fixture.public(Value::Time(0)));
     fixture.world.reasons.insert(
-        ParameterId(0),
+        ParameterId(9),
         fixture.public(Value::Reason(UnavailableReason::Pending)),
     );
+    let handle_value = || fixture.public(Value::Reference(Reference::Handle(handle)));
     let args = vec![
+        fixture.public(Value::Record(BTreeMap::new())),
         fixture.public(Value::Bool(true)),
         fixture.link(),
         fixture.public(Value::Reference(Reference::Field {
@@ -577,28 +1167,66 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>) {
             field: FIELD,
             writable: true,
         })),
-        fixture.public(Value::Reference(Reference::Handle(handle))),
+        handle_value(),
+        handle_value(),
+        handle_value(),
+        handle_value(),
+        handle_value(),
+        fixture.public(Value::Undefined),
     ];
-    (plan, main, args)
+    (plan, main, args, imported)
 }
 
 #[test]
 fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     let mut fixture = Fixture::new();
-    let (plan, handler, args) = install(&mut fixture);
+    let (plan, handler, args, imported) = install(&mut fixture);
     let mut operations = BTreeSet::new();
     let mut exits = BTreeSet::new();
     for function in &plan.functions {
         coverage(&function.body, &mut operations, &mut exits);
     }
-    for scenario in [Scenario::Early, Scenario::Assertion, Scenario::Fuel] {
-        for function in generated(scenario, 17).0.functions {
-            coverage(&function.body, &mut operations, &mut exits);
-        }
-    }
-    assert_eq!(operations, inventory("Operation"));
+    assert!(encode_executable(&plan).is_ok());
+    assert!(encode_executable(&imported).is_ok());
+    let mut profile_operations = inventory("Operation");
+    assert!(profile_operations.remove("Library"));
+    assert_eq!(operations, profile_operations);
     assert_eq!(exits, inventory("Exit"));
     let run = fixture.run(&plan, handler, args, 100_000);
     assert_eq!(*run.result.unwrap().value, Value::Int(17));
     assert_eq!(run.changes.len(), 14);
+}
+
+#[test]
+fn t_verify_3_generator_exercises_the_profile_library_instruction() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[ROW, NUMBER]);
+    let source = body.add(constant(2), Some(TEXT));
+    let operation = Operation::Library {
+        op: LibraryOpId(0),
+        arguments: vec![source, v(1)],
+        regex: None,
+    };
+    assert!(inventory("Operation").contains(&variant(&operation)));
+    let result = body.add(operation, Some(TEXT));
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(result.0)),
+        TEXT,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let handler = typed_handler(&mut plan, function, TEXT);
+    let args = vec![
+        fixture.public(Value::Record(BTreeMap::new())),
+        fixture.public(Value::Number(Number::new(2.0))),
+    ];
+    let run = fixture.run(&plan, handler, args, 128);
+    assert_eq!(
+        *run.result.unwrap().value,
+        Value::Text(text("assertionassertion"))
+    );
 }

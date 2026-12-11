@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_ir::plan::*;
+use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
@@ -20,12 +20,31 @@ pub struct Row {
 pub struct World {
     pub rows: BTreeMap<RowKey, Row>,
     pub tombstones: BTreeMap<RowKey, TimedLabel>,
+    /// Declared existence labels of the relations.
     pub existence: BTreeMap<RelationId, TimedLabel>,
+    /// Authenticated bounds on row and tombstone existence, including rows that
+    /// could be present in a different snapshot. A mixed-label relation must
+    /// supply a bound here or through its membership write ceiling.
+    pub existence_ceilings: BTreeMap<RelationId, TimedLabel>,
+    /// Stored occurrence order where it differs from row-identifier order.
+    pub row_order: BTreeMap<RowKey, (u64, TimedLabel)>,
+    /// Order positions named by authenticated query cursors.
+    pub cursors: BTreeMap<Bytes, QueryCursor>,
+    /// Authenticated non-caller parameters for queries in this snapshot.
+    pub query_parameters: BTreeMap<(QueryId, ParameterId), Datum>,
     pub field_labels: BTreeMap<(RelationId, FieldId), TimedLabel>,
     pub context: BTreeMap<ContextValue, Datum>,
     pub reasons: BTreeMap<ParameterId, Datum>,
     pub destinations: BTreeMap<Destination, WritePolicy>,
     pub integrity: BTreeMap<PolicyId, Clearance>,
+}
+
+/// The full order key of a cursor, including the row's previous input position.
+#[derive(Clone)]
+pub struct QueryCursor {
+    pub fields: BTreeMap<FieldId, Datum>,
+    pub input_order: usize,
+    pub id: Id,
 }
 
 /// The policy checked at a commit boundary for one destination.
@@ -62,6 +81,48 @@ pub enum Change {
     CreateInstance { target: Datum, instance: Datum },
 }
 
+impl Change {
+    /// Returns the boundary values whose publication depends on admission.
+    pub(super) fn payloads(&mut self) -> Vec<&mut Datum> {
+        match self {
+            Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => vec![value],
+            Self::SendMember(target, _, _, value)
+            | Self::SendVerb(target, value)
+            | Self::CreateInstance {
+                target,
+                instance: value,
+            } => vec![target, value],
+            Self::Collection(edit) => match edit {
+                CollectionEdit::Append {
+                    collection,
+                    value,
+                    occurrence,
+                } => vec![collection, value, occurrence],
+                CollectionEdit::Insert {
+                    collection,
+                    value,
+                    before,
+                    occurrence,
+                } => vec![collection, value, before, occurrence],
+                CollectionEdit::Move {
+                    collection,
+                    occurrence,
+                    before,
+                } => {
+                    let mut values = vec![collection, occurrence];
+                    values.extend(before.as_mut());
+                    values
+                }
+                CollectionEdit::Remove {
+                    collection,
+                    occurrence,
+                } => vec![collection, occurrence],
+            },
+            Self::Create(..) | Self::Remove(..) => Vec::new(),
+        }
+    }
+}
+
 /// A collection edit supplied to subsequent reads as part of the overlay.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CollectionEdit {
@@ -87,10 +148,9 @@ pub enum CollectionEdit {
     },
 }
 
-/// A relational operation delegated to the independently supplied snapshot reader.
+/// A read of a host-owned binding, index, output, or collection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Read {
-    Query(QueryId, Vec<Datum>, Cardinality),
     QueryRef(Datum, Vec<Datum>, Cardinality),
     TextSearch(QueryId, Vec<Datum>),
     Nearest(QueryId, Vec<Datum>),
@@ -99,7 +159,7 @@ pub enum Read {
     Output(Datum, Cardinality),
 }
 
-/// Relational results include shape labels and the labels of all contributors.
+/// Host-owned reads include shape labels and the labels of all contributors.
 ///
 /// A refusal carries a labeled observation, including when no matching row
 /// exists. Work is charged against the current run's budget before it occurs.
@@ -153,6 +213,7 @@ impl super::Run {
                 }
                 Change::Remove(key) => {
                     world.rows.remove(key);
+                    world.row_order.remove(key);
                     world.tombstones.insert(key.clone(), entry.label.clone());
                 }
                 _ => {}

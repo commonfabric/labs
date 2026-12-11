@@ -4,6 +4,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, mint},
     plan::*,
 };
+use commonfabric_core_kernel::TimedLabel;
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
 use crate::plan_exec::{Change, Destination, Read, Reference, Row, RowKey};
@@ -30,17 +31,14 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    fn row(&self, key: &RowKey) -> Option<&Row> {
+    pub(super) fn row(&self, key: &RowKey) -> Option<&Row> {
         match self.rows.get(key) {
             Some(row) => row.as_ref(),
             None => self.environment.world.rows.get(key),
         }
     }
 
-    pub(super) fn use_read_label(
-        &mut self,
-        label: &commonfabric_core_kernel::TimedLabel,
-    ) -> Step<()> {
+    pub(super) fn use_read_label(&mut self, label: &TimedLabel) -> Step<()> {
         self.operand(label)?;
         self.branch_on()?;
         if !self
@@ -52,15 +50,31 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<Option<Row>> {
-        let relation = self
-            .environment
-            .world
+    /// Resolves the existence label shared by present and absent observations.
+    pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
+        let world = self.environment.world;
+        let declared = world
             .existence
-            .get(&key.relation)
+            .get(&relation)
             .ok_or(RunFault::PolicyUnavailable)?;
+        // RULING-NEEDED: LABEL-80
+        let ceiling = world.existence_ceilings.get(&relation).or_else(|| {
+            world
+                .destinations
+                .get(&Destination::Membership(relation))
+                .map(|policy| &policy.ceiling)
+        });
+        Ok(match ceiling {
+            Some(ceiling) => self.labels.join_ids(declared, ceiling)?,
+            None => declared.clone(),
+        })
+    }
+
+    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<Option<Row>> {
+        let relation = self.relation_existence(key.relation)?;
+        let label = self.labels.join_ids(&relation, &link.label)?;
+        self.use_read_label(&label)?;
         let row = self.row(key).cloned();
-        let mut label = self.labels.join_ids(relation, &link.label)?;
         let last_existence = row
             .as_ref()
             .map(|row| &row.existence)
@@ -75,9 +89,9 @@ impl Machine<'_, '_, '_> {
             })
             .or_else(|| self.environment.world.tombstones.get(key));
         if let Some(actual) = last_existence {
-            label = self.labels.join_ids(&label, actual)?;
+            let label = self.labels.join_ids(&label, actual)?;
+            self.use_read_label(&label)?;
         }
-        self.use_read_label(&label)?;
         Ok(row)
     }
 
@@ -169,60 +183,85 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn admit(&mut self, destination: &Destination, entry: &Staged) -> Step<()> {
+    fn admit(
+        &mut self,
+        destination: &Destination,
+        label: &TimedLabel,
+        site: &InstructionSite,
+    ) -> Step<()> {
         let policy = self
             .environment
             .world
             .destinations
             .get(destination)
             .ok_or(RunFault::PolicyUnavailable)?;
-        let allowed = self.labels.can_write_ids(&entry.label, &policy.ceiling)?
+        let existence_ceiling = match destination {
+            Destination::Membership(relation) => {
+                self.environment.world.existence_ceilings.get(relation)
+            }
+            _ => None,
+        };
+        let allowed = (match existence_ceiling {
+            Some(ceiling) => self.labels.can_write_ids(label, ceiling)?,
+            None => true,
+        }) && self.labels.can_write_ids(label, &policy.ceiling)?
             && match &policy.integrity {
-                Some(floor) => self.labels.can_access_id(floor, &entry.label)?,
+                Some(floor) => self.labels.can_access_id(floor, label)?,
                 None => true,
             };
         if !allowed {
-            return Err(RunFault::WriteRefused(entry.site.clone()).into());
+            return Err(RunFault::WriteRefused(site.clone()).into());
         }
         Ok(())
     }
 
-    /// Checks admitted changes with the final branch label before publishing
-    /// the batch. A later control-dependent fault can discard earlier writes.
+    /// Checks the whole batch under the dependencies of atomic admission.
     pub(super) fn commit(&mut self) -> Step<()> {
         self.operands = None;
-        for mut entry in std::mem::take(&mut self.changes) {
+        let mut changes = std::mem::take(&mut self.changes);
+        // Every staged source can decide whether any part of the batch publishes.
+        for entry in &changes {
             self.operand(&entry.label)?;
-            let branch = self.branch.clone();
+            if let Change::Create(_, row) = &entry.change {
+                for value in row.fields.values() {
+                    self.operand(&value.label)?;
+                }
+            }
+        }
+        self.branch_on()?;
+        let branch = self.branch.clone();
+        for entry in &mut changes {
             entry.label = self.joined(branch.as_ref(), &entry.label)?;
             self.charge(1)?;
-            self.admit(&entry.destination, &entry)?;
-            match &mut entry.change {
-                Change::Set(_, _, value)
-                | Change::Send(_, value)
-                | Change::Enqueue(_, value)
-                | Change::SendMember(_, _, _, value)
-                | Change::SendVerb(_, value) => {
-                    *value = self.with_branch(value.clone())?;
+            self.admit(&entry.destination, &entry.label, &entry.site)?;
+            if let Change::Create(key, row) = &entry.change {
+                for (field, value) in &row.fields {
+                    let label = self.joined(branch.as_ref(), &value.label)?;
+                    self.charge(1)?;
+                    self.admit(
+                        &Destination::Field(key.relation, *field),
+                        &label,
+                        &entry.site,
+                    )?;
                 }
-                Change::Create(key, row) => {
+            }
+        }
+        for entry in &mut changes {
+            match &mut entry.change {
+                Change::Create(_, row) => {
                     row.existence = self.joined(branch.as_ref(), &row.existence)?;
-                    for (field, value) in &mut row.fields {
+                    for value in row.fields.values_mut() {
                         *value = self.with_branch(value.clone())?;
-                        self.charge(1)?;
-                        let field_entry = Staged {
-                            label: value.label.clone(),
-                            change: Change::Set(key.clone(), *field, value.clone()),
-                            destination: Destination::Field(key.relation, *field),
-                            site: entry.site.clone(),
-                        };
-                        self.admit(&field_entry.destination, &field_entry)?;
                     }
                 }
-                Change::Remove(_) | Change::Collection(_) | Change::CreateInstance { .. } => {}
+                change => {
+                    for value in change.payloads() {
+                        *value = self.with_branch(value.clone())?;
+                    }
+                }
             }
-            self.changes.push(entry);
         }
+        self.changes = changes;
         Ok(())
     }
 

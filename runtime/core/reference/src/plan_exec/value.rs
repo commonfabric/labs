@@ -96,6 +96,28 @@ impl Datum {
 }
 
 impl Value {
+    /// Estimates the allocation of this value's own data and shared child slots.
+    pub(super) fn allocation_bytes(&self) -> usize {
+        let payload = match self {
+            Self::Text(text) | Self::Principal(text) => text.index_key().len(),
+            Self::Bytes(bytes) | Self::Opaque(bytes) => bytes.0.len(),
+            Self::Record(fields) => fields.len().saturating_mul(64),
+            Self::Object(fields) => fields.iter().fold(0_usize, |bytes, (name, _)| {
+                bytes
+                    .saturating_add(64)
+                    .saturating_add(name.index_key().len())
+            }),
+            Self::Array(values) | Self::Set(values) => values.len().saturating_mul(32),
+            Self::Map(entries) => entries.len().saturating_mul(64),
+            Self::Vector { components, .. } => components.len().saturating_mul(4),
+            Self::Reference(Reference::Pattern { bindings, .. }) => {
+                bindings.len().saturating_mul(64)
+            }
+            _ => 0,
+        };
+        payload.saturating_add(32)
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub(super) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
         match self {

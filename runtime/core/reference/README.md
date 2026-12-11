@@ -67,13 +67,23 @@ value, and a stored write containing it faults.
 
 Row operations use a run-local overlay. The batch records row changes,
 creations, removals, collection edits, instance requests, sent events, and
-effect requests. The dictionary checks each destination against the value and
-the final branch label before the batch can be published. A fault discards the
-whole batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent
-event. A relational `SnapshotReader` supplies query, search, output, and
-collection observations along with the label of the work it performed. It
-receives the staged batch for reads that depend on this run's changes. The host
-owns transaction delivery, including dispatch of staged sent events.
+effect requests. Every staged source contributes to the label of the atomic
+admission decision. The dictionary checks the batch under that label before
+publishing any change. Success, refusal, and published values all carry the
+dependency of admission. A fault discards the whole batch. `Run::apply_rows`
+advances an in-memory snapshot for a subsequent event. The host owns transaction
+delivery, including dispatch of staged sent events.
+
+Direct queries recompute from the snapshot and the overlay. The reference
+evaluates scans, reference lookups, point reads, filters, maps, joins, groups,
+windows, unions, and distinct keys. It preserves field labels separately from
+the labels of membership and order. A mixed-label relation supplies a stable
+existence ceiling in the world or its membership policy. Point lookups use that
+ceiling for both presence and absence. A `SnapshotReader` supplies host-owned
+reads such as bound queries, indexed searches, outputs, and collections. It
+receives the staged batch and supplies the labels of its results and work. Local
+query graphs that require host bindings, indexes, or audited skip reads fail
+closed.
 
 The fixed reference charge is one unit per instruction, exit, block entry, call,
 loop iteration, library entry, and commit check. Constants, collection walks,

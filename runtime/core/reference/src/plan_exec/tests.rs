@@ -14,6 +14,7 @@ use commonfabric_core_oplib::{Fuel, collections::Family};
 use super::*;
 
 mod inventory;
+mod queries;
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
@@ -21,6 +22,7 @@ const INT: TypeId = TypeId(2);
 const NUMBER: TypeId = TypeId(3);
 const TEXT: TypeId = TypeId(4);
 const OTHER: TypeId = TypeId(5);
+const ROW: TypeId = TypeId(6);
 const RELATION: RelationId = RelationId(0);
 const FIELD: FieldId = FieldId(0);
 
@@ -203,6 +205,92 @@ fn handler(plan: &mut ExecutablePlan, body: Block, locals: &[TypeId]) -> Handler
     id
 }
 
+fn add_type(plan: &mut ExecutablePlan, ty: TypeDef) -> TypeId {
+    if let Some(index) = plan.types.iter().position(|actual| actual == &ty) {
+        return TypeId(index as u32);
+    }
+    let id = TypeId(plan.types.len() as u32);
+    plan.types.push(ty);
+    id
+}
+
+fn typed_function(
+    plan: &mut ExecutablePlan,
+    body: Block,
+    result: TypeId,
+    locals: &[TypeId],
+    kind: FunctionKind,
+    effects: EffectSummary,
+    calls: BTreeSet<FunctionId>,
+) -> FunctionId {
+    let signature = add_type(
+        plan,
+        TypeDef::Signature {
+            parameters: body.parameters.clone(),
+            result,
+        },
+    );
+    let id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(Function {
+        signature,
+        kind,
+        locals: locals.to_vec(),
+        body,
+        effects,
+        calls,
+        result_label: LabelExpr::Dynamic,
+    });
+    id
+}
+
+fn typed_handler(plan: &mut ExecutablePlan, function: FunctionId, result: TypeId) -> HandlerId {
+    let definition = &plan.functions[function.0 as usize];
+    let mut state = BTreeMap::new();
+    for (index, &ty) in definition.body.parameters.iter().enumerate().skip(1) {
+        let id = InputId(plan.inputs.len() as u32);
+        let kind = match &plan.types[ty.0 as usize] {
+            TypeDef::Reference {
+                kind: RefKind::Query { .. },
+            } => InputKind::Query { parameters: vec![] },
+            TypeDef::Reference { kind } => {
+                let field = match kind {
+                    RefKind::RowRef { row_type: ROW } => Some(FIELD),
+                    RefKind::Writable { field, .. } => Some(*field),
+                    _ => None,
+                };
+                InputKind::Reference {
+                    reads: field.into_iter().collect(),
+                    writes: field.into_iter().collect(),
+                }
+            }
+            _ => InputKind::Value,
+        };
+        plan.inputs.insert(
+            id,
+            InputDef {
+                ty,
+                kind,
+                default: None,
+                requires_integrity: None,
+            },
+        );
+        state.insert(ParameterId(index as u32), id);
+    }
+    let id = HandlerId(plan.handlers.len() as u32);
+    plan.handlers.insert(
+        id,
+        HandlerDef {
+            function,
+            argument_row_type: definition.body.parameters[0],
+            result,
+            state,
+            exported_verb: None,
+            effects: definition.effects.clone(),
+        },
+    );
+    id
+}
+
 struct Fixture {
     identity: SpaceIdentity,
     labels: LabelDictionary,
@@ -367,8 +455,7 @@ impl SnapshotReader for TestReader {
             label: label.clone(),
         })?;
         let value = match request {
-            Read::Query(_, _, Cardinality::OptionalRow)
-            | Read::QueryRef(_, _, Cardinality::OptionalRow)
+            Read::QueryRef(_, _, Cardinality::OptionalRow)
             | Read::Output(_, Cardinality::OptionalRow)
             | Read::CollectionPoint(_, _) => Value::Undefined,
             _ => Value::Array(Vec::new()),
@@ -579,7 +666,9 @@ fn trace(
                 },
             ),
         };
-        world.existence.insert(RELATION, fixture.secret.clone());
+        world
+            .existence_ceilings
+            .insert(RELATION, fixture.secret.clone());
         if high {
             world.rows.insert(
                 missing.clone(),
@@ -674,12 +763,14 @@ fn fuel_is_exact_and_exhaustion_retains_the_branch_label() {
 }
 
 #[test]
-fn absent_is_equal_and_null_cannot_enter_a_stored_field() {
+fn writing_undefined_clears_an_optional_stored_field() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
-    let mut body = Body::new(&[OTHER]);
-    let a = body.add(Operation::OptionalNone, Some(INT));
-    body.add(
+    let optional = add_type(&mut plan, TypeDef::Optional { value: INT });
+    let mut body = Body::new(&[ROW, OTHER]);
+    let mut write = Body::new(&[OTHER]);
+    let a = write.add(Operation::OptionalNone, Some(optional));
+    write.add(
         Operation::RowSet {
             row: v(0),
             field: FIELD,
@@ -687,34 +778,59 @@ fn absent_is_equal_and_null_cannot_enter_a_stored_field() {
         },
         None,
     );
-    let b = body.add(
-        Operation::RowGet {
-            row: v(0),
-            field: FIELD,
-        },
-        Some(INT),
-    );
-    let equal = body.add(Operation::BoolEq { left: a, right: b }, Some(BOOL));
-    let clear = handler(&mut plan, body.finish(ret(equal.0)), &[]);
-    let mut body = Body::new(&[OTHER, TEXT]);
-    let null = body.add(
-        Operation::Library {
-            op: LibraryOpId(5),
-            arguments: vec![v(1)],
-            regex: None,
+    let link = body.add(
+        Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![v(1)],
+                body: write.finish_typed(Exit::Yield { value: Some(v(0)) }, Some(OTHER)),
+            }),
         },
         Some(OTHER),
     );
-    body.add(
-        Operation::RowSet {
-            row: v(0),
+    let b = body.add(
+        Operation::RowGet {
+            row: link,
             field: FIELD,
-            value: null,
         },
-        None,
+        Some(optional),
     );
-    let invalid = handler(&mut plan, body.finish(ret(null.0)), &[]);
-    let result = fixture.run(&plan, clear, vec![fixture.link()], 96);
+    let present = body.add(Operation::OptionalIsSome { value: b }, Some(BOOL));
+    let absent = body.add(Operation::Not { value: present }, Some(BOOL));
+    let field = FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    };
+    let through = BTreeMap::from([(ParameterId(1), BTreeSet::from([FIELD]))]);
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(absent.0)),
+        BOOL,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary {
+            reads: ReadSummary {
+                relations: BTreeSet::from([RELATION]),
+                fields: BTreeSet::from([field.clone()]),
+                through_parameters: through.clone(),
+                ..ReadSummary::default()
+            },
+            writes: BTreeSet::from([field]),
+            writes_through_parameters: through,
+            ..EffectSummary::default()
+        },
+        BTreeSet::new(),
+    );
+    let clear = typed_handler(&mut plan, function, BOOL);
+    assert!(encode_executable(&plan).is_ok());
+    let result = fixture.run(
+        &plan,
+        clear,
+        vec![
+            fixture.public(Value::Record(BTreeMap::new())),
+            fixture.link(),
+        ],
+        96,
+    );
     assert_eq!(*result.result.unwrap().value, Value::Bool(true));
     let [change] = &result.changes[..] else {
         panic!("expected a single field write")
@@ -723,12 +839,30 @@ fn absent_is_equal_and_null_cannot_enter_a_stored_field() {
         panic!("expected a field write")
     };
     assert_eq!(*value.value, Value::Undefined);
-    let result = fixture.run(
-        &plan,
-        invalid,
-        vec![fixture.link(), fixture.public(Value::Text(text("null")))],
-        128,
+}
+
+#[test]
+fn null_cannot_enter_a_stored_field_even_if_verification_is_bypassed() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let null_type = add_type(
+        &mut plan,
+        TypeDef::FunctionLocal {
+            ty: FunctionType::Null,
+        },
     );
+    let mut body = Body::new(&[OTHER]);
+    let null = body.add(Operation::Null, Some(null_type));
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: null,
+        },
+        None,
+    );
+    let invalid = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+    let result = fixture.run(&plan, invalid, vec![fixture.link()], 128);
     assert_eq!(
         result.result.unwrap_err().fault,
         RunFault::NullInStoredValue
@@ -1064,4 +1198,273 @@ fn pure_function_pairs_have_the_same_caller_visible_result_and_fuel() {
         fixture.view(&left).comparison_bytes(),
         fixture.view(&right).comparison_bytes()
     );
+}
+
+#[test]
+fn a_call_result_joins_even_an_ignored_argument() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut callee = Body::new(&[BOOL]);
+    let constant = callee.add(constant(0), Some(INT));
+    let callee = typed_function(
+        &mut plan,
+        callee.finish(ret(constant.0)),
+        INT,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let mut caller = Body::new(&[ROW, BOOL]);
+    let result = caller.add(
+        Operation::Call {
+            function: callee,
+            arguments: vec![v(1)],
+        },
+        Some(INT),
+    );
+    let caller = typed_function(
+        &mut plan,
+        caller.finish(ret(result.0)),
+        INT,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::from([callee]),
+    );
+    let handler = typed_handler(&mut plan, caller, INT);
+
+    let mut projected = Vec::new();
+    for secret in [false, true] {
+        let args = vec![
+            fixture.public(Value::Record(BTreeMap::new())),
+            fixture.hidden(Value::Bool(secret)),
+        ];
+        let run = fixture.run(&plan, handler, args, 96);
+        let value = run.result.as_ref().unwrap();
+        assert_eq!(*value.value, Value::Int(17));
+        assert_eq!(value.label, fixture.secret);
+        let view = fixture.view(&run);
+        assert_eq!(view.outcome, Visible::Refused);
+        projected.push(view);
+    }
+    assert_eq!(projected[0], projected[1]);
+
+    let args = vec![
+        fixture.public(Value::Record(BTreeMap::new())),
+        fixture.public(Value::Bool(false)),
+    ];
+    let run = fixture.run(&plan, handler, args, 96);
+    assert_eq!(run.result.unwrap().label, fixture.public);
+}
+
+#[test]
+fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
+    for move_occurrence in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER, OTHER, OTHER]);
+        let result = body.add(constant(0), Some(INT));
+        body.add(
+            Operation::RowSet {
+                row: v(2),
+                field: FIELD,
+                value: result,
+            },
+            None,
+        );
+        body.add(
+            Operation::Enqueue {
+                effect: EffectId(0),
+                request: result,
+            },
+            None,
+        );
+        let edit = if move_occurrence {
+            Operation::CollectionMove {
+                collection: v(0),
+                occurrence: v(1),
+                before: None,
+            }
+        } else {
+            Operation::CollectionRemove {
+                collection: v(0),
+                occurrence: v(1),
+            }
+        };
+        body.add(edit, None);
+        let entry = handler(&mut plan, body.finish(ret(result.0)), &[]);
+        let accepted = fixture.row.id;
+        let refused = mint(
+            &fixture.identity,
+            &Cause::Created {
+                ingress: 3,
+                site: SiteId([0; 32]),
+                ordinal: 0,
+            },
+        );
+        for (destination, ceiling) in [
+            (Destination::Field(RELATION, FIELD), fixture.secret.clone()),
+            (Destination::Collection(accepted), fixture.secret.clone()),
+            (Destination::Collection(refused), fixture.public.clone()),
+        ] {
+            fixture.world.destinations.insert(
+                destination,
+                WritePolicy {
+                    ceiling,
+                    integrity: None,
+                },
+            );
+        }
+        let inputs = |fixture: &Fixture, id| {
+            vec![
+                fixture.hidden(Value::Reference(Reference::Handle(id))),
+                fixture.public(Value::Reference(Reference::Handle(fixture.row.id))),
+                fixture.link(),
+            ]
+        };
+        let success = fixture.run(&plan, entry, inputs(&fixture, accepted), 128);
+        let value = success.result.as_ref().unwrap();
+        assert_eq!(*value.value, Value::Int(17));
+        assert_eq!(value.label, fixture.secret);
+        let [write, outbox, edit] = &success.changes[..] else {
+            panic!("expected the admitted batch")
+        };
+        assert!(
+            success
+                .changes
+                .iter()
+                .all(|entry| entry.label == fixture.secret)
+        );
+        let Change::Set(_, _, value) = &write.change else {
+            panic!("expected a field write")
+        };
+        assert_eq!(value.label, fixture.secret);
+        let Change::Enqueue(_, request) = &outbox.change else {
+            panic!("expected an outbox entry")
+        };
+        assert_eq!(request.label, fixture.secret);
+        assert!(matches!(edit.change, Change::Collection(_)));
+        let failure = fixture.run(&plan, entry, inputs(&fixture, refused), 128);
+        let fault = failure.result.as_ref().unwrap_err();
+        assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
+        assert_eq!(fault.label, fixture.secret);
+        assert!(failure.changes.is_empty());
+        let view = fixture.view(&success);
+        assert_eq!(view.outcome, Visible::Refused);
+        assert!(view.changes.is_empty());
+        assert_eq!(view, fixture.view(&failure));
+    }
+}
+
+#[test]
+fn hidden_copy_size_labels_later_public_memory_exhaustion() {
+    use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
+
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let bytes = add_type(&mut plan, TypeDef::Bytes);
+    let constant_id = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: bytes,
+        value: Literal::Bytes {
+            value: Bytes(vec![0; 256]),
+        },
+    });
+    let mut body = Body::new(&[ROW, bytes]);
+    body.add(Operation::Copy { value: v(1) }, Some(bytes));
+    let result = body.add(
+        Operation::Constant {
+            constant: constant_id,
+        },
+        Some(bytes),
+    );
+    let function = typed_function(
+        &mut plan,
+        body.finish(ret(result.0)),
+        bytes,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let handler = typed_handler(&mut plan, function, bytes);
+    let inputs = |fixture: &Fixture, size| {
+        vec![
+            fixture.public(Value::Record(BTreeMap::new())),
+            fixture.hidden(Value::Bytes(Bytes(vec![0; size]))),
+        ]
+    };
+    let budget = 2 * MAX_VALUE_BYTES as u64;
+    let small = fixture.run(&plan, handler, inputs(&fixture, 1), budget);
+    let value = small.result.as_ref().unwrap();
+    assert_eq!(*value.value, Value::Bytes(Bytes(vec![0; 256])));
+    assert_eq!(value.label, fixture.secret);
+    let big = fixture.run(
+        &plan,
+        handler,
+        inputs(&fixture, MAX_VALUE_BYTES - 128),
+        budget,
+    );
+    assert_eq!(
+        big.result.as_ref().unwrap_err().fault,
+        RunFault::ResourceLimit
+    );
+    assert!(
+        big.fuel_used >= (MAX_VALUE_BYTES - 128 + 256) as u64,
+        "the later constant reached its allocation check"
+    );
+    let view = fixture.view(&small);
+    assert_eq!(view.outcome, Visible::Refused);
+    assert_eq!(view, fixture.view(&big));
+
+    let short_budget = fixture.run(&plan, handler, inputs(&fixture, 1024), 64);
+    assert_eq!(
+        short_budget.result.as_ref().unwrap_err().fault,
+        RunFault::FuelExhausted
+    );
+    assert_eq!(short_budget.result.unwrap_err().label, fixture.secret);
+}
+
+#[test]
+fn existence_ceiling_protects_both_a_hidden_row_and_a_never_present_row() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let exists = body.add(Operation::RowExists { row: v(0) }, Some(BOOL));
+    let handler = handler(&mut plan, body.finish(ret(exists.0)), &[]);
+    let key = RowKey {
+        relation: RELATION,
+        id: mint(
+            &fixture.identity,
+            &Cause::Created {
+                ingress: 3,
+                site: SiteId([0; 32]),
+                ordinal: 1,
+            },
+        ),
+    };
+    let link = fixture.public(Value::Reference(Reference::Row(key.clone())));
+    assert_eq!(fixture.world.existence[&RELATION], fixture.public);
+    assert_eq!(fixture.world.rows[&fixture.row].existence, fixture.public);
+    fixture
+        .world
+        .existence_ceilings
+        .insert(RELATION, fixture.secret.clone());
+    let absent = fixture.run(&plan, handler, vec![link.clone()], 96);
+    fixture.world.rows.insert(
+        key,
+        Row {
+            existence: fixture.secret.clone(),
+            fields: BTreeMap::new(),
+        },
+    );
+    let present = fixture.run(&plan, handler, vec![link], 96);
+
+    assert_eq!(*absent.result.as_ref().unwrap().value, Value::Bool(false));
+    assert_eq!(*present.result.as_ref().unwrap().value, Value::Bool(true));
+    assert_eq!(absent.result.as_ref().unwrap().label, fixture.secret);
+    let view = fixture.view(&absent);
+    assert_eq!(view.outcome, Visible::Refused);
+    assert_eq!(view, fixture.view(&present));
 }
