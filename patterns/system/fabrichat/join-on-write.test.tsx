@@ -127,6 +127,17 @@ const tellMessage = handler<unknown, VisitState>((
   joinRoom.send({ room, messageAct: true });
 });
 
+/**
+ * Asks the manager, under the request `if-listed`, for a join marked
+ * `ifListed`.
+ */
+const askIfListed = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, ifListed: true, requestId: "if-listed" });
+});
+
 /** What `forgetRoom` is bound to. */
 interface ForgetState {
   /** The manager's catalog. */
@@ -205,6 +216,12 @@ interface ViewerOutput {
 
   /** Tells the viewer's manager of a message, marking it `messageAct` alone. */
   tellMessage: Stream<unknown>;
+
+  /** Asks the viewer's manager for a join marked `ifListed`, as a request. */
+  askIfListed: Stream<unknown>;
+
+  /** The status of the viewer's manager's outcome for that request. */
+  ifListedStatus?: string;
 
   /** How many requests the viewer's manager has recorded. */
   requestCount: number;
@@ -285,6 +302,8 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     visit: visitRoom({ joinRoom: manager.joinRoom, room: self }),
     forget: forgetRoom({ catalog, room: self, forget: manager.forget }),
     tellMessage: tellMessage({ joinRoom: manager.joinRoom, room: self }),
+    askIfListed: askIfListed({ joinRoom: manager.joinRoom, room: self }),
+    ifListedStatus: computed(() => requests.get()?.["if-listed"]?.status),
     requestCount: computed(() => Object.keys(requests.get() ?? {}).length),
     joinCount: computed(() => joins.get()),
     entryState: computed(() => entry?.state),
@@ -448,6 +467,14 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           viewer.listed === undefined &&
           forgottenRequests.get() > 0 &&
           viewer.requestCount === forgottenRequests.get()
+        ),
+      },
+      // Such a join asked for as a request is recorded refused.
+      { action: viewer.askIfListed, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.ifListedStatus === "refused" &&
+          viewer.entryState === "archived"
         ),
       },
       { label: "bob-done" },
