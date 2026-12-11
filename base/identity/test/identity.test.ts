@@ -10,7 +10,7 @@ import { wordlist } from "@scure/bip39/wordlists/english.js";
 
 import { NobleEd25519Verifier } from "../src/ed25519/noble.ts";
 import { isNativeEd25519Supported } from "../src/ed25519/utils.ts";
-import { Identity } from "../src/identity.ts";
+import { Identity, VerifierIdentity } from "../src/identity.ts";
 
 test("Identity generates mnemonics", async () => {
   const [identity, mnemonic] = await Identity.generateMnemonic();
@@ -205,4 +205,22 @@ test("toRaw throws cleanly for a non-noble implementation", async () => {
       `error should name raw key material, got: ${message}`,
     );
   }
+});
+
+test("VerifierIdentity.fromDid refuses a small-order key, whose verifier would accept a signature anyone can make", async () => {
+  // The identity point: R = identity, S = 0 satisfies the verification
+  // equation for every payload under it.
+  await assertRejects(
+    () =>
+      VerifierIdentity.fromDid(
+        "did:key:z6MkeXATEjyXENzBXBxgC5EHk2JE5aqd7qMGGtDpLUH1e2Sj",
+      ),
+    RangeError,
+    "small-order",
+  );
+  const identity = await Identity.fromRaw(new Uint8Array(32).fill(1));
+  const verifier = await VerifierIdentity.fromDid(identity.did());
+  const payload = new Uint8Array([1, 2, 3]);
+  const { ok: signature } = await identity.sign(payload);
+  assert((await verifier.verify({ payload, signature: signature! })).ok);
 });

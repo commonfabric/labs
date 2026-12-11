@@ -137,6 +137,26 @@ describe("verifySessionOpenAuthorization", () => {
     ).rejects.toThrow('Invalid DID "not-a-did"');
   });
 
+  it("refuses as unauthorized an issuer whose key is of small order", async () => {
+    // The identity point, under which R = identity, S = 0 verifies over any
+    // payload.
+    const smallOrder =
+      "did:key:z6MkeXATEjyXENzBXBxgC5EHk2JE5aqd7qMGGtDpLUH1e2Sj";
+    const message = await buildOpen(signedFields());
+    const forged = new Uint8Array(64);
+    forged[0] = 1;
+    const refusal = verifySessionOpenAuthorization(
+      {
+        ...message,
+        invocation: { ...message.invocation, iss: smallOrder },
+        authorization: { signature: new FabricBytes(forged) },
+      },
+      verifyOptions(),
+    );
+    await expect(refusal).rejects.toThrow("issuer names no principal");
+    await expect(refusal).rejects.toHaveProperty("name", "AuthorizationError");
+  });
+
   it("binds client identity to the signed session descriptor", async () => {
     const client = createClientInfo({
       application: "cf",

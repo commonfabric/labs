@@ -33,7 +33,9 @@ test("fromDID wraps did:key parser errors as syntax errors", async () => {
   assert(result.error instanceof SyntaxError);
   assertEquals(
     result.error.message,
-    `Invalid DID "${unsupportedDid}", RangeError: Unsupported key algorithm expected 0xed, instead of 0xe7`,
+    `Invalid DID "${unsupportedDid}", RangeError: ${unsupportedDid} is not ` +
+      "the canonical did:key of an Ed25519 key outside the small-order " +
+      "subgroup.",
   );
 });
 
