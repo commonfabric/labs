@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 import sqlite3
+import subprocess
 import tempfile
 from uuid import uuid4
 
 from attachment_view import SOURCE, WORKLOAD, NEIGHBOR, download_url, files_url
 from chat_files import PNG, request
 from http_acceptance import Actor, call
-from installed_pattern import host, loader
+from installed_pattern import ROOT, host, loader
 
 
 def compose(actor, workload, action, event_id, file_id, body=PNG, *, name="quartz.png", status=200):
@@ -25,7 +26,7 @@ def compose(actor, workload, action, event_id, file_id, body=PNG, *, name="quart
     return json.loads(request(actor.port, "POST", "/api/chat-compose", actor.cookie, packet, status)[1])
 
 
-def check(binary):
+def check(binary, browser=False):
     artifact = json.loads(loader.compile_source(SOURCE, SOURCE.with_suffix(".lock.json"), "Notebook"))
     attachment = {"relation": "specimens", "source": "entries", "output": "photographs"}
     attachment["compose"] = {"record": {"verb": "recordPhotographed"}}
@@ -44,6 +45,9 @@ def check(binary):
                 assert "attachment composer" in str(failure)
             for workload in (WORKLOAD, NEIGHBOR):
                 loader.install(operator, "default", workload, json.dumps(artifact))
+            descriptor = call(port, "/api/descriptor?workload=" + WORKLOAD)[0]
+            aliases = [verb["name"] for verb in descriptor["verbs"] if verb.get("acceptsAttachments")]
+            assert aliases == ["record"], aliases
             owner, peer = Actor(port), Actor(port)
             _, reader = call(port, "/api/session?role=reader")
             reader = reader.split(";")[0]
@@ -84,10 +88,37 @@ def check(binary):
             assert call(port, files_url(WORKLOAD), reader)[0]["files"] == files
             assert len(owner.view(WORKLOAD)["entries"]) == 3
 
+            if browser:
+                screens = ["authored-specimens", "generated-specimens"]
+                forms = [{
+                    "tag": "form", "attrs": {"aria-label": label},
+                    "action": {"verb": "record", "args": {}},
+                    "children": [
+                        {"tag": "input", "attrs": {"name": "label"}, "field": "label", "children": []},
+                        {"tag": "button", "attrs": {"type": "submit"}, "children": ["Save"]},
+                    ],
+                } for label in ("Bench", "Field")]
+                authored = {**artifact, "display": {**artifact["display"], "template": forms}}
+                for workload, plan in zip(screens, (authored, artifact), strict=True):
+                    loader.install(operator, "default", workload, json.dumps(plan))
+                subprocess.run(["node", ROOT / "runtime/row-client/test/attachment-composer.cjs"],
+                               input=json.dumps({"origin": f"http://127.0.0.1:{port}", "reader": reader}),
+                               text=True, check=True, timeout=60)
+                for workload, expected in zip(screens, (["Field", "Bench"], ["Record"]), strict=True):
+                    entries = owner.view(workload)["entries"]
+                    assert [row["label"] for row in entries] == expected, entries
+                    files = call(port, files_url(workload), owner.cookie)[0]["files"]
+                    assert len(files) == len(entries)
+                    for label, row, file in zip(expected, entries, files, strict=True):
+                        assert file["messageId"] == row["$key"] and file["name"] == label + ".bin"
+                        assert request(port, "GET", download_url(workload, file["id"]), reader)[1] == label.encode()
+
     print("Independent atomic composer verified private verb, scoped receipts, rollback and exact reopened bytes")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path)
-    check(parser.parse_args().server.resolve())
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    check(args.server.resolve(), args.browser)

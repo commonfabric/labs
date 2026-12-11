@@ -196,6 +196,19 @@
   },
   {
     "id": "home",
+    "roomDirectory": {
+      "destination": "fabrichat",
+      "relation": "rooms",
+      "rooms": "rooms",
+      "selection": "activeRoom",
+      "favorites": "favorites",
+      "selectionRelation": "activations",
+      "favoriteRelation": "favorites",
+      "referenceField": "roomId",
+      "argument": "roomId",
+      "select": "activateRoom",
+      "favorite": "addFavorite"
+    },
     "stylesheet": "row-patterns/playable/home.css",
     "title": "Home",
     "source": "row-patterns/playable/home.tsx",

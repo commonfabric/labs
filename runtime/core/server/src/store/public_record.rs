@@ -17,17 +17,64 @@ struct Declaration {
     fields: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Lookup {
     relation: String,
     fields: Vec<Column>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Column {
     name: String,
     source: String,
     kind: Kind,
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ItemKey {
+    Key,
+    Number,
+}
+
+impl ItemKey {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Number => "number",
+        }
+    }
+
+    pub(super) fn verify(spec: &Value, lookup: &Lookup) -> Result<Self> {
+        match spec.as_str() {
+            Some("key") => Ok(Self::Key),
+            Some("number")
+                if lookup
+                    .fields
+                    .iter()
+                    .any(|column| column.name == "number" && column.kind == Kind::Integer) =>
+            {
+                Ok(Self::Number)
+            }
+            _ => Err(Failure::new(
+                409,
+                "An item route requires a verified key format",
+            )),
+        }
+    }
+
+    pub(super) fn valid(self, key: &str) -> bool {
+        match self {
+            Self::Key => !key.is_empty() && key.len() <= 4096 && !key.chars().any(char::is_control),
+            Self::Number => key
+                .strip_prefix('[')
+                .and_then(|key| key.strip_suffix(']'))
+                .and_then(|number| number.parse::<u64>().ok())
+                .is_some_and(|number| {
+                    number > 0 && number <= 9_007_199_254_740_991 && key == format!("[{number}]")
+                }),
+        }
+    }
 }
 
 pub(super) struct Record {

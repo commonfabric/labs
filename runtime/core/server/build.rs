@@ -188,6 +188,7 @@ fn main() {
                     "collectionInputs",
                     "attachmentView",
                     "roomAdmission",
+                    "roomDirectory",
                 ] {
                     if let Some(value) = predecessor.get(declaration) {
                         artifact[declaration] = value.clone();
@@ -208,6 +209,7 @@ fn main() {
             "collectionInputs",
             "attachmentView",
             "roomAdmission",
+            "roomDirectory",
         ] {
             if let Some(value) = entry.get(declaration) {
                 artifact[declaration] = value.clone();

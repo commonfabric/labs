@@ -58,6 +58,7 @@ fn artifact(old: bool) -> Artifact {
         embedding: None,
         attachment_view: None,
         room_admission: None,
+        room_directory: None,
         civil_calendar: false,
         boolean_undo: None,
         collection_inputs: Box::default(),
@@ -783,5 +784,119 @@ fn first_primitive_upgrade_keeps_the_prior_json_relation_and_installs_the_schema
             Store::open(&path, BTreeMap::new()),
             Err(error) if error.message == "A primitive layout change requires a checked migration"
         ));
+    }
+}
+
+#[test]
+fn retained_home_roster_authority_does_not_follow_an_alias_or_plan_change() {
+    let catalog: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/demo-catalog.json"))).unwrap();
+    let home: Artifact = serde_json::from_value(
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "home")
+            .unwrap()["artifact"]
+            .clone(),
+    )
+    .unwrap();
+    let legacy = home
+        .verified_presentation(true, false, Some("home"))
+        .unwrap();
+    assert!(legacy.retained_room_directory);
+
+    let alias = home
+        .verified_presentation(true, false, Some("personal-home"))
+        .unwrap();
+    let mut other_destination = home.clone();
+    let mut binding = serde_json::to_value(&home.room_directory).unwrap();
+    binding["destination"] = json!("an-ordinary-room");
+    other_destination.room_directory = serde_json::from_value(binding).unwrap();
+    let other = other_destination
+        .verified_presentation(true, false, Some("home"))
+        .unwrap();
+    assert!(!alias.retained_room_directory && !other.retained_room_directory);
+
+    let mut changed = home.clone();
+    changed.field_lock["revision"] = json!(home.field_lock["revision"].as_u64().unwrap() + 1);
+    changed.plan["view"]["namedProfiles"]["rows"]["sort"][0]["desc"] = json!(true);
+    let next = changed.program(&legacy).unwrap();
+    assert_ne!(next.digest, legacy.digest);
+    assert!(
+        compare(
+            &check_lock(&home.field_lock, &legacy).unwrap(),
+            &check_lock(&changed.field_lock, &next).unwrap()
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(next.room_directory, legacy.room_directory);
+
+    let mut db = Connection::open_in_memory().unwrap();
+    super::super::room_access::install(&db).unwrap();
+    db.execute_batch(
+        "CREATE TABLE crr_declared_policy(marker INTEGER);
+         CREATE TABLE crr_view_grant(marker INTEGER);
+         CREATE TABLE crr_confidentiality(marker INTEGER);
+         CREATE TABLE crr_integrity(marker INTEGER);
+         CREATE TABLE crr_label_position(marker INTEGER);
+         INSERT INTO crr_declared_policy VALUES(1);
+         CREATE TABLE writer_meta(singleton INTEGER, generation INTEGER);
+         INSERT INTO writer_meta VALUES(1, 1);
+         CREATE TABLE spaces(workload TEXT, scope TEXT, revision INTEGER);
+         INSERT INTO spaces VALUES('home', 'alice', 0);",
+    )
+    .unwrap();
+    let room = Uuid::new_v4();
+    let key = format!("shared:{room}");
+    db.execute(
+        "INSERT INTO shared_chat_rooms VALUES(?1, 'Retained room', 'alice')",
+        [room.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO shared_room_workloads VALUES(?1, 'fabrichat'), (?1, 'an-ordinary-room')",
+        [room.to_string()],
+    )
+    .unwrap();
+    let actor = crate::session_role::Session {
+        id: "alice".into(),
+        role: crate::session_role::Role::Writer,
+    };
+    let tx = db.transaction().unwrap();
+    for (program, expected) in [
+        (&legacy, true),
+        (&next, false),
+        (&alias, false),
+        (&other, false),
+    ] {
+        let layout = program.room_directory.as_ref().unwrap();
+        let mut view =
+            json!({"activeRoom":key,"favorites":[{"$key":key,"title":"stale"}],"rooms":[]});
+        layout.project(&tx, program, &actor, &mut view).unwrap();
+        assert_eq!(
+            view["rooms"].as_array().unwrap().len(),
+            usize::from(expected)
+        );
+        assert_eq!(view["activeRoom"].is_string(), expected);
+        assert_eq!(
+            view["favorites"].as_array().unwrap().len(),
+            usize::from(expected)
+        );
+        assert_eq!(
+            layout
+                .admission(&tx, program, &actor, &key)
+                .unwrap()
+                .is_some(),
+            expected
+        );
+        assert_eq!(
+            layout
+                .notify(&tx, program, "home", &actor.id, room, false)
+                .unwrap()
+                .is_some(),
+            expected
+        );
     }
 }

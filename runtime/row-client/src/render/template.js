@@ -411,6 +411,8 @@ function compileElement(template) {
             }
             : undefined,
           action.local === true,
+          undefined,
+          composer?.read(),
         );
       };
       if (tag === "cf-checkbox") {
@@ -438,6 +440,9 @@ function compileElement(template) {
     const childMounts =
       (lazyDisclosure ? mountChildren.slice(0, 1) : mountChildren)
         .map((mount) => mount(element, null, initial, host));
+    const composer = tag === "form" && action && !action.local
+      ? host.bindComposer?.(action.verb, element)
+      : undefined;
     let disclosureMounts = [];
     function toggleDisclosure() {
       if (element.open) {
@@ -453,6 +458,7 @@ function compileElement(template) {
     if (lazyDisclosure) element.addEventListener("toggle", toggleDisclosure);
     function update(next) {
       scope = next;
+      composer?.permit(host.allowAttachments());
       checkboxPort?.publish(Boolean(read(attrs.checked, scope)));
       bindProperties(
         bound,
@@ -820,6 +826,7 @@ function compileChild({ child, item }) {
     const token = () => own(scope.$childBindings, child.site);
     const element = mount(parent, before, initial, {
       ...host,
+      bindComposer: undefined,
       permitsAction: (local) =>
         (local || typeof token() === "string") && host.permitsAction?.(local),
       action(verb, args, key, reset, local) {

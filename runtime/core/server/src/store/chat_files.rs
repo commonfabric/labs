@@ -63,6 +63,14 @@ fn invalid_composer() -> Failure {
     Failure::new(409, "Invalid checked attachment composer")
 }
 
+impl super::Program {
+    pub(crate) fn is_attachment_composer(&self, verb: &str) -> bool {
+        self.attachment_view
+            .as_ref()
+            .is_some_and(|view| view.compose.contains_key(verb))
+    }
+}
+
 impl Projection {
     pub(super) fn relation(&self) -> &str {
         &self.relation

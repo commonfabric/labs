@@ -1,6 +1,10 @@
 //! Source-durable delivery for explicitly authorized public fixture rules.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use commonfabric_core_store::public_feed::Change;
 use serde::{Deserialize, Serialize};
@@ -87,6 +91,11 @@ impl Rule {
     }
 }
 
+struct Worker {
+    operations: BTreeSet<String>,
+    removed: bool,
+}
+
 pub(crate) fn start(apps: &BTreeMap<String, App>, rules: &[Rule]) -> Result<()> {
     let targets = Arc::new(apps.clone());
     let mut sources = BTreeMap::<String, BTreeMap<String, Rule>>::new();
@@ -96,26 +105,56 @@ pub(crate) fn start(apps: &BTreeMap<String, App>, rules: &[Rule]) -> Result<()> 
             .or_default()
             .insert(rule.digest()?, rule.clone());
     }
+    let mut workers = Vec::new();
     for (name, rules) in sources {
         let source = targets
             .get(&name)
-            .ok_or_else(|| Failure::new(500, "Unknown rule source"))?
-            .clone();
-        for rule in rules.values() {
-            if let Some(link) = &rule.remote
-                && !source
-                    .peers
-                    .as_ref()
-                    .is_some_and(|peers| peers.has_link(&name, link))
-            {
-                return Err(Failure::new(500, "Unknown remote rule link"));
-            }
+            .ok_or_else(|| Failure::new(500, "Unknown rule source"))?;
+        // Link aliases for the same authenticated peer and target share one
+        // ordered worker. Each worker backs off without holding the writer.
+        let mut destinations = BTreeMap::<(Option<&str>, &str), BTreeSet<String>>::new();
+        for (operation, rule) in &rules {
+            let peer = if let Some(link) = &rule.remote {
+                Some(
+                    source
+                        .peers
+                        .as_ref()
+                        .and_then(|peers| peers.rule_peer(&name, link))
+                        .ok_or_else(|| Failure::new(500, "Unknown remote rule link"))?,
+                )
+            } else {
+                None
+            };
+            destinations
+                .entry((peer, &rule.target))
+                .or_default()
+                .insert(operation.clone());
         }
+        let mut routes: Vec<Worker> = destinations
+            .into_values()
+            .map(|operations| Worker {
+                operations,
+                removed: false,
+            })
+            .collect();
+        routes.push(Worker {
+            operations: rules.keys().cloned().collect(),
+            removed: true,
+        });
+        let rules = Arc::new(rules);
+        workers.extend(
+            routes
+                .into_iter()
+                .map(|route| (source.clone(), rules.clone(), route)),
+        );
+    }
+    for (source, rules, worker) in workers {
         let targets = targets.clone();
+        let worker = Arc::new(worker);
         tokio::spawn(async move {
             let mut notice = source.db.observe_public_commits();
             loop {
-                if let Err(error) = drain(&source, &targets, &rules).await {
+                if let Err(error) = drain(&source, &targets, &rules, &worker).await {
                     eprintln!("Public rule delivery deferred: {}", error.message);
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
@@ -136,11 +175,16 @@ async fn drain(
     source: &App,
     targets: &BTreeMap<String, App>,
     rules: &BTreeMap<String, Rule>,
+    worker: &Arc<Worker>,
 ) -> Result<()> {
-    while let Some(pending) = source
-        .with_store(|store| store.pending_public_rule())
-        .await?
-    {
+    loop {
+        let worker = worker.clone();
+        let Some(pending) = source
+            .with_store(move |store| store.pending_public_rule(&worker.operations, worker.removed))
+            .await?
+        else {
+            return Ok(());
+        };
         let delivery = pending.delivery;
         let result = if let Some(rule) = rules
             .get(&delivery.operation)
@@ -181,5 +225,4 @@ async fn drain(
             })
             .await?;
     }
-    Ok(())
 }

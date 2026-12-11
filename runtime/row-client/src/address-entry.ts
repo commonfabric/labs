@@ -51,7 +51,9 @@ export function resolveAddress(url: URL, space: string): RowDestination {
   const workload = rowWorkloadId(pieceSlug);
   if (rowWorkloadSlug(workload) !== pieceSlug) throw new Error("Unknown view");
   if (!pieceMember) return { workload };
-  if (workload !== "fabrichat") throw new Error("Unknown view");
+  if (workload !== "fabrichat" && !isSharedRoom(roomInstance(pieceMember))) {
+    throw new Error("Unknown view");
+  }
   return { workload, instance: roomInstance(pieceMember) };
 }
 
@@ -63,10 +65,19 @@ export function topicBoardPath(spaceName: string): string {
   return appViewToUrlPath({ spaceName, pieceSlug: "topics" });
 }
 
-export function roomPath(spaceName: string, instance?: string): string {
+export function isSharedRoom(value: string): boolean {
+  return /^shared:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+    .test(value);
+}
+
+export function roomPath(
+  spaceName: string,
+  workload: string,
+  instance?: string,
+): string {
   return appViewToUrlPath({
     spaceName,
-    pieceSlug: "fabrichat",
+    pieceSlug: rowWorkloadSlug(workload),
     pieceMember: instance ? roomMember(instance) : undefined,
   });
 }

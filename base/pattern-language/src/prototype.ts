@@ -62,6 +62,9 @@ export declare function publicRecordLookup(
   fields: readonly string[],
 ): void;
 
+/** Enables selection and reload of a declared public record. */
+export declare function publicItemRoute(keyFormat: "key" | "number"): void;
+
 /** Searches two text fields in a bounded public row view. */
 export declare function publicSearchLookup(
   window: string,

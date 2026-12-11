@@ -1,7 +1,7 @@
 //! Transactional source feed and target admission receipts for public rules.
 
 use commonfabric_core_kernel::Label;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
 
 pub const MAX_HOPS: u32 = 8;
@@ -58,6 +58,8 @@ pub fn install(db: &Connection) -> Result<()> {
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS row_public_pending ON row_public_feed(source,position,ordinal)
            WHERE outcome IS NULL;
+         CREATE INDEX IF NOT EXISTS row_public_pending_operation
+           ON row_public_feed(source,operation,position,ordinal) WHERE outcome IS NULL;
          CREATE TABLE IF NOT EXISTS row_public_inbox (
             source TEXT NOT NULL, position INTEGER NOT NULL, ordinal INTEGER NOT NULL,
             digest BLOB NOT NULL, outcome BLOB NOT NULL,
@@ -127,18 +129,71 @@ pub fn enqueue(tx: &Transaction<'_>, change: &Change, label: &Label) -> Result<(
     Ok(())
 }
 
+fn change(row: &Row<'_>) -> rusqlite::Result<Change> {
+    Ok(Change {
+        source: row.get(0)?,
+        position: row.get(1)?,
+        ordinal: row.get(2)?,
+        target: row.get(3)?,
+        operation: row.get(4)?,
+        actor: row.get(5)?,
+        hops: row.get(6)?,
+        payload: row.get(7)?,
+    })
+}
+
 /// Reopens the source feed at its first unacknowledged event.
 pub fn pending(db: &Connection, source: &str, limit: u32) -> Result<Vec<Change>> {
     Ok(db.prepare_cached(
         "SELECT source,position,ordinal,target,operation,actor,hops,payload FROM row_public_feed
          WHERE source=? AND outcome IS NULL ORDER BY position,ordinal LIMIT ?",
-    )?.query_map(params![source, limit], |row| {
-        Ok(Change {
-            source: row.get(0)?, position: row.get(1)?, ordinal: row.get(2)?,
-            target: row.get(3)?, operation: row.get(4)?, actor: row.get(5)?,
-            hops: row.get(6)?, payload: row.get(7)?,
-        })
-    })?.collect::<rusqlite::Result<Vec<_>>>()?)
+    )?.query_map(params![source, limit], change)?.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Reads the earliest pending position across the operations for one destination.
+pub fn pending_for<'a>(
+    db: &Connection,
+    source: &str,
+    operations: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<Change>> {
+    let mut first = db.prepare_cached(
+        "SELECT position,ordinal FROM row_public_feed
+         WHERE source=?1 AND operation=?2 AND outcome IS NULL
+         ORDER BY position,ordinal LIMIT 1",
+    )?;
+    let mut earliest: Option<(i64, u32)> = None;
+    for operation in operations {
+        let head = first
+            .query_row([source, operation], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some(head) = head {
+            earliest = Some(earliest.map_or(head, |previous| previous.min(head)));
+        }
+    }
+    let Some((position, ordinal)) = earliest else {
+        return Ok(None);
+    };
+    Ok(Some(db.query_row(
+        "SELECT source,position,ordinal,target,operation,actor,hops,payload FROM row_public_feed
+         WHERE source=?1 AND position=?2 AND ordinal=?3 AND outcome IS NULL",
+        params![source, position, ordinal],
+        change,
+    )?))
+}
+
+/// Seeks past an operation's entire backlog when finding the next operation.
+pub fn next_pending_operation(
+    db: &Connection,
+    source: &str,
+    after: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT operation FROM row_public_feed
+         WHERE source=?1 AND operation>?2 AND outcome IS NULL ORDER BY operation LIMIT 1",
+        )?
+        .query_row([source, after], |row| row.get(0))
+        .optional()?)
 }
 
 /// Runs target admission with the ordinary target transaction and an authenticated
@@ -326,6 +381,52 @@ mod tests {
                     .get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn destination_head_preserves_ingress_and_ordinal_across_its_operations() {
+        let mut db = Connection::open_in_memory().unwrap();
+        install(&db).unwrap();
+        let blocked = Change {
+            operation: "blocked".into(),
+            ..change()
+        };
+        let earlier = Change {
+            position: 2,
+            operation: "z-earlier".into(),
+            ..change()
+        };
+        let same_position = Change {
+            ordinal: 2,
+            operation: "a-later".into(),
+            ..earlier.clone()
+        };
+        let later = Change {
+            position: 3,
+            ..earlier.clone()
+        };
+        let tx = db.transaction().unwrap();
+        for row in [&blocked, &earlier, &same_position, &later] {
+            enqueue(&tx, row, &Label::default()).unwrap();
+        }
+        tx.commit().unwrap();
+
+        let head = || pending_for(&db, "first", ["a-later", "z-earlier"]).unwrap();
+        assert_eq!(head(), Some(earlier.clone()));
+        acknowledge(&db, &earlier, b"first").unwrap();
+        assert_eq!(head(), Some(same_position.clone()));
+        acknowledge(&db, &same_position, b"second").unwrap();
+        assert_eq!(head(), Some(later));
+        assert_eq!(
+            pending_for(&db, "first", ["blocked"]).unwrap(),
+            Some(blocked)
+        );
+        assert_eq!(
+            next_pending_operation(&db, "first", "a-later")
+                .unwrap()
+                .as_deref(),
+            Some("blocked")
         );
     }
 

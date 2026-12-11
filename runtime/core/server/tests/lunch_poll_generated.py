@@ -53,7 +53,7 @@ def recompute(history):
     return marks
 
 
-def verify_viewers(actors, viewers, roster, history):
+def expected_views(roster, history):
     marks = recompute(history)
     count = Counter((option, color) for (_, option), color in marks.items())
     options = [{"$key": key, "title": title} for key, title in OPTIONS]
@@ -73,8 +73,7 @@ def verify_viewers(actors, viewers, roster, history):
     }
     participants = Counter(f"Voter {voter}" for voter in roster)
 
-    for viewer in viewers:
-        view = actors[viewer].view("lunch_poll")
+    def verify(viewer, view):
         assert view["options"] == options, (viewer, view["options"], options)
         assert view["ranking"] == ranking, (viewer, view["ranking"], ranking)
         assert view["tallies"] == tallies, (viewer, view["tallies"], tallies)
@@ -86,6 +85,14 @@ def verify_viewers(actors, viewers, roster, history):
             if voter == viewer
         ]
         assert view["ownVotes"] == own, (viewer, view["ownVotes"], own)
+
+    return verify
+
+
+def verify_viewers(actors, viewers, roster, history):
+    verify = expected_views(roster, history)
+    for viewer in viewers:
+        verify(viewer, actors[viewer].view("lunch_poll"))
 
 
 def generated_play(randomizer):

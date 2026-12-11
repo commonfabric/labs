@@ -128,11 +128,58 @@ def bounded_cycle(root, binary):
         assert fetch(root / "target.sqlite", "SELECT count(*) FROM row_public_inbox") == [(4,)]
 
 
+def independent_destinations(root, binary):
+    settings = root / "spaces.json"
+    layout = {"spaces": ["source", "blocked", "ready"]}
+    settings.write_text(json.dumps(layout))
+    with running_process(binary, root) as (_, port):
+        _, writer, actor = session(port, "source")
+        _, blocked, blocked_actor = session(port, "blocked")
+        _, ready, ready_actor = session(port, "ready")
+    common = {
+        "source": "source", "source_actor": actor,
+        "source_workload": "topics", "source_action": "file",
+        "target_workload": "topics", "target_action": "file",
+        "fields": {"title": "body", "body": "title"},
+    }
+    blocked_rule = {**common, "target": "blocked", "target_actor": blocked_actor}
+    ready_rule = {**common, "target": "ready", "target_actor": ready_actor}
+    settings.write_text(json.dumps({**layout, "rules": [blocked_rule, ready_rule]}))
+    source = root / "source.sqlite"
+    blocked_db = root / "blocked.sqlite"
+    ready_db = root / "ready.sqlite"
+
+    with (root / "blocked.sqlite.writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with running_process(binary, root, port):
+            for item in ("First", "Second"):
+                assert file(port, "source", writer, "Local fairness", item)["ok"]
+            assert [outcome["status"] for outcome in await_outcomes(source, 2)] == [200, 200]
+            assert fetch(source, """
+                SELECT target FROM row_public_feed WHERE outcome IS NULL ORDER BY position
+            """) == [("blocked",), ("blocked",)]
+            assert topic_titles(port, "ready", ready) == ["Second", "First"]
+            assert fetch(blocked_db, "SELECT count(*) FROM row_public_inbox") == [(0,)]
+
+    # Remove a grant while its events are pending. A worker for the remaining
+    # route cannot deliver under the removed operation, even after restart.
+    settings.write_text(json.dumps({**layout, "rules": [ready_rule]}))
+    with running_process(binary, root, port):
+        outcomes = await_outcomes(source, 4)
+        assert sorted(outcome["status"] for outcome in outcomes) == [200, 200, 403, 403]
+        assert [outcome["reply"]["error"]["code"] for outcome in outcomes if outcome["status"] == 403] == [
+            "refused", "refused",
+        ]
+        assert topic_titles(port, "blocked", blocked) == []
+        assert fetch(blocked_db, "SELECT count(*) FROM row_public_inbox") == [(0,)]
+        assert fetch(ready_db, "SELECT count(*) FROM row_public_inbox") == [(2,)]
+
+
 def check(binary):
-    for scenario in (recover, bounded_cycle):
+    for scenario in (recover, bounded_cycle, independent_destinations):
         with tempfile.TemporaryDirectory(prefix="row-public-rules-") as directory:
             scenario(Path(directory), binary)
-    print("Passed live public two-commit delivery, writer admission, restart/restore replay and hop bound")
+    print("Passed live public two-commit delivery, writer admission, restart/restore replay, hop bound and destination isolation")
 
 
 if __name__ == "__main__":

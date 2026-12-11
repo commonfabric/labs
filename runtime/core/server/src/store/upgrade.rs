@@ -111,6 +111,8 @@ pub(crate) struct Artifact {
     pub(super) attachment_view: Option<Box<super::chat_files::Projection>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) room_admission: Option<super::room_access::Admission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) room_directory: Option<Box<super::room_directory::Directory>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) civil_calendar: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1068,6 +1070,12 @@ impl Artifact {
                 program.public_record =
                     Some(super::public_record::Lookup::verify(lookup, &program)?);
             }
+            if let Some(item) = display.get("publicItemRoute") {
+                let lookup = program.public_record.as_ref().ok_or_else(|| {
+                    refused("An item route requires a checked public record lookup")
+                })?;
+                program.item_key = Some(super::ItemKey::verify(item, lookup)?);
+            }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
                     Some(super::reference_lookup::Lookup::verify(lookup, &program)?);
@@ -1124,6 +1132,16 @@ impl Artifact {
         if let Some(admission) = program.room_admission {
             admission.verify(&program)?;
         }
+        if let Some(directory) = &self.room_directory {
+            directory.verify(&program)?;
+            program.room_directory = Some(directory.clone());
+            program.retained_room_directory = trusted == Some("home")
+                && program.digest == HOME_V5
+                && directory.is_retained_home_binding()
+                && self.field_lock["revision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision >= 8);
+        }
         Ok(program)
     }
 
@@ -1155,7 +1173,8 @@ impl Artifact {
                     prior.legacy_attachment_authority && current.can_adopt_composer(target)
                 })
             });
-            if !needs_inputs && !needs_attachment {
+            let needs_directory = self.room_directory.is_none() && prior.room_directory.is_some();
+            if !needs_inputs && !needs_attachment && !needs_directory {
                 return None;
             }
             let mut artifact = self.clone();
@@ -1167,6 +1186,9 @@ impl Artifact {
             }
             if needs_attachment {
                 artifact.attachment_view.clone_from(&prior.attachment_view);
+            }
+            if needs_directory {
+                artifact.room_directory.clone_from(&prior.room_directory);
             }
             Some(artifact)
         });
@@ -1216,6 +1238,34 @@ impl Artifact {
             let admission = super::room_access::Admission::OwnerSelectedRoster;
             admission.verify(&candidate)?;
             candidate.room_admission = Some(admission);
+        }
+        // Restoring a recorded cutover can select a predecessor that predates
+        // the roster binding. An already-pinned workload still cannot remove
+        // its binding when the selected plan is opened.
+        let retained_predecessor_without_directory = installed.retained_room_directory
+            && known.is_some_and(|prior| {
+                prior.digest != installed.digest && prior.room_directory.is_none()
+            })
+            && candidate.room_directory.is_none();
+        if let Some(directory) = &installed.room_directory
+            && candidate.room_directory.as_deref() != Some(directory)
+            && !retained_predecessor_without_directory
+        {
+            return Err(refused("The upgrade changes the checked room directory"));
+        }
+        let directory_revision = self.field_lock["revision"].as_u64();
+        candidate.retained_room_directory = installed.retained_room_directory
+            && candidate.digest == HOME_V5
+            && candidate
+                .room_directory
+                .as_ref()
+                .is_some_and(|directory| directory.is_retained_home_binding())
+            && directory_revision.is_some_and(|revision| revision >= 8);
+        if installed.retained_room_directory
+            && candidate.digest == HOME_V5
+            && directory_revision.is_some_and(|revision| revision < 8)
+        {
+            candidate.room_directory = None;
         }
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
@@ -1550,6 +1600,7 @@ fn serialized(program: &Program) -> Result<String> {
         "collectionInputs": program.collection_inputs,
         "attachmentView": program.attachment_view,
         "roomAdmission": program.room_admission,
+        "roomDirectory": program.room_directory,
         "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
         "source": program.source.as_deref(),
         "display": program.display.as_ref(),
@@ -1587,6 +1638,20 @@ pub(super) fn restore_programs(
                 return Err(refused(
                     "The database installed a plan from a foreign lineage",
                 ));
+            }
+            // A presentation-only rollout can name the already installed public lookup.
+            if updated.item_key.is_none()
+                && program.item_key.is_some()
+                && updated.digest == program.digest
+                && updated.public_record == program.public_record
+                && let (Some(old_lock), Some(release_lock)) =
+                    (&updated.field_lock, &program.field_lock)
+            {
+                let mut expected = release_lock.clone();
+                expected["revision"] = old_lock["revision"].clone();
+                if &expected == old_lock {
+                    updated.item_key = program.item_key;
+                }
             }
             // Restore the release grant only for identical checked artifact content.
             updated.current_stale_view =
@@ -1927,6 +1992,7 @@ impl Store {
             return Err(refused("The upgrade changes the named room admission rule"));
         }
         artifact.room_admission = next.room_admission;
+        artifact.room_directory.clone_from(&next.room_directory);
         artifact
             .collection_inputs
             .as_mut()

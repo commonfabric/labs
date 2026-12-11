@@ -75,6 +75,13 @@ class Destination:
     def check_topics(self, *titles):
         assert sorted(topic_titles(self.http, self.name, self.cookie)) == sorted(titles)
 
+    def filing_order(self):
+        return [title for (title,) in fetch(self.database, """
+            SELECT json_extract(body, '$.title') FROM row_values
+            WHERE workload='topics' AND relation='topics' AND scope=''
+            ORDER BY json_extract(body, '$.number')
+        """)]
+
     def receipt_rows(self):
         return fetch(self.database, INBOX)
 
@@ -181,11 +188,12 @@ def check(binary):
                 assert assert_mirror(proof, new_generation, ["Bootstrap", "Baseline"]) < previous
                 assert dest.floor() == [(new_generation,)]
             file(http, "board", cookie, "New generation", "Fresh delivered")
+            file(http, "board", cookie, "Second new filing", "Second fresh delivered")
             deadline = time.monotonic() + 8
             while "Remote public rule outcome unconfirmed" not in log_path.read_text():
                 assert time.monotonic() < deadline, log_path.read_text()
                 time.sleep(0.02)
-            assert fetch(database, "SELECT count(*) FROM row_public_feed WHERE outcome IS NULL") == [(2,)]
+            assert fetch(database, "SELECT count(*) FROM row_public_feed WHERE outcome IS NULL") == [(4,)]
             assert [dest.receipt_rows() for dest in destinations] == retained
 
         # Restore the older destination image again. It must retain the
@@ -195,41 +203,43 @@ def check(binary):
         assert early.receipt_rows() == retained[0]
         assert [fetch(dest.database, "SELECT generation FROM writer_meta")[0][0]
                 for dest in destinations] == [generation + 2, generation]
-        # Rejoin one destination at a time. An acknowledgment from one peer
-        # cannot drain the other peer's separately authorized delivery.
-        early.grant(rules[0], did, store, new_generation)
-        with ExitStack() as stack:
-            stack.enter_context(running_process(binary, source, http))
-            for dest in destinations:
-                dest.start(binary, stack)
-            assert [item["status"] for item in await_outcomes(database, 3)] == [200] * 3
-            early.check_topics("Fresh delivered")
-            current.check_topics("Baseline delivered", "Second delivered")
-            early_receipts = early.receipt_rows()
-            assert early_receipts[:2] == retained[0] and len(early_receipts) == 3
-            assert current.receipt_rows() == retained[1]
-            assert fetch(database, "SELECT target FROM row_public_feed WHERE outcome IS NULL") == [
-                (current.name,),
-            ]
-
+        # Rejoin the later destination first, leaving the source's earliest
+        # delivery blocked. Its peer must still commit both offers in order.
         current.grant(rules[1], did, store, new_generation)
+        new_titles = ["Fresh delivered", "Second fresh delivered"]
         with ExitStack() as stack:
             stack.enter_context(running_process(binary, source, http))
             for dest in destinations:
                 dest.start(binary, stack)
             assert [item["status"] for item in await_outcomes(database, 4)] == [200] * 4
-            early.check_topics("Fresh delivered")
-            assert early.receipt_rows() == early_receipts
-            current.check_topics("Baseline delivered", "Second delivered", "Fresh delivered")
+            early.check_topics()
+            assert current.filing_order() == ["Baseline delivered", "Second delivered", *new_titles]
+            current_receipts = current.receipt_rows()
+            assert current_receipts[:2] == retained[1] and len(current_receipts) == 4
+            assert early.receipt_rows() == retained[0]
+            assert fetch(database, """
+                SELECT target, outcome IS NULL FROM row_public_feed
+                ORDER BY position DESC, ordinal LIMIT 4
+            """) == [(early.name, 1), (current.name, 0)] * 2
+
+        early.grant(rules[0], did, store, new_generation)
+        with ExitStack() as stack:
+            stack.enter_context(running_process(binary, source, http))
+            for dest in destinations:
+                dest.start(binary, stack)
+            assert [item["status"] for item in await_outcomes(database, 6)] == [200] * 6
+            assert early.filing_order() == new_titles
+            assert current.filing_order() == ["Baseline delivered", "Second delivered", *new_titles]
+            assert current.receipt_rows() == current_receipts
             for dest, proof, old_rows in zip(destinations, proofs, retained):
-                assert_mirror(proof, new_generation, ["Bootstrap", "Baseline", "New generation"])
+                assert_mirror(proof, new_generation, ["Bootstrap", "Baseline", "New generation", "Second new filing"])
                 rows = dest.receipt_rows()
-                assert rows[:2] == old_rows and len(rows) == 3
-                assert rows[-1][1] > old_rows[-1][1]
+                assert rows[:2] == old_rows and len(rows) == 4
+                assert rows[2][1] > old_rows[-1][1] and rows[3][1] > rows[2][1]
                 assert dest.floor() == [(new_generation,)]
 
         print("Rejoined source generation 2 and destination generations 3/1 over mTLS; "
-              "kept old inbox receipts and delivered one fresh rule per destination")
+              "kept old inbox receipts and preserved progress and order per destination")
 
 
 if __name__ == "__main__":

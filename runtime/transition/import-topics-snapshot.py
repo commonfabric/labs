@@ -114,8 +114,23 @@ def import_data(path, source_bytes, inherit_topic_classification=False):
             totals["unresolvedMentions"] += sum(m not in ids for m in topic["mentions"])
         db.execute("UPDATE rows SET body=? WHERE workload='topics' AND scope='' AND relation='numbers' AND row_key='last'",
                    (encode({"number": max(topics)}),))
-        # The rows form the imported baseline. Native startup builds its Unicode FTS index from it.
-        db.execute("DELETE FROM row_topic_fts_version")
+        # The rows form the imported baseline. Native startup derives the search index.
+        search_tables = {name for name, in db.execute(
+            "SELECT name FROM sqlite_schema WHERE name IN ('row_topic_fts_version','row_public_search_bindings')"
+        )}
+        if "row_topic_fts_version" in search_tables:
+            db.execute("DELETE FROM row_topic_fts_version")
+        if "row_public_search_bindings" in search_tables:
+            binding = db.execute(
+                "SELECT class FROM row_public_search_bindings WHERE workload='topics'"
+            ).fetchone()
+            if binding is not None:
+                indexed = db.execute(
+                    "SELECT EXISTS(SELECT 1 FROM row_topic_fts_rows WHERE class=?)", binding
+                ).fetchone()[0]
+                if indexed:
+                    raise ValueError("Snapshot import requires an empty Topics search index")
+                db.execute("DELETE FROM row_public_search_bindings WHERE workload='topics'")
         if digest in activity_plans:
             db.execute("DELETE FROM row_topic_activity_init")
     return {**totals, "nestedClassification": "topic" if inherit_topic_classification else "explicit", "maxNumericId": max(topics), "capturedAt": snapshot["capturedAt"],

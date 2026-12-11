@@ -45,7 +45,7 @@ P Crash and restore tests cover admission, commits and effects; stable-media qua
 P Batch, wake and storage measurements cover selected loads.
 """,
     "m3": """
-P Meaning, retry and convergence checks cover the playable vote flow.
+P Two generated delivery schedules compare 492 public ballot deltas per seed across two writers and a reader. Exact retries preserve receipts and revision after reopen.
 D Hand-written poll fixtures exercise joining, casting and reading votes.
 P A recomputing evaluator agrees with independent fixture reads; full generated coverage remains open.
 P The protected-ballot fixture evaluates compiled Boolean branches and compares the visible output for worlds differing in one protected ballot. General vote tallies, grants, integrity and timing remain open.
@@ -75,12 +75,12 @@ P Two people can give a shared row different private child state. A private writ
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
 P The child verb can write to an authorized row; general writes through references remain open.
 P FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.
-P Home has compiled profiles and room selection. Build 24 uses the shared-room roster to list, select and favorite admitted rooms. Revocation and leave retire the member’s selection and favorite.
+P Home has compiled profiles and room selection. Home and Cabinet Directory declare how to list, select and favorite admitted rooms. Revocation and leave retire the member’s selection and favorite.
 """,
     "m6": """
 P Multi-space isolation, replay and revocation have local tests.
 D A configured public projection reads across independently stored spaces.
-P Public cross-space rules deliver durable events; protected rules remain open.
+P Each configured destination delivers public events in order. A blocked or revoked destination leaves an independent one free to commit. Protected delivery and sustained fairness remain open.
 D Named spaces wake on demand and release their store on idle park.
 P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. While a 93rd space migrated 500,000 rows, the worst neighbor went from 64.90 to 98.23 ms (1.51×). During 3,022 numeric-fold fuel faults the worst ratio was 1.42×. These local controls leave full operator metering and reference qualification open.
 P Matched storage trials exist; Gate A still needs the complete figures.

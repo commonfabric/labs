@@ -86,7 +86,7 @@ function fieldFor({ name, type, required }) {
   };
 }
 
-function verbForm({ name, args }, send) {
+function verbForm({ name, args, acceptsAttachments }, send, bindComposer) {
   const form = element("form", undefined, "form");
   form.setAttribute("aria-label", labelFor(name));
   const box = element("fieldset", undefined, "panel installed-verb");
@@ -100,6 +100,7 @@ function verbForm({ name, args }, send) {
   const submit = element("button", labelFor(name), "primary");
   submit.type = "submit";
   box.append(...fields.map(({ label }) => label), submit);
+  const composer = acceptsAttachments && bindComposer?.(form);
   let composing = false;
   form.addEventListener("compositionstart", () => composing = true);
   form.addEventListener("compositionend", () => composing = false);
@@ -119,16 +120,33 @@ function verbForm({ name, args }, send) {
         return;
       }
     }
-    send(name, inputs, () => form.reset());
+    send(
+      name,
+      inputs,
+      () => form.reset(),
+      composer ? composer.read() : undefined,
+    );
   });
-  return { node: form, box };
+  return { node: form, box, composer };
 }
 
-function mountAuthored(content, descriptor, send, fail, invokeLocal) {
+function mountAuthored(
+  content,
+  descriptor,
+  send,
+  fail,
+  invokeLocal,
+  bindComposer,
+) {
   const visible = element("section");
   visible.setAttribute("aria-label", "Pattern view");
   content.replaceChildren(visible);
   const verbs = new Map(descriptor.verbs.map(({ name, args }) => [name, args]));
+  const attachmentVerbs = new Set(
+    descriptor.verbs.filter((verb) => verb.acceptsAttachments).map((verb) =>
+      verb.name
+    ),
+  );
   const localForms = new Map();
   const drafts = new Map();
   const effectSlots = new Map();
@@ -160,6 +178,10 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   }
   const host = {
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
+    bindComposer(verb, form) {
+      if (attachmentVerbs.has(verb)) return bindComposer?.(form);
+    },
+    allowAttachments: () => state.allowAttachments,
     reportUnavailable: fail,
     saving: () => state.saving,
     busy: () => state.busy,
@@ -282,7 +304,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
         effectSlots.delete(verb);
       };
     },
-    action(verb, supplied, _key, reset, local, child) {
+    action(verb, supplied, _key, reset, local, child, attachments) {
       if (local) {
         invokeLocal?.(verb, supplied, reset);
         return;
@@ -320,7 +342,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
         ) {
           effectSlots.get(verb)?.(id, args);
         }
-      });
+      }, attachments);
     },
   };
   return {
@@ -350,26 +372,75 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   };
 }
 
-export function mountInstalled(content, descriptor, send, fail, invokeLocal) {
+const itemDetails = new WeakMap();
+
+export function renderItemDetail(content, detail, board) {
+  let section = content.querySelector(":scope > [data-installed-item]");
+  const list = content.querySelector("[data-item-list]");
+  if (list) list.hidden = detail !== undefined;
+  if (detail === undefined) {
+    section?.remove();
+    return;
+  }
+  if (!section) {
+    section = element("section", undefined, "panel");
+    section.dataset.installedItem = "";
+    section.dataset.itemDetail = "";
+    section.setAttribute("aria-label", "Record detail");
+    content.append(section);
+  }
+  if (itemDetails.get(section) === detail) return;
+  itemDetails.set(section, detail);
+  const back = element("a", "Back to records");
+  back.href = board;
+  section.replaceChildren(
+    back,
+    element("h2", "Record detail"),
+    detail.item
+      ? projection(detail.item)
+      : element("p", detail.error ?? "Loading record…"),
+  );
+}
+
+export function mountInstalled(
+  content,
+  descriptor,
+  send,
+  fail,
+  invokeLocal,
+  bindComposer,
+) {
   if (Array.isArray(descriptor.template)) {
-    return mountAuthored(content, descriptor, send, fail, invokeLocal);
+    return mountAuthored(
+      content,
+      descriptor,
+      send,
+      fail,
+      invokeLocal,
+      bindComposer,
+    );
   }
   const visible = element("section", undefined, "panel");
   visible.setAttribute("aria-label", "Pattern view");
   const forms = element("section", undefined, "stack");
   forms.setAttribute("aria-label", "Pattern actions");
-  const verbs = descriptor.verbs.map((verb) => verbForm(verb, send));
+  const verbs = descriptor.verbs.map((verb) =>
+    verbForm(verb, send, bindComposer)
+  );
   forms.append(...verbs.map(({ node }) => node));
   content.replaceChildren(visible, forms);
   let previous;
   return {
-    update({ view, canWrite, saving }) {
+    update({ view, canWrite, saving, allowAttachments }) {
       if (view !== previous) {
         visible.replaceChildren(projection(view));
         previous = view;
       }
       forms.hidden = !canWrite || verbs.length === 0;
-      for (const { box } of verbs) box.disabled = saving;
+      for (const { box, composer } of verbs) {
+        box.disabled = saving;
+        if (composer) composer.permit(allowAttachments);
+      }
     },
     dispose() {
       visible.remove();

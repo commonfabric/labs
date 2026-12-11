@@ -332,23 +332,55 @@ pub(crate) struct TopicWatchQuery {
 
 /// Maintain only the authorized detail of the selected topic. A matching
 /// stamp lets the client attach without replaying what its GET already sent.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ItemWatchQuery {
+    workload: String,
+    key: String,
+    seen: Option<String>,
+}
+
+pub(crate) async fn item(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<ItemWatchQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    watch_item(app, token, query.workload, query.key, query.seen, false).await
+}
+
 pub(crate) async fn topic(
     State(app): State<App>,
     headers: HeaderMap,
     Query(query): Query<TopicWatchQuery>,
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
+    watch_item(app, token, "topics".into(), query.key, query.seen, true).await
+}
+
+async fn watch_item(
+    app: App,
+    token: Option<String>,
+    workload: String,
+    key: String,
+    seen: Option<String>,
+    legacy: bool,
+) -> Result<Response> {
     let watches = app.changes.watches.clone();
-    let key = query.key;
+    let watched = workload.clone();
     let (first, mut watch, actor) = app
         .with_store({
             let key = key.clone();
             let token = token.clone();
             move |db| {
                 let actor = authenticated(db, token.as_deref())?;
-                let detail = db.topic_detail(&key, &actor)?;
+                let detail = if legacy {
+                    db.topic_detail(&key, &actor)?
+                } else {
+                    db.item_detail(&watched, &key, &actor)?
+                };
                 let watch = watches.register(Change {
-                    workload: "topics".into(),
+                    workload: watched,
                     scope: String::new(),
                 })?;
                 Ok((detail, watch, actor))
@@ -357,8 +389,12 @@ pub(crate) async fn topic(
         .await?;
     let (send, receive) = mpsc::channel(1);
     let mut stamp = first["stamp"].clone();
-    let initial = if query.seen.as_deref() == stamp.as_str() {
-        json!({"ready":true,"stamp":stamp})
+    let initial = if seen.as_deref() == stamp.as_str() {
+        let mut reply = json!({"ready":true,"stamp":stamp});
+        if !legacy {
+            reply["actor"] = json!(actor);
+        }
+        reply
     } else {
         first
     };
@@ -381,6 +417,7 @@ pub(crate) async fn topic(
             }
             let session = token.clone();
             let selected = key.clone();
+            let selected_workload = workload.clone();
             let expected = (actor.id.clone(), actor.role);
             let updated = app
                 .with_store(move |db| {
@@ -389,7 +426,13 @@ pub(crate) async fn topic(
                         return Err(Failure::new(403, "Topic session changed"));
                     }
                     reading_detail
-                        .then(|| db.topic_detail(&selected, &session))
+                        .then(|| {
+                            if legacy {
+                                db.topic_detail(&selected, &session)
+                            } else {
+                                db.item_detail(&selected_workload, &selected, &session)
+                            }
+                        })
                         .transpose()
                 })
                 .await;

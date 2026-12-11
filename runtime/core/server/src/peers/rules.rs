@@ -207,9 +207,10 @@ impl Peers {
             .map_err(|_| "Public rule inbox already attached".into())
     }
 
-    pub(crate) fn has_link(&self, space: &str, link: &str) -> bool {
+    pub(crate) fn rule_peer(&self, space: &str, link: &str) -> Option<&str> {
         self.imports
-            .contains_key(&(space.to_owned(), link.to_owned()))
+            .get(&(space.to_owned(), link.to_owned()))
+            .map(|link| link.config.source_did.as_str())
     }
 
     pub(crate) async fn deliver_public_rule(

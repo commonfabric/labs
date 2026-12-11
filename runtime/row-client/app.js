@@ -1,6 +1,166 @@
 import { sharedChatPanel } from "./src/shared-chat.js";
 import { shellRouteKey, showShellTabs } from "./src/render/template.js";
 
+// Selected records belong to one active route, session and verified descriptor.
+
+const numberKey = (value) =>
+  /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
+const stamp = (value) =>
+  typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+
+function itemParameter(format) {
+  return format === "number" ? "number" : "item";
+}
+
+function selectedKey(url, workload, format, historicKey) {
+  if (!format) return undefined;
+  if (historicKey !== undefined) {
+    return format === "number" ? historicKey : null;
+  }
+  const [name, query] = url.hash.slice(1).split("?", 2);
+  const params = name === workload
+    ? new URLSearchParams(query)
+    : url.searchParams;
+  const values = params.getAll(itemParameter(format));
+  if (!values.length) return undefined;
+  const [value] = values;
+  if (values.length !== 1 || !value || /\p{Cc}/u.test(value)) {
+    return null;
+  }
+  if (format === "number") return numberKey(value) ? `[${value}]` : null;
+  return new TextEncoder().encode(value).length <= 4096 ? value : null;
+}
+
+function itemRoutes(active, request, changed) {
+  let generation = 0;
+  let key;
+  let detail;
+  let events;
+  let pending;
+
+  function stop() {
+    generation++;
+    pending?.abort();
+    pending = undefined;
+    events?.close();
+    events = undefined;
+  }
+
+  function reset() {
+    stop();
+    key = undefined;
+    detail = undefined;
+  }
+
+  function publish(value) {
+    detail = value === undefined ? undefined : { ...value, key };
+    changed();
+  }
+
+  const ownsFrame = (scope, frame) =>
+    frame?.actor?.id === scope.actor && frame.actor.role === scope.role;
+  function watch(scope, selected, initial, current) {
+    const params = new URLSearchParams({
+      workload: scope.workload,
+      key: selected,
+      seen: initial.stamp,
+    });
+    const stream = new EventSource("api/item/subscribe?" + params);
+    events = stream;
+    stream.onmessage = ({ data }) => {
+      if (!current() || events !== stream) return;
+      let frame;
+      try {
+        frame = JSON.parse(data);
+      } catch {
+        frame = null;
+      }
+      if (
+        ownsFrame(scope, frame) && frame.ready === true &&
+        frame.stamp === initial.stamp
+      ) {
+        if (detail?.stamp !== initial.stamp) publish(initial);
+      } else if (
+        ownsFrame(scope, frame) && frame.item?.key === selected &&
+        stamp(frame.stamp)
+      ) {
+        publish(frame);
+      } else {
+        stop();
+        publish({ error: "Item unavailable." });
+      }
+    };
+    stream.onerror = () => {
+      if (!current() || events !== stream) return;
+      const disconnected = stream.readyState === EventSource.CLOSED;
+      if (disconnected) stop();
+      publish({
+        error: disconnected
+          ? "Live item updates stopped. Reopen this item to reconnect."
+          : "Reconnecting to item…",
+      });
+    };
+  }
+
+  async function select(selected, seed, preview) {
+    const scope = active();
+    stop();
+    const turn = generation;
+    key = selected;
+    if (selected === undefined || selected === null || !scope) {
+      publish(selected === null ? { error: "Unknown item" } : undefined);
+      return;
+    }
+    const current = () => turn === generation && active() === scope;
+    const params = new URLSearchParams({
+      workload: scope.workload,
+      key: selected,
+    });
+    const ready = (frame) =>
+      ownsFrame(scope, frame) && frame.item?.key === selected &&
+      stamp(frame.stamp);
+    try {
+      let result = seed;
+      if (!ready(result)) {
+        const controller = new AbortController();
+        pending = controller;
+        publish({
+          loading: true,
+          item: detail?.item?.key === selected ? detail.item : undefined,
+          link: preview,
+        });
+        result = await request("api/item?" + params, {
+          signal: controller.signal,
+        });
+      }
+      if (!current()) return;
+      pending = undefined;
+      if (!ready(result)) throw new Error("The item could not be verified.");
+      publish(result);
+      watch(scope, selected, result, current);
+    } catch (error) {
+      if (current()) {
+        pending = undefined;
+        publish({ error: error.message });
+      }
+    }
+  }
+
+  return {
+    get key() {
+      return key;
+    },
+    get detail() {
+      return detail;
+    },
+    get watching() {
+      return Boolean(events);
+    },
+    select,
+    reset,
+  };
+}
+
 const content = document.querySelector("#content");
 const notice = document.querySelector("#notice");
 const retryButton = document.querySelector("#notice-retry");
@@ -18,8 +178,8 @@ let actor;
 let replyRoot;
 let replyOpener;
 let chatEditor;
-let selectedTopic;
-let topicBoardScroll = 0;
+let itemListScroll = 0;
+let itemScope;
 let worker;
 let rendered;
 let mounted;
@@ -28,7 +188,6 @@ let routeGeneration = 0;
 let searchStream;
 let searchWorker;
 let searchProbe = 0;
-let topicStream;
 let installed;
 let catalogRequest;
 let addressModule;
@@ -201,11 +360,6 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
     }
     state.prediction = prediction;
     if (isCurrent(name, room) || (name === "home" && instance)) render();
-    if (
-      name === "topics" && workload === name && topicDiscussionBehind(state)
-    ) {
-      void openTopic(selectedTopic, false);
-    }
   }
 }
 
@@ -236,7 +390,6 @@ function clearView(state) {
   state.prediction = undefined;
   state.retainStale = undefined;
   state.search = undefined;
-  state.topicDetail = undefined;
   state.revision = -1;
 }
 
@@ -250,6 +403,7 @@ function scopedError(name, room, error) {
       showSharedChat(true);
     }
     clearView(state);
+    clearItems();
     clearTemplate();
     delete content.dataset.viewSource;
     delete content.dataset.revision;
@@ -273,6 +427,7 @@ function status(message, transport) {
 
 function disconnected(name, room, message) {
   if (!isCurrent(name, room)) return;
+  clearItems();
   status(message);
   const state = record(name, room);
   state.fresh = false;
@@ -437,7 +592,7 @@ function subscribe(name, room, recovered = false) {
         ) {
           events.close();
           closeTopicSearch();
-          closeTopicStream();
+          clearItems();
           subscription = undefined;
           actor = undefined;
           records.clear();
@@ -469,6 +624,7 @@ function subscribe(name, room, recovered = false) {
       else void fallback();
       return;
     }
+    if (frame.kind === "snapshot") startItems(name, room, frame.actor);
     acceptView(name, room, baseRevision, base, true);
     status("Live", "scoped");
     recovered = false;
@@ -646,38 +802,74 @@ function roomLabel(view) {
     : "General";
 }
 
-// Undefined is the board. Null names a malformed detail URL.
-function linkedTopic() {
-  if (addressSpace) return addressDestination?.topic;
-  const [page, query] = location.hash.slice(1).split("?", 2);
-  if (page !== "topics") return;
-  const numbers = new URLSearchParams(query).getAll("number");
-  if (!numbers.length) return;
-  const [number] = numbers;
-  return numbers.length === 1 &&
-      /^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number))
-    ? "[" + number + "]"
-    : null;
+const items = itemRoutes(() => itemScope, request, render);
+
+function clearItems() {
+  itemScope = undefined;
+  items.reset();
 }
 
-function showTopicScreen(key) {
-  closeTopicStream();
-  const state = record("topics");
-  selectedTopic = key;
-  if (key !== undefined) closeTopicSearch();
-  if (key) {
-    void openTopic(key, false);
-  } else {
-    state.topicDetail = key === null
-      ? { key, error: "Unknown topic" }
-      : undefined;
-    if (
-      key === undefined && state.search?.query !== undefined && !searchStream
-    ) {
-      searchTopics(state.search.query, true);
+function startItems(name, room, viewer, seededKey, initialDetail) {
+  const display = installed?.descriptor;
+  if (
+    !viewer || room || display?.id !== name || !display.itemRoute || itemScope
+  ) return;
+  const key = linkedItem(name, display.itemRoute);
+  itemScope = {
+    workload: name,
+    actor: viewer.id,
+    role: viewer.role,
+    digest: display.digest,
+  };
+  const seed = initialDetail && key === seededKey
+    ? { ...initialDetail, actor: viewer, item: initialDetail.topic }
+    : undefined;
+  showItemScreen(key, seed);
+}
+
+function linkedItem(name, format) {
+  return selectedKey(
+    new URL(location.href),
+    name,
+    format,
+    addressDestination?.topic,
+  );
+}
+
+function itemPreview(key) {
+  const previous = items.detail?.item;
+  const link = previous?.mentions?.find((row) => row.key === key) ??
+    previous?.backlinks?.find((row) => row.key === key);
+  return link && { $key: key, number: link.number, title: link.title };
+}
+
+function showItemScreen(key, seed) {
+  if (installed?.descriptor.id === "topics") {
+    if (key !== undefined) closeTopicSearch();
+    else {
+      const query = record(workload, instance).search?.query;
+      if (query !== undefined && !searchStream) searchTopics(query, true);
     }
-    render();
   }
+  void items.select(key, seed, itemPreview(key));
+}
+
+function itemHref(name, format, value, legacy) {
+  if (!addressSpace) {
+    return "#" + name + (value === undefined ? "" : "?" +
+      new URLSearchParams({ [itemParameter(format)]: value }));
+  }
+  if (legacy && addressModule) {
+    return value === undefined
+      ? addressModule.topicBoardPath(addressSpace)
+      : addressModule.topicPath(addressSpace, value);
+  }
+  const url = new URL(location.href);
+  url.hash = "";
+  url.search = value === undefined
+    ? ""
+    : new URLSearchParams({ [itemParameter(format)]: value }).toString();
+  return url.href;
 }
 
 function closeTopicSearch() {
@@ -686,13 +878,11 @@ function closeTopicSearch() {
 }
 
 function clearTopicSearch() {
-  closeTopicStream();
+  items.reset();
   const state = record("topics");
   closeTopicSearch();
   state.search = undefined;
-  state.topicDetail = undefined;
   drafts.delete("topic-search");
-  selectedTopic = undefined;
   if (workload === "topics") {
     mounted?.resetLocalForm?.("searchTopics");
     render();
@@ -717,11 +907,7 @@ function searchTopics(query, resume = false) {
   const state = record("topics");
   if (!state.fresh) return;
   closeTopicSearch();
-  if (!resume) {
-    closeTopicStream();
-    selectedTopic = undefined;
-    state.topicDetail = undefined;
-  }
+  if (!resume) items.reset();
   const params = new URLSearchParams({ workload, query, prefix: "true" });
   const stream = new EventSource(`api/search/subscribe?${params}`);
   searchStream = stream;
@@ -788,112 +974,14 @@ function searchTopics(query, resume = false) {
   };
 }
 
-// A comment can bring an off-window topic back into the first 50.
-function topicDiscussionBehind(state) {
-  if (topicStream || state.topicDetail?.loading) return false;
-  const opened = state.topicDetail?.topic;
-  if (!opened?.discussion || opened.key !== selectedTopic) return false;
-  const visible = state.view?.topics.find((row) => row.$key === opened.key);
-  const seen = opened.discussion.commentRevision;
-  return typeof seen === "number"
-    ? visible?.activity?.commentRevision > seen
-    : visible?.activity?.commentCount > opened.discussion.commentCount;
-}
-
-function closeTopicStream() {
-  topicStream?.events.close();
-  topicStream = undefined;
-}
-
-function watchTopic(key, initial) {
-  if (!initial?.stamp || topicStream?.key === key) return;
-  closeTopicStream();
-  const params = new URLSearchParams({ key, seen: initial.stamp });
-  const events = new EventSource("api/topic/subscribe?" + params);
-  topicStream = { key, events };
-  const active = () =>
-    topicStream?.events === events &&
-    workload === "topics" && selectedTopic === key;
-  const update = (detail) => {
-    record("topics").topicDetail = detail;
-    render();
-  };
-  events.onmessage = ({ data }) => {
-    if (!active()) return;
-    let frame;
-    try {
-      frame = JSON.parse(data);
-    } catch {
-      frame = null;
-    }
-    if (frame?.unavailable === true) {
-      closeTopicStream();
-      update({ key, error: "Topic unavailable" });
-    } else if (frame?.ready === true && frame.stamp === initial.stamp) {
-      update(initial);
-    } else if (frame?.topic?.key === key && typeof frame.stamp === "string") {
-      update(frame);
-    } else {
-      closeTopicStream();
-      update({ key, error: "The topic update could not be verified." });
-    }
-  };
-  events.onerror = () => {
-    if (!active()) return;
-    if (events.readyState === EventSource.CLOSED) {
-      closeTopicStream();
-      update({
-        key,
-        error: "Live topic updates stopped. Reopen this topic to reconnect.",
-      });
-    } else {
-      update({ key, error: "Reconnecting to topic…" });
-    }
-  };
-}
-
-async function openTopic(key, navigate = true) {
-  if (navigate) {
-    const number = key.match(/^\[([1-9]\d*)\]$/)?.[1];
-    if (number && addressSpace && addressModule) {
-      visitPath(addressModule.topicPath(addressSpace, number));
-    } else if (number) location.hash = "topics?number=" + number;
-    return;
-  }
-  const state = record("topics");
-  selectedTopic = key;
-  const previous = state.topicDetail?.topic;
-  const linked = previous?.mentions?.find((row) => row.key === key) ??
-    previous?.backlinks?.find((row) => row.key === key);
-  const pending = {
-    key,
-    loading: true,
-    topic: previous?.key === key ? previous : undefined,
-    // A link in the open discussion can already name an off-window topic.
-    link: linked && { $key: key, number: linked.number, title: linked.title },
-  };
-  state.topicDetail = pending;
-  render();
-  try {
-    const result = await request(`api/topic?${new URLSearchParams({ key })}`);
-    if (state.topicDetail === pending) {
-      state.topicDetail = result;
-      if (workload === "topics" && selectedTopic === key) {
-        watchTopic(key, result);
-      }
-      if (topicDiscussionBehind(state)) {
-        void openTopic(key, false);
-        return;
-      }
-    }
-  } catch (error) {
-    if (state.topicDetail === pending) {
-      state.topicDetail = { key, error: error.message };
-    }
-  }
-  if (workload === "topics" && selectedTopic === key) {
-    render();
-  }
+function openItemLink(key) {
+  const format = installed?.descriptor.itemRoute;
+  if (!format) return;
+  const value = format === "number" ? key.match(/^\[([1-9]\d*)\]$/)?.[1] : key;
+  if (!value) return;
+  const href = itemHref(workload, format, value, workload === "topics");
+  if (addressSpace) visitPath(href);
+  else location.hash = href.slice(1);
 }
 
 function toggleReply(root) {
@@ -954,7 +1042,7 @@ const templateHost = {
     } else if (verb === "clearTopicSearch") {
       clearTopicSearch();
     } else if (verb === "openTopic") {
-      if (record("topics").fresh) void openTopic(args.row);
+      if (record("topics").fresh) openItemLink(args.row);
     } else {
       mutate(
         verb,
@@ -965,10 +1053,10 @@ const templateHost = {
           : ["addComment", "editComment", "retractComment"].includes(verb)
           ? () => {
             if (
-              workload === "topics" && selectedTopic === args.topicId &&
-              topicStream?.key !== args.topicId
+              workload === "topics" && items.key === args.topicId &&
+              !items.watching
             ) {
-              void openTopic(args.topicId, false);
+              showItemScreen(args.topicId);
             }
           }
           : undefined,
@@ -1001,7 +1089,7 @@ function invokePresentationAction(verb, args) {
       verb === "openTopic" && typeof args.row === "string" &&
       record("topics").fresh
     ) {
-      void openTopic(args.row);
+      openItemLink(args.row);
     }
   }
 }
@@ -1023,35 +1111,35 @@ function followPath(event) {
 }
 
 function linkCanonicalDestinations() {
-  if (!addressSpace || !addressModule) return;
-  if (workload === "topics") {
-    const board = content.querySelector('.topic-back[href="#topics"]');
-    if (board) {
-      board.href = addressModule.topicBoardPath(addressSpace);
-      board.onclick = followPath;
-    }
-    for (const link of content.querySelectorAll('a[href^="#topics?number="]')) {
-      const number = new URLSearchParams(link.hash.split("?", 2)[1]).get(
-        "number",
-      );
-      if (number) {
-        link.href = addressModule.topicPath(addressSpace, number);
-        link.onclick = followPath;
+  const format = installed?.descriptor.itemRoute;
+  if (format) {
+    const parameter = itemParameter(format);
+    const prefix = "#" + workload + "?" + parameter + "=";
+    const board = "#" + workload;
+    for (const link of content.querySelectorAll("a[href]")) {
+      const raw = link.getAttribute("href");
+      const selected = link.getAttribute("data-item-key");
+      if (selected === null && raw !== board && !raw.startsWith(prefix)) {
+        continue;
       }
+      const value = selected ??
+        (raw === board
+          ? undefined
+          : new URLSearchParams(raw.slice(board.length + 1)).get(parameter));
+      if (value === null) continue;
+      link.href = itemHref(workload, format, value, workload === "topics");
+      if (addressSpace) link.onclick = followPath;
     }
     return;
   }
-  if (workload !== "home") return;
-  for (
-    const link of content.querySelectorAll(
-      'a[href="#fabrichat"], a[href^="#fabrichat?instance="]',
-    )
-  ) {
-    const room = new URLSearchParams(
-      link.hash.slice(link.hash.indexOf("?") + 1),
-    )
-      .get("instance");
-    link.href = addressModule.roomPath(addressSpace, room ?? undefined);
+  if (!addressSpace || !addressModule) return;
+  for (const link of content.querySelectorAll('a[href^="#"]')) {
+    const [target, search] = link.hash.slice(1).split("?", 2);
+    if (!validPatternId(target)) continue;
+    const room = new URLSearchParams(search).get("instance");
+    const legacy = workload === "home" && target === "fabrichat";
+    if (!(legacy || room && addressModule.isSharedRoom(room))) continue;
+    link.href = addressModule.roomPath(addressSpace, target, room ?? undefined);
     link.onclick = followPath;
   }
 }
@@ -1072,13 +1160,13 @@ function render() {
     saving,
     actor?.role,
     state.search,
-    state.topicDetail,
+    items.detail,
     state.fresh,
     busy,
     room,
     replyRoot,
     chatEditor,
-    selectedTopic,
+    items.key,
     view !== state.view,
   ];
   content.dataset.revision = state.revision;
@@ -1088,6 +1176,12 @@ function render() {
   retryButton.disabled = !state.fresh;
   if (rendered?.every((part, index) => part === signature[index])) return;
   rendered = signature;
+  const itemError = items.detail?.error;
+  const topicError = itemError === "Unknown item"
+    ? "Unknown topic"
+    : itemError === "Item unavailable."
+    ? "Topic unavailable"
+    : itemError;
   const context = {
     saving,
     fresh: state.fresh,
@@ -1096,10 +1190,14 @@ function render() {
     actor: actor?.id,
     canWrite: actor?.role === "writer",
     search: state.search,
-    topicDetail: state.topicDetail,
+    topicDetail: items.detail && {
+      ...items.detail,
+      error: topicError,
+      topic: items.detail.item,
+    },
     replyRoot,
     editor: chatEditor,
-    selectedTopic,
+    selectedTopic: items.key,
   };
   const focused = document.activeElement;
   if (!installed || installed.descriptor.id !== workload) {
@@ -1109,8 +1207,7 @@ function render() {
   mounted ??= installed.mount(
     content,
     installed.descriptor,
-    (verb, args, reset) => {
-      const attachments = installed.selectedChatFiles?.(content, verb);
+    (verb, args, reset, attachments) => {
       mutate(verb, args, undefined, (receipt) => {
         reset?.(receipt);
         if (
@@ -1130,22 +1227,33 @@ function render() {
               "renameTopic",
               "editTopicBody",
             ].includes(verb) &&
-            args.topicId === selectedTopic &&
-            topicStream?.key !== args.topicId
-          ) void openTopic(selectedTopic, false);
+            args.topicId === items.key &&
+            !items.watching
+          ) showItemScreen(items.key);
         }
-      }, attachments && { ...attachments, body: installed.composeChatBody });
+      }, attachments);
     },
     (message) => showNotice(message, true),
     installed.presentation ? invokePresentationAction : undefined,
+    installed.bindComposer,
   );
   mounted.update({
     view: installed.presentation ? installed.presentation(view, context) : view,
+    allowAttachments: state.fresh && context.canWrite &&
+      view.composeFiles === true,
     canWrite: context.canWrite,
     fresh: state.fresh,
     saving,
     busy,
+    item: items.key === undefined ? undefined : items.detail,
   });
+  if (installed.descriptor.itemRoute && !installed.presentation) {
+    installed.renderItemDetail(
+      content,
+      items.key === undefined ? undefined : items.detail,
+      "#" + workload,
+    );
+  }
   installed.chatFiles?.(content, view, {
     instance,
     editor: chatEditor,
@@ -1232,7 +1340,7 @@ function route() {
     workload = undefined;
     instance = undefined;
     closeTopicSearch();
-    closeTopicStream();
+    clearItems();
     subscription?.events?.close();
     subscription = undefined;
     showSharedChat(false);
@@ -1258,29 +1366,39 @@ function changeRoute() {
     document.querySelector("nav [data-start-page]")?.dataset.workload ??
       startupPatterns.keys().next().value;
   const next = validPatternId(requested) ? requested : preferred;
+  const nextInstance = addressSpace
+    ? addressDestination?.instance
+    : (hash ? new URLSearchParams(search) : query).get("instance") || undefined;
   const locationUrl = new URL(location.href);
   const shellKey = shellRouteKey(locationUrl, addressSpace);
   if (
-    next && next === workload && shellKey === shellPath &&
+    next && next === workload && nextInstance === instance &&
+    shellKey === shellPath &&
     record(workload, instance).fresh &&
+    (!installed?.descriptor.itemRoute ||
+      linkedItem(next, installed.descriptor.itemRoute) === items.key) &&
     showShellTabs(content, locationUrl, addressSpace, followPath)
   ) return;
   shellPath = shellKey;
-  if (next === "topics" && workload === "topics" && record("topics").fresh) {
-    const topic = linkedTopic();
-    if (topic !== selectedTopic) {
-      if (selectedTopic === undefined) topicBoardScroll = globalThis.scrollY;
-      showTopicScreen(topic);
+  if (
+    next === workload && installed?.descriptor.itemRoute && itemScope &&
+    nextInstance === undefined && instance === undefined &&
+    record(workload, instance).fresh
+  ) {
+    const selected = linkedItem(next, installed.descriptor.itemRoute);
+    if (selected !== items.key) {
+      if (items.key === undefined) itemListScroll = globalThis.scrollY;
+      showItemScreen(selected);
       requestAnimationFrame(() => {
-        if (workload !== "topics" || selectedTopic !== topic) return;
+        if (workload !== next || items.key !== selected) return;
         const destination = content.querySelector(
-          topic === undefined ? ".topic-board h2" : ".topic-detail",
+          selected === undefined ? "[data-item-list] h2" : "[data-item-detail]",
         );
         if (destination) {
           destination.tabIndex = -1;
           destination.focus({ preventScroll: true });
         }
-        globalThis.scrollTo(0, topic === undefined ? topicBoardScroll : 0);
+        globalThis.scrollTo(0, selected === undefined ? itemListScroll : 0);
       });
     }
     return;
@@ -1292,7 +1410,7 @@ function changeRoute() {
   if (!workload) {
     clearTemplate();
     closeTopicSearch();
-    closeTopicStream();
+    clearItems();
     subscription?.events?.close();
     subscription = undefined;
     void openInstalled(++routeGeneration);
@@ -1300,22 +1418,12 @@ function changeRoute() {
   }
   document.querySelector("#pattern-source").hidden = false;
   installed = undefined;
-  if (workload === "topics") {
-    selectedTopic = linkedTopic();
-    record("topics").topicDetail = selectedTopic === null
-      ? { key: null, error: "Unknown topic" }
-      : undefined;
-  }
   document.getElementById("pattern-source").href = "./source/" + workload;
-  instance = addressSpace
-    ? addressDestination?.instance
-    : workload === "fabrichat"
-    ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
-    : undefined;
+  instance = nextInstance;
   replyRoot = undefined;
   chatEditor = undefined;
   closeTopicSearch();
-  closeTopicStream();
+  clearItems();
   subscription?.events?.close();
   subscription = undefined;
   const state = record(workload, instance);
@@ -1355,7 +1463,9 @@ async function prepareRenderer(name, display, current) {
     throw new Error("This pattern is unavailable.");
   }
   // deno-lint-ignore cf-imports/no-inline-module-import -- Verified displays use the shared renderer.
-  const { mountInstalled } = await import("./src/render/installed.js");
+  const { mountInstalled, renderItemDetail } = await import(
+    "./src/render/installed.js"
+  );
   if (!current()) return;
   heading(
     display.title ?? name,
@@ -1366,8 +1476,12 @@ async function prepareRenderer(name, display, current) {
   const wrapper = display.template?.[0];
   let presentation;
   let chatFiles;
-  let selectedChatFiles;
-  let composeChatBody;
+  let bindComposer;
+  if (display.verbs.some((verb) => verb.acceptsAttachments === true)) {
+    // deno-lint-ignore cf-imports/no-inline-module-import -- Only checked attachment verbs need file selection.
+    ({ bindComposer } = await import("./src/render/attachments.js"));
+    if (!current()) return;
+  }
   if (wrapper?.presentation) {
     if (
       wrapper.presentation !== name || !["fabrichat", "topics"].includes(name)
@@ -1382,8 +1496,6 @@ async function prepareRenderer(name, display, current) {
     presentation = adapters.authoredModels[name];
     if (name === "fabrichat") {
       chatFiles = adapters.renderChatFiles;
-      selectedChatFiles = adapters.selectedChatFiles;
-      composeChatBody = adapters.composeChatBody;
     }
   }
   if (display.presentationStyle === name) {
@@ -1396,11 +1508,11 @@ async function prepareRenderer(name, display, current) {
       ? { ...display, template: wrapper.children }
       : display,
     mount: mountInstalled,
+    renderItemDetail,
     key: rendererKey,
     presentation,
     chatFiles,
-    selectedChatFiles,
-    composeChatBody,
+    bindComposer,
   };
   clearTemplate();
 }
@@ -1463,7 +1575,9 @@ async function boot(name, room, generation) {
     preloadRenderer("./src/render/presentation.js");
   }
   const params = scope(name, room);
-  const firstTopic = name === "topics" ? linkedTopic() : undefined;
+  const firstTopic = name === "topics"
+    ? linkedItem(name, startupPatterns.get(name)?.dataset.itemRoute)
+    : undefined;
   if (firstTopic) params.set("topic", firstTopic);
   const role = new URLSearchParams(location.search).get("role");
   if (role === "reader") params.set("role", role);
@@ -1476,20 +1590,15 @@ async function boot(name, room, generation) {
       actor &&
       (actor.id !== initial.actor.id || actor.role !== initial.actor.role)
     ) {
+      clearItems();
       records.clear();
       drafts.clear();
       clearTemplate();
-      selectedTopic = undefined;
       replyRoot = undefined;
       chatEditor = undefined;
     }
     actor = initial.actor;
-    if (name === "topics") {
-      selectedTopic = linkedTopic();
-      if (firstTopic && selectedTopic === firstTopic && initial.topicDetail) {
-        record(name, room).topicDetail = initial.topicDetail;
-      }
-    }
+    startItems(name, room, initial.actor, firstTopic, initial.topicDetail);
     record(name, room).retainStale = initial.retainStale === true && !room &&
         actor.role === "writer"
       ? { actor: actor.id, digest: initial.descriptor.digest }
@@ -1502,15 +1611,11 @@ async function boot(name, room, generation) {
     if (current()) {
       subscribe(name, room);
       const query = record(name, room).search?.query;
-      if (name === "topics") {
-        const linked = linkedTopic();
-        if (linked !== undefined) {
-          const detail = record(name, room).topicDetail;
-          if (!detail) showTopicScreen(linked);
-          else watchTopic(linked, detail);
-        } else if (query !== undefined && !searchStream) {
-          searchTopics(query, true);
-        }
+      if (
+        name === "topics" && items.key === undefined && query !== undefined &&
+        !searchStream
+      ) {
+        searchTopics(query, true);
       }
     }
   } catch (error) {
@@ -1534,7 +1639,7 @@ addEventListener("pagehide", (event) => {
   if (!event.persisted) return;
   routeGeneration++;
   closeTopicSearch();
-  closeTopicStream();
+  clearItems();
   subscription?.events?.close();
   subscription = undefined;
   for (const state of records.values()) {
@@ -1557,7 +1662,7 @@ addEventListener("offline", () => {
   discardFirstPreload();
   routeGeneration++;
   closeTopicSearch();
-  closeTopicStream();
+  clearItems();
   subscription?.events?.close();
   subscription = undefined;
   disconnected(workload, instance, "Offline");

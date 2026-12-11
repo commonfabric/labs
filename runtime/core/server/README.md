@@ -115,6 +115,19 @@ writes or deletes that same scoped row marks its carry evidence as superseded in
 the same transaction. The retained Lunch Poll migration uses the shared recipe
 and keeps its original provenance table readable.
 
+## Open a checked item route
+
+`publicItemRoute("key")` enables local selection over the same pattern's checked
+`publicRecordLookup`. An authored list can mark links with `data-item-key` and
+its container with `data-item-list`. The browser encodes keys for navigation and
+reads the selected item through the authenticated item endpoint and its
+subscription. Navigation, an offline transition, or a principal change clears
+the previous item before it can render again.
+
+Topics declares the numeric tuple variant. The historical `/top/<number>`
+address still opens the archived discussion, with its existing viewer and writer
+controls.
+
 ## Search a declared public projection
 
 An authored pattern can declare
@@ -498,6 +511,25 @@ Other relations still use JSON. Plan-derived layouts, independent
 visibility-class indexes and numeric key encoding, and production durability and
 page-read targets remain open.
 
+### Checked room directory bindings
+
+A startup catalog can give an actor-private, nonpredictive pattern a
+`roomDirectory` binding to one local workload with owner-selected shared roster
+admission. The descriptor names the room relation and view fields, the
+actor-owned selection and favorite relations, and the two handlers that consume
+a room key. Each room still needs its owner's explicit destination binding.
+Listing and handler input use the current actor's roster generation. Revoke and
+regrant clear the affected actor's preferences and send only that actor a
+directory update.
+
+The binding is pinned in the store. Independently installed public room programs
+can receive these references from a private startup catalog entry.
+
+These contracts cover local rosters and user-owned room records. Creation of
+shared roster records still uses the existing room management endpoint. Outside
+the held Home and FabriChat built-in policy, the bindings refuse label-governed
+stores.
+
 ## FabriChat composer attachments
 
 Select and remove attachments in either the room or thread composer. Text is
@@ -541,6 +573,10 @@ collection row in the bundled handler. A declared companion marker must share
 its key and checked reference. A bundled verb is available only through this
 endpoint. The host resolves the declared mapping after scope admission, and the
 canonical verb, file fingerprints and retry ID identify the original outcome.
+The descriptor marks each public composer verb with `acceptsAttachments`. The
+browser offers file selection on each form for that verb when the current view
+permits composing. Each form keeps its own selection until its submission
+succeeds or access ends.
 
 FabriChat declares its existing send and reply mappings in the startup catalog.
 Its earlier receipts, membership flow, and attachment bytes carry forward. Local

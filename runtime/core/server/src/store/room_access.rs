@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Change, Program, Store, row_storage};
+use super::{Change, Program, Store};
 use crate::{Failure, Result, session_role::Session};
 
 pub(super) fn install(db: &Connection) -> Result<()> {
@@ -25,6 +25,9 @@ pub(super) fn install(db: &Connection) -> Result<()> {
          ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS shared_room_admission(
            workload TEXT PRIMARY KEY, mode TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_room_directory(
+           workload TEXT PRIMARY KEY, descriptor TEXT NOT NULL
          ) STRICT, WITHOUT ROWID;
          CREATE TABLE IF NOT EXISTS shared_room_adoption(
            singleton INTEGER PRIMARY KEY CHECK(singleton=1)
@@ -93,7 +96,7 @@ pub(super) fn pin(tx: &Transaction<'_>, workload: &str, program: &Program) -> Re
             params![workload, next],
         )?;
     }
-    Ok(())
+    super::room_directory::pin(tx, workload, program)
 }
 
 pub(super) fn adopt_legacy(
@@ -119,24 +122,11 @@ fn store_scope(room: Uuid) -> String {
     format!("shared/{room}")
 }
 
-fn home_at_revision(program: &Program, minimum: u64) -> bool {
-    program.digest == super::upgrade::HOME_V5
-        && program
-            .field_lock
-            .as_ref()
-            .and_then(|lock| lock["revision"].as_u64())
-            .is_some_and(|revision| revision >= minimum)
-}
-
-pub(super) fn home_directory(program: &Program) -> bool {
-    home_at_revision(program, 8)
-}
-
-pub(super) fn home_shared_favorites(program: &Program) -> bool {
-    home_at_revision(program, 9)
-}
-
-fn admitted_title(connection: &Connection, actor: &Session, room: Uuid) -> Result<Option<String>> {
+pub(super) fn admitted_title(
+    connection: &Connection,
+    actor: &Session,
+    room: Uuid,
+) -> Result<Option<String>> {
     Ok(connection
         .query_row(
             "SELECT title FROM shared_chat_rooms WHERE id=?1 AND
@@ -149,21 +139,31 @@ fn admitted_title(connection: &Connection, actor: &Session, room: Uuid) -> Resul
         .optional()?)
 }
 
-pub(super) fn admitted_home_room(
-    tx: &Transaction<'_>,
+pub(super) fn bound(db: &Connection, room: Uuid, workload: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM shared_room_workloads WHERE room=?1 AND workload=?2)",
+        params![room.to_string(), workload],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn listed_for(
+    db: &Connection,
     actor: &Session,
-    key: &str,
-) -> Result<Option<String>> {
-    let Some(room) = key
-        .strip_prefix("shared:")
-        .and_then(|value| value.parse::<Uuid>().ok())
-    else {
-        return Ok(None);
-    };
-    if key != format!("shared:{room}") {
-        return Ok(None);
-    }
-    admitted_title(tx, actor, room)
+    target: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut query = db.prepare_cached(
+        "SELECT r.id,r.title FROM shared_chat_rooms r JOIN shared_room_workloads w ON w.room=r.id
+         WHERE w.workload=?1 AND r.owner=?2
+         UNION ALL SELECT r.id,r.title FROM shared_chat_members m
+         JOIN shared_chat_rooms r ON r.id=m.room JOIN shared_room_workloads w ON w.room=m.room
+         WHERE w.workload=?1 AND m.actor=?2 AND m.generation=(SELECT generation FROM writer_meta WHERE singleton=1)
+         ORDER BY title,id")?;
+    Ok(query
+        .query_map(params![target, actor.id], |r| {
+            Ok((format!("shared:{}", r.get::<_, String>(0)?), r.get(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub(super) fn admitted(
@@ -175,11 +175,7 @@ pub(super) fn admitted(
 ) -> Result<(String, String)> {
     if program.room_admission.is_none()
         || !program.legacy_room_authority && super::has_cfc_metadata(tx)?
-        || !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM shared_room_workloads WHERE room=?1 AND workload=?2)",
-            params![room.to_string(), workload],
-            |row| row.get::<_, bool>(0),
-        )?
+        || !bound(tx, room, workload)?
     {
         return Err(unknown());
     }
@@ -218,70 +214,24 @@ fn listed(db: &Connection, actor: &Session) -> Result<Vec<(String, String, bool)
     Ok(rooms)
 }
 
-pub(super) fn extend_home(tx: &Transaction<'_>, actor: &Session, view: &mut Value) -> Result<()> {
-    let shared: Vec<_> = listed(tx, actor)?
-        .into_iter()
-        .map(|(id, title, _)| (format!("shared:{id}"), title))
-        .collect();
-    let titles: BTreeMap<_, _> = shared
-        .iter()
-        .map(|(key, title)| (key.as_str(), title))
-        .collect();
-    if view["activeRoom"]
-        .as_str()
-        .is_some_and(|key| key.starts_with("shared:") && !titles.contains_key(key))
-    {
-        view["activeRoom"] = Value::Null;
+fn notify_directories(
+    tx: &Transaction<'_>,
+    programs: &BTreeMap<String, Program>,
+    actor: &str,
+    room: Uuid,
+    clear: bool,
+    target: Option<&str>,
+    changes: &mut Vec<Change>,
+) -> Result<()> {
+    for (workload, program) in programs {
+        if let Some(directory) = &program.room_directory
+            && target.is_none_or(|target| directory.destination == target)
+            && let Some(change) = directory.notify(tx, program, workload, actor, room, clear)?
+        {
+            changes.push(change);
+        }
     }
-    let favorites = view["favorites"]
-        .as_array_mut()
-        .ok_or_else(|| Failure::internal("Missing Home favorites"))?;
-    favorites.retain_mut(|favorite| {
-        let Some(key) = favorite["$key"]
-            .as_str()
-            .filter(|key| key.starts_with("shared:"))
-        else {
-            return true;
-        };
-        let Some(title) = titles.get(key) else {
-            return false;
-        };
-        favorite["title"] = json!(title);
-        favorite["sharedRoom"] = json!(true);
-        true
-    });
-    let rooms = view["rooms"]
-        .as_array_mut()
-        .ok_or_else(|| Failure::internal("Missing Home room rows"))?;
-    rooms.extend(
-        shared
-            .into_iter()
-            .map(|(key, title)| json!({"$key":key,"title":title,"sharedRoom":true})),
-    );
     Ok(())
-}
-
-fn clear_room_preferences(tx: &Transaction<'_>, actor: &str, room: Uuid) -> Result<()> {
-    let key = format!("shared:{room}");
-    if row_storage::seek(tx, "home", actor, "activations", actor)?
-        .is_some_and(|row| row.get("roomId").and_then(Value::as_str) == Some(&key))
-    {
-        row_storage::write(tx, "home", actor, "activations", actor, None)?;
-    }
-    let favorite = json!([actor, key]).to_string();
-    row_storage::write(tx, "home", actor, "favorites", &favorite, None)?;
-    Ok(())
-}
-
-fn update_home(tx: &Transaction<'_>, actor: &str) -> Result<Option<Change>> {
-    let modified = tx.execute(
-        "UPDATE spaces SET revision=revision+1 WHERE workload='home' AND scope=?1",
-        [actor],
-    )?;
-    Ok((modified != 0).then(|| Change {
-        workload: "home".into(),
-        scope: actor.into(),
-    }))
 }
 
 impl Store {
@@ -317,7 +267,6 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
-        let directory = self.programs.get("home").is_some_and(home_directory);
         let mut changes = Vec::new();
         match command {
             Command::Create { room, title } => {
@@ -341,9 +290,15 @@ impl Store {
                     }
                 } else {
                     bind_workload(&tx, room, workload)?;
-                    if directory {
-                        changes.extend(update_home(&tx, &actor.id)?);
-                    }
+                    notify_directories(
+                        &tx,
+                        &self.programs,
+                        &actor.id,
+                        room,
+                        false,
+                        Some(workload),
+                        &mut changes,
+                    )?;
                 }
             }
             Command::Grant { room, member } => {
@@ -359,20 +314,27 @@ impl Store {
                      WHERE shared_chat_members.generation<>excluded.generation",
                     params![room.to_string(), member],
                 )?;
-                if granted != 0 && directory {
+                if granted != 0 {
                     // A new grant must discard preferences from any restored old grant.
-                    clear_room_preferences(&tx, &member, room)?;
-                    changes.extend(update_home(&tx, &member)?);
+                    notify_directories(
+                        &tx,
+                        &self.programs,
+                        &member,
+                        room,
+                        true,
+                        None,
+                        &mut changes,
+                    )?;
                 }
             }
             Command::Revoke { room, member } => {
                 let member = member.to_string();
                 require_owner(&tx, actor, room, &member)?;
-                remove_member(&tx, room, &member, directory, &mut changes)?;
+                remove_member(&tx, room, &member, &self.programs, &mut changes)?;
             }
             Command::Leave { room } => {
                 admitted_title(&tx, actor, room)?.ok_or_else(unknown)?;
-                if !remove_member(&tx, room, &actor.id, directory, &mut changes)? {
+                if !remove_member(&tx, room, &actor.id, &self.programs, &mut changes)? {
                     return Err(unknown());
                 }
             }
@@ -386,7 +348,32 @@ impl Store {
                 {
                     return Err(unknown());
                 }
-                bind_workload(&tx, room, &workload)?;
+                if bind_workload(&tx, room, &workload)? {
+                    notify_directories(
+                        &tx,
+                        &self.programs,
+                        &actor.id,
+                        room,
+                        false,
+                        Some(&workload),
+                        &mut changes,
+                    )?;
+                    let mut members = tx.prepare_cached("SELECT actor FROM shared_chat_members
+                        WHERE room=?1 AND generation=(SELECT generation FROM writer_meta WHERE singleton=1)")?;
+                    for member in
+                        members.query_map([room.to_string()], |row| row.get::<_, String>(0))?
+                    {
+                        notify_directories(
+                            &tx,
+                            &self.programs,
+                            &member?,
+                            room,
+                            false,
+                            Some(&workload),
+                            &mut changes,
+                        )?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -398,7 +385,7 @@ fn remove_member(
     tx: &Transaction<'_>,
     room: Uuid,
     member: &str,
-    directory: bool,
+    programs: &BTreeMap<String, Program>,
     changes: &mut Vec<Change>,
 ) -> Result<bool> {
     let removed = tx.execute(
@@ -406,10 +393,7 @@ fn remove_member(
         params![room.to_string(), member],
     )? != 0;
     if removed {
-        if directory {
-            clear_room_preferences(tx, member, room)?;
-            changes.extend(update_home(tx, member)?);
-        }
+        notify_directories(tx, programs, member, room, true, None, changes)?;
         let scope = store_scope(room);
         let mut query = tx.prepare_cached(
             "SELECT workload FROM shared_room_workloads WHERE room=?1 ORDER BY workload",
@@ -424,12 +408,11 @@ fn remove_member(
     Ok(removed)
 }
 
-fn bind_workload(tx: &Transaction<'_>, room: Uuid, workload: &str) -> Result<()> {
-    tx.execute(
+fn bind_workload(tx: &Transaction<'_>, room: Uuid, workload: &str) -> Result<bool> {
+    Ok(tx.execute(
         "INSERT OR IGNORE INTO shared_room_workloads VALUES(?1,?2)",
         params![room.to_string(), workload],
-    )?;
-    Ok(())
+    )? != 0)
 }
 
 fn is_owner(tx: &Transaction<'_>, actor: &Session, room: Uuid) -> Result<bool> {

@@ -98,6 +98,14 @@ time. M6.6 needs all of them.
   is in. Until then a rule across spaces runs only where the trigger's
   label already flows to everything the rule writes, checked statically.
 
+Configured public rules keep source order within each destination. The
+dispatcher seeks the oldest pending ingress position across that
+destination's operation digests. An unavailable destination backs off
+independently, so another destination can commit and acknowledge its own
+events. The local fixture locks the first destination's writer, delivers two
+events to the second, then removes the blocked route and records refusals
+without touching that destination's inbox.
+
 ### M6.4 The directory, and waking
 
 - [ ] **Goal.** The server keeps a directory of its spaces with, for each

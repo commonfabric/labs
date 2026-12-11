@@ -155,7 +155,6 @@ jobs:
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_view.py target/debug/commonfabric-row-server
           python3 -B server/tests/attachment_migration.py target/debug/commonfabric-row-server
-          python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_conversion.py target/debug/commonfabric-row-server
@@ -173,6 +172,7 @@ jobs:
           python3 -B server/tests/transform_recovery.py target/debug/commonfabric-row-server
           python3 -B server/tests/tool_adapters.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
+          python3 -B server/tests/lunch_paired_delivery.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rules.py target/debug/commonfabric-row-server
           python3 -B server/tests/public_rule_peers.py target/debug/commonfabric-row-server
@@ -202,6 +202,7 @@ jobs:
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
           python3 -B server/tests/home_favorites.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/room_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/presentation_cutover.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_visits.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_card.py target/debug/commonfabric-row-server --browser
@@ -217,12 +218,15 @@ jobs:
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server
+          python3 -B server/tests/room_directory.py target/debug/commonfabric-row-server
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
+          python3 -B server/tests/item_route.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser

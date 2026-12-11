@@ -12,6 +12,7 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
   publicSearchLookup,
@@ -282,6 +283,8 @@ const retractLink = handler<RetractLink, Pick<Board, "topicLinks">>(
   },
 );
 
+export const selectedScreen = publicItemRoute("number");
+
 export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",
   "title",
@@ -336,7 +339,11 @@ export default pattern<Board, Output>((
       <div className="topics topics-editorial">
         {view.detailScreen
           ? (
-            <section className="topic-detail" aria-label="Topic detail">
+            <section
+              className="topic-detail"
+              data-item-detail=""
+              aria-label="Topic detail"
+            >
               <a className="topic-back" href="#topics">Back to board</a>
               {view.topicNotice && (
                 <p className="meta" role="status">{view.topicNotice}</p>
@@ -391,8 +398,8 @@ export default pattern<Board, Output>((
                                     {part.link
                                       ? (
                                         <a
-                                          href={"#topics?number=" +
-                                            part.routeNumber}
+                                          href="#topics"
+                                          data-item-key={part.routeNumber}
                                         >
                                           {part.text}
                                         </a>
@@ -527,7 +534,8 @@ export default pattern<Board, Output>((
                             <a
                               key={reference.$key}
                               className="text-button"
-                              href={"#topics?number=" + reference.routeNumber}
+                              href="#topics"
+                              data-item-key={reference.routeNumber}
                             >
                               {reference.label}
                             </a>
@@ -656,7 +664,8 @@ export default pattern<Board, Output>((
                           <a
                             key={backlink.$key}
                             className="text-button"
-                            href={"#topics?number=" + backlink.routeNumber}
+                            href="#topics"
+                            data-item-key={backlink.routeNumber}
                           >
                             {backlink.label}
                           </a>
@@ -669,7 +678,11 @@ export default pattern<Board, Output>((
             </section>
           )
           : (
-            <section className="topic-board" aria-label="Topic board">
+            <section
+              className="topic-board"
+              data-item-list=""
+              aria-label="Topic board"
+            >
               <div className="topic-board-header">
                 <h2>Board</h2>
                 <form className="form" onSubmit={submit(verbs.searchTopics)}>
@@ -711,7 +724,8 @@ export default pattern<Board, Output>((
                           )}
                         </div>
                         <a
-                          href={"#topics?number=" + topic.routeNumber}
+                          href="#topics"
+                          data-item-key={topic.routeNumber}
                           className="topic-link"
                           aria-label={topic.label}
                         >

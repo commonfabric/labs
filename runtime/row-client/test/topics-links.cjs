@@ -14,7 +14,7 @@ async function check(origin, number) {
     const url = new URL("/default/top/" + number, origin).href;
     const peerDetailRequests = [];
     peer.on("request", (request) => {
-      if (new URL(request.url()).pathname.endsWith("/api/topic")) {
+      if (new URL(request.url()).pathname.endsWith("/api/item")) {
         peerDetailRequests.push(request.url());
       }
     });

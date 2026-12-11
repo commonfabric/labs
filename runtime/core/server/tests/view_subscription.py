@@ -82,7 +82,7 @@ def apply_patch(state, patch):
 
 
 class Subscription:
-    def __init__(self, actor, workload, instance, response):
+    def __init__(self, actor, workload, instance, response, role):
         self.actor = actor
         self.workload = workload
         self.instance = instance
@@ -90,9 +90,9 @@ class Subscription:
         frame = read_frame(response)
         assert frame["kind"] == "snapshot", frame
         assert type(frame["revision"]) is int and frame["revision"] >= 0, frame
-        keys = {"view", "prediction"} if workload == "lunch_poll" else {"view"}
+        keys = {"view", "prediction"} if workload == "lunch_poll" and role == "writer" else {"view"}
         assert set(frame) == {"kind", "revision", "actor"} | keys, frame
-        assert frame["actor"] == {"id": actor.id, "role": "writer"}, frame
+        assert frame["actor"] == {"id": actor.id, "role": role}, frame
         self.revision = frame["revision"]
         self.state = {key: frame[key] for key in keys}
         self.assert_fresh()
@@ -102,6 +102,8 @@ class Subscription:
             self.actor.port, route("view", self.workload, self.instance), self.actor.cookie
         )
         assert fresh["ok"] is True, fresh
+        if self.workload == "lunch_poll":
+            assert set(fresh) == {"ok", "revision", "actor"} | self.state.keys(), fresh
         assert fresh["revision"] == self.revision, (fresh["revision"], self.revision)
         state = {"view": fresh["view"]}
         if "prediction" in fresh:
@@ -126,7 +128,7 @@ class Subscription:
 
 
 @contextmanager
-def subscribe(actor, workload, instance=None, *, status=200):
+def subscribe(actor, workload, instance=None, *, status=200, role="writer"):
     connection = http.client.HTTPConnection("127.0.0.1", actor.port, timeout=5)
     try:
         headers = {"Accept": "text/event-stream"}
@@ -142,7 +144,7 @@ def subscribe(actor, workload, instance=None, *, status=200):
                 yield None
             else:
                 assert response.headers["Content-Type"].startswith("text/event-stream")
-                yield Subscription(actor, workload, instance, response)
+                yield Subscription(actor, workload, instance, response, role)
     finally:
         connection.close()
 

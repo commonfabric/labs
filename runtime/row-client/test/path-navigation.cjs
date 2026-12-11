@@ -32,7 +32,7 @@ async function checkTopics(page, origin, space) {
   await page.locator('#connection[data-transport="scoped"]').waitFor();
   page.off("request", recordCold);
   assert.equal(
-    coldRequests.some((url) => url.pathname.endsWith("/api/topic")),
+    coldRequests.some((url) => url.pathname.endsWith("/api/item")),
     false,
   );
   const shellRequests = [];
@@ -108,7 +108,7 @@ async function run(origin, mode) {
     requests.length = 0;
     await checkTopics(page, origin, name);
     assert.ok(requests.includes(base + "api/first"));
-    assert.ok(requests.includes(base + "api/topic"));
+    assert.ok(requests.includes(base + "api/item"));
     assert.ok(requests.includes(base + "src/address.js"));
     if (mode === "named") {
       assert.equal(requests.some((path) => path.startsWith("/api/")), false);

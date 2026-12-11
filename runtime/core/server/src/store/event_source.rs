@@ -10,7 +10,7 @@ pub(super) struct EventSource<'a> {
     pub image: &'a std::cell::RefCell<super::image::PartitionImage>,
     pub workload: &'a str,
     pub scope: &'a str,
-    pub admitted_room: Option<(&'a str, &'a str)>,
+    pub admitted_room: Option<(&'a str, &'a str, &'a str)>,
     pub layouts: &'a BTreeMap<String, super::collection_layout::Layout>,
 }
 
@@ -28,8 +28,8 @@ impl RowSource for EventSource<'_> {
     }
 
     fn seek(&self, relation: &str, key: &str) -> Result<Option<Map<String, Value>>, String> {
-        if relation == "rooms"
-            && let Some((target, title)) = self.admitted_room
+        if let Some((bound, target, title)) = self.admitted_room
+            && relation == bound
             && key == target
         {
             return Ok(Some(Map::from_iter([(

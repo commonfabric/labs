@@ -493,6 +493,19 @@ async fn topic_detail(
     .await
 }
 
+async fn item_detail(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<PublicRecordQuery>,
+) -> Result<Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |db| {
+        let actor = authenticated(db, token.as_deref())?;
+        Ok(Json(db.item_detail(&query.workload, &query.key, &actor)?))
+    })
+    .await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicRecordQuery {
@@ -1346,6 +1359,8 @@ fn routes(app: App) -> Router {
         .route("/api/chat-files/{id}", get(chat_files::download))
         .route("/api/topic", get(topic_detail))
         .route("/api/record", get(public_record))
+        .route("/api/item", get(item_detail))
+        .route("/api/item/subscribe", get(subscription::item))
         .route("/api/topic/subscribe", get(subscription::topic))
         .route("/api/topics/page", post(set_topic_card_limit))
         .route("/api/search", get(search_public))

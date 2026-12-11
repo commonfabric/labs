@@ -141,6 +141,7 @@ export class Lowering {
   > = Object.create(null);
   template?: TemplateNode[];
   publicReferenceLookup?: PublicReferenceLookup;
+  publicItemRoute?: "key" | "number";
   publicRecordLookup?: { window: string; fields: string[] };
   publicSearchLookup?: {
     window: string;
@@ -394,6 +395,27 @@ export class Lowering {
               window: this.#referenceName(window),
               fields,
             };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "publicItemRoute",
+              prototype,
+              1,
+            )
+          ) {
+            const key = declaration.initializer.arguments[0];
+            if (
+              this.publicItemRoute || !ts.isStringLiteral(key) ||
+              (key.text !== "key" && key.text !== "number")
+            ) {
+              refuse(
+                declaration,
+                "Declare one supported public item key format",
+              );
+            }
+            this.publicItemRoute = key.text;
             continue;
           }
           if (

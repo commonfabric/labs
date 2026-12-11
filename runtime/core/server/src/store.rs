@@ -38,6 +38,7 @@ mod public_rules;
 mod public_search;
 mod reference_lookup;
 pub(crate) mod room_access;
+mod room_directory;
 mod row_storage;
 mod scalar_observation;
 mod source_debug;
@@ -46,6 +47,7 @@ mod topics_links;
 mod topics_mentions;
 mod topics_search;
 pub(crate) mod transform;
+pub(crate) use public_record::ItemKey;
 pub(crate) use public_search::Window as PublicSearchWindow;
 pub(crate) mod upgrade;
 pub(crate) mod wal;
@@ -103,6 +105,7 @@ pub(crate) struct Program {
     pub(crate) display: Arc<Value>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
+    pub(crate) item_key: Option<ItemKey>,
     public_search: Option<Box<public_search::Binding>>,
     pub(crate) startup_description: String,
     pub(crate) startup_default: bool,
@@ -119,6 +122,8 @@ pub(crate) struct Program {
     attachment_view: Option<Box<chat_files::Projection>>,
     legacy_attachment_authority: bool,
     room_admission: Option<room_access::Admission>,
+    room_directory: Option<Box<room_directory::Directory>>,
+    retained_room_directory: bool,
     legacy_room_authority: bool,
     layout_source: Value,
     text_layout: Option<(String, locked_text::Layout)>,
@@ -191,6 +196,8 @@ impl Program {
             attachment_view: None,
             legacy_attachment_authority: false,
             room_admission: None,
+            room_directory: None,
+            retained_room_directory: false,
             legacy_room_authority: false,
             layout_source: json!({}),
             text_layout: None,
@@ -208,6 +215,7 @@ impl Program {
             display: Arc::default(),
             reference_lookup: None,
             public_record: None,
+            item_key: None,
             public_search: None,
             startup_description: String::new(),
             startup_default: false,
@@ -563,6 +571,41 @@ impl Store {
         let saved = lookup.read(&tx, workload, program, key)?;
         tx.commit()?;
         Ok(json!({"ok":true,"record":saved.projection}))
+    }
+
+    pub(crate) fn item_detail(
+        &mut self,
+        workload: &str,
+        key: &str,
+        actor: &Session,
+    ) -> Result<Value> {
+        let program = self
+            .programs
+            .get(workload)
+            .ok_or_else(public_record::unknown)?;
+        let format = program.item_key.ok_or_else(public_record::unknown)?;
+        if !format.valid(key) {
+            return Err(public_record::unknown());
+        }
+        if workload == "topics" && program.display["template"][0]["presentation"] == "topics" {
+            let mut reply = self.topic_detail(key, actor)?;
+            reply["item"] = reply["topic"].take();
+            reply
+                .as_object_mut()
+                .expect("item reply object")
+                .remove("topic");
+            reply["actor"] = json!(actor);
+            return Ok(reply);
+        }
+        let mut reply = self.public_record(workload, key)?;
+        reply["item"] = reply["record"].take();
+        reply
+            .as_object_mut()
+            .expect("item reply object")
+            .remove("record");
+        reply["stamp"] = json!(hash(reply["item"].to_string().as_bytes()));
+        reply["actor"] = json!(actor);
+        Ok(reply)
     }
 
     pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
@@ -1218,8 +1261,8 @@ fn read_view(
     };
     require_success(&output)?;
     let mut view = output["view"].take();
-    if name == "home" && room_access::home_directory(program) {
-        room_access::extend_home(tx, actor, &mut view)?;
+    if let Some(directory) = &program.room_directory {
+        directory.project(tx, program, actor, &mut view)?;
     }
     if let Some(clock) = clock {
         view["period"] = clock.metadata()?;
@@ -1658,16 +1701,13 @@ fn apply_event(
         (Some(boolean_undo::Outcome::Restore(args)), _) | (_, Some(args)) => Cow::Owned(args),
         _ => bind_child_args(tx, program, name, scope, actor, event)?,
     };
-    let home_target = args.get("roomId").and_then(Value::as_str).filter(|_| {
-        name == "home"
-            && match event.action.as_str() {
-                "activateRoom" => room_access::home_directory(program),
-                "addFavorite" => room_access::home_shared_favorites(program),
-                _ => false,
-            }
+    let room_target = program.room_directory.as_ref().and_then(|directory| {
+        directory
+            .target(program, action, &args)
+            .map(|key| (directory, key))
     });
-    let home_admission = match home_target {
-        Some(key) => room_access::admitted_home_room(tx, actor, key)?,
+    let room_admission = match room_target {
+        Some((directory, key)) => directory.admission(tx, program, actor, key)?,
         None => None,
     };
     let ingress = writer.take();
@@ -1722,7 +1762,9 @@ fn apply_event(
                 scope,
                 layouts: &program.layouts,
                 image: &log.image,
-                admitted_room: home_target.zip(home_admission.as_deref()),
+                admitted_room: room_target
+                    .zip(room_admission.as_deref())
+                    .map(|((directory, key), title)| (directory.relation.as_str(), key, title)),
             },
             &actor.id,
             actor.role.wire(),

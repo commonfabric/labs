@@ -66,6 +66,17 @@ screen. A defect in any layer shows here, at a size where it can be found.
 - **Done when.** Every test fails against an empty implementation for the
   reason it states.
 
+The public HTTP rehearsal forks two disposable stores from one stopped
+checkpoint with ten joined writers and one read-only observer. It fixes the
+published civil date in the poll's configured zone. A generated run compares
+each accepted ballot's snapshot, delta, and revision with the corresponding
+point in a run that interleaves exact retries. An independent recomputation
+checks the shared tally order and each viewer's marks. The read-only observer
+has no prediction input. A scoped retry keeps its recorded outcome across
+reopen and produces neither a new batch nor a new delivery revision. The
+rehearsal checks that the public envelopes carry no execution fuel field.
+Protected-input and timing comparisons require separate evidence.
+
 ### M3.2 The plan, by hand
 
 - [ ] **Goal.** Lunch Poll's relations, its vote handler, its tally, its

@@ -16,24 +16,24 @@ async function run(origin) {
       targetRequests.push(new URL(request.url()));
     });
     const subscribed = peer.waitForResponse((response) =>
-      new URL(response.url()).pathname.endsWith("/api/topic/subscribe")
+      new URL(response.url()).pathname.endsWith("/api/item/subscribe")
     );
     await peer.goto(target);
     await peer.getByRole("region", { name: "Topic detail" }).waitFor();
     assert.equal((await subscribed).status(), 200);
     const closed = await browser.newPage();
     await closed.route(
-      "**/api/topic/subscribe?**",
+      "**/api/item/subscribe?**",
       (route) => route.fulfill({ status: 204 }),
     );
     await closed.goto(target);
     await closed.getByText(
-      "Live topic updates stopped. Reopen this topic to reconnect.",
+      "Live item updates stopped. Reopen this item to reconnect.",
     ).waitFor();
     assert.equal(await closed.locator(".topic-detail h2").count(), 0);
     await closed.close();
     assert.equal(
-      targetRequests.some(({ pathname }) => pathname.endsWith("/api/topic")),
+      targetRequests.some(({ pathname }) => pathname.endsWith("/api/item")),
       false,
     );
 
@@ -51,7 +51,7 @@ async function run(origin) {
     const backlink = peer.getByRole("link", { name: /Browser prose source/ });
     await backlink.waitFor();
     assert.equal(
-      targetRequests.filter(({ pathname }) => pathname.endsWith("/api/topic"))
+      targetRequests.filter(({ pathname }) => pathname.endsWith("/api/item"))
         .length,
       0,
     );
@@ -74,7 +74,7 @@ async function run(origin) {
     const held = new Promise((resolve) => {
       resume = resolve;
     });
-    await writer.route("**/api/topic?**", async (route) => {
+    await writer.route("**/api/item?**", async (route) => {
       await held;
       await route.continue();
     }, { times: 1 });
@@ -107,7 +107,7 @@ async function run(origin) {
     await backlink.waitFor({ state: "detached" });
     await body.getByRole("link", { name: "new target" }).waitFor();
     assert.equal(
-      targetRequests.filter(({ pathname }) => pathname.endsWith("/api/topic"))
+      targetRequests.filter(({ pathname }) => pathname.endsWith("/api/item"))
         .length,
       0,
     );

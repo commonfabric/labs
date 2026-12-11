@@ -67,13 +67,20 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
                     json!({"name":name,"type":field["type"],"required":field["required"]})
                 })
                 .collect::<Vec<_>>();
-            verbs.push(json!({"name":name,"args":args}));
+            let mut verb = json!({"name":name,"args":args});
+            if program.is_attachment_composer(name) {
+                verb["acceptsAttachments"] = json!(true);
+            }
+            verbs.push(verb);
         }
     }
     let mut descriptor = json!({
         "id":id,"title":title(id,program),"digest":program.digest,
         "verbs":verbs,"template":program.display["template"]
     });
+    if let Some(format) = program.item_key {
+        descriptor["itemRoute"] = json!(format);
+    }
     if let Some(style) = &program.presentation_style {
         descriptor["presentationStyle"] = json!(style);
     }
@@ -103,11 +110,14 @@ pub(crate) fn navigation(
         } else {
             ""
         };
+        let item = program.item_key.map_or_else(String::new, |format| {
+            format!(" data-item-route=\"{}\"", format.name())
+        });
         let description = escape(&program.startup_description).replace('"', "&quot;");
         // The description is attribute text. The title is element text.
         write!(
             &mut links,
-            r##"<a href="#{id}" data-workload="{id}"{renderer}{default} data-description="{description}">{}</a>"##,
+            r##"<a href="#{id}" data-workload="{id}"{renderer}{default}{item} data-description="{description}">{}</a>"##,
             escape(title(id, program))
         )
         .expect("write HTML string");

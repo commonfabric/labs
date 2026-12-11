@@ -27,7 +27,7 @@ async function run(origin) {
     // The board supplies summaries. Full archived comments are fetched on Open.
     assert.equal(await page.getByText("Please include a ramp.").count(), 0);
     const archiveLoaded = page.waitForResponse((response) =>
-      new URL(response.url()).pathname.endsWith("/api/topic")
+      new URL(response.url()).pathname.endsWith("/api/item")
     );
     const opener = oldCard.getByRole("link", { name: "#1 Neighborhood plan" });
     assert.equal(await opener.getAttribute("href"), "#topics?number=1");
@@ -54,7 +54,7 @@ async function run(origin) {
       await detailAllowed;
       await route.continue();
     };
-    await page.route("**/api/topic?**", delayDetail, { times: 1 });
+    await page.route("**/api/item?**", delayDetail, { times: 1 });
     try {
       await opener.click();
       await page.getByRole("heading", { name: "#1 Neighborhood plan" })
@@ -178,7 +178,7 @@ async function run(origin) {
     await page.getByRole("link", { name: "Back to board" }).click();
     await oldCard.waitFor();
     await page.route(
-      "**/api/topic?**",
+      "**/api/item?**",
       (route) =>
         route.fulfill({
           status: 404,

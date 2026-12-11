@@ -164,12 +164,13 @@ destinations reach generations 3 and 1. Both read mirrors require current
 signed viewer statements and resume at the restored source position.
 A second destination restore preserves its generation floor and its original
 inbox receipts. Operators regrant rule admission to each destination for the
-source's new generation. The source records a separate acknowledgment for each
-fresh delivery. An inbox receipt does not recreate rows rolled back by restore.
+source's new generation. The later destination processes two events in source
+order while the first destination's grant still refuses delivery. Restoring
+the first grant lets it process the same two source positions in order.
+The source records a separate acknowledgment for each fresh delivery. An inbox receipt does not recreate rows rolled back by restore.
 
 Atomic rollback across hosts, protected label translation, and deployment
-performance targets remain open. A public delivery awaiting confirmation can
-hold later routes behind it in the source queue.
+performance targets remain open.
 
 ## Gate
 

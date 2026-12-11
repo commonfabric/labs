@@ -1,5 +1,7 @@
 //! SQLite admission, generation and receipts for configured public rules.
 
+use std::collections::BTreeSet;
+
 use commonfabric_core_kernel::Label;
 use commonfabric_core_store::public_feed::{self as feed, Change};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -43,13 +45,32 @@ pub(crate) struct PendingRule {
 }
 
 impl Store {
-    pub(crate) fn pending_public_rule(&mut self) -> Result<Option<PendingRule>> {
+    pub(crate) fn pending_public_rule(
+        &mut self,
+        operations: &BTreeSet<String>,
+        removed: bool,
+    ) -> Result<Option<PendingRule>> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let next = feed::pending(&tx, &identity(&tx)?, 1)
-            .map_err(Failure::internal)?
-            .into_iter()
-            .next();
+        let source = identity(&tx)?;
+        let next = if removed {
+            let mut after = String::new();
+            loop {
+                let Some(operation) = feed::next_pending_operation(&tx, &source, &after)
+                    .map_err(Failure::internal)?
+                else {
+                    break None;
+                };
+                if !operations.contains(&operation) {
+                    break feed::pending_for(&tx, &source, [operation.as_str()])
+                        .map_err(Failure::internal)?;
+                }
+                after = operation;
+            }
+        } else {
+            feed::pending_for(&tx, &source, operations.iter().map(String::as_str))
+                .map_err(Failure::internal)?
+        };
         let Some(delivery) = next else {
             return Ok(None);
         };
