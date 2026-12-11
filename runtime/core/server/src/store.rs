@@ -111,10 +111,36 @@ pub(crate) struct SessionPlan {
 }
 
 impl SessionPlan {
-    pub(crate) fn default_view(&self, actor: &Session) -> Result<Value> {
-        // A new tab has no rows. Local actions use writer access only to this in-memory snapshot.
+    pub(crate) fn default_view(
+        &self,
+        actor: &Session,
+        inputs: &[String],
+        view: &Value,
+    ) -> Result<Value> {
+        // Carry only public rows from this actor's checked read. A new tab has no local rows.
+        let mut snapshot = serde_json::Map::new();
+        for table in inputs {
+            let mut rows = serde_json::Map::new();
+            let projected = view[table]
+                .as_array()
+                .ok_or_else(|| Failure::new(409, "Missing tab input"))?;
+            for row in projected {
+                let mut fields = row
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| Failure::new(409, "Invalid tab input row"))?;
+                let key = fields
+                    .remove("$key")
+                    .ok_or_else(|| Failure::new(409, "Missing tab input row key"))?;
+                let key = key
+                    .as_str()
+                    .ok_or_else(|| Failure::new(409, "Invalid tab input row key"))?;
+                rows.insert(key.to_owned(), Value::Object(fields));
+            }
+            snapshot.insert(table.clone(), Value::Object(rows));
+        }
         let mut result = self.compiled.evaluate(json!({
-            "op": "read", "snapshot": {}, "actor": {"id": actor.id, "role": "writer"}
+            "op": "read", "snapshot": snapshot, "actor": {"id": actor.id, "role": "writer"}
         }));
         if result["ok"] != true || !result["view"].is_object() {
             return Err(Failure::new(
@@ -135,6 +161,7 @@ pub(crate) struct Program {
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
     pub(crate) session_plan: Option<Arc<SessionPlan>>,
+    pub(crate) session_inputs: Vec<String>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     public_item_window: Option<Box<public_item_window::Window>>,
@@ -337,6 +364,7 @@ impl Program {
             source: None,
             display: Arc::default(),
             session_plan: None,
+            session_inputs: Vec::new(),
             reference_lookup: None,
             public_record: None,
             public_item_window: None,
@@ -1450,6 +1478,9 @@ fn read_view(
         return observation.read(tx, name, actor);
     }
     let scope = instance.unwrap_or(if program.private_space { &actor.id } else { "" });
+    if !program.session_inputs.is_empty() {
+        upgrade::session_state::require_plain_scope(tx, scope)?;
+    }
     let revision = open_space(tx, name, scope, program)?;
     let (revision, time, clock) = read_time(tx, name, scope, program, revision)?;
     let context = json!(actor);
@@ -1552,6 +1583,7 @@ fn read_view(
     };
     require_success(&output)?;
     let mut view = output["view"].take();
+    upgrade::session_state::check_extent(&program.session_inputs, &view)?;
     if let Some(directory) = &program.room_directory {
         directory.project(tx, program, actor, &mut view)?;
     }
@@ -1920,10 +1952,13 @@ fn apply_event(
         input,
     }: CommitResources<'_>,
 ) -> Result<Turn> {
-    if program.session_plan.is_some() {
-        return Err(Failure::new(400, "The action runs in the current tab"));
-    }
     let raw = &admission.event;
+    if let Some(plan) = &program.session_plan {
+        if program.session_inputs.is_empty() || plan.source["events"].get(&raw.action).is_some() {
+            return Err(Failure::new(400, "The action runs in the current tab"));
+        }
+        upgrade::session_state::require_plain_scope(tx, scope)?;
+    }
     let attachments = admission.attachments.as_ref();
     let composition = chat_files::admit(tx, program, &raw.action, attachments.is_some())?;
     if composition.is_some() && !program.legacy_attachment_authority && !rules.is_empty() {

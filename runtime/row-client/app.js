@@ -379,12 +379,24 @@ function matchesPredictionDescriptor(name, digest) {
   return descriptor?.id === name && descriptor.digest === digest;
 }
 
-function acceptView(name, room, revision, { view, prediction }, fresh = false) {
+function acceptView(
+  name,
+  room,
+  revision,
+  { view, prediction, sessionDefaults },
+  fresh = false,
+) {
   const state = record(name, room);
   if (revision >= state.revision) {
     if (fresh) state.fresh = true;
+    // The subscription repeats the first HTTP frame on connection.
+    if (
+      !state.localSession?.inputs.length || revision !== state.revision ||
+      JSON.stringify(view) !== JSON.stringify(state.view)
+    ) {
+      state.view = view;
+    }
     state.revision = revision;
-    state.view = view;
     if (
       state.pending &&
       (
@@ -406,6 +418,7 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
     }
     state.prediction = prediction;
     if (isCurrent(name, room)) {
+      if (sessionDefaults) tabSession(state, sessionDefaults);
       render();
     }
   }
@@ -1309,7 +1322,12 @@ function linkCanonicalDestinations() {
 // The local core never sends a session event through the durable mutation path.
 let sessionWorker;
 function runSession(state, local, event, args, reset) {
-  if (local.pending) return;
+  if (!globalThis.Worker || local.pending) return;
+  const frame = state.view;
+  const inputs = Object.fromEntries(local.inputs.map((table) => [
+    table,
+    Object.fromEntries(frame[table].map(({ $key, ...row }) => [$key, row])),
+  ]));
   let worker;
   try {
     worker = sessionWorker ??= new Worker("./wasm-worker.js", {
@@ -1325,6 +1343,7 @@ function runSession(state, local, event, args, reset) {
   }
   const id = crypto.randomUUID();
   local.pending = id;
+  local.frame = frame;
   function done(reply) {
     worker.removeEventListener("message", receive);
     worker.removeEventListener("error", failed);
@@ -1334,8 +1353,14 @@ function runSession(state, local, event, args, reset) {
     if (reply?.ok) {
       if (local.failed && isCurrent(local.name, local.room)) showNotice();
       local.failed = false;
-      if (event) local.snapshot = reply.snapshot;
-      local.view = reply.view;
+      if (event) {
+        local.snapshot = Object.fromEntries(
+          Object.entries(reply.snapshot).filter(([table]) =>
+            !local.inputs.includes(table)
+          ),
+        );
+      }
+      if (!local.inputs.length || state.view === frame) local.view = reply.view;
       reset?.(reply);
     } else {
       local.failed = true;
@@ -1366,7 +1391,7 @@ function runSession(state, local, event, args, reset) {
     request: {
       op: event ? "event" : "read",
       actor: { id: local.actor, role: "writer" },
-      snapshot: local.snapshot,
+      snapshot: { ...inputs, ...local.snapshot },
       ...(event && { id, event, args }),
     },
   });
@@ -1385,11 +1410,18 @@ function tabSession(state, defaults) {
       digest: descriptor.digest,
       actor: actor.id,
       plan: descriptor.sessionPlan,
+      inputs: descriptor.sessionInputs ?? [],
       snapshot: {},
+      frame: defaults ? state.view : undefined,
       view: defaults,
     };
   }
-  if (state.fresh && !local.view && !local.failed) runSession(state, local);
+  if (
+    state.fresh && !local.failed &&
+    (!local.view || (local.inputs.length && local.frame !== state.view))
+  ) {
+    runSession(state, local);
+  }
   return local;
 }
 
@@ -1457,7 +1489,8 @@ function render() {
       : "General",
     instance,
     actor: actor?.id,
-    canWrite: Boolean(local) || actor?.role === "writer",
+    canWrite: Boolean(local && !local.inputs.length) ||
+      actor?.role === "writer",
     search: installed?.descriptor.authoredSearchState
       ? undefined
       : state.search,
@@ -1489,7 +1522,7 @@ function render() {
     content,
     installed.descriptor,
     (verb, args, reset, attachments) => {
-      if (installed.descriptor.sessionPlan) {
+      if (Object.hasOwn(installed.descriptor.sessionPlan?.events ?? {}, verb)) {
         const current = tabSession(state);
         if (state.fresh && current?.view) {
           runSession(state, current, verb, args, reset);
@@ -1933,9 +1966,6 @@ async function boot(name, room, generation) {
       replyRoot = undefined;
     }
     actor = initial.actor;
-    if (initial.sessionDefaults) {
-      tabSession(record(name, room), initial.sessionDefaults);
-    }
     roomDirectory.set(initial.roomDirectory === true ? name : undefined);
     startItems(name, room, initial.actor, firstItem, initial.itemDetail);
     record(name, room).retainStale = initial.retainStale === true && !room &&

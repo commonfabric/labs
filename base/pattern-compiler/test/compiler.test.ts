@@ -105,6 +105,54 @@ describe("analyzePatternFlows", () => {
 });
 
 describe("compilePattern", () => {
+  it("refuses a durable handler that reads a tab-local choice", async () => {
+    const board = new URL(
+      "../../../row-patterns/samples/tab-board.tsx",
+      import.meta.url,
+    );
+    await withSource(
+      (source) =>
+        source.replace('Pick<State, "records">', "State")
+          .replace("(event, { records })", "(event, { records, chosen })")
+          .replace("group: event.group, title", "group: chosen.get(), title")
+          .replace("file({ records })", "file({ records, chosen })"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          result.diagnostics.some(({ message }) =>
+            message.includes("Keep handler file entirely in its declared scope")
+          ),
+        );
+      },
+      board,
+    );
+  });
+
+  it("checks dense scalar local arrays before emitting a capture", async () => {
+    const source = new URL("./fixtures/dispatch-choices.ts", import.meta.url);
+    for (
+      const literal of [
+        "[previous,,null]",
+        "[...[previous]]",
+        `[${Array(129).fill("previous").join(",")}]`,
+      ]
+    ) {
+      await withSource(
+        (text) => text.replace("[previous, event.alternate, null]", literal),
+        (file) => {
+          const result = compilePattern(file);
+          assert(!result.ok);
+          assertEquals(
+            result.diagnostics[0].message,
+            "Capture at most 128 dense scalar array elements",
+          );
+        },
+        source,
+      );
+    }
+  });
+
   it("checks sibling scalar imports, preserves their exact text, and refuses path or type escapes", async () => {
     const author = new URL(
       "./fixtures/dispatch-with-policy.ts",

@@ -256,6 +256,7 @@ type Bindings = Map<
   | ChildField
   | { kind: "actor" }
   | { kind: "inputPath"; value: InputPath }
+  | { kind: "localArray"; slot: number }
   | {
     kind: "item";
     table: string;
@@ -322,11 +323,12 @@ export class Lowering {
   #ownedValues = new Set<string>();
   #sessionScalars = new Map<string, Scalar>();
 
-  get sessionOnly(): boolean {
-    return this.#sessionScalars.size > 0;
+  get sessionRelations(): string[] {
+    return [...this.#sessionScalars.keys()].sort();
   }
   #arrayCallbackDepth = 0;
   #capturesArrayPredicates = false;
+  #capturesLocalArrays = false;
   readonly verbInputs: Record<
     string,
     { args: Record<string, InputDescriptor> }
@@ -2221,9 +2223,6 @@ export class Lowering {
         read,
       }]);
     }
-    if (this.sessionOnly && this.#sessionScalars.size !== tables.length) {
-      return refuse(input, "Use only session scalars in a tab-local pattern");
-    }
     this.#tables = Object.fromEntries(tables.sort(byName));
   }
 
@@ -3030,6 +3029,19 @@ export class Lowering {
     };
   }
 
+  #localArray(node: ts.Expression, bindings: Bindings) {
+    node = stripParens(node);
+    const binding = ts.isIdentifier(node) && this.#binding(node, bindings);
+    if (binding && binding.kind === "localArray") {
+      return { $: "local", slot: binding.slot };
+    }
+  }
+
+  #arraySource(node: ts.Expression, bindings: Bindings, event?: ts.Symbol) {
+    return this.#localArray(node, bindings) ??
+      this.#inputPath(node, bindings, event);
+  }
+
   #arrayPredicate(
     node: ts.CallExpression,
     bindings: Bindings,
@@ -3045,7 +3057,7 @@ export class Lowering {
     if (!this.#checker.isArrayType(type) && !this.#checker.isTupleType(type)) {
       return undefined;
     }
-    const source = this.#inputPath(receiver, bindings, event);
+    const source = this.#arraySource(receiver, bindings, event);
     if (
       !source || node.questionDotToken || node.expression.questionDotToken ||
       node.arguments.length !== 1
@@ -4562,6 +4574,30 @@ export class Lowering {
     ) {
       const candidate = stripParens(node.left);
       if (
+        event && ts.isElementAccessExpression(candidate) &&
+        !candidate.questionDotToken
+      ) {
+        const receiver = candidate.expression;
+        const type = this.#checker.getTypeAtLocation(receiver);
+        const source = (this.#checker.isArrayType(type) ||
+          this.#checker.isTupleType(type)) &&
+          this.#arraySource(receiver, bindings, event);
+        const index = candidate.argumentExpression;
+        if (
+          source && this.#checker.isTypeAssignableTo(
+            this.#checker.getTypeAtLocation(index),
+            this.#checker.getNumberType(),
+          )
+        ) {
+          return {
+            $: "arrayIndex",
+            source,
+            index: this.#expr(index, bindings, event),
+            fallback: this.#expr(node.right, bindings, event),
+          };
+        }
+      }
+      if (
         ts.isCallExpression(candidate) &&
         this.#libraryMethod(candidate, "codePointAt")
       ) {
@@ -4948,7 +4984,7 @@ export class Lowering {
               "Search an event array using a scalar needle and optional numeric position",
             );
           }
-          const source = this.#inputPath(receiver, bindings, event);
+          const source = this.#arraySource(receiver, bindings, event);
           if (!source) {
             return refuse(receiver, "Search a declared scalar event array");
           }
@@ -5096,6 +5132,13 @@ export class Lowering {
             $: "stringLength",
             value: this.#expr(node.expression, bindings, event),
           };
+        }
+        if (
+          event &&
+          (this.#checker.isArrayType(type) || this.#checker.isTupleType(type))
+        ) {
+          const source = this.#arraySource(node.expression, bindings, event);
+          if (source) return { $: "arrayLength", source };
         }
         const rows = this.#rows(node.expression, bindings, event);
         if (rows) return { $: "count", rows };
@@ -5741,10 +5784,12 @@ export class Lowering {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
     this.#capturesArrayPredicates = false;
+    this.#capturesLocalArrays = false;
     this.#capturesNaturalRows = false;
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
-    return this.#capturesArrayPredicates || this.#capturesNaturalRows ||
+    return this.#capturesLocalArrays || this.#capturesArrayPredicates ||
+        this.#capturesNaturalRows ||
         readsAfterWrite(instructions, new Set())
       ? this.#steps(body.body, state, eventSymbol, 0)
       : instructions;
@@ -5975,6 +6020,42 @@ export class Lowering {
               return refuse(local, "Initialize a named immutable binding");
             }
             const symbol = this.#symbol(local.name);
+            const initializer = stripParens(local.initializer);
+            const alias = this.#localArray(initializer, block);
+            if (alias) {
+              block.set(symbol, { kind: "localArray", slot: alias.slot });
+              continue;
+            }
+            if (ts.isArrayLiteralExpression(initializer)) {
+              if (
+                initializer.elements.length > 128 ||
+                initializer.elements.some((item) =>
+                  ts.isOmittedExpression(item) || ts.isSpreadElement(item) ||
+                  !isHandlerScalar(this.#checker.getTypeAtLocation(item))
+                )
+              ) {
+                return refuse(
+                  initializer,
+                  "Capture at most 128 dense scalar array elements",
+                );
+              }
+              this.#capturesLocalArrays = true;
+              if (nextSlot !== undefined) {
+                if (nextSlot >= 32) {
+                  return refuse(
+                    local,
+                    "Use at most 32 in-scope handler locals",
+                  );
+                }
+                const value = initializer.elements.map((item) =>
+                  this.#expr(item, block, event)
+                );
+                output.push(this.#located({ op: "capture", value }, local));
+              }
+              block.set(symbol, { kind: "localArray", slot: nextSlot ?? 0 });
+              if (nextSlot !== undefined) nextSlot++;
+              continue;
+            }
             const input = this.#inputPath(local.initializer, block, event);
             if (
               input && this.#checker.isArrayType(

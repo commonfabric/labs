@@ -103,17 +103,39 @@ its plain-display template. It serves an inert durable plan and supplies the
 client plan on the first screen. The browser runs the local handlers and the
 reactive view with the shared Wasm core. Browser document memory holds the rows.
 Reloading or switching principal resets them independently of the durable
-browser session cookie.
+browser session cookie. An authenticated first frame contains the initial view
+for a session-only pattern. The browser fetches Wasm when the first local action
+needs it and preserves the local values during in-document navigation.
 
-An authenticated first frame contains the initial view evaluated against an
-empty snapshot. The browser can display it before fetching Wasm, and fetches
-Wasm when the first local action needs it. Returning to the pattern in the same
-tab preserves its existing local values. A tab-local plan requires a separate
-installation. Mixed durable and session handlers, session input to rules,
-effects, and trusted or non-display sinks are outside this subset. Use
+[Tab board](../../row-patterns/samples/tab-board.tsx) adds an ordinary public
+keyed collection and filters it with a tab-local choice. The compiler splits
+verbs by storage scope. The host supplies an authenticated public row frame, and
+subscriptions refresh those inputs as durable writes land. Each tab applies its
+own choice in Wasm. On first open, the host evaluates the tab's default choice
+using only that actor's projected public rows. The browser fetches Wasm when a
+local action or a changed public input requires evaluation. Reader sessions can
+use local controls. Durable forms have static control structure and accept
+explicit form input or fixed literals.
+
+Both versions use a separate installation. A mixed plan can supply up to four
+public relations, at most 100 rows per relation and 64 KiB per frame. An
+oversize result is refused with no truncated fallback. Protected inputs,
+mixed-scope handlers, local inputs to rules or durable verbs, effects, and
+trusted or non-display sinks are outside this subset.
+
+Run
 `python3 -B runtime/core/server/tests/tab_draft.py /path/to/commonfabric-row-server --browser`
-to exercise two same-cookie tabs, reload, a direct server refusal, and the
-populated installed catalog across host restart.
+or
+`python3 -B runtime/core/server/tests/tab_board.py /path/to/commonfabric-row-server --browser`
+to exercise independent same-cookie tabs and host restart.
+
+A handler can initialize an immutable dense array of up to 128 scalar
+expressions, bind an alias, and use its length, membership, or a Boolean
+predicate with `some` and `every`. The values are captured once in source order.
+Indexing a captured array or a required scalar event array can supply an
+explicit `??` fallback. The
+[dispatch fixture](test/fixtures/dispatch-choices.ts) keeps an earlier parcel
+state even after the handler updates the parcel.
 
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
@@ -316,6 +338,16 @@ helper exports from one sibling module. Workbench's
 [session-key helper](../../patterns/product/workbench/session-key.ts) resolves
 as a sibling but requires lowering for `encodeURIComponent` inside its template
 expression.
+
+A handler can also capture a dense scalar array literal in a `const` binding.
+Elements are evaluated once, in order, before subsequent writes. A local array
+and its immutable aliases support `.length`, `.includes`, `.some`, and `.every`.
+A required scalar event array or a local array supports
+`array[position] ?? fallback`; the fallback runs for a null member or a missing
+index. Use up to 128 elements. Holes, spread, nested objects, and array mutation
+are outside this slice. The
+[dispatch choices fixture](test/fixtures/dispatch-choices.ts) reads an earlier
+captured state after changing the source row.
 
 ## Handler iteration
 

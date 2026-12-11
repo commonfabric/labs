@@ -45,6 +45,7 @@ fn artifact(old: bool) -> Artifact {
     history.push(retired);
     Artifact {
         session_plan: None,
+        session_inputs: Vec::new(),
         plan: json!({
             "tables":{"entries":{"fields":fields,"write":"issuer","read":"all"}},
             "initial":{},

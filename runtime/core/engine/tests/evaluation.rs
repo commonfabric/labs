@@ -1171,6 +1171,61 @@ fn array_membership_distinguishes_missing_null_and_signed_zero() {
 }
 
 #[test]
+fn dense_array_locals_require_bounded_scalars_and_handle_missing_indices() {
+    let source = json!({"$":"local","slot":0});
+    let access =
+        |index| json!({"$":"arrayIndex","source":source,"index":index,"fallback":"missing"});
+    let mut plan = json!({
+        "tables":{"rows":{"fields":{"choice":"string","count":"integer"},"write":"writer"}},
+        "view":{},
+        "events":{"pick":[
+            {"op":"capture","value":["before",null,"after"]},
+            {"op":"put","table":"rows","key":"row","fields":{
+                "choice": access(json!({"$":"arg","name":"position"})),
+                "count":{"$":"arrayLength","source":source}
+            }}
+        ]}
+    });
+    let attempt = |plan, position| {
+        let mut event = request("event", plan, json!({}), "ada", "writer");
+        event["event"] = json!("pick");
+        event["id"] = json!("array");
+        event["args"] = json!({"position": position});
+        evaluate(event)
+    };
+    for (position, result) in [
+        (json!(0), "before"),
+        (json!(1), "missing"),
+        (json!(2), "after"),
+        (json!(9), "missing"),
+        (json!(-1), "missing"),
+        (json!(0.5), "missing"),
+    ] {
+        assert_eq!(
+            attempt(plan.clone(), position)["patches"][0]["row"],
+            json!({"choice":result,"count":3})
+        );
+    }
+    assert_eq!(
+        attempt(plan.clone(), json!("0"))["error"]["code"],
+        "invalid_value"
+    );
+    plan["events"]["pick"][1]["fields"]["choice"]["source"]["slot"] = json!(1);
+    assert_eq!(
+        attempt(plan.clone(), json!(0))["error"]["code"],
+        "invalid_plan"
+    );
+    plan["events"]["pick"][1]["fields"]["choice"]["source"] = source;
+    plan["events"]["pick"][0]["value"] = json!([["nested"]]);
+    assert_eq!(
+        attempt(plan.clone(), json!(0))["error"]["code"],
+        "invalid_value"
+    );
+    plan["events"]["pick"][0]["value"] = json!(vec!["prior"; 129]);
+    assert_eq!(attempt(plan, json!(0))["error"]["code"], "invalid_plan");
+}
+
+#[test]
 fn local_array_predicates_short_circuit_and_share_callback_fuel() {
     let scalar = json!({"$":"input","callback":0,"path":[]});
     let source = json!({"$":"input","arg":"values","path":[]});

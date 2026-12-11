@@ -762,6 +762,44 @@ const topics: Fixture = {
 
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/dispatch-choices.ts", import.meta.url),
+    tables: { parcels: "public", decisions: "public" },
+    events: [
+      ["ada", "dispatch", {
+        key: "p1",
+        id: "old",
+        requested: "ready",
+        next: "queued",
+        alternate: "waiting",
+        position: 0,
+      }],
+      ["bea", "dispatch", {
+        key: "p1",
+        id: "null",
+        requested: "waiting",
+        next: "ready",
+        alternate: "waiting",
+        position: 2,
+      }],
+      ["ada", "dispatch", {
+        key: "p1",
+        id: "negative",
+        requested: "ready",
+        next: "queued",
+        alternate: "cancelled",
+        position: -1,
+      }],
+      ["bea", "dispatch", {
+        key: "p1",
+        id: "blocked",
+        requested: "missing",
+        next: "cancelled",
+        alternate: "ready",
+        position: 1,
+      }],
+    ],
+  },
+  {
     source: new URL("./fixtures/dispatch-with-policy.ts", import.meta.url),
     tables: { parcels: "public" },
     events: [

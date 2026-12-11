@@ -530,7 +530,8 @@ fn first_reply(
     let program = &db.programs[workload];
     reply["descriptor"] = source::describe(workload, program)?;
     if let Some(stage) = &program.session_plan {
-        reply["sessionDefaults"] = stage.default_view(actor)?;
+        reply["sessionDefaults"] =
+            stage.default_view(actor, &program.session_inputs, &reply["view"])?;
     }
     if db.supports_room_directory(workload)? {
         reply["roomDirectory"] = json!(true);

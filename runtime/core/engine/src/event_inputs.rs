@@ -9,7 +9,7 @@ use crate::{FieldType, Result, Row, failure, invalid, safe_integer};
 
 const MAX_DEPTH: usize = 6;
 const MAX_FIELDS: usize = 32;
-const MAX_ARRAY: usize = 128;
+pub(super) const MAX_ARRAY: usize = 128;
 const MAX_NODES: usize = 4_096;
 const MAX_BYTES: usize = 256 * 1024;
 

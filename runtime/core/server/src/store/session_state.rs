@@ -8,90 +8,286 @@ fn invalid() -> Failure {
     Failure::new(409, "Install a plain tab-local scalar plan")
 }
 
-pub(super) fn verify_plan(plan: &Value) -> Result<()> {
-    if plan.to_string().len() > 32_768
-        || !plan.as_object().is_some_and(|object| {
+const INPUT_ROWS: usize = 100;
+const INPUT_BYTES: usize = 65_536;
+
+pub(in crate::store) fn require_plain_scope(db: &rusqlite::Connection, scope: &str) -> Result<()> {
+    if !scope.is_empty() || crate::store::has_cfc_metadata(db)? {
+        return Err(Failure::new(
+            403,
+            "Tab-local inputs require a plain public scope",
+        ));
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn check_extent(inputs: &[String], view: &Value) -> Result<()> {
+    if !inputs.is_empty()
+        && (inputs.iter().any(|name| {
+            view[name]
+                .as_array()
+                .is_none_or(|rows| rows.len() > INPUT_ROWS)
+        }) || view.to_string().len() > INPUT_BYTES)
+    {
+        return Err(Failure::new(
+            409,
+            "Tab-local public inputs exceed the bounded view",
+        ));
+    }
+    Ok(())
+}
+
+fn mentions_input(value: &Value, inputs: &[String]) -> bool {
+    match value {
+        Value::Object(object) => {
             object
-                .keys()
-                .all(|key| matches!(key.as_str(), "tables" | "initial" | "events" | "view"))
+                .get("table")
+                .and_then(Value::as_str)
+                .is_some_and(|table| inputs.iter().any(|input| input == table))
+                || object.values().any(|part| mentions_input(part, inputs))
+        }
+        Value::Array(parts) => parts.iter().any(|part| mentions_input(part, inputs)),
+        _ => false,
+    }
+}
+
+fn ordinary_steps(steps: &Value) -> bool {
+    steps.as_array().is_some_and(|steps| {
+        steps.iter().all(|step| match step["op"].as_str() {
+            Some("put" | "delete" | "capture" | "require") => true,
+            Some("if") => ordinary_steps(&step["then"]) && ordinary_steps(&step["else"]),
+            _ => false,
+        })
+    })
+}
+
+pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Result<Value> {
+    if plan.to_string().len() > 32_768
+        || inputs.len() > 4
+        || !inputs.windows(2).all(|pair| pair[0] < pair[1])
+        || !plan.as_object().is_some_and(|object| {
+            object.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "tables" | "initial" | "events" | "eventInputs" | "view"
+                )
+            })
         })
         || plan
             .get("initial")
             .is_some_and(|initial| *initial != json!({}))
-        || !plan["tables"].as_object().is_some_and(|tables| {
-            !tables.is_empty()
-                && tables.len() <= 16
-                && tables.values().all(|table| {
-                    table["read"] == "self"
-                        && table["write"] == "self"
-                        && table.get("appendOrder").is_none()
-                        && matches!(
-                            table["fields"]["value"].as_str(),
-                            Some("string" | "boolean" | "integer")
-                        )
-                        && table["fields"]
-                            .as_object()
-                            .is_some_and(|fields| fields.len() == 1)
+    {
+        return Err(invalid());
+    }
+
+    let tables = plan["tables"].as_object().ok_or_else(invalid)?;
+    let mut durable = serde_json::Map::new();
+    let mut views = serde_json::Map::new();
+    for (name, table) in tables {
+        if inputs.contains(name) {
+            if table["read"] != "all"
+                || table.get("appendOrder").is_some()
+                || !table["fields"].as_object().is_some_and(|fields| {
+                    (1..=16).contains(&fields.len())
+                        && fields.values().all(|kind| {
+                            matches!(kind.as_str(), Some("string" | "boolean" | "integer"))
+                        })
                 })
-        })
-        || !plan["events"].as_object().is_some_and(|events| {
-            !events.is_empty()
-                && events.len() <= 32
-                && events.values().all(|steps| {
-                    steps.as_array().is_some_and(|steps| {
-                        steps.len() <= 16
-                            && steps.iter().all(|step| {
-                                step["op"] == "require"
-                                    || step["op"] == "put" && step["key"] == json!({"$":"actor"})
-                            })
-                    })
+            {
+                return Err(invalid());
+            }
+            durable.insert(name.clone(), table.clone());
+            views.insert(
+                name.clone(),
+                json!({"$":"rows","table":name,
+                "sort":[{"field":"$key"}],"limit":INPUT_ROWS + 1}),
+            );
+        } else if table["read"] != "self"
+            || table["write"] != "self"
+            || table.get("appendOrder").is_some()
+            || !matches!(
+                table["fields"]["value"].as_str(),
+                Some("string" | "boolean" | "integer")
+            )
+            || !table["fields"]
+                .as_object()
+                .is_some_and(|fields| fields.len() == 1)
+        {
+            return Err(invalid());
+        }
+    }
+    if durable.len() != inputs.len() || !(1..=16).contains(&(tables.len() - durable.len())) {
+        return Err(invalid());
+    }
+
+    let local = plan["events"].as_object().ok_or_else(invalid)?;
+    if local.is_empty()
+        || local.len() > 32
+        || local.values().any(|steps| {
+            mentions_input(steps, inputs)
+                || !steps.as_array().is_some_and(|steps| {
+                    steps.len() <= 16
+                        && steps.iter().all(|step| {
+                            step["op"] == "require"
+                                || step["op"] == "put" && step["key"] == json!({"$":"actor"})
+                        })
                 })
         })
     {
         return Err(invalid());
     }
-    Ok(())
+
+    if inputs.is_empty() {
+        if *host != json!({"tables":{},"events":{},"view":{}}) {
+            return Err(invalid());
+        }
+        return Ok(plan.clone());
+    }
+
+    let host_events = host["events"].as_object().ok_or_else(invalid)?;
+    if host["tables"] != Value::Object(durable)
+        || host["view"] != Value::Object(views)
+        || host_events.keys().any(|name| local.contains_key(name))
+        || !host_events.values().all(ordinary_steps)
+    {
+        return Err(invalid());
+    }
+    let mut combined = plan.clone();
+    combined["initial"] = host["initial"].clone();
+    combined["events"]
+        .as_object_mut()
+        .unwrap()
+        .extend(host_events.clone());
+    if let Some(arguments) = host.get("eventInputs").and_then(Value::as_object) {
+        if combined.get("eventInputs").is_none() {
+            combined["eventInputs"] = json!({});
+        }
+        combined["eventInputs"]
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .extend(arguments.clone());
+    }
+    Ok(combined)
 }
 
-pub(super) fn verify_display(display: &Value) -> Result<()> {
-    fn passive(nodes: &Value) -> bool {
+pub(super) fn verify_display(display: &Value, local: &Value, mixed: bool) -> Result<()> {
+    fn plain(value: &Value) -> bool {
+        !value.is_object() && !value.is_array()
+    }
+
+    fn passive(
+        nodes: &Value,
+        local: &Value,
+        dynamic: bool,
+        inside_durable_form: bool,
+        mixed: bool,
+    ) -> bool {
         nodes.as_array().is_some_and(|nodes| {
-            nodes.iter().all(|node| {
-                let Some(fields) = node.as_object() else {
-                    return !node.is_array();
-                };
-                if let Some(tag) = node["tag"].as_str() {
-                    matches!(
-                        tag,
-                        "section"
-                            | "div"
-                            | "h2"
-                            | "h3"
-                            | "p"
-                            | "span"
-                            | "strong"
-                            | "label"
-                            | "form"
-                            | "input"
-                            | "textarea"
-                            | "button"
-                    ) && fields.keys().all(|key| {
-                        matches!(
-                            key.as_str(),
-                            "tag" | "attrs" | "children" | "action" | "field"
-                        )
-                    }) && node["attrs"].as_object().is_some_and(|attrs| {
-                        attrs
-                            .values()
-                            .all(|attribute| !attribute.is_object() && !attribute.is_array())
-                    }) && passive(&node["children"])
-                } else if fields.contains_key("test") {
-                    fields.len() == 3 && passive(&node["yes"]) && passive(&node["no"])
-                } else {
-                    fields.len() == 1 && node["slot"].is_string()
-                }
-            })
+            nodes
+                .iter()
+                .all(|node| passive_node(node, local, dynamic, inside_durable_form, mixed))
         })
+    }
+
+    fn passive_node(
+        node: &Value,
+        local: &Value,
+        dynamic: bool,
+        inside_durable_form: bool,
+        mixed: bool,
+    ) -> bool {
+        let Some(fields) = node.as_object() else {
+            return !node.is_array();
+        };
+        if let Some(tag) = node["tag"].as_str() {
+            let mut durable_form = inside_durable_form;
+            if let Some(action) = node.get("action") {
+                if mixed
+                    && !action.as_object().is_some_and(|action| {
+                        action.len() == 2
+                            && action.contains_key("verb")
+                            && action.contains_key("args")
+                    })
+                {
+                    return false;
+                }
+                let Some(verb) = action["verb"].as_str() else {
+                    return false;
+                };
+                if inside_durable_form {
+                    return false;
+                }
+                if local.get(verb).is_none() {
+                    // Durable arguments are explicit form input and fixed literals.
+                    if dynamic
+                        || !action["args"]
+                            .as_object()
+                            .is_some_and(|args| args.values().all(plain))
+                    {
+                        return false;
+                    }
+                    durable_form = tag == "form";
+                }
+            }
+            matches!(
+                tag,
+                "section"
+                    | "div"
+                    | "h2"
+                    | "h3"
+                    | "p"
+                    | "span"
+                    | "strong"
+                    | "label"
+                    | "form"
+                    | "input"
+                    | "textarea"
+                    | "button"
+                    | "ol"
+                    | "li"
+            ) && fields.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "tag" | "attrs" | "children" | "action" | "field"
+                )
+            }) && node["attrs"].as_object().is_some_and(|attrs| {
+                attrs.iter().all(|(name, value)| {
+                    plain(value)
+                        && (!mixed
+                            || name.starts_with("aria-")
+                            || matches!(
+                                name.as_str(),
+                                "id" | "class"
+                                    | "role"
+                                    | "type"
+                                    | "name"
+                                    | "value"
+                                    | "required"
+                                    | "disabled"
+                                    | "placeholder"
+                                    | "min"
+                                    | "max"
+                                    | "step"
+                                    | "autocomplete"
+                            ))
+                })
+            }) && passive(&node["children"], local, dynamic, durable_form, mixed)
+        } else if inside_durable_form {
+            false
+        } else if fields.contains_key("test") {
+            fields.len() == 3
+                && passive(&node["yes"], local, true, false, mixed)
+                && passive(&node["no"], local, true, false, mixed)
+        } else if fields.contains_key("rows") {
+            fields.len() == 3
+                && node["key"] == "$key"
+                && node["rows"]
+                    .as_object()
+                    .is_some_and(|rows| rows.len() == 1 && node["rows"]["slot"].is_string())
+                && passive_node(&node["item"], local, true, false, mixed)
+        } else {
+            fields.len() == 1 && node["slot"].is_string()
+        }
     }
 
     if !display.as_object().is_some_and(|object| {
@@ -101,7 +297,7 @@ pub(super) fn verify_display(display: &Value) -> Result<()> {
                 "title" | "verbs" | "template" | "sourceModules" | "debug"
             )
         })
-    }) || !passive(&display["template"])
+    }) || !passive(&display["template"], local, false, false, mixed)
     {
         return Err(invalid());
     }

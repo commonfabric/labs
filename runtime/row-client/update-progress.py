@@ -68,7 +68,7 @@ P A served authored nearest query was tested with 100,000 visible and 100,000 hi
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
     "m5": """
-P A tab-local String, Boolean or Integer can hold a literal default. Two tabs with the same session cookie kept independent drafts and generated zero durable rows or receipts. A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
+P A tab-local String, Boolean or Integer can hold a literal default. Two tabs sharing a login can filter a public collection independently while receiving the same durable writes. Changing a tab filter creates zero durable rows or receipts. A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
 P The operator can link a child from a separately compiled, installed provider by digest and field IDs. An installed reader can bind a typed query from a separately installed same-space provider, keep distinct per-viewer parameters, and follow live changes. Reference inputs and cross-space or protected query grants remain open.
 D An item keeps its bound action across reordering and refuses another actor.
 P Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.
@@ -97,7 +97,7 @@ P An authored write report identifies the source read and destination, calls the
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
-P Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. A tab-local draft can render its default before downloading Wasm. Protected action evidence and full protocol qualification remain open.
+P Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. An authenticated tab can render its default draft or its filtered collection before downloading Wasm. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens. FabriChat and Photo Notebook share checked row-file controls. The notebook fixture covers upload ownership, image preview, downloads and revocation.
 P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.

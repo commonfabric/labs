@@ -100,6 +100,13 @@ impl ViewInputs {
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
             #[cfg(feature = "flat-map")]
             Expr::FlatMap(flat) => self.relation(tables, &flat.table),
+            Expr::ArrayRead { index, .. } => {
+                self.request = true;
+                if let Some((index, fallback)) = index {
+                    self.visit(tables, index);
+                    self.visit(tables, fallback);
+                }
+            }
             Expr::ArrayPredicate { predicate, .. } => {
                 self.request = true;
                 self.visit(tables, predicate);

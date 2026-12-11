@@ -599,6 +599,9 @@ fn compile_steps(
                     return Err(invalid("Too many handler locals"));
                 }
                 let initial = operand("value")?;
+                if matches!(&initial, Expr::Array(items) if items.len() > event_inputs::MAX_ARRAY) {
+                    return Err(invalid("Handler array exceeds the element bound"));
+                }
                 locals += 1;
                 compiled.push(Mutation {
                     condition: None,
@@ -979,26 +982,8 @@ impl Mutation {
                 }
                 return Ok(());
             }
-            Instruction::Capture(value) => {
-                let value = eval(&context, value)?;
-                if value.is_array() || value.is_object() {
-                    return Err(failure(
-                        "invalid_value",
-                        "Handler locals require a scalar value",
-                    ));
-                }
-                if let Some(text) = value.as_str() {
-                    let retained: usize =
-                        locals.iter().filter_map(Value::as_str).map(str::len).sum();
-                    if retained.saturating_add(text.len())
-                        > commonfabric_core_oplib::collections::MAX_VALUE_BYTES
-                    {
-                        return Err(failure(
-                            "invalid_value",
-                            "Handler local storage limit exceeded",
-                        ));
-                    }
-                }
+            Instruction::Capture(expression) => {
+                let value = capture(&context, expression)?;
                 locals.push(value);
                 return Ok(());
             }
@@ -1427,6 +1412,52 @@ fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value
         reply["scheduledEffect"] = json!(intent);
     }
     reply
+}
+
+fn capture(context: &Context, expression: &Expr) -> Result<Value> {
+    let mut remaining = None;
+    let mut evaluate = |expression, scalar_array| {
+        let value = eval(context, expression)?;
+        if scalar_array && !expression::scalar(&value) {
+            return Err(failure(
+                "invalid_value",
+                "Handler arrays require dense scalar values",
+            ));
+        }
+        if value.is_object() || value.is_array() {
+            return Err(failure(
+                "invalid_value",
+                "Handler locals require a scalar value",
+            ));
+        }
+        if let Some(text) = value.as_str() {
+            let remaining = remaining.get_or_insert_with(|| {
+                let retained: usize = context.locals.iter().map(local_text_bytes).sum();
+                commonfabric_core_oplib::collections::MAX_VALUE_BYTES - retained
+            });
+            *remaining = remaining
+                .checked_sub(text.len())
+                .ok_or_else(|| failure("invalid_value", "Handler local storage limit exceeded"))?;
+        }
+        Ok(value)
+    };
+    if let Expr::Array(items) = expression {
+        let mut values = Vec::with_capacity(items.len());
+        for item in items {
+            values.push(evaluate(item, true)?);
+        }
+        Ok(Value::Array(values))
+    } else {
+        evaluate(expression, false)
+    }
+}
+
+fn local_text_bytes(value: &Value) -> usize {
+    if let Some(items) = value.as_array() {
+        items.iter().filter_map(Value::as_str).map(str::len).sum()
+    } else {
+        value.as_str().map_or(0, str::len)
+    }
 }
 
 fn boolean(value: &Value) -> Result<bool> {

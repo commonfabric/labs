@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Tab-local filters over shared records and captured arrays](development/2026-12-11-compiled-row-tab-filter-and-local-arrays.md)
+
 - [Tab-local drafts, direct item opens and compiler diagnostics](development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md)
 
 - [Default Topics, projected windows and sibling helpers](development/2026-12-11-compiled-row-default-topics-and-windows.md)

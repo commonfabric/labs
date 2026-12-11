@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 #[path = "session_state.rs"]
-mod session_state;
+pub(super) mod session_state;
 
 use super::{Program, Store};
 use crate::{Failure, Result};
@@ -119,6 +119,8 @@ pub(crate) struct Artifact {
     pub(super) plan: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_plan: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    session_inputs: Vec<String>,
     collections: Value,
     pub(crate) field_lock: Value,
     pub(crate) source: Option<String>,
@@ -1071,6 +1073,9 @@ impl Artifact {
         if let Some(session) = &self.session_plan {
             return self.verified_session(session, private_space);
         }
+        if !self.session_inputs.is_empty() {
+            return Err(refused("A tab-local input needs a verified client plan"));
+        }
         let mut program = Program::load(self.plan.clone(), private_space, predict)
             .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
@@ -1277,7 +1282,8 @@ impl Artifact {
 
     fn verified_session(&self, session: &Value, private_space: bool) -> Result<Program> {
         let invalid = || refused("Install a plain tab-local scalar plan");
-        if self.plan != serde_json::json!({"tables":{},"events":{},"view":{}})
+        let mixed = !self.session_inputs.is_empty();
+        if (mixed && private_space)
             || self.collections != serde_json::json!({})
             || self.observation.is_some()
             || self.embedding.is_some()
@@ -1290,22 +1296,30 @@ impl Artifact {
         {
             return Err(invalid());
         }
-        session_state::verify_plan(session)?;
-        let client = Program::load(session.clone(), false, false).map_err(|_| invalid())?;
-        let lock = check_lock(&self.field_lock, &client)?;
-        check_child_sites(&lock, &client)?;
+        let combined = session_state::verify_plan(session, &self.plan, &self.session_inputs)?;
+        let visible = Program::load(combined.clone(), false, false).map_err(|_| invalid())?;
+        let lock = check_lock(&self.field_lock, &visible)?;
+        check_child_sites(&lock, &visible)?;
         let display = self.display.as_ref().ok_or_else(invalid)?;
-        session_state::verify_display(display)?;
-        super::source_debug::verify(&client, self.source.as_deref(), display)?;
-        if !crate::template::check_display(display, session, None)?.is_empty() {
+        session_state::verify_display(display, &session["events"], mixed)?;
+        super::source_debug::verify(&visible, self.source.as_deref(), display)?;
+        if !crate::template::check_display(display, &combined, None)?.is_empty() {
             return Err(invalid());
         }
-        let mut host = Program::load(
-            serde_json::json!({"tables":{},"events":{},"view":{"sessionDigest":client.digest}}),
-            private_space,
-            false,
-        )
-        .map_err(|_| invalid())?;
+        let client = Program::load(session.clone(), false, false).map_err(|_| invalid())?;
+        let host_plan = if mixed {
+            self.plan.clone()
+        } else {
+            serde_json::json!({"tables":{},"events":{},"view":{"sessionDigest":client.digest}})
+        };
+        let mut host = Program::load(host_plan, private_space, false).map_err(|_| invalid())?;
+        if mixed {
+            host.digest = super::hash(
+                serde_json::json!({"host": &host.plan, "session": &visible.digest})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
         host.source = self.source.as_deref().map(Into::into);
         host.display = display.clone().into();
         host.session_plan = Some(
@@ -1315,6 +1329,7 @@ impl Artifact {
             }
             .into(),
         );
+        host.session_inputs.clone_from(&self.session_inputs);
         Ok(host)
     }
 

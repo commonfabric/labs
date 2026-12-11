@@ -59,7 +59,7 @@ if (source === "--array-kernel" && option && value === undefined) {
   const fieldLock = value ? await readLock(value) : undefined;
   const {
     plan,
-    sessionOnly,
+    session,
     collections,
     source: authoringSource,
     sourceModules,
@@ -97,13 +97,18 @@ if (source === "--array-kernel" && option && value === undefined) {
     { ...debugMap, digest: await debugDigest(debugMap) };
   emit(
     source === "--collections" ? collections : {
-      plan: sessionOnly
-        ? { tables: {}, events: {}, view: {} }
+      plan: session
+        ? session.host
         : source === "--artifact-view-inputs"
         ? { ...plan, viewInputs: viewInputs(plan) }
         : plan,
       collections,
-      ...(sessionOnly ? { sessionPlan: plan } : {}),
+      ...(session
+        ? {
+          sessionPlan: session.client,
+          ...(session.inputs.length ? { sessionInputs: session.inputs } : {}),
+        }
+        : {}),
       fieldLock,
       source: authoringSource,
       ...(title || template || sourceModules || debugSection || queryBinding ||

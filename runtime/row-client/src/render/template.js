@@ -583,7 +583,7 @@ function compileElement(template) {
         }
         if (
           ((tag === "form" || host.permitsAction) && host.saving()) ||
-          host.permitsAction?.(action.local === true) === false
+          host.permitsAction?.(action.local === true, action.verb) === false
         ) return;
         if (
           action.activation === "browser" &&
@@ -760,7 +760,7 @@ function compileElement(template) {
         attrs,
       );
       if (action && host.permitsAction) {
-        const writable = host.permitsAction(action.local === true);
+        const writable = host.permitsAction(action.local === true, action.verb);
         element.hidden = !writable && attrs["data-readonly"] !== "disabled" ||
           attrs["data-activity-page"] !== undefined &&
             !host.canPage?.(attrs["data-activity-page"]);
@@ -1266,8 +1266,9 @@ function compileChild({ child, inputs, item }) {
     const element = mount(parent, before, childScope(initial), {
       ...host,
       bindComposer: undefined,
-      permitsAction: (local) =>
-        (local || typeof token() === "string") && host.permitsAction?.(local),
+      permitsAction: (local, verb) =>
+        (local || typeof token() === "string") &&
+        host.permitsAction?.(local, verb),
       action(verb, args, key, reset, local) {
         if (local) {
           host.action(verb, args, key, reset, true);

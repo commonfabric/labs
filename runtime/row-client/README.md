@@ -160,6 +160,16 @@ isolation, and replay after restart. Nested and dynamically installed child
 instances, independent query and reference inputs, and D6 reference writes
 remain open.
 
+## Tab-local views of shared records
+
+The compiled Tab Board splits a shared record collection and each tab's local
+choice into separate plans. Open the board in two tabs under one login, file a
+North and a South record, and select a different group in each tab. Reader
+sessions can change their local filter. The source page links to both compiled
+stages. On a fresh tab the authenticated first frame includes the default group
+and its matching records. Later edits and changes to shared records run the
+compiled tab stage in the Wasm worker. Reloading clears the local choice.
+
 ## Templates and Topics search
 
 Topics shows the latest 50 cards by activity. **Show more…** adds 50 cards to

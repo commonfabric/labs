@@ -462,7 +462,9 @@ function mountAuthored(
       }
       return cache.get(fields);
     },
-    permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
+    permitsAction: (local, verb) =>
+      local ? Boolean(invokeLocal) : state.canWrite || (state.fresh &&
+        Object.hasOwn(descriptor.sessionPlan?.events ?? {}, verb)),
     toggleEditor(key, control) {
       if (
         typeof key !== "string" || !state.fresh || !state.canWrite ||

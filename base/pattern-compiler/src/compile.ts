@@ -2,6 +2,7 @@
 
 import ts from "typescript";
 import { basename, dirname, fromFileUrl, join } from "@std/path";
+import { splitSessionPlan } from "./session-plan.ts";
 import { checkLanguage } from "./check/language.ts";
 import { bindChildSites } from "./child-sites.ts";
 import type { TemplateNode } from "./template.ts";
@@ -60,7 +61,7 @@ export type CompileResult =
   | {
     ok: true;
     plan: Plan;
-    sessionOnly?: true;
+    session?: ReturnType<typeof splitSessionPlan>;
     collections: Collections;
     verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
     source: string;
@@ -323,6 +324,7 @@ function checkPattern(
       lock,
       draft,
     );
+    const session = splitSessionPlan(plan, compiler.sessionRelations);
     const storageField = (table: string, field: string) =>
       lock?.relations.find((relation) => relation.name === table)?.fields
         .find((candidate) => !candidate.retired && candidate.name === field)
@@ -339,7 +341,7 @@ function checkPattern(
     return {
       ok: true,
       plan,
-      ...(compiler.sessionOnly ? { sessionOnly: true as const } : {}),
+      ...(session ? { session } : {}),
       childApplications: applications,
       collections: deriveAppendCollections(plan, links),
       verbInputs: compiler.verbInputs,

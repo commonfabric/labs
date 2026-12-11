@@ -56,27 +56,31 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     let mut verbs = Vec::new();
     // Verb names are drawn from the verified plan.
-    let plan = program
-        .session_plan
-        .as_ref()
-        .map_or(&program.plan, |stage| &stage.source);
-    if let Some(events) = plan["events"].as_object() {
-        for name in events.keys() {
-            let Some(fields) = program.display["verbs"][name]["args"].as_object() else {
-                continue;
-            };
-            let args = fields
+    let names = program.plan["events"]
+        .as_object()
+        .into_iter()
+        .chain(
+            program
+                .session_plan
+                .as_ref()
+                .and_then(|stage| stage.source["events"].as_object()),
+        )
+        .flat_map(|events| events.keys());
+    for name in names {
+        let Some(fields) = program.display["verbs"][name]["args"].as_object() else {
+            continue;
+        };
+        let args = fields
                 .iter()
                 .map(|(name, field)| {
                     json!({"name":name,"type":field["type"],"required":field["required"]})
                 })
                 .collect::<Vec<_>>();
-            let mut verb = json!({"name":name,"args":args});
-            if program.is_attachment_composer(name) {
-                verb["acceptsAttachments"] = json!(true);
-            }
-            verbs.push(verb);
+        let mut verb = json!({"name":name,"args":args});
+        if program.is_attachment_composer(name) {
+            verb["acceptsAttachments"] = json!(true);
         }
+        verbs.push(verb);
     }
     let mut template = program.display["template"].clone();
     program.bridge_retained_file_controls(&mut template);
@@ -87,6 +91,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     });
     if let Some(plan) = &program.session_plan {
         descriptor["sessionPlan"] = plan.source.clone();
+        if !program.session_inputs.is_empty() {
+            descriptor["sessionInputs"] = json!(program.session_inputs);
+        }
     }
     if let Some(binding) = program.file_controls() {
         descriptor["fileControls"] = binding;
