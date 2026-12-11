@@ -732,6 +732,9 @@ export class CompiledRuntimeDemoApp {
       if (
         method === "GET" &&
         (path === "/explainer-10481" ||
+          path === "/explainer-10531" ||
+          path === "/explainer-new-spec" ||
+          path === "/docs/specs/compiled-row-runtime/explainer.html" ||
           path === "/compiled-row-runtime-10481-explainer.html")
       ) {
         const html = await Deno.readTextFile(EXPLAINER_10481_PATH);
@@ -739,6 +742,22 @@ export class CompiledRuntimeDemoApp {
           status: 200,
           headers: { "content-type": "text/html; charset=utf-8" },
         });
+      }
+
+      if (
+        method === "GET" &&
+        path.endsWith(".md") &&
+        !path.includes("..") &&
+        /^\/(?:docs\/[A-Za-z0-9._/-]+|(?:README|\d{2}-[A-Za-z0-9._-]+))\.md$/
+          .test(path)
+      ) {
+        const repoDocPath = path.startsWith("/docs/")
+          ? path.slice(1)
+          : `docs/specs/compiled-row-runtime/${path.slice(1)}`;
+        return Response.redirect(
+          `https://github.com/commonfabric/labs/blob/claude/compiled-row-runtime-explainer/${repoDocPath}`,
+          302,
+        );
       }
 
       if (method === "GET" && path === "/ws") {

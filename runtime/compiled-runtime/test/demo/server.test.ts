@@ -224,6 +224,29 @@ describe("CompiledRuntimeDemoApp", () => {
     expect(explainer10481Res.status).toBe(200);
     const explainer10481Html = await explainer10481Res.text();
     expect(explainer10481Html).toContain("The compiled row runtime, explained");
+    expect(explainer10481Html).toContain("15-search.md");
+
+    const canonicalSpecExplainerRes = await app.handleRequest(
+      new Request(
+        "http://demo.local/docs/specs/compiled-row-runtime/explainer.html",
+      ),
+    );
+    expect(canonicalSpecExplainerRes.status).toBe(200);
+
+    const explainer10531Res = await app.handleRequest(
+      new Request("http://demo.local/explainer-10531"),
+    );
+    expect(explainer10531Res.status).toBe(200);
+
+    const specModuleRedirectRes = await app.handleRequest(
+      new Request(
+        "http://demo.local/docs/specs/compiled-row-runtime/15-search.md",
+      ),
+    );
+    expect(specModuleRedirectRes.status).toBe(302);
+    expect(specModuleRedirectRes.headers.get("location")).toBe(
+      "https://github.com/commonfabric/labs/blob/claude/compiled-row-runtime-explainer/docs/specs/compiled-row-runtime/15-search.md",
+    );
 
     const relative10481Res = await app.handleRequest(
       new Request(
