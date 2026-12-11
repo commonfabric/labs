@@ -58,7 +58,7 @@ describe("list elements a runtime's own frame writes", () => {
         await list.sync();
         const result = await runtime.editWithRetry((tx) => {
           const rows = list.withTx(tx);
-          if (how === "push") rows.push(...update([]));
+          if (how === "push") rows.pushAll(update([]));
           else rows.set(update(rows.get() ?? []));
         });
         await storageManager.synced();
