@@ -188,7 +188,7 @@ export const loomSearchReleasedTool: HarnessToolDefinition<
       return fail("not_allowed", "this run has no command host to search");
     }
     if (!access.sessions.consented) {
-      return fail("not_allowed", BROWSING_CONSENT_ENDED);
+      return fail("refused", BROWSING_CONSENT_ENDED);
     }
     const { query, session: name, limit } = input;
     if (typeof query !== "string" || query.trim() === "") {

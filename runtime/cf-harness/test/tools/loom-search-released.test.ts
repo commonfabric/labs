@@ -387,7 +387,8 @@ describe("loom-search-released", () => {
       ).toBe("intent-1");
       expect(unconsented).toMatchObject({
         status: "error",
-        code: "not_allowed",
+        code: "refused",
+        message: "the person's consent to this run has ended",
       });
       expect(commandHost.requests.length).toBe(searched);
     });
