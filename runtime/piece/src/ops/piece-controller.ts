@@ -4740,7 +4740,11 @@ export class PieceController<T = unknown> {
    * exists (the source docs are written by every cold compile).
    */
   async getPatternSourceProgram(): Promise<PieceSourceProgram | undefined> {
-    return (await this.getSourceSnapshotProgram()).program;
+    // The pointer alone: recovering the source must not rest on the source
+    // history validating, which {@link getSourceSnapshotProgram} requires.
+    const ref = this.#patternPointer();
+    if (!ref) throw new Error("piece missing pattern identity");
+    return await this.#sourceProgramOf(ref);
   }
 
   /**
@@ -4749,7 +4753,9 @@ export class PieceController<T = unknown> {
    * the program loaded by the identity in it, so the two describe one version
    * even when a write moves the piece while the program loads.
    *
-   * @throws Error when the piece carries no pattern identity.
+   * @throws Error when the piece carries no pattern identity, or its source
+   * history does not validate; {@link getPatternSourceProgram} reads the
+   * program without the history.
    */
   async getSourceSnapshotProgram(): Promise<{
     snapshot: PieceSourceSnapshot;
@@ -4760,17 +4766,18 @@ export class PieceController<T = unknown> {
       this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
     );
     if (!snapshot) throw new Error("piece missing pattern identity");
+    return { snapshot, program: await this.#sourceProgramOf(snapshot.pattern) };
+  }
+
+  /** The source program of the pattern `ref` names, run at its export. */
+  async #sourceProgramOf(
+    ref: { identity: string; symbol: string },
+  ): Promise<PieceSourceProgram | undefined> {
     const program = await this.#pieces.runtime.patternManager
-      .getPatternSourceProgramByIdentity(
-        snapshot.pattern.identity,
-        this.#pieces.getSpace(),
-      );
-    return {
-      snapshot,
-      program: program === undefined
-        ? undefined
-        : { ...program, mainExport: snapshot.pattern.symbol },
-    };
+      .getPatternSourceProgramByIdentity(ref.identity, this.#pieces.getSpace());
+    return program === undefined
+      ? undefined
+      : { ...program, mainExport: ref.symbol };
   }
 
   /**
@@ -5669,13 +5676,30 @@ export class PieceController<T = unknown> {
    * storage or creating module-update authority. Reads retain their normal
    * server-demand semantics. Apply validates retained input and source currency
    * again at commit time.
+   *
+   * The preconditions an update would be given are checked as it checks
+   * them, against the state this call reads with the pattern it judges the
+   * candidate against, so the verdict is about the piece they describe:
+   * `options.revisionId` already in the source log refuses with
+   * {@link PieceSourceRevisionExistsError}, before either pin;
+   * `options.expectedPattern` other than the pattern loaded for the review, or
+   * `options.expectedRevision` other than where the log ends, refuses with
+   * {@link PieceSourceChangedError}.
+   *
+   * @throws PieceSourceRevisionExistsError, PieceSourceChangedError as above.
    */
   async checkPattern(
     program: RuntimeProgram,
+    options: {
+      expectedPattern?: { identity: string; symbol: string };
+      expectedRevision?: string | null;
+      revisionId?: string;
+    } = {},
   ): Promise<PatternCompatibilityReport> {
     await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false });
+    this.#assertCheckPreconditions(previous.ref, options);
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
       program,
       { space: this.#pieces.getSpace(), persist: false },
@@ -5701,6 +5725,73 @@ export class PieceController<T = unknown> {
         ? {}
         : { message: pieceSourceCompatibilityMessage(review.issues) }),
     };
+  }
+
+  /**
+   * Helper for {@link checkPattern}, which refuses a check whose
+   * preconditions do not hold over the piece as it stands with `reviewed`,
+   * the pattern the review judges the candidate against. The source state is
+   * read only when a precondition needs it, so a check without one does not
+   * depend on the source log validating.
+   */
+  #assertCheckPreconditions(
+    reviewed: { identity: string; symbol: string },
+    options: {
+      expectedPattern?: { identity: string; symbol: string };
+      expectedRevision?: string | null;
+      revisionId?: string;
+    },
+  ): void {
+    const { expectedPattern: pinned, expectedRevision, revisionId } = options;
+    if (
+      pinned === undefined && expectedRevision === undefined &&
+      revisionId === undefined
+    ) {
+      return;
+    }
+    const state = getPieceSourceSnapshot(
+      this.#metaView(),
+      this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
+    );
+    if (
+      revisionId !== undefined &&
+      getPieceSourceRevisions(this.#metaView()).some((revision) =>
+        revision.revisionId === revisionId
+      )
+    ) {
+      throw new PieceSourceRevisionExistsError(
+        `The piece's source log already holds revision ${revisionId}, which ` +
+          `this check was given as the id of the revision to append.`,
+      );
+    }
+    // The state read now has to be the one the review loaded: a piece that
+    // moved while the pattern loaded is judged on a pattern its pins no
+    // longer describe.
+    const current = state?.pattern;
+    if (
+      pinned !== undefined &&
+      (reviewed.identity !== pinned.identity ||
+        reviewed.symbol !== pinned.symbol ||
+        current?.identity !== reviewed.identity ||
+        current.symbol !== reviewed.symbol)
+    ) {
+      const on = current ?? reviewed;
+      throw new PieceSourceChangedError(
+        `The piece is on ${on.identity}#${on.symbol}, not the ` +
+          `${pinned.identity}#${pinned.symbol} this check was given.`,
+      );
+    }
+    if (expectedRevision !== undefined) {
+      const head = state?.revisionId ?? null;
+      const where = (revision: string | null) =>
+        revision === null ? "is empty" : `ends at revision ${revision}`;
+      if (head !== expectedRevision) {
+        throw new PieceSourceChangedError(
+          `The piece's source log ${where(head)}, not the one that ` +
+            `${where(expectedRevision)} this check was given.`,
+        );
+      }
+    }
   }
 
   /**
@@ -5839,17 +5930,6 @@ export class PieceController<T = unknown> {
         });
         const previousPattern = previous.pattern;
         const previousRef = previous.ref;
-        if (previous.pattern === undefined) {
-          if (!options?.dangerouslyAllowIncompatibleSchema) {
-            throw previous.failure;
-          }
-          pieceUpdateLogger.warn("set-pattern-current-unloadable", () => [
-            "the current pattern failed to load; replacing source from the",
-            `stored identity ref ${previousRef.identity}#${previousRef.symbol}`,
-            `under dangerouslyAllowIncompatibleSchema (${this.#cell.space})`,
-            previous.failure,
-          ]);
-        }
         const expected = getPieceSourceSnapshot(
           this.#cell,
           this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
@@ -5870,6 +5950,10 @@ export class PieceController<T = unknown> {
             revisionExistsMessage(chosenRevisionId, expected.revisionId),
           );
         }
+        // The caller's preconditions come before what this runtime can do
+        // with the piece: a piece that moved off a pin onto a pattern that
+        // does not load here is refused as moved, which is what the caller
+        // acts on, not as a load failure.
         const pinned = options?.expectedPattern;
         if (
           pinned !== undefined &&
@@ -5887,6 +5971,17 @@ export class PieceController<T = unknown> {
           pinned !== undefined || options?.expectedRevision !== undefined
         ) {
           proved = expected.pattern;
+        }
+        if (previous.pattern === undefined) {
+          if (!options?.dangerouslyAllowIncompatibleSchema) {
+            throw previous.failure;
+          }
+          pieceUpdateLogger.warn("set-pattern-current-unloadable", () => [
+            "the current pattern failed to load; replacing source from the",
+            `stored identity ref ${previousRef.identity}#${previousRef.symbol}`,
+            `under dangerouslyAllowIncompatibleSchema (${this.#cell.space})`,
+            previous.failure,
+          ]);
         }
         const baseline = await preparePieceSourceTransitionBaseline(
           this.#pieces.runtime,

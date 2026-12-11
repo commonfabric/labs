@@ -314,6 +314,25 @@ describe("served lifecycle verbs", () => {
     return getPatternIdentityRef(cell);
   };
 
+  /**
+   * A value-link slot to `pieceId`, written from alice's runtime: the
+   * address a piece stored into another piece's list or object is reached
+   * by, which redirects to the piece and carries no pattern of its own.
+   */
+  const slotTo = async (pieceId: string): Promise<string> => {
+    const pieces = await clientPieces();
+    const piece = await pieces.get(pieceId, false);
+    const slot = pieces.runtime.getCell(
+      space,
+      `served lifecycle slot ${crypto.randomUUID()}`,
+    );
+    const write = await pieces.runtime.editWithRetry((tx) =>
+      slot.withTx(tx).set(piece.getCell().getAsLink())
+    );
+    expect(write.error).toBeUndefined();
+    return entityRefToString(slot.entityId);
+  };
+
   const refusalOf = async (work: Promise<unknown>) => {
     try {
       await work;
@@ -1803,6 +1822,77 @@ export default pattern(() => {
       expect(receipt.refresh).toEqual({ status: "deferred" });
       expect(getPatternIdentityRef(piece.getCell())).toEqual(receipt.ref);
     });
+
+    describe("the receipt of an update that committed", () => {
+      // Through the verbs the route builds from descriptors, with their own
+      // confirmation, as a deployment runs them.
+      const runSetsrc = async (request: {
+        pieceId: string;
+        pattern: { identity: string; symbol: string };
+        expectedPattern?: { identity: string; symbol: string };
+      }) =>
+        (await servedLifecycleRunner(host, serviceSigner).runLifecycleVerb(
+          space,
+          {
+            name: "setsrc",
+            request: {
+              ...request,
+              actingUser: aliceSigner.did(),
+              start: false,
+            },
+          },
+        )).receipt as Awaited<ReturnType<typeof servedSetPieceSource>>;
+
+      it("names and confirms the piece a write through a value-link slot changed", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const slot = await slotTo(created.pieceId);
+        const candidate = await patternOf({
+          program: programOf(RELEASED_SOURCE),
+        });
+
+        const receipt = await runSetsrc({ pieceId: slot, pattern: candidate });
+
+        expect(receipt.pieceId).toBe(created.pieceId);
+        const reader = await clientPieces();
+        const cell = (await reader.get(created.pieceId)).getCell();
+        expect(getPatternIdentityRef(cell)).toEqual(candidate);
+        expect(getPieceSourceRevisions(cell).at(-1)?.revisionId).toBe(
+          receipt.revisionId,
+        );
+      });
+
+      it("tells each writer in one batch that its write committed, though a later one moved the piece", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const candidate = await patternOf({
+          program: programOf(RELEASED_SOURCE),
+        });
+
+        // Queued together, so the loop runs both in one cycle and settles
+        // them after it: the first writes the piece's own pattern again, and
+        // the second, pinned to the same pattern, moves it on.
+        const [first, second] = await Promise.all([
+          runSetsrc({
+            pieceId: created.pieceId,
+            pattern: created.pattern,
+            expectedPattern: created.pattern,
+          }),
+          runSetsrc({
+            pieceId: created.pieceId,
+            pattern: candidate,
+            expectedPattern: created.pattern,
+          }),
+        ]);
+
+        expect(first.pattern).toEqual(created.pattern);
+        expect(second.pattern).toEqual(candidate);
+        const reader = await clientPieces();
+        const revisions = getPieceSourceRevisions(
+          (await reader.get(created.pieceId)).getCell(),
+        );
+        expect(revisions.slice(-2).map((revision) => revision.revisionId))
+          .toEqual([first.revisionId, second.revisionId]);
+      });
+    });
   });
 
   describe("follow", () => {
@@ -2079,6 +2169,67 @@ export default pattern(() => {
       expect(await stored(created.pieceId)).toMatchObject({
         pattern: created.pattern,
         origin: undefined,
+      });
+    });
+
+    describe("the receipt of a follow that committed", () => {
+      // Through the verbs the route builds from descriptors, with their own
+      // confirmation, as a deployment runs them.
+      const runner = () => servedLifecycleRunner(host, serviceSigner);
+      const followThrough = async (request: ServedFollowRequest) => {
+        const preparation = (await runner().runLifecycleVerb(space, {
+          name: "follow-prepare",
+          request,
+        })).receipt as ServedFollowPreparation;
+        return runner().runLifecycleVerb(space, {
+          name: "follow",
+          request: { preparation, actingUser: aliceSigner.did(), start: false },
+        });
+      };
+
+      it("names and confirms the piece a follow through a value-link slot changed", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const slot = await slotTo(created.pieceId);
+
+        const receipt = (await followThrough({
+          pieceId: slot,
+          origin: "system:followed.tsx",
+        })).receipt as ServedFollowReceipt;
+
+        expect(receipt.pieceId).toBe(created.pieceId);
+        const after = await stored(created.pieceId);
+        expect(after.origin).toBe("system:followed.tsx");
+        expect(after.revisions.at(-1)?.revisionId).toBe(receipt.revisionId);
+      });
+
+      it("confirms a follow by the revision it appended after a later update detached the piece", async () => {
+        const created = await instantiate({ program: BASE_PROGRAM });
+        const receipt = (await followThrough({
+          pieceId: created.pieceId,
+          origin: "system:followed.tsx",
+        })).receipt as ServedFollowReceipt;
+        const candidate = (await runner().runLifecycleVerb(space, {
+          name: "upload",
+          request: { program: programOf(RELEASED_SOURCE) },
+        })).receipt as { identity: string; symbol: string };
+        await runner().runLifecycleVerb(space, {
+          name: "setsrc",
+          request: {
+            pieceId: created.pieceId,
+            pattern: candidate,
+            actingUser: aliceSigner.did(),
+            start: false,
+          },
+        });
+        const { runtime } = await clientPieces();
+
+        await confirmServedFollow(runtime, space, receipt);
+        await expect(
+          confirmServedFollow(runtime, space, {
+            ...receipt,
+            origin: "system:numeric.tsx",
+          }),
+        ).rejects.toThrow("the follow did not commit");
       });
     });
 

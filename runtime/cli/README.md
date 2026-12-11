@@ -1892,7 +1892,9 @@ message:
 under the same names, without `revisionId` for a piece that keeps no source log
 and without `origin` for a detached one. The state is read once and the files
 are those of the pattern it names, so the identity it prints is the pin for a
-later `setsrc --expect` over those files.
+later `setsrc --expect` over those files. Reading that state reads the source
+log, so a log that does not validate fails `getsrc --json`; plain `getsrc` reads
+the files by the pattern pointer alone and still saves them.
 
 Preflight uses setup's stored-argument validation: optional fields holding
 `undefined` count as absent, and unreadable linked values defer to reactive

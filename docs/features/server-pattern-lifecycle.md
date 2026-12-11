@@ -103,6 +103,12 @@ it, whatever its pins say: the verb checks the id before either pin. A memory
 server takes both while it advertises `patternLifecycleRevisions`;
 an older one reads past them.
 
+A `setsrc` or `follow` receipt's `pieceId` is the id of the piece the verb
+changed. A `piece` that is a value-link slot, the address of a piece stored into
+another piece's list or object, opens the piece the slot redirects to, so the
+receipt names that piece rather than the slot, and the verb's confirmation, its
+demand and the client's refresh all read it.
+
 Once creation commits, a preparation or completion refusal returns the created
 receipt with failed registration and its retained request key. It makes no new
 authorized-write or terminal-delivery claim; the caller retries that same key
@@ -364,6 +370,13 @@ piece's source after the update read it and before it commits refuses the
 update `source-moved` too, whether or not the request pinned it. A serving
 runtime from before that refusal was named refuses such an update all the same,
 as `setup-failed`.
+
+The confirmation of a `setsrc` or a `follow` reads the revision the verb's
+transaction appended to the piece's source log, and checks that it names the
+pattern and the origin the receipt names. It does not read the piece's current
+pointer. The log only grows, so a verb that committed is confirmed even when
+another verb in the same cycle, which the confirmation follows, moved the piece
+on.
 
 ### Following an origin
 

@@ -10,6 +10,7 @@ import { expect } from "@std/expect";
 import { join } from "@std/path";
 
 import { ValidationError } from "@cliffy/command";
+import { entityRefToString } from "@commonfabric/data-model/cell-rep";
 import { createSession, Identity } from "@commonfabric/identity";
 import { pieceId } from "@commonfabric/piece";
 import type { DID } from "@commonfabric/identity/did";
@@ -23,6 +24,7 @@ import {
   EmulatedStorageManager,
   newLoopbackServer,
 } from "@commonfabric/runner/storage/cache.deno";
+import { rawMetaWriteAuthorization } from "@commonfabric/runner/meta-seam";
 import {
   afterEach,
   beforeEach,
@@ -206,6 +208,28 @@ describe("piece-command-actions", () => {
           CARD.files[0].contents,
         );
         expect(rendered).toEqual([]);
+      } finally {
+        await Deno.remove(outDir, { recursive: true });
+      }
+    });
+
+    it("writes the source files of a piece whose source history does not validate", async () => {
+      const card = await create(CARD, { title: "Malformed history" });
+      const write = await runtime.editWithRetry((tx) =>
+        card.getCell().withTx(tx).setMetaRaw(
+          "pieceSourceHistory",
+          [{ revisionId: "" }],
+          rawMetaWriteAuthorization,
+        )
+      );
+      expect(write.error).toBeUndefined();
+      const outDir = await Deno.makeTempDir();
+      try {
+        await savePiecePatternFromCommand(target(card.id), outDir, deps);
+
+        expect(await Deno.readTextFile(join(outDir, "main.tsx"))).toBe(
+          CARD.files[0].contents,
+        );
       } finally {
         await Deno.remove(outDir, { recursive: true });
       }
@@ -476,6 +500,66 @@ describe("piece-command-actions", () => {
           checkDeps,
         );
         expect(report.compatible).toBe(true);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+  });
+
+  describe("checkPieceSourceFromCommand() while the piece moves", () => {
+    it("ends with exit status 3 when the piece moves off the `expect` pin before the check reads it", async () => {
+      const card = await create(CARD, { title: "Moving" });
+      const pin = getPieceSourceSnapshot(card.getCell())!.pattern;
+      // The pattern another writer moves the piece onto: CARD with a result
+      // field the candidate, CARD itself, does not have.
+      const moved = program(
+        CARD.files[0].contents.replace(
+          "    addTag,\n",
+          "    addTag,\n    extra: title,\n",
+        ),
+      );
+      expect(moved.files[0].contents).toContain("extra: title");
+      // The other writer lands after the piece is opened for the check and
+      // before the check reads the pattern it judges the candidate against:
+      // the window the check's verdict has to be pinned across.
+      const open = pieces.get.bind(pieces);
+      pieces.get = (async (...args: Parameters<typeof pieces.get>) => {
+        const opened = await open(...args);
+        const check = opened.checkPattern.bind(opened);
+        opened.checkPattern = async (...checkArgs) => {
+          await card.setPattern(moved);
+          return await check(...checkArgs);
+        };
+        return opened;
+      }) as typeof pieces.get;
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const printed: string[] = [];
+      const codes: number[] = [];
+      class ExitSentinel extends Error {}
+      try {
+        await expect(checkPieceSourceFromCommand(
+          { ...target(card.id), expect: `${pin.identity}#${pin.symbol}` },
+          mainPath,
+          {
+            checkPiecePattern: (
+              ...[config, entry, options]: Parameters<typeof checkPiecePattern>
+            ) => checkPiecePattern(config, entry, options, deps),
+            exit: {
+              printError: (message: string) => printed.push(message),
+              exit: (code: number): never => {
+                codes.push(code);
+                throw new ExitSentinel();
+              },
+            },
+          },
+        )).rejects.toThrow(ExitSentinel);
+
+        expect(codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+        expect(printed[0]).toContain(
+          `not the ${pin.identity}#${pin.symbol} this check was given.`,
+        );
       } finally {
         await Deno.remove(directory, { recursive: true });
       }
@@ -1048,6 +1132,84 @@ describe("piece-command-actions", () => {
           ]);
         }
         expect(sent).toHaveLength(3);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("sends the update to the piece a value-link slot redirects to, and names that piece", async () => {
+      const card = await create(CARD, { title: "Slotted" });
+      const pattern = getPieceSourceSnapshot(card.getCell())!.pattern;
+      const slot = runtime.getCell(space, "a slot to the card");
+      const write = await runtime.editWithRetry((tx) =>
+        slot.withTx(tx).set(card.getCell().getAsLink())
+      );
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const slotId = entityRefToString(slot.entityId);
+      // As in the case above: a second client on a serving deployment, whose
+      // stand-in session answers the `setsrc` verb, naming the piece sent.
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: Record<string, unknown>[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () => Promise.resolve({}),
+          runPatternLifecycle: (
+            _space: unknown,
+            _verb: string,
+            body: Record<string, unknown>,
+          ) => {
+            sent.push(body);
+            return Promise.resolve({
+              pieceId: body.piece,
+              pattern,
+              revisionId: "revision-served",
+              seq: 1,
+              detachedOrigin: null,
+            });
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      try {
+        await servedPieces.synced();
+        const out: string[] = [];
+
+        await applyPieceSourceCommandAction(
+          { ...target(slotId), json: true, indexVersion: false },
+          mainPath,
+          {
+            setPieceSourceFromCommand: (o, m, d) =>
+              setPieceSourceFromCommand(o, m, {
+                ...d,
+                setPiecePattern: (config, entry, opts) =>
+                  setPiecePattern(config, entry, opts, {
+                    ...deps,
+                    loadPieces: () => Promise.resolve(servedPieces),
+                    pullServed: () => Promise.resolve(),
+                  }),
+              }),
+            render: (message) => out.push(message),
+            hint: () => {},
+            warn: () => {},
+            setExitCode: () => {},
+          },
+        );
+
+        expect(sent.map((body) => body.piece)).toEqual([card.id]);
+        expect(JSON.parse(out[0]).piece).toBe(card.id);
       } finally {
         await servedRuntime.dispose();
         await servedStorage.close();

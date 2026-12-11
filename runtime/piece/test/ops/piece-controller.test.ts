@@ -535,6 +535,25 @@ describe("piece-controller", () => {
         "piece missing pattern identity",
       );
     });
+
+    it("leaves `getPatternSourceProgram()` the program of a piece whose source history does not validate, and throws for the state", async () => {
+      const program = namedCounter("Malformed");
+      const piece = await pieces.create(program, { input: {} });
+      const tx = runtime.edit();
+      piece.getCell().withTx(tx).setMetaRaw(
+        "pieceSourceHistory",
+        [{ revisionId: "" }],
+        rawMetaWriteAuthorization,
+      );
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      expect((await piece.getPatternSourceProgram())?.files).toEqual(
+        program.files,
+      );
+      await expect(piece.getSourceSnapshotProgram()).rejects.toThrow(
+        "piece source history is invalid",
+      );
+    });
   });
 
   describe("write contracts", () => {
