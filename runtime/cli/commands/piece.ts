@@ -2802,8 +2802,8 @@ the revision the update appends the caller's id; a log that already holds it
 is refused with exit status 3. A serving deployment that does not take these
 two is sent nothing, and the command exits 5. --json prints the update's
 receipt as JSON, or in its place an object whose code says why there is none:
-source-moved or revision-exists (exit 3), revision-unsupported (exit 5), or
-outcome-unknown.`),
+source-moved or revision-exists (exit 3), revision-unsupported (exit 5),
+invalid-arguments (refused before anything was sent), or outcome-unknown.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2884,7 +2884,7 @@ outcome-unknown.`),
   )
   .option(
     "--json",
-    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported or outcome-unknown.",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported, invalid-arguments or outcome-unknown.",
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
@@ -6193,14 +6193,16 @@ export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
  * `source-moved`: a pin (`--expect`, `--expect-revision`) did not hold, or
  * another write changed the source inside the update's window.
  * `revision-exists`: the source log holds the `--revision-id`.
- * `revision-unsupported`: the deployment takes neither revision flag. Those
- * three wrote nothing. `outcome-unknown`: any other failure, after which the
- * command does not say whether the source changed.
+ * `revision-unsupported`: the deployment takes neither revision flag.
+ * `invalid-arguments`: the command's arguments were refused before anything
+ * was read or sent. Those four wrote nothing. `outcome-unknown`: any other
+ * failure, after which the command does not say whether the source changed.
  */
 export type SetsrcFailureCode =
   | "source-moved"
   | "revision-exists"
   | "revision-unsupported"
+  | "invalid-arguments"
   | "outcome-unknown";
 
 /**
@@ -6442,20 +6444,24 @@ export async function applyPieceSourceCommandAction(
   mainPath: string,
   deps: ApplyPieceSourceCommandDependencies = {},
 ): Promise<void> {
-  const version = versionRecorder(
-    options.indexVersion === false ? skipIndexVersion : deps.recordVersion ??
-      ((deployed) =>
-        recordVersionInIndex(parseSpaceOptions(options).identity, deployed)),
-    versionEntryOf(options, mainPath),
-    options.origin,
-    deps.warn ?? note,
-    versionFactsOf(options),
-  );
   const setExitCode = deps.setExitCode ?? ((code: number) => {
     Deno.exitCode = code;
   });
+  let version: ReturnType<typeof versionRecorder>;
   let applied: Awaited<ReturnType<typeof setPieceSourceFromCommand>>;
+  // Everything up to the receipt runs inside this one handler, the parsing
+  // of the version options included, so that under `--json` every failure
+  // prints its object on stdout.
   try {
+    version = versionRecorder(
+      options.indexVersion === false ? skipIndexVersion : deps.recordVersion ??
+        ((deployed) =>
+          recordVersionInIndex(parseSpaceOptions(options).identity, deployed)),
+      versionEntryOf(options, mainPath),
+      options.origin,
+      deps.warn ?? note,
+      versionFactsOf(options),
+    );
     applied = await (
       deps.setPieceSourceFromCommand ?? setPieceSourceFromCommand
     )(options, mainPath, { onDeployed: version.onDeployed });
@@ -6463,9 +6469,14 @@ export async function applyPieceSourceCommandAction(
     const refusal = setsrcRefusal(error);
     if (options.json) {
       // Without a receipt, a script reads what happened from this object's
-      // `code` rather than from the prose on stderr.
+      // `code` rather than from the prose on stderr. Arguments are parsed
+      // and refused before anything is read or sent, which a usage error
+      // says by its type.
       (deps.render ?? render)(safeStringify(setsrcFailureJson(
-        refusal?.code ?? "outcome-unknown",
+        refusal?.code ??
+          (error instanceof ValidationError
+            ? "invalid-arguments"
+            : "outcome-unknown"),
         error instanceof Error ? error.message : String(error),
       )));
     }

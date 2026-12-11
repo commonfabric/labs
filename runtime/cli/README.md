@@ -1883,12 +1883,13 @@ its place, `{ "code": …, "message": … }`, beside the line on stderr. `code` 
 stable, and a script branches on it and the exit status rather than on the
 message:
 
-| `code`                 | Exit status               | What happened                                                                                                                              |
-| ---------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `source-moved`         | 3                         | A pin (`--expect`, `--expect-revision`) did not hold, or another write changed the source inside the update's window. Nothing was written. |
-| `revision-exists`      | 3                         | The source log already holds the `--revision-id`. Nothing was written.                                                                     |
-| `revision-unsupported` | 5                         | The serving deployment takes neither revision flag. Nothing was sent.                                                                      |
-| `outcome-unknown`      | 1, or a usage error's own | Any other failure. The command does not say whether the source changed: read the log (`cf piece restore --json`) for the `--revision-id`.  |
+| `code`                 | Exit status         | What happened                                                                                                                                                                                                    |
+| ---------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source-moved`         | 3                   | A pin (`--expect`, `--expect-revision`) did not hold, or another write changed the source inside the update's window. The piece's source is unchanged; the candidate program may already be stored in the space. |
+| `revision-exists`      | 3                   | The source log already holds the `--revision-id`. This command did not append it; the piece's source is as the log says, and the candidate program may already be stored in the space.                           |
+| `revision-unsupported` | 5                   | The serving deployment, or the connection the update would go out on, takes neither revision flag. Nothing was sent.                                                                                             |
+| `invalid-arguments`    | a usage error's own | The command's arguments were refused before anything was read or sent.                                                                                                                                           |
+| `outcome-unknown`      | 1                   | Any other failure. The command does not say whether the source changed: read the log (`cf piece restore --json`) for the `--revision-id`.                                                                        |
 
 `cf piece getsrc --json` prints the source state the saved files were read at
 under the same names, without `revisionId` for a piece that keeps no source log

@@ -440,6 +440,49 @@ describe("piece-command-actions", () => {
       expect(head(card)).toBe(before);
     });
 
+    it("prints `invalid-arguments` on stdout under `json` for arguments refused before anything is sent, version options among them", async () => {
+      const card = await create(CARD, { title: "Refused arguments" });
+      const before = head(card);
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      try {
+        for (
+          const options of [
+            { indexVersion: false, versionEntry: "sample" },
+            { indexVersion: false, revisionId: "has space" },
+            { indexVersion: false, expect: "no-symbol" },
+          ]
+        ) {
+          const out: string[] = [];
+          await expect(applyPieceSourceCommandAction(
+            { ...target(card.id), json: true, ...options },
+            mainPath,
+            {
+              setPieceSourceFromCommand: (o, m, d) =>
+                setPieceSourceFromCommand(o, m, {
+                  ...d,
+                  setPiecePattern: (config, entry, opts) =>
+                    setPiecePattern(config, entry, opts, deps),
+                }),
+              render: (message) => out.push(message),
+              printError: () => {},
+              hint: () => {},
+              warn: () => {},
+              setExitCode: () => {},
+            },
+          )).rejects.toThrow(ValidationError);
+
+          expect(out.map((line) => JSON.parse(line).code)).toEqual([
+            "invalid-arguments",
+          ]);
+        }
+        expect(head(card)).toBe(before);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
     it("ends a check with exit status 3 for a stale revision pin or a held revision id, naming the held id before any pin, and reports a piece that passes both", async () => {
       const card = await create(CARD, { title: "Checked" });
       await setsrc(card.id, revised("first"), { revisionId: "cfs-held" });
