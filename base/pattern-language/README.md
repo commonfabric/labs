@@ -6,11 +6,11 @@ handle symbol resolution, reference provenance, default and scope semantics, and
 policy enforcement. The package uses the policy definitions in
 `@commonfabric/api/cfc-authoring`.
 
-The compiled-row specification uses `undefined` for an empty field (LANG-17) and
-leaves `null` open. The declarations preserve nullable types while the L.3
-checker owns which resolved field types and field-reference wrappers are
-admitted. The TypeScript creation input can omit a defaulted field whose type
-has a non-null member.
+Owner Ruling #4 admits `null` as a field value distinct from `undefined`, which
+denotes an empty field (LANG-17). Creation inputs may omit fields whose types
+include `undefined` or declare a `Default<T, Value>`, including
+`Default<null, null>` and `Default<string | null, null>`. A field typed `null`
+or `string | null` without a default must be supplied.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
@@ -26,6 +26,9 @@ pattern by its remaining inputs and minimum outputs. Call
 inputs. A pattern call returns an `InstanceRef<Output>`. In JSX, a reference
 taken from a row may appear as `<row.kind ... />`; `PerRowRef<Input, Output>`
 names the same type at such a site.
+
+When binding a union, every branch must supply the same keys so the remaining
+inputs are known at the next call.
 
 Read a point by its row reference. For example, a collection lookup may use
 `rows.find((row) => row === selected)`. Nested records, arrays of values, and

@@ -34,7 +34,7 @@ export interface RowReadOptions<Requirement> {
   readonly checks?: readonly IntegrityCheck<Requirement>[];
 }
 
-/** Labels and the comparison used to check them in one fixture. */
+/** Fixture labels and the kernel comparison used to check them. */
 export interface PlainEvalOptions<Row extends object, Label, Requirement> {
   readonly rowLabels: RowLabelTable<Row, Label>;
   readonly meetsIntegrity: (label: Label, requirement: Requirement) => boolean;
@@ -43,6 +43,14 @@ export interface PlainEvalOptions<Row extends object, Label, Requirement> {
 /** Reads against a viewer's fixture rows and their field labels. */
 export interface PlainEvalContext<Row extends object, Requirement> {
   hasIntegrity(row: Row, field: string, requirement: Requirement): boolean;
+
+  /** Builds an authored guard from the read's origin and erased requirement. */
+  integrityGuard(
+    resolve: (value: unknown) =>
+      | (IntegrityCheck<Requirement> & { readonly row: Row })
+      | undefined,
+  ): (value: unknown) => boolean;
+
   readRows<Selected extends Row>(
     rows: readonly PlainRow<Selected>[],
     options?: RowReadOptions<Requirement>,
@@ -92,5 +100,15 @@ export function createPlainEvalContext<Row extends object, Label, Requirement>(
     return preferred ?? visible;
   }
 
-  return { hasIntegrity, readRows };
+  return {
+    hasIntegrity,
+    integrityGuard(resolve) {
+      return (value) => {
+        const check = resolve(value);
+        return check !== undefined &&
+          hasIntegrity(check.row, check.field, check.requirement);
+      };
+    },
+    readRows,
+  };
 }

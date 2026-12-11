@@ -15,6 +15,7 @@ export {
 export { utf8Compare as compareCodePoints } from "@commonfabric/text/utf8";
 
 export { evaluatePlain } from "./plain-eval/evaluate.ts";
+export { evaluatePlainSource } from "./plain-eval/source.ts";
 export {
   createPlainEvalContext,
   type IntegrityCheck,

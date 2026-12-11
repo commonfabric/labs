@@ -2,6 +2,7 @@ import {
   compareCodePoints,
   createPlainEvalContext,
   evaluatePlain,
+  evaluatePlainSource,
   hasError,
   isObsolete,
   isPending,
@@ -11,6 +12,7 @@ import {
   type RowLabelTable,
   unavailable,
 } from "@commonfabric/pattern-compiler";
+import { hasIntegrity } from "@commonfabric/pattern-language";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
@@ -34,6 +36,41 @@ describe("plain-eval", () => {
       expect(rows.map((row) => row.label)).toEqual(["\u{10000}", "\ue000"]);
     });
 
+    it("compares and sorts authored strings by code point", () => {
+      expect(evaluatePlainSource(
+        [],
+        String.raw`() => [
+          "\u{10000}" < "\uE000",
+          "\u{10000}" <= "\uE000",
+          "\u{10000}" > "\uE000",
+          "\uE000" >= "\u{10000}",
+          ["\u{10000}", "\uE000"].sort(),
+          ["\u{10000}", "\uE000"].toSorted(undefined),
+          ["\uE000", "\u{10000}", "\uD800"]?.["sort"](),
+        ]`,
+      )).toEqual([
+        false,
+        false,
+        true,
+        false,
+        ["\uE000", "\u{10000}"],
+        ["\uE000", "\u{10000}"],
+        ["\uD800", "\uE000", "\u{10000}"],
+      ]);
+    });
+
+    it("preserves numeric comparisons and explicit sort comparators", () => {
+      expect(evaluatePlainSource(
+        [[2, 10, 1]],
+        `(values: number[]) => [
+          2 < 10,
+          NaN >= 1,
+          values.toSorted(),
+          values.sort((left, right) => right - left),
+        ]`,
+      )).toEqual([true, false, [1, 10, 2], [10, 2, 1]]);
+    });
+
     it("passes an empty array and an absent point read through as values", () => {
       const rows: { name?: string }[] = [];
       expect(evaluatePlain([rows, undefined, ""], (visible, missing, text) => [
@@ -52,6 +89,9 @@ describe("plain-eval", () => {
       });
       expect(evaluated).toBe(false);
       expect(result).toBe(missing);
+      expect(evaluatePlainSource([missing], "() => { throw Error(); }")).toBe(
+        missing,
+      );
     });
 
     it("preserves the first reason in the highest-ranked tier and its details", () => {
@@ -184,6 +224,42 @@ describe("plain-eval", () => {
       expect(context.hasIntegrity(verified, "title", requirement)).toBe(false);
       expect(context.hasIntegrity({ ...verified }, "details.note", requirement))
         .toBe(false);
+
+      const checkNote = (row: typeof verified) =>
+        context.integrityGuard((value) =>
+          value === row.details.note
+            ? { row, field: "details.note", requirement }
+            : undefined
+        );
+      for (
+        const [row, expected] of [
+          [verified, true],
+          [unverified, false],
+          [{ ...verified }, false],
+        ] as const
+      ) {
+        expect(evaluatePlain(
+          [row],
+          (row) => hasIntegrity(row.details.note),
+          checkNote(row),
+        )).toBe(expected);
+      }
+      expect(evaluatePlainSource(
+        [verified, hasIntegrity],
+        "(row, hasIntegrity) => hasIntegrity(row.details.note)",
+        checkNote(verified),
+      )).toBe(true);
+      expect(() => hasIntegrity(verified)).toThrow("inside plain evaluation");
+
+      expect(evaluatePlain([], () => {
+        expect(() =>
+          evaluatePlain([], () => {
+            expect(hasIntegrity(unverified.details.note)).toBe(false);
+            throw new Error("Inner evaluation failed");
+          }, checkNote(unverified))
+        ).toThrow("Inner evaluation failed");
+        return hasIntegrity(verified.details.note);
+      }, checkNote(verified))).toBe(true);
 
       const rows = [{ value: unverified, permitsSkip: true }, {
         value: verified,

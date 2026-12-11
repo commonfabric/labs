@@ -6,6 +6,7 @@
   "exports": {
     ".": "./src/mod.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
+    "./plain-eval": "./src/plain-eval.ts",
     "./for-testing-only": "./src/for-testing-only.ts"
   },
   "tasks": {

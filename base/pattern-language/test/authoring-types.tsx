@@ -175,6 +175,7 @@ export const appendOrdinary = handler<void, { rows: OrdinaryRow[] }>(
 interface NullableDefaultRow {
   title: Default<string | null, "untitled">;
   nullOnly: null;
+  nullable: string | null;
 }
 
 export const appendNullableDefault = handler<
@@ -182,23 +183,61 @@ export const appendNullableDefault = handler<
   { rows: NullableDefaultRow[] }
 >(
   (_, { rows }) => {
-    rows.push({ nullOnly: null });
-    rows.insertBefore({ title: null, nullOnly: null }, rows[0]);
+    rows.push({ nullOnly: null, nullable: null });
+    rows.insertBefore({ title: null, nullOnly: null, nullable: "" }, rows[0]);
     // @ts-expect-error A null-only field has no default marker.
-    rows.push({});
+    rows.push({ nullable: null });
+    // @ts-expect-error A nullable field has no default marker either.
+    rows.push({ nullOnly: null });
   },
 );
 
 const nullableDefault = pattern<NullableDefaultRow, { title: string | null }>(
   ({ title }) => ({ title }),
 );
-export const omittedNullableDefault = nullableDefault({ nullOnly: null });
+export const omittedNullableDefault = nullableDefault({
+  nullOnly: null,
+  nullable: null,
+});
 export const explicitNullableDefault = nullableDefault({
   title: null,
   nullOnly: null,
+  nullable: "",
 });
-// @ts-expect-error Only the defaulted field can be omitted.
-export const missingNullOnlyField = nullableDefault({});
+// @ts-expect-error A null-only field has no default marker.
+export const missingNullOnlyField = nullableDefault({ nullable: null });
+// @ts-expect-error A nullable field has no default marker either.
+export const missingNullableField = nullableDefault({ nullOnly: null });
+
+interface NullDefaults {
+  nullOnly: Default<null, null>;
+  nullable: Default<string | null, null>;
+}
+
+export const appendNullDefaults = handler<
+  void,
+  { rows: PerSpace<NullDefaults[]> }
+>(
+  (_, { rows }) => {
+    rows.push({});
+    rows.push({ nullOnly: null, nullable: null });
+    rows.insertBefore({}, rows[0]);
+    rows[0].nullOnly = null;
+    return rows.find((row) => {
+      const value: null = row.nullOnly;
+      return value === null;
+    });
+  },
+);
+
+const nullDefaults = pattern<NullDefaults, { value: null }>(
+  ({ nullOnly }) => ({ value: nullOnly }),
+);
+export const omittedNullDefaults = nullDefaults({});
+export const explicitNullDefaults = nullDefaults({
+  nullOnly: null,
+  nullable: null,
+});
 
 export const writeEmptyValue = handler<
   void,
@@ -330,6 +369,16 @@ export function writeAndVerbTypeChecks(title: Writable<string>) {
   // @ts-expect-error An ordinary callback is not a verb bound by the runtime.
   const verb: Verb<void> = () => {};
   return { writable, verb };
+}
+
+export function unionBindTypeChecks(
+  reference: PatternRef<{ a: string; b: string }, { display: string }>,
+  first: { a: string } | { b: string },
+  sameKeys: { a: "one" } | { a: "two" },
+) {
+  // @ts-expect-error The first bind may already have bound `a`.
+  reference.bind(first).bind({ a: "second" });
+  return reference.bind(sameKeys).bind({ b: "second" })({});
 }
 
 export function interfaceRowTypeChecks(row: InterfaceRow<Listing>) {

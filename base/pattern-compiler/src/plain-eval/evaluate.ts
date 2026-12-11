@@ -4,6 +4,7 @@ import {
   isUnavailable,
   type Unavailable,
 } from "@commonfabric/pattern-language";
+import { withPlainEvalIntegrity } from "@commonfabric/pattern-language/plain-eval";
 
 const reasonRank = {
   error: 0,
@@ -23,7 +24,8 @@ export function preferUnavailable(
     : first;
 }
 
-type InputsWithAvailability<Inputs extends readonly unknown[]> = {
+/** Bindings that may each be unavailable before evaluation. */
+export type InputsWithAvailability<Inputs extends readonly unknown[]> = {
   readonly [Index in keyof Inputs]: Inputs[Index] | Unavailable;
 };
 
@@ -34,15 +36,18 @@ function inputsAreAvailable<Inputs extends readonly unknown[]>(
 }
 
 /**
- * Runs a derived expression with its unguarded inputs in source order.
+ * Runs a fixture callback with its unguarded inputs in source order.
  * Guarded paths are captured by the callback or read through a guard on a field
- * of an available row.
+ * of an available row. Use `evaluatePlainSource` for authored code.
  */
 export function evaluatePlain<Inputs extends readonly unknown[], Output>(
   inputs: InputsWithAvailability<Inputs>,
   expression: (...inputs: NoInfer<Inputs>) => Output,
+  integrityGuard?: (value: unknown) => boolean,
 ): Output | Unavailable {
-  if (inputsAreAvailable(inputs)) return expression(...inputs);
+  if (inputsAreAvailable(inputs)) {
+    return withPlainEvalIntegrity(integrityGuard, () => expression(...inputs));
+  }
 
   let preferred: Unavailable | undefined;
   for (const input of inputs) {

@@ -244,13 +244,14 @@ the release is not read as a Deno version.
 The runtime compiles patterns itself, using the TypeScript compiler API at
 runtime. Seven runtime and build packages (`js-compiler`, `ts-transformers`,
 `schema-generator`, `runner`, `cli`, `static`, `deno-web-test`) import
-`npm:typescript`. The `api` package imports it for the type-profiling harness,
-`tasks` imports it for the coverage metric, which compiles a source file to find
-out whether it holds any executable code, and `patterns` imports it for the
-Topics browser-measurement helper, which parses authored and compiled sources
-to find a lift's declaration. All ten workspace members pin the same version in
-their `deno.jsonc` import maps. This npm dependency is separate from the
-TypeScript that `deno check` uses: Deno bundles its own copy of the compiler.
+`npm:typescript`. The `pattern-compiler` package imports it for the compiled
+row language's plain-evaluation harness. The `api` package imports it for the
+type-profiling harness, `tasks` imports it for the coverage metric, which compiles
+a source file to find out whether it holds any executable code, and `patterns`
+imports it for the Topics browser-measurement helper, which parses authored and
+compiled sources to find a lift's declaration. All eleven workspace members pin
+the same version in their `deno.jsonc` import maps. Deno bundles a separate
+copy of the TypeScript compiler for `deno check`.
 Keeping the npm pin on the same minor version as the Deno-bundled compiler
 (`deno --version` prints it) avoids the two disagreeing about what type-checks.
 

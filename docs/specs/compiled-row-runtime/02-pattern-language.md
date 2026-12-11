@@ -199,7 +199,7 @@ State is declared by TypeScript types, and by nothing else.
   is `undefined` where a row was looked for. A field that holds no value is
   a field whose type includes `undefined`, and it reads as `undefined`. A
   field left out of an update is not changed by the update. A field that
-  holds zero, `false`, or the empty string holds a value.
+  holds `null`, zero, `false`, or the empty string holds a value.
 - **LANG-18.** The result of a lookup is narrowed before a field that may
   itself hold no value is read through it. `mine?.note`, where `mine` may be
   absent and `note` may hold no value, is a compile error, because its
@@ -848,9 +848,6 @@ implementation plan sets out.
 - **The spellings of the added names.** `Statement`, `issuer`, `remove`,
   `Writable`, and the collection's insert and move methods are placeholders.
   The survey settles them.
-- **One empty value.** LANG-17 uses `undefined` for a field with no value.
-  Whether `null` is also a field value, or appears only inside decoded
-  external data, is not decided.
 - **A comparison function for strings.** JavaScript's only function that
   compares two strings is `localeCompare`, which is excluded. A comparator
   can be written with `<` and `>`, which compare by code point (LANG-75).

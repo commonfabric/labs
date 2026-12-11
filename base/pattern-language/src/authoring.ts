@@ -2,6 +2,8 @@
 
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
+import { checkPlainEvalIntegrity } from "./plain-eval.ts";
+
 declare const principal: unique symbol;
 declare const scope: unique symbol;
 declare const defaultValue: unique symbol;
@@ -31,12 +33,18 @@ export type PerUser<T> = Scope<T, "user">;
 /** A field whose value belongs to a single session. */
 export type PerSession<T> = Scope<T, "session">;
 
+/** The declaration marker for a default with no non-null value to carry it. */
+type NullDefault = { readonly [defaultValue]: null };
+
 /** A field whose value starts at `Value`. */
 export type Default<T, Value extends T> =
-  & T
-  & (
-    { readonly [defaultValue]?: Value } | Extract<T, null | undefined>
-  );
+  | (T & ({ readonly [defaultValue]?: Value } | Extract<T, null | undefined>))
+  | ([T, null] extends [null, T] ? NullDefault : never);
+
+/** The fields of a record as read or written by authored code. */
+type FieldValues<Row> = {
+  [Key in keyof Row]: Exclude<Row[Key], NullDefault>;
+};
 
 /** The compiler's request to keep a derived collection. */
 export type Kept<T> = T;
@@ -66,17 +74,23 @@ type NewRow<Row> = Row extends Statement
   : PatternInput<Row>;
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
-export type Collection<Row extends object> = Array<Row> & {
-  push(...rows: (Row | NewRow<Row>)[]): number;
-  remove(row: Row): void;
-  insertBefore(row: Row | NewRow<Row>, anchor: Row): void;
-  insertAfter(row: Row | NewRow<Row>, anchor: Row): void;
-  moveBefore(row: Row, anchor: Row): void;
-  moveAfter(row: Row, anchor: Row): void;
+export type Collection<Row extends object> = Array<FieldValues<Row>> & {
+  push(...rows: (FieldValues<Row> | NewRow<Row>)[]): number;
+  remove(row: FieldValues<Row>): void;
+  insertBefore(
+    row: FieldValues<Row> | NewRow<Row>,
+    anchor: FieldValues<Row>,
+  ): void;
+  insertAfter(
+    row: FieldValues<Row> | NewRow<Row>,
+    anchor: FieldValues<Row>,
+  ): void;
+  moveBefore(row: FieldValues<Row>, anchor: FieldValues<Row>): void;
+  moveAfter(row: FieldValues<Row>, anchor: FieldValues<Row>): void;
 };
 
 /** An instance reference exposing the fields and verbs of an interface. */
-export type InstanceRef<Interface extends object> = Interface & {
+export type InstanceRef<Interface extends object> = FieldValues<Interface> & {
   readonly [instance]: true;
 };
 
@@ -87,16 +101,16 @@ export type Members<Interface extends object> = Collection<
 
 /** A row of a member's interface, with availability tracked independently per field. */
 export type InterfaceRow<Interface> = {
-  [Key in keyof Interface]: Available<Interface[Key]>;
+  [Key in keyof Interface]: Available<FieldValues<Interface>[Key]>;
 };
 
 type StateField<T> = T extends (infer Row)[]
-  ? [Row] extends [object] ? T & Collection<Row> : T
+  ? [Row] extends [object] ? Collection<Row> & T : T
   : T;
 
 /** The fields available while a pattern or handler is running. */
 export type PatternState<Input> = {
-  [Key in keyof Input]: StateField<Input[Key]>;
+  [Key in keyof Input]: StateField<FieldValues<Input>[Key]>;
 };
 
 /** The context available to derived values. */
@@ -129,9 +143,11 @@ type IntegrityEvidence<Requirement extends readonly unknown[]> = {
 
 // Ruling needed (LABEL-92): An integrity a reader requires.
 /** Tests whether the read value carries the requested integrity. */
-export declare function hasIntegrity<Requirement extends readonly unknown[]>(
+export function hasIntegrity<Requirement extends readonly unknown[]>(
   value: unknown,
-): value is IntegrityEvidence<Requirement>;
+): value is IntegrityEvidence<Requirement> {
+  return checkPlainEvalIntegrity(value);
+}
 
 /** Declares a handler with a caller-supplied event and runtime-supplied context. */
 export declare function handler<Event, State extends object>(
@@ -143,11 +159,16 @@ export declare function handler<Event, State extends object>(
 ): (state: State) => Verb<Event>;
 
 type PatternInput<Input> =
-  & Omit<Input, OptionalCreationFields<Input>>
-  & Partial<Pick<Input, OptionalCreationFields<Input>>>;
+  & Omit<FieldValues<Input>, OptionalCreationFields<Input>>
+  & Partial<Pick<FieldValues<Input>, OptionalCreationFields<Input>>>;
+
+/** All keys that may be supplied when binding inputs. */
+type BoundKeys<Bound> = Bound extends unknown ? keyof Bound : never;
 
 type BoundInputs<Input, Bound> = {
-  [Key in keyof Bound]-?: Key extends keyof Input ? Input[Key] : never;
+  // A union can bind inputs only if every branch supplies the same keys.
+  [Key in BoundKeys<Bound>]-?: Key extends keyof Input ? FieldValues<Input>[Key]
+    : never;
 };
 
 /** A callable reference to a pattern with its remaining inputs and minimum exports. */
