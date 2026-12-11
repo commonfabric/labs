@@ -8,18 +8,21 @@ use serde::Deserialize;
 
 use crate::{
     Atom, Clearance, Confidentiality, DeclaredPolicy, ExchangeUnit, FactoredLabel, FlowVerdict,
-    IntegrityAtom, Label, LabelDictionary, LabelExpr, LabelId, MemoPosition, UnknownPolicy,
-    check_flows, make_principal,
+    IntegrityAtom, IntegrityDerivation, IntegrityPattern, Label, LabelDictionary, LabelExpr,
+    MemoPosition, TimedLabel, UnknownPolicy, check_flows, make_principal,
 };
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Vectors {
     labels: BTreeMap<String, LabelVector>,
     joins: Vec<JoinVector>,
-    access: Vec<AccessVector>,
-    canonical: Vec<CanonicalVector>,
+    integrity_floors: Vec<IntegrityFloorVector>,
+    kernel_only_joins: Vec<JoinVector>,
+    kernel_only_access: Vec<AccessVector>,
+    kernel_only_canonical: Vec<CanonicalVector>,
     policies: Vec<Option<String>>,
-    flows: Vec<FlowVector>,
+    kernel_only_flows: Vec<FlowVector>,
 }
 
 #[derive(Deserialize)]
@@ -72,12 +75,22 @@ struct JoinVector {
 }
 
 #[derive(Deserialize)]
+struct IntegrityFloorVector {
+    name: String,
+    label: String,
+    required: Vec<IntegrityPattern>,
+    allowed: bool,
+}
+
+#[derive(Deserialize)]
 struct AccessVector {
     name: String,
     label: String,
     facts: Vec<Atom>,
     now: u64,
-    required: Vec<IntegrityAtom>,
+    required: Vec<IntegrityPattern>,
+    #[serde(default)]
+    derivations: Vec<IntegrityDerivation>,
     allowed: bool,
 }
 
@@ -161,7 +174,7 @@ fn vectors() -> Vectors {
 
 fn intern_labels(
     labels: BTreeMap<String, LabelVector>,
-) -> (LabelDictionary, BTreeMap<String, LabelId>) {
+) -> (LabelDictionary, BTreeMap<String, TimedLabel>) {
     let mut dictionary = LabelDictionary::new();
     let ids = labels
         .into_iter()
@@ -172,18 +185,23 @@ fn intern_labels(
 
 #[test]
 fn dictionary_joins_match_shared_vectors() {
-    let Vectors { labels, joins, .. } = vectors();
+    let Vectors {
+        labels,
+        joins,
+        kernel_only_joins,
+        ..
+    } = vectors();
     let (mut dictionary, ids) = intern_labels(labels);
-    for case in joins {
-        let (left, right, expected) = (ids[&case.left], ids[&case.right], ids[&case.expected]);
+    for case in joins.into_iter().chain(kernel_only_joins) {
+        let (left, right, expected) = (&ids[&case.left], &ids[&case.right], &ids[&case.expected]);
         assert_eq!(
-            dictionary.join_ids(left, right),
+            dictionary.join_ids(left, right).as_ref(),
             Ok(expected),
             "{}",
             case.name
         );
         assert_eq!(
-            dictionary.join_ids(right, left),
+            dictionary.join_ids(right, left).as_ref(),
             Ok(expected),
             "{}",
             case.name
@@ -192,16 +210,44 @@ fn dictionary_joins_match_shared_vectors() {
 }
 
 #[test]
-fn clearance_matches_shared_vectors() {
-    let Vectors { labels, access, .. } = vectors();
+fn integrity_floor_matches_shared_runner_vectors() {
+    let Vectors {
+        labels,
+        integrity_floors,
+        ..
+    } = vectors();
+    let (dictionary, labels) = intern_labels(labels);
+    for case in integrity_floors {
+        let label = dictionary.resolve(&labels[&case.label]).unwrap();
+        assert_eq!(
+            crate::integrity_satisfies_floor(
+                label.integrity(),
+                &case.required,
+                &Default::default()
+            ),
+            case.allowed,
+            "{}",
+            case.name
+        );
+    }
+}
+
+#[test]
+fn clearance_matches_kernel_vectors() {
+    let Vectors {
+        labels,
+        kernel_only_access,
+        ..
+    } = vectors();
     let (mut dictionary, ids) = intern_labels(labels);
-    for case in access {
+    for case in kernel_only_access {
         let clearance = Clearance::new(
             &make_principal(case.now, &case.facts),
             &case.required,
             MemoPosition::default(),
-        );
-        let label = ids[&case.label];
+        )
+        .with_trust_closure(case.derivations.into());
+        let label = &ids[&case.label];
         assert_eq!(
             dictionary.can_access_id(&clearance, label),
             Ok(case.allowed),
@@ -218,14 +264,21 @@ fn clearance_matches_shared_vectors() {
 }
 
 #[test]
-fn factored_canonicalization_matches_shared_vectors() {
+fn factored_canonicalization_matches_kernel_vectors() {
     let Vectors {
-        labels, canonical, ..
+        labels,
+        kernel_only_canonical,
+        ..
     } = vectors();
     let (mut dictionary, ids) = intern_labels(labels);
-    for case in canonical {
-        let (left, right) = (ids[&case.left], ids[&case.right]);
-        assert_eq!(left == right, case.same_id, "{}", case.name);
+    for case in kernel_only_canonical {
+        let (left, right) = (&ids[&case.left], &ids[&case.right]);
+        assert_eq!(
+            left.class_id() == right.class_id(),
+            case.same_id,
+            "{}",
+            case.name
+        );
         assert_eq!(
             dictionary.equivalent_ids(left, right),
             Ok(case.equivalent),
@@ -236,11 +289,11 @@ fn factored_canonicalization_matches_shared_vectors() {
 }
 
 #[test]
-fn check_flows_matches_shared_vectors_without_a_space_or_store() {
+fn check_flows_matches_kernel_vectors_without_a_space_or_store() {
     let Vectors {
         labels,
         policies,
-        flows,
+        kernel_only_flows,
         ..
     } = vectors();
     let labels: BTreeMap<_, _> = labels
@@ -254,7 +307,7 @@ fn check_flows_matches_shared_vectors_without_a_space_or_store() {
             None => DeclaredPolicy::Runtime,
         })
         .collect();
-    for case in flows {
+    for case in kernel_only_flows {
         let join_count = case.source.join_count() + case.destination.join_count();
         let children: Vec<_> = (0..join_count).map(|_| OnceCell::new()).collect();
         let mut children = children.iter();

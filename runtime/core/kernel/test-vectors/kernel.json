@@ -26,6 +26,63 @@
     "expiresEarlier": { "confidentiality": [[{ "expires": 20 }]] },
     "ttl": { "confidentiality": [[{ "ttl": 30 }]] },
     "nobody": { "confidentiality": [[]] },
+    "registryEvidence": {
+      "integrity": [
+        { "policy_certified": { "policy_id": "p1" } },
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": { "user": "did:key:alice" }
+          }
+        },
+        { "authored_by": { "sender": "did:key:alice", "message_id": "m1" } },
+        {
+          "external_ingest": {
+            "channel": "inbox",
+            "audience": "did:key:alice",
+            "received_at": "2026-12-10T12:00:00Z",
+            "value_digest": "sha256:channel-value"
+          }
+        },
+        {
+          "external_ingest": {
+            "kind": "fetch",
+            "pinned_source": {
+              "url": "https://example.test/source",
+              "commit_sha": "8a3f"
+            },
+            "received_at": "2026-12-10T12:00:00Z",
+            "value_digest": "sha256:fetch-value"
+          }
+        },
+        { "runtime_image": { "image_hash": "sha256:runtime-image" } }
+      ]
+    },
+    "registryHereditary": {
+      "integrity": [
+        { "policy_certified": { "policy_id": "p1" } },
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": { "user": "did:key:alice" }
+          }
+        }
+      ]
+    },
+    "otherEnforcer": {
+      "integrity": [
+        { "policy_certified": { "policy_id": "p1" } },
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": { "user": "did:key:bob" }
+          }
+        }
+      ]
+    },
+    "unenforcedCertification": {
+      "integrity": [{ "policy_certified": { "policy_id": "p1" } }]
+    },
     "leftCertified": {
       "confidentiality": [
         [{ "user": "did:key:alice" }, { "user": "did:key:bob" }]
@@ -82,6 +139,18 @@
           "releaseCondition": [
             [{ "displayable_to_user": "did:key:bob" }],
             [{ "expires": 30 }]
+          ]
+        }
+      ]
+    },
+    "mainUnitEarlier": {
+      "exchangeUnits": [
+        {
+          "defaultCeiling": [[{ "user": "did:key:alice" }]],
+          "lowerCeiling": [[{ "user": "did:key:bob" }]],
+          "releaseCondition": [
+            [{ "displayable_to_user": "did:key:bob" }],
+            [{ "expires": 20 }]
           ]
         }
       ]
@@ -214,7 +283,7 @@
       "expected": "joinedCertified"
     },
     {
-      "name": "drops a shared authorship witness even with equal IDs",
+      "name": "drops an authorship witness carried by both operands",
       "left": "leftCertified",
       "right": "leftCertified",
       "expected": "selfJoined"
@@ -225,6 +294,20 @@
       "right": "bob",
       "expected": "bob"
     },
+    {
+      "name": "keeps hereditary certifications and drops authorship, digest-bound ingest, and environment provenance",
+      "left": "registryEvidence",
+      "right": "registryEvidence",
+      "expected": "registryHereditary"
+    },
+    {
+      "name": "intersects certifications by exact enforcer",
+      "left": "registryHereditary",
+      "right": "otherEnforcer",
+      "expected": "unenforcedCertification"
+    }
+  ],
+  "kernelOnlyJoins": [
     {
       "name": "keeps each exchange unit whole in a join",
       "left": "mainUnit",
@@ -238,7 +321,90 @@
       "expected": "unitWithPlain"
     }
   ],
-  "access": [
+  "integrityFloors": [
+    {
+      "name": "matches a certification without constraining its enforcer",
+      "label": "otherEnforcer",
+      "required": [{ "policy_certified": { "policy_id": "p1" } }],
+      "allowed": true
+    },
+    {
+      "name": "matches a certification with the named enforcer",
+      "label": "registryHereditary",
+      "required": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": { "user": "did:key:alice" }
+          }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a different or absent enforcer",
+      "label": "otherEnforcer",
+      "required": [
+        {
+          "policy_certified": {
+            "policy_id": "p1",
+            "enforcer": { "user": "did:key:alice" }
+          }
+        }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "matches authorship by sender alone",
+      "label": "registryEvidence",
+      "required": [{ "authored_by": { "sender": "did:key:alice" } }],
+      "allowed": true
+    },
+    {
+      "name": "matches a channel receipt by its digest",
+      "label": "registryEvidence",
+      "required": [
+        {
+          "external_ingest": {
+            "channel": "inbox",
+            "value_digest": "sha256:channel-value"
+          }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "matches a fetch receipt by its pin and digest",
+      "label": "registryEvidence",
+      "required": [
+        {
+          "external_ingest": {
+            "kind": "fetch",
+            "pinned_source": {
+              "url": "https://example.test/source",
+              "commit_sha": "8a3f"
+            },
+            "value_digest": "sha256:fetch-value"
+          }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a receipt for different bytes",
+      "label": "registryEvidence",
+      "required": [
+        {
+          "external_ingest": {
+            "kind": "fetch",
+            "value_digest": "sha256:other-value"
+          }
+        }
+      ],
+      "allowed": false
+    }
+  ],
+  "kernelOnlyAccess": [
     {
       "name": "allows one named reader before expiry",
       "label": "timedReaders",
@@ -360,6 +526,73 @@
       "allowed": false
     },
     {
+      "name": "refuses a concept without a verified derivation",
+      "label": "registryEvidence",
+      "facts": [],
+      "now": 30,
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "accepts a concept derived from an exact carried receipt",
+      "label": "registryEvidence",
+      "facts": [],
+      "now": 30,
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "derivations": [
+        {
+          "witness": {
+            "external_ingest": {
+              "channel": "inbox",
+              "audience": "did:key:alice",
+              "received_at": "2026-12-10T12:00:00Z",
+              "value_digest": "sha256:channel-value"
+            }
+          },
+          "conclusion": { "concept": "https://example.test/concepts/source" }
+        }
+      ],
+      "allowed": true
+    },
+    {
+      "name": "refuses a concept derived from a receipt for different bytes",
+      "label": "registryEvidence",
+      "facts": [],
+      "now": 30,
+      "required": [
+        { "concept": { "uri": "https://example.test/concepts/source" } }
+      ],
+      "derivations": [
+        {
+          "witness": {
+            "external_ingest": {
+              "channel": "inbox",
+              "audience": "did:key:alice",
+              "received_at": "2026-12-10T12:00:00Z",
+              "value_digest": "sha256:other-value"
+            }
+          },
+          "conclusion": { "concept": "https://example.test/concepts/source" }
+        }
+      ],
+      "allowed": false
+    },
+    {
+      "name": "refuses the lower ceiling after its deadline",
+      "label": "mainUnitEarlier",
+      "facts": [
+        { "user": "did:key:bob" },
+        { "displayable_to_user": "did:key:bob" }
+      ],
+      "now": 21,
+      "required": [],
+      "allowed": false
+    },
+    {
       "name": "accepts the exchange default without release facts",
       "label": "mainUnit",
       "facts": [{ "user": "did:key:alice" }],
@@ -454,7 +687,14 @@
       "allowed": true
     }
   ],
-  "canonical": [
+  "kernelOnlyCanonical": [
+    {
+      "name": "reuses an exchange class when a release deadline slides",
+      "left": "mainUnitEarlier",
+      "right": "mainUnit",
+      "sameId": true,
+      "equivalent": false
+    },
     {
       "name": "canonicalizes alternative and clause order and repetitions",
       "left": "timedReaders",
@@ -528,7 +768,7 @@
     null,
     "ttl"
   ],
-  "flows": [
+  "kernelOnlyFlows": [
     {
       "name": "T-PLAN-19 refuses a public write influenced by confidential existence",
       "source": { "join": [{ "join": [] }, { "declared": 1 }] },

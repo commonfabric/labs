@@ -49,6 +49,26 @@ impl ExchangeUnit {
                 && can_access(principal, &self.parts.release_condition))
     }
 
+    fn class_shape(&self) -> Self {
+        let parts = &self.parts;
+        Self::new(
+            mask_deadlines(&parts.default_ceiling.confidentiality),
+            mask_deadlines(&parts.lower_ceiling.confidentiality),
+            mask_deadlines(&parts.release_condition.confidentiality),
+        )
+    }
+
+    fn has_deadlines(&self) -> bool {
+        let parts = &self.parts;
+        [
+            &parts.default_ceiling,
+            &parts.lower_ceiling,
+            &parts.release_condition,
+        ]
+        .into_iter()
+        .any(|label| has_deadlines(&label.confidentiality))
+    }
+
     /// Enumerates the factor's logical clauses one at a time for writer-fit.
     fn clauses(&self) -> impl Iterator<Item = Clause> + '_ {
         self.parts
@@ -100,6 +120,24 @@ impl FactoredLabel {
     /// Returns the atomic factors in canonical order.
     pub fn exchange_units(&self) -> &[ExchangeUnit] {
         &self.exchange_units
+    }
+
+    pub(crate) fn has_deadlines(&self) -> bool {
+        has_deadlines(self.confidentiality())
+            || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
+    }
+
+    pub(crate) fn class_shape(&self) -> Self {
+        Self::new(
+            Label {
+                confidentiality: mask_deadlines(self.confidentiality()),
+                integrity: self.integrity().to_vec(),
+            },
+            self.exchange_units
+                .iter()
+                .map(ExchangeUnit::class_shape)
+                .collect(),
+        )
     }
 
     /// Shares each whole unit across the labels installed in one dictionary.
@@ -173,6 +211,29 @@ pub(crate) fn needs_time(clauses: &[Clause]) -> bool {
         .any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
 }
 
+fn has_deadlines(clauses: &[Clause]) -> bool {
+    clauses
+        .iter()
+        .flatten()
+        .any(|atom| matches!(atom, Atom::Expires(_)))
+}
+
+// This shape is used only for identity. Every expiry has the same marker.
+fn mask_deadlines(clauses: &[Clause]) -> Confidentiality {
+    clauses
+        .iter()
+        .map(|clause| {
+            clause
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Expires(_) => Atom::Expires(0),
+                    other => other.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn clause_entails(stronger: &Clause, weaker: &Clause) -> bool {
     is_more_restrictive_cnf(std::slice::from_ref(weaker), std::slice::from_ref(stronger))
 }
@@ -230,12 +291,12 @@ mod tests {
                 vec![unit()],
             ))
             .unwrap();
-        assert_ne!(unit_only, with_clause);
-        let first = dictionary.get(unit_only).unwrap();
-        let second = dictionary.get(with_clause).unwrap();
+        assert_ne!(unit_only.class_id(), with_clause.class_id());
+        let first = dictionary.get(unit_only.class_id()).unwrap();
+        let second = dictionary.get(with_clause.class_id()).unwrap();
         assert!(Arc::ptr_eq(
-            &first.exchange_units()[0].parts,
-            &second.exchange_units()[0].parts,
+            &first.0.exchange_units()[0].parts,
+            &second.0.exchange_units()[0].parts,
         ));
     }
 }

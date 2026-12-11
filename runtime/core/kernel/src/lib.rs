@@ -9,21 +9,27 @@ pub mod decisions;
 pub mod dictionary;
 mod factored;
 pub mod flows;
+mod integrity;
 
 pub use clearance::Clearance;
 pub use decisions::{
     atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
-pub use dictionary::{KernelFault, LabelDictionary, LabelId, MemoPosition, PUBLIC};
+pub use dictionary::{KernelFault, LabelClass, LabelDictionary, LabelId, MemoPosition, TimedLabel};
 pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
+pub use integrity::{
+    DerivedIntegrity, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
+    PinnedSourcePattern, integrity_satisfies_floor,
+};
 
 /// Supported confidentiality atoms from the pinned specification.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Atom {
     User(String),
+    Service(String),
     DisplayableToUser(String),
     Expires(u64),
     Ttl(u64),
@@ -41,11 +47,52 @@ pub type Confidentiality = Vec<Clause>;
 pub enum IntegrityAtom {
     PolicyCertified {
         policy_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enforcer: Option<Atom>,
     },
     AuthoredBy {
         sender: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
     },
+    ExternalIngest(ExternalIngest),
+    /// Environment provenance from a measured runtime image.
+    RuntimeImage {
+        image_hash: String,
+    },
+}
+
+/// Trusted admission evidence for the exact bytes named by `value_digest`.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ExternalIngest {
+    Channel {
+        channel: String,
+        audience: String,
+        received_at: String,
+        value_digest: String,
+    },
+    Fetch {
+        kind: IngestKind,
+        pinned_source: PinnedSource,
+        received_at: String,
+        value_digest: String,
+    },
+}
+
+/// The discriminator on a pinned fetch receipt.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngestKind {
+    Fetch,
+}
+
+/// The exact source revision observed by a fetch boundary.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedSource {
+    pub url: String,
+    pub commit_sha: String,
 }
 
 /// A confidentiality conjunction and a set of integrity witnesses.
@@ -108,6 +155,7 @@ mod tests {
     fn joins_confidential_alternatives_and_only_shared_hereditary_evidence() {
         let shared = IntegrityAtom::PolicyCertified {
             policy_id: "safety".into(),
+            enforcer: None,
         };
         let direct = IntegrityAtom::AuthoredBy {
             sender: "ada".into(),

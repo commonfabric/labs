@@ -232,7 +232,7 @@ mod vectors {
             let source = dictionary.intern(source).unwrap();
             let destination = dictionary.intern(destination).unwrap();
             assert_eq!(
-                dictionary.can_write_ids(source, destination),
+                dictionary.can_write_ids(&source, &destination),
                 Ok(case.writer_fits),
                 "{}",
                 case.name

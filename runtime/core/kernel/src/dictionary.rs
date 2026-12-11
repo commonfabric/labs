@@ -3,17 +3,39 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::clearance::AccessRequirements;
 use crate::{Clearance, ExchangeUnit, FactoredLabel};
 
-/// A compact handle meaningful within the dictionary that assigned it.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(transparent)]
-pub struct LabelId(pub u32);
+static NEXT_DICTIONARY_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The empty confidentiality and integrity label in every dictionary.
-pub const PUBLIC: LabelId = LabelId(0);
+/// A class identifier scoped to the dictionary that assigned it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct LabelId {
+    dictionary_id: u64,
+    index: u32,
+}
+
+/// The canonical class shape. Use `resolve` on the dictionary for decisions.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub struct LabelClass(pub(crate) FactoredLabel);
+
+/// A class handle with its expiry bindings, if any.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimedLabel {
+    class_id: LabelId,
+    // Retain the resolved expression so deadlines stay attached to the exact
+    // alternatives and exchange components they govern.
+    resolved: Option<Arc<FactoredLabel>>,
+}
+
+impl TimedLabel {
+    /// Returns the class identifier, independent of absolute deadlines.
+    pub fn class_id(&self) -> LabelId {
+        self.class_id
+    }
+}
 
 /// Policy and grant revisions at which the current memo entries were computed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -40,7 +62,7 @@ pub enum KernelFault {
 impl fmt::Display for KernelFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnknownLabel(id) => write!(formatter, "unknown label ID {}", id.0),
+            Self::UnknownLabel(id) => write!(formatter, "unknown label ID {id:?}"),
             Self::LabelIdsExhausted => formatter.write_str("label IDs exhausted"),
             Self::StaleMemoPosition { current, proposed } => {
                 write!(
@@ -63,8 +85,9 @@ impl std::error::Error for KernelFault {}
 /// In-memory dictionary for one space. Labels retain their meaning as the
 /// policy and grant snapshots advance.
 pub struct LabelDictionary {
-    labels: Vec<Arc<FactoredLabel>>,
-    ids: HashMap<Arc<FactoredLabel>, LabelId>,
+    dictionary_id: u64,
+    labels: Vec<Arc<LabelClass>>,
+    ids: HashMap<Arc<LabelClass>, LabelId>,
     exchange_units: HashSet<ExchangeUnit>,
     position: MemoPosition,
     joins: HashMap<(LabelId, LabelId), LabelId>,
@@ -80,18 +103,39 @@ impl Default for LabelDictionary {
 }
 
 impl LabelDictionary {
-    /// Starts an empty dictionary with PUBLIC already interned.
+    /// Starts a dictionary with the empty label already interned.
     pub fn new() -> Self {
-        let public = Arc::new(FactoredLabel::default());
+        let dictionary_id = NEXT_DICTIONARY_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("dictionary IDs exhausted");
+        let public = Arc::new(LabelClass(FactoredLabel::default()));
         Self {
+            dictionary_id,
             labels: vec![Arc::clone(&public)],
-            ids: HashMap::from([(public, PUBLIC)]),
+            ids: HashMap::from([(
+                public,
+                LabelId {
+                    dictionary_id,
+                    index: 0,
+                },
+            )]),
             exchange_units: HashSet::new(),
             position: MemoPosition::default(),
             joins: HashMap::new(),
             writes: HashMap::new(),
             access_time: None,
             access: HashMap::new(),
+        }
+    }
+
+    /// Returns the empty confidentiality and integrity label for this dictionary.
+    pub fn public(&self) -> TimedLabel {
+        TimedLabel {
+            class_id: LabelId {
+                dictionary_id: self.dictionary_id,
+                index: 0,
+            },
+            resolved: None,
         }
     }
 
@@ -112,60 +156,99 @@ impl LabelDictionary {
         Ok(())
     }
 
-    /// Returns the handle of a canonical label, assigning it once.
-    pub fn intern(&mut self, label: impl Into<FactoredLabel>) -> Result<LabelId, KernelFault> {
-        let mut label = label.into();
-        if let Some(&id) = self.ids.get(&label) {
+    /// Interns the class and retains the resolved deadlines on the returned label.
+    pub fn intern(&mut self, label: impl Into<FactoredLabel>) -> Result<TimedLabel, KernelFault> {
+        let label = label.into();
+        let (shape, resolved) = if label.has_deadlines() {
+            (label.class_shape(), Some(Arc::new(label)))
+        } else {
+            (label, None)
+        };
+        let class_id = self.intern_class(LabelClass(shape))?;
+        Ok(TimedLabel { class_id, resolved })
+    }
+
+    fn intern_class(&mut self, mut class: LabelClass) -> Result<LabelId, KernelFault> {
+        if let Some(&id) = self.ids.get(&class) {
             return Ok(id);
         }
-        let raw = u32::try_from(self.labels.len()).map_err(|_| KernelFault::LabelIdsExhausted)?;
-        let id = LabelId(raw);
-        label.intern_exchange_units(&mut self.exchange_units);
-        let label = Arc::new(label);
-        self.ids.insert(Arc::clone(&label), id);
-        self.labels.push(label);
+        let index = u32::try_from(self.labels.len()).map_err(|_| KernelFault::LabelIdsExhausted)?;
+        let id = LabelId {
+            dictionary_id: self.dictionary_id,
+            index,
+        };
+        class.0.intern_exchange_units(&mut self.exchange_units);
+        let class = Arc::new(class);
+        self.ids.insert(Arc::clone(&class), id);
+        self.labels.push(class);
         Ok(id)
     }
 
-    /// Reads an immutable entry or faults on an unknown handle.
-    pub fn get(&self, id: LabelId) -> Result<&FactoredLabel, KernelFault> {
+    /// Looks up a local class or faults on an unknown or foreign identifier.
+    pub fn get(&self, id: LabelId) -> Result<&LabelClass, KernelFault> {
+        if id.dictionary_id != self.dictionary_id {
+            return Err(KernelFault::UnknownLabel(id));
+        }
         self.labels
-            .get(id.0 as usize)
+            .get(id.index as usize)
             .map(Arc::as_ref)
             .ok_or(KernelFault::UnknownLabel(id))
     }
 
-    /// Joins the labels and interns the result. For equal IDs, the pinned
-    /// integrity join still runs because it can drop value-bound evidence.
-    pub fn join_ids(&mut self, left: LabelId, right: LabelId) -> Result<LabelId, KernelFault> {
-        let key = (left.min(right), left.max(right));
-        if let Some(&joined) = self.joins.get(&key) {
-            return Ok(joined);
+    /// Resolves the immutable label, including any deadlines bound to this handle.
+    pub fn resolve<'a>(&'a self, label: &'a TimedLabel) -> Result<&'a FactoredLabel, KernelFault> {
+        let class = self.get(label.class_id)?;
+        Ok(label.resolved.as_deref().unwrap_or(&class.0))
+    }
+
+    /// Joins confidentiality and integrity, including for two equal handles.
+    pub fn join_ids(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+    ) -> Result<TimedLabel, KernelFault> {
+        if left.resolved.is_some() || right.resolved.is_some() {
+            return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
-        let joined = self.get(left)?.join(self.get(right)?);
+        let (a, b) = (left.class_id, right.class_id);
+        let key = (a.min(b), a.max(b));
+        if let Some(&joined) = self.joins.get(&key) {
+            return Ok(TimedLabel {
+                class_id: joined,
+                resolved: None,
+            });
+        }
+        let joined = self.resolve(left)?.join(self.resolve(right)?);
         let joined = self.intern(joined)?;
-        self.joins.insert(key, joined);
+        self.joins.insert(key, joined.class_id);
         Ok(joined)
     }
 
     /// Computes the pinned confidentiality writer-fit decision.
     pub fn can_write_ids(
         &mut self,
-        source: LabelId,
-        destination: LabelId,
+        source: &TimedLabel,
+        destination: &TimedLabel,
     ) -> Result<bool, KernelFault> {
-        let key = (source, destination);
+        if source.resolved.is_some() || destination.resolved.is_some() {
+            return Ok(self.resolve(source)?.fits(self.resolve(destination)?));
+        }
+        let key = (source.class_id, destination.class_id);
         if let Some(&fits) = self.writes.get(&key) {
             return Ok(fits);
         }
-        let fits = self.get(source)?.fits(self.get(destination)?);
+        let fits = self.resolve(source)?.fits(self.resolve(destination)?);
         self.writes.insert(key, fits);
         Ok(fits)
     }
 
     /// Tests equivalence in the pinned writer-fit relation and compares integrity.
-    pub fn equivalent_ids(&mut self, left: LabelId, right: LabelId) -> Result<bool, KernelFault> {
-        let same_integrity = self.get(left)?.integrity() == self.get(right)?.integrity();
+    pub fn equivalent_ids(
+        &mut self,
+        left: &TimedLabel,
+        right: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        let same_integrity = self.resolve(left)?.integrity() == self.resolve(right)?.integrity();
         Ok(
             same_integrity
                 && self.can_write_ids(left, right)?
@@ -178,15 +261,19 @@ impl LabelDictionary {
     pub fn can_access_id(
         &mut self,
         clearance: &Clearance,
-        label: LabelId,
+        label: &TimedLabel,
     ) -> Result<bool, KernelFault> {
+        let class = self.get(label.class_id)?;
         if clearance.position != self.position {
             return Err(KernelFault::ClearancePositionMismatch {
                 current: self.position,
                 clearance: clearance.position,
             });
         }
-        let key = (label, Arc::clone(&clearance.requirements));
+        if label.resolved.is_some() || clearance.uses_trust_closure() {
+            return Ok(clearance.allows(label.resolved.as_deref().unwrap_or(&class.0)));
+        }
+        let key = (label.class_id, Arc::clone(&clearance.requirements));
         if self.access_time != Some(clearance.now) {
             self.access.clear();
             self.access_time = Some(clearance.now);
@@ -194,7 +281,7 @@ impl LabelDictionary {
         if let Some(&allowed) = self.access.get(&key) {
             return Ok(allowed);
         }
-        let allowed = clearance.allows(self.get(label)?);
+        let allowed = clearance.allows(self.resolve(label)?);
         self.access.insert(key, allowed);
         Ok(allowed)
     }
@@ -205,21 +292,94 @@ mod tests {
     use super::*;
     use crate::{Atom, Label, make_principal};
 
-    #[test]
-    fn refuses_unknown_handles_in_every_operand_position() {
-        let mut dictionary = LabelDictionary::new();
-        let absent = LabelId(u32::MAX);
-        let fault = KernelFault::UnknownLabel(absent);
-        let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+    fn readers(facts: &[Atom]) -> Label {
+        Label {
+            confidentiality: vec![facts.to_vec()],
+            integrity: Vec::new(),
+        }
+    }
 
-        assert_eq!(dictionary.intern(Label::default()), Ok(PUBLIC));
-        assert_eq!(dictionary.get(absent), Err(fault));
-        assert_eq!(dictionary.join_ids(absent, PUBLIC), Err(fault));
-        assert_eq!(dictionary.join_ids(PUBLIC, absent), Err(fault));
-        assert_eq!(dictionary.can_write_ids(absent, PUBLIC), Err(fault));
-        assert_eq!(dictionary.can_write_ids(PUBLIC, absent), Err(fault));
-        assert_eq!(dictionary.equivalent_ids(absent, absent), Err(fault));
-        assert_eq!(dictionary.can_access_id(&clearance, absent), Err(fault));
+    fn expires_at(deadline: u64) -> Label {
+        readers(&[Atom::Expires(deadline)])
+    }
+
+    #[test]
+    fn refuses_unknown_and_foreign_handles_in_every_operand_position() {
+        let mut dictionary = LabelDictionary::new();
+        let mut other = LabelDictionary::new();
+        let alice = Atom::User("did:key:alice".into());
+        let local = dictionary
+            .intern(readers(std::slice::from_ref(&alice)))
+            .unwrap();
+        let foreign = other
+            .intern(readers(&[Atom::User("did:key:bob".into())]))
+            .unwrap();
+        assert_eq!(local.class_id.index, foreign.class_id.index);
+        assert_ne!(dictionary.resolve(&local), other.resolve(&foreign));
+        let public = dictionary.public();
+        let clearance = Clearance::new(&make_principal(0, &[alice]), &[], MemoPosition::default());
+
+        // Populate memos for the local handle that shares the foreign index.
+        assert_eq!(dictionary.join_ids(&local, &public), Ok(local.clone()));
+        assert_eq!(dictionary.can_write_ids(&local, &public), Ok(false));
+        assert_eq!(dictionary.can_write_ids(&public, &local), Ok(true));
+        assert_eq!(dictionary.can_access_id(&clearance, &local), Ok(true));
+
+        let absent = TimedLabel {
+            class_id: LabelId {
+                dictionary_id: dictionary.dictionary_id,
+                index: u32::MAX,
+            },
+            resolved: None,
+        };
+        for unknown in [absent, foreign, other.public()] {
+            let id = unknown.class_id();
+            let fault = KernelFault::UnknownLabel(id);
+            assert_eq!(dictionary.get(id), Err(fault));
+            assert_eq!(dictionary.resolve(&unknown), Err(fault));
+            assert_eq!(dictionary.join_ids(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.join_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.can_write_ids(&unknown, &public), Err(fault));
+            assert_eq!(dictionary.can_write_ids(&public, &unknown), Err(fault));
+            assert_eq!(dictionary.equivalent_ids(&unknown, &unknown), Err(fault));
+            assert_eq!(dictionary.can_access_id(&clearance, &unknown), Err(fault));
+        }
+    }
+
+    #[test]
+    fn sliding_a_deadline_reuses_the_class_and_preserves_each_decision() {
+        let mut dictionary = LabelDictionary::new();
+        let early = dictionary.intern(expires_at(20)).unwrap();
+        let late = dictionary.intern(expires_at(30)).unwrap();
+        assert_eq!(early.class_id(), late.class_id());
+
+        for (now, early_allowed, late_allowed) in
+            [(20, true, true), (30, false, true), (31, false, false)]
+        {
+            let clearance = Clearance::new(&make_principal(now, &[]), &[], MemoPosition::default());
+            assert_eq!(
+                dictionary.can_access_id(&clearance, &early),
+                Ok(early_allowed)
+            );
+            assert_eq!(
+                dictionary.can_access_id(&clearance, &late),
+                Ok(late_allowed)
+            );
+        }
+        assert_eq!(dictionary.can_write_ids(&late, &early), Ok(true));
+        assert_eq!(dictionary.can_write_ids(&early, &late), Ok(false));
+        assert_eq!(dictionary.equivalent_ids(&early, &late), Ok(false));
+
+        let joined = dictionary.join_ids(&late, &early).unwrap();
+        assert_eq!(joined.class_id(), early.class_id());
+        assert_eq!(dictionary.equivalent_ids(&joined, &early), Ok(true));
+        let after_early = Clearance::new(&make_principal(21, &[]), &[], MemoPosition::default());
+        assert_eq!(dictionary.can_access_id(&after_early, &joined), Ok(false));
+        assert_eq!(dictionary.join_ids(&early, &late), Ok(joined));
+
+        let public = dictionary.public();
+        assert_eq!(dictionary.join_ids(&public, &late), Ok(late));
+        assert_eq!(dictionary.join_ids(&public, &early), Ok(early));
         assert!(dictionary.joins.is_empty());
         assert!(dictionary.writes.is_empty());
         assert!(dictionary.access.is_empty());
@@ -228,40 +388,33 @@ mod tests {
     #[test]
     fn label_assignment_order_changes_no_decision() {
         let reader = Atom::User("did:key:alice".into());
-        let label = Label {
-            confidentiality: vec![vec![reader.clone()]],
-            integrity: Vec::new(),
-        };
-        let unrelated = Label {
-            confidentiality: vec![vec![Atom::User("did:key:bob".into())]],
-            integrity: Vec::new(),
-        };
+        let label = readers(std::slice::from_ref(&reader));
         let mut first = LabelDictionary::new();
         let mut second = LabelDictionary::new();
         let first_id = first.intern(label.clone()).unwrap();
-        second.intern(unrelated).unwrap();
+        second
+            .intern(readers(&[Atom::User("did:key:bob".into())]))
+            .unwrap();
         let second_id = second.intern(label).unwrap();
-        assert_ne!(first_id, second_id);
+        assert_ne!(first_id.class_id.index, second_id.class_id.index);
 
         let clearance = Clearance::new(&make_principal(0, &[reader]), &[], MemoPosition::default());
         for (dictionary, id) in [(&mut first, first_id), (&mut second, second_id)] {
-            assert_eq!(dictionary.join_ids(PUBLIC, id), Ok(id));
-            assert_eq!(dictionary.can_write_ids(PUBLIC, id), Ok(true));
-            assert_eq!(dictionary.can_write_ids(id, PUBLIC), Ok(false));
-            assert_eq!(dictionary.can_access_id(&clearance, id), Ok(true));
+            let public = dictionary.public();
+            assert_eq!(dictionary.join_ids(&public, &id), Ok(id.clone()));
+            assert_eq!(dictionary.can_write_ids(&public, &id), Ok(true));
+            assert_eq!(dictionary.can_write_ids(&id, &public), Ok(false));
+            assert_eq!(dictionary.can_access_id(&clearance, &id), Ok(true));
         }
     }
 
     #[test]
-    fn scopes_memos_to_revisions_and_checks_expiry_at_event_time() {
+    fn scopes_memos_to_revisions_and_event_time() {
         let facts = [Atom::User("did:key:alice".into())];
         let mut dictionary = LabelDictionary::new();
-        let label = dictionary
-            .intern(Label {
-                confidentiality: vec![facts.to_vec(), vec![Atom::Expires(30)]],
-                integrity: Vec::new(),
-            })
-            .unwrap();
+        let public = dictionary.public();
+        assert_eq!(dictionary.intern(Label::default()), Ok(public.clone()));
+        let label = dictionary.intern(readers(&facts)).unwrap();
         let mut previous = MemoPosition::default();
         for position in [
             MemoPosition {
@@ -275,22 +428,21 @@ mod tests {
         ] {
             let live = Clearance::new(&make_principal(30, &facts), &[], previous);
             let revoked = Clearance::new(&make_principal(30, &[]), &[], previous);
-            let expired = Clearance::new(&make_principal(31, &facts), &[], previous);
+            let later = Clearance::new(&make_principal(31, &facts), &[], previous);
             let before = dictionary.access.len();
-            assert_eq!(dictionary.can_access_id(&live, label), Ok(true));
-            assert_eq!(dictionary.can_access_id(&live, label), Ok(true));
+            assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
+            assert_eq!(dictionary.can_access_id(&live, &label), Ok(true));
             assert_eq!(dictionary.access.len(), before + 1);
-            assert_eq!(dictionary.can_access_id(&revoked, label), Ok(false));
+            assert_eq!(dictionary.can_access_id(&revoked, &label), Ok(false));
             assert_eq!(dictionary.access.len(), 2);
-            assert_eq!(dictionary.can_access_id(&expired, label), Ok(false));
+            assert_eq!(dictionary.can_access_id(&later, &label), Ok(true));
             assert_eq!(dictionary.access.len(), 1);
-            assert_eq!(dictionary.can_access_id(&live, label), Ok(true));
 
-            assert_eq!(dictionary.can_write_ids(PUBLIC, label), Ok(true));
-            assert_eq!(dictionary.can_write_ids(label, PUBLIC), Ok(false));
+            assert_eq!(dictionary.can_write_ids(&public, &label), Ok(true));
+            assert_eq!(dictionary.can_write_ids(&label, &public), Ok(false));
             assert_eq!(dictionary.writes.len(), 2);
-            assert_eq!(dictionary.join_ids(PUBLIC, label), Ok(label));
-            assert_eq!(dictionary.join_ids(label, PUBLIC), Ok(label));
+            assert_eq!(dictionary.join_ids(&public, &label), Ok(label.clone()));
+            assert_eq!(dictionary.join_ids(&label, &public), Ok(label.clone()));
             assert_eq!(dictionary.joins.len(), 1);
 
             assert_eq!(dictionary.advance_positions(position), Ok(()));
@@ -298,7 +450,7 @@ mod tests {
             assert!(dictionary.writes.is_empty());
             assert!(dictionary.joins.is_empty());
             assert_eq!(
-                dictionary.can_access_id(&live, label),
+                dictionary.can_access_id(&live, &label),
                 Err(KernelFault::ClearancePositionMismatch {
                     current: position,
                     clearance: previous
@@ -313,7 +465,7 @@ mod tests {
             );
             let after_revocation = Clearance::new(&make_principal(30, &[]), &[], position);
             assert_eq!(
-                dictionary.can_access_id(&after_revocation, label),
+                dictionary.can_access_id(&after_revocation, &label),
                 Ok(false)
             );
             previous = position;

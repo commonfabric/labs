@@ -1,19 +1,14 @@
-/** Runs the kernel's fixtures against the TypeScript runner's CFC primitives. */
-
 import { expect } from "@std/expect";
 
 import { CFC_ATOM_TYPE, type CfcAtom } from "@commonfabric/api/cfc";
-import { deepEqual } from "@commonfabric/js-values/deep-equal";
-import { test } from "@commonfabric/test-support/test";
+import { describe, it } from "@commonfabric/test-support/test";
 
 import { joinLocationIntegrity } from "../../../runner/src/cfc/access-integrity.ts";
-import { atomEntails } from "../../../runner/src/cfc/atom-pattern.ts";
 import { normalizeClause } from "../../../runner/src/cfc/clause.ts";
 import {
-  atomsOutsideCeiling,
   cfcIntegritySatisfiesFloor,
+  cfcObservationFitsCeiling,
   joinCfcObservedConfidentiality,
-  uniqueCfcAtoms,
 } from "../../../runner/src/cfc/observation.ts";
 import kernel from "./kernel.json" with { type: "json" };
 import writerFit from "./writer-fit.json" with { type: "json" };
@@ -23,32 +18,30 @@ type Atom =
   | { displayable_to_user: string }
   | { expires: number }
   | { ttl: number };
-type Cnf = Atom[][];
-type Integrity =
-  | { policy_certified: { policy_id: string } }
-  | { authored_by: { sender: string; message_id?: string } };
+type IntegrityPattern =
+  | { policy_certified: { policy_id?: string; enforcer?: Atom } }
+  | { authored_by: { sender?: string; message_id?: string } }
+  | { runtime_image: { image_hash: string } }
+  | {
+    external_ingest: {
+      channel?: string;
+      audience?: string;
+      kind?: string;
+      pinned_source?: { url?: string; commit_sha?: string };
+      received_at?: string;
+      value_digest?: string;
+    };
+  };
 type Label = {
-  confidentiality?: Cnf;
-  integrity?: Integrity[];
-  exchangeUnits?: {
-    defaultCeiling: Cnf;
-    lowerCeiling: Cnf;
-    releaseCondition: Cnf;
-  }[];
+  confidentiality?: Atom[][];
+  integrity?: IntegrityPattern[];
+  exchangeUnits?: unknown[];
 };
-type FlowTerm =
-  | { declared: number }
-  | { join: FlowTerm[] }
-  | { param: number }
-  | { field: [number, number] }
-  | { existence: number }
-  | { context: number }
-  | "dynamic";
 
 const atomBase = "https://commonfabric.org/cfc/atom/";
 const labels: Record<string, Label> = kernel.labels;
 
-/** Translates the fixtures' compact atoms to runner wire atoms. */
+/** Translates a fixture atom to the runner's wire shape. */
 function atom(value: Atom): CfcAtom {
   if ("user" in value) {
     return { type: CFC_ATOM_TYPE.User, subject: value.user };
@@ -65,180 +58,125 @@ function atom(value: Atom): CfcAtom {
   return { type: `${atomBase}TTL`, seconds: value.ttl };
 }
 
-/** Translates each specified integrity field, leaving omitted fields absent. */
-function integrityAtoms(values: Integrity[] = []): CfcAtom[] {
-  return values.map((value): CfcAtom => {
-    if ("policy_certified" in value) {
-      return {
-        type: CFC_ATOM_TYPE.PolicyCertified,
-        policyId: value.policy_certified.policy_id,
-      };
-    }
-    const { sender, message_id } = value.authored_by;
+/** Translates an integrity witness or pattern, preserving omitted fields. */
+function integrityAtom(value: IntegrityPattern): CfcAtom {
+  if ("policy_certified" in value) {
+    const { policy_id, enforcer } = value.policy_certified;
+    return {
+      type: CFC_ATOM_TYPE.PolicyCertified,
+      ...(policy_id === undefined ? {} : { policyId: policy_id }),
+      ...(enforcer === undefined ? {} : { enforcer: atom(enforcer) }),
+    };
+  }
+  if ("authored_by" in value) {
+    const { message_id, ...fields } = value.authored_by;
     return {
       type: `${atomBase}AuthoredBy`,
-      sender,
+      ...fields,
       ...(message_id === undefined ? {} : { messageId: message_id }),
     };
-  });
-}
-
-/** Produces the runner's flat wire form for the truth conditions of a label. */
-function flatten(label: Label): Cnf {
-  const clauses = [...(label.confidentiality ?? [])];
-  for (const unit of label.exchangeUnits ?? []) {
-    const released = [...unit.lowerCeiling, ...unit.releaseCondition];
-    for (const base of unit.defaultCeiling) {
-      for (const alternative of released) {
-        clauses.push([...base, ...alternative]);
-      }
-    }
   }
-  return clauses;
+  if ("runtime_image" in value) {
+    return {
+      type: `${atomBase}RuntimeImage`,
+      imageHash: value.runtime_image.image_hash,
+    };
+  }
+  const { pinned_source, received_at, value_digest, ...fields } =
+    value.external_ingest;
+  return {
+    type: CFC_ATOM_TYPE.ExternalIngest,
+    ...fields,
+    ...(pinned_source === undefined ? {} : {
+      pinnedSource: {
+        ...(pinned_source.url === undefined ? {} : { url: pinned_source.url }),
+        ...(pinned_source.commit_sha === undefined
+          ? {}
+          : { commitSha: pinned_source.commit_sha }),
+      },
+    }),
+    ...(received_at === undefined ? {} : { receivedAt: received_at }),
+    ...(value_digest === undefined ? {} : { valueDigest: value_digest }),
+  };
 }
 
-/** Converts clauses to the runner's canonical wire form. */
-function clauses(cnf: Cnf) {
+/** Converts fixture clauses to the runner's canonical wire shape. */
+function clauses(cnf: Atom[][] = []) {
   return cnf.map((alternatives) =>
     normalizeClause({ anyOf: alternatives.map(atom) })
   );
 }
 
-/** Compares the confidentiality classes with the runner's writer-fit relation. */
-function sameClass(
-  left: readonly CfcAtom[],
-  right: readonly CfcAtom[],
-): boolean {
-  return atomsOutsideCeiling(left, right).length === 0 &&
-    atomsOutsideCeiling(right, left).length === 0;
-}
-
-for (const vector of writerFit) {
-  test(vector.name, () => {
-    const offending = atomsOutsideCeiling(
-      clauses(vector.source),
-      clauses(vector.destination),
-    );
-    expect(offending.length === 0).toBe(vector.runnerFits);
-  });
-}
-
-for (const vector of kernel.joins) {
-  test(vector.name, () => {
-    const locations = [labels[vector.left], labels[vector.right]].map(
-      (label, index) => ({
-        key: String(index),
-        confidentiality: clauses(flatten(label)),
-        integrity: integrityAtoms(label.integrity),
-        evidence: [],
-      }),
-    );
-    const expected = labels[vector.expected];
-    const confidentiality = joinCfcObservedConfidentiality(
-      locations.map((location) => location.confidentiality),
-    );
-    expect(
-      sameClass(confidentiality, clauses(flatten(expected))),
-    ).toBe(true);
-    expect(joinLocationIntegrity(locations)).toEqual(
-      integrityAtoms(expected.integrity),
-    );
-  });
-}
-
-for (const vector of kernel.access) {
-  test(vector.name, () => {
-    const label = labels[vector.label];
-    // The runner exposes atom entailment. Supply authenticated principal
-    // atoms and the event time to exercise it over each clause (§4.4.5).
-    const facts = vector.facts.filter((fact) =>
-      "user" in fact || "displayable_to_user" in fact
-    ).map(atom);
-    facts.push(atom({ expires: vector.now }));
-    const admitted = flatten(label).every((clause) =>
-      clause.some((alternative) =>
-        facts.some((fact) => atomEntails(fact, atom(alternative)))
-      )
-    );
-    const meetsFloor = cfcIntegritySatisfiesFloor(
-      integrityAtoms(label.integrity),
-      integrityAtoms(vector.required),
-    );
-    expect(admitted && meetsFloor).toBe(vector.allowed);
-  });
-}
-
-for (const vector of kernel.canonical) {
-  test(vector.name, () => {
-    const left = labels[vector.left];
-    const right = labels[vector.right];
-    const leftIntegrity = uniqueCfcAtoms(integrityAtoms(left.integrity));
-    const rightIntegrity = uniqueCfcAtoms(integrityAtoms(right.integrity));
-    expect(
-      sameClass(clauses(flatten(left)), clauses(flatten(right))) &&
-        leftIntegrity.length === rightIntegrity.length &&
-        leftIntegrity.every((atom) =>
-          rightIntegrity.some((other) => deepEqual(atom, other))
+describe("Shared writer-fit vectors", () => {
+  for (const vector of writerFit.filter((v) => v.runnerFits === v.writerFits)) {
+    it(vector.name, () => {
+      expect(
+        cfcObservationFitsCeiling(
+          clauses(vector.source),
+          clauses(vector.destination),
         ),
-    ).toBe(vector.equivalent);
-  });
-}
-
-/** Adapts CORE-99's fixture terms to the runner's writer-fit inputs. */
-function resolve(term: FlowTerm): CfcAtom[] | null {
-  if (term === "dynamic") return null;
-  if ("join" in term) {
-    const parts = term.join.map(resolve);
-    return parts.some((part) => part === null)
-      ? null
-      : [...joinCfcObservedConfidentiality(parts.map((part) => part ?? []))];
+      ).toBe(vector.writerFits);
+    });
   }
-  if ("declared" in term) {
-    const name = kernel.policies[term.declared];
-    if (name === undefined) throw new UnknownPolicy(term.declared);
-    if (name === null) return null;
-    const label = labels[name];
-    if (
-      label.exchangeUnits?.length ||
-      label.confidentiality?.some((clause) =>
-        clause.some((atom) => "ttl" in atom || "expires" in atom)
-      )
-    ) return null;
-    return clauses(label.confidentiality ?? []);
+});
+
+describe("Runner writer-fit behavior for malformed ceilings", () => {
+  for (const vector of writerFit.filter((v) => v.runnerFits !== v.writerFits)) {
+    it(vector.name, () => {
+      expect(
+        cfcObservationFitsCeiling(
+          clauses(vector.source),
+          clauses(vector.destination),
+        ),
+      ).toBe(vector.runnerFits);
+    });
   }
-  return null;
-}
+});
 
-/** Identifies a missing policy index in a fixture expression. */
-class UnknownPolicy extends Error {
-  #id: number;
+describe("Shared flat label join vectors", () => {
+  for (const vector of kernel.joins) {
+    it(vector.name, () => {
+      const operands = [labels[vector.left], labels[vector.right]];
+      const expected = labels[vector.expected];
+      for (const label of [...operands, expected]) {
+        expect(label.exchangeUnits).toBeUndefined();
+      }
 
-  constructor(id: number) {
-    super(`unknown policy ${id}`);
-    this.#id = id;
+      // Distinct consumed locations exercise the runner's actual binary join.
+      const locations = operands.map((label, index) => ({
+        key: String(index),
+        confidentiality: clauses(label.confidentiality),
+        integrity: (label.integrity ?? []).map(integrityAtom),
+        evidence: [],
+      }));
+      const joined = joinCfcObservedConfidentiality(
+        locations.map((location) => location.confidentiality),
+      );
+      const expectedClauses = clauses(expected.confidentiality);
+      expect(cfcObservationFitsCeiling(joined, expectedClauses)).toBe(true);
+      expect(cfcObservationFitsCeiling(expectedClauses, joined)).toBe(true);
+      // Both joins drop ExternalIngest. The runner classifies that atom as
+      // provenance, while §15 classifies it as digest-bound admission evidence.
+      expect(joinLocationIntegrity(locations)).toEqual(
+        (expected.integrity ?? []).map(integrityAtom),
+      );
+    });
   }
+});
 
-  /** The missing policy's index. */
-  get id(): number {
-    return this.#id;
+describe("Shared integrity floor vectors", () => {
+  for (const vector of kernel.integrityFloors) {
+    it(vector.name, () => {
+      expect(
+        cfcIntegritySatisfiesFloor(
+          (labels[vector.label].integrity ?? []).map(integrityAtom),
+          vector.required.map(integrityAtom),
+        ),
+      ).toBe(vector.allowed);
+    });
   }
-}
+});
 
-for (const vector of kernel.flows) {
-  test(vector.name, () => {
-    let verdict: string | number;
-    try {
-      const source = resolve(vector.source as FlowTerm);
-      const destination = resolve(vector.destination as FlowTerm);
-      verdict = source === null || destination === null
-        ? "notStatic"
-        : atomsOutsideCeiling(source, destination).length === 0
-        ? "allowed"
-        : "refused";
-    } catch (error) {
-      if (!(error instanceof UnknownPolicy)) throw error;
-      verdict = error.id;
-    }
-    expect(verdict).toBe(vector.expected);
-  });
-}
+// The kernelOnly* suites in kernel.json run in Rust. They exercise factored
+// exchange units, full principal/time access, dictionary identity, and CORE-99
+// flow classification. The runner exposes no equivalent entry points.
