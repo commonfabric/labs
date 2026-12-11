@@ -1917,6 +1917,101 @@ test("a held mount that wakes between a drop and the next hello signs for the ne
   }
 });
 
+test("mounts sharing a key's authentication go on to the next connection when it drops while the key signs", async () => {
+  setModernCellRepConfig(true);
+  const time = new FakeTime(Date.UTC(2026, 9, 1));
+  const { p, log } = routedPeer(() => false);
+  // The key signs once the test lets it, the first time it is asked to.
+  const named = namedSigner(identity.did());
+  const asked = Promise.withResolvers<void>();
+  const signed = Promise.withResolvers<void>();
+  const signer: SessionPrincipal = {
+    ...named,
+    authorizeConnection: async (context) => {
+      asked.resolve();
+      await signed.promise;
+      return await named.authorizeConnection(context);
+    },
+  };
+  const client = await connect({ transport: p.transport });
+  try {
+    const first = settling(client.mount(identity.did(), {}, signer));
+    await asked.promise;
+    // A mount of another space as the same key waits for the signature
+    // already being made, rather than asking for one of its own.
+    const second = settling(client.mount(elsewhere, {}, signer));
+    await time.runMicrotasks();
+    // The signature is over the challenge of a connection that is gone, so
+    // neither mount sends it; both authenticate the key on the next one.
+    p.drop();
+    signed.resolve();
+    await tickUntil(time, () => first.settled && second.settled);
+    assertEquals(first, { settled: true });
+    assertEquals(second, { settled: true });
+    assertEquals(p.hellos(), 2);
+    assertEquals(log.map((e) => e.type), ["auth", "open", "open"]);
+  } finally {
+    await client.close();
+    time.restore();
+  }
+});
+
+test("a mount waiting for another key's challenge request opens when that request fails", async (t) => {
+  setModernCellRepConfig(true);
+  for (
+    const [failure, hellos, firstFailure] of [
+      // The first mount's request is lost with its connection, which fails
+      // that mount; the second waits for the next connection.
+      ["the connection drops", 2, "ConnectionError"],
+      // A refusal for now holds both mounts, which then ask again.
+      ["the router refuses it for now", 1, undefined],
+    ] as const
+  ) {
+    await t.step(failure, async () => {
+      const time = new FakeTime(Date.UTC(2026, 9, 1));
+      // The hello's challenge has expired, so the first key asks for one,
+      // and the answer to that request waits for the test.
+      const { p, log, release } = routedPeer(() => false, {
+        helloLife: 0,
+        held: (type, count) => type === "connection.challenge" && count === 1,
+        refusedToo: (type, count) =>
+          failure === "the router refuses it for now" &&
+          type === "connection.challenge" && count === 1,
+      });
+      const client = await connect({ transport: p.transport });
+      try {
+        const first = settling(
+          client.mount(identity.did(), {}, namedSigner(identity.did())),
+        );
+        await time.runMicrotasks();
+        // The second key waits for the first key's request rather than
+        // asking for a challenge of its own.
+        const second = settling(
+          client.mount(elsewhere, {}, namedSigner(elsewhere)),
+        );
+        await time.runMicrotasks();
+        assertEquals(log.map((e) => e.type), ["challenge"]);
+        if (failure === "the connection drops") p.drop();
+        else release();
+        await tickUntil(time, () => first.settled && second.settled);
+        assertEquals(
+          first.failure instanceof Error ? first.failure.name : undefined,
+          firstFailure,
+        );
+        assertEquals(second, { settled: true });
+        assertEquals(p.hellos(), hellos);
+        assertEquals(
+          log.filter((e) => e.type === "open").length,
+          firstFailure === undefined ? 2 : 1,
+        );
+      } finally {
+        await client.close();
+        time.restore();
+      }
+    });
+  }
+});
+
 /** The DIDs of `count` keys no other test uses. */
 const manyKeys = (count: number) =>
   Promise.all(
