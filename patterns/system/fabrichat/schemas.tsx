@@ -596,9 +596,6 @@ export type ChatRequestOutcome =
   | {
     /** The request has not finished. */
     status: "pending";
-
-    /** When the manager recorded the outcome, where it has dated it. */
-    at?: FabricEpochNsec;
   }
   | {
     /** The request finished. */

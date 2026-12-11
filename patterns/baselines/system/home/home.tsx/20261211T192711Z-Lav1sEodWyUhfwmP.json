@@ -894,10 +894,6 @@
         "anyOf": [
           {
             "properties": {
-              "at": {
-                "description": "When the manager recorded the outcome, where it has dated it.",
-                "type": "FabricEpochNsec"
-              },
               "status": {
                 "description": "The request has not finished.",
                 "enum": [

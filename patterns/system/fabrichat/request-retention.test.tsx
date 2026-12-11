@@ -49,7 +49,8 @@ const dateOf = (
   requests: Writable<Record<string, ChatRequestOutcome>>,
   id: string,
 ): bigint | undefined => {
-  const at = requests.get()?.[id]?.at;
+  const outcome = requests.get()?.[id];
+  const at = outcome?.status === "pending" ? undefined : outcome?.at;
   return at === undefined ? undefined : nsecOf(at);
 };
 
@@ -89,7 +90,7 @@ const idsOf = (starts: readonly ChatStartOutcome[] | undefined): string[] =>
 export default pattern(() => {
   const profile = Writable.of<ChatProfile>({ name: "Tester" });
 
-  // Retention: outcomes dated either side of the period, pending ones, and
+  // Retention: outcomes dated either side of the period, a pending one, and
   // one undated, as an outcome recorded without a date is.
   const aged = Writable.of<Record<string, ChatRequestOutcome>>({});
   const agedManager = FabriChatManagerCore({
@@ -108,10 +109,6 @@ export default pattern(() => {
     aged.set({
       expired: refusedAt(now - RETENTION_MSEC - HOUR_MSEC),
       current: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
-      "expired-pending": {
-        status: "pending",
-        at: epochNsecFromMsec(now - RETENTION_MSEC - HOUR_MSEC),
-      },
       pending: { status: "pending" },
       undated: { status: "refused", reason: "Seeded." },
     });
@@ -181,7 +178,7 @@ export default pattern(() => {
       {
         assertion: assert(() =>
           holds(aged, "aged-trigger") && !holds(aged, "expired") &&
-          holds(aged, "current") && holds(aged, "expired-pending") &&
+          holds(aged, "current") &&
           holds(aged, "pending")
         ),
       },

@@ -104,7 +104,7 @@ A request's outcome:
 ```ts
 // Shown for illustration only.
 type ChatRequestOutcome =
-  | { status: "pending"; at?: FabricEpochNsec }
+  | { status: "pending" }
   | {
     status: "done";
     entry?: ChatIndexEntry;
