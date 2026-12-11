@@ -59,12 +59,24 @@ function itemRoutes(active, request, changed) {
 
   const ownsFrame = (scope, frame) =>
     frame?.actor?.id === scope.actor && frame.actor.role === scope.role;
+  const ownsDetail = (scope, selected, frame) =>
+    ownsFrame(scope, frame) && frame.item?.key === selected &&
+    stamp(frame.stamp) &&
+    (!scope.childPaging || (
+      Number.isSafeInteger(frame.childPage?.index) &&
+      frame.childPage.index >= 0 &&
+      Number.isSafeInteger(frame.childPage?.total) &&
+      frame.childPage.total >= 0 &&
+      Number.isSafeInteger(frame.childPage?.pageSize) &&
+      frame.childPage.pageSize >= 1 && frame.childPage.pageSize <= 100
+    ));
   function watch(scope, selected, initial, current) {
     const params = new URLSearchParams({
       workload: scope.workload,
       key: selected,
       seen: initial.stamp,
     });
+    if (scope.childPaging) params.set("childPage", initial.childPage.index);
     const stream = new EventSource("api/item/subscribe?" + params);
     events = stream;
     stream.onmessage = ({ data }) => {
@@ -80,11 +92,14 @@ function itemRoutes(active, request, changed) {
         frame.stamp === initial.stamp
       ) {
         if (detail?.stamp !== initial.stamp) publish(initial);
-      } else if (
-        ownsFrame(scope, frame) && frame.item?.key === selected &&
-        stamp(frame.stamp)
-      ) {
+      } else if (ownsDetail(scope, selected, frame)) {
         publish(frame);
+        if (
+          scope.childPaging && frame.childPage.index !== initial.childPage.index
+        ) {
+          stream.close();
+          watch(scope, selected, frame, current);
+        }
       } else {
         stop();
         publish({ error: "Item unavailable." });
@@ -102,7 +117,7 @@ function itemRoutes(active, request, changed) {
     };
   }
 
-  async function select(selected, seed, preview) {
+  async function select(selected, seed, preview, page = 0) {
     const scope = active();
     stop();
     const turn = generation;
@@ -116,9 +131,8 @@ function itemRoutes(active, request, changed) {
       workload: scope.workload,
       key: selected,
     });
-    const ready = (frame) =>
-      ownsFrame(scope, frame) && frame.item?.key === selected &&
-      stamp(frame.stamp);
+    if (scope.childPaging) params.set("childPage", page);
+    const ready = (frame) => ownsDetail(scope, selected, frame);
     if (
       ownsFrame(scope, seed) && seed.key === selected && seed.missing === true
     ) {
@@ -130,9 +144,11 @@ function itemRoutes(active, request, changed) {
       if (!ready(result)) {
         const controller = new AbortController();
         pending = controller;
+        const previous = detail?.item?.key === selected ? detail : undefined;
         publish({
           loading: true,
-          item: detail?.item?.key === selected ? detail.item : undefined,
+          item: previous?.item,
+          childPage: previous?.childPage,
           link: preview,
         });
         result = await request("api/item?" + params, {
@@ -165,6 +181,11 @@ function itemRoutes(active, request, changed) {
       return Boolean(events);
     },
     select,
+    changeChildPage(page) {
+      if (!pending && active()?.childPaging && typeof key === "string") {
+        void select(key, undefined, undefined, page);
+      }
+    },
     reset,
   };
 }
@@ -829,6 +850,7 @@ function startItems(name, room, viewer, seededKey, initialDetail) {
     actor: viewer.id,
     role: viewer.role,
     digest: display.digest,
+    childPaging: display.itemChildPaging === true,
   };
   const seed = key === seededKey && initialDetail?.workload === name &&
       initialDetail.digest === display.digest
@@ -892,7 +914,8 @@ function showItemScreen(key, seed) {
       if (query !== undefined && !searchStream) searchPublicRows(query, true);
     }
   }
-  void items.select(key, seed, itemPreview(key));
+  const page = key === items.key ? items.detail?.childPage?.index : undefined;
+  void items.select(key, seed, itemPreview(key), page);
 }
 
 function itemHref(name, format, value) {
@@ -1403,6 +1426,7 @@ function render() {
     activityPaging: state.fresh &&
       view[installed.descriptor.activityPaging],
     itemActive: items.key !== undefined,
+    changeChildPage: items.changeChildPage,
     item: items.key === undefined ? undefined : items.detail,
   });
   if (

@@ -176,10 +176,7 @@ fn decode(typed: &Option<Layout>, row: &Row<'_>) -> Result<Value> {
 #[derive(Clone)]
 pub(super) struct EqualityRead {
     window: EqualityWindow,
-    index: String,
-    select: String,
-    typed: Option<Layout>,
-    bind_blob: bool,
+    range: RangeRead,
 }
 
 impl EqualityRead {
@@ -188,7 +185,42 @@ impl EqualityRead {
         window: EqualityWindow,
         typed: Option<&Layout>,
     ) -> Option<Self> {
-        if workload.contains('\0') || window.table.contains('\0') {
+        let range = RangeRead::compile(
+            workload,
+            &window.table,
+            &window.field,
+            window.audience.clone(),
+            window.limit,
+            typed,
+        )?;
+        Some(Self { window, range })
+    }
+
+    pub(super) fn install(&self, db: &Connection) -> Result<()> {
+        self.range.install(db)
+    }
+}
+
+/// One verified equality extent over canonical rows.
+#[derive(Clone)]
+pub(super) struct RangeRead {
+    audience: ReadClass,
+    index: String,
+    select: String,
+    typed: Option<Layout>,
+    bind_blob: bool,
+}
+
+impl RangeRead {
+    pub(super) fn compile(
+        workload: &str,
+        relation: &str,
+        field: &str,
+        audience: ReadClass,
+        limit: u32,
+        typed: Option<&Layout>,
+    ) -> Option<Self> {
+        if workload.contains('\0') || relation.contains('\0') {
             return None;
         }
         let WindowSource {
@@ -197,10 +229,10 @@ impl EqualityRead {
             predicate,
             index_keys,
             index_filter,
-        } = WindowSource::new(workload, &window.table, typed);
-        let equality = column(typed, &window.field)?;
+        } = WindowSource::new(workload, relation, typed);
+        let equality = column(typed, field)?;
         let mut order = format!("{index_keys},{equality}");
-        let admission = match window.audience {
+        let admission = match audience {
             ReadClass::Public => String::new(),
             ReadClass::ActorKey => " AND row_key=?3".into(),
             ReadClass::Issuer => {
@@ -215,18 +247,17 @@ impl EqualityRead {
         order.push_str(",row_key");
         let index = hash(format!("{table} {predicate} {order}").as_bytes());
         let bind_blob = typed.is_some_and(|layout| {
-            layout.fields.iter().any(|field| {
-                field.storage == window.field && field.kind == super::locked_primitive::Kind::String
+            layout.fields.iter().any(|column| {
+                column.storage == field && column.kind == super::locked_primitive::Kind::String
             })
         });
         let select = format!(
             "SELECT row_key,{body} FROM {table} INDEXED BY equality_{index}
              WHERE {predicate} AND scope=?1 AND {equality}=?2{admission}
-             ORDER BY row_key LIMIT {}",
-            window.limit
+             ORDER BY row_key LIMIT {limit}"
         );
         Some(Self {
-            window,
+            audience,
             index: format!(
                 "CREATE INDEX IF NOT EXISTS equality_{index} ON {table}({order}){index_filter}"
             ),
@@ -234,6 +265,18 @@ impl EqualityRead {
             typed: typed.cloned(),
             bind_blob,
         })
+    }
+
+    pub(super) fn load(
+        &self,
+        db: &Connection,
+        actor: &str,
+        value: &Value,
+    ) -> Result<Map<String, Value>> {
+        let mut rows = Map::new();
+        let mut statement = db.prepare_cached(&self.select)?;
+        self.read_rows(&mut statement, "", actor, value, &mut rows)?;
+        Ok(rows)
     }
 
     pub(super) fn install(&self, db: &Connection) -> Result<()> {
@@ -256,7 +299,7 @@ impl EqualityRead {
             Value::Number(value) if value.is_i64() => SqlValue::Integer(value.as_i64().unwrap()),
             _ => return Ok(0),
         };
-        let mut rows = match self.window.audience {
+        let mut rows = match self.audience {
             ReadClass::Public => statement.query(params![scope, value])?,
             ReadClass::Issuer if self.typed.is_some() => {
                 statement.query(params![scope, value, actor.as_bytes()])?
@@ -303,8 +346,8 @@ pub(super) fn load_equalities(
         else {
             continue;
         };
-        let mut stmt = tx.prepare_cached(&read.select)?;
-        read.read_rows(
+        let mut stmt = tx.prepare_cached(&read.range.select)?;
+        read.range.read_rows(
             &mut stmt,
             scope,
             actor,
@@ -478,9 +521,9 @@ mod tests {
             let mut measurement = Vec::new();
             for window in windows {
                 let mut explain = tx
-                    .prepare(&format!("EXPLAIN QUERY PLAN {}", window.select))
+                    .prepare(&format!("EXPLAIN QUERY PLAN {}", window.range.select))
                     .unwrap();
-                let bind: &[&str] = match window.window.audience {
+                let bind: &[&str] = match window.range.audience {
                     ReadClass::Public => &["", "A"],
                     _ => &["", "A", "ada"],
                 };
@@ -496,7 +539,7 @@ mod tests {
                         .any(|line| line.contains("SEARCH") && line.contains("equality_")),
                     "{plan:?}"
                 );
-                let mut stmt = tx.prepare(&window.select).unwrap();
+                let mut stmt = tx.prepare(&window.range.select).unwrap();
                 for (actor, selector, expected) in [("ada", "A", 2), ("bo", "Empty", 0)] {
                     for status in [
                         StatementStatus::VmStep,
@@ -508,6 +551,7 @@ mod tests {
                     let mut result = Map::new();
                     assert_eq!(
                         window
+                            .range
                             .read_rows(&mut stmt, "", actor, &json!(selector), &mut result)
                             .unwrap(),
                         expected
@@ -532,6 +576,93 @@ mod tests {
             );
         }
         assert!(costs.windows(2).all(|pair| pair[0] == pair[1]), "{costs:?}");
+    }
+
+    #[test]
+    fn query_binding_source_counts_only_matching_rows_in_both_layouts() {
+        use crate::store::locked_primitive::{Field, Kind};
+        for typed in [false, true] {
+            let mut db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "CREATE TABLE spaces(workload TEXT,scope TEXT,PRIMARY KEY(workload,scope));
+                 INSERT INTO spaces VALUES('feed','');
+                 CREATE TABLE rows(workload TEXT,scope TEXT,relation TEXT,row_key TEXT,body TEXT);",
+            )
+            .unwrap();
+            let tx = db.transaction().unwrap();
+            let layout = typed.then(|| Layout {
+                relation_id: "1".repeat(64),
+                fields: vec![
+                    Field {
+                        id: "2".repeat(64),
+                        storage: "route".into(),
+                        kind: Kind::String,
+                    },
+                    Field {
+                        id: "3".repeat(64),
+                        storage: "caption".into(),
+                        kind: Kind::String,
+                    },
+                ],
+            });
+            if let Some(layout) = &layout {
+                layout
+                    .create_table(&tx, "feed", &layout.table("feed"))
+                    .unwrap();
+            }
+            let write = |key: &str, route: &str| {
+                let value = json!({"route":route,"caption": key});
+                if let Some(layout) = &layout {
+                    layout
+                        .write(&tx, "feed", "", key, value.as_object().unwrap())
+                        .unwrap();
+                } else {
+                    tx.execute(
+                        "INSERT INTO rows VALUES('feed','','departures',?,?)",
+                        params![key, value.to_string()],
+                    )
+                    .unwrap();
+                }
+            };
+            write("matching-1", "A");
+            write("matching-2", "A");
+            let range = RangeRead::compile(
+                "feed",
+                "departures",
+                "route",
+                ReadClass::Public,
+                20,
+                layout.as_ref(),
+            )
+            .unwrap();
+            range.install(&tx).unwrap();
+            let mut previous = 0;
+            let mut steps = Vec::new();
+            for size in [100, 10_000] {
+                for n in previous..size {
+                    write(&format!("history-{n:05}"), "B");
+                }
+                previous = size;
+                let mut stmt = tx.prepare(&range.select).unwrap();
+                let mut rows = Map::new();
+                assert_eq!(
+                    range
+                        .read_rows(&mut stmt, "", "viewer", &json!("A"), &mut rows)
+                        .unwrap(),
+                    2
+                );
+                assert_eq!(rows, range.load(&tx, "viewer", &json!("A")).unwrap());
+                assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+                assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
+                let count = stmt.get_status(StatementStatus::VmStep);
+                steps.push(count);
+                eprintln!(
+                    "bound source typed={typed} history={size}: transferred={} statement steps={count}",
+                    rows.len()
+                );
+            }
+            assert_eq!(steps[0], steps[1]);
+        }
     }
 
     #[test]

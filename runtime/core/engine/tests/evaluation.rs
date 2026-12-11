@@ -45,6 +45,47 @@ fn request(op: &str, plan: Value, snapshot: Value, actor: &str, role: &str) -> V
 }
 
 #[test]
+fn authored_reasons_require_a_request_only_execution_prefix() {
+    let run = |steps| {
+        let mut plan = plan();
+        plan["events"]["check"] = steps;
+        let mut call = request("event", plan, json!({}), "ada", "writer");
+        call["event"] = json!("check");
+        call["id"] = json!("request");
+        call["args"] = json!({"accept":false});
+        evaluate(call)
+    };
+    let guard =
+        json!({"op":"require","test":{"$":"arg","name":"accept"},"reason":"Choose a destination"});
+    let direct = run(json!([guard]));
+    assert_eq!(
+        direct["error"],
+        json!({"code":"refused","message":"Choose a destination"})
+    );
+    let read = json!({"op":"require","test":{"$":"not","value":{"$":"exists","table":"notes","key":"missing"}}});
+    for steps in [
+        json!([read, guard]),
+        json!([{"op":"if","test":true,"then":[guard],"else":[]}]),
+    ] {
+        assert_eq!(
+            run(steps)["error"],
+            json!({"code":"refused","message":"Event precondition failed"})
+        );
+    }
+    for reason in [
+        Value::Null,
+        json!(""),
+        json!({"$":"arg","name":"accept"}),
+        json!("💙".repeat(129)),
+    ] {
+        assert_eq!(
+            run(json!([{"op":"require","test":false,"reason":reason}]))["error"]["code"],
+            "invalid_plan"
+        );
+    }
+}
+
+#[test]
 fn initializes_and_orders_projected_rows_and_counts() {
     let result = evaluate(request("initialize", plan(), json!({}), "ada", "owner"));
     assert_eq!(result["ok"], true);

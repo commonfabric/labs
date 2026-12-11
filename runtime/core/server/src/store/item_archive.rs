@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeSet, path::Path};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -94,24 +94,81 @@ impl Projection {
         self.output == name
     }
 
+    pub(super) fn child_count(
+        &self,
+        connection: &Connection,
+        workload: &str,
+        key: &str,
+        field: &str,
+    ) -> Result<i64> {
+        let path = format!("$.{field}");
+        Ok(connection
+            .prepare_cached(
+                "SELECT CASE WHEN json_type(detail,?3)='array'
+                         THEN json_array_length(detail,?3) ELSE 0 END
+              FROM row_item_archive WHERE workload=?1 AND row_key=?2",
+            )?
+            .query_row(params![workload, key, path], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
     pub(super) fn attach(
         &self,
         connection: &Connection,
         workload: &str,
         key: &str,
         item: &mut Map<String, Value>,
-    ) -> Result<bool> {
-        let raw: Option<String> = connection
-            .prepare_cached("SELECT detail FROM row_item_archive WHERE workload=?1 AND row_key=?2")?
-            .query_row([workload, key], |row| row.get(0))
-            .optional()?;
-        if let Some(raw) = raw {
-            let mut source: Map<String, Value> = serde_json::from_str(&raw)?;
-            let projected = fields_from(&self.fields, &mut source);
-            item.insert(self.output.clone(), Value::Object(projected));
-            return Ok(true);
+        slices: &[super::item_children::ArchiveSlice],
+    ) -> Result<()> {
+        let paths: Vec<_> = slices
+            .iter()
+            .map(|slice| format!("$.{}", slice.collection))
+            .collect();
+        let raw: Option<String> = if let Some(first) = paths.first() {
+            connection.prepare_cached(
+                "SELECT json_remove(detail,?3,?4) FROM row_item_archive WHERE workload=?1 AND row_key=?2",
+            )?.query_row(params![workload, key, first, paths.get(1).unwrap_or(first)], |row| row.get(0)).optional()?
+        } else {
+            connection
+                .prepare_cached(
+                    "SELECT detail FROM row_item_archive WHERE workload=?1 AND row_key=?2",
+                )?
+                .query_row([workload, key], |row| row.get(0))
+                .optional()?
+        };
+        let Some(raw) = raw else { return Ok(()) };
+        let mut source: Map<String, Value> = serde_json::from_str(&raw)?;
+        let mut projected = fields_from(&self.fields, &mut source);
+        for (slice, path) in slices.iter().zip(paths) {
+            let mut page = Vec::new();
+            if slice.range.limit != 0 {
+                let mut select = connection.prepare_cached(
+                    "SELECT CASE child.type WHEN 'object' THEN child.value ELSE 'null' END
+                     FROM row_item_archive AS archive, json_each(archive.detail,?3) AS child
+                     WHERE archive.workload=?1 AND archive.row_key=?2
+                     LIMIT ?4 OFFSET ?5",
+                )?;
+                let mut rows = select.query(params![
+                    workload,
+                    key,
+                    path,
+                    slice.range.limit,
+                    slice.range.offset
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(0)?;
+                    let mut value: Value = serde_json::from_str(&raw)?;
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.retain(|field, _| slice.selected.contains(field));
+                    }
+                    page.push(value);
+                }
+            }
+            projected.insert(slice.collection.clone(), Value::Array(page));
         }
-        Ok(false)
+        item.insert(self.output.clone(), Value::Object(projected));
+        Ok(())
     }
 }
 

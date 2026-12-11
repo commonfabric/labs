@@ -95,6 +95,7 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     if crate::template::uses_operation(&descriptor["template"], &["itemChildren"]) {
         descriptor["authoredItemChildren"] = json!(true);
+        descriptor["itemChildPaging"] = json!(true);
     }
     if let Some(format) = program.item_key {
         descriptor["itemRoute"] = json!(format);

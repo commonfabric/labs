@@ -100,6 +100,7 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
 
 impl Program {
     pub(super) fn install_windows(&mut self, name: &str, db: &Connection) -> Result<()> {
+        super::query_binding::install_index(db, name, self)?;
         if self.predict {
             return Ok(());
         }

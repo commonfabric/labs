@@ -221,6 +221,7 @@ struct Validator<'a> {
     root_collection: Option<&'a str>,
     search_hit: bool,
     item_child_fields: Option<BTreeSet<&'a str>>,
+    item_children_seen: bool,
     search_fields: Option<&'a Map<String, Value>>,
     child_inputs: Option<&'a Map<String, Value>>,
 }
@@ -1274,7 +1275,8 @@ impl<'a> Validator<'a> {
                 return Err(invalid());
             }
             if rows["op"] == "itemChildren" {
-                if self.search_hit
+                if self.item_children_seen
+                    || self.search_hit
                     || self.record.is_some()
                     || row_depth > 1
                     || (row && self.presentation != Some("topics"))
@@ -1283,6 +1285,7 @@ impl<'a> Validator<'a> {
                 {
                     return Err(invalid());
                 }
+                self.item_children_seen = true;
                 self.item_child_fields = Some(self.checked_item_children(rows)?);
                 let result = self.node(&node["item"], depth + 1, row_depth + 1);
                 self.item_child_fields = None;
@@ -1807,6 +1810,17 @@ pub(crate) fn related_collection(display: &Value) -> Result<Option<&str>> {
         .transpose()
 }
 
+pub(crate) fn item_children_spec(node: &Value) -> Option<&Value> {
+    match node {
+        Value::Array(nodes) => nodes.iter().find_map(item_children_spec),
+        Value::Object(node) => {
+            let rows = node.get("rows").filter(|rows| rows["op"] == "itemChildren");
+            rows.or_else(|| node.values().find_map(item_children_spec))
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn uses_operation(node: &Value, names: &[&str]) -> bool {
     match node {
         Value::Array(nodes) => nodes.iter().any(|node| uses_operation(node, names)),
@@ -1876,6 +1890,7 @@ pub(crate) fn check_display(
         root_collection: None,
         search_hit: false,
         item_child_fields: None,
+        item_children_seen: false,
         search_fields: None,
         child_inputs: None,
     };

@@ -61,6 +61,7 @@ if (source === "--array-kernel" && option && value === undefined) {
     verbInputs,
     template,
     debugSites,
+    queryBinding,
     publicReferenceLookup,
     publicItemRoute,
     publicActivityWindow,
@@ -94,7 +95,8 @@ if (source === "--array-kernel" && option && value === undefined) {
       collections,
       fieldLock,
       source: authoringSource,
-      ...(title || template || debugSection || publicReferenceLookup ||
+      ...(title || template || debugSection || queryBinding ||
+          publicReferenceLookup ||
           publicActivityWindow || publicItemRoute || publicItemArchive ||
           publicRecordLookup ||
           publicSearchLookup ||
@@ -107,6 +109,7 @@ if (source === "--array-kernel" && option && value === undefined) {
             template,
             sourceModules,
             debug: debugSection,
+            queryBinding,
             publicReferenceLookup,
             publicItemRoute,
             publicActivityWindow,

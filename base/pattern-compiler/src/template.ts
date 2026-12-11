@@ -277,6 +277,7 @@ export function lowerTemplate(
     adapter?.actions ?? {};
   const actions = { ...verbs, ...local };
   const streamBindings = new Set<string>();
+  let itemChildrenBound = false;
   const callback = input.arguments.at(-1)!;
   if (
     !ts.isArrowFunction(callback) || ts.isBlock(callback.body) ||
@@ -1972,6 +1973,12 @@ export function lowerTemplate(
               list,
               "Place selected children in the authored item screen",
             );
+          }
+          if (childrenWindow) {
+            if (itemChildrenBound) {
+              return refuse(list, "Declare one selected item child window");
+            }
+            itemChildrenBound = true;
           }
           const searchHits = ts.isCallExpression(list) &&
             ts.isIdentifier(list.expression) &&

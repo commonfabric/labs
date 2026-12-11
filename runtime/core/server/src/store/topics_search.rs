@@ -196,19 +196,10 @@ pub(super) fn detail(
         )?
         .query_row([key], |r| r.get(0))
         .optional()?;
-    let is_archived = archived.is_some();
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
     }
-    enrich_detail(
-        connection,
-        program,
-        key,
-        actor,
-        &row,
-        is_archived,
-        &mut topic,
-    )?;
+    enrich_detail(connection, program, key, actor, &row, &mut topic, None)?;
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
 }
@@ -219,10 +210,10 @@ pub(super) fn enrich_detail(
     key: &str,
     actor: &crate::session_role::Session,
     row: &Map<String, Value>,
-    is_archived: bool,
     topic: &mut Value,
+    discussion_slice: Option<super::item_children::Slice>,
 ) -> Result<()> {
-    if !is_archived
+    if topic.get("archive").is_none()
         && matches!(
             program.digest.as_str(),
             topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6
@@ -233,7 +224,8 @@ pub(super) fn enrich_detail(
         topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
     }
     if topics_activity::supported(program) {
-        topic["discussion"] = topics_activity::discussion(connection, program, key)?;
+        topic["discussion"] =
+            topics_activity::discussion(connection, program, key, discussion_slice)?;
     }
     topics_mentions::detail(connection, topic)?;
     if super::topics_links::supported(program) {

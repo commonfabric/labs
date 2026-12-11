@@ -372,6 +372,7 @@ enum Instruction {
     },
     Require {
         test: Expr,
+        reason: Option<String>,
     },
 }
 
@@ -571,9 +572,20 @@ fn compile_steps(
                     }
                 }
                 "require" => {
-                    verify_keys(object, &["op", "test", "when"])?;
+                    verify_keys(object, &["op", "test", "when", "reason"])?;
+                    let reason = object
+                        .get("reason")
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .filter(|text| !text.is_empty() && text.len() <= 512)
+                                .map(str::to_owned)
+                                .ok_or_else(|| invalid("Invalid literal refusal reason"))
+                        })
+                        .transpose()?;
                     Instruction::Require {
                         test: operand("test")?,
+                        reason,
                     }
                 }
                 _ => return Err(invalid("Unknown mutation operation")),
@@ -1030,8 +1042,12 @@ impl CompiledPlan {
             {
                 if error.code == "refused" && steps[..=index].iter().all(|earlier| {
                     earlier.condition.is_none()
-                        && matches!(&earlier.operation, Instruction::Require { test } if test.only_request_scalars())
+                        && matches!(&earlier.operation, Instruction::Require { test, .. } if test.only_request_scalars())
                 }) {
+                    // This prefix depends only on arguments already supplied by the caller.
+                    if let Instruction::Require { reason: Some(reason), .. } = &step.operation {
+                        error.message.clone_from(reason);
+                    }
                     error.request_site = Some(index);
                 }
                 return Err(error);

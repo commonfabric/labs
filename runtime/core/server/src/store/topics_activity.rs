@@ -317,7 +317,20 @@ pub(super) fn board(connection: &Connection, actor: &str) -> Result<(Vec<Value>,
     })
 }
 
-pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) -> Result<Value> {
+pub(super) fn comment_count(connection: &Connection, key: &str) -> Result<i64> {
+    Ok(connection
+        .prepare_cached("SELECT comment_count FROM row_topic_activity WHERE row_key=?1")?
+        .query_row([key], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub(super) fn discussion(
+    connection: &Connection,
+    program: &Program,
+    key: &str,
+    slice: Option<super::item_children::Slice>,
+) -> Result<Value> {
     let mut metadata =
         summary(connection, key)?.ok_or_else(|| Failure::new(404, "Unknown topic"))?;
     let mut select = connection.prepare_cached(
@@ -327,9 +340,10 @@ pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) 
          LEFT JOIN rows AS change ON change.workload='topics' AND change.scope=''
            AND change.relation='commentChanges' AND change.row_key=edits.change_key
          WHERE c.topic_key=?1 AND coalesce(edits.retracted,0)=0
-         ORDER BY c.posted_at,c.comment_key",
+         ORDER BY c.posted_at,c.comment_key LIMIT ?2 OFFSET ?3",
     )?;
-    let mut rows = select.query([key])?;
+    let (limit, offset) = slice.map_or((-1, 0), |slice| (slice.limit, slice.offset));
+    let mut rows = select.query(params![key, limit, offset])?;
     let mut comments = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;

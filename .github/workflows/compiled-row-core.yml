@@ -195,8 +195,10 @@ jobs:
           python3 -B tests/composition/keyed_join.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/grouped_summary.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/correlated_count.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/held_row_assignment.py target/debug/commonfabric-row-server
           python3 -B tests/composition/warehouse_iteration.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server
@@ -212,6 +214,7 @@ jobs:
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/home_favorites.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/room_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/presentation_cutover.py target/debug/commonfabric-row-server --browser

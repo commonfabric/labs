@@ -506,7 +506,8 @@ fn first_reply(
     let general = instance.is_none();
     let mut reply = db.read_as(workload, actor, instance)?.reply;
     if let Some(key) = item {
-        reply["itemDetail"] = match db.item_detail(workload, &key, actor) {
+        let page = db.item_child_paging(workload).then_some(0);
+        reply["itemDetail"] = match db.item_detail_page(workload, &key, actor, page) {
             Ok(detail) => detail,
             Err(error) if error.status == StatusCode::NOT_FOUND => {
                 json!({"key":key,"actor":actor,"missing":true})
@@ -543,15 +544,28 @@ async fn topic_detail(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ItemQuery {
+    workload: String,
+    key: String,
+    child_page: Option<u32>,
+}
+
 async fn item_detail(
     State(app): State<App>,
     headers: HeaderMap,
-    Query(query): Query<PublicRecordQuery>,
+    Query(query): Query<ItemQuery>,
 ) -> Result<Json<Value>> {
     let token = cookie(&headers, &app.cookie_name);
     app.with_store(move |db| {
         let actor = authenticated(db, token.as_deref())?;
-        Ok(Json(db.item_detail(&query.workload, &query.key, &actor)?))
+        Ok(Json(db.item_detail_page(
+            &query.workload,
+            &query.key,
+            &actor,
+            query.child_page,
+        )?))
     })
     .await
 }

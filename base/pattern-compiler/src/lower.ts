@@ -39,7 +39,7 @@ type Put = {
 export type Instruction =
   | Put
   | { op: "delete"; table: string; key: Expr; when?: Expr }
-  | { op: "require"; test: Expr }
+  | { op: "require"; test: Expr; reason?: string }
   | { op: "capture"; value: Expr }
   | { op: "each"; table: string; steps: Instruction[] }
   | {
@@ -108,6 +108,13 @@ const integerOperators = new Map<ts.SyntaxKind, string>([
   [ts.SyntaxKind.MinusToken, "sub"],
   [ts.SyntaxKind.AsteriskToken, "mul"],
   [ts.SyntaxKind.PercentToken, "rem"],
+]);
+
+const compoundAssignments = new Map<ts.SyntaxKind, string>([
+  [ts.SyntaxKind.PlusEqualsToken, "add"],
+  [ts.SyntaxKind.MinusEqualsToken, "sub"],
+  [ts.SyntaxKind.AsteriskEqualsToken, "mul"],
+  [ts.SyntaxKind.PercentEqualsToken, "rem"],
 ]);
 
 export class Refusal extends Error {
@@ -188,6 +195,21 @@ export class Lowering {
     { args: Record<string, InputDescriptor> }
   > = Object.create(null);
   template?: TemplateNode[];
+  queryBinding?:
+    | {
+      kind: "provider";
+      relation: string;
+      key: string;
+      fields: string[];
+      limit: number;
+    }
+    | {
+      kind: "consumer";
+      relation: string;
+      key: string;
+      parameterRelation: string;
+      parameterField: string;
+    };
   publicReferenceLookup?: PublicReferenceLookup;
   publicItemRoute?: "key" | "number";
   publicActivityWindow?: {
@@ -393,6 +415,67 @@ export class Lowering {
         for (const declaration of statement.declarationList.declarations) {
           if (!declaration.initializer) {
             refuse(declaration, "Initialize the handler");
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "exportQuery",
+              prototype,
+              4,
+            ) ||
+            this.#isCall(declaration.initializer, "inputQuery", prototype, 4)
+          ) {
+            const [relation, key, third, fourth] =
+              declaration.initializer.arguments;
+            if (
+              this.queryBinding || !ts.isStringLiteral(relation) ||
+              !ts.isStringLiteral(key)
+            ) {
+              refuse(
+                declaration,
+                "Declare one query binding with literal relation and key names",
+              );
+            }
+            if (
+              this.#isCall(declaration.initializer, "exportQuery", prototype, 4)
+            ) {
+              if (
+                !ts.isArrayLiteralExpression(third) ||
+                !ts.isNumericLiteral(fourth) ||
+                !Number.isInteger(Number(fourth.text)) ||
+                Number(fourth.text) < 1 ||
+                Number(fourth.text) > 128
+              ) {
+                refuse(
+                  declaration,
+                  "Declare a fixed projection and query limit between 1 and 128",
+                );
+              }
+              this.queryBinding = {
+                kind: "provider",
+                relation: relation.text,
+                key: key.text,
+                fields: third.elements.map((field) => {
+                  if (!ts.isStringLiteral(field)) {
+                    return refuse(field, "Name an exported field");
+                  }
+                  return field.text;
+                }),
+                limit: Number(fourth.text),
+              };
+            } else {
+              if (!ts.isStringLiteral(third) || !ts.isStringLiteral(fourth)) {
+                refuse(declaration, "Name the selector relation and field");
+              }
+              this.queryBinding = {
+                kind: "consumer",
+                relation: relation.text,
+                key: key.text,
+                parameterRelation: third.text,
+                parameterField: fourth.text,
+              };
+            }
+            continue;
           }
           if (
             this.#isCall(
@@ -1680,6 +1763,28 @@ export class Lowering {
       table: table.name,
       key: this.#expr(find.body.right, bindings, event),
     };
+  }
+
+  #presentRow(
+    condition: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ):
+    | { row: { table: string; key: Expr }; receiver: ts.Expression }
+    | undefined {
+    if (ts.isParenthesizedExpression(condition)) {
+      return this.#presentRow(condition.expression, bindings, event);
+    }
+    if (
+      !ts.isBinaryExpression(condition) ||
+      condition.operatorToken.kind !==
+        ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      !ts.isIdentifier(condition.right) ||
+      condition.right.text !== "undefined" ||
+      this.#symbol(condition.right).declarations?.length
+    ) return undefined;
+    const row = this.#find(condition.left, bindings, event);
+    return row && { row, receiver: condition.left };
   }
 
   #quantifier(
@@ -3373,15 +3478,8 @@ export class Lowering {
         right: Number(node.right.text),
       };
     }
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken &&
-      ts.isIdentifier(node.right) && node.right.text === "undefined" &&
-      !this.#symbol(node.right).declarations?.length
-    ) {
-      const row = this.#find(node.left, bindings, event);
-      if (row) return { $: "exists", ...row };
-    }
+    const presence = this.#presentRow(node, bindings, event);
+    if (presence) return { $: "exists", ...presence.row };
     if (ts.isBinaryExpression(node)) {
       const kind = node.operatorToken.kind;
       if (kind === ts.SyntaxKind.PlusToken) {
@@ -3705,6 +3803,158 @@ export class Lowering {
       : instructions;
   }
 
+  #throwReason(statement: ts.ThrowStatement): string {
+    const call = statement.expression;
+    if (
+      ts.isNewExpression(call) && ts.isIdentifier(call.expression) &&
+      call.expression.text === "Error" && call.arguments?.length === 1
+    ) {
+      const symbol = this.#symbol(call.expression);
+      const argument = call.arguments[0];
+      if (
+        symbol.valueDeclaration &&
+        this.#program.isSourceFileDefaultLibrary(
+          symbol.valueDeclaration.getSourceFile(),
+        ) &&
+        ts.isStringLiteralLike(argument) && argument.text.isWellFormed() &&
+        argument.text.length > 0 &&
+        new TextEncoder().encode(argument.text).length <= 512
+      ) return argument.text;
+    }
+    return refuse(
+      statement,
+      "Throw the built-in Error with a nonempty literal reason of at most 512 UTF-8 bytes",
+    );
+  }
+
+  #heldRow(
+    receiver: ts.Identifier,
+    statement: ts.Statement,
+    state: Bindings,
+    event: ts.Symbol,
+  ) {
+    const row = this.#find(receiver, state, event);
+    if (
+      !row || !(
+        typeof row.key === "string" ||
+        row.key && typeof row.key === "object" && !Array.isArray(row.key) &&
+          row.key.$ === "arg"
+      )
+    ) {
+      return refuse(
+        receiver,
+        "Find this row by a literal or event key before assigning a field",
+      );
+    }
+    const symbol = this.#symbol(receiver);
+    let guarded = false;
+    for (
+      let child: ts.Node = statement;
+      child.parent && !ts.isFunctionLike(child);
+      child = child.parent
+    ) {
+      const branch = child.parent;
+      if (ts.isIfStatement(branch) && branch.thenStatement === child) {
+        const presence = this.#presentRow(branch.expression, state, event);
+        if (
+          presence && ts.isIdentifier(presence.receiver) &&
+          this.#symbol(presence.receiver) === symbol
+        ) {
+          guarded = true;
+          break;
+        }
+      }
+    }
+    if (!guarded) {
+      return refuse(
+        receiver,
+        "Guard this row assignment with if (row !== undefined)",
+      );
+    }
+    return row;
+  }
+
+  #rowAssignment(
+    statement: ts.ExpressionStatement,
+    state: Bindings,
+    event: ts.Symbol,
+  ): Instruction | undefined {
+    const assignment = statement.expression;
+    if (
+      ts.isCallExpression(assignment) &&
+      this.#libraryMethod(assignment, "assign") &&
+      ts.isPropertyAccessExpression(assignment.expression) &&
+      ts.isIdentifier(assignment.expression.expression) &&
+      assignment.expression.expression.text === "Object"
+    ) {
+      const [receiver, patch] = assignment.arguments;
+      const global =
+        this.#symbol(assignment.expression.expression).valueDeclaration;
+      if (
+        !global ||
+        !this.#program.isSourceFileDefaultLibrary(global.getSourceFile()) ||
+        assignment.arguments.length !== 2 || !ts.isIdentifier(receiver)
+      ) {
+        return refuse(
+          assignment,
+          "Apply one object literal patch to a held row with Object.assign",
+        );
+      }
+      const row = this.#heldRow(receiver, statement, state, event);
+      const fields = this.#writeFields(
+        ts.isSatisfiesExpression(patch) ? patch.expression : patch,
+        this.#tables[row.table],
+        state,
+        event,
+        this.#checker.getTypeAtLocation(receiver),
+      );
+      return this.#located({ op: "put", ...row, fields }, statement);
+    }
+    if (!ts.isBinaryExpression(assignment)) return undefined;
+    const compound = compoundAssignments.get(assignment.operatorToken.kind);
+    if (
+      !compound && assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken
+    ) {
+      return undefined;
+    }
+    const access = assignment.left;
+    if (
+      !ts.isPropertyAccessExpression(access) ||
+      !ts.isIdentifier(access.expression)
+    ) {
+      return refuse(access, "Assign a declared field on a held row");
+    }
+    const row = this.#heldRow(access.expression, statement, state, event);
+    const field = access.name.text;
+    const relation = this.#tables[row.table];
+    const fieldType = relation.fields[field];
+    if (
+      !Object.hasOwn(relation.fields, field) || field === "$key" ||
+      field === "issuer" && relation.write === "issuer"
+    ) {
+      return refuse(access, "Assign a declared writable row field");
+    }
+    if (compound && fieldType !== "integer") {
+      return refuse(
+        access,
+        "Use compound arithmetic only on a declared Integer field",
+      );
+    }
+    const right = this.#expr(assignment.right, state, event);
+    const value: Expr = compound
+      ? {
+        $: compound,
+        left: this.#readAt({ $: "get", ...row, field }, access),
+        right,
+      }
+      : right;
+    return this.#located({
+      op: "put",
+      ...row,
+      fields: { [field]: value },
+    }, statement);
+  }
+
   #steps(
     step: ts.Statement,
     state: Bindings,
@@ -3717,6 +3967,9 @@ export class Lowering {
       const output: Instruction[] = [];
       for (let i = 0; i < step.statements.length; ++i) {
         const statement = step.statements[i];
+        const thrown = ts.isIfStatement(statement) && !statement.elseStatement
+          ? unconditionalThrow(statement.thenStatement)
+          : undefined;
         if (
           ts.isVariableStatement(statement) &&
           statement.declarationList.flags & ts.NodeFlags.Const
@@ -3761,6 +4014,26 @@ export class Lowering {
               });
             }
           }
+        } else if (
+          ts.isIfStatement(statement) && thrown
+        ) {
+          if (
+            !(this.#checker.getTypeAtLocation(statement.expression).flags &
+              ts.TypeFlags.BooleanLike)
+          ) {
+            return refuse(
+              statement.expression,
+              "Give the condition a Boolean value",
+            );
+          }
+          output.push(this.#located({
+            op: "require",
+            test: {
+              $: "not",
+              value: this.#expr(statement.expression, block, event),
+            },
+            reason: this.#throwReason(thrown),
+          }, thrown));
         } else if (
           ts.isExpressionStatement(statement) &&
           this.#isCall(statement.expression, "require", prototype)
@@ -3854,7 +4127,20 @@ export class Lowering {
           : [],
       }];
     }
+    if (ts.isThrowStatement(step)) {
+      return [
+        this.#located({
+          op: "require",
+          test: false,
+          reason: this.#throwReason(step),
+        }, step),
+      ];
+    }
     if (ts.isReturnStatement(step) && !step.expression) return [];
+    if (ts.isExpressionStatement(step)) {
+      const assignment = this.#rowAssignment(step, state, event);
+      if (assignment) return [assignment];
+    }
     if (
       ts.isExpressionStatement(step) && ts.isCallExpression(step.expression)
     ) {
@@ -3989,6 +4275,7 @@ export class Lowering {
     schema: Table,
     state: Bindings,
     event: ts.Symbol,
+    patchTarget?: ts.Type,
   ) {
     const values = object(row);
     const fields: [string, Expr][] = [];
@@ -4012,11 +4299,29 @@ export class Lowering {
       const value = ts.isShorthandPropertyAssignment(field)
         ? field.name
         : field.initializer;
+      if (patchTarget) {
+        const property = patchTarget.getProperty(name);
+        if (
+          !property ||
+          !this.#checker.isTypeAssignableTo(
+            this.#checker.getTypeAtLocation(value),
+            this.#checker.getTypeOfSymbolAtLocation(property, value),
+          )
+        ) {
+          return refuse(
+            field,
+            "Assign a value matching the held row field type",
+          );
+        }
+      }
       fields.push([name, this.#expr(value, state, event)]);
     }
+    if (patchTarget && !fields.length) {
+      return refuse(values, "Assign at least one held row field");
+    }
     if (
-      Object.keys(schema.fields).length !==
-        fields.length + Number(schema.write === "issuer") ||
+      !patchTarget && Object.keys(schema.fields).length !==
+          fields.length + Number(schema.write === "issuer") ||
       new Set(fields.map(([name]) => name)).size !== fields.length
     ) {
       return refuse(values, "Initialize each declared field once");
@@ -4046,6 +4351,15 @@ function splitBinary(
     ];
   }
   return [node];
+}
+
+function unconditionalThrow(
+  statement: ts.Statement,
+): ts.ThrowStatement | undefined {
+  const body = ts.isBlock(statement) && statement.statements.length === 1
+    ? statement.statements[0]
+    : statement;
+  return ts.isThrowStatement(body) ? body : undefined;
 }
 
 function checkIteration(

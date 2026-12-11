@@ -875,11 +875,14 @@ function itemChildrenControls(parent, before, spec, move) {
   parent.insertBefore(pager, before);
   return {
     first: empty,
-    update(page, last, total) {
+    update(page, last, total, waiting) {
       empty.hidden = total > 0 || !spec.empty;
       pager.hidden = last === 0;
-      buttons[0].setAttribute("aria-disabled", String(page === 0));
-      buttons[1].setAttribute("aria-disabled", String(page === last));
+      buttons[0].setAttribute("aria-disabled", String(waiting || page === 0));
+      buttons[1].setAttribute(
+        "aria-disabled",
+        String(waiting || page === last),
+      );
     },
     dispose() {
       empty.remove();
@@ -906,8 +909,11 @@ function compileList(template) {
     let latest = initial;
     let selected;
     const controls = spec && itemChildrenControls(parent, end, spec, (step) => {
-      page += step;
-      update(latest);
+      if (host.changeItemChildPage) host.changeItemChildPage(page + step);
+      else {
+        page += step;
+        update(latest);
+      }
     });
     function update(scope) {
       latest = scope;
@@ -919,7 +925,7 @@ function compileList(template) {
         selected = item;
         const view = host.itemChildren(spec, page);
         page = view.page;
-        controls.update(page, view.last, view.total);
+        controls.update(page, view.last, view.total, view.waiting);
         rows = view.rows;
       } else {rows = template.rows.searchHits === true
           ? host.searchHits?.(template.searchFields) ?? []

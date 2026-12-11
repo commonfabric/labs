@@ -211,7 +211,7 @@ pub(crate) async fn subscribe(
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let watches = app.changes.watches.clone();
-    let (reply, watch, dependency, consumer) = app
+    let (reply, watch, dependency, query_source, consumer) = app
         .db
         .with_view(query.clone(), token.clone(), {
             let query = query.clone();
@@ -229,7 +229,10 @@ pub(crate) async fn subscribe(
                 // The writer cannot change state between this read and registration.
                 let clock = db.uses_day_clock(&query.workload);
                 let watch = watches.register_scoped(scope, clock)?;
-                let source = if has_paging {
+                let query_source = db.query_source_change(&query.workload)?;
+                let source = if let Some(source) = &query_source {
+                    Some(source.clone())
+                } else if has_paging {
                     Some(Change {
                         workload: query.workload.clone(),
                         scope: actor.id.clone(),
@@ -238,7 +241,7 @@ pub(crate) async fn subscribe(
                     db.personal_directory_change(&query.workload, actor, query.instance)?
                 };
                 let dependency = source.map(|source| watches.register(source)).transpose()?;
-                Ok((turn.reply, watch, dependency, consumer))
+                Ok((turn.reply, watch, dependency, query_source, consumer))
             }
         })
         .await?;
@@ -252,7 +255,16 @@ pub(crate) async fn subscribe(
     sender.try_send(snapshot).map_err(Failure::internal)?;
     tokio::spawn(async move {
         let _consumer = consumer;
-        deliver(app, watch, dependency, query, token, (base, state), sender).await;
+        deliver(
+            app,
+            watch,
+            (dependency, query_source),
+            query,
+            token,
+            (base, state),
+            sender,
+        )
+        .await;
     });
     let stream = ReceiverStream::new(receiver)
         .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
@@ -338,11 +350,12 @@ pub(crate) struct TopicWatchQuery {
 /// Maintain only the authorized detail of the selected topic. A matching
 /// stamp lets the client attach without replaying what its GET already sent.
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ItemWatchQuery {
     workload: String,
     key: String,
     seen: Option<String>,
+    child_page: Option<u32>,
 }
 
 pub(crate) async fn item(
@@ -351,7 +364,16 @@ pub(crate) async fn item(
     Query(query): Query<ItemWatchQuery>,
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
-    watch_item(app, token, query.workload, query.key, query.seen, false).await
+    watch_item(
+        app,
+        token,
+        query.workload,
+        query.key,
+        query.seen,
+        query.child_page,
+        false,
+    )
+    .await
 }
 
 pub(crate) async fn topic(
@@ -360,7 +382,16 @@ pub(crate) async fn topic(
     Query(query): Query<TopicWatchQuery>,
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
-    watch_item(app, token, "topics".into(), query.key, query.seen, true).await
+    watch_item(
+        app,
+        token,
+        "topics".into(),
+        query.key,
+        query.seen,
+        None,
+        true,
+    )
+    .await
 }
 
 async fn watch_item(
@@ -369,6 +400,7 @@ async fn watch_item(
     workload: String,
     key: String,
     seen: Option<String>,
+    child_page: Option<u32>,
     legacy: bool,
 ) -> Result<Response> {
     let watches = app.changes.watches.clone();
@@ -382,7 +414,7 @@ async fn watch_item(
                 let detail = if legacy {
                     db.topic_detail(&key, &actor)?
                 } else {
-                    db.item_detail(&watched, &key, &actor)?
+                    db.item_detail_page(&watched, &key, &actor, child_page)?
                 };
                 let watch = watches.register(Change {
                     workload: watched,
@@ -435,7 +467,12 @@ async fn watch_item(
                             if legacy {
                                 db.topic_detail(&selected, &session)
                             } else {
-                                db.item_detail(&selected_workload, &selected, &session)
+                                db.item_detail_page(
+                                    &selected_workload,
+                                    &selected,
+                                    &session,
+                                    child_page,
+                                )
                             }
                         })
                         .transpose()
@@ -464,7 +501,7 @@ async fn watch_item(
 async fn deliver(
     app: App,
     mut watch: Watch,
-    mut dependency: Option<Watch>,
+    (mut dependency, query_source): (Option<Watch>, Option<Change>),
     query: ViewQuery,
     token: Option<String>,
     (mut base, mut previous): (u64, Value),
@@ -498,9 +535,15 @@ async fn deliver(
         let session = token.clone();
         let target = query.clone();
         let db = app.db.clone();
+        let expected_source = query_source.clone();
         let evaluated = tokio::task::spawn_blocking(move || -> Result<_> {
             let reply = db.with(|store| {
                 let actor = authenticated(store, session.as_deref())?;
+                if expected_source.is_some()
+                    && store.query_source_change(&target.workload)? != expected_source
+                {
+                    return Err(Failure::new(409, "The view's query binding changed"));
+                }
                 Ok(store
                     .read_as(&target.workload, &actor, target.instance)?
                     .reply)

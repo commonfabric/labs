@@ -46,6 +46,22 @@ export type LocalRelation<
   deleteKey(key: LocalKey, when?: boolean): void;
 };
 
+/** Offers a bounded, public equality query for a local operator binding. */
+export declare function exportQuery(
+  relation: string,
+  key: string,
+  fields: readonly string[],
+  limit: number,
+): void;
+
+/** Declares a read-only query input selected by a caller-owned field. */
+export declare function inputQuery(
+  relation: string,
+  key: string,
+  parameterRelation: string,
+  parameterField: string,
+): void;
+
 /** Finds compact public labels for links from the current collection window. */
 export declare function publicReferenceLookup(
   window: string,

@@ -846,6 +846,120 @@ describe("compilePattern", () => {
     );
   });
 
+  it("checks Object.assign fields against the held row even without a contextual patch type", async () => {
+    const source = new URL("./fixtures/parcel-queue.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace(
+          "attempts: held.attempts + 1,",
+          "attempts: event.destination,",
+        ).replace("} satisfies Partial<Parcel>", "}"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(
+          !result.ok &&
+            result.diagnostics.some(({ message }) =>
+              message.includes("held row field type")
+            ),
+        );
+      },
+      source,
+    );
+  });
+
+  it("requires a built-in Error with a bounded literal reason", async () => {
+    const source = new URL("./fixtures/parcel-queue.ts", import.meta.url);
+    for (
+      const expression of [
+        "new Error(event.key)",
+        'new Error("")',
+        'new Error("' + "💙".repeat(129) + '")',
+        'new TypeError("Invalid")',
+      ]
+    ) {
+      await withSource(
+        (text) => text.replace('new Error("Enter a destination")', expression),
+        (path) => {
+          const result = compilePattern(path);
+          assert(
+            !result.ok &&
+              result.diagnostics.some(({ message }) =>
+                message.includes("built-in Error")
+              ),
+          );
+        },
+        source,
+      );
+    }
+  });
+
+  it("writes only a guarded held field using its original keyed lookup", async () => {
+    const source = new URL("./fixtures/parcel-queue.ts", import.meta.url);
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    const key = { $: "arg", name: "key" };
+    assertEquals(result.plan.events.retry, [{
+      op: "if",
+      test: { $: "exists", table: "parcels", key },
+      then: [{
+        op: "put",
+        table: "parcels",
+        key,
+        fields: {
+          attempts: {
+            $: "add",
+            left: { $: "get", table: "parcels", key, field: "attempts" },
+            right: { $: "arg", name: "additional" },
+          },
+        },
+      }],
+      else: [],
+    }]);
+    await withSource(
+      (text) =>
+        text.replace(
+          "if (held !== undefined) {\n    held.attempts += event.additional;\n  }",
+          "{\n    held!.attempts += event.additional;\n  }",
+        ),
+      (path) => {
+        const invalid = compilePattern(path);
+        assert(!invalid.ok);
+        assert(
+          JSON.stringify(invalid).includes(
+            "Assign a declared field on a held row",
+          ),
+        );
+      },
+      source,
+    );
+    await withSource(
+      (text) =>
+        text.replace(
+          "held.attempts += event.additional;",
+          "let { attempts } = held;\n    attempts += event.additional;",
+        ),
+      (path) => assert(!compilePattern(path).ok),
+      source,
+    );
+    await withSource(
+      (text) =>
+        text.replace(
+          "rowKey(parcel) === event.key",
+          'rowKey(parcel) === parcels.field(event.key, "destination")!',
+        ),
+      (path) => {
+        const invalid = compilePattern(path);
+        assert(!invalid.ok);
+        assert(
+          JSON.stringify(invalid).includes(
+            "Find this row by a literal or event key",
+          ),
+        );
+      },
+      source,
+    );
+  });
+
   it("reports a TypeScript error before running the lowering", async () => {
     await withSource(
       (source) => source.replace("count: messages.length,", 'count: "bad",'),

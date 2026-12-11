@@ -27,10 +27,11 @@ fn enabled(program: &Program) -> bool {
         && !child_viewers::enabled(program)
         && program.compiled.direct_nearest().is_none()
         && program.compiled.kept_flat_map().is_none()
-        && inputs
-            .relations
-            .values()
-            .any(|class| *class == ReadClass::ActorKey)
+        && (program.query_parameter_relation().is_some()
+            || inputs
+                .relations
+                .values()
+                .any(|class| *class == ReadClass::ActorKey))
 }
 
 pub(super) fn advance(
@@ -50,9 +51,12 @@ pub(super) fn advance(
     };
     if patches.is_empty()
         || patches.iter().any(|patch| {
+            let relation = patch["table"].as_str();
             patch["key"] != actor
-                || patch["table"].as_str().and_then(|table| inputs.get(table))
-                    != Some(&ReadClass::ActorKey)
+                || (relation.and_then(|table| inputs.get(table)) != Some(&ReadClass::ActorKey)
+                    && program
+                        .query_parameter_relation()
+                        .is_none_or(|parameter| relation != Some(parameter)))
         })
     {
         return Ok(());

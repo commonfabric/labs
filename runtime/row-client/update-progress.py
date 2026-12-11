@@ -69,7 +69,7 @@ P Kept rows have stable keys and grouped reads; the complete collection contract
 """,
     "m5": """
 P A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
-P The operator can link a child from a separately compiled, installed provider by digest and field IDs. General input bindings remain open.
+P The operator can link a child from a separately compiled, installed provider by digest and field IDs. An installed reader can bind a typed query from a separately installed same-space provider, keep distinct per-viewer parameters, and follow live changes. Reference inputs and cross-space or protected query grants remain open.
 D An item keeps its bound action across reordering and refuses another actor.
 P Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
@@ -89,7 +89,7 @@ P Matched storage trials exist; Gate A still needs the complete figures.
 D The compiler harness compares trusted TypeScript fixtures with native and Wasm. The plain lane compares the declared item route and archived field selection with the compiled artifact.
 P A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
-P Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows.
+P Checked handlers lower to mutations and selected effects. Immutable scalar captures and atomic loops with one current-row write run on native, Wasm and installed SQLite. Whole public relation loops are limited to 1,024 rows. Checked keyed row assignment, partial object patches and literal throws run in both engine builds.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
 P Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.

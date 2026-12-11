@@ -512,6 +512,35 @@ impl Program {
         Ok((spec.relation, Layout::checked(relation.id, fields)?))
     }
 
+    pub(super) fn query_columns(
+        &self,
+        relation: &str,
+    ) -> Result<Vec<super::query_binding::Column>> {
+        let lock = self
+            .field_lock
+            .as_ref()
+            .ok_or_else(|| refused("Query bindings require a field lock"))?;
+        let row = check_lock(lock, self)?
+            .relations
+            .into_iter()
+            .find(|item| item.name == relation)
+            .ok_or_else(|| refused("Unknown query binding relation"))?;
+        let mut columns: Vec<_> = row
+            .fields
+            .into_iter()
+            .filter(|field| !field.retired)
+            .map(|field| super::query_binding::Column {
+                id: field.id,
+                name: field.name,
+                storage: field.storage,
+                kind: field.kind,
+                former: field.previous_names,
+            })
+            .collect();
+        columns.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(columns)
+    }
+
     pub(super) fn checked_public_text_layout(
         &self,
         name: &str,
@@ -1071,6 +1100,13 @@ impl Artifact {
                 }
                 program.related_collection = Some(relation.to_owned());
             }
+            if let Some(query) = display.get("queryBinding") {
+                if self.observation.is_some() || self.embedding.is_some() {
+                    return Err(refused("Query bindings require a plain installed pattern"));
+                }
+                program.query_binding =
+                    Some(Box::new(super::query_binding::verify(&program, query)?));
+            }
             program.dialogs = super::dialog::bindings(display, &program.plan);
             if let Some(layout) = display.get("mixedIssuerStorage") {
                 program.mixed_layout = Some(program.declared_mixed_layout(layout)?);
@@ -1204,6 +1240,16 @@ impl Artifact {
         if installed.observation.is_some() || self.observation.is_some() {
             return Err(refused(
                 "Scalar observation bindings require a separate installation",
+            ));
+        }
+        if installed.display.get("queryBinding")
+            != self
+                .display
+                .as_ref()
+                .and_then(|display| display.get("queryBinding"))
+        {
+            return Err(refused(
+                "Changing a query binding declaration requires a separate installation",
             ));
         }
         let digest = super::hash(self.plan.to_string().as_bytes());

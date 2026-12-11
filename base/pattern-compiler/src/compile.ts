@@ -64,6 +64,7 @@ export type CompileResult =
     debugSites?: DebugSite[];
     template?: TemplateNode[];
     publicReferenceLookup?: PublicReferenceLookup;
+    queryBinding?: Lowering["queryBinding"];
     publicItemRoute?: Lowering["publicItemRoute"];
     publicActivityWindow?: Lowering["publicActivityWindow"];
     publicItemArchive?: Lowering["publicItemArchive"];
@@ -305,6 +306,7 @@ function checkPattern(
           },
         }
         : {}),
+      ...(compiler.queryBinding ? { queryBinding: compiler.queryBinding } : {}),
       ...(compiler.publicActivityWindow
         ? { publicActivityWindow: compiler.publicActivityWindow }
         : {}),

@@ -305,7 +305,11 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     );
     return exports;
   }
-  new Function("require", "exports", javascript)(requireModule, exports);
+  new Function("require", "exports", "Error", javascript)(
+    requireModule,
+    exports,
+    Refused,
+  );
   const pattern = exports.default;
   assert(pattern);
   let committed = structuredClone(exports.initial ?? {});
@@ -367,6 +371,27 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         return [
           table,
           Object.assign(visible, {
+            find(predicate: (row: Row) => boolean) {
+              const found = Array.prototype.find.call(visible, predicate) as
+                | Row
+                | undefined;
+              if (!found) return undefined;
+              const key = keys.get(found)!;
+              const reference = new Proxy(found, {
+                set(_row, field, value: Scalar) {
+                  assert(
+                    typeof field === "string" && Object.hasOwn(current, key),
+                  );
+                  putKey(key, { ...current[key], [field]: value });
+                  return true;
+                },
+                get(_row, field) {
+                  return Reflect.get(current[key] ?? found, field);
+                },
+              });
+              keys.set(reference, key);
+              return reference;
+            },
             hasKey: (key: string) => Object.hasOwn(current, key),
             field: (key: string, field: string) =>
               current[key]?.[field] ?? null,
@@ -615,6 +640,19 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/parcel-queue.ts", import.meta.url),
+    tables: { parcels: "public" },
+    events: [
+      ["ada", "file", { key: "parcel-1", destination: " " }],
+      ["ada", "file", { key: "parcel-1", destination: "cancel" }],
+      ["ada", "file", { key: "parcel-1", destination: "Oakland" }],
+      ["bea", "retry", { key: "missing", additional: 9 }],
+      ["bea", "retry", { key: "parcel-1", additional: 2 }],
+      ["ada", "reroute", { key: "parcel-1", destination: "Berkeley" }],
+      ["ada", "retry", { key: "parcel-1", additional: 1 }],
+    ],
+  },
   {
     source: new URL("./fixtures/warehouse-reset.ts", import.meta.url),
     tables: { bins: "public" },

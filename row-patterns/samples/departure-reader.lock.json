@@ -1,0 +1,65 @@
+{
+  "format": 1,
+  "lineage": "departure-reader",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "edbf2a8718bf07a6c97d050cbdaccd87e1985baacd58e899606774b0ada3f4c0",
+      "name": "notices",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "f665ead588efb552846fbcb03bcffa3bb60f194a526ff4bb35bd79c54ae8306c",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "07fa655287288450be7f8610e647852e46e9ec1978f9564f1ce08f90c0dc6a39",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "8cc4c841c044c682ca7152f0289933267c094a6133ed6eeeac9d972d03620a54",
+      "name": "preferences",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "693afb8b67d224296e60aba437f3ccd69dc8201d906db2df1a3a689e42752593",
+          "name": "selectedRoute",
+          "storage": "selectedRoute",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "f89bc3b255a62b4238b7ff8cae061a0116b05beadd1c3fe7505fdd9356ca15d5",
+      "path": [
+        "output",
+        "listed"
+      ]
+    },
+    {
+      "id": "ae8b08dd661ff47e11ccc5159e53caf7e0a2ae86b4acfb07c890d5b0605081d6",
+      "path": [
+        "verb",
+        "choose"
+      ]
+    },
+    {
+      "id": "80f8fc3dbb3dfd9861e9c2c1fcbb01d01d30905a2070400cf956389411155048",
+      "path": [
+        "write",
+        "choose",
+        "preferences"
+      ]
+    }
+  ]
+}

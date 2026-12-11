@@ -27,10 +27,12 @@ function itemChildPage(state, spec, requested) {
       : undefined;
     return Array.isArray(data) ? data : [];
   });
-  const total = collections.reduce((count, rows) => count + rows.length, 0);
+  const wire = item && state.item.childPage;
+  const total = wire?.total ??
+    collections.reduce((count, rows) => count + rows.length, 0);
   const last = Math.max(0, Math.ceil(total / spec.pageSize) - 1);
-  const page = Math.min(Math.max(0, requested), last);
-  let skip = page * spec.pageSize;
+  const page = wire?.index ?? Math.min(Math.max(0, requested), last);
+  let skip = wire ? 0 : page * spec.pageSize;
   let remaining = spec.pageSize;
   const rows = [];
   const keys = new Set();
@@ -73,7 +75,7 @@ function itemChildPage(state, spec, requested) {
     }
     if (!remaining) break;
   }
-  return { rows, page, last, total };
+  return { rows, page, last, total, waiting: state.item?.loading === true };
 }
 
 function element(tag, text, className) {
@@ -286,6 +288,9 @@ function mountAuthored(
   const selections = new Map();
   const host = {
     itemChildren: (spec, page) => itemChildPage(state, spec, page),
+    changeItemChildPage: descriptor.itemChildPaging
+      ? (page) => state.changeChildPage?.(page)
+      : undefined,
     searchHits(fields) {
       const hits = state.search?.hits;
       if (hits !== searchSource) {

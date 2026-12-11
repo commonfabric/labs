@@ -83,7 +83,7 @@ impl Expr {
             Self::Text(value, TextOperation::Trim) | Self::Not(value) => {
                 value.only_request_scalars()
             }
-            Self::Eq(left, right) | Self::Arithmetic(_, left, right) => {
+            Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
                 left.only_request_scalars() && right.only_request_scalars()
             }
             _ => false,
@@ -1753,6 +1753,7 @@ impl super::CompiledPlan {
                                         key: lookup,
                                         field: None,
                                     },
+                                ..
                             },
                     },
                     Mutation {

@@ -278,8 +278,15 @@ specifies a checked archive projection, its declared collection, a stable id
 field, and scalar field aliases. The page holds up to 100 children. The browser
 pages in source order and preserves each record's source-qualified key. The
 retained Topics discussion also supplies its already authorized comment
-collection and existing owner/management evidence to this binding. The checked
-item endpoint continues to send its existing detail payload.
+collection and existing owner/management evidence to this binding. A template
+can declare one child window per detail screen. Its first document contains page
+zero. The browser uses `childPage` on the authenticated `/api/item` and
+`/api/item/subscribe` requests for subsequent pages. The zero-based index is
+clamped to the last page after removals. Frames contain the index, total, page
+size and stable children for that slice. Captured arrays return only the
+selected fields for their requested children. Callers that omit `childPage`
+continue to receive the existing detail payload. Bytes depend on the selected
+values and other item fields.
 
 Use `publicSearchState("query")` for the current input value and
 `publicSearchState("active")`, `"ready"`, or `"hasMatches"` to select authored
@@ -1210,6 +1217,34 @@ indexes. The same installation can be retried, and the store reloads installed
 patterns on startup. Replacing an installed program goes through the separate
 upgrade command. Installation is available only through the local operator
 socket.
+
+### Bind a local query input
+
+Install the independently compiled
+[departure source](../../../row-patterns/samples/departure-source.tsx) and
+[departure reader](../../../row-patterns/samples/departure-reader.tsx), for
+example as `terminal-feed` and `departures-reader`. Bind them over the private
+operator socket after installation.
+
+```sh
+curl --fail-with-body --unix-socket ./operator/install.sock \
+  --json '{"source":"terminal-feed"}' \
+  http://localhost/spaces/default/query-binding/departures-reader
+```
+
+The stored binding contains the provider and consumer plan identities and the
+matched field IDs. It accepts the exported name or a name from the provider's
+field lock. A failed match leaves a previous binding in place. The source
+applies equality and the limit before supplying projected rows. The parameter
+comes from the signed-in viewer's own saved selection. A source commit updates
+an open subscription. Rebinding closes subscriptions on the previous dependency
+so the client can reconnect to the current one.
+
+Local query inputs cover read-only same-space public rows and a String equality
+key. They require an unlabeled store. A missing binding or unavailable source
+returns a refusal. An available source can return an empty result. A changed
+plan digest requires an explicit rebind. Changing the declared query contract
+requires a new installation.
 
 ### Operator work counts
 

@@ -39,7 +39,7 @@ def read_frame(response):
     return json.loads(line[6:])
 
 
-def artifact(directory):
+def artifact(directory, page_size=2):
     source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
     source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  selectedItemRows,\n  selectedItemState,\n  selectedItemValue,\n  template,")
     source = source.replace('["edition", "notes"],', '["edition", "notes", "annotations"],', 1)
@@ -99,6 +99,7 @@ def artifact(directory):
       ),
     ),
 """
+    display = display.replace('], 2, "No annotations.")', f'], {page_size}, "No annotations.")')
     source = source.replace("    erase: erase({ entries }),", "    erase: erase({ entries }),\n" + display)
     path = directory / "workshop-public-search.tsx"
     path.write_text(source)
@@ -140,7 +141,7 @@ def browser(binary, directory, compiled):
             db.execute("INSERT INTO row_item_archive VALUES(?,?,?,?)", (
                 NAMES[0], "customer-tool", json.dumps({"edition": "Paper catalog"}),
                 json.dumps({"edition": "Paper catalog", "notes": "Detail only", "annotations": [
-                    {"identifier": number, "content": f"Note {number}"}
+                    {"identifier": number, "content": f"Note {number}", "unused": "Raw archive only"}
                     for number in range(1, 4)
                 ]}),
             ))

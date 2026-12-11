@@ -46,6 +46,31 @@ async fn install(
     Ok(Json(receipt))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryBinding {
+    source: String,
+}
+
+async fn bind_query(
+    State(spaces): State<Spaces>,
+    Params((space, consumer)): Params<(String, String)>,
+    Json(binding): Json<QueryBinding>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&space)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    let workload = consumer.clone();
+    let receipt = app
+        .with_store(move |db| db.bind_query(&consumer, &binding.source))
+        .await?;
+    app.changes.publish(crate::store::Change {
+        workload,
+        scope: String::new(),
+    });
+    Ok(Json(receipt))
+}
+
 async fn upgrade(
     State(spaces): State<Spaces>,
     Params((space, name)): Params<(String, String)>,
@@ -231,6 +256,7 @@ pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, App>) -> io::Result<()>
     tokio::spawn(recover_transforms(spaces.clone()));
     let router = Router::new()
         .route("/spaces/{space}/install/{name}", post(install))
+        .route("/spaces/{space}/query-binding/{name}", post(bind_query))
         .route("/spaces/{space}/upgrade/{name}", post(upgrade))
         .route("/spaces/{space}/migrate/{name}", post(migrate))
         .route("/spaces/{space}/reclaim-layout/{name}", post(reclaim))

@@ -58,8 +58,16 @@ scalar equality in these bindings. Consumers call them inside an explicit sorted
 window of at most 4096 rows. The installed host recognizes views composed of
 these windows when they sort by ascending row key and obtain the equality value
 from an authorized point read. The host seeks the parameter and reads only each
-authorized window through SQLite indexes. Persisted, independently installed or
-cross-space callbacks and protected field policies are outside this subset.
+authorized window through SQLite indexes.
+
+Separately installed patterns can declare a local persisted query input. An
+`exportQuery` declaration chooses a public relation, its String equality key,
+the exported fields, and a fixed window limit. An `inputQuery` declaration
+identifies a read-only input relation and a self-keyed parameter field. The
+consumer projects input rows as an ordinary relation in its view. See the
+[operator binding instructions](../../runtime/core/server/README.md#bind-a-local-query-input)
+for the independent source and reader. Cross-space query inputs and
+protected-field policies remain outside this subset.
 
 ## Scalar helpers
 
@@ -75,6 +83,17 @@ event fields, rename them locally, and use shorthand fields in row writes. A
 switch in a scalar helper accepts a scalar argument or row field. Mutable locals
 and recursion remain outside this subset.
 
+## Refusing an event
+
+A handler can throw the built-in `Error` with a literal reason of up to 512
+UTF-8 bytes. It can use a guard before a write or refuse after staging a write.
+A refusal discards all of the event’s writes. On a direct request in an
+unlabeled public space, the host returns the authored reason when the guards
+leading to it use only the caller's request scalars. A refusal reached after a
+stored read, a staged write or within a nested conditional returns the uniform
+precondition message. The host also keeps the uniform message on a bound,
+protected or internally generated event.
+
 ## Handler captures
 
 A handler can capture a scalar row value in a `const` before writing and use
@@ -86,6 +105,22 @@ declaration order. Local slots are confined to the handler and branch where they
 are bound. The evaluator permits up to 32 active slots. Use scalar fields for
 captures that cross a write. A whole row or collection is outside this subset.
 Handlers whose reads can be inlined keep their existing plans.
+
+## Held row assignments
+
+A handler can find a row by comparing `rowKey(row)` with a literal or event key.
+Inside `if (held !== undefined)`, assign a declared field on `held`. Use `+=`,
+`-=`, `*=`, or `%=` on an Integer field.
+
+The guard uses an indexed existence check under the relation's read policy. The
+assignment updates that existing key under the normal write policy and preserves
+other fields. An absent or invisible row skips the branch. Write through the
+held row itself. A copied or destructured value cannot write back.
+
+A handler may also use `Object.assign(held, { ... })` inside the same guard. The
+compiler checks each property against the existing row field type and lowers the
+object literal to a single partial write. A literal can use
+`satisfies Partial<Row>`. Its values see the row before the patch.
 
 ## Handler iteration
 

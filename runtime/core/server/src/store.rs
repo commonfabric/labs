@@ -26,6 +26,7 @@ pub(crate) mod civil_calendar;
 mod ingress;
 mod installed;
 mod item_archive;
+mod item_children;
 mod kept_rows;
 pub(crate) mod lifecycle;
 mod locked_primitive;
@@ -39,6 +40,7 @@ mod period_carry;
 mod public_record;
 mod public_rules;
 mod public_search;
+mod query_binding;
 mod reference_lookup;
 pub(crate) mod room_access;
 pub(crate) mod room_directory;
@@ -126,6 +128,7 @@ pub(crate) struct Program {
     predict: bool,
     windows: Option<Vec<windows::WindowRead>>,
     equality_windows: Option<Vec<windows::EqualityRead>>,
+    query_binding: Option<Box<query_binding::Definition>>,
     layouts: BTreeMap<String, collection_layout::Layout>,
     collection_inputs: collection_inputs::Inputs,
     attachment_view: Option<Box<chat_files::Projection>>,
@@ -213,7 +216,7 @@ impl Program {
     }
 
     pub(crate) fn export_schema(&self, field: &str) -> Option<BTreeMap<String, &'static str>> {
-        if self.private_space {
+        if self.private_space || self.has_query_input() {
             return None;
         }
         self.compiled.public_export_schema(field)
@@ -253,6 +256,7 @@ impl Program {
             predict,
             windows: None,
             equality_windows: None,
+            query_binding: None,
             layouts: BTreeMap::new(),
             collection_inputs: BTreeMap::new(),
             attachment_view: None,
@@ -439,6 +443,7 @@ impl Store {
             && !program.private_space
             && program.compiled.all_rows_visible()
             && program.equality_windows.is_none()
+            && !program.has_query_input()
             && (role == Role::Writer || view_positions::selective(program, scope))
     }
 
@@ -708,11 +713,18 @@ impl Store {
         Ok(json!({"ok":true,"record":saved.projection}))
     }
 
-    pub(crate) fn item_detail(
+    pub(crate) fn item_child_paging(&self, workload: &str) -> bool {
+        self.programs.get(workload).is_some_and(|program| {
+            crate::template::item_children_spec(&program.display["template"]).is_some()
+        })
+    }
+
+    pub(crate) fn item_detail_page(
         &mut self,
         workload: &str,
         key: &str,
         actor: &Session,
+        page: Option<u32>,
     ) -> Result<Value> {
         let program = self
             .programs
@@ -729,12 +741,24 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let mut saved = lookup.read(&tx, workload, program, key)?;
-        let archived = program
-            .item_archive
-            .as_ref()
-            .map_or(Ok(false), |projection| {
-                projection.attach(&tx, workload, key, &mut saved.projection)
-            })?;
+        let page = page
+            .map(|requested| {
+                item_children::Plan::for_program(program)?
+                    .ok_or_else(|| Failure::new(404, "Unknown item collection"))?
+                    .page(&tx, workload, key, program, requested)
+            })
+            .transpose()?;
+        if let Some(projection) = &program.item_archive {
+            projection.attach(
+                &tx,
+                workload,
+                key,
+                &mut saved.projection,
+                page.as_ref()
+                    .map(|page| page.archives.as_slice())
+                    .unwrap_or_default(),
+            )?;
+        }
         let mut item = Value::Object(saved.projection);
         if program.topics_item_discussion {
             topics_search::enrich_detail(
@@ -743,13 +767,18 @@ impl Store {
                 key,
                 actor,
                 &saved.source,
-                archived,
                 &mut item,
+                page.as_ref().and_then(|page| page.discussion),
             )?;
         }
         tx.commit()?;
-        let stamp = hash(item.to_string().as_bytes());
-        Ok(json!({"ok":true,"item":item,"actor":actor,"stamp":stamp}))
+        if let Some(page) = page {
+            let stamp = hash(json!([&item, &page.metadata]).to_string().as_bytes());
+            Ok(json!({"ok":true,"item":item,"actor":actor,"stamp":stamp,"childPage":page.metadata}))
+        } else {
+            let stamp = hash(item.to_string().as_bytes());
+            Ok(json!({"ok":true,"item":item,"actor":actor,"stamp":stamp}))
+        }
     }
 
     pub(crate) fn topic_detail(&mut self, key: &str, actor: &Session) -> Result<Value> {
@@ -955,6 +984,7 @@ impl Store {
         dialog::install(&tx)?;
         collection_layout::install_schema(&tx)?;
         collection_inputs::install_schema(&tx)?;
+        query_binding::install(&tx)?;
         tx.commit()?;
         Ok(db)
     }
@@ -1036,6 +1066,7 @@ impl Store {
             || !program.layouts.is_empty()
             || program.windows.is_some()
             || program.equality_windows.is_some()
+            || program.has_query_input()
             || instance.is_some()
         {
             return Ok(None);
@@ -1385,7 +1416,7 @@ fn read_view(
         None => (None, None, None),
     };
     let shared = prepared.filter(|_| Store::shares_preparation(program, scope, actor.role));
-    let view_inputs = || {
+    let local_inputs = || {
         if !program.layouts.is_empty() {
             let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
             collection_inputs::attach(
@@ -1410,6 +1441,11 @@ fn read_view(
                 (None, None) => snapshot(tx, name, scope),
             },
         }
+    };
+    let view_inputs = || {
+        let mut selected = local_inputs()?;
+        query_binding::attach(tx, programs, name, scope, &actor.id, &mut selected)?;
+        Ok::<_, Failure>(selected)
     };
     let mut output = if let Some(cache) = shared {
         let stamp = view_positions::current(tx, program, name, scope, revision, time)?;
@@ -1477,6 +1513,7 @@ fn read_view(
         && program.layouts.is_empty()
         && program.windows.is_none()
         && program.equality_windows.is_none()
+        && !program.has_query_input()
         && program.child_bindings.is_empty()
         && let Some(held) = program.compiled.held_row_prediction()
         && reply["view"][&held.output]
@@ -2016,6 +2053,24 @@ fn apply_event(
     };
     let mut effect_id = None;
     let mut output = output;
+    let direct_request_site = request_site.filter(|_| {
+        input.is_none()
+            && admission.incoming.is_none()
+            && admission.fence.is_none()
+            && scope.is_empty()
+            && !program.private_space
+            && !topic_edit
+            && !program.child_bindings.contains_key(&event.action)
+    });
+    if request_site.is_some()
+        && output["error"]["message"] != "Event precondition failed"
+        && (direct_request_site.is_none()
+            || canonical.is_some()
+            || program.observation.is_some()
+            || has_cfc_metadata(tx)?)
+    {
+        output["error"]["message"] = json!("Event precondition failed");
+    }
     if let Some(intent) = output
         .as_object_mut()
         .and_then(|reply| reply.remove("scheduledEffect"))
@@ -2194,15 +2249,7 @@ fn apply_event(
         ],
     )?;
     }
-    if let Some(index) = request_site
-        && input.is_none()
-        && admission.incoming.is_none()
-        && admission.fence.is_none()
-        && scope.is_empty()
-        && !program.private_space
-        && !topic_edit
-        && !program.child_bindings.contains_key(&event.action)
-    {
+    if let Some(index) = direct_request_site {
         source_debug::record(tx, program, event, &actor.id, index)?;
     }
     if let Some(fence) = &admission.fence {

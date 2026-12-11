@@ -75,7 +75,15 @@ async function check(origin) {
         url.searchParams.get("key") === "customer-tool";
     });
     await hit.click();
-    assert.equal((await detail).status(), 200);
+    const opened = await detail;
+    assert.equal(opened.status(), 200);
+    const firstPage = await opened.json();
+    assert.deepEqual(firstPage.childPage, { index: 0, pageSize: 2, total: 3 });
+    assert.equal(firstPage.item.provenance.annotations.length, 2);
+    assert.equal(
+      Object.hasOwn(firstPage.item.provenance.annotations[0], "unused"),
+      false,
+    );
     const handbook = reader.getByRole("region", { name: "Handbook entry" });
     await handbook.getByText("Note 1", { exact: true }).waitFor();
     await handbook.getByText("Note 2", { exact: true }).waitFor();
@@ -83,7 +91,29 @@ async function check(origin) {
       await handbook.getByText("Note 3", { exact: true }).count(),
       0,
     );
+    const nextPage = reader.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/item" &&
+        url.searchParams.get("childPage") === "1";
+    });
+    const pageStream = reader.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/item/subscribe" &&
+        url.searchParams.get("childPage") === "1";
+    });
     await handbook.getByRole("button", { name: "Next records" }).click();
+    assert.equal((await nextPage).status(), 200);
+    assert.equal((await pageStream).status(), 200);
+    await handbook.getByText("Note 3", { exact: true }).waitFor();
+    await mutate(primary, "put", {
+      position: 431,
+      headline: "Amber hexagonal jig",
+      notes: "Updated while viewing this annotation page",
+      key: "customer-tool",
+    });
+    await handbook.getByText("Updated while viewing this annotation page", {
+      exact: true,
+    }).waitFor();
     await handbook.getByText("Note 3", { exact: true }).waitFor();
     assert.equal(
       await handbook.getByText("Note 1", { exact: true }).count(),
