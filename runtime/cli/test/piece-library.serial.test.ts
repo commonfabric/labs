@@ -295,13 +295,14 @@ describe("piece-library", () => {
       jsonOutput?: boolean,
       output: Pick<SavePiecePatternDependencies, "printOut" | "printError"> =
         {},
-    ): Promise<SavedPieceSource> {
+    ): Promise<SavedPieceSource | undefined> {
       const pieces = {
         get: () =>
           Promise.resolve({
             id: "fid1:saved",
             getSourceSnapshotProgram: () =>
               Promise.resolve({ snapshot, program }),
+            getPatternSourceProgram: () => Promise.resolve(program),
           }),
       };
       return savePiecePattern(
@@ -317,13 +318,14 @@ describe("piece-library", () => {
       );
     }
 
-    it("returns the pattern, revision and origin the saved files were read at", async () => {
+    it("returns the pattern, revision and origin the saved files were read at under `jsonOutput`, and nothing without it", async () => {
       const program = {
         main: "/main.tsx",
         files: [{ name: "/main.tsx", contents: "export default 1;\n" }],
       };
 
-      expect(await save(program)).toEqual({
+      expect(await save(program)).toBeUndefined();
+      expect(await save(program, SNAPSHOT, true)).toEqual({
         piece: "fid1:saved",
         patternIdentity: "saved-identity",
         symbol: "default",
@@ -334,7 +336,7 @@ describe("piece-library", () => {
           ...SNAPSHOT,
           origin: "system:saved.tsx",
           revisionId: null,
-        }),
+        }, true),
       ).toEqual({
         piece: "fid1:saved",
         patternIdentity: "saved-identity",

@@ -4677,7 +4677,11 @@ export class PieceController<T = unknown> {
    * exists (the source docs are written by every cold compile).
    */
   async getPatternSourceProgram(): Promise<PieceSourceProgram | undefined> {
-    return (await this.getSourceSnapshotProgram()).program;
+    // The pointer alone: recovering the source must not rest on the source
+    // history validating, which {@link getSourceSnapshotProgram} requires.
+    const ref = this.#patternPointer();
+    if (!ref) throw new Error("piece missing pattern identity");
+    return await this.#sourceProgramOf(ref);
   }
 
   /**
@@ -4686,7 +4690,9 @@ export class PieceController<T = unknown> {
    * the program loaded by the identity in it, so the two describe one version
    * even when a write moves the piece while the program loads.
    *
-   * @throws Error when the piece carries no pattern identity.
+   * @throws Error when the piece carries no pattern identity, or its source
+   * history does not validate; {@link getPatternSourceProgram} reads the
+   * program without the history.
    */
   async getSourceSnapshotProgram(): Promise<{
     snapshot: PieceSourceSnapshot;
@@ -4697,17 +4703,18 @@ export class PieceController<T = unknown> {
       this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
     );
     if (!snapshot) throw new Error("piece missing pattern identity");
+    return { snapshot, program: await this.#sourceProgramOf(snapshot.pattern) };
+  }
+
+  /** The source program of the pattern `ref` names, run at its export. */
+  async #sourceProgramOf(
+    ref: { identity: string; symbol: string },
+  ): Promise<PieceSourceProgram | undefined> {
     const program = await this.#pieces.runtime.patternManager
-      .getPatternSourceProgramByIdentity(
-        snapshot.pattern.identity,
-        this.#pieces.getSpace(),
-      );
-    return {
-      snapshot,
-      program: program === undefined
-        ? undefined
-        : { ...program, mainExport: snapshot.pattern.symbol },
-    };
+      .getPatternSourceProgramByIdentity(ref.identity, this.#pieces.getSpace());
+    return program === undefined
+      ? undefined
+      : { ...program, mainExport: ref.symbol };
   }
 
   /**

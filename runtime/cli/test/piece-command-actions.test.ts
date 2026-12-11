@@ -24,6 +24,7 @@ import {
   EmulatedStorageManager,
   newLoopbackServer,
 } from "@commonfabric/runner/storage/cache.deno";
+import { rawMetaWriteAuthorization } from "@commonfabric/runner/meta-seam";
 import {
   afterEach,
   beforeEach,
@@ -207,6 +208,28 @@ describe("piece-command-actions", () => {
           CARD.files[0].contents,
         );
         expect(rendered).toEqual([]);
+      } finally {
+        await Deno.remove(outDir, { recursive: true });
+      }
+    });
+
+    it("writes the source files of a piece whose source history does not validate", async () => {
+      const card = await create(CARD, { title: "Malformed history" });
+      const write = await runtime.editWithRetry((tx) =>
+        card.getCell().withTx(tx).setMetaRaw(
+          "pieceSourceHistory",
+          [{ revisionId: "" }],
+          rawMetaWriteAuthorization,
+        )
+      );
+      expect(write.error).toBeUndefined();
+      const outDir = await Deno.makeTempDir();
+      try {
+        await savePiecePatternFromCommand(target(card.id), outDir, deps);
+
+        expect(await Deno.readTextFile(join(outDir, "main.tsx"))).toBe(
+          CARD.files[0].contents,
+        );
       } finally {
         await Deno.remove(outDir, { recursive: true });
       }

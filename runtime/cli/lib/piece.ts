@@ -2959,19 +2959,23 @@ export interface SavePiecePatternDependencies extends PieceResolutionDeps {
 }
 
 /**
- * Writes the source of the pattern the piece runs under `outPath`, and
- * returns the source state it was read at. The state is read once and the
- * files are the ones its pattern identity names, so a caller that pins a
- * later `setsrc --expect` to the returned identity pins it to these files.
+ * Writes the source of the pattern the piece runs under `outPath`. Under
+ * `config.jsonOutput` it also returns the source state the files were read
+ * at: the state is read once and the files are the ones its pattern identity
+ * names, so a caller that pins a later `setsrc --expect` to the returned
+ * identity pins it to these files. Without it the files are read by the
+ * piece's pattern pointer alone, so a source history that does not validate
+ * does not stand between a caller and the source.
  *
  * @throws Error when the piece carries no pattern identity, or the space does
- * not hold its pattern's source.
+ * not hold its pattern's source; under `config.jsonOutput`, also when the
+ * piece's source history does not validate.
  */
 export async function savePiecePattern(
   config: PieceConfig,
   outPath: string,
   deps: SavePiecePatternDependencies = {},
-): Promise<SavedPieceSource> {
+): Promise<SavedPieceSource | undefined> {
   await ensureDir(outPath);
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
   const resolvedConfig = await resolvePieceConfigWithPieces(
@@ -2985,7 +2989,9 @@ export async function savePiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
-  const { snapshot, program } = await piece.getSourceSnapshotProgram();
+  const { snapshot, program } = config.jsonOutput
+    ? await piece.getSourceSnapshotProgram()
+    : { snapshot: undefined, program: await piece.getPatternSourceProgram() };
   if (!program) {
     throw new Error(
       `Piece "${resolvedConfig.piece}" does not contain a pattern source.`,
@@ -3007,6 +3013,7 @@ export async function savePiecePattern(
     if (config.jsonOutput) (deps.printError ?? console.error)(warning);
     else (deps.printOut ?? console.log)(warning);
   }
+  if (snapshot === undefined) return undefined;
   return {
     piece: piece.id,
     patternIdentity: snapshot.pattern.identity,
