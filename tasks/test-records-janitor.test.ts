@@ -1,5 +1,7 @@
 import { expect } from "@std/expect";
 import { dirname, fromFileUrl, join } from "@std/path";
+import { parse } from "@std/yaml";
+import { z } from "zod";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 
 import {
@@ -9,6 +11,7 @@ import {
   leaseAction,
   runJanitor,
 } from "./test-records-janitor.ts";
+import { REPORTING_REPOSITORIES } from "./test-records-config.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -195,11 +198,52 @@ describe("test-records-janitor", () => {
       }
       expect(active).toBeUndefined();
       expect(warned).toEqual([
-        "janitor: activity lookup for octocat failed: TypeError: network down",
+        "janitor: activity lookup for octocat in commonfabric/labs failed: " +
+        "TypeError: network down",
+        "janitor: activity lookup for octocat in commonfabric/cfs failed: " +
+        "TypeError: network down",
       ]);
     });
 
-    it("searches the lease repositories with the GitHub token it holds", async () => {
+    // GitHub as seen by a token that cannot read cfs: a search naming only
+    // cfs fails with 422, and one naming labs as well leaves cfs out.
+    const cfsHidden = (labs: unknown): typeof fetch =>
+      ((input: URL | RequestInfo) => {
+        const query = new URL(String(input)).searchParams.get("q")!;
+        return Promise.resolve(
+          query.includes("repo:commonfabric/labs ")
+            ? new Response(JSON.stringify(labs), { status: 200 })
+            : new Response('{"message":"Validation Failed"}', { status: 422 }),
+        );
+      }) as typeof fetch;
+
+    it("returns unknown when a repository cannot be searched and the rest show nothing", async () => {
+      const warn = console.warn;
+      console.warn = () => {};
+      try {
+        expect(
+          await hasRecentActivity(
+            { gcpToken: "t", fetchImpl: cfsHidden({ total_count: 0 }) },
+            "o",
+            "2026-07-19",
+          ),
+        ).toBeUndefined();
+      } finally {
+        console.warn = warn;
+      }
+    });
+
+    it("returns true when another repository shows activity", async () => {
+      expect(
+        await hasRecentActivity(
+          { gcpToken: "t", fetchImpl: cfsHidden({ total_count: 3 }) },
+          "o",
+          "2026-07-19",
+        ),
+      ).toBe(true);
+    });
+
+    it("searches each reporting repository on its own with the GitHub token it holds", async () => {
       const requests: Request[] = [];
       await hasRecentActivity(
         {
@@ -208,19 +252,22 @@ describe("test-records-janitor", () => {
           fetchImpl: (input, init) => {
             requests.push(new Request(input, init));
             return Promise.resolve(
-              new Response(JSON.stringify({ total_count: 1 })),
+              new Response(JSON.stringify({ total_count: 0 })),
             );
           },
         },
         "octocat",
         "2026-07-19",
       );
-      expect(requests.length).toBe(1);
-      expect(requests[0]!.headers.get("authorization")).toBe(
-        "Bearer gh-probe",
-      );
-      expect(new URL(requests[0]!.url).searchParams.get("q")).toBe(
-        "repo:commonfabric/labs type:pr author:octocat updated:>=2026-07-19",
+      expect(
+        requests.map((request) => request.headers.get("authorization")),
+      ).toEqual(["Bearer gh-probe", "Bearer gh-probe"]);
+      expect(
+        requests.map((request) => new URL(request.url).searchParams.get("q")),
+      ).toEqual(
+        REPORTING_REPOSITORIES.map((repository) =>
+          `repo:${repository} type:pr author:octocat updated:>=2026-07-19`
+        ),
       );
     });
   });
@@ -344,6 +391,53 @@ describe("test-records-janitor", () => {
       expect(success).toBe(false);
       expect(stderr).toContain("iam.googleapis.com");
       expect(stderr).not.toContain("TEST_RECORDS_GCP_TOKEN is not set");
+    });
+  });
+
+  describe("its workflow", () => {
+    it("searches with a read-only token for exactly the reporting repositories", async () => {
+      // A search of a repository the token cannot read fails, and the
+      // janitor then cannot judge anyone inactive, so the token must name
+      // each one.
+
+      const step = z.object({
+        id: z.string().optional(),
+        uses: z.string().optional(),
+        with: z.record(z.string(), z.unknown()).optional(),
+        env: z.record(z.string(), z.string()).optional(),
+      });
+      const workflow = z.object({
+        jobs: z.object({ janitor: z.object({ steps: z.array(step) }) }),
+      }).parse(parse(
+        await Deno.readTextFile(
+          join(REPO_ROOT, ".github/workflows/test-records-janitor.yml"),
+        ),
+      ));
+      const steps = workflow.jobs.janitor.steps;
+      const token = steps.filter((step) =>
+        step.uses?.startsWith("actions/create-github-app-token@")
+      );
+      expect(token).toHaveLength(1);
+      expect(
+        REPORTING_REPOSITORIES.every((repo) =>
+          repo.startsWith("commonfabric/")
+        ),
+      ).toBe(true);
+      expect(token[0]!.with).toEqual({
+        "app-id": "${{ vars.RAPIDS_APP_ID }}",
+        "private-key": "${{ secrets.RAPIDS_APP_PRIVATE_KEY }}",
+        owner: "commonfabric",
+        repositories: REPORTING_REPOSITORIES.map((repo) => repo.split("/")[1])
+          .join(","),
+        "permission-pull-requests": "read",
+      });
+      const lease = steps.filter((step) =>
+        step.env?.TEST_RECORDS_GCP_TOKEN !== undefined
+      );
+      expect(lease).toHaveLength(1);
+      expect(lease[0]!.env?.GH_TOKEN).toBe(
+        `\${{ steps.${token[0]!.id}.outputs.token }}`,
+      );
     });
   });
 });

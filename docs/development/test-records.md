@@ -236,9 +236,14 @@ against the collector's own GitHub login, so a key minted for one person
 does not install for another.
 
 Keys stay valid while you stay active: a daily janitor disables the
-accounts of people with no pull-request activity for a month and
-re-enables them when they return — the same key file simply starts
-working again.
+accounts of people with no pull-request activity for a month, in any
+repository that reports test records, and re-enables them when they
+return — the same key file simply starts working again.
+
+One key reports to every repository that records tests (this one and
+cfs). A key gets its folder in each of them when it is minted, so a key
+minted before a repository joined cannot write there; `deno task
+test-records-key setup --rotate` mints one that can.
 
 You hold one live key: minting revokes the previous ones before it
 creates the new one, so `deno task test-records-key setup --rotate` is
