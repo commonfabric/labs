@@ -8,7 +8,6 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 
 import {
   parseRoutedJson,
-  ROUTED_RAW_LIMIT,
   routedIdentifier,
   routedObject,
 } from "./routed-parser.ts";
@@ -30,7 +29,8 @@ export const ROUTER_CHUNK_COUNT = 2048;
  * Largest body a stream header may declare, in bytes: the router's
  * `BODY_LIMIT`. Each endpoint bounds what it takes below it: a toolshed by
  * its `limits.requestBytes`, the SDK by the router's
- * `hello.ok.routerRequestBytes`, and a response by `ROUTED_RAW_LIMIT`.
+ * `hello.ok.routerRequestBytes`, and a response by `ROUTED_RAW_LIMIT`, or
+ * this bound itself for a client that negotiated `routedLargeMessagesV1`.
  */
 export const ROUTER_BODY_LIMIT = 64 * 1024 * 1024;
 
@@ -446,6 +446,14 @@ export type RouterSenderEvent =
   | "write-error"
   | "close";
 
+/**
+ * How a body was admitted to a `RouterSender`: within the queued-output
+ * bound; as a part of a split sync, which the caller bounds by `partBytes`;
+ * or beyond either bound, in the room for one message the caller bounds by
+ * `overflowBytes`.
+ */
+export type RouterAdmission = "queued" | "part" | "overflow";
+
 /** One logical body: its record cursor and the credit it retains. */
 interface QueuedBody {
   /** Header, data and end records, yielded as they are passed to the socket. */
@@ -460,8 +468,8 @@ interface QueuedBody {
   /** Payload bytes whose data-record callbacks have run, not bytes passed to the socket. */
   writtenBytes: number;
 
-  /** Whether this body is a part of a split sync, which the bound does not count. */
-  part: boolean;
+  /** How the body was admitted, and so which retained count holds it. */
+  admission: RouterAdmission;
 }
 
 /** One record passed to the socket, until its write callback runs. */
@@ -488,6 +496,8 @@ export class RouterSender {
   #bytes = 0;
   /** Retained bytes of the bodies that are parts of split syncs. */
   #partBytes = 0;
+  /** Retained bytes of the bodies admitted beyond the bounds. */
+  #overflowBytes = 0;
   #queue: QueuedBody[] = [];
   /** Queue prefix whose records have all been passed to the socket. */
   #dispatchedBodies = 0;
@@ -518,8 +528,9 @@ export class RouterSender {
   /**
    * Constructs an instance with a socket-completion callback and the bound on
    * bytes queued behind other output; `null` disables that bound. A body sent
-   * while nothing is retained is admitted up to `ROUTED_RAW_LIMIT` either way,
-   * and no body larger than that is admitted.
+   * while nothing is retained is admitted either way, up to the
+   * `ROUTER_BODY_LIMIT` its header may declare; the caller holds each body to
+   * what its receiver takes.
    */
   constructor(
     send: (record: Uint8Array, done: (error?: Error | null) => void) => void,
@@ -545,14 +556,22 @@ export class RouterSender {
     return this.#bytes;
   }
 
-  /** Retained bytes the queued-output bound counts: all but parts'. */
+  /**
+   * Retained bytes the queued-output bound counts: all but parts' and those
+   * admitted beyond the bounds.
+   */
   get boundedBytes(): number {
-    return this.#bytes - this.#partBytes;
+    return this.#bytes - this.#partBytes - this.#overflowBytes;
   }
 
   /** Retained bytes of parts of split syncs, which the caller bounds. */
   get partBytes(): number {
     return this.#partBytes;
+  }
+
+  /** Retained bytes of bodies admitted beyond the bounds, which the caller bounds. */
+  get overflowBytes(): number {
+    return this.#overflowBytes;
   }
 
   /**
@@ -614,13 +633,15 @@ export class RouterSender {
 
   /**
    * Submits a body, refusing it before enqueueing if its budget is exhausted.
-   * A `part` of a split sync is neither refused nor counted by the
-   * queued-output bound; the caller bounds parts by `partBytes`.
+   * A body admitted as a `part` of a split sync or as `overflow` is neither
+   * refused nor counted by the queued-output bound; the caller bounds them by
+   * `partBytes` and `overflowBytes`. Bodies go to the socket in the order
+   * they are submitted, however admitted.
    */
   send(
     route: Record<string, unknown>,
     payload: string | Uint8Array,
-    part = false,
+    admission: RouterAdmission = "queued",
   ): void {
     requireRouted(!this.#closed);
     const body = typeof payload === "string"
@@ -629,9 +650,8 @@ export class RouterSender {
     const bounded = this.boundedBytes;
     try {
       requireRouted(
-        body.length <= ROUTED_RAW_LIMIT &&
-          (part || bounded === 0 || this.#limit === null ||
-            bounded + body.length <= this.#limit),
+        admission !== "queued" || bounded === 0 || this.#limit === null ||
+          bounded + body.length <= this.#limit,
       );
       encodeRouterHeader({
         route,
@@ -647,7 +667,8 @@ export class RouterSender {
       throw error;
     }
     this.#bytes += body.length;
-    if (part) this.#partBytes += body.length;
+    if (admission === "part") this.#partBytes += body.length;
+    if (admission === "overflow") this.#overflowBytes += body.length;
     this.#admittedBodies++;
     this.#admittedBytes += body.length;
     const records = this.#records(route, body, typeof payload !== "string");
@@ -656,7 +677,7 @@ export class RouterSender {
       bytes: body.length,
       enqueuedAt: this.#now(),
       writtenBytes: 0,
-      part,
+      admission,
     });
     this.#observe?.("enqueue");
     this.#pump();
@@ -671,6 +692,7 @@ export class RouterSender {
     this.#credit = 0;
     this.#bytes = 0;
     this.#partBytes = 0;
+    this.#overflowBytes = 0;
     this.#pending = [];
     this.#pendingBytes = 0;
     this.#drained?.resolve(false);
@@ -734,7 +756,8 @@ export class RouterSender {
     this.#queue.splice(index, 1);
     this.#dispatchedBodies--;
     this.#bytes -= body.bytes;
-    if (body.part) this.#partBytes -= body.bytes;
+    if (body.admission === "part") this.#partBytes -= body.bytes;
+    if (body.admission === "overflow") this.#overflowBytes -= body.bytes;
     this.#completedBodies++;
     this.#completedBytes += body.bytes;
     if (this.#queue.length === 0) {

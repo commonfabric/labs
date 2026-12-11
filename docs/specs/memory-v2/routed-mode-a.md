@@ -60,8 +60,9 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   and the router expands only the controls it reads (`connection.*`,
   `memory.compression`, `session.open`, `session.watch.*`). The sender keeps a
   message as text when it is under 1 KiB, over the receiver's expanded bound
-  (the request bound the SDK learned for an upload, 16 MiB for a response),
-  would pass the 32-times expansion bound, or gzip would not make it smaller.
+  (the request bound the SDK learned for an upload, the bound on one message
+  for a response), would pass the 32-times expansion bound, or gzip would not
+  make it smaller.
   The router answers `memory.compression` itself, for every toolshed on the
   connection, and its reply governs only the client's uploads: `enabled` is
   what the client asked for, if the compression its framing uses was
@@ -73,6 +74,21 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
   SDK that predates it, receives text bodies, since it would take a binary body
   on a credited connection for router credit. Legacy public uploads may use the
   envelope too, and the router expands them.
+- One routed message to a client is at most 8 MiB on the wire and 16 MiB
+  expanded. A client that negotiated `routedLargeMessagesV1` takes one up to
+  64 MiB on the wire (`ROUTER_BODY_LIMIT`, the most the router forwards) and
+  256 MiB expanded (`MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES`), as the direct
+  path delivers (`ROUTED_LARGE_FRAME_BOUNDS`). The 32-times ratio, nesting and
+  frame-slot bounds are the same either way, and the SDK closes on a frame
+  past its bounds with 4007. `routedLargeMessagesV1` is a public capability
+  the SDK offers only over a transport that streams, toolsheds advertise on
+  their signed link, and the router's offer carries only when every toolshed
+  behind it advertises it. A toolshed reads it from `negotiatedMemoryFlags`,
+  not from the client's own flags, so it sends a large message only to a
+  client the router's `hello.ok` told of the capability. The router forwards
+  a toolshed's response as records on either framing, and the toolshed cannot
+  tell which framing the client selected, so a client that negotiated the
+  capability takes large messages on legacy framing too.
 - The router offers `routerTransport:1` and `routerUploadWindow:262144` in
   `hello.ok`. A supporting client selects
   `fvj1:{"type":"router.transport","version":1,"uploadCredits":true}` as text
@@ -485,18 +501,26 @@ reservation exactly once.
 Private sockets enforce the 32 KiB plus five-byte record limit at WebSocket
 assembly, not just after decoding. Endpoints retain complete logical bodies under
 the existing message and queue bounds. Toolshed output to one private socket is
-admitted by `limits.outputBytesPerSocket` (default 4 MiB; `null` disables it):
-a message is refused when the socket already holds output (retained logical
-bodies or unflushed socket bytes) and that plus the message would exceed the
-bound. A message sent to a socket holding nothing is admitted up to 8 MiB, the
-router's response-header limit and the SDK's frame limit, and written as the
-usual 32 KiB records; no message over 8 MiB is sent on any socket. A refusal
-closes the socket with an `output-limit` verdict classified `single-message`
-(over 8 MiB) or `queued-output`.
+admitted by `limits.outputBytesPerSocket` (default 4 MiB; `null` disables it)
+and by the bound on one message its client takes on the wire, 8 MiB, or
+64 MiB (the router's response-header limit) for a client that negotiated
+`routedLargeMessagesV1`; no message past that bound is sent on the socket. A
+message within it that the output the socket holds (retained logical bodies or
+unflushed socket bytes) leaves no room for under `outputBytesPerSocket` waits
+beyond that bound, behind that output, in a room of one message's worth: the
+bound on one message, which the bodies waiting there and any unflushed socket
+bytes past `outputBytesPerSocket` take together. It goes out once the output
+before it has been written, and nothing sent after it overtakes it, since
+every message goes to the socket in the order the toolshed sent it. Every
+message is written as the usual 32 KiB records. A refusal closes the socket
+with an `output-limit` verdict classified `single-message` (past the bound on
+one message) or `queued-output` (no room under `outputBytesPerSocket` and the
+room beyond it taken).
 
 The toolshed splits a sync that one message could not carry, past
 `limits.frameSlots` or the bytes a message may take (16 MiB once expanded,
-when the socket compresses its output, else the 8 MiB on the socket), into
+when the socket compresses its output, else the 8 MiB on the socket; 256 MiB
+and 64 MiB for a client that negotiated `routedLargeMessagesV1`), into
 parts of at most 1 MiB
 (`ROUTED_PART_BYTES`), for a client that advertised `syncPartsV1`
 ([04-protocol.md](04-protocol.md) section 4.2.3), and sends them back to back
@@ -508,11 +532,13 @@ toolsheds' messages for the connection go out between them. The
 `outputBytesPerSocket` bound neither refuses nor counts parts. The parts a data
 socket retains, of however many split syncs, are bounded together by eight
 times it, 32 MiB at the default, and none when it is `null`; a part past that
-is refused as `sync-parts`, and each part is still at most 8 MiB. The server
+waits beyond it in the same room as other output, is refused as `sync-parts`
+when that room is taken, and is still held to the bound on one message. The
+server
 builds and encodes a whole sync before its first part goes, so a sync whose
 parts exceed that bound cannot be delivered, and a socket retains a split
-sync's parts as it would have retained the sync. Every message that is not a
-part is bounded as before, so a reader that falls behind is still closed.
+sync's parts as it would have retained the sync. A reader that falls behind
+by more than the room beyond the bounds is still closed.
 
 Toolshed output passes records to the socket,
 in order, while the record bytes awaiting write callbacks are below a 256 KiB
@@ -527,27 +553,30 @@ requests and private responses do not.
 
 Toolshed request dispatch and decoding, including host refusals, continue while
 the sender's retained logical output is below a high mark: half of
-`limits.outputBytesPerSocket` when set, else half the 8 MiB message ceiling. At
+`limits.outputBytesPerSocket` when set, else half of 8 MiB. At
 or above the high mark the input socket pauses at body boundaries and the next
 request is neither decoded nor dispatched; both resume once retained output
-falls below the low mark, a quarter of the bound. Retained output falls only as
+falls below the low mark, a quarter of the bound, and no output waits beyond
+the bound: output waiting there holds both paused until it has been written.
+Retained output falls only as
 completion-record socket callbacks release bodies. An already admitted partial
 body completes with its assembly reservation held, and already-buffered
 receiver events remain subject to the hard input bounds. Close cancels the
 wait. No event-loop turn separates requests; as on the direct path, the
 requests ws delivers from one receive chunk dispatch back to back when their
-handling is microtask-only. The output bound closes the socket as before,
-whatever the mark state: a message that would exceed
-`limits.outputBytesPerSocket` behind retained output is refused as
-`queued-output`, and one over 8 MiB as `single-message`. A slow but live reader
-is therefore back-pressured first, and the refusal is reached only by a message
-that would take retained output past the bound itself; a reader that stops
-acknowledging sits paused with retained output under the bound (under 1.5 times
-the ceiling with the bound disabled, since the response that crosses the mark
-is already admitted). Either way the toolshed's memory for the socket is
-bounded. Unsolicited effects, presence and
-revocation remain output producers under the same cap, which close the
-connection on output exhaustion.
+handling is microtask-only. Whatever the mark state, a message past the bound
+on one message is refused as `single-message`, and one that finds no room
+under `limits.outputBytesPerSocket` and the room beyond it taken as
+`queued-output`. A slow but live reader is therefore back-pressured first, and
+a message within the bound on one message waits rather than closing the
+socket; a reader that stops acknowledging sits paused. The toolshed's memory
+for the socket's output is bounded by `outputBytesPerSocket`, eight times it
+for the parts of split syncs, and one message's worth beyond them (with the
+bound disabled, nothing waits beyond it, and retained output stays under the
+4 MiB high mark plus the response that crosses it, which is already admitted).
+Unsolicited effects, presence and revocation are output
+producers under the same bounds: one may wait beyond them, and one that finds
+that room taken closes the connection.
 
 Whole-envelope forwarding in the router drains one record at a time. A blocked
 private socket retains one body cursor and pauses public reads and held-request
@@ -693,13 +722,16 @@ The router enforces the enabled cap on complete public envelopes; opaque
 streamed bodies are checked at the toolshed and SDK. The SDK refuses to send a
 frame exceeding the advertised cap and closes on receiving one. Endpoint
 exposure is also bounded by the byte caps (on input, `limits.requestBytes` on
-the wire and `limits.requestExpandedBytes` expanded; on output, 8 MiB raw,
-16 MiB expanded, 8 MiB for one message sent alone and 4 MiB of output queued
-behind other output per data socket), including when value counting is
-disabled. A sync past those
-byte caps or the value cap is sent in parts to a client that takes one in
-parts, so these bounds apply to each part; a single document past them still
-cannot be delivered, nor can a sync whose compressed whole exceeds 8 MiB.
+the wire and `limits.requestExpandedBytes` expanded; on output, one message of
+8 MiB on the wire and 16 MiB expanded, or 64 MiB and 256 MiB to a client that
+negotiated `routedLargeMessagesV1`, and per data socket 4 MiB of output queued
+behind other output with one message's worth waiting beyond it), including
+when value counting is disabled. A sync
+past those byte caps or the value cap is sent in parts to a client that takes
+one in parts, so these bounds apply to each part. A single document past them
+cannot be delivered, nor can a sync whose compressed whole exceeds the bound
+on the wire; to a client with `routedLargeMessagesV1` these are the bounds the
+direct path delivers within.
 Context, principal, router and toolshed quotas cover sessions, watches and
 holdings; resource bounds and exact values are in the infra router README.
 
@@ -882,19 +914,27 @@ failed send, before socket accounting can change during close:
 - `frameBytes`: the attempted message's encoded payload size, in UTF-8 bytes
   for text or byte-array length for binary.
 - `bufferedBytes`: the larger of retained logical output bytes, parts of
-  split syncs excluded, and npm `ws`'s `bufferedAmount`; for a part of a split
-  sync, the bytes of parts retained. Control sockets use `bufferedAmount`
+  split syncs and bodies waiting beyond the bound excluded (those are
+  reported as `overflowBytes`), and npm `ws`'s `bufferedAmount`; for a part
+  of a split sync, the bytes of parts retained. Control sockets use `bufferedAmount`
   alone. Socket writable bytes can include framing.
-- `limitBytes`: the bound that refused the send: 8 MiB for a message too large
-  to send alone, the bound on parts for a part of a split sync, else
-  `limits.outputBytesPerSocket` (default 4 MiB) on their sum; equality is
-  admitted.
+- `limitBytes`: the bound that refused the send, always the bound on one
+  message on the wire (8 MiB, or 64 MiB for a client that negotiated
+  `routedLargeMessagesV1`) on a data socket: for a message too large to send
+  alone, and for one without room under its bound that finds the room beyond
+  it taken, where it bounds `overflowBytes` plus `frameBytes`. On a control
+  socket it is `limits.outputBytesPerSocket` (default 4 MiB) on
+  `bufferedBytes` plus `frameBytes`. Equality is admitted.
 - `endpoint`: `data` or `control`. A control-link failure carries its snapshot
   into each context it closes, unless that context already has a socket failure.
-- `classification`: `single-message` when `frameBytes` exceeds 8 MiB,
-  `sync-parts` for a part of a split sync that would take the parts the socket
-  retains past their bound, otherwise `queued-output` (the message would fit
-  alone but not behind the output the socket holds).
+- `classification`: `single-message` when `frameBytes` exceeds the bound on
+  one message, `sync-parts` for a part of a split sync that would take the
+  parts the socket retains past their bound, otherwise `queued-output` (the
+  message would fit alone but not behind the output the socket holds); either
+  of the last two only when the room beyond the bound is taken too.
+- `overflowBytes`: for a `queued-output` or `sync-parts` refusal on a data
+  socket, what the socket held in the room beyond the bound: the bodies
+  waiting there and any unflushed socket bytes past the bound.
 - `messageType`: the structured Memory message kind when available at the
   sender; omitted for binary control records and data greetings.
 - `diagnostics`: for structured data output, separate socket and retained-body

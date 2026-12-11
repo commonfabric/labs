@@ -45,6 +45,8 @@ import {
   decodeRoutedFrame,
   encodeRoutedFrame,
   ROUTED_EXPANDED_LIMIT,
+  ROUTED_LARGE_FRAME_BOUNDS,
+  ROUTED_PART_BYTES,
   ROUTED_QUEUE_LIMIT,
   ROUTED_RAW_LIMIT,
   routedFlags,
@@ -96,6 +98,19 @@ const NO_QUOTAS = Object.fromEntries(
     key !== "requestBytes" && key !== "requestExpandedBytes"
   ).map((key) => [key, null]),
 );
+
+/**
+ * The capabilities of a client that predates `routedLargeMessagesV1`, which
+ * is sent no message past 8 MiB on the wire or 16 MiB expanded.
+ */
+const PREDATES_LARGE_MESSAGES = { routedLargeMessagesV1: undefined };
+
+/**
+ * Unflushed socket bytes that fill a data socket's default queued-output
+ * bound and the room beyond it for the largest message any client takes, so
+ * that the socket admits no further output.
+ */
+const OUTPUT_FULL = ROUTED_QUEUE_LIMIT + ROUTER_BODY_LIMIT;
 
 /** Router peer that exposes logical Memory messages to the test cases. */
 class FramedSocket extends EventTarget {
@@ -2798,9 +2813,10 @@ test("a refusal that cannot be answered closes only its socket", async () => {
   const f = await fixture("refusal-output-bound");
   try {
     await f.open();
-    // The output queue is full, so the answer to a refused close cannot be
-    // queued: the socket closes, and nothing escapes as an unhandled error.
-    f.socket.bufferedAmount = 4 * 1024 * 1024;
+    // The output queue and the room beyond it are full, so the answer to a
+    // refused close cannot be queued: the socket closes, and nothing escapes
+    // as an unhandled error.
+    f.socket.bufferedAmount = OUTPUT_FULL;
     f.socket.receive(
       encodeRoutedFrame(
         `fvj1:${
@@ -3639,7 +3655,7 @@ test("a slow private reader exhausts only its bounded output context", async () 
   const f = await fixture("slow-output");
   try {
     const session = await f.open();
-    f.socket.bufferedAmount = 4 * 1024 * 1024;
+    f.socket.bufferedAmount = OUTPUT_FULL;
     f.socket.receive(
       `fvj1:${
         JSON.stringify({
@@ -5146,7 +5162,7 @@ describe("routed output high and low marks", () => {
     }
   });
 
-  it("pauses a stalled reader at half the bound and refuses only a message that would take retained output past the bound", async () => {
+  it("pauses a stalled reader at half the bound and holds a message past the bound beyond it, paused and open, until the output before it is written", async () => {
     const f = await routedRequestFixture(
       "flow-slow-reader",
       (requestId, send) => {
@@ -5186,25 +5202,27 @@ describe("routed output high and low marks", () => {
       expect(f.socket.readyState).toBe(WebSocket.OPEN);
       // The reader takes two bodies; retained output falls below the low mark
       // and the held request is dispatched. Its 220 KiB response would take
-      // retained output past the 256 KiB bound, and that is what is refused.
+      // retained output past the 256 KiB bound, so it waits beyond it, behind
+      // the body still retained, and reads stay paused.
       completeBody();
       completeBody();
-      await f.socket.closed.promise;
+      await state.settled;
       expect(f.handled).toEqual(["r0", "r1", "r2", "r3"]);
-      const closed = lines.map((line) => JSON.parse(line)).filter((entry) =>
-        entry.verdict === "context-closed"
-      );
-      expect(closed).toHaveLength(1);
-      expect(closed[0].reason).toBe("output-limit");
-      expect(closed[0].outputLimit).toMatchObject({
-        frameBytes: 220 * 1024,
-        bufferedBytes: 48 * 1024,
-        limitBytes: BOUND,
-        endpoint: "data",
-        classification: "queued-output",
-      });
-      // The control link, and with it every other connection, goes on.
-      expect(f.link.readyState).toBe(WebSocket.OPEN);
+      expect(state.outputBytes).toBe(48 * 1024 + 220 * 1024);
+      expect(state.outputPaused).toBe(true);
+      expect(f.socket.isPaused).toBe(true);
+      // Once the reader takes it all, both are released, and nothing closed.
+      while (callbacks.length > 0) callbacks.shift()!();
+      await setImmediate();
+      expect(state.outputBytes).toBe(0);
+      expect(state.outputPaused).toBe(false);
+      expect(f.socket.isPaused).toBe(false);
+      expect(f.socket.readyState).toBe(WebSocket.OPEN);
+      expect(
+        lines.map((line) => JSON.parse(line)).filter((entry) =>
+          entry.verdict === "context-closed"
+        ),
+      ).toEqual([]);
     } finally {
       await f.close();
     }
@@ -5883,7 +5901,9 @@ describe("routed output high and low marks", () => {
 describe("routed close diagnostics", () => {
   for (const classification of ["single-message", "queued-output"] as const) {
     it(`records the pre-close output operands for \`${classification}\``, async () => {
-      const f = await fixture(`output-${classification}`);
+      const f = await fixture(`output-${classification}`, {
+        clientFlags: PREDATES_LARGE_MESSAGES,
+      });
       const lines: string[] = [];
       using _info = stub(console, "info", (line: unknown) => {
         lines.push(String(line));
@@ -5899,10 +5919,10 @@ describe("routed close diagnostics", () => {
         await socket.take();
         assert(send);
         // A message is refused alone only past the 8 MiB ceiling; behind
-        // retained output the 4 MiB queue bound applies.
-        const limitBytes = classification === "single-message"
-          ? ROUTED_RAW_LIMIT
-          : ROUTED_QUEUE_LIMIT;
+        // retained output, only once the 4 MiB queue bound and the room
+        // beyond it for one 8 MiB message are both taken. Either way the
+        // bound that refuses it is the one on one message.
+        const limitBytes = ROUTED_RAW_LIMIT;
         const secret = "private-output-payload";
         const message: ServerMessage = {
           type: "response",
@@ -5918,9 +5938,9 @@ describe("routed close diagnostics", () => {
         );
         const bufferedBytes = classification === "single-message"
           ? 0
-          : limitBytes - frameBytes + 1;
+          : ROUTED_QUEUE_LIMIT + ROUTED_RAW_LIMIT - frameBytes + 1;
         if (classification === "queued-output") {
-          // Equality is admitted; one more outstanding byte exhausts the budget.
+          // Equality is admitted; one more outstanding byte exhausts the room.
           socket.bufferedAmount = bufferedBytes - 1;
           send(message);
           expect(await socket.take()).toBe(encoded);
@@ -5956,6 +5976,9 @@ describe("routed close diagnostics", () => {
             endpoint: "data",
             classification,
             messageType: "response",
+            ...(classification === "queued-output"
+              ? { overflowBytes: bufferedBytes - ROUTED_QUEUE_LIMIT }
+              : {}),
           },
         });
         expect(closed[0].outputLimit.diagnostics).toMatchObject({
@@ -5981,9 +6004,9 @@ describe("routed close diagnostics", () => {
   /** Captures the data-socket sender and opens a data socket for output tests. */
   async function outputFixture(
     name: string,
-    limits?: Partial<RoutedHostLimits>,
+    options: Parameters<typeof fixture>[1] = {},
   ) {
-    const f = await fixture(name, { limits });
+    const f = await fixture(name, options);
     const lines: string[] = [];
     const info = stub(console, "info", (line: unknown) => {
       lines.push(String(line));
@@ -6021,7 +6044,9 @@ describe("routed close diagnostics", () => {
   }
 
   it("delivers a lone 5 MiB response as records and refuses one over 8 MiB as a single message", async () => {
-    const o = await outputFixture("output-lone-large");
+    const o = await outputFixture("output-lone-large", {
+      clientFlags: PREDATES_LARGE_MESSAGES,
+    });
     try {
       // Nothing is queued on the socket, so the response is admitted past
       // the 4 MiB queue bound, written as 32 KiB records, and reassembled
@@ -6055,6 +6080,239 @@ describe("routed close diagnostics", () => {
     }
   });
 
+  /** `length` characters drawn at random from `alphabet`. */
+  const randomText = (length: number, alphabet: string): string => {
+    const bytes = new Uint8Array(length);
+    for (let at = 0; at < length; at += 65_536) {
+      crypto.getRandomValues(bytes.subarray(at, at + 65_536));
+    }
+    const codes = new TextEncoder().encode(alphabet);
+    for (let at = 0; at < length; at++) {
+      bytes[at] = codes[bytes[at] % codes.length];
+    }
+    return new TextDecoder().decode(bytes);
+  };
+
+  const MiB = 1024 * 1024;
+
+  // At the toolshed's gzip level, random base64url compresses to about three
+  // quarters of itself, so 12 MiB of it goes past 8 MiB on the wire; random
+  // text with one letter in seven of eight places, to about a quarter, so
+  // 20 MiB of it goes past 16 MiB expanded alone.
+  for (
+    const [name, alphabet, bytes] of [
+      [
+        "past 8 MiB on the wire",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+        12 * MiB,
+      ],
+      ["past 16 MiB expanded", "aaaaaaab", 20 * MiB],
+    ] as const
+  ) {
+    it(`delivers a document ${name} whole to a client with \`routedLargeMessagesV1\`, and closes one without it as a single message`, async () => {
+      const text = randomText(bytes, alphabet);
+      for (const capable of [true, false]) {
+        const f = await fixture(
+          `large-document-${capable}`,
+          capable ? {} : { clientFlags: PREDATES_LARGE_MESSAGES },
+        );
+        const lines: string[] = [];
+        using _info = stub(console, "info", (line: unknown) => {
+          lines.push(String(line));
+        });
+        try {
+          await f.server.writeDocument(f.space.did(), "of:large", { text });
+          const session = await f.open();
+          f.socket.receive(
+            encodeRoutedFrame(
+              `fvj1:${
+                JSON.stringify({
+                  type: "session.watch.set",
+                  requestId: "watch",
+                  space: f.space.did(),
+                  sessionId: session.sessionId,
+                  watches: [{
+                    id: "large",
+                    kind: "graph",
+                    query: {
+                      roots: [{
+                        id: "of:large",
+                        selector: { path: [], schema: false },
+                      }],
+                    },
+                  }],
+                })
+              }`,
+              FRAME_SLOTS,
+            ),
+          );
+          if (capable) {
+            const frame = await f.socket.take();
+            assert(frame instanceof Uint8Array);
+            const decoded = decodeRoutedFrame(
+              frame,
+              true,
+              FRAME_SLOTS,
+              null,
+              ROUTED_LARGE_FRAME_BOUNDS,
+            );
+            if (name === "past 8 MiB on the wire") {
+              expect(frame.length).toBeGreaterThan(ROUTED_RAW_LIMIT);
+            } else {
+              expect(frame.length).toBeLessThanOrEqual(ROUTED_RAW_LIMIT);
+              expect(decoded.payload.length).toBeGreaterThan(
+                ROUTED_EXPANDED_LIMIT,
+              );
+            }
+            const sync = decoded.body.ok as {
+              sync: { more?: true; upserts: { doc: { value: unknown } }[] };
+            };
+            expect(decoded.body.requestId).toBe("watch");
+            expect(sync.sync.more).toBeUndefined();
+            expect(sync.sync.upserts.map((upsert) => upsert.doc.value))
+              .toEqual([{ text }]);
+            // A client without the capability would refuse the frame.
+            expect(() => decodeRoutedFrame(frame, true, FRAME_SLOTS, null))
+              .toThrow("Routed memory request denied");
+            expect(f.socket.readyState).toBe(WebSocket.OPEN);
+          } else {
+            await f.socket.closed.promise;
+            expect(f.socket.output).toEqual([]);
+            f.host.close();
+            const closed = lines.map((line) => JSON.parse(line)).filter((
+              entry,
+            ) => entry.verdict === "context-closed");
+            expect(closed).toHaveLength(1);
+            expect(closed[0].outputLimit).toMatchObject({
+              bufferedBytes: 0,
+              limitBytes: ROUTED_RAW_LIMIT,
+              classification: "single-message",
+            });
+            expect(closed[0].outputLimit.frameBytes).toBeGreaterThan(
+              ROUTED_RAW_LIMIT,
+            );
+          }
+        } finally {
+          await f.close();
+        }
+      }
+    });
+  }
+
+  it("admits one message of `ROUTER_BODY_LIMIT` to a client with `routedLargeMessagesV1` and refuses one byte more as a single message", async () => {
+    const o = await outputFixture("output-body-limit", {
+      negotiatedFlags: { messageCompressionV1: false },
+    });
+    // Records are acknowledged only when the test says, so that the
+    // admitted message is never assembled whole.
+    const callbacks: (() => void)[] = [];
+    using _send = stubOutput(o.socket, (_bytes, done) => {
+      assert(done);
+      callbacks.push(done);
+    });
+    try {
+      const overhead = encodeMemoryBoundary(o.response(0)).length;
+      o.send(o.response(ROUTER_BODY_LIMIT - overhead));
+      expect(o.socket.readyState).toBe(WebSocket.OPEN);
+      while (callbacks.length > 0) callbacks.shift()!();
+      const over = o.response(ROUTER_BODY_LIMIT - overhead + 1);
+      expect(() => o.send(over)).toThrow("Routed memory output limit");
+      await o.socket.closed.promise;
+      o.f.host.close();
+      expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
+        frameBytes: ROUTER_BODY_LIMIT + 1,
+        bufferedBytes: 0,
+        limitBytes: ROUTER_BODY_LIMIT,
+        classification: "single-message",
+      });
+    } finally {
+      await o.close();
+    }
+  });
+
+  it("holds a client that offered `routedLargeMessagesV1` to 8 MiB when the router did not negotiate it", async () => {
+    // The router negotiates a capability only when every toolshed behind it
+    // advertises it, and the client then keeps the smaller bounds.
+    const o = await outputFixture("output-unnegotiated-large", {
+      negotiatedFlags: {
+        messageCompressionV1: false,
+        routedLargeMessagesV1: false,
+      },
+    });
+    try {
+      // The client's own capabilities offer it.
+      expect(
+        JSON.parse(new TextDecoder().decode(o.f.flags)).routedLargeMessagesV1,
+      ).toBe(true);
+      const overhead = encodeMemoryBoundary(o.response(0)).length;
+      const over = o.response(ROUTED_RAW_LIMIT - overhead + 1);
+      expect(() => o.send(over)).toThrow("Routed memory output limit");
+      await o.socket.closed.promise;
+      o.f.host.close();
+      expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
+        frameBytes: ROUTED_RAW_LIMIT + 1,
+        limitBytes: ROUTED_RAW_LIMIT,
+        classification: "single-message",
+      });
+    } finally {
+      await o.close();
+    }
+  });
+
+  it("sends a sync past the frame cap to a client with `routedLargeMessagesV1` in parts", async () => {
+    // Ten documents of a hundred values each pass a cap of 600 values
+    // together, though each fits it alone.
+    const f = await fixture("large-capable-parts", {
+      limits: { frameSlots: 600 },
+    });
+    try {
+      for (let i = 0; i < 10; i++) {
+        await f.server.writeDocument(f.space.did(), `of:part-${i}`, {
+          values: Array.from({ length: 100 }, (_, value) => value),
+        });
+      }
+      const session = await f.open();
+      f.socket.receive(
+        encodeRoutedFrame(
+          `fvj1:${
+            JSON.stringify({
+              type: "session.watch.set",
+              requestId: "watch",
+              space: f.space.did(),
+              sessionId: session.sessionId,
+              watches: [{
+                id: "parts",
+                kind: "graph",
+                query: {
+                  roots: Array.from({ length: 10 }, (_, i) => ({
+                    id: `of:part-${i}`,
+                    selector: { path: [], schema: false },
+                  })),
+                },
+              }],
+            })
+          }`,
+          FRAME_SLOTS,
+        ),
+      );
+      const parts: { more?: true; upserts: unknown[] }[] = [];
+      while (parts.at(-1)?.more === true || parts.length === 0) {
+        const frame = await f.socket.take();
+        const decoded = decodeRoutedFrame(frame, true, 600);
+        expect(new TextEncoder().encode(decoded.payload).length)
+          .toBeLessThanOrEqual(ROUTED_PART_BYTES);
+        const sync = serverMessageSync(decoded.body);
+        assert(sync !== undefined);
+        parts.push(sync as { more?: true; upserts: unknown[] });
+      }
+      expect(parts.length).toBeGreaterThan(1);
+      expect(parts.flatMap((part) => part.upserts)).toHaveLength(10);
+      expect(f.socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      await f.close();
+    }
+  });
+
   /** One part of a split sync for `sessionId`, of about `bytes` encoded. */
   const syncPart = (
     space: string,
@@ -6080,40 +6338,62 @@ describe("routed close diagnostics", () => {
     },
   } as ServerMessage);
 
-  it("splits a sync only past what one message may take: 16 MiB compressed, 8 MiB as text", async () => {
-    for (
-      const [name, whole, options] of [
-        ["compressed", ROUTED_EXPANDED_LIMIT, {}],
-        ["text", ROUTED_RAW_LIMIT, {
-          negotiatedFlags: { messageCompressionV1: false },
-        }],
-      ] as const
-    ) {
-      const f = await fixture(`split-whole-${name}`, options);
-      const connect = f.server.connectRouted.bind(f.server);
-      let limits: { whole?: number } | undefined;
-      const connected = stub(
-        f.server,
-        "connectRouted",
-        (sender, owns, parts) => {
-          limits = parts;
-          return connect(sender, owns, parts);
-        },
-      );
-      try {
-        const socket = await f.dataSocket(await f.issueTicket());
-        await socket.take();
-        expect(limits?.whole).toBe(whole);
-      } finally {
-        connected.restore();
-        await f.close();
+  for (
+    const [description, clientFlags, compressed, text] of [
+      [
+        "splits a sync only past what one message may take: 16 MiB compressed, 8 MiB as text",
+        PREDATES_LARGE_MESSAGES,
+        ROUTED_EXPANDED_LIMIT,
+        ROUTED_RAW_LIMIT,
+      ],
+      [
+        "splits a sync for a client with `routedLargeMessagesV1` only past 256 MiB compressed, 64 MiB as text",
+        {},
+        MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+        ROUTER_BODY_LIMIT,
+      ],
+    ] as const
+  ) {
+    it(description, async () => {
+      for (
+        const [name, whole, negotiatedFlags] of [
+          ["compressed", compressed, {}],
+          ["text", text, { messageCompressionV1: false }],
+        ] as const
+      ) {
+        const f = await fixture(`split-whole-${name}`, {
+          clientFlags,
+          negotiatedFlags,
+        });
+        const connect = f.server.connectRouted.bind(f.server);
+        let limits: { bytes: number; whole?: number } | undefined;
+        const connected = stub(
+          f.server,
+          "connectRouted",
+          (sender, owns, parts) => {
+            limits = parts;
+            return connect(sender, owns, parts);
+          },
+        );
+        try {
+          const socket = await f.dataSocket(await f.issueTicket());
+          await socket.take();
+          expect(limits?.whole).toBe(whole);
+          // The parts of a split sync stay small whatever the whole.
+          expect(limits?.bytes).toBe(ROUTED_PART_BYTES);
+        } finally {
+          connected.restore();
+          await f.close();
+        }
       }
-    }
-  });
+    });
+  }
 
   it("bounds the parts of split syncs together, apart from other output", async () => {
     const o = await outputFixture("output-split-sync", {
-      outputBytesPerSocket: 256 * 1024,
+      limits: { outputBytesPerSocket: 256 * 1024 },
+      clientFlags: PREDATES_LARGE_MESSAGES,
+      negotiatedFlags: { messageCompressionV1: false },
     });
     const callbacks: (() => void)[] = [];
     using _send = stubOutput(o.socket, (_bytes, done) => {
@@ -6130,15 +6410,18 @@ describe("routed close diagnostics", () => {
       o.send(syncPart(space, "s2", 100_000, false));
       expect(o.socket.readyState).toBe(WebSocket.OPEN);
       // Output that is no part is bounded on its own: alone it is admitted,
-      // and a message that would take it past the bound is refused.
+      // a message that would take it past the bound waits beyond it, and one
+      // that finds the room there for one 8 MiB message taken is refused.
       o.send(o.response(200 * 1024));
-      expect(() => o.send(o.response(100 * 1024))).toThrow(
+      o.send(o.response(100 * 1024));
+      expect(o.socket.readyState).toBe(WebSocket.OPEN);
+      expect(() => o.send(o.response(8 * 1024 * 1024 - 100 * 1024))).toThrow(
         "Routed memory output limit",
       );
       await o.socket.closed.promise;
       o.f.host.close();
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
-        limitBytes: 256 * 1024,
+        limitBytes: ROUTED_RAW_LIMIT,
         classification: "queued-output",
       });
     } finally {
@@ -6146,9 +6429,11 @@ describe("routed close diagnostics", () => {
     }
   });
 
-  it("refuses a part that would take the parts retained past eight times the bound", async () => {
+  it("refuses a part past eight times the bound once the room beyond it is taken", async () => {
     const o = await outputFixture("output-split-sync-bound", {
-      outputBytesPerSocket: 256 * 1024,
+      limits: { outputBytesPerSocket: 256 * 1024 },
+      clientFlags: PREDATES_LARGE_MESSAGES,
+      negotiatedFlags: { messageCompressionV1: false },
     });
     const callbacks: (() => void)[] = [];
     using _send = stubOutput(o.socket, (_bytes, done) => {
@@ -6158,17 +6443,19 @@ describe("routed close diagnostics", () => {
     try {
       const space = o.f.space.did();
       // Six parts of 300 KiB, 1.8 MiB, fit the 2 MiB the parts may take; a
-      // seventh does not.
-      for (let i = 0; i < 6; i++) {
+      // seventh waits beyond the bound, in the room for one 8 MiB message,
+      // and a part that would pass that room is refused.
+      for (let i = 0; i < 7; i++) {
         o.send(syncPart(space, "s1", 300 * 1024, true));
       }
-      expect(() => o.send(syncPart(space, "s1", 300 * 1024, false))).toThrow(
-        "Routed memory output limit",
-      );
+      expect(o.socket.readyState).toBe(WebSocket.OPEN);
+      expect(() =>
+        o.send(syncPart(space, "s1", 8 * 1024 * 1024 - 300 * 1024, false))
+      ).toThrow("Routed memory output limit");
       await o.socket.closed.promise;
       o.f.host.close();
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
-        limitBytes: 2 * 1024 * 1024,
+        limitBytes: ROUTED_RAW_LIMIT,
         classification: "sync-parts",
       });
     } finally {
@@ -6190,21 +6477,114 @@ describe("routed close diagnostics", () => {
     }
   });
 
-  it("refuses a 5 MiB response queued behind retained output over the bound as queued output", async () => {
-    const o = await outputFixture("output-queued-large");
+  /** An unsolicited push of about `bytes` encoded, for `room`. */
+  const push = (space: string, room: string, bytes = 1024): ServerMessage => ({
+    type: "presence/remove",
+    space,
+    sessionId: "push-session",
+    room: room + "x".repeat(bytes),
+    participantId: "participant",
+  });
+
+  for (
+    const [client, bytes, clientFlags] of [
+      ["a client with `routedLargeMessagesV1`", 20 * 1024 * 1024, {}],
+      ["a client without it", 5 * 1024 * 1024, PREDATES_LARGE_MESSAGES],
+    ] as const
+  ) {
+    it(`delivers a response past the queued-output bound to ${client} behind the output queued before it, in order, pausing reads while it waits`, async () => {
+      const o = await outputFixture("output-wait-beyond", {
+        clientFlags,
+        negotiatedFlags: { messageCompressionV1: false },
+      });
+      // Records wait for the test to pass them on, so output stays queued.
+      const held: (() => void)[] = [];
+      const deliver = FramedSocket.prototype.send.bind(o.socket);
+      const stalled = stubOutput(o.socket, (record, done) => {
+        held.push(() => deliver(record, done));
+      });
+      try {
+        const state = o.f.host.accessForTestingOnly.dataSocket(
+          o.socket as unknown as WebSocket,
+        )!;
+        const space = o.f.space.did();
+        const before = push(space, "before");
+        const large = o.response(bytes);
+        const after = push(space, "after");
+        o.send(before);
+        expect(state.outputPaused).toBe(false);
+        // Past the room left under the bound, the response waits behind the
+        // push, and reads and dispatch pause until it has been written.
+        o.send(large);
+        expect(state.outputPaused).toBe(true);
+        expect(o.socket.isPaused).toBe(true);
+        o.send(after);
+        stalled.restore();
+        while (held.length > 0) held.shift()!();
+        expect(await o.socket.take()).toBe(encodeMemoryBoundary(before));
+        expect(await o.socket.take()).toBe(encodeMemoryBoundary(large));
+        expect(await o.socket.take()).toBe(encodeMemoryBoundary(after));
+        await state.settled;
+        expect(state.outputPaused).toBe(false);
+        expect(o.socket.isPaused).toBe(false);
+        expect(o.socket.readyState).toBe(WebSocket.OPEN);
+      } finally {
+        if (!stalled.restored) stalled.restore();
+        await o.close();
+      }
+    });
+  }
+
+  it("pauses reads while output waits beyond the bound, though retained output is under the high mark", async () => {
+    const o = await outputFixture("output-wait-paused");
+    const callbacks: (() => void)[] = [];
+    using _send = stubOutput(o.socket, (_bytes, done) => {
+      assert(done);
+      callbacks.push(done);
+    });
     try {
-      o.socket.bufferedAmount = 1;
-      const message = o.response(5 * 1024 * 1024);
-      expect(() => o.send(message)).toThrow("Routed memory output limit");
+      const state = o.f.host.accessForTestingOnly.dataSocket(
+        o.socket as unknown as WebSocket,
+      )!;
+      // Unflushed socket bytes leave no room under the bound, so a small push
+      // waits beyond it.
+      o.socket.bufferedAmount = ROUTED_QUEUE_LIMIT;
+      o.send(push(o.f.space.did(), "waiting"));
+      expect(state.outputBytes).toBeLessThan(ROUTED_QUEUE_LIMIT / 4);
+      expect(state.outputPaused).toBe(true);
+      expect(o.socket.isPaused).toBe(true);
+      o.socket.bufferedAmount = 0;
+      while (callbacks.length > 0) callbacks.shift()!();
+      expect(state.outputPaused).toBe(false);
+      expect(o.socket.isPaused).toBe(false);
+      expect(o.socket.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      await o.close();
+    }
+  });
+
+  it("refuses output that finds the room beyond the queued-output bound taken, as queued output", async () => {
+    const o = await outputFixture("output-room-taken", {
+      clientFlags: PREDATES_LARGE_MESSAGES,
+      negotiatedFlags: { messageCompressionV1: false },
+    });
+    using _send = stubOutput(o.socket, () => {});
+    try {
+      const space = o.f.space.did();
+      o.send(push(space, "queued"));
+      // One 5 MiB response waits beyond the bound, in the room for one 8 MiB
+      // message; a second finds that room taken.
+      const first = o.response(5 * 1024 * 1024);
+      o.send(first);
+      const second = o.response(5 * 1024 * 1024);
+      expect(() => o.send(second)).toThrow("Routed memory output limit");
       await o.socket.closed.promise;
       o.f.host.close();
-      const closed = o.closedVerdicts();
-      expect(closed).toHaveLength(1);
-      expect(closed[0].outputLimit).toMatchObject({
-        frameBytes: new TextEncoder().encode(encodeMemoryBoundary(message))
-          .length,
-        bufferedBytes: 1,
-        limitBytes: ROUTED_QUEUE_LIMIT,
+      const frameBytes = encodeMemoryBoundary(second).length;
+      expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
+        frameBytes,
+        limitBytes: ROUTED_RAW_LIMIT,
+        overflowBytes: encodeMemoryBoundary(first).length,
         classification: "queued-output",
       });
     } finally {
@@ -6214,7 +6594,8 @@ describe("routed close diagnostics", () => {
 
   it("admits queued output of any size under a null bound and still refuses one message over 8 MiB", async () => {
     const o = await outputFixture("output-null-bound", {
-      outputBytesPerSocket: null,
+      limits: { outputBytesPerSocket: null },
+      clientFlags: PREDATES_LARGE_MESSAGES,
     });
     try {
       o.socket.bufferedAmount = ROUTED_QUEUE_LIMIT;
@@ -6238,7 +6619,9 @@ describe("routed close diagnostics", () => {
 
   for (const opportunity of ["pending", "executed", "recovered"] as const) {
     it(`records bounded logical queue history with event-loop marker \`${opportunity}\``, async () => {
-      const f = await fixture(`output-marker-${opportunity}`);
+      const f = await fixture(`output-marker-${opportunity}`, {
+        clientFlags: PREDATES_LARGE_MESSAGES,
+      });
       const lines: string[] = [];
       using _info = stub(console, "info", (line: unknown) => {
         lines.push(String(line));
@@ -6273,6 +6656,16 @@ describe("routed close diagnostics", () => {
               .length;
           send(message);
         }
+        // A response past the bound behind them waits beyond it, taking
+        // nearly all the room there for one 8 MiB message.
+        const beyond: ServerMessage = {
+          type: "response",
+          requestId: "beyond",
+          ok: secret + "x".repeat(ROUTED_RAW_LIMIT - 100 * 1024),
+        };
+        admittedBytes += new TextEncoder().encode(encodeMemoryBoundary(beyond))
+          .length;
+        send(beyond);
         // Records are in flight up to the send window and no further.
         const inFlight = writes.reduce(
           (total, record) => total + record.length,
@@ -6285,7 +6678,7 @@ describe("routed close diagnostics", () => {
         if (opportunity === "recovered") {
           while (callbacks.length) callbacks.shift()!();
           await setImmediate();
-          socket.bufferedAmount = 4 * 1024 * 1024;
+          socket.bufferedAmount = OUTPUT_FULL;
         } else if (opportunity === "executed") {
           await setImmediate();
         }
@@ -6311,11 +6704,11 @@ describe("routed close diagnostics", () => {
         });
         expect(diagnostics.history).toHaveLength(16);
         expect(diagnostics.sender).toMatchObject({
-          admittedBodies: 24,
+          admittedBodies: 25,
           admittedBytes,
           retainedBytes: opportunity === "recovered" ? 0 : admittedBytes,
-          queuedBodies: opportunity === "recovered" ? 0 : 24,
-          completedBodies: opportunity === "recovered" ? 24 : 0,
+          queuedBodies: opportunity === "recovered" ? 0 : 25,
+          completedBodies: opportunity === "recovered" ? 25 : 0,
           completedBytes: opportunity === "recovered" ? admittedBytes : 0,
         });
         if (opportunity === "recovered") {
@@ -6378,7 +6771,7 @@ describe("routed close diagnostics", () => {
     });
     try {
       const session = await f.open();
-      f.socket.bufferedAmount = 4 * 1024 * 1024;
+      f.socket.bufferedAmount = OUTPUT_FULL;
       f.socket.receive(encodeMemoryBoundary({
         type: "session.watch.set",
         requestId: "originating-request",
@@ -6435,7 +6828,7 @@ describe("routed close diagnostics", () => {
             { description: secret + "x".repeat(index * 10) },
           ]),
         );
-        socket.bufferedAmount = 4 * 1024 * 1024;
+        socket.bufferedAmount = OUTPUT_FULL;
         expect(() =>
           send!({
             type: "response",
@@ -6532,7 +6925,7 @@ describe("routed close diagnostics", () => {
     });
     try {
       f.socket.dispatchEvent(new Event("error"));
-      f.socket.bufferedAmount = 4 * 1024 * 1024;
+      f.socket.bufferedAmount = OUTPUT_FULL;
       f.socket.receive(`fvj1:${
         JSON.stringify({
           type: "session.open",
@@ -6631,7 +7024,7 @@ describe("routed close diagnostics", () => {
           case "output-limit":
           case "socket-send-failure":
             if (reason === "output-limit") {
-              f.socket.bufferedAmount = 4 * 1024 * 1024;
+              f.socket.bufferedAmount = OUTPUT_FULL;
             } else {
               disposables.use(stub(f.socket, "send", () => {
                 throw new Error(secret);

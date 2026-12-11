@@ -20,9 +20,12 @@ const MiB = 1024 * 1024;
 const DEFAULT_BOUNDS = { raw: 4 * MiB, expanded: 4 * MiB };
 
 /**
- * Constructs a streaming-capable peer whose hello advertises one transport,
- * and the request bounds in `advertised`. It answers every request after the
- * hello with an empty `ok`, and keeps the requests in `requests`.
+ * Constructs a peer, streaming-capable unless `streaming` is false, whose
+ * hello advertises one transport, and the request bounds in `advertised`;
+ * `largeMessages: false` models toolsheds that predate
+ * `routedLargeMessagesV1`. It answers every request after the hello with an
+ * empty `ok`, and keeps the requests in `requests` and the flags each hello
+ * offered in `offers`.
  */
 async function peer(
   routerTransport: unknown,
@@ -30,10 +33,16 @@ async function peer(
   {
     compression = false,
     offered = false,
+    largeMessages = true,
+    streaming = true,
     flags = {},
   }: {
     compression?: boolean;
     offered?: boolean;
+    /** Whether the toolsheds behind the router take large messages. */
+    largeMessages?: boolean;
+    /** Whether the transport streams. */
+    streaming?: boolean;
     /** Capabilities the server advertises beyond this build's own. */
     flags?: Record<string, boolean>;
   } = {},
@@ -44,9 +53,12 @@ async function peer(
     NonNullable<Transport["setRoutedMessagesEnabled"]>
   >[] = [];
   const requests: string[] = [];
+  const offers: Record<string, unknown>[] = [];
   let receiver = (_: string) => {};
+  const { routedLargeMessagesV1: _large, ...withoutLargeMessages } =
+    getMemoryProtocolFlags();
   const transport: Transport = {
-    supportsRouterStreaming: true,
+    supportsRouterStreaming: streaming,
     supportsMessageCompression: compression,
     setReceiver: (callback) => receiver = callback,
     setRoutedMessagesEnabled: (...args) => selections.push(args),
@@ -64,12 +76,15 @@ async function peer(
         }));
         return Promise.resolve();
       }
+      if (isFabricPlainObject(message.flags)) offers.push(message.flags);
       receiver(`fvj1:${
         JSON.stringify({
           type: "hello.ok",
           protocol: "memory",
           flags: {
-            ...getMemoryProtocolFlags(),
+            ...(largeMessages
+              ? getMemoryProtocolFlags()
+              : withoutLargeMessages),
             routedAuthV1: true,
             connectionAuth: true,
             routedCompressionV1: offered,
@@ -91,7 +106,7 @@ async function peer(
       return Promise.resolve();
     },
   };
-  return { transport, selections, requests };
+  return { transport, selections, requests, offers };
 }
 
 /** A request whose encoding takes `bytes` UTF-8 bytes. */
@@ -110,7 +125,7 @@ describe("client-router-transport", () => {
     try {
       expect(p.selections).toEqual([
         [false],
-        [true, 1, 262_144, undefined, false, DEFAULT_BOUNDS],
+        [true, 1, 262_144, undefined, false, DEFAULT_BOUNDS, true],
       ]);
     } finally {
       await client.close();
@@ -132,7 +147,7 @@ describe("client-router-transport", () => {
       try {
         expect(p.selections).toEqual([
           [false],
-          [true, 1, 262_144, undefined, expected, DEFAULT_BOUNDS],
+          [true, 1, 262_144, undefined, expected, DEFAULT_BOUNDS, true],
         ]);
       } finally {
         await client.close();
@@ -152,15 +167,42 @@ describe("client-router-transport", () => {
         const client = await connect({ transport: p.transport });
         try {
           expect(client.isConnected()).toBe(true);
+          // The toolshed cannot tell the framing, so large messages hold.
           expect(p.selections).toEqual([
             [false],
-            [true, undefined, 262_144, undefined, false],
+            [true, undefined, 262_144, undefined, false, undefined, true],
           ]);
         } finally {
           await client.close();
         }
       },
     );
+  }
+
+  // A client takes large routed messages when it offered them, which it does
+  // only over a transport that streams, and every toolshed behind the router
+  // advertises them; otherwise it keeps today's bounds and connects all the
+  // same.
+  for (
+    const [name, options, offer, selected] of [
+      ["a router whose toolsheds advertise them", {}, true, true],
+      ["toolsheds that predate them", { largeMessages: false }, true, false],
+      ["a transport that does not stream", { streaming: false }, false, false],
+    ] as const
+  ) {
+    it(`takes large routed messages \`${selected}\` over ${name}`, async () => {
+      const p = await peer(1, 262_144, options);
+      const client = await connect({ transport: p.transport });
+      try {
+        expect(client.isConnected()).toBe(true);
+        expect(p.offers.map((flags) => flags.routedLargeMessagesV1)).toEqual([
+          offer,
+        ]);
+        expect(p.selections.at(-1)?.[6]).toBe(selected);
+      } finally {
+        await client.close();
+      }
+    });
   }
 
   // The wire bound is the router's, clamped to the largest body a header
@@ -223,6 +265,7 @@ describe("client-router-transport", () => {
         undefined,
         true,
         { raw: 6 * MiB, expanded: 16 * MiB },
+        true,
       ]);
       expect(client.requestBytesLimit).toBe(16 * MiB);
       expect(client.fitsOneRequest(requestOf(16 * MiB))).toBe(true);
@@ -245,6 +288,8 @@ describe("client-router-transport", () => {
         262_144,
         undefined,
         false,
+        undefined,
+        true,
       ]);
       expect(client.requestBytesLimit).toBe(4 * MiB);
       expect(client.fitsOneRequest(requestOf(4 * MiB))).toBe(true);

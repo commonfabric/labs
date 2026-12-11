@@ -10,11 +10,15 @@ import {
   encodeRoutedFrame,
   parseRoutedJson,
   ROUTED_EXPANDED_LIMIT,
+  ROUTED_FRAME_BOUNDS,
+  ROUTED_LARGE_FRAME_BOUNDS,
   ROUTED_RAW_LIMIT,
   routedDeclaredExpansion,
   routedFlags,
 } from "../v2/routed-parser.ts";
+import { MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES } from "../v2/message-compression.ts";
 import { DEFAULT_ROUTED_HOST_LIMITS } from "../v2/routed-host.ts";
+import { ROUTER_BODY_LIMIT } from "../v2/router-protocol.ts";
 import { countValues, routedFrameOf } from "./support/routed-slots.ts";
 import { getMemoryProtocolFlags } from "../v2.ts";
 const space = (await Identity.fromRaw(new Uint8Array(32).fill(91))).did();
@@ -503,6 +507,51 @@ describe("routed untrusted parsers", () => {
         expanded: largeBytes,
       }).payload,
     ).toBe(large);
+  });
+  it("takes a message to a client with `routedLargeMessagesV1` up to the router's body bound on the wire and 256 MiB declared expanded, and no further", () => {
+    /** An envelope of `length` bytes that declares it expands to `expanded`. */
+    const declaring = (length: number, expanded: number) => {
+      const frame = new Uint8Array(length);
+      frame.set(new TextEncoder().encode("mcmp\x02"));
+      new DataView(frame.buffer).setUint32(5, expanded);
+      // No hint, then a minimal gzip header; nothing past it is read.
+      frame.set([0x1f, 0x8b, 8, 0], 11);
+      return frame;
+    };
+    const MiB = 1024 * 1024;
+    const admits = (
+      bounds: typeof ROUTED_FRAME_BOUNDS,
+      length: number,
+      expanded: number,
+    ) => {
+      try {
+        return routedDeclaredExpansion(
+          declaring(length, expanded),
+          true,
+          bounds,
+        ) === expanded;
+      } catch {
+        return false;
+      }
+    };
+    for (
+      const [bounds, raw, expanded] of [
+        [
+          ROUTED_LARGE_FRAME_BOUNDS,
+          ROUTER_BODY_LIMIT,
+          MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+        ],
+        [ROUTED_FRAME_BOUNDS, ROUTED_RAW_LIMIT, ROUTED_EXPANDED_LIMIT],
+      ] as const
+    ) {
+      expect(admits(bounds, raw, MiB)).toBe(true);
+      expect(admits(bounds, raw + 1, MiB)).toBe(false);
+      // Eight MiB of gzip may declare up to 256 MiB within the 32-times
+      // bound, so the expanded bound refuses one byte more.
+      const length = Math.min(raw, 9 * MiB);
+      expect(admits(bounds, length, expanded)).toBe(true);
+      expect(admits(bounds, length, expanded + 1)).toBe(false);
+    }
   });
   it("mutation exercises binary and JSON parsers without parser panics", () => {
     const seed = envelope(
