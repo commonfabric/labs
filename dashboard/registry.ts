@@ -32,7 +32,7 @@ import {
 } from "./tiles/test-selection.ts";
 
 /**
- * Tiles in grid order, followed by full-width tiles in display order. The
+ * Tiles in grid order, followed by the tiles shown on pages of their own. The
  * grid is laid out for four tiles across. Down its first five rows, the
  * second column holds labs' tiles and the third cfs'. The fourth holds
  * weaver's, then the placeholder, then production's. The first holds what

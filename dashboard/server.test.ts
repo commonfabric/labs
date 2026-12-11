@@ -113,13 +113,11 @@ function deferred<T>() {
 function sourceTile(
   label: string,
   runSources: readonly RunSource[],
-  wide = false,
 ): Tile {
   return {
     label,
     intervalMs: 0,
     runSources,
-    wide,
     async collect(ctx): Promise<TileView> {
       const snapshots = await Promise.all(runSources.map((source) => ctx.runsFor(source)));
       const titles = snapshots.flat().map((run) => run.display_title);
@@ -137,7 +135,6 @@ async function chunk(r: ReadableStreamDefaultReader<Uint8Array>): Promise<string
 
 interface TestUpdate {
   gridHtml: string;
-  wideHtml: string;
   ageSeconds: number;
   shellVersion: string;
   faviconStatus: "good" | "warn" | "bad";
@@ -156,12 +153,10 @@ function updateReader(): (event: string) => TestUpdate {
     const sent: DashboardEvent = JSON.parse(event.match(/^data: (.*)$/m)?.[1] ?? "");
     if (!held) {
       assertEquals(typeof sent.gridHtml, "string", "a first update sends the grid whole");
-      assertEquals(typeof sent.wideHtml, "string", "a first update sends the wide tiles whole");
     }
     held = {
       ...sent,
       gridHtml: receivedText(held?.gridHtml ?? "", sent.gridHtml),
-      wideHtml: receivedText(held?.wideHtml ?? "", sent.wideHtml),
     };
     return held;
   };
@@ -215,13 +210,46 @@ boardTest("healthz: not ok until the board has collected something", async () =>
   assert(collected.at > 0, "collecting stamps the board's last change");
 });
 
-boardTest("registered tiles render before their first collection completes", () => {
+boardTest("registered tiles render before their first collection completes", async () => {
   const html = page(new Map());
   for (const tile of TILES) {
-    const placeholder = tileHtml(tile.label, html);
-    assert(placeholder.startsWith(tile.wide ? `unknown wide"` : `unknown"`), placeholder);
+    const placeholder = tileHtml(
+      tile.label,
+      tile.page ? await (await handle(req(tile.page.path))).text() : html,
+    );
+    assert(placeholder.startsWith(`unknown"`), placeholder);
     assert(!placeholder.includes(`class="big`), "a placeholder has no headline");
   }
+});
+
+boardTest("a tile with a page of its own is shown there, and the dashboard links to it", async () => {
+  const shown = TILES.filter((tile) => tile.page);
+  assertEquals(shown.map(({ label }) => label), ["recent commits"]);
+  await tick([fake("recent commits", () => ({ status: "bad", value: "on its page" }))]);
+
+  const dashboard = page();
+  assert(!dashboard.includes(`data-tile-label="recent commits"`), "the dashboard leaves it out");
+  assertStringIncludes(dashboard, `<a class="pill" href="/commits">≡ Recent commits</a>`);
+  // Its color is its page's, and leaves the dashboard's favicon alone.
+  assertStringIncludes(dashboard, `href="/favicon.png?status=good&`);
+
+  const res = await handle(req("/commits"));
+  assertEquals(res.status, 200);
+  assertEquals(res.headers.get(VERSION_HEADER), SERVING_VERSION);
+  const html = await res.text();
+  assertStringIncludes(html, "<title>Recent commits</title>");
+  assertStringIncludes(html, `<a class="back" href="/">← dashboard</a>`);
+  assertStringIncludes(html, `href="/favicon.png?status=bad&`);
+  assert(tileHtml("recent commits", html).startsWith(`bad"`));
+  assertStringIncludes(tileHtml("recent commits", html), "on its page");
+  // A legend under the tile says what each mark a row opens with means.
+  assertStringIncludes(
+    html,
+    `<p class="note"><span class="key"><span class="dot green"></span>passed</span>`,
+  );
+  assert(html.indexOf(`id="tile-page"`) < html.indexOf(`<p class="note">`));
+  // The page keeps its times in the reader's time zone as it updates.
+  assertStringIncludes(html, `addEventListener("live-page-update"`);
 });
 
 boardTest("favicon: serves distinct status PNGs and defaults unknown requests to green", async () => {
@@ -372,24 +400,25 @@ boardTest("simultaneous collector completions keep a red handoff's incident age"
   }
 });
 
-boardTest("a tile stays wide through failures and keeps its last good view", async () => {
+boardTest("a tile on a page of its own keeps its last good view there through failures", async () => {
+  const commits = async () => tileHtml("recent commits", await (await handle(req("/commits"))).text());
   await tick([fake("recent commits", () => {
     throw new Error("HTTP 404: Not Found");
   })]);
-  const firstFailure = tileHtml("recent commits");
-  assert(firstFailure.startsWith(`unknown wide"`));
+  const firstFailure = await commits();
+  assert(firstFailure.startsWith(`unknown"`));
   assertStringIncludes(firstFailure, `<p class="big unknown">—</p>`);
   assertStringIncludes(firstFailure, `<p class="sub" title="not found">not found</p>`);
 
   const good: TileView = { status: "good", value: "passing", sub: "10 runs" };
   await tick([fake("recent commits", () => good)]);
-  assert(tileHtml("recent commits").startsWith(`good wide"`));
+  assert((await commits()).startsWith(`good"`));
 
   await tick([fake("recent commits", () => {
     throw new Error("error sending request for url");
   })]);
-  const html = tileHtml("recent commits");
-  assert(html.startsWith(`unknown wide"`));
+  const html = await commits();
+  assert(html.startsWith(`unknown"`));
   assertStringIncludes(
     html,
     `<p class="big unknown">passing</p>`,
@@ -879,7 +908,7 @@ boardTest("a multi-source tile stays active until every source update completes"
     env: () => undefined,
   };
   const tile: Tile = {
-    label: "recent commits",
+    label: "github users",
     intervalMs: 0,
     runSources: [slowSource, fastSource],
     collect: () => {
@@ -894,7 +923,7 @@ boardTest("a multi-source tile stays active until every source update completes"
   let client: ReadableStreamDefaultController<Uint8Array> | undefined;
 
   try {
-    await tick([fake("recent commits", () => ({
+    await tick([fake("github users", () => ({
       status: "good",
       value: "last source value",
     }))]);
@@ -903,8 +932,8 @@ boardTest("a multi-source tile stays active until every source update completes"
 
     now += 60_000;
     await tick([tile], sourceCtx);
-    const stale = tileHtml("recent commits");
-    assert(stale.startsWith(`unknown wide"`));
+    const stale = tileHtml("github users");
+    assert(stale.startsWith(`unknown"`));
     assertStringIncludes(stale, "last source value");
     assertStringIncludes(stale, "refresh still pending");
 
@@ -919,8 +948,8 @@ boardTest("a multi-source tile stays active until every source update completes"
     fastRuns.resolve([]);
     await firstPublication;
     assertEquals(collections, 1, "the ready source collected the tile");
-    const partiallyComplete = tileHtml("recent commits");
-    assert(partiallyComplete.startsWith(`unknown wide"`));
+    const partiallyComplete = tileHtml("github users");
+    assert(partiallyComplete.startsWith(`unknown"`));
     assertStringIncludes(partiallyComplete, "fresh source value");
     assertStringIncludes(partiallyComplete, "refresh still pending");
 
@@ -938,8 +967,8 @@ boardTest("a multi-source tile stays active until every source update completes"
     }
   }
   assertEquals(collections, 2, "the pending source completes its original collection");
-  const complete = tileHtml("recent commits");
-  assert(complete.startsWith(`good wide"`));
+  const complete = tileHtml("github users");
+  assert(complete.startsWith(`good"`));
   assertStringIncludes(complete, "fresh source value");
 });
 
@@ -992,7 +1021,7 @@ boardTest("each run source publishes its dependent tiles as one batch", async ()
     sourceTile("labs ci trust", [labsSource]),
     sourceTile("dau", [loomSource]),
     sourceTile("cfs ci trust", [loomSource]),
-    sourceTile("recent commits", [labsSource, loomSource], true),
+    sourceTile("github users", [labsSource, loomSource]),
   ];
 
   const messages: string[] = [];
@@ -1015,8 +1044,8 @@ boardTest("each run source publishes its dependent tiles as one batch", async ()
     assertStringIncludes(tileHtml("ci", first.gridHtml), "labs new");
     assertStringIncludes(tileHtml("labs ci trust", first.gridHtml), "labs new");
     assert(!tileHtml("dau", first.gridHtml).includes("loom new"));
-    assertStringIncludes(tileHtml("recent commits", first.wideHtml), "labs new");
-    assertStringIncludes(first.wideHtml, "loom-incremental pending");
+    assertStringIncludes(tileHtml("github users", first.gridHtml), "labs new");
+    assertStringIncludes(first.gridHtml, "loom-incremental pending");
     assertEquals(messages.length, 1, "one source arrival produces one broadcast");
 
     const secondMessage = nextMessage();
@@ -1024,8 +1053,8 @@ boardTest("each run source publishes its dependent tiles as one batch", async ()
     const second = read(await secondMessage);
     assertStringIncludes(tileHtml("dau", second.gridHtml), "loom new");
     assertStringIncludes(tileHtml("cfs ci trust", second.gridHtml), "loom new");
-    assertStringIncludes(second.wideHtml, "labs new, loom new");
-    assert(!second.wideHtml.includes("pending"));
+    assertStringIncludes(second.gridHtml, "labs new, loom new");
+    assert(!second.gridHtml.includes("pending"));
     assertEquals(messages.length, 2, "the second source produces the second broadcast");
     await refresh;
   } finally {
@@ -1053,10 +1082,9 @@ boardTest("a ready source publishes while an older combined collection is still 
     env: () => undefined,
   };
   const combined: Tile = {
-    label: "recent commits",
+    label: "github users",
     intervalMs: 0,
     runSources: [labsSource, loomSource],
-    wide: true,
     async collect(ctx, publish): Promise<TileView> {
       const [labsRuns, loomRuns] = await Promise.all([
         ctx.runsFor(labsSource),
@@ -1090,7 +1118,7 @@ boardTest("a ready source publishes while an older combined collection is still 
   let refresh: Promise<void> | undefined;
   Date.now = () => now;
   try {
-    await tick([fake("recent commits", () => ({
+    await tick([fake("github users", () => ({
       status: "good",
       value: "prior combined",
     }))]);
@@ -1101,28 +1129,28 @@ boardTest("a ready source publishes while an older combined collection is still 
 
     now += 60_000;
     await tick(tiles, sourceCtx);
-    assertStringIncludes(tileHtml("recent commits"), "refresh still pending");
+    assertStringIncludes(tileHtml("github users"), "refresh still pending");
     messages.length = 0;
 
     const loomUpdate = nextUpdate();
     loom.resolve([sourceRun(5, "loom ready")]);
     const first = await loomUpdate;
     assertStringIncludes(tileHtml("dau", first.gridHtml), "loom ready");
-    const firstRecent = tileHtml("recent commits", first.wideHtml);
+    const firstRecent = tileHtml("github users", first.gridHtml);
     assertStringIncludes(firstRecent, "labs ready, loom ready");
-    assert(firstRecent.startsWith(`unknown wide"`));
+    assert(firstRecent.startsWith(`unknown"`));
     assert(!tileHtml("ci", first.gridHtml).includes("labs ready"));
     publishOld({ status: "bad", value: "older cached merge" });
     assertEquals(messages.length, 1);
-    assertStringIncludes(tileHtml("recent commits"), "labs ready, loom ready");
+    assertStringIncludes(tileHtml("github users"), "labs ready, loom ready");
 
     const labsUpdate = nextUpdate();
     oldCollection.resolve(undefined);
     const second = await labsUpdate;
     assertStringIncludes(tileHtml("ci", second.gridHtml), "labs ready");
-    const secondRecent = tileHtml("recent commits", second.wideHtml);
+    const secondRecent = tileHtml("github users", second.gridHtml);
     assertStringIncludes(secondRecent, "labs ready, loom ready");
-    assert(secondRecent.startsWith(`good wide"`));
+    assert(secondRecent.startsWith(`good"`));
     assertEquals(messages.length, 2);
     await refresh;
   } finally {
@@ -1804,17 +1832,11 @@ boardTest("sse: a client holding markup is sent the edits to it, and one sent no
     const sent: DashboardEvent = JSON.parse(event.match(/^data: (.*)$/m)![1]);
     assert(typeof sent.gridHtml !== "string", "a client holding the grid is sent edits");
     const update = read(event);
-    assertEquals(
-      sent.wideHtml,
-      { from: update.wideHtml.length, edits: [] },
-      "and no edits for wide tiles that did not change",
-    );
     assertStringIncludes(tileHtml("ci", update.gridHtml), "edited");
 
     assertEquals(joined.length, 1);
     const whole = updateReader()(joined[0]);
     assertEquals(whole.gridHtml, update.gridHtml);
-    assertEquals(whole.wideHtml, update.wideHtml);
   } finally {
     clients.delete(late);
     await reader.cancel();
@@ -2020,7 +2042,6 @@ boardTest("broadcast: a client whose stream is gone is dropped rather than throw
   clients.add(dead); // back in the set, standing for a disconnect that went unnoticed
   broadcast({
     gridHtml: "",
-    wideHtml: "",
     ageSeconds: 0,
     shellVersion: "test-shell",
     faviconStatus: "good",
@@ -2088,7 +2109,7 @@ boardTest("sse: the CI jobs page is live", async () => {
   await reader.cancel();
 });
 
-boardTest("sse: a repository's page is live and follows the tiles' views", async () => {
+boardTest("sse: a repository's page is live and follows the tiles' views as they are published", async () => {
   const res = await handle(
     req(`/events?page=${encodeURIComponent("/repos?name=labs")}`),
   );
@@ -2101,13 +2122,71 @@ boardTest("sse: a repository's page is live and follows the tiles' views", async
   assertStringIncludes(opened, "not collected yet");
   assertStringIncludes(opened, "The runs have not been read yet.");
 
+  // The page hears of a view as it is published, without waiting for a
+  // serving tick.
   await tick([fake("labs ci trust", () => ({ status: "good", value: "97.5%" }))]);
-  await serveTick(() => {});
-  assertStringIncludes(await chunk(reader), "event: ping\n");
   const updated = await chunk(reader);
   assertStringIncludes(updated, "event: page\n");
   assertStringIncludes(updated, "97.5%");
   await reader.cancel();
+});
+
+boardTest("sse: the page of a tile shown on its own is live and follows the tile's views as they are published", async () => {
+  const res = await handle(req(`/events?page=${encodeURIComponent("/commits")}`));
+  assertEquals(res.headers.get("content-type"), "text/event-stream");
+  const reader = res.body!.getReader();
+  assertEquals(await chunk(reader), ": connected\n\n");
+  const opened = await chunk(reader);
+  assertStringIncludes(opened, "event: page\n");
+  assertStringIncludes(opened, `class=\\"tile unknown\\" data-tile-label=\\"recent commits\\"`);
+
+  await tick([fake("recent commits", () => ({ status: "good", value: "landed" }))]);
+  const updated = await chunk(reader);
+  assertStringIncludes(updated, "event: page\n");
+  assertStringIncludes(updated, "landed");
+  await reader.cancel();
+});
+
+boardTest("a tile on a page of its own that finishes a pass last settles the favicon's recovery", async () => {
+  await tick([fake("ci", () => ({ status: "bad", value: "failing" }))]);
+  assert(faviconRedSinceInPage() !== "null", "a red dashboard starts its red streak");
+
+  const commits = deferred<TileView>();
+  using ciPublished = observeUpdate(() => tileHtml("ci").includes("passing"));
+  const pass = tick([
+    fake("ci", () => ({ status: "good", value: "passing" })),
+    fake("recent commits", () => commits.promise),
+  ]);
+  await ciPublished.promise;
+  assert(
+    faviconRedSinceInPage() !== "null",
+    "the streak stands while the pass is still collecting",
+  );
+
+  commits.resolve({ status: "good", value: "landed" });
+  await pass;
+  assertEquals(faviconRedSinceInPage(), "null", "the settled pass ends the streak");
+});
+
+boardTest("the dashboard's freshness counts only the tiles it shows", async () => {
+  const sent: string[] = [];
+  const client = {
+    enqueue(value: Uint8Array) {
+      sent.push(dec.decode(value));
+    },
+  } as unknown as ReadableStreamDefaultController<Uint8Array>;
+  clients.add(client);
+  try {
+    await tick([fake("recent commits", () => ({ status: "good", value: "landed" }))]);
+    assertEquals(sent, [], "a tile on a page of its own sends the dashboard nothing");
+    assertEquals((await (await handle(req("/healthz"))).json()).at, 0);
+
+    await tick([fake("ci", () => ({ status: "good", value: "passing" }))]);
+    assertEquals(sent.length, 1, "a tile on the dashboard sends it an update");
+    assert((await (await handle(req("/healthz"))).json()).at > 0);
+  } finally {
+    clients.delete(client);
+  }
 });
 
 boardTest("routes: a tile's drill-down path wins over the page; anything else is the page", async () => {
