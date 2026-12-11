@@ -1,7 +1,13 @@
 /** Builds diagnostic-only label pairs for the portable flow checker. */
 
 import type ts from "typescript";
-import type { Expr, Instruction, Lowering, Plan } from "../lower.ts";
+import {
+  type Expr,
+  type Instruction,
+  type Lowering,
+  type Plan,
+  Refusal,
+} from "../lower.ts";
 import type { Clauses } from "./policies.ts";
 
 export type Verdict = "allowed" | "refused" | "not_static";
@@ -33,7 +39,7 @@ export interface FlowSite extends Location {
 
 export interface FlowDiagnostic extends Location {
   code: "DeclaredFlowRefused";
-  severity: "warning" | "error";
+  severity: "notice" | "error";
   message: string;
 }
 
@@ -43,7 +49,7 @@ interface Pair {
 }
 
 interface Site {
-  location: Location;
+  node: ts.Node;
   event: string;
   instruction: string;
   target: string;
@@ -60,23 +66,59 @@ function location(node: ts.Node): Location {
 }
 
 function verdicts(
-  pairs: Pair[],
+  sites: Site[],
   labels: Clauses[],
   check: CheckFlows,
 ): Verdict[] {
-  const request = JSON.stringify({
+  const local = new Map<number, number>();
+  function side(terms: Term[]): Term[] {
+    const ids = new Set<number>();
+    const result: Term[] = [];
+    for (const term of terms) {
+      if (term.kind === "dynamic") {
+        result.push(term);
+      } else if (!ids.has(term.policy)) {
+        ids.add(term.policy);
+        if (!local.has(term.policy)) local.set(term.policy, local.size);
+        result.push({ kind: "declared", policy: local.get(term.policy)! });
+      }
+    }
+    return result;
+  }
+  const pairs = sites.flatMap((site) =>
+    [site.declared, site.effective].map((pair) => ({
+      source: side(pair.source),
+      destination: side(pair.destination),
+    }))
+  );
+  const frame = new TextEncoder().encode(JSON.stringify({
     version: 1,
-    policies: labels.map((confidentiality) => ({
+    policies: [...local.keys()].map((id) => ({
       kind: "confidentiality_only",
-      confidentiality,
+      confidentiality: labels[id],
     })),
     pairs,
-  });
-  const reply = JSON.parse(
-    new TextDecoder("utf-8", { fatal: true }).decode(
-      check(new TextEncoder().encode(request)),
-    ),
-  );
+  }));
+  // Split on the portable checker's own budget. Its work limit also depends
+  // on the size of each audience, so counting policies alone is insufficient.
+  const reply = frame.length <= 64 * 1024
+    ? JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(check(frame)))
+    : { ok: false, error: { code: "request_too_large" } };
+  if (reply?.ok === false && reply.error?.code === "request_too_large") {
+    if (sites.length === 1) {
+      const [site] = sites;
+      throw new Refusal(
+        site.node,
+        "FlowBudget",
+        `The flow check at ${site.event} → ${site.target} exceeds the portable checker budget`,
+      );
+    }
+    const middle = Math.floor(sites.length / 2);
+    return [
+      ...verdicts(sites.slice(0, middle), labels, check),
+      ...verdicts(sites.slice(middle), labels, check),
+    ];
+  }
   if (
     reply?.ok !== true || !Array.isArray(reply.verdicts) ||
     reply.verdicts.length !== pairs.length ||
@@ -222,7 +264,7 @@ export function flowReport(
           (plan.tables[table].read !== "all" ||
             plan.tables[table].write !== "writer");
         sites.push({
-          location: location(node),
+          node,
           event,
           instruction: id,
           target,
@@ -251,16 +293,12 @@ export function flowReport(
   const diagnostics: FlowDiagnostic[] = [];
   for (let start = 0; start < sites.length; start += 64) {
     const batch = sites.slice(start, start + 64);
-    const results = verdicts(
-      batch.flatMap((site) => [site.declared, site.effective]),
-      labels,
-      check,
-    );
+    const results = verdicts(batch, labels, check);
     for (const [index, site] of batch.entries()) {
       const declaredVerdict = results[2 * index];
       const verdict = results[2 * index + 1];
       output.push({
-        ...site.location,
+        ...location(site.node),
         event: site.event,
         instruction: site.instruction,
         target: site.target,
@@ -280,9 +318,9 @@ export function flowReport(
             : "public";
         const read = site.influences.find(({ declaredFloor }) => declaredFloor);
         diagnostics.push({
-          ...site.location,
+          ...location(site.node),
           code: "DeclaredFlowRefused",
-          severity: verdict === "refused" ? "error" : "warning",
+          severity: verdict === "refused" ? "error" : "notice",
           message: `The declared flow to ${site.target} is refused` +
             (read
               ? ` from ${read.read} at ${read.file}:${read.line}:${read.column}`

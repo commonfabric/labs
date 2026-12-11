@@ -728,17 +728,23 @@ function watchTopic(key, initial) {
         update(initial);
       } else if (frame.topic?.key === key && typeof frame.stamp === "string") {
         update(frame);
-      } else {
-        // EventSource retries with the original URL. The server either honors
-        // its stamp or sends the latest complete authorized detail.
-        update({ key, error: "Reconnecting to topic…" });
-      }
+      } else throw new Error();
     } catch {
-      update({ key, error: "Reconnecting to topic…" });
+      closeTopicStream();
+      update({ key, error: "The topic update could not be verified." });
     }
   };
   events.onerror = () => {
-    if (active()) update({ key, error: "Reconnecting to topic…" });
+    if (!active()) return;
+    if (events.readyState === EventSource.CLOSED) {
+      closeTopicStream();
+      update({
+        key,
+        error: "Live topic updates stopped. Reopen this topic to reconnect.",
+      });
+    } else {
+      update({ key, error: "Reconnecting to topic…" });
+    }
   };
 }
 

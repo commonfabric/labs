@@ -96,6 +96,19 @@ existing tokenizer, binary32 conversion, nearest distance, and text scoring.
 The Topics browser worker loads the search module on a submitted query for
 a token-empty preview while the authenticated server subscription proceeds.
 
+Four normalization vectors pass the shared native and Wasm operation ABI,
+raising the tally to 733 of 787. The text module covers all four Unicode 17
+normalization forms, keeps lone UTF-16 surrogates intact, and bounds input,
+output, and fuel. The worker loads text tables on a text operation. Topics
+search continues to load only the tokenizer and ranking module.
+
+The text module also replays all 38 regexp vectors, raising the tally to 771
+of 787. Its bounded UTF-16 matcher shares prioritized state decisions across
+candidate starts. The verified subset covers the eight vector operations.
+Unicode properties, full Unicode-insensitive pattern literals, unsupported flags,
+and repeated nullable or capturing terms remain outside the subset. The
+installed row-plan verifier does not expose regexp opcodes.
+
 ### M1.4 The reference interpreter
 
 - [ ] **Goal.** The `reference` crate runs a function of the representation

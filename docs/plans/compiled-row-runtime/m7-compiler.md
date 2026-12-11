@@ -163,13 +163,16 @@ It reports value, destination, and control inputs from lowered writes,
 including the source positions of field reads and the writes they influence.
 It asks the checker for the verdict over declared inputs and for the effective
 verdict including unresolved runtime inputs. A declared refusal that still
-depends on a stored label is a diagnostic, and the effective result remains
+depends on a stored label produces a notice, and the effective result remains
 `not_static`. A public literal and a fixed public destination exercise the
 fully declared allowed case.
 
-The report compiles all four starter sources and lists their runtime-dependent
-write sites. It emits no executable, debug section, or policy authority
-decision. The executable compiler continues to reject the annotated fixture.
+The report analyzes the source paths on its command line. The acceptance
+script `check-flow-report.ts` exercises all four starter sources and checks
+their runtime-dependent write sites. Each check sends only the audiences it
+uses. When a batch exceeds the portable checker’s budget, the report retries
+smaller batches and identifies the source write if a single site exceeds the
+limit. It emits no executable, debug section, or policy authority decision. The executable compiler continues to reject the annotated fixture.
 Full call-chain attribution, protected existence declarations, runtime
 refusal-site correlation, wider policy families, and the M7.7 trust ruling
 remain open.

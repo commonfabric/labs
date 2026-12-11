@@ -134,7 +134,7 @@ The room and thread composers stage selected files in the current browser.
 Remove a selected file before sending, or send the selection with optional text.
 The host commits the message, attachments, room revision, and retry receipt
 together. A lost-response retry returns the same receipt. The existing room
-quota still applies, and one composed message can carry up to eight files or 8
+quota still applies, and one composed message can carry up to eight files and 8
 MiB in total. Membership is checked at admission after the upload finishes. The
 [shared-room Chromium test](../runtime/row-client/test/shared-chat.cjs) covers
 selection and removal, attachment-only sends and replies, a lost response, and

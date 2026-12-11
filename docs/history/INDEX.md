@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Keeping a child’s state with its owner](development/2026-12-10-compiled-row-child-state-and-text.md) — 2026-12-10, installed child fragments, sparse state, lazy text and author diagnostics.
 - [Voting with a registered button and reading a typed relation](development/2026-12-10-compiled-row-vote-button-and-typed-windows.md) — 2026-12-10, first-click fallback, populated upgrade, SQLite pager and portable operation measurements.
 - [Sending files with a message and checking authored flows](development/2026-12-10-compiled-row-composer-and-flow-reports.md) — 2026-12-10, atomic attachment sends, a populated upgrade rehearsal and source-located flow reports.
 - [Reading a live effect and comparing two copies of a Checklist](development/2026-12-10-compiled-row-stream-and-branch.md) — 2026-12-10, authored browser streams, portable flow checks, branch comparison and replay.

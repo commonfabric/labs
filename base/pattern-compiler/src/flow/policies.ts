@@ -2,6 +2,7 @@
 
 import ts from "typescript";
 import { fromFileUrl } from "@std/path";
+import { isWellFormedDID } from "@commonfabric/identity/did";
 
 export const cfcSource = fromFileUrl(
   new URL("../../../api/cfc.ts", import.meta.url),
@@ -64,7 +65,7 @@ function atom(node: ts.TypeNode, checker: ts.TypeChecker): { user: string } {
     kindType?.isStringLiteral() &&
     kindType.value === "https://commonfabric.org/cfc/atom/User" &&
     subjectType?.isStringLiteral() &&
-    /^did:[a-z0-9]+:[a-zA-Z0-9._:%-]+$/.test(subjectType.value)
+    isWellFormedDID(subjectType.value)
   ) {
     return { user: subjectType.value };
   }

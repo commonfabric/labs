@@ -1,7 +1,7 @@
 import { assert, assertEquals } from "@std/assert";
 import { describe, it } from "@commonfabric/test-support/test";
 import { fromFileUrl } from "@std/path";
-import { compilePattern } from "../src/compile.ts";
+import { analyzePatternFlows, compilePattern } from "../src/compile.ts";
 import { parseFieldLock } from "../src/field-lock.ts";
 
 const fixture = new URL("./fixtures/public-message-count.ts", import.meta.url);
@@ -21,6 +21,88 @@ async function withSource(
     await Deno.remove(path);
   }
 }
+
+describe("analyzePatternFlows", () => {
+  const fixture = new URL("./fixtures/declared-flow.ts", import.meta.url);
+  const reply = (value: unknown) =>
+    new TextEncoder().encode(JSON.stringify(value));
+
+  it("remaps each batch to its referenced audiences and preserves verdict order when splitting", async () => {
+    const fields = Array.from({ length: 135 }, (_, i) => `field${i}`);
+    const declarations = fields.map((field) =>
+      `${field}: MaxConfidentiality<string, readonly [CfcUserAtom & { readonly subject: "did:example:${field}" }]>;`
+    );
+    const source = `
+      import { type CfcUserAtom, type MaxConfidentiality, handler, pattern, type PerSpace, type Verb } from "@commonfabric/pattern-language";
+      import { type LocalRelation } from "@commonfabric/pattern-language/prototype";
+      interface Row { ${declarations.join("\n")} }
+      interface State { rows: PerSpace<LocalRelation<Row, "writer">>; }
+      interface Outputs { save: Verb<{ unused: string }>; }
+      const save = handler<{unused:string}, State>((_event, { rows }) => {
+        rows.putKey("id", { ${
+      fields.map((field) => `${field}: "value"`).join(",")
+    } });
+      });
+      export default pattern<State, Outputs>(({rows}) => ({save: save({rows})}));
+    `;
+    await withSource(() => source, (path) => {
+      let splits = 0;
+      const result = analyzePatternFlows(path, (bytes) => {
+        const { pairs, policies } = JSON.parse(new TextDecoder().decode(bytes));
+        if (pairs.length > 32) {
+          splits++;
+          return reply({ ok: false, error: { code: "request_too_large" } });
+        }
+        const used = new Set<number>();
+        const verdicts = pairs.map(
+          (pair: { destination: { policy: number }[] }) => {
+            const ids = pair.destination.map((term) => term.policy);
+            ids.forEach((id) => used.add(id));
+            const subject = policies[ids[1]].confidentiality[0][0].user;
+            return Number(subject.slice("did:example:field".length)) % 2 === 0
+              ? "allowed"
+              : "refused";
+          },
+        );
+        assertEquals(used.size, policies.length);
+        return reply({ ok: true, verdicts });
+      });
+      assert(result.ok, JSON.stringify(result));
+      assert(splits > 0);
+      assertEquals(
+        result.sites.map((
+          site,
+        ) => [site.target, site.declaredVerdict, site.verdict]),
+        fields.toSorted().map((field) => {
+          const verdict = Number(field.slice("field".length)) % 2 === 0
+            ? "allowed"
+            : "refused";
+          return [`rows.${field}`, verdict, verdict];
+        }),
+      );
+      assertEquals(result.diagnostics.length, 67);
+      assert(
+        result.diagnostics.every((diagnostic) =>
+          diagnostic.severity === "error"
+        ),
+      );
+    });
+  });
+
+  it("reports an indivisible over-budget site at the author's write", async () => {
+    const source = await Deno.readTextFile(fixture);
+    const result = analyzePatternFlows(
+      fromFileUrl(fixture),
+      () => reply({ ok: false, error: { code: "request_too_large" } }),
+    );
+    assert(!result.ok);
+    const [diagnostic] = result.diagnostics;
+    assertEquals(diagnostic.code, "FlowBudget");
+    assert(
+      source.split("\n")[diagnostic.line - 1].includes("publicRows.putKey"),
+    );
+  });
+});
 
 describe("compilePattern", () => {
   it("binds one imported child's handler under distinct parent verb names", () => {

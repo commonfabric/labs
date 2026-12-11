@@ -77,12 +77,25 @@ async function run(origin) {
     await rootComposer.getByRole("button", { name: "Send message" }).click();
     await member.getByRole("link", { name: "only-file.txt" }).waitFor();
     await member.getByRole("link", { name: "second-file.txt" }).waitFor();
+    // A file selection can complete after the form becomes inert for retry.
+    await mainFile.setInputFiles(
+      file("next-message.txt", "New draft after send"),
+    );
     await owner.getByRole("button", { name: "Retry" }).click();
     await rootComposer.getByRole("button", { name: "Remove only-file.txt" })
       .waitFor({ state: "detached" });
     assert.equal(
       await member.getByRole("link", { name: "only-file.txt" }).count(),
       1,
+    );
+
+    await rootComposer.getByRole("button", { name: "Remove second-file.txt" })
+      .waitFor({ state: "detached" });
+    await rootComposer.getByRole("button", { name: "Remove next-message.txt" })
+      .waitFor();
+    assert.equal(
+      await member.getByRole("link", { name: "next-message.txt" }).count(),
+      0,
     );
 
     const threadComposer = member.locator(".chat-thread-composer");

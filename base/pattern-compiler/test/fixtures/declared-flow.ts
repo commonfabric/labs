@@ -34,6 +34,7 @@ interface Outputs {
   sameAudience: Verb<{ unused: string }>;
   constant: Verb<{ unused: string }>;
   supplied: Verb<{ text: string }>;
+  empty: Verb<{ unused: string }>;
 }
 
 const guarded = handler<
@@ -70,6 +71,17 @@ const supplied = handler<{ text: string }, Pick<State, "publicRows">>(
   },
 );
 
+const empty = handler<
+  { unused: string },
+  Pick<State, "signals" | "publicRows">
+>(
+  (_event, { signals, publicRows }) => {
+    if (signals.length === 0) {
+      publicRows.putKey("message", { message: "No signals" });
+    }
+  },
+);
+
 export default pattern<State, Outputs>((
   { signals, publicRows, narrowRows },
 ) => ({
@@ -77,4 +89,5 @@ export default pattern<State, Outputs>((
   sameAudience: sameAudience({ signals, narrowRows }),
   constant: constant({ publicRows }),
   supplied: supplied({ publicRows }),
+  empty: empty({ signals, publicRows }),
 }));

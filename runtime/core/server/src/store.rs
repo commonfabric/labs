@@ -1040,31 +1040,118 @@ fn attach_child_bindings(
     program: &Program,
     view: &mut Value,
 ) -> Result<()> {
-    if actor.role != Role::Writer || program.child_bindings.is_empty() {
+    if program.child_bindings.is_empty() {
         return Ok(());
     }
-    let Some(secret) = stored_space_secret(tx, name, scope)? else {
-        return Ok(());
+    let secret = if actor.role == Role::Writer {
+        stored_space_secret(tx, name, scope)?
+    } else {
+        None
     };
-    let mint = SpaceIdentity::new(&secret);
+    let mint = secret.as_ref().map(SpaceIdentity::new);
     for (action, binding) in &program.child_bindings {
         let site = child_site(binding, action);
-        for row in view[&binding.collection]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
+        let Some(rows) = view[&binding.collection].as_array_mut() else {
+            continue;
+        };
+        let keys = rows
+            .iter()
+            .map(|row| {
+                row["$key"]
+                    .as_str()
+                    .ok_or_else(|| Failure::internal("Missing child row key"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut values = BTreeMap::<String, Map<String, Value>>::new();
+        if let Some(state) = &binding.state {
+            let mut read = tx.prepare_cached(
+                "SELECT row_key,body FROM row_values
+                 WHERE workload=?1 AND scope=?2 AND relation=?3
+                   AND row_key IN (SELECT value FROM json_each(?4))
+                   AND json_extract(body,'$.issuer')=?5",
+            )?;
+            let mut selected = read.query(params![
+                name,
+                scope,
+                state.relation,
+                serde_json::to_string(&keys)?,
+                actor.id
+            ])?;
+            while let Some(row) = selected.next()? {
+                values.insert(
+                    row.get(0)?,
+                    serde_json::from_str(row_storage::text(row, 1)?)?,
+                );
+            }
+        }
+        for row in rows {
             let key = row["$key"]
                 .as_str()
                 .ok_or_else(|| Failure::internal("Missing child row key"))?;
-            let key = child_cause_key(actor, key);
-            let token = mint.mint(&Cause::Derived {
-                site,
-                from: Derivation::Group(IdentityKey::String(&key)),
-            });
-            row["$childBindings"][&binding.site] = json!(token.to_string());
+            let saved = values.remove(key);
+            let token = if let Some(mint) = &mint {
+                let cause_key = child_cause_key(actor, key);
+                Some(mint.mint(&Cause::Derived {
+                    site,
+                    from: Derivation::Group(IdentityKey::String(&cause_key)),
+                }))
+            } else {
+                None
+            };
+            if let Some(state) = &binding.state {
+                for (field, default) in &state.defaults {
+                    row[field] = saved
+                        .as_ref()
+                        .and_then(|value| value.get(field))
+                        .unwrap_or(default)
+                        .clone();
+                }
+            }
+            if let Some(token) = token {
+                row["$childBindings"][&binding.site] = json!(token.to_string());
+            }
         }
     }
+    Ok(())
+}
+
+// Retiring an owner removes its sparse same-scope state in the ordinary
+// durable patch batch. A filter change leaves both occurrences intact.
+fn retire_children(
+    tx: &Transaction<'_>,
+    name: &str,
+    scope: &str,
+    program: &Program,
+    patches: &mut Value,
+) -> Result<()> {
+    if !program
+        .child_bindings
+        .values()
+        .any(|binding| binding.state.is_some())
+    {
+        return Ok(());
+    }
+    let patches = patches
+        .as_array_mut()
+        .ok_or_else(|| Failure::internal("Invalid child owner patches"))?;
+    let mut owned = Vec::new();
+    for patch in patches.iter().filter(|patch| patch["row"].is_null()) {
+        let key = patch["key"]
+            .as_str()
+            .ok_or_else(|| Failure::internal("Invalid child owner key"))?;
+        for binding in program
+            .child_bindings
+            .values()
+            .filter(|binding| patch["table"] == binding.table)
+        {
+            if let Some(state) = &binding.state
+                && row_storage::seek(tx, name, scope, &state.relation, key)?.is_some()
+            {
+                owned.push(json!({"table":state.relation,"key":key,"row":null}));
+            }
+        }
+    }
+    patches.extend(owned);
     Ok(())
 }
 
@@ -1116,9 +1203,14 @@ fn bind_child_args<'a>(
     ) {
         return Err(refused());
     }
-    let permitted = row_storage::seek(tx, name, scope, &binding.table, key)?
-        .and_then(|row| row.get("issuer").cloned())
-        .is_some_and(|issuer| issuer == actor.id.as_str());
+    let permitted = row_storage::seek(tx, name, scope, &binding.table, key)?.is_some_and(|row| {
+        row.get("issuer")
+            .is_some_and(|issuer| issuer == actor.id.as_str())
+            && binding
+                .filter
+                .iter()
+                .all(|(field, value)| row.get(field) == Some(value))
+    });
     if !permitted {
         return Err(refused());
     }
@@ -1267,6 +1359,7 @@ fn apply_event(
         }
     }
     let (mut reply, status, changed) = if output["ok"] == true {
+        retire_children(tx, name, scope, program, &mut output["patches"])?;
         nearest::apply(tx, name, scope, program, &output["patches"])?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if let Some(bundle) = attachments {

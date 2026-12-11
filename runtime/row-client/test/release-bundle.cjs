@@ -66,8 +66,11 @@ async function check(origin) {
     await page.goto(origin + "/default/top/1");
     await page.getByRole("heading", { name: /Release launch/ }).waitFor();
     let searchAssets = 0;
+    let textAssets = 0;
     page.on("request", (request) => {
-      if (new URL(request.url()).pathname === "/search.wasm") searchAssets++;
+      const { pathname } = new URL(request.url());
+      if (pathname === "/search.wasm") searchAssets++;
+      if (pathname === "/text.wasm") textAssets++;
     });
     await page.goto(origin + "/#topics");
     await page.getByRole("heading", { name: "Board" }).waitFor();
@@ -118,6 +121,40 @@ async function check(origin) {
     await page.getByRole("button", { name: "Search", exact: true }).click();
     await page.getByText("1 match", { exact: true }).waitFor();
     assert.equal(searchAssets, 1, "The normal query reuses the lazy worker");
+    assert.equal(textAssets, 0, "Ordinary search needs no normalization data");
+    const normalized = await page.evaluate(() =>
+      new Promise((resolve, reject) => {
+        const worker = new Worker("/wasm-worker.js", { type: "module" });
+        worker.onerror = (error) => {
+          worker.terminate();
+          reject(error.message);
+        };
+        worker.onmessage = ({ data }) => {
+          worker.terminate();
+          resolve(data.reply);
+        };
+        worker.postMessage({
+          kind: "operation",
+          id: "normalize",
+          request: {
+            version: 1,
+            family: "text",
+            operation: "normalize",
+            inputs: [
+              { kind: "utf16", value: [0x65, 0x0301, 0xd800] },
+              { kind: "utf16", value: [78, 70, 67] },
+            ],
+            fuel: 4096,
+          },
+        });
+      })
+    );
+    assert.deepEqual(normalized.output, {
+      kind: "utf16",
+      value: [0xe9, 0xd800],
+    });
+    assert.equal(textAssets, 1);
+    assert.equal(searchAssets, 1);
     await page.goto(origin + "/source/topics");
     await page.getByRole("heading", { name: "Topics pattern source" })
       .waitFor();

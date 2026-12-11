@@ -561,8 +561,8 @@ function createComposerFiles(slot) {
       return {
         files: selected,
         clear() {
-          if (files !== selected) return;
-          files = [];
+          const sent = new Set(selected.map(({ id }) => id));
+          files = files.filter(({ id }) => !sent.has(id));
           status.textContent = "";
           renderSelection();
         },

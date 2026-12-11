@@ -1,7 +1,31 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 let engine;
-let searchModule;
+const operationAssets = new Map([
+  ["search", "./search.wasm"],
+  ["text", "./text.wasm"],
+]);
+const operationModules = new Map();
+
+async function runOperation(request) {
+  const { family } = request;
+  const asset = operationAssets.get(family);
+  if (!asset) throw new Error("Unknown operation family");
+  let pending = operationModules.get(family);
+  if (!pending) {
+    pending = loadCore(asset);
+    operationModules.set(family, pending);
+  }
+  try {
+    const core = await pending;
+    return invoke(core, core.run_operation, JSON.stringify(request));
+  } catch (error) {
+    if (operationModules.get(family) === pending) {
+      operationModules.delete(family);
+    }
+    throw error;
+  }
+}
 
 async function fetchAsset(url) {
   const response = await fetch(url);
@@ -56,7 +80,6 @@ async function loadEngine() {
 async function checkSearchTerms(id, query) {
   if (typeof query !== "string" || query.length > 512) return;
   try {
-    const core = await (searchModule ??= loadCore("./search.wasm"));
     const input = {
       version: 1,
       family: "search",
@@ -70,7 +93,7 @@ async function checkSearchTerms(id, query) {
       }],
       fuel: 32768,
     };
-    const result = invoke(core, core.run_operation, JSON.stringify(input));
+    const result = await runOperation(input);
     if (result.ok && result.output?.kind === "array") {
       self.postMessage({
         kind: "search-preview",
@@ -79,13 +102,23 @@ async function checkSearchTerms(id, query) {
       });
     }
   } catch {
-    searchModule = undefined;
+    // The authoritative search remains available when local preview fails.
   }
 }
 
 self.onmessage = async ({ data }) => {
   if (data.kind === "search-preview") {
     await checkSearchTerms(data.id, data.query);
+    return;
+  }
+  if (data.kind === "operation") {
+    const { id, request } = data;
+    try {
+      const reply = await runOperation(request);
+      self.postMessage({ kind: "operation", id, reply });
+    } catch {
+      self.postMessage({ kind: "operation", id });
+    }
     return;
   }
   const { id, actor, snapshot, action, args, time } = data;

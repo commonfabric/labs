@@ -263,6 +263,8 @@ pub(crate) async fn topic(
             let reading_detail = tokio::select! {
                 _ = send.closed() => return,
                 changed = receiver.changed() => if changed.is_ok() { true } else { return },
+                // Revocation can remove a session without a Topics write. On
+                // an idle stream check only the session before retaining detail.
                 _ = tokio::time::sleep(Duration::from_secs(2)) => false,
             };
             let Ok(permit) = send.reserve().await else {

@@ -27,7 +27,13 @@ export type TemplateNode =
   | { rows: { slot: string }; key: "$key"; item: TemplateNode }
   | { presentation: "fabrichat" | "topics"; children: TemplateNode[] }
   | {
-    child: { site: string; collection: string; verb: string; owner: string };
+    child: {
+      site: string;
+      collection: string;
+      verb: string;
+      owner: string;
+      state?: { relation: string; defaults: Record<string, Scalar> };
+    };
     item: TemplateNode;
   }
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
@@ -404,9 +410,10 @@ export function lowerTemplate(
     if (
       !call || !ts.isCallExpression(call) ||
       !ts.isIdentifier(call.expression) ||
-      !intrinsic(call.expression, "childPattern") || call.arguments.length !== 3
+      !intrinsic(call.expression, "childPattern") ||
+      (call.arguments.length !== 3 && call.arguments.length !== 4)
     ) return refuse(opening, "Use a declared childPattern component");
-    const [action, owner, render] = call.arguments;
+    const [action, owner, render, state] = call.arguments;
     const actionName = ts.isStringLiteral(action)
       ? (name.getSourceFile() === call.getSourceFile()
         ? action.text
@@ -471,6 +478,60 @@ export function lowerTemplate(
     if (bindings.size !== 2) {
       return refuse(opening, "Supply the kept item and its key");
     }
+    let owned:
+      | { relation: string; defaults: Record<string, Scalar> }
+      | undefined;
+    if (state) {
+      const definitions = ts.isObjectLiteralExpression(state)
+        ? state.properties
+        : [];
+      if (
+        definitions.length !== 2 ||
+        definitions.some((entry) =>
+          !ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name)
+        )
+      ) {
+        return refuse(
+          state,
+          "Declare one child state relation and literal defaults",
+        );
+      }
+      const properties = new Map(
+        definitions.map((entry) => {
+          const property = entry as ts.PropertyAssignment;
+          return [(property.name as ts.Identifier).text, property.initializer];
+        }),
+      );
+      const relation = properties.get("relation");
+      const defaults = properties.get("defaults");
+      if (
+        !relation || !ts.isStringLiteral(relation) || !defaults ||
+        !ts.isObjectLiteralExpression(defaults)
+      ) {
+        return refuse(
+          state,
+          "Declare one child state relation and literal defaults",
+        );
+      }
+      const values = Object.create(null) as Record<string, Scalar>;
+      for (const entry of defaults.properties) {
+        if (
+          !ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name) ||
+          Object.hasOwn(values, entry.name.text)
+        ) {
+          return refuse(entry, "Name each child state field once");
+        }
+        const value = scalar(entry.initializer, scope);
+        if (
+          typeof value !== "boolean" && typeof value !== "string" &&
+          !(typeof value === "number" && Number.isSafeInteger(value))
+        ) {
+          return refuse(entry, "Child defaults use primitive literals");
+        }
+        values[entry.name.text] = value;
+      }
+      owned = { relation: relation.text, defaults: values };
+    }
     useChild(child);
     return {
       child: {
@@ -478,6 +539,7 @@ export function lowerTemplate(
         collection,
         verb: actionName,
         owner: owner.text,
+        ...(owned ? { state: owned } : {}),
       },
       item: node(render.body, {
         current: symbol(render.parameters[0].name),

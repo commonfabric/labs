@@ -195,7 +195,10 @@ export class Lowering {
             return refuse(declaration, "Declare a named child or handler");
           }
           const name = this.#symbol(declaration.name);
-          if (this.#isCall(value, "childPattern", prototype, 3)) {
+          if (
+            this.#isCall(value, "childPattern", prototype, 3) ||
+            this.#isCall(value, "childPattern", prototype, 4)
+          ) {
             if (imported.has(name)) children.set(name, declaration);
             continue;
           }
@@ -803,10 +806,17 @@ export class Lowering {
     return bindings.get(shorthand ?? this.#symbol(node));
   }
 
+  #readAt<T extends Expr>(expression: T, node: ts.Node): T {
+    if (this.reportFlows) this.flowReads.set(expression, node);
+    return expression;
+  }
+
   #rows(node: ts.Expression, bindings: Bindings): RowQuery | undefined {
     if (ts.isIdentifier(node)) {
       const binding = this.#binding(node, bindings);
-      if (binding?.kind === "table") return { $: "rows", table: binding.name };
+      if (binding?.kind === "table") {
+        return this.#readAt<RowQuery>({ $: "rows", table: binding.name }, node);
+      }
       if (binding?.kind === "expression") {
         return this.#rows(binding.node, bindings);
       }
@@ -876,12 +886,12 @@ export class Lowering {
           }),
         );
       }
-      return {
+      return this.#readAt<RowQuery>({
         $: "rows",
         table: table.name,
         where: Object.fromEntries(fields),
         ...(requireKey ? { requireKey } : {}),
-      };
+      }, node);
     }
     return undefined;
   }
@@ -992,7 +1002,10 @@ export class Lowering {
     }
     return {
       $: "max",
-      rows: { $: "rows", table: table.name },
+      rows: this.#readAt(
+        { $: "rows", table: table.name },
+        node.expression.expression,
+      ),
       field: right.name.text,
     };
   }
@@ -1067,12 +1080,12 @@ export class Lowering {
       }
       return [field, property.initializer.name.text];
     });
-    const source: Expr = {
+    const source: Expr = this.#readAt({
       ...query,
       project: [...new Set(projected.map(([, field]) => field))],
       sort,
       ...(limit !== undefined ? { limit } : {}),
-    };
+    }, sorted.expression.expression);
     return projected.every(([name, field]) => name === field) ? source : {
       $: "map",
       rows: source,
@@ -1207,7 +1220,14 @@ export class Lowering {
     }
     return {
       $: "sort",
-      rows: { $: "map", rows: { ...source, project: [...project] }, value },
+      rows: {
+        $: "map",
+        rows: this.#readAt(
+          { ...source, project: [...project] },
+          map.expression.expression,
+        ),
+        value,
+      },
       sort: this.#columns(
         callback(node.arguments[0]),
         Object.fromEntries(sortable),
@@ -1333,7 +1353,17 @@ export class Lowering {
     if (
       this.reportFlows && value && typeof value === "object" &&
       !Array.isArray(value) &&
-      ["get", "exists", "arg", "actor", "eventId", "time", "utcDay", "rows"]
+      [
+        "get",
+        "exists",
+        "arg",
+        "actor",
+        "eventId",
+        "time",
+        "utcDay",
+        "rows",
+        "nearest",
+      ]
         .includes(String(value.$)) &&
       !this.flowReads.has(value)
     ) this.flowReads.set(value, node);

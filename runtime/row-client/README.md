@@ -115,11 +115,30 @@ node runtime/row-client/test/owned-items.cjs http://127.0.0.1:17367/ --reuse
 The smoke checks keyed DOM identity across reorder, same-owner neighbor
 substitution, unbound dispatch, cross-actor and cross-parent refusal, and one
 accepted child change in each parent. This slice uses an identity-preserving
-projection of an issuer-owned source relation. General materialized `Kept`
-operators, separate child-state relations and lifecycle, independently deployed
-child plans, nested child imports, and trusted gesture evidence are outside this
-path. The source viewer displays the exact parent and imported child texts from
-the installed compiler artifact.
+projection of an issuer-owned source relation. The source viewer displays the
+exact parent and imported child texts from the installed compiler artifact.
+
+The [sparse card](../../row-patterns/samples/occurrence-card.child.tsx) adds
+literal defaults over a separate issuer-scoped state relation. Reading an
+unwritten card uses its defaults and stores nothing. State follows the owning
+row across sorted and filtered views, and removing that row also retires the
+child state. Writes use the current owner and filter at admission.
+
+A local operator can link that child from a separately compiled and installed
+provider. Pass the provider's compiled artifact with `--child-artifact`, its
+installed name with `--child-provider`, and the component site with
+`--child-site` to `runtime/core/server/install-pattern.py`. The consumer
+contains a pinned code reference until installation. The host matches the
+provider plan and component digests and compares binding fields by their locked
+IDs. It stores the resolved program, then the native verifier checks its owner
+authority. Each consumer keeps its own scoped state.
+
+The [composition acceptance](../core/tests/composition/child_occurrences.py)
+exercises defaults, scope and field checks, browser reorder and filtering,
+restart, and owner deletion. This slice binds static code over an issuer-owned
+relation. Shared-row per-user state, nested and dynamically installed child
+instances, reference or query inputs, and writes through granted references
+remain open.
 
 ## Templates and Topics search
 
@@ -141,7 +160,8 @@ endpoints. These capabilities are limited to the corresponding built-in catalog
 entries. Installed templates can bind their verified projections and verbs. The
 adapter verifier bounds template nesting. A large open FabriChat thread still
 shows its full authorized reply list. Checklist binds the original `cf-input`
-for an exported form argument. The other component bindings remain open.
+for an exported form argument. Lunch Poll also binds its three vote colors to
+the registered cf-button. Other component bindings remain open.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can
 view chat threads and navigate rooms available to the session. Topics search is

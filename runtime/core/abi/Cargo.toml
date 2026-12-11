@@ -4,8 +4,12 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["text"]
+text = ["commonfabric-core-oplib/text"]
+
 [dependencies]
 commonfabric-core-kernel = { path = "../kernel" }
-commonfabric-core-oplib = { path = "../oplib" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

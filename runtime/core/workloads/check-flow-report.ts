@@ -28,11 +28,12 @@ assertEquals(
     ["sameAudience", "allowed", "not_static"],
     ["constant", "allowed", "allowed"],
     ["supplied", "allowed", "not_static"],
+    ["empty", "allowed", "not_static"],
   ],
 );
 assertEquals(report.diagnostics.length, 1);
 assertEquals(report.diagnostics[0].code, "DeclaredFlowRefused");
-assertEquals(report.diagnostics[0].severity, "warning");
+assertEquals(report.diagnostics[0].severity, "notice");
 assertStringIncludes(report.diagnostics[0].message, "signals.flag");
 assertStringIncludes(report.diagnostics[0].message, "publicRows.message");
 assertStringIncludes(report.diagnostics[0].message, "did:example:alice");
@@ -45,6 +46,11 @@ assertStringIncludes(
   rows[guard.influences[0].line - 1],
   'signals.field("probe", "flag")',
 );
+const membership = report.sites.find((site) => site.event === "empty")!;
+assertEquals(membership.influences.map(({ read, kind }) => [read, kind]), [
+  ["signals", "control"],
+]);
+assertStringIncludes(rows[membership.influences[0].line - 1], "signals.length");
 assert(
   !compilePattern(fixture).ok,
   "The ordinary compiler cannot emit an unprotected plan",

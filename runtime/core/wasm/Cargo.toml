@@ -9,9 +9,10 @@ crate-type = ["rlib", "cdylib"]
 
 [features]
 default = ["engine"]
+text = ["commonfabric-core-abi/text"]
 engine = ["dep:commonfabric-core-engine", "dep:serde_json"]
 
 [dependencies]
-commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-abi = { path = "../abi", default-features = false }
 commonfabric-core-engine = { path = "../engine", optional = true }
 serde_json = { version = "1", optional = true }

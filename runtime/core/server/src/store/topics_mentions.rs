@@ -269,7 +269,7 @@ pub(super) fn detail(db: &Connection, topic: &mut Value) -> Result<()> {
     }
     if let Some(archive) = topic.get_mut("archive") {
         for field in ["mentions", "backlinks"] {
-            if let Some(links) = archive[field].as_array_mut() {
+            if let Some(links) = archive.get_mut(field).and_then(Value::as_array_mut) {
                 links.truncate(LINK_LIMIT);
                 for link in links {
                     if let Some(title) = link["title"].as_str() {

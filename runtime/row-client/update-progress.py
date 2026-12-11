@@ -26,7 +26,7 @@ P The results script and performance records cover a subset of the target table.
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
-P The operation library covers 729 of 787 vectors.
+P The operation library covers 771 of 787 vectors, including Unicode normalization and the bounded regular-expression dialect.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
@@ -57,7 +57,7 @@ P A three-browser relay trial measured voting; the complete target table remains
     "m4": """
 P Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.
 P Indexed reads bound the topic list and thread windows. The 50-card SQL window decoded 50 rows at 100, 1,000 and 10,000 topics.
-P The board maintains topic activity, comment counts and same-board prose backlinks.
+P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Shared public views have subscription counts and a byte-bounded grace cache in the local build.
 P Spaces can park and reopen indexed views; full history-size qualification remains open.
@@ -68,8 +68,8 @@ P A served authored nearest query was tested with 100,000 visible and 100,000 hi
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
     "m5": """
-P Keyed children, distinct actors and reordered rows have focused composition tests.
-P A parent binds imported child handlers; independently installed child plans remain open.
+P A child reads its default without allocating a row. Saved state follows the owner through reorder, filter and restart, and is removed on owner deletion.
+P The operator can link a child from a separately compiled, installed provider by digest and field IDs. General input bindings remain open.
 D An item keeps its bound action across reordering and refuses another actor.
 P Shared rows and child occurrence keys work for selected collections.
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
@@ -91,7 +91,7 @@ P Declarations lower with field locks and stable names for the supported languag
 P The compiler lowers supported expressions and derived values.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
-P Adjacent child modules can bind handlers to rows. Independent child deployment remains open.
+P Compiled parents can bind a row to an imported module or a pinned installed child fragment. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
 P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. Other sites remain open.
 P Four workloads compile from source; full census and target qualification remain open.

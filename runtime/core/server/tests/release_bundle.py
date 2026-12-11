@@ -79,6 +79,7 @@ def check(binary, browser=False):
             assert b"Topics pattern source" in source and b"export default" in source
             assert get(port, "/core.wasm").startswith(b"\x00asm")
             assert get(port, "/search.wasm").startswith(b"\x00asm")
+            assert get(port, "/text.wasm").startswith(b"\x00asm")
             assert b"data-row-space" in get(port, "/default/top/1")
             assert b"implementation" in get(port, "/implementation").lower()
             replacement = base / "tracker.next"

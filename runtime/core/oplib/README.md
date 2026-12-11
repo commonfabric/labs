@@ -116,9 +116,15 @@ already-evaluated values. The JSON subset parses number arrays and serializes
 inert portable data, preserving a parsed negative zero and escaping lone
 surrogates on output.
 
-The remaining array cases need verified callback and loop execution. The string
-cases still open use normalization. Regexp verification/execution remains open.
-A separate set of 22 search cases already passes the operation library's Rust
-tests, but it remains outside this tally and this ABI replay. Typed IR
+The native and lazy Wasm ABIs also replay 22 search cases and four normalization
+vectors. Text normalization supports NFC, NFD, NFKC and NFKD using Unicode 17
+data and UTF-16 input. The same lazy text ABI replays 38 regexp cases for test,
+exec, match, matchAll, search, split, replace, and replaceAll. It accepts
+`gimsu`, scalar or code-unit matching, literal classes, captures, alternation,
+anchors, word boundaries, and nonempty repetition. It refuses unsupported flags
+and escapes, properties, lookaround, backreferences, and repeated nullable or
+capturing terms. Input length and pattern length bound a shared decision table,
+fuel bounds search and capture replay, and output bounds expansion. The
+remaining array cases need verified callback and loop execution. Typed IR
 integration for structured operands, reference identity for complex keys,
 general JSON reads, and browser authoring integration also remain open.

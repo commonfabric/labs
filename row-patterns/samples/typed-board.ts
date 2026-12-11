@@ -50,9 +50,11 @@ const add = handler<Task, State>((event, { tasks }, { issuer }) => {
 });
 
 const revise = handler<Revise, State>((event, { tasks }) => {
+  const title = event.title.trim();
+  require(title !== "");
   require(tasks.hasKey(event.id));
   tasks.putKey(event.id, {
-    title: event.title,
+    title: title,
     priority: event.priority,
     done: event.done,
   });

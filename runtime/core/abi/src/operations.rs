@@ -24,6 +24,7 @@ enum Domain {
     Boolean,
     Json,
     Search,
+    Text,
     Array,
     Map,
     Set,
@@ -52,16 +53,21 @@ struct Reply {
 
 /// Executes the native operation suite or the browser's eager local operations.
 pub fn run_operation(bytes: &[u8]) -> Vec<u8> {
-    exchange::<true, { !cfg!(target_arch = "wasm32") }>(bytes)
+    exchange::<true, { !cfg!(target_arch = "wasm32") }, { !cfg!(target_arch = "wasm32") }>(bytes)
 }
 
 /// Executes the lazy browser search operations using the same canonical frame.
 pub fn run_search(bytes: &[u8]) -> Vec<u8> {
-    exchange::<false, true>(bytes)
+    exchange::<false, true, false>(bytes)
 }
 
-fn exchange<const LOCAL: bool, const SEARCH: bool>(bytes: &[u8]) -> Vec<u8> {
-    let result = run::<LOCAL, SEARCH>(bytes).and_then(|reply| {
+#[cfg(feature = "text")]
+pub fn run_text(bytes: &[u8]) -> Vec<u8> {
+    exchange::<false, false, true>(bytes)
+}
+
+fn exchange<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(bytes: &[u8]) -> Vec<u8> {
+    let result = run::<LOCAL, SEARCH, TEXT>(bytes).and_then(|reply| {
         let mut output = Limited(Vec::new());
         serde_json::to_writer(&mut output, &reply).map_err(|_| "output_too_large")?;
         Ok(output.0)
@@ -73,7 +79,9 @@ fn exchange<const LOCAL: bool, const SEARCH: bool>(bytes: &[u8]) -> Vec<u8> {
     })
 }
 
-fn run<const LOCAL: bool, const SEARCH: bool>(bytes: &[u8]) -> Result<Reply, &'static str> {
+fn run<const LOCAL: bool, const SEARCH: bool, const TEXT: bool>(
+    bytes: &[u8],
+) -> Result<Reply, &'static str> {
     if bytes.len() > MAX_OPERATION_REQUEST_BYTES {
         return Err("request_too_large");
     }
@@ -101,6 +109,16 @@ fn run<const LOCAL: bool, const SEARCH: bool>(bytes: &[u8]) -> Result<Reply, &'s
             return Err("unknown_operation");
         }
         collections::run_search(&request.operation, inputs, &mut fuel)
+    } else if matches!(request.family, Domain::Text) {
+        #[cfg(feature = "text")]
+        {
+            if !TEXT {
+                return Err("unknown_operation");
+            }
+            collections::run_text(&request.operation, inputs, &mut fuel)
+        }
+        #[cfg(not(feature = "text"))]
+        return Err("unknown_operation");
     } else {
         if !LOCAL {
             return Err("unknown_operation");
@@ -113,7 +131,7 @@ fn run<const LOCAL: bool, const SEARCH: bool>(bytes: &[u8]) -> Result<Reply, &'s
             Domain::Set => Family::Set,
             Domain::Record => Family::Record,
             Domain::Rows => Family::Rows,
-            Domain::Search => unreachable!(),
+            Domain::Search | Domain::Text => unreachable!(),
         };
         collections::run(family, &request.operation, inputs, &mut fuel)
     };

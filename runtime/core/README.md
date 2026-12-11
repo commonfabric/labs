@@ -16,8 +16,9 @@ cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
-node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
-bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
 ```
 
 The WebAssembly test command runs the Cargo test executable in Node's
@@ -180,9 +181,14 @@ for a token-empty query. The application opens the authenticated search
 subscription independently and uses the server's authoritative result. Topics
 startup and Lunch prediction do not request the search module.
 
-On the local release build, the default Wasm was 247,266 gzip bytes and the lazy
-search module was 106,310 gzip bytes, 353,576 bytes in total. The default module
-remains subject to the existing 250,000-byte guard. The reported aggregate
-includes both gzip assets and excludes JavaScript and transport headers. The
-source server serves the raw Wasm assets (786,643 bytes default plus 268,277
-bytes lazy in the same build).
+The worker also accepts canonical text operation frames and loads `text.wasm`
+lazily. NFC, NFD, NFKC and NFKD use pinned Unicode 17 data and preserve lone
+UTF-16 surrogates. The text module also provides the bounded regexp subset. A
+Topics query does not load this module.
+
+The local gzip build measured 247,253 bytes for the default module, 106,360 for
+search, and 130,454 for text, totaling 484,067 bytes. In the normalization-only
+comparison, a combined lazy module measured 167,298 bytes versus 106,360 for a
+search-only request with separate modules. The default module remains subject to
+the existing 250,000-byte guard. These measurements exclude JavaScript and
+headers.

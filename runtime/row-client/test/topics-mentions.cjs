@@ -21,6 +21,17 @@ async function run(origin) {
     await peer.goto(target);
     await peer.getByRole("region", { name: "Topic detail" }).waitFor();
     assert.equal((await subscribed).status(), 200);
+    const closed = await browser.newPage();
+    await closed.route(
+      "**/api/topic/subscribe?**",
+      (route) => route.fulfill({ status: 204 }),
+    );
+    await closed.goto(target);
+    await closed.getByText(
+      "Live topic updates stopped. Reopen this topic to reconnect.",
+    ).waitFor();
+    assert.equal(await closed.locator(".topic-detail h2").count(), 0);
+    await closed.close();
     assert.equal(
       targetRequests.some(({ pathname }) => pathname.endsWith("/api/topic")),
       false,

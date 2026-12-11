@@ -5,7 +5,11 @@ use crate::{Fault, Fuel, value::ScalarValue};
 mod array;
 mod json;
 mod keyed;
+#[cfg(feature = "text")]
+mod normalization;
 mod record;
+#[cfg(feature = "text")]
+mod regexp;
 mod rows;
 mod search;
 mod truth;
@@ -111,6 +115,24 @@ pub fn run(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result
 /// Executes search over a detached value payload.
 pub fn run_search(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     checked(op, args, fuel, search::run)
+}
+
+#[cfg(feature = "text")]
+pub fn run_text(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    checked(op, args, fuel, |op, args, fuel| {
+        match (op, args.as_slice()) {
+            ("normalize", [source, form]) => normalization::run(source, form, fuel),
+            ("normalize", _) => Err(Error::InvalidOperands),
+            ("test" | "exec" | "match" | "search" | "split" | "matchAll", [_, _, _])
+            | ("replace" | "replaceAll", [_, _, _, _]) => regexp::run(op, &args, fuel),
+            (
+                "test" | "exec" | "match" | "search" | "split" | "matchAll" | "replace"
+                | "replaceAll",
+                _,
+            ) => Err(Error::InvalidOperands),
+            _ => Err(Error::UnknownOperation),
+        }
+    })
 }
 
 fn checked(

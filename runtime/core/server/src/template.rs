@@ -208,6 +208,39 @@ pub(crate) struct ChildBinding {
     pub(crate) collection: String,
     pub(crate) table: String,
     pub(crate) owner: String,
+    pub(crate) filter: Map<String, Value>,
+    pub(crate) state: Option<ChildState>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildState {
+    pub(crate) relation: String,
+    pub(crate) defaults: Map<String, Value>,
+}
+
+fn primitive_field(value: &Value, field: &Value) -> bool {
+    match field.as_str() {
+        Some("boolean") => value.is_boolean(),
+        Some("string") => value.as_str().is_some_and(|text| text.len() <= 4096),
+        Some("integer") => value
+            .as_i64()
+            .is_some_and(|value| value.unsigned_abs() <= 9_007_199_254_740_991),
+        _ => false,
+    }
+}
+
+fn states_written(steps: &Value, relation: &str) -> bool {
+    steps
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|step| match step["op"].as_str() {
+            Some("put" | "delete") => step["table"] == relation,
+            Some("if") => {
+                states_written(&step["then"], relation) || states_written(&step["else"], relation)
+            }
+            _ => false,
+        })
 }
 
 fn child_binding(
@@ -231,6 +264,58 @@ fn child_binding(
         .as_str()
         .filter(|name| safe_name(name))
         .ok_or_else(invalid)?;
+    let filter = if let Some(filter) = projection.get("where") {
+        let fields = filter.as_object().ok_or_else(invalid)?;
+        if fields.iter().any(|(name, value)| {
+            !safe_name(name) || !primitive_field(value, &plan["tables"][table]["fields"][name])
+        }) {
+            return Err(invalid());
+        }
+        fields.clone()
+    } else {
+        Map::new()
+    };
+    let projected = projection["project"].as_array().ok_or_else(invalid)?;
+    let state = if let Some(state) = child.get("state") {
+        let object = state.as_object().ok_or_else(invalid)?;
+        let relation = state["relation"]
+            .as_str()
+            .filter(|name| safe_name(name) && *name != table)
+            .ok_or_else(invalid)?;
+        let defaults = state["defaults"].as_object().ok_or_else(invalid)?;
+        let spec = &plan["tables"][relation];
+        let fields = spec["fields"].as_object().ok_or_else(invalid)?;
+        if !only(object, &["relation", "defaults"])
+            || defaults.is_empty()
+            || defaults.len() > 32
+            || fields.len() != defaults.len() + 1
+            || fields.get("issuer") != Some(&Value::from("string"))
+            || spec["read"] != "issuer"
+            || spec["write"] != "issuer"
+            || plan["initial"].get(relation).is_some()
+            || defaults.iter().any(|(field, value)| {
+                !safe_name(field)
+                    || field.starts_with('$')
+                    || field == "issuer"
+                    || projected.iter().any(|name| name == field)
+                    || !primitive_field(value, &spec["fields"][field])
+            })
+            || plan["events"]
+                .as_object()
+                .ok_or_else(invalid)?
+                .iter()
+                .any(|(name, steps)| name != verb && states_written(steps, relation))
+        {
+            return Err(invalid());
+        }
+        Some(ChildState {
+            relation: relation.into(),
+            defaults: defaults.clone(),
+        })
+    } else {
+        None
+    };
+    let destination = state.as_ref().map_or(table, |state| &state.relation);
     let [write] = plan["events"][verb]
         .as_array()
         .map(Vec::as_slice)
@@ -242,12 +327,12 @@ fn child_binding(
     let signature = display["verbs"][verb]["args"]
         .as_object()
         .ok_or_else(invalid)?;
-    if !only(info, &["site", "collection", "verb", "owner"])
+    if !only(info, &["site", "collection", "verb", "owner", "state"])
         || child["collection"] != collection
         || projection["$"] != "rows"
         || !projection
             .as_object()
-            .is_some_and(|p| only(p, &["$", "table", "project", "sort"]))
+            .is_some_and(|p| only(p, &["$", "table", "project", "sort", "where"]))
         || !projection["project"].as_array().is_some_and(|fields| {
             fields.iter().any(|field| field == "$key")
                 && !fields.iter().any(|field| field == "$childBindings")
@@ -258,7 +343,7 @@ fn child_binding(
             .get(owner)
             .is_none_or(|arg| arg["type"] != "string" || arg["required"] != true)
         || write["op"] != "put"
-        || write["table"] != table
+        || write["table"] != destination
         || write["key"] != key
         || !write
             .as_object()
@@ -267,6 +352,14 @@ fn child_binding(
         return Err(invalid());
     }
     let fields = write["fields"].as_object().ok_or_else(invalid)?;
+    if state.as_ref().is_some_and(|state| {
+        fields.len() != state.defaults.len()
+            || fields
+                .keys()
+                .any(|field| !state.defaults.contains_key(field))
+    }) {
+        return Err(invalid());
+    }
     for value in fields.values() {
         if let Some(expression) = value.as_object() {
             match value["$"].as_str() {
@@ -277,11 +370,11 @@ fn child_binding(
                             .is_some_and(|arg| arg != owner && signature.contains_key(arg)) => {}
                 Some("get")
                     if only(expression, &["$", "table", "key", "field"])
-                        && value["table"] == table
+                        && value["table"] == destination
                         && value["key"] == key
                         && value["field"].as_str().is_some_and(|field| {
                             field != "issuer"
-                                && plan["tables"][table]["fields"].get(field).is_some()
+                                && plan["tables"][destination]["fields"].get(field).is_some()
                         }) => {}
                 _ => return Err(invalid()),
             }
@@ -296,6 +389,8 @@ fn child_binding(
             collection: collection.into(),
             table: table.into(),
             owner: owner.into(),
+            filter,
+            state,
         },
     ))
 }
@@ -673,6 +768,18 @@ pub(crate) fn check_display(
     };
     validator.list(template, 0, 0)?;
     check_child_placement(template, &validator.children, None)?;
+    let mut state_relations = std::collections::BTreeSet::new();
+    for binding in validator.children.values() {
+        if let Some(state) = &binding.state
+            && (!state_relations.insert(&state.relation)
+                || validator
+                    .children
+                    .values()
+                    .any(|other| other.table == state.relation))
+        {
+            return Err(invalid());
+        }
+    }
     Ok(validator.children)
 }
 

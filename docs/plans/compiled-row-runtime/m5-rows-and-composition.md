@@ -90,6 +90,11 @@ the same number of rows to open as a room with 120.
 - **Done when.** Each test a package below names fails for the reason it
   states, and the record lists which of the others already pass.
 
+- **Local evidence.** The
+  [composition acceptance](../../../runtime/core/tests/composition/child_occurrences.py)
+  covers default-only child reads, scoped writes, reorder, filtering, restart,
+  removal, and statically linked child code. See M5.3 for the tested boundaries.
+
 ### M5.2 Instances and bindings
 
 - [ ] **Goal.** Installing an instance records its plan, its owner, and one
@@ -105,6 +110,12 @@ the same number of rows to open as a room with 120.
 - **Tests.** T-DATA-10, T-DATA-18. A bound query over 10,000 rows with two
   matches sends two rows, counted at the source.
 
+- **Local evidence.** The operator resolves an independently compiled installed
+  child by plan and component digest. It validates the bound projection and
+  permanent relation and field IDs. Reordering the declarations does not affect
+  this check. The resolved child code is kept with its consumer. Durable value,
+  reference, and parameterized query binding rows remain open.
+
 ### M5.3 State owned by a row
 
 - [ ] **Goal.** A sub-pattern applied per row is one plan. Its state is one
@@ -118,6 +129,20 @@ the same number of rows to open as a room with 120.
   verifier.
 - **Tests.** T-DATA-7, T-DATA-8, T-DATA-15. Rows read to show 50 messages
   with state are the same at 120 and 10,000 messages.
+
+- **Local evidence.** The
+  [child occurrence acceptance](../../../runtime/core/tests/composition/child_occurrences.py)
+  compiles an authored card, installs a consumer of its pinned fragment, and
+  exercises both patterns in Chromium. A sorted, filtered issuer-owned
+  projection keeps the same child across reordering, hiding, showing, and
+  restarting. Default-only reads allocate no state row. A child write creates
+  sparse state, removal retires it, and reused cross-owner or hidden-row
+  handles are refused. The installer checks permanent field IDs independent of
+  their order before linking child code.
+- **Open.** The local code link does not install arbitrary input-binding rows
+  or dereference values in the provider. Shared-row per-user child state,
+  joins and groups as owners, dynamic instance collections, query inputs,
+  and D6-governed references still need executable evidence.
 
 ### M5.4 Collections of instances
 

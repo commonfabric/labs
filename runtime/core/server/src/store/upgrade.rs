@@ -65,7 +65,7 @@ struct Field {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Artifact {
-    plan: Value,
+    pub(super) plan: Value,
     collections: Value,
     pub(crate) field_lock: Value,
     pub(crate) source: Option<String>,

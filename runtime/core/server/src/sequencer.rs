@@ -15,7 +15,8 @@ use crate::{
     store::{Store, Turn},
 };
 
-// HTTP bodies are capped at 32 KiB, bounding a drain to 4 MiB of wire input.
+// Ordinary requests carry at most 32 KiB each. Composed sends can also hold
+// 8 MiB of file data each and share a separate four-request limit.
 const MAX_BATCH: usize = 128;
 const QUEUE_CAPACITY: usize = 1024;
 

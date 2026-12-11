@@ -1,10 +1,10 @@
 //! First installation is one writer transaction, including the plan's initial rows.
 
-use super::{Program, Store, collection_layout, open_space, upgrade::Artifact, windows};
+use super::{Program, Store, collection_layout, hash, open_space, upgrade::Artifact, windows};
 use crate::{Failure, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn check_catalog(db: &Connection, seeds: &BTreeMap<String, Program>) -> Result<()> {
     let tx = db.unchecked_transaction()?;
@@ -86,8 +86,148 @@ impl Program {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChildImport {
+    provider: String,
+    plan_digest: String,
+    component_digest: String,
+    site: String,
+}
+
+fn child_link_refused() -> Failure {
+    Failure::new(409, "The installed child does not match its pinned binding")
+}
+
+fn visit_child(node: &mut Value, site: &str, mut found: impl FnMut(&mut Value)) -> usize {
+    fn visit(node: &mut Value, site: &str, found: &mut dyn FnMut(&mut Value)) -> usize {
+        if let Some(items) = node.as_array_mut() {
+            return items.iter_mut().map(|item| visit(item, site, found)).sum();
+        }
+        if node["child"]["site"] == site {
+            found(node);
+            return 1;
+        }
+        if let Some(fields) = node.as_object_mut() {
+            return ["children", "item", "yes", "no"]
+                .iter()
+                .filter_map(|key| fields.get_mut(*key).map(|child| visit(child, site, found)))
+                .sum();
+        }
+        0
+    }
+    visit(node, site, &mut found)
+}
+
+fn field_ids(lock: &Value, relation: &str) -> Option<Value> {
+    let table = lock["relations"]
+        .as_array()?
+        .iter()
+        .find(|table| table["name"] == relation)?;
+    let columns = table["fields"]
+        .as_array()?
+        .iter()
+        .filter(|field| field["retired"] != true)
+        .map(|field| {
+            let id = field["id"].as_str()?;
+            Some((id, json!([field["storage"], field["type"]])))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    Some(json!([table["id"], columns]))
+}
+
+fn projected_fields(projection: &Value) -> Option<BTreeSet<&str>> {
+    projection["project"]
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect()
+}
+
 impl Store {
-    pub(crate) fn install_pattern(&mut self, name: &str, artifact: Artifact) -> Result<Value> {
+    fn link_child(&self, artifact: &mut Artifact) -> Result<()> {
+        let Some(display) = artifact.display.as_mut().and_then(Value::as_object_mut) else {
+            return Ok(());
+        };
+        let Some(import) = display.remove("childImport") else {
+            return Ok(());
+        };
+        let link: ChildImport =
+            serde_json::from_value(import.clone()).map_err(|_| child_link_refused())?;
+        let provider = self
+            .programs
+            .get(&link.provider)
+            .filter(|provider| provider.digest == link.plan_digest)
+            .ok_or_else(child_link_refused)?;
+        let mut template = provider.display["template"].clone();
+        let mut component = Value::Null;
+        if visit_child(&mut template, &link.site, |node| component = node.clone()) != 1 {
+            return Err(child_link_refused());
+        }
+        let verb = component["child"]["verb"]
+            .as_str()
+            .ok_or_else(child_link_refused)?
+            .to_owned();
+        let steps = provider.plan["events"]
+            .get(&verb)
+            .ok_or_else(child_link_refused)?
+            .clone();
+        if hash(json!([component, steps]).to_string().as_bytes()) != link.component_digest {
+            return Err(child_link_refused());
+        }
+        let binding = provider
+            .child_bindings
+            .get(&verb)
+            .filter(|binding| binding.site == link.site)
+            .ok_or_else(child_link_refused)?;
+        let state = binding.state.as_ref().ok_or_else(child_link_refused)?;
+        let lock = provider
+            .field_lock
+            .as_ref()
+            .ok_or_else(child_link_refused)?;
+        for relation in [&binding.table, &state.relation] {
+            if provider.plan["tables"].get(relation) != artifact.plan["tables"].get(relation)
+                || field_ids(lock, relation).ok_or_else(child_link_refused)?
+                    != field_ids(&artifact.field_lock, relation).ok_or_else(child_link_refused)?
+            {
+                return Err(child_link_refused());
+            }
+        }
+        let local_view = &artifact.plan["view"][&binding.collection];
+        if local_view["table"] != binding.table
+            || projected_fields(local_view)
+                != projected_fields(&provider.plan["view"][&binding.collection])
+            || display["verbs"][&verb] != provider.display["verbs"][&verb]
+        {
+            return Err(child_link_refused());
+        }
+        let mut inserted = false;
+        let template = display.get_mut("template").ok_or_else(child_link_refused)?;
+        if visit_child(template, &link.site, |node| {
+            if node["child"] == component["child"] && node["item"].is_null() {
+                node["item"] = component["item"].clone();
+                inserted = true;
+            }
+        }) != 1
+            || !inserted
+        {
+            return Err(child_link_refused());
+        }
+        let events = artifact.plan["events"]
+            .as_object_mut()
+            .ok_or_else(child_link_refused)?;
+        if events.insert(verb, steps).is_some() {
+            return Err(child_link_refused());
+        }
+        // Persist the linked code and its provenance together. Reopening the
+        // consumer verifies the stored program without re-resolving a name.
+        display.insert("linkedChild".into(), import);
+        Ok(())
+    }
+}
+
+impl Store {
+    pub(crate) fn install_pattern(&mut self, name: &str, mut artifact: Artifact) -> Result<Value> {
         if !crate::directory::valid_name(name)
             || artifact.source.as_ref().is_none_or(String::is_empty)
             || artifact
@@ -101,6 +241,7 @@ impl Store {
                 "Expected a pattern ID, source and display title",
             ));
         }
+        self.link_child(&mut artifact)?;
         let mut program = artifact.verified_program(false, false)?;
         let encoded = serde_json::to_string(&artifact)?;
         let tx = self

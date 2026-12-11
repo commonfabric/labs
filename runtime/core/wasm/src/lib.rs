@@ -59,7 +59,9 @@ mod browser {
     pub extern "C" fn run_operation(address: u32, len: u32) -> u64 {
         #[cfg(feature = "engine")]
         let execute = commonfabric_core_abi::run_operation;
-        #[cfg(not(feature = "engine"))]
+        #[cfg(all(not(feature = "engine"), feature = "text"))]
+        let execute = commonfabric_core_abi::run_text;
+        #[cfg(not(any(feature = "engine", feature = "text")))]
         let execute = commonfabric_core_abi::run_search;
         exchange(address, len, execute)
     }

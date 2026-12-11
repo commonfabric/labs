@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
-const [native, wasm, flowCli, searchWasm] = process.argv.slice(2);
+const [native, wasm, flowCli, searchWasm, textWasm] = process.argv.slice(2);
 assert(
   native && wasm,
   "Pass the paths to the native CLI and WebAssembly module",
@@ -362,6 +362,9 @@ if (flowCli) {
     ? (await WebAssembly.instantiate(await readFile(searchWasm))).instance
       .exports
     : undefined;
+  const text = textWasm
+    ? (await WebAssembly.instantiate(await readFile(textWasm))).instance.exports
+    : undefined;
   const units = (text) =>
     Array.from({ length: text.length }, (_, index) => text.charCodeAt(index));
   const encode = (value) => {
@@ -373,7 +376,9 @@ if (flowCli) {
     if (Array.isArray(value)) {
       return { kind: "array", value: value.map(encode) };
     }
-    if (value.kind === "undefined") return { kind: "undefined" };
+    if (value === undefined || value.kind === "undefined") {
+      return { kind: "undefined" };
+    }
     if (Object.hasOwn(value, "f64")) return { kind: "f64", value: value.f64 };
     if (Object.hasOwn(value, "utf16")) {
       return { kind: "utf16", value: value.utf16 };
@@ -397,7 +402,11 @@ if (flowCli) {
       inputs: input.map(encode),
       fuel,
     });
-    const core = family === "search" ? search : instance.exports;
+    const core = family === "search"
+      ? search
+      : family === "text"
+      ? text
+      : instance.exports;
     const wasmReply = exchange(core.run_operation, body, core);
     const cli = spawnSync(flowCli, ["--operation"], {
       input: body + "\n",
@@ -446,6 +455,7 @@ if (flowCli) {
       "boolean",
       "json",
       "string",
+      "regexp",
       "search",
     ]
   ) {
@@ -457,12 +467,18 @@ if (flowCli) {
     );
     counts[family] = 0;
     if (family === "search" && !search) continue;
+    if (family === "regexp" && !text) continue;
     for (let { operation, inputs, output } of cases) {
+      let destination = family === "regexp" ? "text" : family;
       if (family === "array" && !covered.has(operation)) continue;
       if (family === "string") {
-        if (operation !== "sort") continue;
-        operation = "sortText";
-        inputs = [inputs];
+        if (operation === "sort") {
+          destination = "array";
+          operation = "sortText";
+          inputs = [inputs];
+        } else if (operation === "normalize" && text) {
+          destination = "text";
+        } else continue;
       }
       if (family === "collection") inputs = ["id", ...inputs];
       if (family === "record") {
@@ -475,11 +491,7 @@ if (flowCli) {
         }
       }
       const result = exchangeOperation(
-        family === "collection"
-          ? "rows"
-          : family === "string"
-          ? "array"
-          : family,
+        family === "collection" ? "rows" : destination,
         operation,
         inputs,
       );
@@ -510,7 +522,8 @@ if (flowCli) {
     collection: 7,
     boolean: 40,
     json: 4,
-    string: 4,
+    string: text ? 8 : 4,
+    regexp: text ? 38 : 0,
     search: search ? 22 : 0,
   });
   if (search) {
@@ -567,6 +580,71 @@ if (flowCli) {
     ]]]).output,
     encode([["z", true], ["a", true]]),
   );
+  if (text) {
+    const source = "\u212b \ufb03 \uac01 e\u0315\u0300 a\ud800\u0301 \udc00 𝄞";
+    for (const form of ["NFC", "NFD", "NFKC", "NFKD"]) {
+      const result = exchangeOperation("text", "normalize", [source, form]);
+      assert.equal(result.ok, true);
+      assert.deepEqual(result.output, encode(source.normalize(form)));
+    }
+    reject("text", "normalize", ["e\u0301", "NFX"], "range_error");
+    reject("text", "normalize", ["e\u0301", "NFC"], "fuel_exhausted", 128);
+    const regex = (operation, pattern, flags, input, ...rest) => {
+      const result = exchangeOperation("text", operation, [
+        pattern,
+        flags,
+        input,
+        ...rest,
+      ]);
+      assert.equal(result.ok, true);
+      return result.output;
+    };
+    const float64Bits = (value) => {
+      const bits = new DataView(new ArrayBuffer(8));
+      bits.setFloat64(0, value);
+      return bits.getBigUint64(0).toString(16).padStart(16, "0");
+    };
+    const matchRecord = (match) => ({
+      match: Array.from(
+        match,
+        (part) => part === undefined ? { kind: "undefined" } : part,
+      ),
+      index: { f64: float64Bits(match.index) },
+      groups: match.groups === undefined ? { kind: "undefined" } : match.groups,
+    });
+    for (
+      const [pattern, flags, subject] of [
+        ["(?<prefix>a)?b", "g", "ab-b"],
+        ["a*?", "gu", "𝄞a"],
+        ["^.$", "gmu", "a\r\n\ud800\u2028𝄞"],
+        ["z.*X|z", "g", "z".repeat(64)],
+        ["(K|S)|\\b", "giu", "Kſ 𝄞k"],
+      ]
+    ) {
+      const value = new RegExp(pattern, flags);
+      assert.deepEqual(
+        regex("matchAll", pattern, flags, subject),
+        encode([...subject.matchAll(value)].map(matchRecord)),
+      );
+      const replacement = "$$-$&-$1-$<prefix>-$01-$9";
+      assert.deepEqual(
+        regex("replaceAll", pattern, flags, subject, replacement),
+        encode(subject.replaceAll(value, replacement)),
+      );
+    }
+    reject("text", "exec", ["(?=a)a", "", "aa"], "syntax_error");
+    reject("text", "exec", ["(a)\\1", "", "aa"], "syntax_error");
+    reject("text", "exec", ["(a?)*", "", "aa"], "syntax_error");
+    reject("text", "exec", ["^.$", "uu", "a"], "syntax_error");
+    reject("text", "exec", [".*", "", "a".repeat(4097)], "range_error");
+    reject(
+      "text",
+      "exec",
+      ["z.*X|z", "g", "z".repeat(64)],
+      "fuel_exhausted",
+      512,
+    );
+  }
   reject("array", "with", [[], plusZero, true], "range_error");
   reject("array", "filter", [[true], "fixture predicate"], "unknown_operation");
   reject("map", "get", [[], []], "invalid_operands");

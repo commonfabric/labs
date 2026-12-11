@@ -20,7 +20,7 @@ const CHECKLIST: &str = "fixtures/checklist.tsx";
 const TRACKER: &str = "implementation.html";
 const SHELL: &str = "index.html";
 const WASM: &str = "core.wasm";
-const SEARCH_WASM: &str = "search.wasm";
+const LAZY_WASM: &[(&str, &str)] = &[("search", "search.wasm"), ("text", "text.wasm")];
 const FORMAT: u32 = 2;
 
 const CLIENT_FILES: &[(&str, &str)] = &[
@@ -86,7 +86,8 @@ impl Inputs {
             .iter()
             .map(|(file, _)| *file)
             .chain(GENERATED.iter().map(|(file, _)| *file))
-            .chain([BINARY, CATALOG, CHECKLIST, SHELL, WASM, SEARCH_WASM]);
+            .chain([BINARY, CATALOG, CHECKLIST, SHELL, WASM])
+            .chain(LAZY_WASM.iter().map(|(_, file)| *file));
         if manifest.files.len() != expected.clone().count()
             || !expected
                 .into_iter()
@@ -199,14 +200,17 @@ impl Inputs {
             return Err("Invalid compiled host WebAssembly module".into());
         }
         files.insert(WASM.into(), ("application/wasm", wasm.into()));
-        let search = Self::core()
-            .join("target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm");
-        if self.0.is_some() || packaging || search.exists() {
-            let search = self.read_file(SEARCH_WASM, || search)?;
-            if !search.starts_with(b"\0asm\x01\0\0\0") {
-                return Err("Invalid compiled host search WebAssembly module".into());
+        for (target, file) in LAZY_WASM {
+            let path = Self::core().join(format!(
+                "target/{target}/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"
+            ));
+            if self.0.is_some() || packaging || path.exists() {
+                let wasm = self.read_file(file, || path)?;
+                if !wasm.starts_with(b"\0asm\x01\0\0\0") {
+                    return Err(format!("Invalid compiled host WebAssembly module: {file}").into());
+                }
+                files.insert((*file).into(), ("application/wasm", wasm.into()));
             }
-            files.insert(SEARCH_WASM.into(), ("application/wasm", search.into()));
         }
         let shell = self.read_file(SHELL, || Self::client().join(SHELL))?;
         files.insert(SHELL.into(), ("text/html; charset=utf-8", shell.into()));
