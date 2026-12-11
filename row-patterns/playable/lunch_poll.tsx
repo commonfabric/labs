@@ -13,6 +13,7 @@ import {
   countBy,
   type Integer,
   type LocalRelation,
+  rankedRows,
   requestId,
   require,
   rowKey,
@@ -437,42 +438,37 @@ export default pattern<Poll, Output>((
     cast: cast({ options, roster, periodVotes, periodRound }),
     clearMyVote: clearMyVote({ periodVotes, periodRound }),
     [UI]: template((view: Visible, verbs: Verbs) => (
-      <div className="stack poll-shell">
+      <div className="stack poll-shell poll-compact">
         <section className="panel poll-intro" aria-label="Poll details">
           <div className="poll-header">
             <h2>Where should we eat?</h2>
             {view.canManage && <span className="poll-host-badge">Host</span>}
           </div>
-          <p className="poll-period" data-poll-period=""></p>
-          <p className="meta">
-            {view.participants.length}
-            {" joined · "}
-            {view.options.length}
-            {" options"}
+          <p className="poll-meta">
+            <span className="poll-period" data-poll-period=""></span>
+            <span>
+              {view.participants.length}
+              {" joined · "}
+              {view.options.length}
+              {" options"}
+              <span data-poll-vote-count=""></span>
+            </span>
           </p>
-          {view.ranking.some((tally) =>
-            tally.red + tally.green + tally.yellow
-          ) &&
-            (
-              <section className="poll-leader" aria-label="Top choice">
-                <p className="poll-label">Top choice</p>
-                <h3>{view.ranking[0]?.title ?? ""}</h3>
-                <p className="meta">
-                  {view.ranking[0]?.green ?? 0}
-                  {" liked · "}
-                  {view.ranking[0]?.yellow ?? 0}
-                  {" neutral · "}
-                  {view.ranking[0]?.red ?? 0}
-                  {" ruled out"}
-                </p>
-              </section>
-            )}
+          <ol
+            className="poll-participants"
+            data-poll-participants=""
+            aria-label="Participants"
+          >
+          </ol>
         </section>
         {view.joined
           ? null
           : (
-            <section className="panel join" data-writer-only="">
+            <section className="panel join poll-join" data-writer-only="">
               <h2>Join the poll</h2>
+              {view.participants.length === 0 && (
+                <p className="meta">First to join becomes the host.</p>
+              )}
               <form className="form" onSubmit={submit(verbs.join)}>
                 <label className="field">
                   Your name<input name="name" maxLength={80} required />
@@ -481,55 +477,68 @@ export default pattern<Poll, Output>((
               </form>
             </section>
           )}
-        <section className="panel poll-visits" aria-label="Recent visits">
-          <h2>Recently eaten</h2>
-          {view.visitCount === 0 && (
-            <p className="meta">No visits recorded yet.</p>
+        {view.ranking.some((tally) =>
+          tally.red + tally.green + tally.yellow
+        ) &&
+          (
+            <section className="poll-leader" aria-label="Top choice">
+              <p className="poll-label">
+                <span aria-hidden="true">🏆</span> Top choice
+              </p>
+              <h3>{view.ranking[0]?.title ?? ""}</h3>
+              <p className="meta">
+                {view.ranking[0]?.green ?? 0}
+                {" liked · "}
+                {view.ranking[0]?.yellow ?? 0}
+                {" neutral · "}
+                {view.ranking[0]?.red ?? 0}
+                {" ruled out"}
+              </p>
+            </section>
           )}
-          {view.canManage && view.visitCount === 200 && (
-            <p role="status">
-              Visit history is full. Remove a visit to make room.
+        {view.options.length && (
+          <details className="poll-standings">
+            <summary>All options · ranked</summary>
+            <ol>
+              {view.ranking.map((item, index) => (
+                <li key={item.$key}>
+                  <span className="poll-standing-title">
+                    {"#" + (index + 1) + " " + item.title}
+                  </span>
+                  <span
+                    className="poll-tally green"
+                    aria-label={item.green + " liked"}
+                  >
+                    {item.green}
+                  </span>
+                  <span
+                    className="poll-tally yellow"
+                    aria-label={item.yellow + " neutral"}
+                  >
+                    {item.yellow}
+                  </span>
+                  <span
+                    className="poll-tally red"
+                    aria-label={item.red + " ruled out"}
+                  >
+                    {item.red}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </details>
+        )}
+        <section className="poll-ballot">
+          <h2>Vote on lunch options</h2>
+          {view.options.length === 0 && (
+            <p className="poll-empty">
+              {view.canManage
+                ? "Add the first option in the host controls."
+                : "No options yet."}
             </p>
           )}
-          <ol className="visit-list">
-            {view.recentVisits.map((visit) => (
-              <li key={visit.$key}>
-                <div>
-                  <h3>{visit.title}</h3>
-                  <p className="meta" data-visit-day={visit.day}></p>
-                  <p className="meta">
-                    {visit.green}
-                    {" liked · "}
-                    {visit.yellow}
-                    {" neutral · "}
-                    {visit.red}
-                    {" ruled out"}
-                  </p>
-                  {view.canManage && (
-                    <details data-writer-only="">
-                      <summary>{"Remove visit to " + visit.title}</summary>
-                      <button
-                        type="button"
-                        data-browser-activation=""
-                        onClick={() =>
-                          verbs.removeVisit({ visitId: visit.$key })}
-                      >
-                        Yes, remove visit
-                      </button>
-                    </details>
-                  )}
-                </div>
-              </li>
-            ))}
-          </ol>
-        </section>
-        <section className="panel">
-          <h2>Ranked lunch options</h2>
-          <p className="meta">
-            Fewer rule-outs rank first. Likes break ties.
-          </p>
           <ol className="ranking">
-            {view.ranking.map((item, index) => (
+            {rankedRows(view.ranking, view.options).map((item, index) => (
               <PollOptionCard
                 key={item.$key}
                 item={item}
@@ -545,8 +554,53 @@ export default pattern<Poll, Output>((
             ))}
           </ol>
         </section>
+        {view.visitCount && (
+          <section className="panel poll-visits" aria-label="Recent visits">
+            <h2>Recently eaten</h2>
+            {view.canManage && view.visitCount === 200 && (
+              <p role="status">
+                Visit history is full. Remove a visit to make room.
+              </p>
+            )}
+            <ol className="visit-list">
+              {view.recentVisits.map((visit) => (
+                <li key={visit.$key}>
+                  <div>
+                    <h3>{visit.title}</h3>
+                    <p className="meta" data-visit-day={visit.day}></p>
+                    <p className="meta">
+                      {visit.green}
+                      {" liked · "}
+                      {visit.yellow}
+                      {" neutral · "}
+                      {visit.red}
+                      {" ruled out"}
+                    </p>
+                    {view.canManage && (
+                      <details data-writer-only="">
+                        <summary>{"Remove visit to " + visit.title}</summary>
+                        <button
+                          type="button"
+                          data-browser-activation=""
+                          onClick={() =>
+                            verbs.removeVisit({ visitId: visit.$key })}
+                        >
+                          Yes, remove visit
+                        </button>
+                      </details>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
         {view.joined && (
-          <section className="panel" data-writer-only="" aria-label="Poll host">
+          <section
+            className="panel poll-host-controls"
+            data-writer-only=""
+            aria-label="Poll host"
+          >
             <h2>Poll host</h2>
             {view.canManage
               ? (
@@ -602,8 +656,7 @@ export default pattern<Poll, Output>((
                   <button
                     type="button"
                     data-browser-activation=""
-                    onClick={() =>
-                      verbs.claimHost({})}
+                    onClick={() => verbs.claimHost({})}
                   >
                     Claim host
                   </button>

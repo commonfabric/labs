@@ -47,6 +47,23 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   transactions of the length a request takes are open on other
   connections throughout.
 
+The stopped compiled host can move one populated installed public writer
+relation from JSON bodies to its checked primitive layout. The operator
+supplies the expected current executable digest. The writer fence and a
+single SQLite transaction cover validation, backfill, source deletion,
+descriptor and index installation. Reopen uses the normal typed path. The
+command refuses labeled stores and retains the existing plan, authorities,
+keys, revisions and receipts. See [operator use](../../../runtime/core/README.md).
+
+The disposable typed-board rehearsal converted 10,001 rows in 403 ms with
+the debug executable on macOS, including open and commit. A five-row priority
+window returned identical results and used 64 SQLite VM steps through the
+typed index and 43 steps through the existing JSON expression index. The fixture
+checks an invalid late row, interruption after source deletion, a second
+workload that stays JSON, and retry and authority after restart and restore.
+This case does not qualify online conversion, labeled migration, stable-media
+timing or the full page/decode counts of T-STORE-9.
+
 The local compiled host checks the main WAL passively at 4 MiB and on
 park. At the 8 MiB event-turn watermark, a space waits for its managed
 read snapshots before taking a shared writer worker. A separate

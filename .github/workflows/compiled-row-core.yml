@@ -95,6 +95,7 @@ jobs:
 
       - name: 🧪 Build and test natively
         run: |
+          python3 -B floors/test_report.py
           cargo build --workspace --locked
           cargo test --workspace --locked
 
@@ -146,6 +147,7 @@ jobs:
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
+          python3 -B server/tests/typed_conversion.py target/debug/commonfabric-row-server
           python3 -B server/tests/private_totals.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_comment_edits.py target/debug/commonfabric-row-server
@@ -203,6 +205,7 @@ jobs:
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/product_idea.py target/debug/commonfabric-row-server
+          python3 -B server/tests/local_chatbot.py target/debug/commonfabric-row-server
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &
           server_pid=$!

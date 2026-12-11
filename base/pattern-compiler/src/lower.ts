@@ -505,12 +505,22 @@ export class Lowering {
         eventSymbols,
         (child) => children.delete(child),
         new Set(
-          events.filter(([, steps]) =>
-            steps.some((step) =>
-              step.op === "schedule" && step.sink === "loopback"
-            )
-          ).map(([name]) => name),
+          events.filter(([, steps]) => steps.length === 0).map(([name]) =>
+            name
+          ),
         ),
+        new Map(events.flatMap(([verb, steps]) =>
+          steps.flatMap((step) => {
+            if (step.op !== "schedule" || step.sink !== "loopback") return [];
+            const expression = step.payload;
+            const field = expression && typeof expression === "object" &&
+                !Array.isArray(expression) && expression.$ === "arg" &&
+                typeof expression.name === "string"
+              ? expression.name
+              : undefined;
+            return [[verb, field] as const];
+          })
+        )),
         new Map(
           events.flatMap(([verb, steps]) =>
             steps.flatMap((step) =>

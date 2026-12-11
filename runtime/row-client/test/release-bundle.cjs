@@ -30,7 +30,9 @@ async function check(origin, arrayKernel) {
       new URL(response.url()).pathname === "/core.wasm"
     );
     await page.goto(origin + "/#lunch_poll");
-    await page.getByRole("heading", { name: "Ranked lunch options" }).waitFor();
+    await page.getByRole("heading", {
+      name: /^(?:Ranked lunch options|Vote on lunch options)$/,
+    }).waitFor();
     await page.getByLabel("Your name").fill("Release voter");
     await page.getByRole("button", { name: "Join", exact: true }).click();
     const result = await wasm;

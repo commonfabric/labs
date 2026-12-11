@@ -10,6 +10,7 @@ interface OptionCard {
   red: Integer;
   green: Integer;
   yellow: Integer;
+  rank: number;
 }
 
 interface PollCardModel {
@@ -33,16 +34,16 @@ export const PollOptionCard = forwardChildPattern(
     item: OptionCard,
     verbs: OptionActions,
     view: PollCardModel,
-    index: number,
+    _index: number,
   ) => (
     <li className="option" data-option={item.$key}>
-      <span className="rank" aria-label={"Rank " + (index + 1)}>
-        {index + 1}
+      <span className="rank" aria-label={"Rank " + item.rank}>
+        {"#" + item.rank}
       </span>
-      <div>
+      <div className="poll-option-info">
         <h3>{item.title}</h3>
         {view.canManage && (
-          <details data-writer-only="">
+          <details className="poll-option-admin" data-writer-only="">
             <summary>{"Remove " + item.title}</summary>
             <p>
               Remove this option and hide its votes from the poll?
@@ -50,7 +51,8 @@ export const PollOptionCard = forwardChildPattern(
             <button
               type="button"
               data-browser-activation=""
-              onClick={() => verbs.removeOption({})}
+              onClick={() =>
+                verbs.removeOption({})}
             >
               Yes, remove
             </button>
@@ -59,6 +61,7 @@ export const PollOptionCard = forwardChildPattern(
         {(view.visitCount === 200 ? false : view.canManage) && (
           <button
             type="button"
+            className="poll-visit-button"
             data-writer-only=""
             aria-label={"Log that we went to " + item.title +
               " (host)"}
@@ -76,69 +79,71 @@ export const PollOptionCard = forwardChildPattern(
           {" ruled out"}
         </p>
       </div>
-      <div className="votes">
-        <cf-button
-          type="button"
-          id={"vote-green-" + item.$key}
-          className="vote green"
-          data-readonly="disabled"
-          aria-label={"Like " + item.title}
-          aria-pressed={view.ownVotes.some((v) =>
-            v.optionId === item.$key && v.color === "green"
-          )}
-          disabled={!view.joined}
-          onClick={() => verbs.cast({ color: "green" })}
-        >
-          Like
-        </cf-button>
-        <cf-button
-          type="button"
-          id={"vote-yellow-" + item.$key}
-          className="vote yellow"
-          data-readonly="disabled"
-          aria-label={"Neutral " + item.title}
-          aria-pressed={view.ownVotes.some((v) =>
-            v.optionId === item.$key && v.color === "yellow"
-          )}
-          disabled={!view.joined}
-          onClick={() => verbs.cast({ color: "yellow" })}
-        >
-          Neutral
-        </cf-button>
-        <cf-button
-          type="button"
-          id={"vote-red-" + item.$key}
-          className="vote red"
-          data-readonly="disabled"
-          aria-label={"Rule out " + item.title}
-          aria-pressed={view.ownVotes.some((v) =>
-            v.optionId === item.$key && v.color === "red"
-          )}
-          disabled={!view.joined}
-          onClick={() => verbs.cast({ color: "red" })}
-        >
-          Rule out
-        </cf-button>
-        {view.ownVotes.some((v) => v.optionId === item.$key) && (
-          <button
+      {view.joined && (
+        <div className="votes">
+          <cf-button
             type="button"
-            className="text-button"
+            id={"vote-green-" + item.$key}
+            className="vote green"
             data-readonly="disabled"
-            aria-label={view.ownVotes.some((v) =>
-                v.optionId === item.$key && v.color === "green"
-              )
-              ? "Clear my green vote"
-              : view.ownVotes.some((v) =>
-                  v.optionId === item.$key && v.color === "yellow"
-                )
-              ? "Clear my yellow vote"
-              : "Clear my red vote"}
-            onClick={() => verbs.clearMyVote({})}
+            aria-label={"Like " + item.title}
+            aria-pressed={view.ownVotes.some((v) =>
+              v.optionId === item.$key && v.color === "green"
+            )}
+            disabled={!view.joined}
+            onClick={() => verbs.cast({ color: "green" })}
           >
-            Clear my vote
-          </button>
-        )}
-      </div>
+            <span aria-hidden="true">🟢</span>
+          </cf-button>
+          <cf-button
+            type="button"
+            id={"vote-yellow-" + item.$key}
+            className="vote yellow"
+            data-readonly="disabled"
+            aria-label={"Neutral " + item.title}
+            aria-pressed={view.ownVotes.some((v) =>
+              v.optionId === item.$key && v.color === "yellow"
+            )}
+            disabled={!view.joined}
+            onClick={() => verbs.cast({ color: "yellow" })}
+          >
+            <span aria-hidden="true">🟡</span>
+          </cf-button>
+          <cf-button
+            type="button"
+            id={"vote-red-" + item.$key}
+            className="vote red"
+            data-readonly="disabled"
+            aria-label={"Rule out " + item.title}
+            aria-pressed={view.ownVotes.some((v) =>
+              v.optionId === item.$key && v.color === "red"
+            )}
+            disabled={!view.joined}
+            onClick={() => verbs.cast({ color: "red" })}
+          >
+            <span aria-hidden="true">🔴</span>
+          </cf-button>
+          {view.ownVotes.some((v) => v.optionId === item.$key) && (
+            <button
+              type="button"
+              className="text-button"
+              data-readonly="disabled"
+              aria-label={view.ownVotes.some((v) =>
+                  v.optionId === item.$key && v.color === "green"
+                )
+                ? "Clear my green vote"
+                : view.ownVotes.some((v) =>
+                    v.optionId === item.$key && v.color === "yellow"
+                  )
+                ? "Clear my yellow vote"
+                : "Clear my red vote"}
+              onClick={() => verbs.clearMyVote({})}
+            >
+              Clear my vote
+            </button>
+          )}
+        </div>
+      )}
     </li>
   ),
 );

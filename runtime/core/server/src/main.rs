@@ -936,6 +936,25 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    if env::args().nth(1).as_deref() == Some("--convert-typed-relation") {
+        const USAGE: &str = "Usage: commonfabric-row-server --convert-typed-relation DATABASE WORKLOAD RELATION EXPECTED_DIGEST";
+        args.next();
+        let database = PathBuf::from(args.next().ok_or(USAGE)?);
+        let workload = args.next().ok_or(USAGE)?;
+        let relation = args.next().ok_or(USAGE)?;
+        let digest = args.next().ok_or(USAGE)?;
+        if args.next().is_some() || !database.is_file() {
+            return Err(USAGE.into());
+        }
+        let mut store =
+            Store::open(&database, load_workloads(&inputs)?).map_err(|failure| failure.message)?;
+        let report = store
+            .convert_typed_relation(&workload, &relation, &digest)
+            .map_err(|failure| failure.message)?;
+        println!("{report}");
+        return Ok(());
+    }
+
     if env::args().nth(1).as_deref() == Some("--upgrade-workload") {
         args.next();
         let database = PathBuf::from(args.next().ok_or("Pass an existing database file")?);
@@ -1225,6 +1244,8 @@ fn routes(app: App) -> Router {
         .route("/api/remote/{name}/event", post(peers::fenced_event))
         .route("/api/bindings/{name}", get(binding::read))
         .route("/api/changes", get(changes))
+        .route("/api/dialog", get(subscription::dialog))
+        .route("/api/dialog/subscribe", get(subscription::dialog_stream))
         .route("/api/subscribe", get(subscription::subscribe))
         .route("/plans/{file}", get(plan))
         .route("/implementation", get(implementation_status))

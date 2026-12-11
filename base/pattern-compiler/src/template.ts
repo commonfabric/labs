@@ -32,7 +32,12 @@ export type TemplateNode =
     };
     field?: string;
   }
-  | { rows: { slot: string }; key: "$key"; item: TemplateNode }
+  | {
+    rows: { slot: string };
+    order?: { slot: string };
+    key: "$key";
+    item: TemplateNode;
+  }
   | { presentation: "fabrichat" | "topics"; children: TemplateNode[] }
   | {
     child: {
@@ -53,7 +58,8 @@ export type TemplateNode =
   }
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
   | { effectText: string }
-  | { effectRecord: string; children: TemplateNode[] };
+  | { effectRecord: string; children: TemplateNode[] }
+  | { effectDialog: string; prompt: string; clear?: string };
 
 function localLink(value: Value): boolean {
   if (typeof value === "string") return value.startsWith("#");
@@ -162,7 +168,8 @@ export function lowerTemplate(
   refuse: Refuse,
   eventSymbols: ReadonlyMap<ts.Symbol, string>,
   useChild: (child: ts.Symbol) => void,
-  loopbackVerbs: ReadonlySet<string>,
+  emptyVerbs: ReadonlySet<string>,
+  loopbackVerbs: ReadonlyMap<string, string | undefined>,
   recordVerbs: ReadonlyMap<
     string,
     Readonly<Record<string, "string" | "number" | "boolean">>
@@ -1024,6 +1031,49 @@ export function lowerTemplate(
         if (!hole) continue;
         if (
           ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
+          intrinsic(hole.expression, "effectDialog")
+        ) {
+          const [target, field, clear] = hole.arguments;
+          if (
+            presentation || scope.current !== model ||
+            (hole.arguments.length !== 2 && hole.arguments.length !== 3) ||
+            !ts.isStringLiteral(field)
+          ) {
+            return refuse(
+              hole,
+              "Bind a root dialog to one explicit text argument",
+            );
+          }
+          const name = verb(target, scope);
+          if (
+            loopbackVerbs.get(name) !== field.text ||
+            verbs[name]?.args[field.text]?.type !== "string" ||
+            streamBindings.has(name)
+          ) {
+            return refuse(
+              hole,
+              "Bind a dialog once to its scheduled text argument",
+            );
+          }
+          const clearing = clear ? verb(clear, scope) : undefined;
+          if (
+            clearing && (!emptyVerbs.has(clearing) ||
+              Object.keys(verbs[clearing]?.args ?? {}).length !== 0 ||
+              streamBindings.has(clearing))
+          ) {
+            return refuse(clear, "Bind durable Clear to one empty caller verb");
+          }
+          streamBindings.add(name);
+          if (clearing) streamBindings.add(clearing);
+          children.push({
+            effectDialog: name,
+            prompt: field.text,
+            ...(clearing ? { clear: clearing } : {}),
+          });
+          continue;
+        }
+        if (
+          ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
           intrinsic(hole.expression, "effectRecord")
         ) {
           const [target, render] = hole.arguments;
@@ -1155,7 +1205,21 @@ export function lowerTemplate(
           ts.isPropertyAccessExpression(hole.expression) &&
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
-          const rows = scalar(hole.expression.expression, scope);
+          const list = hole.expression.expression;
+          const ranked = !scope.child && scope.current === model &&
+            ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
+            intrinsic(list.expression, "rankedRows");
+          if (ranked && list.arguments.length !== 2) {
+            return refuse(list, "Supply ranked and display-order collections");
+          }
+          const rows = scalar(ranked ? list.arguments[0] : list, scope);
+          const order = ranked ? scalar(list.arguments[1], scope) : undefined;
+          if (
+            ranked &&
+            (!order || typeof order !== "object" || !("slot" in order))
+          ) {
+            return refuse(list, "Bind a projected keyed order");
+          }
           const mapper = hole.arguments[0];
           if (
             (scope.child || !adapter && scope.current !== model) || !rows ||
@@ -1176,6 +1240,9 @@ export function lowerTemplate(
           }
           children.push({
             rows,
+            ...(order && typeof order === "object" && "slot" in order
+              ? { order }
+              : {}),
             key: "$key",
             item: node(
               mapper.body,

@@ -9,11 +9,15 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from unittest.mock import patch
 from uuid import uuid4
 
 from http_acceptance import Actor, running_server
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from backup import backup
+from shutil import copyfile
 
 ROOT = Path(__file__).resolve().parents[4]
 WORKLOAD = "lunch_poll"
@@ -49,12 +53,14 @@ def check(binary, browser):
     assert sha256(prior_plan).hexdigest() == "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
     assert prior["plan"] == current["plan"]
     card = json.loads((playable / "history/lunch_poll-v7-card.json").read_bytes())
+    activated = json.loads((playable / "history/lunch_poll-v7-activation.json").read_bytes())
     assert card["plan"] == prior["plan"]
     assert prior["display"]["template"] == card["display"]["template"]
-    assert current["display"]["template"] != card["display"]["template"]
-    assert current["fieldLock"]["revision"] == 12 and card["fieldLock"]["revision"] == 11
+    assert activated["plan"] == card["plan"] and activated["fieldLock"]["revision"] == 12
+    assert current["display"]["template"] != activated["display"]["template"]
+    assert current["fieldLock"]["revision"] == 13 and card["fieldLock"]["revision"] == 11
     assert current["display"]["sourceModules"][MODULE] == (playable / MODULE).read_text()
-    assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 2}
+    assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 3}
     with tempfile.TemporaryDirectory(prefix="row-lunch-card-") as folder:
         directory = Path(folder)
         db = directory / "poll.sqlite"
@@ -91,6 +97,17 @@ def check(binary, browser):
             assert host.event(WORKLOAD, "cast", green, event_id=green_id) == cast_receipt
             assert guest.event(WORKLOAD, "cast", yellow, event_id=yellow_id) == guest_receipt
             assert f"<h2>{MODULE}</h2>" in source_page(port)
+        deployed = directory / "activated-v7.json"
+        deployed.write_text(json.dumps(activated))
+        subprocess.check_output([binary, "--upgrade-workload", db, WORKLOAD, deployed])
+        with running_server(binary, db, port):
+            assert host.event(WORKLOAD, "cast", green, event_id=green_id) == cast_receipt
+            host.event(WORKLOAD, "logVisit", {"optionId": "salad"})
+        old = durable(db)
+        original = db
+        db = directory / "copied-poll.sqlite"
+        backup(original, db, binary=binary)
+        copyfile(str(original) + ".restore.sqlite", str(db) + ".restore.sqlite")
         report = json.loads(subprocess.check_output(
             [binary, "--upgrade-workload", db, WORKLOAD], text=True,
         ))
@@ -103,7 +120,8 @@ def check(binary, browser):
             assert f"<h2>{MODULE}</h2>" in source_page(port)
             assert host.view(WORKLOAD)["ownVotes"] == [green]
             assert guest.view(WORKLOAD)["ownVotes"] == [yellow]
-            assert durable(db) == old
+            assert durable(db) == old and durable(original) == old
+            assert host.view(WORKLOAD)["recentVisits"][0]["title"] == "Salad"
             if browser:
                 subprocess.run(
                     ["node", "runtime/row-client/test/lunch-card.cjs", f"http://127.0.0.1:{port}/"],

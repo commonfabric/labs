@@ -495,6 +495,29 @@ function compileEffectText(verb) {
   };
 }
 
+function compileEffectDialog({ effectDialog, prompt, clear }) {
+  return (parent, before, _initial, host) => {
+    const region = parent.ownerDocument.createElement("section");
+    region.setAttribute("aria-label", "Dialog");
+    parent.insertBefore(region, before);
+    const unregister = host.bindEffectDialog?.(
+      effectDialog,
+      prompt,
+      region,
+      clear,
+    );
+    return {
+      first: region,
+      last: region,
+      update() {},
+      dispose() {
+        unregister?.();
+        region.remove();
+      },
+    };
+  };
+}
+
 function compileEffectRecord({ effectRecord, children }) {
   return (parent, before, _initial, host) => {
     const region = parent.ownerDocument.createElement("div");
@@ -539,7 +562,33 @@ function compileList(template) {
     const items = new Map();
     const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
-      const rows = read(template.rows, scope) ?? [];
+      let rows = read(template.rows, scope) ?? [];
+      if (template.order) {
+        if (!Array.isArray(rows)) rows = [];
+        const ranks = new Map(rows.map((row, index) => [
+          identity(row),
+          { ...row, rank: index + 1 },
+        ]));
+        const ordering = read(template.order, scope);
+        const order = Array.isArray(ordering) ? ordering : [];
+        const seen = new Set();
+        const arranged = [];
+        for (const row of order) {
+          const key = identity(row);
+          if (ranks.has(key) && !seen.has(key)) {
+            seen.add(key);
+            arranged.push(ranks.get(key));
+          }
+        }
+        if (
+          order.length === rows.length && arranged.length === rows.length &&
+          ranks.size === rows.length
+        ) {
+          rows = arranged;
+        } else {
+          rows = rows.map((row, index) => ({ ...row, rank: index + 1 }));
+        }
+      }
       const keys = new Set();
       for (const row of rows) {
         const key = identity(row);
@@ -692,6 +741,8 @@ function compile(template) {
       ? compileList(template)
       : Object.hasOwn(template, "effectText")
       ? compileEffectText(template.effectText)
+      : Object.hasOwn(template, "effectDialog")
+      ? compileEffectDialog(template)
       : Object.hasOwn(template, "effectRecord")
       ? compileEffectRecord(template)
       : Object.hasOwn(template, "test")

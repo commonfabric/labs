@@ -12,7 +12,9 @@ async function open(browser, origin, cookie) {
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   await page.goto(new URL("/#lunch_poll", origin).href);
-  await page.getByRole("heading", { name: "Ranked lunch options" }).waitFor();
+  await page.getByRole("heading", {
+    name: /^(?:Ranked lunch options|Vote on lunch options)$/,
+  }).waitFor();
   return page;
 }
 
@@ -24,9 +26,10 @@ function intent(page, action) {
   });
 }
 
-async function click(page, button, action, args) {
+async function click(page, button, action, args, keyboard = false) {
   const response = intent(page, action);
-  await button.click();
+  if (keyboard) await button.press("Enter");
+  else await button.click();
   const saved = await response;
   assert.equal(saved.status(), 200);
   assert.deepEqual(saved.request().postDataJSON().args, args);
@@ -100,11 +103,54 @@ async function check(origin, cookies) {
       0,
     );
 
+    const originalBallot = await guest.locator(".poll-ballot [data-option]")
+      .evaluateAll((cards) => cards.map((card) => card.dataset.option));
+    assert.deepEqual(originalBallot, [
+      "noodles",
+      "salad",
+      "tacos",
+      "pizza",
+      "sushi",
+      "dumplings",
+      "soup",
+      "curry",
+      "sandwiches",
+      "falafel",
+    ]);
+    await guest.setViewportSize({ width: 320, height: 760 });
+    for (const choice of ["Like", "Neutral", "Rule out"]) {
+      const target = guestNoodles.getByRole("button", {
+        name: choice + " Noodles",
+      });
+      const bounds = await target.boundingBox();
+      assert.ok(
+        bounds && bounds.y < 760 && bounds.x + bounds.width <= 320,
+        choice,
+      );
+    }
+    assert.equal(
+      await guest.evaluate(() => document.documentElement.scrollWidth),
+      320,
+    );
+    const retained = await guestNoodles.elementHandle();
+
     await click(
       guest,
       guestNoodles.getByRole("button", { name: "Rule out Noodles" }),
       "cast",
       { color: "red", optionId: "noodles" },
+      true,
+    );
+    await guestNoodles.getByLabel("Rank 10", { exact: true }).waitFor();
+    assert.ok(
+      await retained.evaluate((element) =>
+        element === document.querySelector('[data-option="noodles"]')
+      ),
+    );
+    assert.deepEqual(
+      await guest.locator(".poll-ballot [data-option]")
+        .evaluateAll((cards) => cards.map((card) => card.dataset.option)),
+      originalBallot,
     );
     await hostNoodles.getByText("1 liked · 0 neutral · 1 ruled out").waitFor();
     await click(
@@ -143,6 +189,50 @@ async function check(origin, cookies) {
       { optionId: "tacos" },
     );
     await guest.locator('[data-option="tacos"]').waitFor({ state: "detached" });
+    const observed = await browser.newPage({
+      viewport: { width: 320, height: 760 },
+    });
+    await observed.goto(new URL("/?plan=lunch_poll&role=reader", origin).href);
+    await observed.locator('#content[data-view-source="authoritative"]')
+      .waitFor();
+    assert.equal(
+      await observed.getByRole("button", { name: "Join" }).count(),
+      0,
+    );
+    assert.equal(
+      await observed.getByRole("button", { name: /^(Like|Neutral|Rule out) / })
+        .count(),
+      0,
+    );
+    assert.equal(
+      await observed.getByRole("region", { name: "Poll host" }).count(),
+      0,
+    );
+    const existing = await host.locator(".poll-ballot [data-option]")
+      .evaluateAll((cards) => cards.map((card) => card.dataset.option));
+    for (const optionId of existing) {
+      const response = await host.request.post(
+        new URL("/api/event", origin).href,
+        {
+          data: {
+            id: crypto.randomUUID(),
+            workload: "lunch_poll",
+            action: "removeOption",
+            args: { optionId },
+          },
+        },
+      );
+      assert.equal(response.status(), 200);
+    }
+    await observed.getByText("No options yet.", { exact: true }).waitFor();
+    await host.getByText("Add the first option in the host controls.", {
+      exact: true,
+    }).waitFor();
+    assert.equal(
+      await observed.getByRole("region", { name: "Top choice" }).count(),
+      0,
+    );
+    await observed.close();
   } finally {
     await browser.close();
   }

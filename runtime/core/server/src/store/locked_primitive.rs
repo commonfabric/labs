@@ -1,4 +1,4 @@
-//! Physical column bindings for first installations with verified primitive fields.
+//! Physical column bindings for relations with verified primitive fields.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -476,6 +476,132 @@ pub(super) fn check(db: &Connection, workload: &str, program: &Program) -> Resul
         db.prepare_cached(&format!("SELECT {fields} FROM {table} LIMIT 0"))?;
     }
     Ok(())
+}
+
+impl super::Store {
+    pub(crate) fn convert_typed_relation(
+        &mut self,
+        workload: &str,
+        relation: &str,
+        expected_digest: &str,
+    ) -> Result<Value> {
+        let refused = || {
+            Failure::new(
+                409,
+                "Conversion requires the current installed public writer relation",
+            )
+        };
+        let mut program = self.programs.get(workload).cloned().ok_or_else(refused)?;
+        if program.digest != expected_digest
+            || !program.compiled.all_rows_visible()
+            || program.predict
+            || program.observation.is_some()
+            || program.embedding.is_some()
+            || !program.child_bindings.is_empty()
+            || program.plan["tables"][relation]["write"] != "writer"
+        {
+            return Err(refused());
+        }
+
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        self.writer.check_epoch(&tx)?;
+        if super::has_cfc_metadata(&tx)? {
+            return Err(Failure::new(409, "Conversion requires an unlabeled store"));
+        }
+        let installed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crr_installed_patterns WHERE name=?1 AND digest=?2)
+             AND EXISTS(SELECT 1 FROM spaces WHERE workload=?1 AND scope='' AND plan_hash=?2)
+             AND NOT EXISTS(SELECT 1 FROM spaces WHERE workload=?1 AND scope<>'')",
+            params![workload, expected_digest],
+            |row| row.get(0),
+        )?;
+        if !installed || super::transform::staged(&tx, workload)? {
+            return Err(refused());
+        }
+
+        check(&tx, workload, &program)?;
+        let existing: BTreeMap<_, _> = layouts(&tx, workload)?.into_iter().collect();
+        let mut eligible: BTreeMap<_, _> =
+            eligible_layouts(workload, &program)?.into_iter().collect();
+        let layout = eligible.remove(relation).ok_or_else(refused)?;
+        if existing.contains_key(relation) {
+            return Ok(serde_json::json!({
+                "workload":workload, "relation":relation, "digest":expected_digest,
+                "converted":false, "rows":0
+            }));
+        }
+        let layout_count: usize =
+            tx.query_row("SELECT count(*) FROM crr_primitive_layout", [], |row| {
+                row.get(0)
+            })?;
+        if layout_count >= 496 {
+            return Err(Failure::new(
+                409,
+                "SQLite compatibility view is out of relation slots",
+            ));
+        }
+        layout.install(&tx, workload, relation)?;
+
+        let mut copied = 0;
+        {
+            let mut select = tx.prepare(
+                "SELECT row_key,body,(SELECT count(*) FROM json_each(body))
+                 FROM rows WHERE workload=? AND scope='' AND relation=? ORDER BY row_key",
+            )?;
+            let mut rows = select.query(params![workload, relation])?;
+            while let Some(row) = rows.next()? {
+                let key = super::row_storage::text(row, 0)?;
+                let source = super::row_storage::text(row, 1)?;
+                let body: Map<String, Value> = serde_json::from_str(source)?;
+                if body.len() != row.get::<_, usize>(2)?
+                    || !program.compiled.valid_stored_row(relation, key, &body)
+                {
+                    return Err(Failure::new(
+                        409,
+                        "Invalid existing row for typed conversion",
+                    ));
+                }
+                layout.write(&tx, workload, "", key, &body)?;
+                copied += 1;
+            }
+        }
+        let deleted = tx.execute(
+            "DELETE FROM rows WHERE workload=? AND scope='' AND relation=?",
+            params![workload, relation],
+        )?;
+        if copied == 0 || deleted != copied {
+            return Err(Failure::new(409, "Conversion requires existing JSON rows"));
+        }
+        tx.execute(
+            "INSERT INTO crr_primitive_layout VALUES(?,?,?)",
+            params![workload, relation, serde_json::to_string(&layout)?],
+        )?;
+        let mut legacy = legacy_relations(&tx, workload)?.unwrap_or_default();
+        legacy.extend(
+            eligible
+                .into_keys()
+                .filter(|name| !existing.contains_key(name)),
+        );
+        legacy.remove(relation);
+        tx.execute(
+            "INSERT INTO crr_primitive_legacy VALUES(?,?)
+             ON CONFLICT(workload) DO UPDATE SET relations=excluded.relations",
+            params![workload, serde_json::to_string(&legacy)?],
+        )?;
+        super::row_storage::refresh_view(&tx)?;
+        super::row_storage::mark_typed(&tx, super::row_storage::TYPED_SCHEMA_VERSION)?;
+        check(&tx, workload, &program)?;
+        program.install_windows(workload, &tx)?;
+        tx.commit()?;
+
+        self.programs.insert(workload.to_owned(), program);
+        Ok(serde_json::json!({
+            "workload":workload, "relation":relation, "digest":expected_digest,
+            "converted":true, "rows":copied
+        }))
+    }
 }
 
 pub(super) struct Cutover {

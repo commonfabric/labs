@@ -32,7 +32,12 @@ const editedChatRoot = "Lunch moved to one";
 const editedChatReply = "I can make one.";
 const first = (page, title) =>
   page.waitForFunction(
-    (title) => document.querySelector(".option h3")?.textContent === title,
+    (title) => {
+      const summary = document.querySelector(".poll-standing-title");
+      return summary
+        ? summary.textContent === "#1 " + title
+        : document.querySelector(".option h3")?.textContent === title;
+    },
     title,
   );
 const eventMatches = (request, action) =>
@@ -207,9 +212,21 @@ async function verifyReader(browser) {
     await homeTab(page, "Profile");
     assert.equal(await btn(page, "Create profile").count(), 0);
     await open(page, "lunch_poll");
-    await page.getByRole("heading", { name: "Ranked lunch options" }).waitFor();
+    await page.getByRole("heading", {
+      name: /^(?:Ranked lunch options|Vote on lunch options)$/,
+    }).waitFor();
     assert.equal(await btn(page, "Join").count(), 0);
-    assert.equal(await btn(page, "Like Noodles").isDisabled(), true);
+    const votes = page.getByRole("button", {
+      name: /^(?:Like|Neutral|Rule out) Noodles$/,
+    });
+    if (await page.locator(".poll-compact").count()) {
+      assert.equal(await votes.count(), 0);
+    } else {
+      assert.equal(await votes.count(), 3);
+      for (const vote of await votes.all()) {
+        assert.equal(await vote.isDisabled(), true);
+      }
+    }
     console.log(
       "Reader can search and view each workload with write controls unavailable",
     );
@@ -553,7 +570,7 @@ async function verifyOfflineRoleChange(browser) {
     );
     await joinConfirmed(c, "Cam");
     await a.getByRole("region", { name: "Poll details" })
-      .getByText("3 joined · 10 options", { exact: true }).waitFor();
+      .getByText(/^3 joined · 10 options(?: · \d+ votes? today)?$/).waitFor();
     await committedCast(
       a,
       "Like Tacos",

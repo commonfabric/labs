@@ -59,3 +59,8 @@ population. sqlite-vec stays optional in this diagnostic crate. The recorded
 comparison should be repeated on the reference hardware before making this a
 production storage selection.
 [Upstream Rust extension registration](https://github.com/asg017/sqlite-vec/blob/main/site/using/rust.md)
+
+The on-disk nearest target uses F23 for the selected ordinary table. The report
+also prints the sqlite-vec alternative, the 1,000-class trials, F10 column
+loading and the three-browser summed work. Missing or unqualified companion
+observations keep the reference gate open.

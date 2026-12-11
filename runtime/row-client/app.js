@@ -1042,13 +1042,41 @@ function showPollPeriod(period) {
   if (days.length === 0) return;
   const visitDate = new Intl.DateTimeFormat("en-US", {
     dateStyle: "medium",
-    timeZone: period.timezone,
+    timeZone: "UTC",
   });
   for (const day of days) {
-    const instant = Number(day.dataset.visitDay);
-    if (!Number.isFinite(instant) || instant <= 0) continue;
-    const text = visitDate.format(instant);
+    const calendarDay = Number(day.dataset.visitDay);
+    if (!Number.isSafeInteger(calendarDay) || calendarDay <= 0) continue;
+    const text = visitDate.format(calendarDay * 86_400_000);
     if (day.textContent !== text) day.textContent = text;
+  }
+}
+
+function showPollParticipation(view) {
+  const count = content.querySelector("[data-poll-vote-count]");
+  if (count && Array.isArray(view.ranking)) {
+    const total = view.ranking.reduce(
+      (sum, row) => sum + row.green + row.yellow + row.red,
+      0,
+    );
+    const text = " · " + total + (total === 1 ? " vote today" : " votes today");
+    if (Number.isSafeInteger(total) && count.textContent !== text) {
+      count.textContent = text;
+    }
+  }
+  const strip = content.querySelector("[data-poll-participants]");
+  if (strip && Array.isArray(view.participants)) {
+    const names = view.participants.map(({ name }) => name);
+    if (
+      strip.children.length !== names.length ||
+      names.some((name, index) => strip.children[index]?.textContent !== name)
+    ) {
+      strip.replaceChildren(...names.map((name) => {
+        const entry = document.createElement("li");
+        entry.textContent = name;
+        return entry;
+      }));
+    }
   }
 }
 
@@ -1171,7 +1199,10 @@ function render() {
     );
     content.dataset.template = "built-in";
   } else mounted.update(legacyTemplates.models[workload](view, context));
-  if (workload === "lunch_poll") showPollPeriod(state.view.period);
+  if (workload === "lunch_poll") {
+    showPollPeriod(state.view.period);
+    showPollParticipation(view);
+  }
   if (workload === "home") showHomeTab();
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });

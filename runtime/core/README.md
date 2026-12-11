@@ -116,6 +116,28 @@ a plan by itself to `install(ptr, len)` and then use
 `evaluate_prepared(ptr, len)` for requests that omit the plan. A failed
 installation clears the instance’s prepared plan.
 
+## Restoring an installed relation's typed layout
+
+Stop the compiled server and back up the database before converting a populated
+JSON relation from an older installation. Pass the current digest returned by
+installation or store inspection.
+
+```sh
+commonfabric-row-server --convert-typed-relation DATABASE WORKLOAD RELATION EXPECTED_DIGEST
+```
+
+The command supports a field-locked primitive relation with public reads and
+writer access in a local unlabeled installed workload with one public instance.
+It uses the store's normal writer fence, verified row schema, typed writer and
+read index. It copies the original keys and values in one SQLite transaction and
+leaves the plan digest, revisions and event receipts in place. It reports the
+committed row count. Repeating a successful conversion reports
+`converted: false` and zero rows. Restart the server normally after conversion.
+
+The [disposable rehearsal](server/tests/typed_conversion.py) tests rollback,
+reopen, writer and reader behavior, exact retries, an untouched sibling and
+backup restore. The operation holds the writer for the scan and commit.
+
 ## Declared flow checks
 
 The stateless CORE-99 entry point is `commonfabric_core_abi::check_flows`. The

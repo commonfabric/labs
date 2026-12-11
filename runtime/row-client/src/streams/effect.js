@@ -5,7 +5,7 @@ function subscribe(id, base) {
   );
 }
 
-export function displayEffectText(node, id) {
+export function displayEffectText(node, id, status) {
   const events = subscribe(id, node.ownerDocument.baseURI);
   let closed = false;
   const append = ({ data }) => {
@@ -14,14 +14,15 @@ export function displayEffectText(node, id) {
     try {
       part = JSON.parse(data);
     } catch {
-      close();
+      disconnect();
       return;
     }
     if (typeof part !== "string" || node.data.length + part.length > 32768) {
-      close();
+      disconnect();
       return;
     }
     node.appendData(part);
+    status?.chunk();
   };
   const settle = ({ data }) => {
     if (closed) return;
@@ -29,7 +30,7 @@ export function displayEffectText(node, id) {
     try {
       result = JSON.parse(data);
     } catch {
-      close();
+      disconnect();
       return;
     }
     close();
@@ -39,6 +40,7 @@ export function displayEffectText(node, id) {
     ) {
       node.data = result.text;
     }
+    status?.settled(result?.kind);
   };
   const close = () => {
     closed = true;
@@ -47,8 +49,13 @@ export function displayEffectText(node, id) {
   };
   events.addEventListener("chunk", append);
   events.addEventListener("settled", settle);
+  function disconnect() {
+    if (closed) return;
+    close();
+    status?.disconnected();
+  }
   // Revocation and connection loss both end the partial display.
-  events.addEventListener("error", close);
+  events.addEventListener("error", disconnect);
   return close;
 }
 
@@ -95,4 +102,144 @@ export function displayEffectRecord(update, id) {
     } else update(empty);
   }, { once: true });
   return close;
+}
+
+const MAX_TURNS = 12;
+
+export function mountEffectDialog(region, durable) {
+  const doc = region.ownerDocument;
+  const transcript = doc.createElement("ol");
+  transcript.setAttribute("aria-label", "Messages");
+  const pending = doc.createElement("p");
+  pending.setAttribute("role", "status");
+  pending.textContent = "Ready";
+  const clearButton = doc.createElement("button");
+  clearButton.type = "button";
+  clearButton.textContent = "Clear";
+  const turns = new Map();
+  function clear() {
+    for (const turn of turns.values()) turn.close();
+    turns.clear();
+    transcript.replaceChildren();
+    pending.textContent = "Ready";
+  }
+  if (durable) clearButton.dataset.writerOnly = "";
+  clearButton.addEventListener("click", durable ? durable.clear : clear);
+  region.append(transcript, pending, clearButton);
+
+  function message(speaker) {
+    const node = doc.createElement("li");
+    node.dataset.speaker = speaker;
+    const label = doc.createElement("strong");
+    label.textContent = speaker === "user" ? "You: " : "Assistant: ";
+    const text = doc.createTextNode("");
+    node.append(label, text);
+    return { node, text };
+  }
+
+  function refresh() {
+    pending.textContent = [...turns.values()].some((item) => item.pending)
+      ? "Generating..."
+      : "Ready";
+  }
+
+  function append(id, prompt, response = { kind: "pending" }) {
+    if (turns.has(id) || typeof prompt !== "string" || prompt.length > 32768) {
+      return;
+    }
+    if (turns.size === MAX_TURNS) {
+      const [oldest, turn] = turns.entries().next().value;
+      turn.close();
+      turn.user.remove();
+      turn.assistant.remove();
+      turns.delete(oldest);
+    }
+    const user = message("user");
+    const assistant = message("assistant");
+    user.text.data = prompt;
+    assistant.node.hidden = true;
+    transcript.append(user.node, assistant.node);
+    const turn = {
+      user: user.node,
+      assistant: assistant.node,
+      pending: true,
+      close() {},
+      settle(kind, text = assistant.text.data) {
+        assistant.node.hidden = false;
+        if (kind === "text") assistant.text.data = text;
+        else if (kind === "error") {
+          assistant.text.data = "The assistant is unavailable.";
+        } else if (kind === "cancelled") {
+          assistant.text.data = "Request cancelled.";
+        } else assistant.text.data = "No confirmed response.";
+        turn.pending = false;
+        refresh();
+      },
+    };
+    turns.set(id, turn);
+    if (response.kind === "pending") {
+      turn.close = displayEffectText(assistant.text, id, {
+        chunk() {
+          assistant.node.hidden = false;
+        },
+        settled: (kind) => turn.settle(kind),
+        disconnected: durable ? () => {} : clear,
+      });
+      refresh();
+    } else {
+      turn.settle(response.kind, response.text);
+    }
+  }
+
+  function reconcile(snapshot) {
+    if (!Array.isArray(snapshot.turns) || snapshot.turns.length > MAX_TURNS) {
+      return;
+    }
+    const visible = new Set(snapshot.turns.map(({ id }) => id));
+    for (const [id, turn] of turns) {
+      if (visible.has(id)) continue;
+      turn.close();
+      turn.user.remove();
+      turn.assistant.remove();
+      turns.delete(id);
+    }
+    for (const { id, prompt, response } of snapshot.turns) {
+      if (!/^cfrow1:[a-f0-9]{64}$/.test(id) || !response?.kind) continue;
+      const turn = turns.get(id);
+      if (!turn) append(id, prompt, response);
+      else if (response.kind !== "pending") {
+        turn.close();
+        turn.settle(response.kind, response.text);
+      }
+    }
+    refresh();
+  }
+
+  let watch;
+  function setFresh(fresh) {
+    if (!fresh) {
+      watch?.close();
+      watch = undefined;
+      clear();
+    } else if (!watch) {
+      const subscription = watch = new EventSource(durable.url);
+      subscription.addEventListener("message", ({ data }) => {
+        if (watch !== subscription) return;
+        let snapshot;
+        try {
+          snapshot = JSON.parse(data);
+        } catch {
+          setFresh(false);
+          return;
+        }
+        if (snapshot.unavailable) setFresh(false);
+        else reconcile(snapshot);
+      });
+      subscription.addEventListener("error", () => {
+        if (watch === subscription) clear();
+      });
+    }
+  }
+
+  return { clear, append, setFresh };
 }

@@ -226,6 +226,13 @@ impl CompiledPlan {
             .all(|table| matches!(table.read, Read::All))
     }
 
+    /// Checks one stored row against the verified relation schema.
+    pub fn valid_stored_row(&self, relation: &str, key: &str, row: &Map<String, Value>) -> bool {
+        self.tables
+            .get(relation)
+            .is_some_and(|table| table.validate_row(key, row))
+    }
+
     /// Evaluates a request that omits the already installed plan.
     pub fn evaluate(&self, request: Value) -> Value {
         message(

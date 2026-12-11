@@ -221,6 +221,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   least 300 samples, and every target row has its floor in the table
   above.
 
+The results script uses F23 for the ordinary-table on-disk nearest search
+selected in M4.10. It reports F20 separately so the cost of sqlite-vec's
+partitioned lookup remains visible. The gate also checks the 1,000-class
+measurements, F10 and the summed browser work accompanying F15c. Their
+local samples are available. Reference-machine qualification remains open.
+
 ### M0.8 The results script, and the M0 record
 
 - [ ] **Goal.** One script runs every control and every floor at one commit

@@ -103,6 +103,101 @@ impl Drop for Watch {
     }
 }
 
+#[derive(Clone, serde::Deserialize)]
+pub(crate) struct DialogQuery {
+    workload: String,
+    verb: String,
+}
+
+pub(crate) async fn dialog(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<DialogQuery>,
+) -> Result<axum::Json<Value>> {
+    let token = cookie(&headers, &app.cookie_name);
+    app.with_store(move |db| {
+        let (_, view) = db.read_dialog(token.as_deref(), &query.workload, &query.verb)?;
+        Ok(axum::Json(view))
+    })
+    .await
+}
+
+pub(crate) async fn dialog_stream(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<DialogQuery>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let watches = app.changes.watches.clone();
+    let (mut view, mut watch) = app
+        .with_store({
+            let token = token.clone();
+            let query = query.clone();
+            move |db| {
+                let (scope, view) =
+                    db.read_dialog(token.as_deref(), &query.workload, &query.verb)?;
+                let watch = watches.register(scope)?;
+                Ok((view, watch))
+            }
+        })
+        .await?;
+    let (send, receive) = mpsc::channel(1);
+    send.try_send(view.clone()).map_err(Failure::internal)?;
+    tokio::spawn(async move {
+        let scope = watch.scope.clone();
+        let receiver = watch.receiver.as_mut().expect("registered dialog receiver");
+        loop {
+            let dirty = tokio::select! {
+                _ = send.closed() => return,
+                changed = receiver.changed() => if changed.is_ok() { true } else { return },
+                _ = tokio::time::sleep(Duration::from_secs(2)) => false,
+            };
+            let Ok(permit) = send.reserve().await else {
+                return;
+            };
+            if dirty {
+                receiver.borrow_and_update();
+            }
+            let token = token.clone();
+            let query = query.clone();
+            let scope = scope.clone();
+            let updated = app
+                .with_store(move |db| {
+                    let actor = authenticated(db, token.as_deref())?;
+                    if actor.id != scope.scope.split('/').next().unwrap_or_default() {
+                        return Err(Failure::new(403, "Dialog session changed"));
+                    }
+                    if !dirty {
+                        return Ok(None);
+                    }
+                    let (current, view) =
+                        db.read_dialog(token.as_deref(), &query.workload, &query.verb)?;
+                    if current != scope {
+                        return Err(Failure::new(404, "Dialog unavailable"));
+                    }
+                    Ok(Some(view))
+                })
+                .await;
+            match updated {
+                Ok(Some(next)) if next != view => {
+                    view = next;
+                    permit.send(view.clone());
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    permit.send(json!({"unavailable":true}));
+                    return;
+                }
+            }
+        }
+    });
+    let stream = ReceiverStream::new(receive)
+        .map(|frame| Ok::<_, Infallible>(Frame::default().data(frame.to_string())));
+    Ok(Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
 fn revision(reply: &Value) -> Result<u64> {
     reply["revision"]
         .as_u64()

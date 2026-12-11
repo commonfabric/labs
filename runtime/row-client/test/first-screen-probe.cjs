@@ -5,7 +5,7 @@ const address = process.env.ROW_SMOKE_PORT;
 assert.ok(address, "A disposable row server port is required");
 const origin = "http://127.0.0.1:" + address;
 const screens = [
-  ["lunch_poll", "Ranked lunch options", true],
+  ["lunch_poll", /^(?:Ranked lunch options|Vote on lunch options)$/, true],
   ["fabrichat", "General", true, true],
   ["home", "My Spaces", true],
   ["topics", "Board", true, true],

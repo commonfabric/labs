@@ -12,6 +12,7 @@ pub(crate) mod chat_files;
 mod collection_layout;
 #[cfg(test)]
 mod crash_tests;
+mod dialog;
 mod effects;
 mod embedding;
 mod event_source;
@@ -92,6 +93,7 @@ pub(crate) struct Program {
     pub(crate) source_file: Option<String>,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
+    pub(crate) dialogs: BTreeMap<String, dialog::Binding>,
     child_bindings: BTreeMap<String, crate::template::ChildBinding>,
     private_space: bool,
     predict: bool,
@@ -180,6 +182,7 @@ impl Program {
             source_file: None,
             source: None,
             display: Arc::default(),
+            dialogs: BTreeMap::new(),
             child_bindings: BTreeMap::new(),
         })
     }
@@ -619,6 +622,7 @@ impl Store {
         commonfabric_core_store::labels::install_schema(&db).map_err(Failure::internal)?;
         commonfabric_core_store::effects::install_schema(&db).map_err(Failure::internal)?;
         effects::install_scheduled(&db)?;
+        dialog::install(&db)?;
         collection_layout::install_schema(&db)?;
         Ok(db)
     }
@@ -1608,6 +1612,18 @@ fn apply_event(
             output = json!({"ok":false,"error":{"code":"refused","message":"Scheduled effect unavailable"}});
         }
     }
+    let dialog = if output["ok"] == true
+        && scope.is_empty()
+        && !program.private_space
+        && admission.incoming.is_none()
+        && admission.fence.is_none()
+        && tool.is_none()
+        && undo.is_none()
+    {
+        dialog::admit(tx, program, event, &actor.id, ingress, effect_id.as_deref())?
+    } else {
+        None
+    };
     let (mut reply, status, changed) = if output["ok"] == true {
         retire_children(tx, name, scope, program, &mut output["patches"])?;
         nearest::apply(tx, name, scope, program, &output["patches"])?;
@@ -1737,9 +1753,11 @@ fn apply_event(
     Ok(Turn {
         reply,
         status,
-        change: changed.then(|| Change {
-            workload: name.to_owned(),
-            scope: scope.to_owned(),
+        change: dialog.or_else(|| {
+            changed.then(|| Change {
+                workload: name.to_owned(),
+                scope: scope.to_owned(),
+            })
         }),
     })
 }

@@ -20,7 +20,7 @@ async function check(origin) {
       });
     }
     const watch = peer.getByRole("region", { name: "Recent visits" });
-    await watch.getByText("No visits recorded yet.").waitFor();
+    await watch.waitFor({ state: "detached" });
     assert.equal(
       await peer.getByRole("button", {
         name: "Log that we went to Noodles (host)",
@@ -41,7 +41,16 @@ async function check(origin) {
     await watch.getByText("0 liked · 1 neutral · 0 ruled out").waitFor();
     const date = watch.locator("[data-visit-day]");
     await watch.getByText(/^[A-Z][a-z]{2} \d+, \d{4}$/u).waitFor();
-    assert.ok(Number(await date.getAttribute("data-visit-day")) > 0);
+    const calendarDay = Number(await date.getAttribute("data-visit-day"));
+    assert.ok(calendarDay > 0);
+    const format = new Intl.DateTimeFormat("en-US", {
+      dateStyle: "medium",
+      timeZone: "UTC",
+    });
+    assert.equal(
+      await date.textContent(),
+      format.format(calendarDay * 86_400_000),
+    );
     const hostDate = host.getByRole("region", { name: "Recent visits" })
       .locator(
         "[data-visit-day]",
@@ -71,7 +80,7 @@ async function check(origin) {
 
     await remove.click();
     await confirm.click();
-    await watch.getByText("No visits recorded yet.").waitFor();
+    await watch.waitFor({ state: "detached" });
   } finally {
     await browser.close();
   }

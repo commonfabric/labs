@@ -132,6 +132,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   const localForms = new Map();
   const drafts = new Map();
   const effectSlots = new Map();
+  const dialogs = new Set();
   let state;
   let mounted;
   function registerEffect(verb, connect) {
@@ -192,6 +193,68 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
         (display, id) => display.displayEffectRecord(update, id),
       );
     },
+    bindEffectDialog(verb, prompt, region, clear) {
+      if (clear) {
+        let disposed = false;
+        let dialog;
+        const refresh = () => dialog?.setFresh(state.fresh);
+        dialogs.add(refresh);
+        // deno-lint-ignore cf-imports/no-inline-module-import -- only dialog templates load this reader
+        void import("../streams/effect.js").then(({ mountEffectDialog }) => {
+          if (disposed) return;
+          const url = new URL(
+            "api/dialog/subscribe",
+            region.ownerDocument.baseURI,
+          );
+          url.search = new URLSearchParams({ workload: descriptor.id, verb });
+          dialog = mountEffectDialog(region, {
+            url,
+            clear: () => {
+              if (state.canWrite && !state.saving) send(clear, {}, () => {});
+            },
+          });
+          refresh();
+        }).catch(() => {
+          if (!disposed) fail("Could not open the local dialog.");
+        });
+        return () => {
+          disposed = true;
+          dialogs.delete(refresh);
+          dialog?.setFresh(false);
+        };
+      }
+
+      let mountedDialog;
+      let disposed = false;
+      let generation = 0;
+      // deno-lint-ignore cf-imports/no-inline-module-import -- only dialog templates load this reader
+      const ready = import("../streams/effect.js").then(
+        ({ mountEffectDialog }) => {
+          if (!disposed) mountedDialog = mountEffectDialog(region);
+        },
+      ).catch(() => {
+        if (!disposed) fail("Could not open the local dialog.");
+      });
+      const show = (id, args) => {
+        if (!id) {
+          generation++;
+          mountedDialog?.clear();
+          return;
+        }
+        const current = generation;
+        void ready.then(() => {
+          if (!disposed && state.fresh && generation === current) {
+            mountedDialog?.append(id, args[prompt]);
+          }
+        });
+      };
+      effectSlots.set(verb, show);
+      return () => {
+        disposed = true;
+        show();
+        effectSlots.delete(verb);
+      };
+    },
     action(verb, supplied, _key, reset, local, child) {
       if (local) {
         invokeLocal?.(verb, supplied, reset);
@@ -228,7 +291,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
           state.fresh && typeof id === "string" &&
           /^cfrow1:[a-f0-9]{64}$/.test(id)
         ) {
-          effectSlots.get(verb)?.(id);
+          effectSlots.get(verb)?.(id, args);
         }
       });
     },
@@ -237,6 +300,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
     update(next) {
       state = next;
       if (!next.fresh) { for (const show of effectSlots.values()) show(); }
+      for (const refresh of dialogs) refresh();
       visible.dataset.canWrite = String(next.canWrite);
       if (mounted) mounted.update(next.view);
       else {mounted = mountTemplate(

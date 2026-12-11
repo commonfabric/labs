@@ -799,12 +799,14 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
                 || home_rename
                 || topic_comment
                 || option_removal && name == "removeOption"
+                || event.as_array().is_some_and(Vec::is_empty)
+                    && new.dialogs.values().any(|dialog| &dialog.clear == name)
                 || owned_delete_only(event, &new.plan)
                 || owned_append_to_new_relation(event, &new.plan)
                     .is_some_and(|relation| unbound.remove(relation));
             if !changes.is_empty() || !reviewed {
                 return Err(refused(
-                    "An added event must only delete one actor-owned row or append to a new issuer relation",
+                    "An added event must only delete one actor-owned row, append to a new issuer relation, or clear its caller's dialog",
                 ));
             }
             added.push(name.clone());
@@ -902,6 +904,7 @@ impl Artifact {
             super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
                 crate::template::check_display(display, &program.plan, trusted)?;
+            program.dialogs = super::dialog::bindings(display, &program.plan);
             if super::child_viewers::enabled(&program)
                 && (program.private_space
                     || program.predict

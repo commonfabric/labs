@@ -54,9 +54,9 @@ def browser_message(browser, kind):
 
 
 @contextmanager
-def run_browser(port, writer, outsider):
+def run_browser(port, writer, outsider, script="product-idea.cjs"):
     with subprocess.Popen(
-        ["node", "runtime/row-client/test/product-idea.cjs", f"http://127.0.0.1:{port}"],
+        ["node", f"runtime/row-client/test/{script}", f"http://127.0.0.1:{port}"],
         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as browser:
         try:

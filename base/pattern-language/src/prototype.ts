@@ -195,6 +195,12 @@ export declare function template<
   render: (values: PresentationModels[Kind], verbs: Verbs) => Element,
 ): Element;
 
+/** Gives each row its one-based rank, then renders it in another keyed collection's order. */
+export declare function rankedRows<Row extends { $key: string }>(
+  rows: readonly Row[],
+  order: readonly { $key: string }[],
+): (Omit<Row, "rank"> & { rank: number })[];
+
 /** Binds a template form's named string fields to an exported verb. */
 export declare function submit<Event>(
   verb: (event: Event) => void,
@@ -295,5 +301,12 @@ export declare function scheduleLoopbackEmbedding(payload: string): void;
 
 /** Displays the text response to this browser's latest accepted loopback verb. */
 export declare function effectText<Event>(verb: (event: Event) => void): string;
+
+/** Shows caller-owned turns from this mounted view's accepted local text requests. */
+export declare function effectDialog<Event extends object>(
+  verb: (event: Event) => void,
+  field: keyof Event & string,
+  clear?: (event: Record<never, never>) => void,
+): string;
 
 export { nearest, type NearestResult, toVector } from "./search.ts";

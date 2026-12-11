@@ -498,6 +498,24 @@ number. Typed effects run in the native host. The optional WebAssembly
 external effects. The default browser asset uses server-authorized projections
 for these patterns.
 
+The [local Chatbot sample](../../../row-patterns/samples/local-chatbot.tsx)
+binds `effectDialog(verbs.send, "text", verbs.clear)` to the explicitly
+submitted prompt and an empty, authored Clear event. This installs a
+caller-private transcript with at most twelve turns. The index stores references
+to admitted event receipts and authorized effect responses. No prompt copy is
+stored in the index. `GET /api/dialog` and its `/api/dialog/subscribe` stream
+take `workload` and `verb` and derive the actor from the session. The stream
+updates other tabs of the same caller and reattaches when the page reopens.
+Clear records an ingress cursor. A reply admitted before Clear cannot reappear
+when it settles.
+
+The stopped `--upgrade-workload` command can add the durable Clear binding to
+the prior transient sample. The existing send receipts still replay and their
+terminal effects retain ordinary access. Earlier browser-local transcripts have
+no durable Clear information, so the host starts the durable transcript empty.
+The test accepts the previous artifact through `--previous` to rehearse this
+cutover.
+
 The derived request scheduler remains gated on the specification ruling for a
 read that causes a durable write and exposes a viewer's demand to a sink.
 

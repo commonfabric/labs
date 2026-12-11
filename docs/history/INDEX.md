@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Keeping a lunch ballot in place](development/2026-12-10-compiled-row-lunch-ballot-and-storage.md) — 2026-12-10, mobile voting, a populated storage conversion, corrected local floors and caller-private dialog history.
+
 - [What a reviewed Chat send proves](development/2026-12-10-compiled-row-reviewed-chat-and-child-upgrades.md) — 2026-12-10, composer and authorship gaps, installed component upgrades and event-owned effects.
 
 - [First document, shared room favorites and protected ballots](development/2026-12-10-compiled-row-first-document-and-shared-home.md) — 2026-12-10, reviewed response ordering, membership-scoped preferences and executable identity.

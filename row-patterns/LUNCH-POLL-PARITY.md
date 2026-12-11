@@ -61,6 +61,36 @@ independent Chromium sessions. The authored confirmation buttons for option
 removal, visit removal, host claim, and vote reset require trusted browser
 activation. Server authorization continues to check the host role.
 
+## Ballot layout and ordering
+
+The compact Lunch screen follows the original white question and calendar
+header, amber join panel, green winner card, numbered single-column ballot and
+blue host controls. It shows actual local participant names and the current
+tally total. On small screens the workspace links, status and source link use
+less vertical space. The ranked overview is an explicit disclosure to keep the
+ballot actionable on a phone. The original keeps this overview open. History
+follows the ballot and appears only when it has entries. Visit dates display the
+stored day as a civil date.
+
+The compiled template uses the existing ranked and insertion-order projections.
+`rankedRows` verifies that both are keyed array projections. It preserves the
+original ranked position and uses the durable option key to render each card in
+the insertion order. A missing or mismatched order leaves all ranked rows in
+their existing rank order. It never rekeys a card from a title or a list index.
+Revoting changes the winner and rank without moving the ballot controls.
+
+The stopped display-only upgrade advances V7 through the retained revision 12 to
+revision 13. The executable digest and stable field identities are unchanged.
+The browser rehearsal covers host controls, three labeled vote colors at 320 px,
+keyboard recasting, exact own-vote clearing, observer and zero-option rendering,
+and rank movement with stable ballot nodes.
+
+The original profile-backed join, profile links and named vote swatches use
+authority and data the compiled projection does not carry. Names here are roster
+snapshots. Cuisine thumbnails are generated and only an explicit host keep
+action makes them shared. This layout has no stored image or approved
+image-generation binding. It renders each option without an image.
+
 ## Host option removal
 
 The host can confirm removing an active option. The compiled handler deletes

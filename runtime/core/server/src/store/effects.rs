@@ -133,7 +133,8 @@ impl Store {
             .effect_fixture
             .as_ref()
             .and_then(|fixture| fixture.embedding.as_ref());
-        let change = embedding::finish(&tx, id, profile, &self.programs)?;
+        let change = embedding::finish(&tx, id, profile, &self.programs)?
+            .or(super::dialog::finished(&tx, id)?);
         mark_finished(&tx, id)?;
         #[cfg(test)]
         super::crash_tests::point("effect-before-finish");

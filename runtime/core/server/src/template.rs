@@ -340,6 +340,21 @@ pub(crate) fn child_verbs(child: &Value) -> Result<Vec<&str>> {
     Ok(verbs)
 }
 
+fn keyed_projection(value: &Value) -> bool {
+    match value["$"].as_str() {
+        Some("rows") => value["project"]
+            .as_array()
+            .is_some_and(|fields| fields.iter().any(|field| field == "$key")),
+        Some("sort") => keyed_projection(&value["rows"]),
+        Some("map") => {
+            value["value"]["$key"]["$"] == "item"
+                && value["value"]["$key"]["field"] == "$key"
+                && keyed_projection(&value["rows"])
+        }
+        _ => false,
+    }
+}
+
 fn child_binding(
     plan: &Value,
     display: &Value,
@@ -701,6 +716,7 @@ impl<'a> Validator<'a> {
                 "action",
                 "field",
                 "effectText",
+                "effectDialog",
                 "effectRecord",
                 "rows",
                 "child",
@@ -709,6 +725,55 @@ impl<'a> Validator<'a> {
             .any(|member| object.contains_key(*member))
         {
             return Err(invalid());
+        }
+        if let Some(effect) = object.get("effectDialog") {
+            let verb = effect
+                .as_str()
+                .filter(|verb| safe_name(verb))
+                .ok_or_else(invalid)?;
+            let prompt = node["prompt"]
+                .as_str()
+                .filter(|name| safe_name(name))
+                .ok_or_else(invalid)?;
+            let scheduled = self.plan["events"][verb].as_array().is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step["op"] == "schedule"
+                        && step["sink"] == "loopback"
+                        && step["payload"]["$"] == "arg"
+                        && step["payload"]["name"] == prompt
+                })
+            });
+            if !only(object, &["effectDialog", "prompt", "clear"])
+                || row
+                || self.presentation.is_some()
+                || self.display["verbs"][verb]["args"][prompt]["type"] != "string"
+                || !scheduled
+                || !self.stream_bindings.insert(verb)
+            {
+                return Err(invalid());
+            }
+            if let Some(clear) = object.get("clear") {
+                let clear = clear
+                    .as_str()
+                    .filter(|name| safe_name(name))
+                    .ok_or_else(invalid)?;
+                if !self.plan["events"][clear]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                    || !self.display["verbs"][clear]["args"]
+                        .as_object()
+                        .is_some_and(Map::is_empty)
+                    || !self.plan["events"][verb].as_array().is_some_and(|steps| {
+                        steps
+                            .iter()
+                            .all(|step| matches!(step["op"].as_str(), Some("schedule" | "require")))
+                    })
+                    || !self.stream_bindings.insert(clear)
+                {
+                    return Err(invalid());
+                }
+            }
+            return Ok(());
         }
         if let Some(effect) = object.get("effectRecord") {
             let verb = effect
@@ -758,13 +823,24 @@ impl<'a> Validator<'a> {
         }
         if let Some(rows) = object.get("rows") {
             if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
-                || !only(object, &["rows", "key", "item"])
+                || !only(object, &["rows", "order", "key", "item"])
                 || node["key"] != "$key"
                 || slot(rows).is_none()
             {
                 return Err(invalid());
             }
             self.value(rows, depth, row, false)?;
+            if let Some(order) = object.get("order") {
+                let source = slot(rows).ok_or_else(invalid)?;
+                let ordering = slot(order).ok_or_else(invalid)?;
+                if row
+                    || !keyed_projection(&self.plan["view"][source])
+                    || !keyed_projection(&self.plan["view"][ordering])
+                {
+                    return Err(invalid());
+                }
+                self.value(order, depth, false, false)?;
+            }
             if let Some(child) = node["item"].get("child") {
                 if row
                     || self.presentation.is_some()
@@ -1030,6 +1106,38 @@ pub(crate) fn check_display(
 mod tests {
     use super::check_display;
     use serde_json::json;
+
+    #[test]
+    fn ordered_list_only_uses_keyed_projected_arrays() {
+        let rows = json!({"$":"rows","table":"options","project":["$key","title"]});
+        let ranking = json!({"$":"sort","rows":{"$":"map","rows":rows,
+            "value":{"$key":{"$":"item","field":"$key"}}}});
+        let ranked = json!({"rows":{"slot":"ranking"},"order":{"slot":"options"},"key":"$key",
+                            "item":{"tag":"li","attrs":{},"children":[{"slot":"rank"}]}});
+        let display = json!({"template":[ranked]});
+        assert!(
+            check_display(
+                &display,
+                &json!({"view":{"ranking":ranking,"options":rows}}),
+                None,
+            )
+            .is_ok()
+        );
+        for order in [
+            json!(4),
+            json!({"$":"rows","table":"options","project":["title"]}),
+            json!({"$":"map","rows":rows,"value":{"$key":{"$":"item","field":"title"}}}),
+        ] {
+            assert!(
+                check_display(
+                    &display,
+                    &json!({"view":{"ranking":ranking,"options":order}}),
+                    None,
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn browser_activation_requires_native_action_metadata() {

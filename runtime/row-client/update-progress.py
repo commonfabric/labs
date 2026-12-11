@@ -21,7 +21,7 @@ D The Rust workspace and its native and Wasm CI lanes run on the fork.
 P Local measurements exist for selected controls.
 X The owner still needs to select the reference machine.
 P Local floors exist; comparable measurements for every target are outstanding.
-P The results script and performance records cover a subset of the target table.
+P The report maps the on-disk nearest target to the selected ordinary-table scan and checks the alternative index, the 1,000-class trials, column loading and summed browser work. Reference controls and qualified hardware figures remain open.
 """,
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
@@ -35,7 +35,7 @@ P Native and Wasm also accept the same bounded canonical flow-check request. The
 D CI builds both engines and compares their serialized results on the ABI corpus.
 """,
     "m2": """
-P Ballots, reactions and newly installed public relations with locked integer, Boolean or string fields use typed SQLite columns. Existing JSON and protected relations keep their storage.
+P Ballots, reactions and eligible new public relations use typed SQLite columns. An operator can convert one populated public relation while its server is stopped. In a 10,001-row rehearsal, IDs, views and exact receipts survived. Protected layouts and online conversion remain open.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
 P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. With 100,000 unpaced commits and two readers, the measured peak was 8.44 MB and all 100,000 receipts survived. Stable-media qualification remains open.
@@ -91,7 +91,7 @@ P A child application has a permanent lock identity. An explicit rename preserve
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
-P Lunch Poll passes each ranked option into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. The single-action pin keeps its identity. General query and reference inputs remain open.
+P Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. The single-action pin keeps its identity. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
 P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.
 P Four workloads compile from source; full census and target qualification remain open.
@@ -113,7 +113,7 @@ P A loopback connector handles retries; production HTTP and model connectors rem
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
 P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
 P An authored public loopback handler can receive a validated answer and count, including after restart. A current writer can confirm one local proposal bound to a typed verb and replay its receipt. Autonomous model authority and full dialogs remain open.
-P An installed Product idea pattern shows pending, a typed result and errors in Chromium. Its original 12 assertions pass. The local connector uses an explicit Generate action. The original reactive issuance and a multi-turn dialog remain open.
+P Installed Product idea and local Chatbot patterns exercise typed results, streamed replies and errors in Chromium. The original cases passed 12 and four assertions respectively. Each caller can reopen and clear their own transcript across tabs and host restart. A late reply stays cleared. Prior-turn model context, attachment tokens and automatic reactive issuance remain open.
 P An explicitly scheduled local embedding request updates a public nearest-neighbor index. The compiled host rejects stale or malformed responses and keeps models separate. Automatic requests on reads and the full search qualification remain open.
 """,
     "m10": """

@@ -58,7 +58,9 @@ async function check(browser) {
           .waitFor();
         break;
       case "lunch_poll":
-        await content.getByRole("heading", { name: "Ranked lunch options" })
+        await content.getByRole("heading", {
+          name: /^(?:Ranked lunch options|Vote on lunch options)$/,
+        })
           .waitFor();
         break;
     }

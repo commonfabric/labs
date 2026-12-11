@@ -39,8 +39,19 @@ TARGETS = {
     "A 20-row window of a text search for three words over 100,000 rows of about 200 words each, of which up to 10,000 match, with no state kept for it": (("F18-10-classes", 1),),
     "The same window of a maintained text search, after a commit that changes a searched field in a class the view reads": (("F22-10-classes", 1), ("F18-10-classes", 1)),
     "A 20-row window of a nearest search over 50,000 vectors of 768 dimensions, with the relation in memory": (("F19-10-classes", 1),),
-    "The same with the relation not loaded, through the vector index": (("F20-10-classes", 1),),
+    "The same with the relation not loaded, through the vector index": (("F23-10-classes", 1),),
     "One event that writes a searched field of about 200 words and the row's vector, through the durable commit": (("F5-native", 1), ("F21", 1)),
+}
+
+# M0.7 also requires these measurements outside its per-target equations.
+COMPANION_FLOORS = {
+    "F10": "Load 10,000 rows into columns",
+    "F15c-summed": "Total browser work in the three-viewer convergence sample",
+    "F18-1000-classes": "Text search across 1,000 readable classes",
+    "F19-1000-classes": "In-memory nearest search across 1,000 readable classes",
+    "F20-10-classes": "sqlite-vec alternative across 10 readable classes",
+    "F20-1000-classes": "sqlite-vec alternative across 1,000 readable classes",
+    "F23-1000-classes": "Ordinary-table nearest search across 1,000 readable classes",
 }
 
 
@@ -72,7 +83,7 @@ def read_floors(directory):
             if key in observed:
                 raise ValueError(f"Multiple figures for {key}")
             if len(samples) < 300 or len(samples) != record["count"] or any(
-                not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0
+                type(value) not in (int, float) or not math.isfinite(value) or value < 0
                 for value in samples
             ):
                 raise ValueError(f"Invalid samples for {key}")
@@ -136,12 +147,24 @@ def report(directory):
             local = f"{total('medianMs'):.5g} / {total('p95Ms'):.5g} (diagnostic)"
         control, control_complete = read_control(directory, label, category)
         complete &= control_complete and not missing and all(
-            available[key].get("referenceQualified") for key, _ in terms
+            available[key].get("referenceQualified") is True for key, _ in terms
         )
         print(f"| {label} | {median} / {p95} | {equation} | {local} | {control} |")
     print()
     print("The sum of component p95 values describes the floor model. It is not an observed end-to-end percentile.")
-    print("The large-class search and alternate ordinary-table vector observations are in the raw floor logs.")
+    print()
+    print("| Other required measurement | Floor | Samples | Median / p95 (ms) | Reference qualification |")
+    print("| --- | --- | ---: | --- | --- |")
+    for key, description in COMPANION_FLOORS.items():
+        record = available.get(key)
+        if record is None:
+            print(f"| {description} | {key} | 0 | Missing | Pending |")
+            complete = False
+            continue
+        qualified = record.get("referenceQualified") is True
+        complete &= qualified
+        times = f"{record['medianMs']:.5g} / {record['p95Ms']:.5g}"
+        print(f"| {description} | {key} | {record['count']} | {times} | {'Qualified' if qualified else 'Local only'} |")
     return complete
 
 

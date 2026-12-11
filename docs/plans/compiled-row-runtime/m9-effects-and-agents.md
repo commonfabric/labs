@@ -223,8 +223,36 @@ chunks. Restore-journal writes and physical syncs are outside this counter.
 The local fixture issues the request from an explicit Generate action.
 Automatic demand from the default or edited input, durable request-value
 deduplication across different actions, and reattaching the browser to a
-previous result on reload remain open. The certified provider and dialog
-workload still need their respective bindings and policy rulings.
+previous result on reload remain open. The certified provider needs its sink
+binding and label ruling.
+
+The [local Chatbot](../../../row-patterns/samples/local-chatbot.tsx) rewrites
+the explicit send and Clear interactions from the
+[original Chatbot test](../../../patterns/system/chatbot/chatbot.test.tsx).
+That original passes four assertions with its own fetch and model mocks.
+The [local Chromium test](../../../runtime/core/server/tests/local_chatbot.py)
+covers the placeholder title, submitting the same inline text, an assistant
+error turn with pending cleared, and emptying the transcript. It also covers
+a successful streamed reply, isolation from an independent caller, Clear
+during a held reply, and exact effect receipts after server restart. The
+durable cutover accepts the previous transient artifact and preserves its
+receipt without treating a locally cleared turn as visible. Two same-actor
+browser contexts see the same authorized transcript current after Clear
+and regain its later retained turn after host restart.
+
+In one local synthetic run of the durable slice, the first chunk appeared
+43.1 ms after submit and the error appeared at 64.6 ms. The fixture holds
+the next chunk to measure zero main WAL commits for chunk delivery and two
+commits for terminal recording and publication. The figures include test
+coordination. Clear adds one ordinary event commit. The terminal response
+remains durable even when Clear hides its turn.
+
+The local text box sends plain text directly. It does not resolve attachment
+tokens. The model list, provider-generated title, pinning, tools, and prior
+conversation context remain open. The connector receives only the
+explicitly submitted prompt. The added transcript reads reuse caller
+identity and effect-response label checks. No policy or sink ceiling changes
+admit a private history export.
 
 ### M9.8 Embeddings for search
 
