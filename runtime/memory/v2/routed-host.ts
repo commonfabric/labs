@@ -390,10 +390,12 @@ type OutputLimit = {
   /**
    * The bound that refused the send: the most one message to the client may
    * take (`ROUTED_RAW_LIMIT`, or `ROUTER_BODY_LIMIT` for a client that
-   * negotiated `routedLargeMessagesV1`) for a message too large to send
-   * alone, else `limits.outputBytesPerSocket`, the bound on the larger queue
-   * measurement plus the attempted payload bytes, or for a part of a split
-   * sync the bound on the parts retained plus the part.
+   * negotiated `routedLargeMessagesV1`), both for a message too large to
+   * send alone and, on a data socket, for one without room under its bound
+   * that finds the room beyond it taken (bounding `overflowBytes` plus the
+   * attempted payload bytes); on a control socket,
+   * `limits.outputBytesPerSocket`, the bound on `bufferedBytes` plus the
+   * attempted payload bytes.
    */
   readonly limitBytes: number;
 
@@ -3431,7 +3433,12 @@ function checkOutput(
 ): boolean {
   const tooLarge = size > messageLimit;
   // What a data socket holds beyond its bound: the bodies retained there,
-  // and any unflushed socket bytes past the bound.
+  // and any unflushed socket bytes past the bound. Those socket bytes can
+  // include records of the bodies retained there, counted twice, but the
+  // sender passes the socket no more than its send window
+  // (`ROUTER_SEND_WINDOW_BYTES`, plus one record) unacknowledged, so they
+  // pass the bound only when it is under that window, and then by at most
+  // the window: the room errs toward closing, never past its bound.
   let held: number | undefined;
   let beyond = false;
   let refused = tooLarge;
@@ -3451,7 +3458,11 @@ function checkOutput(
       Object.freeze({
         frameBytes: size,
         bufferedBytes,
-        limitBytes: tooLarge || queueLimit === null ? messageLimit : queueLimit,
+        // A data socket's message without room under the bound is refused
+        // for want of the room beyond it, which `messageLimit` bounds.
+        limitBytes: tooLarge || queueLimit === null || held !== undefined
+          ? messageLimit
+          : queueLimit,
         endpoint,
         classification: tooLarge ? "single-message" : queued,
         ...(held === undefined ? {} : { overflowBytes: held }),

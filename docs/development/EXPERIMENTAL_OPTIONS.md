@@ -2221,8 +2221,9 @@ the per-epic implementation notes).
 >   chapter's section 4.2.3), and a server splits a sync for such a client on
 >   a connection whose transport bounds its messages: the routed host splits a
 >   sync past the routed frame cap or the bytes a message may take (16 MiB
->   expanded when compressed, 8 MiB as text; 256 MiB and 64 MiB for a client
->   with `routedLargeMessagesV1`), in parts of 1 MiB. The
+>   expanded when compressed, 8 MiB as text; for a client with
+>   `routedLargeMessagesV1`, 256 MiB expanded when compressed, 64 MiB as
+>   text), in parts of 1 MiB. The
 >   toolshed's direct memory socket splits a sync larger than the largest
 >   message it still sends compressed (256 MiB), or one too long for the
 >   JavaScript engine to encode whole. Such a sync goes in parts of at most

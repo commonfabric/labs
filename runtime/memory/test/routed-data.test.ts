@@ -5920,10 +5920,9 @@ describe("routed close diagnostics", () => {
         assert(send);
         // A message is refused alone only past the 8 MiB ceiling; behind
         // retained output, only once the 4 MiB queue bound and the room
-        // beyond it for one 8 MiB message are both taken.
-        const limitBytes = classification === "single-message"
-          ? ROUTED_RAW_LIMIT
-          : ROUTED_QUEUE_LIMIT;
+        // beyond it for one 8 MiB message are both taken. Either way the
+        // bound that refuses it is the one on one message.
+        const limitBytes = ROUTED_RAW_LIMIT;
         const secret = "private-output-payload";
         const message: ServerMessage = {
           type: "response",
@@ -5939,7 +5938,7 @@ describe("routed close diagnostics", () => {
         );
         const bufferedBytes = classification === "single-message"
           ? 0
-          : limitBytes + ROUTED_RAW_LIMIT - frameBytes + 1;
+          : ROUTED_QUEUE_LIMIT + ROUTED_RAW_LIMIT - frameBytes + 1;
         if (classification === "queued-output") {
           // Equality is admitted; one more outstanding byte exhausts the room.
           socket.bufferedAmount = bufferedBytes - 1;
@@ -5978,7 +5977,7 @@ describe("routed close diagnostics", () => {
             classification,
             messageType: "response",
             ...(classification === "queued-output"
-              ? { overflowBytes: bufferedBytes - limitBytes }
+              ? { overflowBytes: bufferedBytes - ROUTED_QUEUE_LIMIT }
               : {}),
           },
         });
@@ -6422,7 +6421,7 @@ describe("routed close diagnostics", () => {
       await o.socket.closed.promise;
       o.f.host.close();
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
-        limitBytes: 256 * 1024,
+        limitBytes: ROUTED_RAW_LIMIT,
         classification: "queued-output",
       });
     } finally {
@@ -6456,7 +6455,7 @@ describe("routed close diagnostics", () => {
       await o.socket.closed.promise;
       o.f.host.close();
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
-        limitBytes: 2 * 1024 * 1024,
+        limitBytes: ROUTED_RAW_LIMIT,
         classification: "sync-parts",
       });
     } finally {
@@ -6584,7 +6583,7 @@ describe("routed close diagnostics", () => {
       const frameBytes = encodeMemoryBoundary(second).length;
       expect(o.closedVerdicts()[0].outputLimit).toMatchObject({
         frameBytes,
-        limitBytes: ROUTED_QUEUE_LIMIT,
+        limitBytes: ROUTED_RAW_LIMIT,
         overflowBytes: encodeMemoryBoundary(first).length,
         classification: "queued-output",
       });

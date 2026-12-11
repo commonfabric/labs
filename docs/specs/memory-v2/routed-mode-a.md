@@ -918,12 +918,13 @@ failed send, before socket accounting can change during close:
   reported as `overflowBytes`), and npm `ws`'s `bufferedAmount`; for a part
   of a split sync, the bytes of parts retained. Control sockets use `bufferedAmount`
   alone. Socket writable bytes can include framing.
-- `limitBytes`: the bound that refused the send: the bound on one message on
-  the wire (8 MiB, or 64 MiB for a client that negotiated
-  `routedLargeMessagesV1`) for a message too large to send alone, the bound on
-  parts for a part of a split sync, else
-  `limits.outputBytesPerSocket` (default 4 MiB) on their sum; equality is
-  admitted.
+- `limitBytes`: the bound that refused the send, always the bound on one
+  message on the wire (8 MiB, or 64 MiB for a client that negotiated
+  `routedLargeMessagesV1`) on a data socket: for a message too large to send
+  alone, and for one without room under its bound that finds the room beyond
+  it taken, where it bounds `overflowBytes` plus `frameBytes`. On a control
+  socket it is `limits.outputBytesPerSocket` (default 4 MiB) on
+  `bufferedBytes` plus `frameBytes`. Equality is admitted.
 - `endpoint`: `data` or `control`. A control-link failure carries its snapshot
   into each context it closes, unless that context already has a socket failure.
 - `classification`: `single-message` when `frameBytes` exceeds the bound on
