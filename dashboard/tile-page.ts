@@ -7,6 +7,7 @@
 import { livePageResponse } from "./live-page.ts";
 import { renderTile, TILE_STYLES } from "./render.ts";
 import { TILE_PAGE_HOLDER, TILE_PAGE_SCRIPT } from "./tile-page-client.ts";
+import { escapeHtml } from "./tile-render-values.ts";
 import type { Route, TilePage, TileView } from "./types.ts";
 
 /** The route of `page`, which shows the tile labeled `label` as `view` gives it. */
@@ -21,7 +22,7 @@ export function tilePageRoute(
     handler: () => {
       const shown = view();
       return livePageResponse({
-        title: page.title,
+        title: escapeHtml(page.title),
         styles: `${TILE_STYLES}
   .note .key{display:inline-flex;align-items:center;gap:5px;margin-right:14px}`,
         body: `<div id="${TILE_PAGE_HOLDER}">${renderTile(label, shown)}</div>${

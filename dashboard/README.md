@@ -120,24 +120,25 @@ starts the timing again.
 
 ### Tiles on pages of their own
 
-A tile can name a page of its own in its `page`: a path, a title, a symbol, and
-optionally a note for the page's foot, such as a legend of the tile's marks. The
-dashboard then leaves the tile out of its grid, and a link at its foot, after
-the **Repositories** and **Runners** buttons, opens the page instead. The link
-shows the symbol and the title. The page is live, as described below, and shows
-the tile alone, with its latest view, under the title; until the tile's first
-collection completes, it shows the tile's gray placeholder. Its favicon shows
-the tile's status. The tile's status does not count towards the dashboard's
-favicon, its collections do not move the dashboard's freshness indicator, and a
-collection of the tile sends the dashboard nothing. Like any collector, though,
-it is one of those that must finish before a red streak that has ended is reset.
-The page brings its tile up to date the way the dashboard brings its tiles up to
-date, with `reconcileTiles`, so a reader's keyboard focus stays on a link whose
-element carries a `data-focus-key` as fresh renderings arrive. The times in it
-are in the reader's time zone, as they would be on the dashboard. The recent
-commits tile is shown this way, at `/commits`, because its list of commits is
-longer than the dashboard has room for. On its page, the list holds all of its
-rows without a scroll box of its own.
+A tile can name a page of its own in its `page`: a `path`, a `title`, an `icon`
+(a symbol), and optionally a `note`, markup for the page's foot such as a legend
+of the tile's marks. The dashboard then leaves the tile out of its grid, and a
+link at its foot, after the **Repositories** and **Runners** buttons, opens the
+page instead. The link shows the symbol and the title. The page is live, as
+described below, and shows the tile alone, with its latest view, under the
+title; until the tile's first collection completes, it shows the tile's gray
+placeholder. Its favicon shows the tile's status. The tile's status does not
+count towards the dashboard's favicon, its collections do not move the
+dashboard's freshness indicator, and a collection of the tile sends the
+dashboard nothing. Like any collector, though, it is one of those that must
+finish before a red streak that has ended is reset. The page brings its tile up
+to date the way the dashboard brings its tiles up to date, with
+`reconcileTiles`, so a reader's keyboard focus stays on a link whose element
+carries a `data-focus-key` as fresh renderings arrive. The times in it are in
+the reader's time zone, as they would be on the dashboard. The recent commits
+tile is shown this way, at `/commits`, because its list of commits is longer
+than the dashboard has room for. On its page, the list holds all of its rows
+without a scroll box of its own.
 
 The trust, duration and recent-run tiles declare the workflow snapshots they
 read in `runSources`. A snapshot holds either a workflow's runs on main or its

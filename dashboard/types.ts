@@ -56,7 +56,7 @@ export const runSourceKey = (source: RunSource): string =>
  */
 export interface TilePage {
   path: string; // where the page is served
-  title: string; // its name: in its tab, at its top, and on the link to it
+  title: string; // its name, as plain text: in its tab, at its top, and on the link to it
   icon: string; // the symbol before its name on the link to it
   note?: string; // trusted markup at its foot, such as a legend of the tile's marks
 }
