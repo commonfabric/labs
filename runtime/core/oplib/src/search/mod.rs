@@ -143,13 +143,15 @@ pub fn search_text(
         return Err(Fault::Range);
     }
 
-    let cells = rows
+    // Reserve all per-row matrices before allocating any of them. Even an
+    // empty field list needs one vector per term.
+    let counts_per_row = terms.len().checked_mul(fields.max(1)).ok_or(Fault::Range)?;
+    let counts_work = rows
         .len()
-        .checked_mul(fields.max(1))
-        .and_then(|size| size.checked_mul(terms.len().max(1)))
+        .checked_mul(counts_per_row)
         .filter(|&size| size <= crate::collections::MAX_VALUE_BYTES / 32)
         .ok_or(Fault::Range)?;
-    fuel.charge((cells as u64).max(1))?;
+    fuel.charge(counts_work as u64)?;
     let mut totals = vec![0; fields];
     let mut documents = vec![0; terms.len()];
     let mut analyzed = Vec::with_capacity(rows.len());

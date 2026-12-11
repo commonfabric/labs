@@ -1,9 +1,9 @@
 /** Generates the compiled-row operation library's reference vectors. */
 
-import { utf8Compare } from "@commonfabric/text/utf8";
-
+import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { nearest, searchText, toVector } from "@commonfabric/pattern-language";
 import { tokenizeForTestingOnly } from "@commonfabric/pattern-language/for-testing-only";
+import { utf8Compare } from "@commonfabric/text/utf8";
 
 const directory = new URL("./vectors/", import.meta.url);
 
@@ -545,6 +545,44 @@ add(
   [[undefined, -0, [1, undefined]]],
   () => [undefined, -0, [1, undefined]].join(),
 );
+for (
+  const [values, index, outOfRange] of [
+    [array, array.length, true],
+    [array, -1, false],
+    [array, -array.length - 1, true],
+    [[], 0, true],
+  ] as const
+) {
+  const items: readonly number[] = values;
+  operators("array", [values, index], {
+    index: () => items[index],
+    at: () => items.at(index),
+  });
+  add(
+    "array",
+    "with",
+    [values, index, 5],
+    () =>
+      outOfRange
+        ? fault(() => items.with(index, 5), "RangeError")
+        : items.with(index, 5),
+  );
+}
+for (
+  const [values, needle, start] of [
+    [[NaN, -0], NaN, 0],
+    [[NaN, -0], 0, -1],
+    [array, 1, array.length],
+    [[], undefined, 0],
+  ] as const
+) {
+  const haystack: readonly (number | undefined)[] = values;
+  operators("array", [values, needle, start], {
+    includes: () => haystack.includes(needle, start),
+    indexOf: () => haystack.indexOf(needle, start),
+    lastIndexOf: () => haystack.lastIndexOf(needle, start),
+  });
+}
 
 // Use distinct row identities and existing anchors. Durable admission and
 // duplicate-occurrence behavior are outside the plain-evaluation adapter.
@@ -560,12 +598,12 @@ function rowPosition(rows: typeof initialRows, row: typeof newRow): number {
   return index;
 }
 
-add("collection", "push", [initialRows, newRow], () => {
+add("collection", "push", ["id", initialRows, newRow], () => {
   const rows = [...initialRows];
   rows.push(newRow);
   return rows;
 });
-add("collection", "remove", [initialRows, firstRow.id], () => {
+add("collection", "remove", ["id", initialRows, firstRow.id], () => {
   const rows = [...initialRows];
   rows.splice(rowPosition(rows, firstRow), 1);
   return rows;
@@ -574,7 +612,7 @@ for (const [suffix, offset] of [["Before", 0], ["After", 1]] as const) {
   add(
     "collection",
     `insert${suffix}`,
-    [initialRows, newRow, lastRow.id],
+    ["id", initialRows, newRow, lastRow.id],
     () => {
       const rows = [...initialRows];
       rows.splice(rowPosition(rows, lastRow) + offset, 0, newRow);
@@ -584,7 +622,7 @@ for (const [suffix, offset] of [["Before", 0], ["After", 1]] as const) {
   add(
     "collection",
     `move${suffix}`,
-    [initialRows, firstRow.id, lastRow.id],
+    ["id", initialRows, firstRow.id, lastRow.id],
     () => {
       const rows = [...initialRows];
       rows.splice(rowPosition(rows, firstRow), 1);
@@ -596,13 +634,21 @@ for (const [suffix, offset] of [["Before", 0], ["After", 1]] as const) {
 add(
   "collection",
   "assign field",
-  [initialRows, firstRow.id, "value", 11],
+  ["id", initialRows, firstRow.id, "value", 11],
   () => {
     const rows = initialRows.map((row) => ({ ...row }));
     rows[0].value = 11;
     return rows;
   },
 );
+const keyedRows = [{ key: "one", id: "same" }, { key: "two", id: "same" }];
+add(
+  "collection",
+  "assign field",
+  ["key", keyedRows, "two", "id", "new"],
+  () => keyedRows.map((row) => row.key === "two" ? { ...row, id: "new" } : row),
+);
+add("collection", "push", ["key", [], keyedRows[0]], () => [keyedRows[0]]);
 
 const record = { b: 2, a: 1 };
 const ordered = (fields: Record<string, unknown>) => ({
@@ -625,6 +671,12 @@ add(
   "Object.assign",
   [ordered(record), ordered({ a: 3 })],
   () => Object.assign({ ...record }, { a: 3 }),
+);
+add(
+  "record",
+  "Object.assign",
+  [ordered(record), null, ordered({ a: 3 }), undefined],
+  () => Object.assign({ ...record }, null, { a: 3 }, undefined),
 );
 
 const entries = [["b", 2], ["a", 1]] as const;
@@ -688,7 +740,7 @@ for (
     const parse = () => {
       const value = JSON.parse(source);
       const matches = recordType
-        ? value !== null && typeof value === "object" && !Array.isArray(value)
+        ? isObjectNotArray(value)
         : Array.isArray(value);
       if (!matches) throw new SyntaxError();
       return value;
@@ -709,6 +761,11 @@ for (
     "\u0301A",
     "\u0130σΣς",
     "й и\u0306",
+    "किताब กุ้ข",
+    "ب\u0651\u064e ש\u05c1\u05b8",
+    "🧪ש\u0592\u0596\u0591\ud800",
+    "ก๑๒ข 漢〇二",
+    "α\u0345\u0301",
   ]
 ) {
   add("search", "tokenize", [value], () => tokenizeForTestingOnly(value));
@@ -720,20 +777,35 @@ const rows = [
   { id: "d", fields: ["", ""] },
 ];
 for (
-  const [query, options] of [
+  const [query, options, documents = rows] of [
     ["", {}],
     ["c", { prefix: true }],
     ['"café"*', {}],
     ["tea cafe", { match: "any", weights: [1, 3] }],
     ["cafe tea", { match: "all" }],
+    ["tea tea", { prefix: true }, [...rows, {
+      id: "e",
+      fields: ["teapot", ""],
+    }]],
+    [
+      "ب\u064e\u0651",
+      {},
+      [
+        { id: "a", fields: ["🧪ب\u0651\u064e", ""] },
+        { id: "b", fields: ["ب", ""] },
+      ],
+    ],
   ] as const
 ) {
   add(
     "search",
     "searchText",
-    [rows, query, options],
+    [documents, query, options],
     () =>
-      searchText(rows, query, { fields: (row) => row.fields, ...options })
+      searchText<{ id: string; fields: readonly string[] }>(documents, query, {
+        fields: (row) => row.fields,
+        ...options,
+      })
         .map(({ row, score, spans }) => ({ row: row.id, score, spans })),
   );
 }
@@ -824,7 +896,7 @@ function jsonValue(value: unknown): unknown {
     };
   }
   if (Array.isArray(value)) return value.map(jsonValue);
-  if (value !== null && typeof value === "object") {
+  if (isObjectNotArray(value)) {
     return Object.fromEntries(
       Object.entries(value).map(([key, item]) => [key, jsonValue(item)]),
     );

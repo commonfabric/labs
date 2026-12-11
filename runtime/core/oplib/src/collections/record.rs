@@ -88,6 +88,9 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
                 })
                 .collect::<Result<_>>()?;
             for record in args {
+                if matches!(record, Data::Null | UNDEFINED) {
+                    continue;
+                }
                 let Data::Record(additions) = record else {
                     return Err(Error::InvalidOperands);
                 };
