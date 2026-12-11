@@ -1,0 +1,915 @@
+/** Checks executable syntax, closed calls, and the pinned library surface. */
+
+import ts from "typescript";
+
+import type { Report } from "./diagnostic.ts";
+import type { SchemaChecks } from "./schema.ts";
+import {
+  bodyOf,
+  containingBody,
+  isAssignment,
+  isBody,
+  memberKey,
+  resolveValue,
+  symbolAt,
+  type Symbols,
+  unwrap,
+} from "./symbols.ts";
+
+const library = new Map<string, ReadonlySet<string>>(
+  Object.entries({
+    String:
+      "length at charAt charCodeAt codePointAt slice substring indexOf lastIndexOf includes startsWith endsWith trim trimStart trimEnd toLowerCase toUpperCase padStart padEnd repeat concat split replace replaceAll match matchAll search normalize",
+    Number: "toFixed toString",
+    NumberConstructor:
+      "isFinite isInteger isNaN isSafeInteger parseFloat parseInt",
+    BigIntConstructor: "asIntN",
+    Math:
+      "abs ceil floor round trunc sign min max sqrt pow hypot log log2 log10 exp",
+    RegExp: "test exec",
+    Array:
+      "length at push pop shift unshift splice sort reverse fill slice concat includes indexOf lastIndexOf find findLast findIndex findLastIndex some every filter map flatMap flat reduce reduceRight forEach join toSorted toReversed toSpliced with entries keys values",
+    ReadonlyArray:
+      "length at slice concat includes indexOf lastIndexOf find findLast findIndex findLastIndex some every filter map flatMap flat reduce reduceRight forEach join toSorted toReversed toSpliced with entries keys values",
+    ArrayConstructor: "from",
+    ObjectConstructor: "assign keys values entries",
+    Map: "get set has delete size entries keys values",
+    Set: "add has delete size entries keys values",
+    JSON: "parse stringify",
+  }).map(([name, members]) => [name, new Set(members.split(" "))]),
+);
+
+const globals = new Set(["Number", "String", "Boolean", "BigInt"]);
+const constructors = new Set(["Error", "Map", "Set", "RegExp"]);
+const hostExcluded = new Set([
+  "eval",
+  "Function",
+  "Proxy",
+  "Reflect",
+  "globalThis",
+]);
+const timers = new Set([
+  "setTimeout",
+  "clearTimeout",
+  "setInterval",
+  "clearInterval",
+  "queueMicrotask",
+  "requestAnimationFrame",
+  "cancelAnimationFrame",
+]);
+const bitwise = new Set([
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  ts.SyntaxKind.AmpersandEqualsToken,
+  ts.SyntaxKind.BarEqualsToken,
+  ts.SyntaxKind.CaretEqualsToken,
+  ts.SyntaxKind.LessThanLessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+]);
+
+const functionRewrite =
+  "Use an interface for data and a function such as `function read(row: Row): Value { return row.value; }`.";
+const clockRewrite =
+  "Use `context.time` or `context.random()` in a handler, and `context.utcDay` for a derived date.";
+const asyncRewrite =
+  "Enqueue an effect from a synchronous handler and declare its response as a later typed event.";
+const typeRewrite =
+  "Declare the value's type, validate decoded data, and narrow with a type guard before using it.";
+const memberRewrite =
+  "Use a method from the pinned standard library table, or express the operation in a typed helper.";
+const principalRewrite =
+  "Keep the `Principal` opaque, compare it with `===`, or look up a readable display field by principal.";
+
+export class LanguageChecks {
+  readonly #symbols: Symbols;
+  readonly #schema: SchemaChecks;
+  readonly #report: Report;
+  readonly #checker: ts.TypeChecker;
+  readonly #authored: ReadonlySet<ts.SourceFile>;
+
+  constructor(
+    symbols: Symbols,
+    schema: SchemaChecks,
+    report: Report,
+    authored: ReadonlySet<ts.SourceFile>,
+  ) {
+    this.#symbols = symbols;
+    this.#checker = symbols.checker;
+    this.#schema = schema;
+    this.#report = report;
+    this.#authored = authored;
+  }
+
+  visit(node: ts.Node): void {
+    switch (node.kind) {
+      case ts.SyntaxKind.AnyKeyword:
+        this.#report(
+          node,
+          "LANG-69",
+          "`any` has no static value layout.",
+          typeRewrite,
+        );
+        break;
+      case ts.SyntaxKind.NonNullExpression:
+        this.#report(
+          node,
+          "LANG-69",
+          "A non-null assertion does not prove the value is present.",
+          typeRewrite,
+        );
+        break;
+      case ts.SyntaxKind.AwaitKeyword:
+      case ts.SyntaxKind.AwaitExpression:
+      case ts.SyntaxKind.AsyncKeyword:
+        this.#report(
+          node,
+          "LANG-41",
+          "Pattern functions and handlers are synchronous.",
+          asyncRewrite,
+        );
+        break;
+      case ts.SyntaxKind.TryStatement:
+        this.#report(
+          node,
+          "LANG-40",
+          "`try`, `catch`, and `finally` are outside the language.",
+          "Check the failure condition in an `if` and refuse with `throw new Error(reason)`.",
+        );
+        break;
+      case ts.SyntaxKind.ThisKeyword:
+      case ts.SyntaxKind.SuperKeyword:
+      case ts.SyntaxKind.ClassDeclaration:
+      case ts.SyntaxKind.ClassExpression:
+      case ts.SyntaxKind.GetAccessor:
+      case ts.SyntaxKind.SetAccessor:
+        this.#report(
+          node,
+          "LANG-35",
+          "Classes, accessors, and receiver-dependent code are outside the language.",
+          functionRewrite,
+        );
+        break;
+      case ts.SyntaxKind.YieldExpression:
+        this.#report(
+          node,
+          "LANG-35",
+          "Generators are outside the language.",
+          "Build a typed array in a synchronous function and return it.",
+        );
+        break;
+      case ts.SyntaxKind.OmittedExpression:
+        this.#report(
+          node,
+          "LANG-9",
+          "An array literal cannot contain a hole.",
+          "Use an explicit `undefined` element and include `undefined` in the element type.",
+        );
+        break;
+      case ts.SyntaxKind.DeleteExpression:
+        this.#report(
+          node,
+          "LANG-17",
+          "Deleting a property is outside the language.",
+          "Declare an optional field and assign `undefined` to clear it.",
+        );
+        break;
+      case ts.SyntaxKind.MetaProperty:
+      case ts.SyntaxKind.WithStatement:
+      case ts.SyntaxKind.DebuggerStatement:
+      case ts.SyntaxKind.EnumDeclaration:
+      case ts.SyntaxKind.ModuleDeclaration:
+      case ts.SyntaxKind.ImportEqualsDeclaration:
+      case ts.SyntaxKind.ForInStatement:
+      case ts.SyntaxKind.LabeledStatement:
+        this.#report(
+          node,
+          "LANG-35",
+          "This declaration or statement is outside the language.",
+          "Use typed records, functions, and explicit control flow such as `for (const key of Object.keys(record))`.",
+        );
+        break;
+      case ts.SyntaxKind.NullKeyword:
+        if (!ts.isLiteralTypeNode(node.parent) && !containingBody(node)) {
+          this.#report(
+            node,
+            "LANG-96",
+            "`null` values are confined to function-local computation and decoding.",
+            "Use `undefined` for a module-level absent value.",
+          );
+        }
+        break;
+    }
+
+    if (
+      ts.isTypeReferenceNode(node) && !symbolAt(this.#checker, node.typeName)
+    ) {
+      this.#report(
+        node.typeName,
+        "LANG-69",
+        "The named type does not resolve.",
+        "Import the declared type or describe the value with a concrete interface.",
+      );
+    }
+    if (ts.isThrowStatement(node) && node.expression) {
+      const value = unwrap(node.expression);
+      if (
+        !ts.isNewExpression(value) || !this.#isGlobal(value.expression, "Error")
+      ) {
+        this.#report(
+          node,
+          "LANG-40",
+          "A refusal throws a newly constructed `Error`.",
+          "Write `throw new Error(reason)` with a typed string reason.",
+        );
+      }
+    }
+    if (isBody(node) && "asteriskToken" in node && node.asteriskToken) {
+      this.#report(
+        node.asteriskToken,
+        "LANG-35",
+        "Generators are outside the language.",
+        "Return a typed array from a synchronous function.",
+      );
+    }
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) this.#call(node);
+    if (
+      ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+    ) this.#member(node);
+    if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+      this.#assertion(node);
+    }
+    if (ts.isBinaryExpression(node)) this.#binary(node);
+    if (ts.isIdentifier(node)) this.#identifier(node);
+    if (ts.isRegularExpressionLiteral(node)) {
+      const end = node.text.lastIndexOf("/");
+      this.#regexp(node, node.text.slice(1, end), node.text.slice(end + 1));
+    }
+    if (
+      ts.isVariableDeclarationList(node) && !containingBody(node) &&
+      !(node.flags & ts.NodeFlags.Const)
+    ) {
+      this.#report(
+        node,
+        "LANG-35",
+        "Module-level state must be constant.",
+        "Use a scoped field, such as `count: PerSpace<Default<number, 0>>`, for mutable state.",
+      );
+    }
+    if (
+      ts.isPrefixUnaryExpression(node) &&
+      node.operator === ts.SyntaxKind.TildeToken &&
+      this.#numeric(this.#checker.getTypeAtLocation(node.operand)).has("number")
+    ) {
+      this.#report(
+        node,
+        "LANG-68",
+        "Bitwise operators on `number` are outside the language.",
+        "Convert explicitly with `BigInt(n)` and use 64-bit integer operations.",
+      );
+    }
+    if (
+      ts.isComputedPropertyName(node) &&
+      !this.#constantKey(node.expression, true)
+    ) {
+      this.#report(
+        node,
+        "LANG-9",
+        "Record field names must be known at compile time.",
+        "Use a constant field name or a function-local `Map<Key, Value>`.",
+      );
+    }
+    if (
+      ts.isPropertyAssignment(node) &&
+      (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) &&
+      node.name.text === "__proto__"
+    ) {
+      this.#report(
+        node.name,
+        "LANG-70",
+        "A prototype-changing object initializer is outside the language.",
+        "Use a plain record literal with ordinary fields.",
+      );
+    }
+    if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name)) {
+      if (node.name.text === "key") {
+        this.#report(
+          node,
+          "LANG-53",
+          "JSX list identity is assigned from the row.",
+          "Map stored rows to elements and omit the `key` attribute.",
+        );
+      }
+      this.#jsxEvent(node);
+    }
+    if (ts.isSwitchStatement(node)) this.#switch(node);
+    if (
+      ts.isTemplateSpan(node) &&
+      this.#principal(this.#checker.getTypeAtLocation(node.expression))
+    ) {
+      this.#report(
+        node.expression,
+        "LANG-81",
+        "A principal cannot be interpolated as text.",
+        principalRewrite,
+      );
+    }
+  }
+
+  #principal(type: ts.Type): boolean {
+    return this.#symbols.isType(type, "Principal") ||
+      this.#principalBrand(type);
+  }
+
+  #principalBrand(type: ts.Type): boolean {
+    const symbol = this.#symbols.authoringSymbol("Principal");
+    if (!symbol) return false;
+    const principal = this.#checker.getDeclaredTypeOfSymbol(symbol);
+    return !!(type.flags & ts.TypeFlags.Object) &&
+      this.#checker.isTypeAssignableTo(type, principal);
+  }
+
+  #identifier(node: ts.Identifier): void {
+    const parent = node.parent;
+    if (
+      (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+      (ts.isPropertyAssignment(parent) && parent.name === node) ||
+      ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent)
+    ) return;
+    const symbol = symbolAt(this.#checker, node);
+    if (
+      !this.#symbols.librarySymbol(symbol) &&
+      !(symbol?.name === "globalThis" && !symbol.declarations?.length)
+    ) return;
+    if (hostExcluded.has(symbol!.name)) {
+      this.#report(
+        node,
+        "LANG-70",
+        `The host capability \`${
+          symbol!.name
+        }\` is outside the closed language.`,
+        "Use a typed helper, a tagged union with a `switch`, or a `PatternRef<Input, Output>`.",
+      );
+    } else if (timers.has(symbol!.name)) {
+      this.#report(
+        node,
+        "LANG-47",
+        "Host timers are outside the language.",
+        clockRewrite,
+      );
+    } else if (symbol!.name === "Promise") {
+      this.#report(
+        node,
+        "LANG-41",
+        "Promises are outside the synchronous language.",
+        asyncRewrite,
+      );
+    }
+  }
+
+  #isGlobal(expression: ts.Expression, name: string): boolean {
+    const symbol = symbolAt(
+      this.#checker,
+      resolveValue(this.#checker, expression),
+    );
+    return symbol?.name === name && this.#symbols.librarySymbol(symbol);
+  }
+
+  #call(node: ts.CallExpression | ts.NewExpression): void {
+    const target = resolveValue(this.#checker, node.expression);
+    if (target.kind === ts.SyntaxKind.ImportKeyword) {
+      this.#report(
+        target,
+        "LANG-70",
+        "Dynamic imports are outside the closed call graph.",
+        "Import a typed helper statically or pass a `PatternRef<Input, Output>`.",
+      );
+      return;
+    }
+    const symbol = symbolAt(this.#checker, target);
+    const legacy = this.#symbols.legacyWrapper(symbol);
+    if (legacy) {
+      this.#report(
+        node,
+        "LANG-45",
+        `The legacy \`${legacy}()\` wrapper is outside the compiled-row language.`,
+        "Keep the typed helper body and call the helper directly, or write the derived expression inline.",
+      );
+      return;
+    }
+    const name = this.#symbols.libraryMember(symbol);
+    const global = this.#symbols.librarySymbol(symbol)
+      ? symbol!.name
+      : undefined;
+    const args = node.arguments ?? [];
+    if (
+      global &&
+      (hostExcluded.has(global) || timers.has(global) || global === "Promise")
+    ) return;
+    if (ts.isNewExpression(node) && global === "Date" && !args.length) {
+      this.#report(
+        node,
+        "LANG-47",
+        "`new Date()` reads the host clock.",
+        clockRewrite,
+      );
+      return;
+    }
+    if (global === "RegExp") {
+      const value = args[0] && this.#constantString(args[0]);
+      const flags = args[1] ? this.#constantString(args[1]) : "";
+      if (value === undefined || flags === undefined) {
+        this.#report(
+          node,
+          "LANG-70",
+          "`RegExp` requires a constant pattern and flags.",
+          "Use a regular expression literal such as `/^[a-z]+$/u`.",
+        );
+      } else this.#regexp(node, value, flags);
+      return;
+    }
+    if (name) {
+      this.#libraryCall(node, name, args);
+      return;
+    }
+    if (
+      global && (ts.isNewExpression(node) ? constructors : globals).has(global)
+    ) {
+      if (
+        args[0] && this.#principal(this.#checker.getTypeAtLocation(args[0]))
+      ) {
+        this.#report(
+          args[0],
+          "LANG-81",
+          "A principal cannot be converted to a primitive.",
+          principalRewrite,
+        );
+      }
+      return;
+    }
+    if (ts.isNewExpression(node)) {
+      this.#report(
+        node,
+        "LANG-35",
+        "This constructor is outside the language.",
+        "Construct a typed record, array, or function-local `Map<Key, Value>`.",
+      );
+      return;
+    }
+    const declaration = this.#checker.getResolvedSignature(node)?.declaration;
+    const body = bodyOf(this.#checker, target);
+    if (
+      this.#symbols.isAuthoringDeclaration(declaration) ||
+      (ts.isCallExpression(target) &&
+        this.#symbols.callName(target) === "handler") ||
+      (declaration && isBody(declaration) &&
+        this.#authored.has(declaration.getSourceFile())) ||
+      (body && this.#authored.has(body.getSourceFile())) ||
+      this.#allowedCallable(target)
+    ) return;
+
+    if (
+      (ts.isPropertyAccessExpression(target) ||
+        ts.isElementAccessExpression(target)) &&
+      this.#principal(this.#checker.getTypeAtLocation(target.expression))
+    ) {
+      this.#report(
+        target,
+        "LANG-81",
+        "A principal has no readable text or callable members.",
+        principalRewrite,
+      );
+      return;
+    }
+    this.#report(
+      node.expression,
+      "LANG-70",
+      "The call target is outside the closed pattern call graph.",
+      "Call a declared helper, an admitted library operation, or a typed query, verb, or pattern reference.",
+    );
+  }
+
+  #allowedCallable(target: ts.Expression): boolean {
+    const type = this.#checker.getTypeAtLocation(target);
+    if (
+      this.#symbols.isType(type, "PatternRef") ||
+      this.#symbols.isType(type, "Verb")
+    ) return true;
+    const property = symbolAt(this.#checker, target)?.declarations?.some(
+      ts.isPropertySignature,
+    );
+    return type.getCallSignatures().some((signature) => {
+      const declaration = signature.declaration;
+      if (
+        !declaration || !ts.isFunctionTypeNode(declaration) ||
+        (!property && !ts.isPropertySignature(declaration.parent))
+      ) return false;
+      const result = this.#checker.getReturnTypeOfSignature(signature);
+      return this.#checker.isArrayType(result) ||
+        this.#checker.isTupleType(result);
+    });
+  }
+
+  #libraryCall(
+    node: ts.CallExpression | ts.NewExpression,
+    name: string,
+    args: readonly ts.Expression[],
+  ): void {
+    const [owner, member] = name.split(".");
+    if (!library.get(owner)?.has(member)) return;
+    if (name === "NumberConstructor.parseInt" && args.length < 2) {
+      this.#report(
+        node,
+        "LANG-68",
+        "`Number.parseInt()` requires an explicit radix.",
+        "Pass the radix, as in `Number.parseInt(text, 10)`.",
+      );
+    }
+    if (
+      name === "BigIntConstructor.asIntN" &&
+      (!args[0] || !this.#numberConstant(args[0], 64))
+    ) {
+      this.#report(
+        node,
+        "LANG-67",
+        "`BigInt.asIntN()` requires the language's 64-bit width.",
+        "Use `BigInt.asIntN(64, value)`.",
+      );
+    }
+    if (
+      member === "flat" && args[0] &&
+      !this.#checker.getTypeAtLocation(args[0]).isNumberLiteral()
+    ) {
+      this.#report(
+        args[0],
+        "LANG-70",
+        "`flat()` requires a constant depth.",
+        "Pass a constant depth such as `rows.flat(1)`.",
+      );
+    }
+    if (name === "JSON.parse") {
+      const parent = node.parent;
+      const context = ts.isCallExpression(node) &&
+        this.#checker.getContextualType(node);
+      const declared = !!context && !(context.flags & ts.TypeFlags.Any) ||
+        ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent) ||
+        ts.isSatisfiesExpression(parent);
+      if (!declared || args.length !== 1) {
+        this.#report(
+          node,
+          "LANG-21",
+          "`JSON.parse()` requires a declared boundary type and no reviver.",
+          "Decode at the boundary with `const data: External = JSON.parse(text)`, then map it to stored types.",
+        );
+      }
+    }
+    if (name === "JSON.stringify") {
+      if (args.length !== 1) {
+        this.#report(
+          node,
+          "LANG-21",
+          "`JSON.stringify()` takes one typed value.",
+          "Project a typed record and call `JSON.stringify(record)` without a replacer.",
+        );
+      }
+      if (
+        args[0] &&
+        this.#opaque(
+          this.#checker.getTypeAtLocation(args[0]),
+          args[0],
+          new Set(),
+        )
+      ) {
+        this.#report(
+          args[0],
+          "LANG-81",
+          "JSON cannot serialize a principal or a reference, including inside a record or array.",
+          "Project the data to a reference-free record such as `{ title: row.title }` before serializing it.",
+        );
+      }
+    }
+  }
+
+  #opaque(type: ts.Type, node: ts.Node, seen: Set<ts.Type>): boolean {
+    if (
+      this.#principal(type) || this.#schema.isRow(type) ||
+      ["PatternRef", "Writable", "Verb", "Members", "InstanceRef"].some((
+        name,
+      ) => this.#symbols.isType(type, name))
+    ) return true;
+    if (seen.has(type)) return false;
+    seen.add(type);
+    if (type.isUnionOrIntersection()) {
+      return type.types.some((part) => this.#opaque(part, node, seen));
+    }
+    if (!(type.flags & ts.TypeFlags.Object)) return false;
+    const element = this.#checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+    if (element && this.#opaque(element, node, seen)) return true;
+    return type.getProperties().some((property) =>
+      this.#opaque(
+        this.#checker.getTypeOfSymbolAtLocation(property, node),
+        node,
+        seen,
+      )
+    );
+  }
+
+  #member(
+    node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+  ): void {
+    const checker = this.#checker;
+    const receiver = checker.getTypeAtLocation(node.expression);
+    const key = memberKey(node, checker);
+    if (this.#principal(receiver)) {
+      this.#report(
+        node,
+        "LANG-81",
+        "A principal's representation is opaque.",
+        principalRewrite,
+      );
+      return;
+    }
+    if (
+      ts.isElementAccessExpression(node) &&
+      !this.#constantKey(node.argumentExpression) &&
+      !this.#indexable(receiver)
+    ) {
+      this.#report(
+        node.argumentExpression,
+        "LANG-9",
+        "Record field names must be known at compile time.",
+        "Use a constant field name or a function-local `Map<Key, Value>`.",
+      );
+    }
+    if (
+      ts.isElementAccessExpression(node) &&
+      this.#symbols.isType(receiver, "Vector")
+    ) {
+      this.#report(
+        node,
+        "LANG-82",
+        "Vector components are opaque.",
+        "Use the vector with `nearest(rows, vector, options)`.",
+      );
+    }
+    if (
+      node.questionDotToken && receiver.isUnion() &&
+      receiver.types.some((part) => part.flags & ts.TypeFlags.Undefined) &&
+      receiver.types.some((part) => {
+        const property = key === undefined ? undefined : part.getProperty(key);
+        return property &&
+          this.#includesUndefined(
+            checker.getTypeOfSymbolAtLocation(property, node),
+          );
+      })
+    ) {
+      this.#report(
+        node,
+        "LANG-18",
+        "This read conflates an absent row with an absent field.",
+        "Narrow the row with `if (row !== undefined)` before reading its optional field.",
+      );
+    }
+
+    const symbol = symbolAt(checker, node);
+    const resolved = this.#symbols.libraryMember(symbol);
+    if (!resolved) return;
+    if (resolved === "DateConstructor.now" || resolved === "Math.random") {
+      this.#report(
+        node,
+        "LANG-47",
+        `\`${
+          resolved.replace("Constructor", "")
+        }()\` uses host time or randomness.`,
+        clockRewrite,
+      );
+      return;
+    }
+    const [owner, member] = resolved.split(".");
+    if (!library.get(owner)?.has(member)) {
+      this.#report(
+        node,
+        "PLAN-63",
+        `The standard library does not support \`${member}\` on \`${
+          owner.replace("Constructor", "")
+        }\`.`,
+        memberRewrite,
+      );
+    }
+  }
+
+  #indexable(type: ts.Type): boolean {
+    return !!(type.flags & ts.TypeFlags.StringLike) ||
+      this.#checker.isArrayType(type) ||
+      this.#checker.isTupleType(type) ||
+      (type.isIntersection() &&
+        type.types.some((part) => this.#indexable(part)));
+  }
+
+  #constantKey(expression: ts.Expression, allowSymbol = false): boolean {
+    const type = this.#checker.getTypeAtLocation(expression);
+    return type.isStringLiteral() || type.isNumberLiteral() ||
+      (allowSymbol && !!(type.flags & ts.TypeFlags.UniqueESSymbol));
+  }
+
+  #constantString(expression: ts.Expression): string | undefined {
+    const literal = resolveValue(this.#checker, expression);
+    return ts.isStringLiteralLike(literal) ? literal.text : undefined;
+  }
+
+  #numberConstant(node: ts.Expression, value: number): boolean {
+    const type = this.#checker.getTypeAtLocation(node);
+    return type.isNumberLiteral() && type.value === value;
+  }
+
+  #includesUndefined(type: ts.Type): boolean {
+    return !!(type.flags & ts.TypeFlags.Undefined) ||
+      (type.isUnion() &&
+        type.types.some((part) => this.#includesUndefined(part)));
+  }
+
+  #assertion(node: ts.AsExpression | ts.TypeAssertion): void {
+    const source = this.#checker.getTypeAtLocation(node.expression);
+    const target = this.#checker.getTypeFromTypeNode(node.type);
+    if (
+      ts.isTypeReferenceNode(node.type) &&
+      ts.isIdentifier(node.type.typeName) && node.type.typeName.text === "const"
+    ) return;
+    if (this.#principal(target) && !this.#principal(source)) {
+      this.#report(
+        node,
+        "LANG-81",
+        "A cast cannot mint a principal.",
+        principalRewrite,
+      );
+      return;
+    }
+    if (
+      this.#opaque(target, node, new Set()) &&
+      !this.#opaque(source, node, new Set())
+    ) {
+      this.#report(
+        node,
+        "LANG-10",
+        "A cast cannot mint a reference.",
+        "Obtain the reference from a typed input or a lookup over stored rows.",
+      );
+      return;
+    }
+    if (ts.isCallExpression(unwrap(node.expression))) {
+      const call = unwrap(node.expression) as ts.CallExpression;
+      if (
+        this.#symbols.libraryMember(
+          symbolAt(this.#checker, resolveValue(this.#checker, call.expression)),
+        ) === "JSON.parse"
+      ) return;
+    }
+    if (
+      source.flags & ts.TypeFlags.Any ||
+      !this.#checker.isTypeAssignableTo(source, target)
+    ) {
+      this.#report(
+        node,
+        "LANG-69",
+        "The source type does not prove this assertion.",
+        typeRewrite,
+      );
+    }
+  }
+
+  #numeric(type: ts.Type): Set<string> {
+    const kinds = new Set<string>();
+    const add = (part: ts.Type): void => {
+      if (part.flags & ts.TypeFlags.NumberLike) kinds.add("number");
+      if (part.flags & ts.TypeFlags.BigIntLike) kinds.add("bigint");
+      if (part.isUnionOrIntersection()) part.types.forEach(add);
+    };
+    add(type);
+    return kinds;
+  }
+
+  #binary(node: ts.BinaryExpression): void {
+    const op = node.operatorToken.kind;
+    const left = this.#checker.getTypeAtLocation(node.left);
+    const right = this.#checker.getTypeAtLocation(node.right);
+    if (
+      (op === ts.SyntaxKind.PlusToken ||
+        op === ts.SyntaxKind.PlusEqualsToken) &&
+      (this.#principal(left) || this.#principal(right))
+    ) {
+      this.#report(
+        node,
+        "LANG-81",
+        "A principal cannot be concatenated or converted to text.",
+        principalRewrite,
+      );
+    }
+    const arithmeticOrComparison = op >= ts.SyntaxKind.LessThanToken &&
+        op <= ts.SyntaxKind.CaretToken ||
+      bitwise.has(op) ||
+      (isAssignment(node) && op !== ts.SyntaxKind.EqualsToken &&
+        op < ts.SyntaxKind.BarBarEqualsToken);
+    if (!arithmeticOrComparison) return;
+    const a = this.#numeric(left);
+    const b = this.#numeric(right);
+    if (a.size && b.size && new Set([...a, ...b]).size > 1) {
+      this.#report(
+        node.operatorToken,
+        "LANG-68",
+        "An operation cannot mix `number` and `bigint`.",
+        "Convert explicitly with `Number(value)` or `BigInt(value)` before combining operands.",
+      );
+    } else if (bitwise.has(op) && (a.has("number") || b.has("number"))) {
+      this.#report(
+        node.operatorToken,
+        "LANG-68",
+        "Bitwise operators on `number` are outside the language.",
+        "Convert the values to `bigint` before using bitwise operators.",
+      );
+    }
+  }
+
+  #regexp(node: ts.Node, source: string, flags: string): void {
+    let inClass = false;
+    let excluded = /[^gimsu]/u.test(flags) ||
+      new Set(flags).size !== flags.length;
+    for (let index = 0; index < source.length; index++) {
+      const char = source[index];
+      if (char === "\\") {
+        const next = source[++index];
+        if (!inClass && next !== undefined && /[1-9k]/u.test(next)) {
+          excluded = true;
+        }
+      } else if (char === "[" && !inClass) inClass = true;
+      else if (char === "]") inClass = false;
+      else if (
+        !inClass && char === "(" && source[index + 1] === "?" &&
+        !source.startsWith("(?:", index) &&
+        !(source[index + 2] === "<" && source[index + 3] !== "=" &&
+          source[index + 3] !== "!")
+      ) excluded = true;
+    }
+    if (!excluded) {
+      try {
+        new RegExp(source, flags);
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        excluded = true;
+      }
+    }
+    if (excluded) {
+      this.#report(
+        node,
+        "CORE-88",
+        "This regular expression uses an unsupported flag, backreference, lookaround, or group form.",
+        "Use a literal with flags `gimsu` and regular groups, or split the test into typed string comparisons.",
+      );
+    }
+  }
+
+  #jsxEvent(node: ts.JsxAttribute): void {
+    if (
+      !this.#symbols.isJsxEvent(node) ||
+      !node.initializer || !ts.isJsxExpression(node.initializer) ||
+      !node.initializer.expression
+    ) return;
+    const expression = node.initializer.expression;
+    const type = this.#checker.getTypeAtLocation(expression);
+    if (
+      !type.isUnion() && !type.getCallSignatures().length &&
+      !this.#symbols.isType(type, "Writable")
+    ) {
+      this.#report(
+        expression,
+        "LANG-56",
+        "The JSX event does not resolve to a typed binding.",
+        "Bind a verb, as in `onClick={submit(state)}`, or pass a writable field reference.",
+      );
+    }
+  }
+
+  #switch(node: ts.SwitchStatement): void {
+    if (node.caseBlock.clauses.some(ts.isDefaultClause)) return;
+    const type = this.#checker.getTypeAtLocation(node.expression);
+    if (!type.isUnion() || !type.types.every((part) => part.isLiteral())) {
+      return;
+    }
+    const cases = new Set(node.caseBlock.clauses.flatMap((clause) => {
+      if (!ts.isCaseClause(clause)) return [];
+      const value = this.#checker.getTypeAtLocation(clause.expression);
+      return value.isLiteral() ? [value.value] : [];
+    }));
+    if (type.types.some((part) => part.isLiteral() && !cases.has(part.value))) {
+      this.#report(
+        node.expression,
+        "LANG-72",
+        "The switch does not cover every member of the tag's type.",
+        "Add a typed `case` for each remaining tag, or an explicit `default`.",
+      );
+    }
+  }
+}
