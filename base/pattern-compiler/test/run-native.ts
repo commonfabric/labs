@@ -1,5 +1,6 @@
 /** Runs the fixed authored cases as JavaScript and as verified engine plans. */
 
+import { minOf } from "@commonfabric/collections/math";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl } from "@std/path";
 import ts from "typescript";
@@ -127,6 +128,49 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
       if (!condition) throw new Refused();
     },
     seedRows: (seed: Snapshot) => seed,
+    rollupBy: (
+      rows: Row[],
+      key: string,
+      totals: string[],
+      descending: string[],
+      tie: string,
+      inputLimit: number,
+      outputLimit: number,
+    ) => {
+      assert(rows.length <= inputLimit);
+      const groups = Map.groupBy(rows, (row) => {
+        const name = row[key];
+        assert(typeof name === "string");
+        return name;
+      });
+      const results = Array.from(groups, ([name, members]) => {
+        const values: Record<string, number> = { count: members.length };
+        for (const column of totals) {
+          values[column] = members.reduce(
+            (sum, row) => sum + Number(row[column]),
+            0,
+          );
+          assert(Number.isSafeInteger(values[column]));
+        }
+        return {
+          name,
+          values,
+          first: minOf(members.map((row) => Number(row[tie]))),
+        };
+      });
+      results.sort((a, b) => {
+        for (const column of descending) {
+          if (a.values[column] !== b.values[column]) {
+            return b.values[column] - a.values[column];
+          }
+        }
+        return a.first - b.first || byText(a.name, b.name);
+      });
+      return results.slice(0, outputLimit).map(({ name, values }) => ({
+        $key: name,
+        ...values,
+      }));
+    },
     countBy: (rows: Row[], field: string) => {
       const counts = new Map<string, number>();
       for (const row of rows) {
