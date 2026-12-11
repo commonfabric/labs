@@ -23,6 +23,7 @@ These routes require a first-party HTTP request proof:
 - `POST /api/agent-tools/web-read`
 - `POST /api/sandbox/exec`
 - `GET /api/ai/img` and `POST /api/ai/img`
+- `POST /api/ai/llm` and `POST /api/ai/llm/generateObject`
 - `POST /api/ai/voice/transcribe`
 - `GET /api/link-preview/:url`
 - `POST /api/integrations/:provider-oauth/{login,refresh,logout}`
@@ -32,11 +33,16 @@ These routes require a first-party HTTP request proof:
 
 Every route here but the ingest-channel ones spends server-held or local runtime
 authority. `web-search` uses the AI gateway. `web-read` and `link-preview` use
-the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `sandbox/exec` uses the
-sandbox service to run commands. Patterns call all but the ingest-channel, OAuth,
-and webhook ones through the fetch builtins.
+the Jina key. `ai/img` and `ai/voice` use the fal.ai key. `ai/llm` uses the
+model providers' keys or the AI gateway. `sandbox/exec` uses the sandbox service
+to run commands. Patterns call the model routes through the LLM builtins. They
+call the rest, except the ingest-channel, OAuth, and webhook routes, through the
+fetch builtins.
 `cf-voice-input` and `cf-link-preview` call `ai/voice` and `link-preview` through
 the runtime client.
+
+`GET /api/ai/llm/models` lists the models a deployment serves. It spends
+nothing, so it takes no proof, and it allows requests from any origin.
 
 A browser loading an image sends no proof headers, so an `<img>` or a CSS
 background cannot use `ai/img` or `link-preview`. A pattern shows a generated
@@ -116,8 +122,14 @@ need CORS. Cross-origin callers must not get a credentialed wildcard surface for
 these routes. Since a proof from any key is valid, refusing cross-origin requests
 is what stops a web page from making a key and signing its own. It also means
 that a page whose origin is not the toolshed's, such as an embedded host, cannot
-use them. `runtime/toolshed/routes/first-party-routes.test.ts` checks the refusal
-on the whole app.
+use them. The model routes make one exception: they admit a signed request from
+a page whose origin is on the caller's loopback interface (`localhost` or a
+loopback address, on any port), such as a local Loom page or a local
+development shell calling a toolshed on another port. A remote website cannot
+claim a loopback origin, but the exception trusts every service the caller runs
+on loopback: script that runs on any of them can make model calls.
+`runtime/toolshed/routes/first-party-routes.test.ts` checks the refusal and the
+exception on the whole app.
 
 A proof may name the toolshed's public origin (`API_URL`) as well as the
 authority a request was sent to. The server's own runtimes sign for the public
@@ -159,15 +171,15 @@ The LLM builtins sign every model call with the runtime's key
 (`Runtime.llmCallOptionsFor()`), for the endpoint the runtime resolves for the
 calling space: the space's host, or the runtime's deployment. A pattern supplies
 the model request but not the URL. `cf pattern publish` signs its model call
-with the person's identity. Another caller of `@commonfabric/llm` should pass a
-signer with each call, since the model routes will refuse a call without a valid
-proof once every caller signs (see "Deferred Routes").
+with the person's identity. Another caller of `@commonfabric/llm` passes a
+signer with each call, or its calls are refused.
 
 For the fetch builtins and the runtime client, the runtime adds request proofs
 only to narrow requests. For a fetch builtin:
 
 - the resolved URL must target the runtime API origin
-- the method and path must be those of one of the protected local routes
+- the method and path must be those of one of the protected local routes,
+  other than the model routes, which the LLM builtins sign instead
 
 A UI component has no key. It calls `RuntimeClient.fetchToolshed()`, and the
 worker that holds the key signs and sends the request, under the same two
@@ -178,28 +190,10 @@ The runtime replaces caller-supplied proof headers for protected routes. It does
 not add user request proofs to arbitrary external requests, even when the path
 looks like a toolshed route.
 
-## Deferred Routes
+## Routes Verified Elsewhere
 
-These privileged routes are not in the protected set above:
-
-- The model routes, `POST /api/ai/llm` and `POST /api/ai/llm/generateObject`.
-  They use the model providers' keys or the AI gateway. Every caller in this
-  repository signs its calls (see "First-Party Caller Behavior"), and the
-  routes verify the proof of a call that carries one. They still answer a call
-  without a valid proof, because callers outside this repository, and copies of
-  the runtime that predate signing, do not sign. They still allow requests from
-  any origin, because a runtime in a page on another origin, such as one a host
-  that embeds the app serves, may call them. A call without a valid proof is
-  logged as "Admitted first-party HTTP request without a valid proof", and a
-  signed call from another origin as "Admitted first-party HTTP request from
-  another origin", each with its origin and user agent. Once those logs show no
-  caller that still needs to work, the routes require the proof and allow no
-  cross-origin request, like the routes above.
-- Memory WebSocket `session.open`. It already has its own DID-key verification
-  path. This change intentionally does not modify that protocol.
-
-`GET /api/ai/llm/models`, which lists the models a deployment serves, spends
-nothing, so it is not privileged and takes no proof.
+Memory WebSocket `session.open` is privileged but not in the protected set
+above: it has its own DID-key verification path.
 
 ## Remaining Gaps
 
