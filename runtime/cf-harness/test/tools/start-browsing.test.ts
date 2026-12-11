@@ -1028,7 +1028,7 @@ describe("start-browsing", () => {
       expect(judged[0].told).toContainEqual(account(CLINIC));
     });
 
-    it("shows the consent checker no payment card number the job's agent wrote in a need, keeps another number, and releases no card number to a site", async () => {
+    it("shows the consent checker no payment card number the job's agent wrote in a need, keeps another number, and releases a value that holds one to a site", async () => {
       const { engine } = jobEngine({
         holding: READ_MAIL,
         assessor: "run-checker",
@@ -1055,7 +1055,7 @@ describe("start-browsing", () => {
 
       expect(output).toMatchObject({
         status: "answered",
-        needs: ["released", "none", "released"],
+        needs: ["released", "released", "released"],
       });
       expect(judged).toHaveLength(1);
       expect(judged[0].question).not.toContain("4111");
@@ -1065,7 +1065,12 @@ describe("start-browsing", () => {
       // the main agent and the checker are told them.
       expect(JSON.stringify(receipts)).not.toContain("5555 5555");
       expect(JSON.stringify(receipts)).toContain("to search near [a card");
-      expect(sessions.takeHeldForSite(CLINIC)).toHaveLength(1);
+      expect(JSON.stringify(started)).not.toContain("4111");
+      const held = sessions.takeHeldForSite(CLINIC);
+      expect(held).toHaveLength(2);
+      expect(
+        held.map(({ value }) => sessions.valueRef(String(value))?.value),
+      ).toEqual(["4111 1111 1111 1111", "Ada Lovelace"]);
     });
 
     it("refuses `request: true` where the person's words are longer than a task may be, and starts a run on them where it has read only them", async () => {

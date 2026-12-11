@@ -420,13 +420,17 @@ export const startBrowsingTool: HarnessToolDefinition<
           continue;
         }
         const checked = validateNeedValue(schema, candidate);
-        // Nothing released to the task holds a payment card number, and one
-        // goes to a site only into a card-number field (CFC §13.13.19.15).
-        const candidateValue = site === null
+        // Nothing released to the task holds a payment card number: one in a
+        // string is replaced by words, and a value that holds one otherwise
+        // is not released (CFC §13.13.19.15). A value for one site goes
+        // there by the release's own rule, whatever it holds, as a value from
+        // the person's stored data does.
+        const toTask = site === null;
+        const candidateValue = toTask
           ? withoutCardNumbers(checked.value)
           : checked.value;
         const generalized = scoped || checked.error !== undefined ||
-            holdsCardNumber(candidateValue) || grantEnded()
+            (toTask && holdsCardNumber(candidateValue)) || grantEnded()
           ? undefined
           : generalizeToLevel(
             candidateValue,

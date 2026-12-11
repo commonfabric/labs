@@ -1173,7 +1173,9 @@ policy admit that label.
   need to the task past the run's eighth comes to `none`, and its receipt
   records it as refused for the count. A payment card
   number in a string released to the task is replaced by words, and a value
-  that otherwise holds one is not released. What a need says it is, the
+  to the task that otherwise holds one is not released. A value to one site
+  is released by its rule whatever it holds, as BD37 leaves a number in the
+  person's stored data to the release's own rule. What a need says it is, the
   starter wrote, so the main agent is given it only where it could read a task
   text the starter wrote; otherwise it is given the values alone.
 - The start, its task text, its needs, its basis and its evidence are
@@ -1494,10 +1496,6 @@ specification changes:
   confines the run's main agent to that site, and no value the starter
   supplies is released while it holds such a clause, since the value may come
   from it. This admits less than the specification.
-- **A value with a payment card number is not released to a site.** A value
-  the starter supplies for one site that holds a card number comes to
-  `none`, where BD37 leaves a number in the person's stored data to the
-  release's own rule. This admits less than the specification.
 - **The release is decided in the harness when the search returns**, not at
   the commit point where the value leaves for the site (§7.3.6.4). The
   released label travels with the value, and the harness checks it at rule
