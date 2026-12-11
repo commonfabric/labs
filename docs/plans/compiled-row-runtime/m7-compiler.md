@@ -102,9 +102,15 @@ counts a compiled plan has to match.
   A pattern's name used as a value lowers to `pattern.ref`, `bind` to
   `pattern.bind`, a call of a pattern reference in a handler to
   `instance.create_ref`, and one applied as an element to `PerRowRef`
-  (LANG-86 to LANG-89). The guards of LANG-92 lower to guarded inputs
-  (VIEW-81). A read that requires integrity, and `hasIntegrity`,
-  lower to `label.meets` (LANG-91), built as proposed and marked as
+  (LANG-86 to LANG-89). The guards of LANG-92, and `hasIntegrity` with
+  them, lower to guarded inputs (VIEW-81), so the reason reaches the guard
+  and the guard narrows the type. For `hasIntegrity` the guard's test is
+  `label.meets`. A read that requires integrity by type lowers to the
+  read's row mode with `label.meets` deciding which rows are withheld, and
+  a handler or a derived value that requires it lowers to a check before
+  the run (LABEL-93). Where M7.7's verifier shows from declared labels
+  that the requirement holds, the plan records the verdict and no check
+  is emitted (LABEL-89). These are built as proposed and marked as
   [M5.12](m5-rows-and-composition.md) is.
 - **Tests.** T-SEARCH-17, T-LANG-18, and T-LANG-19.
 

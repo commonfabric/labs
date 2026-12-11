@@ -121,6 +121,8 @@ something others depend on. Each is confirmed by the owner before it runs.
 
 ## Gate
 
+- No marker names a row of "Rulings needed" that has no ruling, or the
+  owner has recorded for each such row that it moves as built.
 - The deployment is served by the new engine, and the record lists what
   was carried and what was left behind.
 - The targets hold on real spaces in the deployment.

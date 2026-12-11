@@ -737,10 +737,23 @@ No row holds up the build. This runtime is written new, and some of these
 can only be decided well once it runs and there are measurements and
 patterns written against it. A row with no ruling is built as the
 requirement it names proposes. Each site built on such a row carries a
-marker that names the row, so the sites can be listed. After the build the
-owner goes through every parked and open row with what was learned, rules
-on it, and the ruling is filed with the CFC specification. A ruling that
-differs from what was built changes the code at the marked sites.
+marker, so the sites can be listed. The marker is a comment of the form
+`RULING-PENDING(LABEL-92)`, naming the proposed requirement the site
+implements. A script lists every marker and fails when one names an
+identifier that no parked or open row cites, or when a parked or open
+row's requirement that has been built has no marker. It runs at every
+milestone's gate, and its list is what the owner reads at the revisit.
+
+A marked site refuses where the proposal is in doubt: it never admits a
+flow or a write that the proposed requirement would refuse, and where the
+proposal is itself a relaxation, such as a release by a gesture, the site
+is behind a setting that is off unless a deployment turns it on. After
+the build the owner goes through every parked and open row with what was
+learned, rules on it, and the ruling is filed with the CFC specification
+under the correspondence procedure, with its proof. A ruling that differs
+from what was built changes the code at the marked sites. The deployment
+does not move to this engine (D19) while a marker names a row with no
+ruling, unless the owner records for that row that it moves as built.
 
 ### Ruled by the owner
 

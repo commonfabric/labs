@@ -13,9 +13,10 @@ Needs: [M7](m7-compiler.md) and [M8](m8-client.md). M11.7 also needs
 or runs an agent. Before M11.4 and M11.7 start, the owner gives the carry
 list and the list of patterns to rewrite
 ([LIFE-29](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#the-transition)).
-Undo, recovery, and branch-local policy are built as their rows of
+Undo, recovery, and branch-local policy each have a row of
 [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
-propose, and marked.
+with no ruling. Each is built as its row's requirement proposes, and each
+site is marked.
 
 ## Why the rewrite is held to the originals' tests
 

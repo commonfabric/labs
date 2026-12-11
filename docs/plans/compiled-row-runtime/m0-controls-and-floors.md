@@ -218,7 +218,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       and writes one table. The milestone's record is that table with its
       notes, and it is the one record that holds M0's figures (TGT-37).
 - **Read first.** TGT-11, TGT-12, TGT-37, T-TGT-1.
-- **Files owned.** The results script and its output format.
+- **Files owned.** The results script and its output format, and the
+  marker script: it lists every `RULING-PENDING(...)` marker in the new
+  runtime's source with its file and line, and fails on a marker whose
+  identifier no parked or open row of "Rulings needed" cites, and on a
+  built requirement of such a row that has no marker.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
   its sum of floors from M0.7's table, lacks a control where one exists,
   or lacks its counts. A row for today's runtime carries the counts that

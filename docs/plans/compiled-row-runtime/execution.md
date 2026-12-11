@@ -39,8 +39,10 @@ An implementer never reviews or measures its own work package.
    open question that states a default builds the default. One that
    depends on an open question with no default does not start, and it is
    reported to the owner. One that
-   depends on a row of "Rulings needed" starts, builds what the row's
-   requirement proposes, and marks the site.
+   depends on a parked or an open row of "Rulings needed" starts, builds
+   what the row's requirement proposes, and marks the site as rule 7 of
+   [the plan](README.md) says. One that depends on a row the owner has
+   ruled builds the ruling, with no marker.
 4. Create the milestone's integration branch from `main`.
 
 ## A work package brief
@@ -125,7 +127,7 @@ of the specification is named neither by a work package nor here.
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 |
-| T-CORE-17 | M3.4, with M7.4 for what the compiler reports about the handler |
+| T-CORE-17 | M5.1 writes it. M3.3 owns the point read in the executor, and M7.8 the plan's statement of how a handler reads each collection (PLAN-89). |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |

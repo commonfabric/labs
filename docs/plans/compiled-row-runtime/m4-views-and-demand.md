@@ -253,15 +253,24 @@ answers differently.
 
 - [ ] **Goal.** Every expression and input holds a value or a reason:
       pending, syncing, refused, error, or obsolete. A computation with an
-      unavailable input does not run, a guard is the one way to read a
-      reason, and a handler with an unavailable input is not run.
+      unavailable input that it does not guard does not run, and its
+      result takes the reason. A computation that guards the input runs
+      and reads the reason through the guard. A handler with an
+      unavailable input is not run.
+- **Needs.** M4.1, and M3.3's operator modules.
 - **Read first.** Queries, views, and rules: "Values that are not
   available".
-- **Files owned.** `runtime/core/exec/src/availability/`.
+- **Files owned.** `runtime/core/exec/src/availability/`; the reason each
+  operator module of `runtime/core/exec/` passes on, which this package
+  alone edits while it is open; and
+  `runtime/core/tests/recompute/availability.rs`, the part of M4.1's
+  harness that generates unavailable inputs and compares reasons.
 - **Rules.** A reason is never stored in a field, and a transient reason
-  writes nothing durable. The recomputing evaluator carries reasons too,
-  so M4.1's harness compares them.
-- **Tests.** T-VIEW-24.
+  writes nothing durable. The recomputing evaluator carries reasons too.
+- **Tests.** T-VIEW-24 for the engine and the recomputing evaluator, in
+  `runtime/core/tests/recompute/availability.rs`. Its plain-evaluation
+  half is written in [the language lane](language-lane.md)'s L.7, whose
+  harness supplies the wrapper values.
 
 ### M4.11 Kept collections
 
