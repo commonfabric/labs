@@ -1740,7 +1740,11 @@ export class CfHarnessEngine {
    * is recorded, and persists the run state.
    */
   async recordBrowsingRun(root: string): Promise<void> {
-    this.#runState = { ...this.#runState, browsingRun: root };
+    this.#runState = patchHarnessRunState(
+      this.#runState,
+      { browsingRun: root },
+      this.#now(),
+    );
     await this.persistRunState();
   }
 
