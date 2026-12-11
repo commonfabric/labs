@@ -140,7 +140,7 @@ export async function vote(
     if (burst) {
       if (each.some((flights) => flights.length !== optionIndices.length)) {
         throw new Error(
-          "The transport did not observe one event append per vote",
+          `Expected ${optionIndices.length} acknowledged event appends on each voting browser's transport`,
         );
       }
       assertOverlap(flights, targets.length);
@@ -149,7 +149,7 @@ export async function vote(
       localMs: observed[0] - startedAt,
       secondMs: observed[1] - startedAt,
       convergenceMs: maxOf(observed) - startedAt,
-      eventAppends: flights.length,
+      acknowledgedEventAppends: flights.length,
     };
   } finally {
     for (const index of voterIndices) {

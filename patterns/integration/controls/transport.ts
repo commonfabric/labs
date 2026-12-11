@@ -100,11 +100,14 @@ export function tap(upstream: URL) {
   });
   return {
     url: relay.url,
+
+    /** Returns acknowledged event appends sent at or after `since`. */
     async take(since: number) {
       await observed;
       if (errors.length) throw new Error(errors.join("\n"));
       return flights.filter((event) => event.sentAt >= since);
     },
+
     bytes() {
       return { toServerBytes, toClientBytes };
     },

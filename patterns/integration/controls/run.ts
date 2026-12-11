@@ -170,13 +170,14 @@ async function seedPiece(apiUrl: URL, people: Identity[], path: string) {
   }
 }
 
+/** Runs the poll workload and counts single-append transport samples. */
 async function poll(apiUrl: URL, samples: number, burst: boolean) {
   const people = await voters();
   const view = await seedPiece(apiUrl, people, "apps/lunch-poll/main.tsx");
   return await withViewers(apiUrl, people, view, async (viewers) => {
     await seedPoll(viewers);
     const colors: string[] = Array(100).fill("");
-    let acknowledgedVotes = 0;
+    let samplesWithOneAcknowledgedAppend = 0;
     if (burst) {
       for (let sample = 0; sample < samples; sample++) {
         const winner = sample % 10;
@@ -193,10 +194,12 @@ async function poll(apiUrl: URL, samples: number, burst: boolean) {
       for (let sample = 0; sample < samples; sample++) {
         colors[0] = sample % 2 ? "red" : "green";
         const result = await vote(viewers.slice(0, 3), colors, [0], [0]);
-        if (result.eventAppends === 1) acknowledgedVotes++;
+        if (result.acknowledgedEventAppends === 1) {
+          samplesWithOneAcknowledgedAppend++;
+        }
       }
     }
-    return acknowledgedVotes;
+    return samplesWithOneAcknowledgedAppend;
   });
 }
 
@@ -380,29 +383,21 @@ async function diagnostics(
   const isCold = target.includes("-cold-open");
   if (target === "lunch-poll-burst" || target.startsWith("shared-edit-")) {
     const burst = target === "lunch-poll-burst";
-    const acknowledgedVotes = await poll(apiUrl, samples, burst);
+    const samplesWithOneAcknowledgedAppend = await poll(apiUrl, samples, burst);
     if (burst) {
       return {
         exercises: [
           "Ten browsers rendered the expected winner and all vote swatches",
-          "All 100 observed vote appends overlapped in flight",
+          "All 100 observed event appends overlapped in flight",
         ],
       };
     }
-    const exercises = [
-      "The author and two other browsers rendered the expected winner and vote swatches",
-    ];
-    if (acknowledgedVotes === samples) {
-      exercises.push(
-        "The transport matched one event-append acknowledgment per vote",
-      );
-    }
     return {
-      exercises,
-      ...(acknowledgedVotes === samples ? {} : {
-        limitation:
-          `The transport matched exactly one event-append acknowledgment in ${acknowledgedVotes} of ${samples} observations.`,
-      }),
+      exercises: [
+        "The author and two other browsers rendered the expected winner and vote swatches",
+        `The author's transport observed exactly one acknowledged event append sent after the gesture in ${samplesWithOneAcknowledgedAppend} of ${samples} samples`,
+      ],
+      limitation: "Vote event IDs and pending event appends remain unverified.",
     };
   } else if (target.startsWith("fabrichat-")) {
     await chat(apiUrl, host, samples, Number(target.split("-").at(-1)), isCold);
