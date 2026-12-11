@@ -1,6 +1,6 @@
 //! Structured SSA, definite assignment, and instruction verification.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, collections::BTreeSet};
 
 use super::{PlanRejection::*, effects::*, *};
 
@@ -36,13 +36,14 @@ impl Value {
 struct Provenance {
     origins: u128,
     record: Option<usize>,
+    array: Option<usize>,
 }
 
 impl From<u128> for Provenance {
     fn from(origins: u128) -> Self {
         Self {
             origins,
-            record: None,
+            ..Self::default()
         }
     }
 }
@@ -52,11 +53,55 @@ impl Provenance {
         Self {
             origins: self.origins | other.origins,
             record: self.record.filter(|record| Some(*record) == other.record),
+            array: self.array.filter(|array| Some(*array) == other.array),
         }
     }
 }
 
 type Locals = Vec<Option<Provenance>>;
+
+#[derive(Default)]
+struct ArrayWrites {
+    invalidated: Vec<bool>,
+    invalidated_elements: BTreeSet<TypeId>,
+    unknown_aliases: BTreeSet<TypeId>,
+}
+
+struct MutationOrigins {
+    required: Vec<u128>,
+    callers: BTreeMap<(FunctionId, ParameterId), Vec<(FunctionId, u128)>>,
+}
+
+impl MutationOrigins {
+    fn verify(mut self, schema: &Schema<'_>) -> Check {
+        let mut pending: Vec<_> = self
+            .required
+            .iter()
+            .enumerate()
+            .flat_map(|(index, &bits)| origins(bits).map(move |p| (FunctionId(index as u32), p)))
+            .collect();
+        // Each required parameter is visited once, including in recursive helpers.
+        while let Some(parameter) = pending.pop() {
+            if let Some(callers) = self.callers.remove(&parameter) {
+                schema.charge(callers.len())?;
+                for (caller, sources) in callers {
+                    require_reference_origin(sources)?;
+                    let required = &mut self.required[caller.0 as usize];
+                    pending.extend(origins(sources & !*required).map(|p| (caller, p)));
+                    *required |= sources;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_reference_origin(sources: u128) -> Check {
+    require(
+        sources != 0 && sources & UNBOUND == 0,
+        InvalidReferenceOrigin,
+    )
+}
 
 struct Frame<'a> {
     body: &'a Block,
@@ -72,6 +117,8 @@ struct Body<'s, 'p> {
     return_type: TypeId,
     parameter_origins: u128,
     records: RefCell<Vec<BTreeMap<u32, Provenance>>>,
+    array_writes: RefCell<ArrayWrites>,
+    mutation_origins: &'s RefCell<MutationOrigins>,
     regexes: &'s CompiledRegexes,
 }
 
@@ -83,6 +130,10 @@ struct InstructionCheck<'a, 's, 'p> {
 
 impl Schema<'_> {
     pub fn function_bodies(&self, regexes: &CompiledRegexes) -> Check {
+        let mutation_origins = RefCell::new(MutationOrigins {
+            required: vec![0; self.plan.functions.len()],
+            callers: BTreeMap::new(),
+        });
         for (index, function) in self.plan.functions.iter().enumerate() {
             let (parameters, result) = self.signature(function.signature)?;
             require(
@@ -115,6 +166,8 @@ impl Schema<'_> {
                 return_type: result,
                 parameter_origins,
                 records: RefCell::default(),
+                array_writes: RefCell::default(),
+                mutation_origins: &mutation_origins,
                 regexes,
             };
             body.block(
@@ -125,7 +178,7 @@ impl Schema<'_> {
                 &mut Vec::new(),
             )?;
         }
-        Ok(())
+        mutation_origins.into_inner().verify(self)
     }
 }
 
@@ -557,6 +610,18 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
                 value.ty,
                 value.provenance.origins,
             )?;
+            if target.kind == FunctionKind::Handler
+                && matches!(s.ty(value.ty)?, TypeDef::Reference { .. })
+            {
+                s.charge(1)?;
+                self.body
+                    .mutation_origins
+                    .borrow_mut()
+                    .callers
+                    .entry((function, parameter))
+                    .or_default()
+                    .push((self.body.id, value.provenance.origins));
+            }
         }
         Ok(())
     }

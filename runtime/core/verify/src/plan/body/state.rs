@@ -86,7 +86,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.handler_only()?;
                 let reference = self.value(*row)?;
                 let row = self.row_type(reference, true)?;
-                Self::require_reference_origin(reference)?;
+                self.require_mutation_origin(reference)?;
                 self.exact_result(None)?;
                 let relations = s.relations_for(row);
                 require(
@@ -438,7 +438,7 @@ impl InstructionCheck<'_, '_, '_> {
 
     fn mutable_collection(&self, value: Value) -> Check<TypeId> {
         let row = self.collection(value)?;
-        Self::require_reference_origin(value)?;
+        self.require_mutation_origin(value)?;
         Ok(row)
     }
 
@@ -459,14 +459,14 @@ impl InstructionCheck<'_, '_, '_> {
     fn occurrence(&self, reference: ValueId, row: TypeId) -> Check {
         let value = self.value(reference)?;
         require(self.row_type(value, true)? == row, OperandType)?;
-        Self::require_reference_origin(value)
+        self.require_mutation_origin(value)
     }
 
-    fn require_reference_origin(value: Value) -> Check {
-        require(
-            value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
-            InvalidReferenceOrigin,
-        )
+    fn require_mutation_origin(&self, value: Value) -> Check {
+        let sources = value.provenance.origins;
+        require_reference_origin(sources)?;
+        self.body.mutation_origins.borrow_mut().required[self.body.id.0 as usize] |= sources;
+        Ok(())
     }
 
     fn store_value(&self, id: ValueId, field: &FieldType) -> Check {
@@ -495,7 +495,7 @@ impl InstructionCheck<'_, '_, '_> {
         let s = self.schema();
         let reference = matches!(s.ty(value.ty)?, TypeDef::Reference { .. });
         if reference {
-            Self::require_reference_origin(value)?;
+            require_reference_origin(value.provenance.origins)?;
         }
         let relations = if !reference || value.provenance.origins & LOCAL != 0 {
             s.relations_for(row)

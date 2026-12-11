@@ -208,12 +208,13 @@ impl InstructionCheck<'_, '_, '_> {
                     OutOfRange::Fault => self.exact_result(Some(element))?,
                     OutOfRange::Absent => self.result(&TypeDef::Optional { value: element })?,
                 }
-                array.provenance.origins
+                self.array_origins(array, element)
             }
             Operation::ArrayPush { array, value } => {
-                let (_, element) = self.array(*array)?;
-                self.typed(*value, element)?;
+                let (array, element) = self.array(*array)?;
+                let value = self.typed(*value, element)?;
                 self.result(&TypeDef::Int)?;
+                self.array_write(array, element, value.provenance.origins);
                 0
             }
             Operation::ArraySet { array, value, .. }
@@ -226,15 +227,21 @@ impl InstructionCheck<'_, '_, '_> {
                     _ => {}
                 }
                 self.exact_result(Some(array.ty))?;
-                array.provenance.origins | value.provenance.origins
+                self.array_write(array, element, value.provenance.origins);
+                self.array_origins(array, element)
             }
             Operation::ArraySlice { array, start, end } => {
                 self.slice(*start, *end)?;
                 self.same_array(*array)?
             }
             Operation::ArrayConcat { arrays } => {
-                require(matches!(self.outcome()?, TypeDef::Array { .. }), ResultType)?;
-                self.elements(arrays, self.result.ok_or(ResultType)?)?
+                let TypeDef::Array { element } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                let ty = self.result.ok_or(ResultType)?;
+                arrays.iter().try_fold(0, |bits, &id| -> Check<_> {
+                    Ok(bits | self.array_origins(self.typed(id, ty)?, *element))
+                })?
             }
             Operation::ArrayPop { array } => {
                 let (_, element) = self.array(*array)?;
@@ -242,23 +249,22 @@ impl InstructionCheck<'_, '_, '_> {
                 // Array writes can change which reference the pop returns.
                 0
             }
-            Operation::ArrayShift { array } => {
-                let (value, _) = self.array(*array)?;
-                self.exact_result(Some(value.ty))?;
-                value.provenance.origins
-            }
             Operation::ArraySplice {
                 array,
                 start,
                 delete,
                 insert,
             } => {
-                let (_, element) = self.array(*array)?;
+                let (array, element) = self.array(*array)?;
                 self.index(*start)?;
                 self.index(*delete)?;
-                self.same_array(*array)? | self.elements(insert, element)?
+                self.exact_result(Some(array.ty))?;
+                self.array_write(array, element, self.elements(insert, element)?);
+                self.array_origins(array, element)
             }
-            Operation::ArrayReverse { array } => self.same_array(*array)?,
+            Operation::ArrayShift { array } | Operation::ArrayReverse { array } => {
+                self.same_array(*array)?
+            }
             Operation::ArraySort {
                 array,
                 compare,
@@ -268,7 +274,8 @@ impl InstructionCheck<'_, '_, '_> {
                 let (params, result) = s.pure(*compare)?;
                 require(params.starts_with(&[element, element]), FunctionSignature)?;
                 let mut values = self.arguments(captures, &params[2..], FunctionSignature)?;
-                let item = Value::new(element, array.provenance.origins);
+                let origins = self.array_origins(array, element);
+                let item = Value::new(element, origins);
                 values.splice(..0, [item, item]);
                 require(
                     matches!(s.ty(result)?, TypeDef::Number | TypeDef::Int),
@@ -276,7 +283,7 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 self.cover_call(*compare, &values)?;
                 self.exact_result(Some(array.ty))?;
-                array.provenance.origins
+                origins
             }
             Operation::MapNew { entries } => {
                 let TypeDef::Map { key, value } = self.outcome()? else {
@@ -432,6 +439,34 @@ impl InstructionCheck<'_, '_, '_> {
     ) -> Check<Provenance> {
         let records = &self.body.records;
         let (base, fields) = match operation {
+            Operation::ArrayNew { .. }
+            | Operation::ArraySlice { .. }
+            | Operation::ArrayConcat { .. } => {
+                if self
+                    .schema()
+                    .contains_reference(self.result.ok_or(ResultType)?)?
+                {
+                    let mut writes = self.body.array_writes.borrow_mut();
+                    let array = writes.invalidated.len();
+                    writes.invalidated.push(false);
+                    return Ok(Provenance {
+                        array: Some(array),
+                        ..origins.into()
+                    });
+                }
+                return Ok(origins.into());
+            }
+            Operation::ArraySet { array, .. }
+            | Operation::ArrayFill { array, .. }
+            | Operation::ArrayShift { array }
+            | Operation::ArraySplice { array, .. }
+            | Operation::ArrayReverse { array }
+            | Operation::ArraySort { array, .. } => {
+                return Ok(Provenance {
+                    array: self.value(*array)?.provenance.array,
+                    ..origins.into()
+                });
+            }
             Operation::RecordNew { fields } => (None, fields),
             Operation::RecordWith { record, fields } => {
                 (self.value(*record)?.provenance.record, fields)
@@ -472,6 +507,7 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(Provenance {
             origins,
             record: Some(index),
+            array: None,
         })
     }
 
@@ -555,9 +591,35 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn same_array(&self, id: ValueId) -> Check<u128> {
-        let (array, _) = self.array(id)?;
+        let (array, element) = self.array(id)?;
         self.exact_result(Some(array.ty))?;
-        Ok(array.provenance.origins)
+        Ok(self.array_origins(array, element))
+    }
+
+    fn array_origins(&self, value: Value, element: TypeId) -> u128 {
+        let writes = self.body.array_writes.borrow();
+        let invalidated = match value.provenance.array {
+            Some(id) => writes.invalidated[id] || writes.unknown_aliases.contains(&element),
+            None => writes.invalidated_elements.contains(&element),
+        };
+        value.provenance.origins | if invalidated { UNBOUND } else { 0 }
+    }
+
+    fn array_write(&self, array: Value, element: TypeId, inserted: u128) {
+        if inserted == 0 {
+            return;
+        }
+        let mut writes = self.body.array_writes.borrow_mut();
+        if let Some(id) = array.provenance.array {
+            if inserted & !array.provenance.origins == 0 {
+                return;
+            }
+            writes.invalidated[id] = true;
+        } else {
+            // Control-flow joins and aggregate projections can lose the array's identity.
+            writes.unknown_aliases.insert(element);
+        }
+        writes.invalidated_elements.insert(element);
     }
 
     fn elements(&self, elements: &[ValueId], ty: TypeId) -> Check<u128> {

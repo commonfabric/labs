@@ -1043,6 +1043,47 @@ fn row_remove_requires_a_proven_reference_origin() {
 }
 
 #[test]
+fn helper_calls_require_proven_row_remove_arguments() {
+    for depth in [1, 2] {
+        let (mut plan, _) = Observation::Remove.fixture(depth);
+        plan.functions[0]
+            .effects
+            .context
+            .insert(ContextValue::Owner);
+        plan.handlers.get_mut(&HANDLE).unwrap().effects = plan.functions[0].effects.clone();
+        plan.functions[0].body.instructions.insert(
+            0,
+            instruction(
+                Some(ROW_REF),
+                Operation::Context {
+                    value: ContextValue::Owner,
+                },
+            ),
+        );
+        if depth == 2 {
+            let first_helper = FunctionId(3);
+            let last_helper = plan.functions.last_mut().unwrap();
+            last_helper.calls.insert(first_helper);
+            last_helper.body.instructions.push(instruction(
+                None,
+                Operation::Call {
+                    function: first_helper,
+                    arguments: vec![ValueId(0), ValueId(1), ValueId(2)],
+                },
+            ));
+        }
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            let Operation::Call { arguments, .. } =
+                &mut changed.functions[0].body.instructions[1].operation
+            else {
+                unreachable!()
+            };
+            arguments[1] = ValueId(3);
+        });
+    }
+}
+
+#[test]
 fn collection_mutations_require_proven_reference_origins() {
     let mut plan = fixture();
     let collection = TypeId(plan.types.len() as u32);
@@ -1173,6 +1214,42 @@ fn collection_mutations_require_proven_reference_origins() {
             before: Some(ValueId(3)),
         };
     });
+
+    let helper_id = FunctionId(plan.functions.len() as u32);
+    let mut helper = function(
+        HANDLER_SIG,
+        vec![ROW, ROW_REF, collection],
+        FunctionKind::Handler,
+    );
+    helper.effects.removes.insert(RELATION);
+    helper.body.instructions.push(instruction(
+        None,
+        Operation::CollectionRemove {
+            collection: target,
+            occurrence,
+        },
+    ));
+    plan.functions.push(helper);
+    let caller = &mut plan.functions[0];
+    caller.calls.insert(helper_id);
+    caller.body.instructions.truncate(2);
+    caller.body.instructions.push(instruction(
+        None,
+        Operation::Call {
+            function: helper_id,
+            arguments: vec![ValueId(0), occurrence, target],
+        },
+    ));
+    for (parameter, unresolved) in [(1, ValueId(3)), (2, ValueId(4))] {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            let Operation::Call { arguments, .. } =
+                &mut changed.functions[0].body.instructions[2].operation
+            else {
+                unreachable!()
+            };
+            arguments[parameter] = unresolved;
+        });
+    }
 }
 
 #[test]
@@ -1880,6 +1957,117 @@ fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
 }
 
 #[test]
+fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
+    let (mut plan, _) = Observation::Remove.fixture(0);
+    let array = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Array { element: ROW_REF });
+    let original = ValueId(6);
+    let alias = ValueId(7);
+    let index = ValueId(5);
+    let caller = &mut plan.functions[0];
+    caller.effects.context.insert(ContextValue::Owner);
+    caller.effects.creates.insert(RELATION);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    caller.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::Context {
+                value: ContextValue::Owner,
+            },
+        ),
+        instruction(
+            Some(ROW_REF),
+            Operation::RowCreate {
+                relation: RELATION,
+                site: SITE,
+                record: ValueId(0),
+            },
+        ),
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(array),
+            Operation::ArrayNew {
+                elements: vec![ValueId(1)],
+            },
+        ),
+        instruction(Some(array), Operation::Copy { value: original }),
+        instruction(
+            Some(INT),
+            Operation::ArrayPush {
+                array: alias,
+                value: ValueId(1),
+            },
+        ),
+        instruction(
+            Some(ROW_REF),
+            Operation::ArrayGet {
+                array: original,
+                index,
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(None, Operation::RowRemove { row: ValueId(9) }),
+    ];
+    let writes = |value| {
+        [
+            instruction(
+                Some(INT),
+                Operation::ArrayPush {
+                    array: alias,
+                    value,
+                },
+            ),
+            instruction(
+                Some(array),
+                Operation::ArraySet {
+                    array: alias,
+                    index,
+                    value,
+                },
+            ),
+            instruction(
+                Some(array),
+                Operation::ArrayFill {
+                    array: alias,
+                    start: index,
+                    end: None,
+                    value,
+                },
+            ),
+            instruction(
+                Some(array),
+                Operation::ArraySplice {
+                    array: alias,
+                    start: index,
+                    delete: index,
+                    insert: vec![value],
+                },
+            ),
+        ]
+    };
+    for write in writes(ValueId(3)).into_iter().chain(writes(ValueId(4))) {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            let instructions = &mut changed.functions[0].body.instructions;
+            if matches!(
+                write.operation,
+                Operation::ArraySet { .. } | Operation::ArrayFill { .. }
+            ) {
+                let Operation::ArrayNew { elements } = &mut instructions[3].operation else {
+                    unreachable!()
+                };
+                elements.push(ValueId(1));
+            }
+            instructions[5] = write;
+        });
+    }
+}
+
+#[test]
 fn bootstrap_profile_admits_and_executes_structured_library_calls() {
     use commonfabric_core_oplib::{Fuel, collections::Data, profile};
 
@@ -2011,13 +2199,14 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
 
 #[test]
 fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
-    use commonfabric_core_oplib::{Fuel, collections::Data, profile};
+    use commonfabric_core_oplib::{Fuel, collections::Data, profile, value::ScalarValue};
 
     let text = "value";
     let number = 42.0;
-    for (op, element, input_type, literal, argument, key, value) in [
+    for (op, key_type, value_type, input_type, literal, argument, key, value) in [
         (
             BootstrapLibraryOp::ArrayEntries,
+            NUMBER,
             NUMBER,
             TypeDef::Array { element: NUMBER },
             Literal::Array {
@@ -2032,6 +2221,7 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
         (
             BootstrapLibraryOp::RecordEntries,
             STRING,
+            STRING,
             TypeDef::Record {
                 fields: BTreeMap::from([(0, field(STRING))]),
             },
@@ -2045,8 +2235,49 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
             Data::text("0"),
             Data::text(text),
         ),
+        (
+            BootstrapLibraryOp::ArrayEntries,
+            NUMBER,
+            STRING,
+            TypeDef::Array { element: STRING },
+            Literal::Array {
+                elements: vec![Literal::String { value: text.into() }],
+            },
+            Data::Array(vec![Data::text(text)]),
+            Data::number(0.0),
+            Data::text(text),
+        ),
+        (
+            BootstrapLibraryOp::RecordEntries,
+            STRING,
+            INT,
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(INT))]),
+            },
+            Literal::Record {
+                fields: vec![LiteralField {
+                    field: 0,
+                    value: Literal::Int { value: 42 },
+                }],
+            },
+            Data::Record(vec![(
+                vec![u16::from(b'0')],
+                Data::Scalar(ScalarValue::Int(42)),
+            )]),
+            Data::text("0"),
+            Data::Scalar(ScalarValue::Int(42)),
+        ),
     ] {
         let mut plan = fixture();
+        let element = if key_type == value_type {
+            key_type
+        } else {
+            let union = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::Union {
+                cases: BTreeMap::from([(0, key_type), (1, value_type)]),
+            });
+            union
+        };
         let input = TypeId(plan.types.len() as u32);
         let entry = TypeId(input.0 + 1);
         let entries = TypeId(input.0 + 2);
@@ -2077,6 +2308,16 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
                 fields: BTreeMap::from([(0, field(element)), (1, field(element))]),
             };
         });
+        if key_type != value_type {
+            mutation(&plan, ResultType, |changed| {
+                changed.types[element.0 as usize] = TypeDef::Union {
+                    cases: BTreeMap::from([(0, value_type), (1, key_type)]),
+                };
+            });
+            mutation(&plan, ResultType, |changed| {
+                changed.types[entry.0 as usize] = TypeDef::Array { element: key_type };
+            });
+        }
         assert_eq!(
             profile::operation(op as u32).unwrap().run(
                 vec![argument],

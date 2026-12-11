@@ -29,7 +29,9 @@ pub enum Shape {
     Optional(&'static Shape),
     Nullable(&'static Shape),
     Record(&'static [Shape]),
-    /// An array of exactly two values with positional shapes.
+    /// An array of exactly two values with positional shapes. The plan's array
+    /// element type is shared for equal shapes, or a union with key case `0`
+    /// and value case `1` for mixed shapes. Execution returns a plain array.
     ArrayPair(&'static Shape, &'static Shape),
     Either(&'static Shape, &'static Shape),
     RegExpGroups,
