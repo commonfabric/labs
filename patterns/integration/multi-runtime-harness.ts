@@ -44,6 +44,7 @@ import {
 } from "@commonfabric/data-model/codecs";
 import { type DID, Identity } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
+import { resolveSpaceStoreUrl } from "@commonfabric/memory/v2/storage-path";
 import type {
   AdmittedCommitNotice,
   MemoryAclMode,
@@ -70,10 +71,14 @@ import type {
   CfcConfClause,
   CfcWriteFloorMode,
 } from "@commonfabric/runner/cfc";
+import { ExecutorHost } from "@commonfabric/runner/executor/host";
+import { servingLoopDiagnostics } from "@commonfabric/runner/executor/serving-loop-diagnostics";
 import {
   listenServingMemoryServer,
+  policyFromEnvironment,
   runsInWorker,
 } from "@commonfabric/runner/executor/serving-memory-server.deno";
+import { servingRuntimeFactory } from "@commonfabric/runner/executor/serving-runtime";
 import type {
   ServingLoopDiagnostics,
   ServingLoopHandle,
@@ -101,6 +106,7 @@ import {
   moduleByteCache,
 } from "./pieces-controller.ts";
 import { namesInstancesByDefault } from "@commonfabric/runner/storage/cache.deno";
+import { DelayProxy, type TransportChunk } from "./delay-proxy.ts";
 
 /** Host CFC settings carried into each independent test runtime. */
 export type MultiRuntimeCfcOptions = Pick<
@@ -272,6 +278,24 @@ export interface MultiRuntimeHarnessOptions {
    * toolshed has a mode of its own.
    */
   aclMode?: MemoryAclMode;
+
+  /**
+   * Routes harness clients through a socket proxy. The default RTT is 50 ms.
+   * A session cannot also override the harness address.
+   */
+  socketDelay?: { rttMs?: number; observe?: (chunk: TransportChunk) => void };
+
+  /**
+   * Caller-owned directory URL for a file-backed standalone server. When
+   * server execution is on, its serving loop runs on the harness thread.
+   */
+  fileStore?: URL;
+
+  /**
+   * Seeds the piece, closes the standalone server, then checks its SQLite
+   * files before any request to the restarted server. Requires `fileStore`.
+   */
+  parkedStart?: { verified?: (path: string) => void };
 
   /**
    * Write-side `requiredIntegrity` floor for every runtime this harness
@@ -971,6 +995,94 @@ async function withIdentity(
   return { ...normalized, identity };
 }
 
+/**
+ * Finds open descriptors for the database and its SQLite sidecars. The caller
+ * supplies the absolute database path and the process hosting it.
+ */
+export async function openSpaceFiles(
+  path: string,
+  pid: number,
+): Promise<string[]> {
+  const matches = (name: string) =>
+    name === path || ["-wal", "-shm", "-journal"].some((suffix) =>
+      name === path + suffix || name === path + suffix + " (deleted)"
+    ) || name === path + " (deleted)";
+  if (Deno.build.os === "linux") {
+    const directory = `/proc/${pid}/fd`;
+    const paths: string[] = [];
+    for await (const entry of Deno.readDir(directory)) {
+      try {
+        paths.push(await Deno.readLink(join(directory, entry.name)));
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    }
+    return paths.filter(matches);
+  }
+  const { code, stdout, stderr } = await new Deno.Command("lsof", {
+    args: ["-nP", "-a", "-p", String(pid), "-Fn"],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  if (code !== 0) {
+    throw new Error(
+      `lsof could not inspect process ${pid}: ${
+        new TextDecoder().decode(stderr)
+      }`,
+    );
+  }
+  return new TextDecoder().decode(stdout).split("\n")
+    .filter((line) => line.startsWith("n"))
+    .map((line) => line.slice(1)).filter(matches);
+}
+
+/** Attaches the ordinary serving host to a caller-owned standalone store. */
+async function startFileServingServer(
+  store: URL,
+  aclMode: MemoryAclMode | undefined,
+  serve: (request: Request) => Promise<Response | undefined>,
+): Promise<HostedServer & { url: URL }> {
+  const identity = await Identity.generate();
+  const memory = StandaloneMemoryServer.start({
+    store,
+    acl: { mode: aclMode ?? "off", delegatingDids: [identity.did()] },
+    serve,
+    namesInstances: () => namesInstancesByDefault(),
+  });
+  try {
+    const host = new ExecutorHost({
+      server: memory.server,
+      serviceIdentity: identity.did(),
+      createRuntime: servingRuntimeFactory({
+        server: memory.server,
+        identity,
+        apiUrl: memory.url,
+        moduleByteCache,
+      }),
+      policy: policyFromEnvironment(undefined),
+    });
+    return {
+      url: memory.url,
+      server: memory.server,
+      host: {
+        diagnostics: () => Promise.resolve(servingLoopDiagnostics()),
+        stats: () => host.stats(),
+      },
+      idle: () => memory.idle(),
+      close: async () => {
+        try {
+          await host.close();
+        } finally {
+          await memory.close();
+        }
+      },
+    };
+  } catch (error) {
+    await memory.close();
+    throw error;
+  }
+}
+
 /** The in-process server a harness hosts, when it hosts one. */
 type HostedServer = {
   /** The memory server, whose admitted commits include the serving loop's. */
@@ -993,6 +1105,7 @@ export class MultiRuntimeHarness {
   #server?: HostedServer;
   #awaitsServedConsequences: boolean;
   #releasePatternEnvironment: () => void;
+  #proxy?: DelayProxy;
   #startSession: (
     spec: string | MultiRuntimeSessionSpec,
   ) => Promise<MultiRuntimeSession>;
@@ -1009,6 +1122,7 @@ export class MultiRuntimeHarness {
     startSession: (
       spec: string | MultiRuntimeSessionSpec,
     ) => Promise<MultiRuntimeSession>,
+    proxy?: DelayProxy,
   ) {
     this.sessions = sessions;
     this.spaceDid = spaceDid;
@@ -1017,6 +1131,7 @@ export class MultiRuntimeHarness {
     this.#awaitsServedConsequences = awaitsServedConsequences;
     this.#releasePatternEnvironment = releasePatternEnvironment;
     this.#startSession = startSession;
+    this.#proxy = proxy;
   }
 
   static async create(
@@ -1041,46 +1156,69 @@ export class MultiRuntimeHarness {
     const serverExecutionOn = resolveServerExecution(explicitServerExecution);
     const serve = (request: Request) => systemPatternsRoute().serve(request);
     const { aclMode } = options;
-    const server = options.apiUrl !== undefined
-      ? undefined
-      : serverExecutionOn
-      ? await listenServingMemoryServer({
-        serve,
-        aclMode,
-        // The suite's compile byte cache, the one `pieces-controller.ts`
-        // holds for this realm, shared by every serving runtime: a space that
-        // reactivates, or another space serving the same program, skips the
-        // transform-and-emit step on this thread. A loop the environment puts
-        // in a worker takes no closure; the worker builds a cache of its own.
-        ...(runsInWorker() ? {} : { moduleByteCache }),
-      })
-      : StandaloneMemoryServer.start({
-        // The posture of a toolshed whose runtimes run the first session's
-        // flags (INV-16), as the server-execution posture above is read.
-        namesInstances: () =>
-          namesInstancesByDefault(
-            typeof firstSession === "string"
-              ? undefined
-              : firstSession.cfc?.experimental,
-          ),
-        serve,
-        ...(aclMode !== undefined ? { acl: { mode: aclMode } } : {}),
-      });
+    if (
+      options.fileStore !== undefined &&
+      (options.fileStore.protocol !== "file:" ||
+        !options.fileStore.pathname.endsWith("/") ||
+        options.apiUrl !== undefined)
+    ) {
+      throw new Error(
+        "fileStore needs a directory URL and a harness-hosted server",
+      );
+    }
+    if (options.parkedStart && !options.fileStore) {
+      throw new Error("parkedStart needs a fileStore");
+    }
+    const startLocal = () => {
+      if (serverExecutionOn && options.fileStore) {
+        return startFileServingServer(options.fileStore, aclMode, serve);
+      }
+      return serverExecutionOn
+        ? listenServingMemoryServer({
+          serve,
+          aclMode,
+          // The suite's compile byte cache, the one `pieces-controller.ts`
+          // holds for this realm, shared by every serving runtime: a space that
+          // reactivates, or another space serving the same program, skips the
+          // transform-and-emit step on this thread. A loop the environment puts
+          // in a worker takes no closure; the worker builds a cache of its own.
+          ...(runsInWorker() ? {} : { moduleByteCache }),
+        })
+        : StandaloneMemoryServer.start({
+          // The posture of a toolshed whose runtimes run the first session's
+          // flags (INV-16), as the server-execution posture above is read.
+          namesInstances: () =>
+            namesInstancesByDefault(
+              typeof firstSession === "string"
+                ? undefined
+                : firstSession.cfc?.experimental,
+            ),
+          serve,
+          store: options.fileStore,
+          ...(aclMode !== undefined ? { acl: { mode: aclMode } } : {}),
+        });
+    };
+    let server = options.apiUrl === undefined ? await startLocal() : undefined;
     const targetUrl = options.apiUrl ?? server!.url;
-    const apiUrl = targetUrl.href;
+    let proxy: DelayProxy | undefined;
+    let apiUrl = targetUrl.href;
     // A served handler reads the pattern environment of the realm its
     // serving loop runs in, which a toolshed sets to its own address. The
     // loop hosted here runs in this process, or in a worker that sets its
     // own, so this process's is set to the address the harness hosts, as a
     // handler run by a session's own runtime sees it, until the harness is
     // disposed or terminated.
-    const releasePatternEnvironment = serverExecutionOn && server !== undefined
+    let releasePatternEnvironment = serverExecutionOn && server !== undefined
       ? claimPatternEnvironment(targetUrl)
       : () => {};
 
     const sessions: MultiRuntimeSession[] = [];
     let bootstrap: WorkerClient | undefined;
     try {
+      if (options.socketDelay) {
+        proxy = DelayProxy.start(targetUrl, options.socketDelay);
+        apiUrl = proxy.url.href;
+      }
       const specs = await Promise.all(options.sessions.map(withIdentity));
       const owner = specs[0].identity;
       const grants: ACL = {};
@@ -1088,7 +1226,7 @@ export class MultiRuntimeHarness {
         if (identity.did() !== owner.did()) grants[identity.did()] = "WRITE";
       }
       const spaceDid = options.spaceDid ??
-        await createTestSpace(owner, { apiUrl: targetUrl, grants });
+        await createTestSpace(owner, { apiUrl: new URL(apiUrl), grants });
       const cfcFor = (spec: MultiRuntimeSessionSpec): FabricValue =>
         ({
           ...spec.cfc,
@@ -1101,6 +1239,11 @@ export class MultiRuntimeHarness {
         spec: string | MultiRuntimeSessionSpec,
       ): Promise<MultiRuntimeSession> => {
         const started = await withIdentity(spec);
+        if (options.socketDelay && started.apiUrl) {
+          throw new Error(
+            "A session with socket delay must use the harness address",
+          );
+        }
         const cfcWriteFloor = started.cfcWriteFloor ?? options.cfcWriteFloor;
         const client = new WorkerClient(started.label);
         // A worker whose runtime cannot start, as one the access list refuses
@@ -1134,7 +1277,9 @@ export class MultiRuntimeHarness {
         });
         return new MultiRuntimeSession(started.label, started.identity, client);
       };
-      for (const spec of specs) sessions.push(await startSession(spec));
+      if (!options.parkedStart) {
+        for (const spec of specs) sessions.push(await startSession(spec));
+      }
 
       // A throwaway bootstrap worker creates the piece, then every test
       // session opens it BY ID from storage. This mirrors production: each
@@ -1163,6 +1308,30 @@ export class MultiRuntimeHarness {
       await bootstrap.terminate();
       bootstrap = undefined;
 
+      if (options.parkedStart && options.fileStore && server) {
+        await proxy?.close();
+        proxy = undefined;
+        await server.close();
+        server = await startLocal();
+        if (serverExecutionOn) {
+          releasePatternEnvironment();
+          releasePatternEnvironment = claimPatternEnvironment(server.url);
+        }
+        const path = await Deno.realPath(
+          fromFileUrl(resolveSpaceStoreUrl(options.fileStore, spaceDid)),
+        );
+        const open = await openSpaceFiles(path, Deno.pid);
+        if (open.length) {
+          throw new Error(`Space is still open: ${open.join(", ")}`);
+        }
+        options.parkedStart.verified?.(path);
+        proxy = options.socketDelay
+          ? DelayProxy.start(server.url, options.socketDelay)
+          : undefined;
+        apiUrl = (proxy?.url ?? server.url).href;
+        for (const spec of specs) sessions.push(await startSession(spec));
+      }
+
       for (const session of sessions) {
         await session.client().call("openPiece", { pieceId });
       }
@@ -1177,12 +1346,14 @@ export class MultiRuntimeHarness {
         server === undefined || serverExecutionOn,
         releasePatternEnvironment,
         startSession,
+        proxy,
       );
     } catch (error) {
       await bootstrap?.terminate();
       for (const session of sessions) {
         await session.disposeSession().catch(() => {});
       }
+      await proxy?.close().catch(() => {});
       await server?.close().catch(() => {});
       releasePatternEnvironment();
       throw error;
@@ -1397,9 +1568,13 @@ export class MultiRuntimeHarness {
       });
     }
     try {
-      await this.#server?.close();
+      await this.#proxy?.close();
     } finally {
-      this.#releasePatternEnvironment();
+      try {
+        await this.#server?.close();
+      } finally {
+        this.#releasePatternEnvironment();
+      }
     }
   }
 
@@ -1415,6 +1590,7 @@ export class MultiRuntimeHarness {
    */
   terminate(): void {
     for (const session of this.sessions) void session.client().terminate();
+    void this.#proxy?.close().catch(console.error);
     this.#releasePatternEnvironment();
   }
 
