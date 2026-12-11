@@ -289,6 +289,17 @@ impl QueryCheck<'_, '_> {
     }
 
     fn function_dependencies(&self, id: FunctionId) -> Check {
+        let (parameters, _) = self.schema.function_signature(id)?;
+        self.schema.charge(parameters.len())?;
+        // Query operands carry no proof of the input that supplied a reference.
+        for (index, &ty) in parameters.iter().enumerate() {
+            require(
+                self.schema
+                    .required_binding(id, ParameterId(index as u32), ty)?
+                    .is_none(),
+                UndeclaredRead,
+            )?;
+        }
         let reads = &self.schema.function(id)?.effects.reads;
         self.schema
             .charge(reads.relations.len() + reads.fields.len() + reads.inputs.len())?;

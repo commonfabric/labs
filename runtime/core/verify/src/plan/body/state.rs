@@ -84,7 +84,9 @@ impl InstructionCheck<'_, '_, '_> {
             }
             Operation::RowRemove { row } => {
                 self.handler_only()?;
-                let row = self.row_type(self.value(*row)?, true)?;
+                let reference = self.value(*row)?;
+                let row = self.row_type(reference, true)?;
+                Self::require_reference_origin(reference)?;
                 self.exact_result(None)?;
                 let relations = s.relations_for(row);
                 require(
@@ -176,7 +178,7 @@ impl InstructionCheck<'_, '_, '_> {
             } => {
                 self.handler_only()?;
                 let collection = self.value(*collection)?;
-                let row = self.collection(collection)?;
+                let row = self.mutable_collection(collection)?;
                 self.typed(*value, row)?;
                 require(
                     self.collection_effect(row, |id| effects.creates.contains(&id))?,
@@ -190,7 +192,7 @@ impl InstructionCheck<'_, '_, '_> {
                         kind: RefKind::RowRef { row_type: row },
                     })?;
                 }
-                0
+                LOCAL
             }
             Operation::CollectionMove {
                 collection,
@@ -198,7 +200,7 @@ impl InstructionCheck<'_, '_, '_> {
                 before,
             } => {
                 self.handler_only()?;
-                let row = self.collection(self.value(*collection)?)?;
+                let row = self.mutable_collection(self.value(*collection)?)?;
                 self.occurrence(*occurrence, row)?;
                 if let Some(before) = before {
                     self.occurrence(*before, row)?;
@@ -215,7 +217,7 @@ impl InstructionCheck<'_, '_, '_> {
                 occurrence,
             } => {
                 self.handler_only()?;
-                let row = self.collection(self.value(*collection)?)?;
+                let row = self.mutable_collection(self.value(*collection)?)?;
                 self.occurrence(*occurrence, row)?;
                 require(
                     self.collection_effect(row, |id| effects.removes.contains(&id))?,
@@ -434,6 +436,12 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(*row_type)
     }
 
+    fn mutable_collection(&self, value: Value) -> Check<TypeId> {
+        let row = self.collection(value)?;
+        Self::require_reference_origin(value)?;
+        Ok(row)
+    }
+
     fn collection_effect(&self, row: TypeId, covers: impl Fn(RelationId) -> bool) -> Check<bool> {
         let s = self.schema();
         let mut found = false;
@@ -449,9 +457,15 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn occurrence(&self, reference: ValueId, row: TypeId) -> Check {
+        let value = self.value(reference)?;
+        require(self.row_type(value, true)? == row, OperandType)?;
+        Self::require_reference_origin(value)
+    }
+
+    fn require_reference_origin(value: Value) -> Check {
         require(
-            self.row_type(self.value(reference)?, true)? == row,
-            OperandType,
+            value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
+            InvalidReferenceOrigin,
         )
     }
 
@@ -481,10 +495,7 @@ impl InstructionCheck<'_, '_, '_> {
         let s = self.schema();
         let reference = matches!(s.ty(value.ty)?, TypeDef::Reference { .. });
         if reference {
-            require(
-                value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
-                InvalidReferenceOrigin,
-            )?;
+            Self::require_reference_origin(value)?;
         }
         let relations = if !reference || value.provenance.origins & LOCAL != 0 {
             s.relations_for(row)

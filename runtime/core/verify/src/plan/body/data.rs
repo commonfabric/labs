@@ -210,8 +210,13 @@ impl InstructionCheck<'_, '_, '_> {
                 }
                 array.provenance.origins
             }
-            Operation::ArrayPush { array, value }
-            | Operation::ArraySet { array, value, .. }
+            Operation::ArrayPush { array, value } => {
+                let (_, element) = self.array(*array)?;
+                self.typed(*value, element)?;
+                self.result(&TypeDef::Int)?;
+                0
+            }
+            Operation::ArraySet { array, value, .. }
             | Operation::ArrayFill { array, value, .. } => {
                 let (array, element) = self.array(*array)?;
                 let value = self.typed(*value, element)?;
@@ -231,7 +236,13 @@ impl InstructionCheck<'_, '_, '_> {
                 require(matches!(self.outcome()?, TypeDef::Array { .. }), ResultType)?;
                 self.elements(arrays, self.result.ok_or(ResultType)?)?
             }
-            Operation::ArrayPop { array } | Operation::ArrayShift { array } => {
+            Operation::ArrayPop { array } => {
+                let (_, element) = self.array(*array)?;
+                self.result(&TypeDef::Optional { value: element })?;
+                // Array writes can change which reference the pop returns.
+                0
+            }
+            Operation::ArrayShift { array } => {
                 let (value, _) = self.array(*array)?;
                 self.exact_result(Some(value.ty))?;
                 value.provenance.origins

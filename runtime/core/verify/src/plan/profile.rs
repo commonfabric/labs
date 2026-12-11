@@ -128,8 +128,9 @@ impl Signature<'_, '_> {
             (Shape::Record(shapes), TypeDef::Record { fields }) => {
                 self.fields(fields, shapes.iter().copied())?
             }
-            (Shape::Pair(left, right), TypeDef::Record { fields }) => {
-                self.fields(fields, [*left, *right].into_iter())?
+            (Shape::ArrayPair(left, right), TypeDef::Array { element }) => {
+                // Both positions must fit the IR array's single element type.
+                self.matches(*element, *left)? && self.matches(*element, *right)?
             }
             (Shape::Either(left, right), _) => {
                 let mut candidate = *self;

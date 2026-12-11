@@ -1014,6 +1014,168 @@ fn all_handler_observations_are_required_directly_and_two_calls_down() {
 }
 
 #[test]
+fn row_remove_requires_a_proven_reference_origin() {
+    let (mut plan, _) = Observation::Remove.fixture(0);
+    plan.functions[0]
+        .effects
+        .context
+        .insert(ContextValue::Owner);
+    plan.handlers
+        .get_mut(&HANDLE)
+        .unwrap()
+        .effects
+        .context
+        .insert(ContextValue::Owner);
+    plan.functions[0].body.instructions.insert(
+        0,
+        instruction(
+            Some(ROW_REF),
+            Operation::Context {
+                value: ContextValue::Owner,
+            },
+        ),
+    );
+
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        changed.functions[0].body.instructions[1].operation =
+            Operation::RowRemove { row: ValueId(3) };
+    });
+}
+
+#[test]
+fn collection_mutations_require_proven_reference_origins() {
+    let mut plan = fixture();
+    let collection = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Collection { row_type: ROW },
+    });
+    let member = FieldId(1);
+    let nested_collection = FieldId(2);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.extend([
+        (member, field(ROW_REF)),
+        (nested_collection, field(collection)),
+    ]);
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.source = RelationSource::Occurrences {
+        member,
+        order: FIELD,
+    };
+    for id in [member, nested_collection] {
+        relation.fields.insert(
+            id,
+            FieldDef {
+                ty: fields[&id].clone(),
+                default: None,
+                ..relation.fields[&FIELD].clone()
+            },
+        );
+    }
+    let binding = plan.inputs.get_mut(&InputId(1)).unwrap();
+    binding.ty = collection;
+    binding.kind = InputKind::Reference {
+        reads: BTreeSet::new(),
+        writes: BTreeSet::new(),
+    };
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![ROW, ROW_REF, collection],
+        result: UNIT,
+    };
+    let handler = &mut plan.functions[0];
+    handler.body.parameters[2] = collection;
+    handler.effects.reads.relations.insert(RELATION);
+    handler
+        .effects
+        .reads
+        .fields
+        .extend([member, nested_collection].map(|field| FieldUse {
+            relation: RELATION,
+            field,
+        }));
+    handler.effects.creates.insert(RELATION);
+    handler.effects.removes.insert(RELATION);
+    handler.effects.writes.insert(FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    });
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = handler.effects.clone();
+    handler.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: member,
+            },
+        ),
+        instruction(
+            Some(collection),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: nested_collection,
+            },
+        ),
+    ];
+    let operations = |collection, occurrence, before| {
+        [
+            Operation::CollectionAppend {
+                collection,
+                value: ValueId(0),
+            },
+            Operation::CollectionInsert {
+                collection,
+                before,
+                value: ValueId(0),
+            },
+            Operation::CollectionMove {
+                collection,
+                occurrence,
+                before: Some(before),
+            },
+            Operation::CollectionRemove {
+                collection,
+                occurrence,
+            },
+        ]
+    };
+    let target = ValueId(2);
+    let occurrence = ValueId(1);
+    let appended = ValueId(5);
+    handler.body.instructions.extend(
+        operations(target, occurrence, appended)
+            .into_iter()
+            .enumerate()
+            .map(|(i, op)| instruction((i == 0).then_some(ROW_REF), op)),
+    );
+
+    for (i, operation) in operations(ValueId(4), occurrence, appended)
+        .into_iter()
+        .enumerate()
+    {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.functions[0].body.instructions[2 + i].operation = operation;
+        });
+    }
+    for (i, operation) in operations(target, ValueId(3), ValueId(3))
+        .into_iter()
+        .enumerate()
+        .skip(1)
+    {
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.functions[0].body.instructions[2 + i].operation = operation;
+        });
+    }
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        changed.functions[0].body.instructions[4].operation = Operation::CollectionMove {
+            collection: target,
+            occurrence,
+            before: Some(ValueId(3)),
+        };
+    });
+}
+
+#[test]
 fn recursive_calls_use_declared_contracts_and_check_argument_mapping() {
     let (mut plan, _) = Observation::ReferenceWrite.fixture(2);
     plan.functions[4].calls.insert(FunctionId(3));
@@ -1685,6 +1847,39 @@ fn admits_typed_library_operations_for_the_bootstrap_profile() {
 }
 
 #[test]
+fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
+    let mut plan = fixture();
+    let array = TypeId(plan.types.len() as u32);
+    let optional = TypeId(array.0 + 1);
+    plan.types.extend([
+        TypeDef::Array { element: INT },
+        TypeDef::Optional { value: INT },
+    ]);
+    plan.functions[2].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(Some(array), Operation::ArrayNew { elements: vec![] }),
+        instruction(
+            Some(INT),
+            Operation::ArrayPush {
+                array: ValueId(1),
+                value: ValueId(0),
+            },
+        ),
+        instruction(Some(optional), Operation::ArrayPop { array: ValueId(1) }),
+    ];
+    for index in [2, 3] {
+        mutation(&plan, ResultType, |changed| {
+            changed.functions[2].body.instructions[index].result = Some(array);
+        });
+    }
+}
+
+#[test]
 fn bootstrap_profile_admits_and_executes_structured_library_calls() {
     use commonfabric_core_oplib::{Fuel, collections::Data, profile};
 
@@ -1812,6 +2007,86 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
         exec.run(vec![Data::text("B")], regex(), fuel),
         Ok(Data::Null)
     );
+}
+
+#[test]
+fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
+    use commonfabric_core_oplib::{Fuel, collections::Data, profile};
+
+    let text = "value";
+    let number = 42.0;
+    for (op, element, input_type, literal, argument, key, value) in [
+        (
+            BootstrapLibraryOp::ArrayEntries,
+            NUMBER,
+            TypeDef::Array { element: NUMBER },
+            Literal::Array {
+                elements: vec![Literal::Number {
+                    value: Number::new(number),
+                }],
+            },
+            Data::Array(vec![Data::number(number)]),
+            Data::number(0.0),
+            Data::number(number),
+        ),
+        (
+            BootstrapLibraryOp::RecordEntries,
+            STRING,
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(STRING))]),
+            },
+            Literal::Record {
+                fields: vec![LiteralField {
+                    field: 0,
+                    value: Literal::String { value: text.into() },
+                }],
+            },
+            Data::Record(vec![(vec![u16::from(b'0')], Data::text(text))]),
+            Data::text("0"),
+            Data::text(text),
+        ),
+    ] {
+        let mut plan = fixture();
+        let input = TypeId(plan.types.len() as u32);
+        let entry = TypeId(input.0 + 1);
+        let entries = TypeId(input.0 + 2);
+        plan.types.extend([
+            input_type,
+            TypeDef::Array { element },
+            TypeDef::Array { element: entry },
+        ]);
+        let constant = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: input,
+            value: literal,
+        });
+        plan.functions[2].body.instructions = vec![
+            instruction(Some(input), Operation::Constant { constant }),
+            instruction(
+                Some(entries),
+                Operation::Library {
+                    op: LibraryOpId(op as u32),
+                    arguments: vec![ValueId(0)],
+                    regex: None,
+                },
+            ),
+        ];
+        install(&plan, &[]).unwrap();
+        mutation(&plan, ResultType, |changed| {
+            changed.types[entry.0 as usize] = TypeDef::Record {
+                fields: BTreeMap::from([(0, field(element)), (1, field(element))]),
+            };
+        });
+        assert_eq!(
+            profile::operation(op as u32).unwrap().run(
+                vec![argument],
+                None,
+                &mut Fuel::new(100_000)
+            ),
+            Ok(Data::Array(vec![Data::Array(vec![key, value])])),
+            "{op:?}",
+        );
+    }
 }
 
 #[test]
@@ -2223,6 +2498,124 @@ fn call_obligations_follow_exact_binding_identity() {
                 };
             });
         }
+    });
+}
+
+#[test]
+fn query_helper_requires_proof_of_its_declared_input_binding() {
+    let mut plan = fixture();
+    let collection = TypeId(plan.types.len() as u32);
+    let collections = TypeId(collection.0 + 1);
+    let rows = TypeId(collection.0 + 2);
+    let signature = TypeId(collection.0 + 3);
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Array {
+            element: collection,
+        },
+        TypeDef::Array { element: ROW },
+        TypeDef::Signature {
+            parameters: vec![collection],
+            result: BOOL,
+        },
+    ]);
+    let declared = InputId(2);
+    let supplied = InputId(3);
+    plan.inputs.extend([
+        (
+            declared,
+            InputDef {
+                ty: collection,
+                kind: InputKind::Reference {
+                    reads: BTreeSet::new(),
+                    writes: BTreeSet::new(),
+                },
+                default: None,
+                requires_integrity: None,
+            },
+        ),
+        (
+            supplied,
+            InputDef {
+                ty: collections,
+                kind: InputKind::Value,
+                default: None,
+                requires_integrity: None,
+            },
+        ),
+    ]);
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: BOOL,
+        value: Literal::Bool { value: true },
+    });
+    let predicate = FunctionId(plan.functions.len() as u32);
+    let mut helper = function(signature, vec![collection], FunctionKind::Pure);
+    helper
+        .body
+        .instructions
+        .push(instruction(Some(BOOL), Operation::Constant { constant }));
+    helper.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    plan.functions.push(helper);
+    plan.queries.insert(
+        QUERY,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: collection,
+                    operator: Operator::Input {
+                        input: supplied,
+                        arguments: BTreeMap::new(),
+                    },
+                },
+                QueryNode {
+                    row_type: collection,
+                    operator: Operator::Filter {
+                        from: QueryEdge {
+                            node: NodeId(0),
+                            row_type: collection,
+                        },
+                        predicate,
+                    },
+                },
+            ],
+            output: QueryEdge {
+                node: NodeId(1),
+                row_type: collection,
+            },
+            inputs: BTreeSet::from([
+                ViewInput::Binding { input: declared },
+                ViewInput::Binding { input: supplied },
+                ViewInput::Relation { relation: RELATION },
+            ]),
+            viewer_dependent: false,
+            identity: ElementIdentity::Untraced,
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        },
+    );
+
+    mutation(&plan, UndeclaredRead, |changed| {
+        let helper = &mut changed.functions[predicate.0 as usize];
+        helper.effects.reads.relations.insert(RELATION);
+        helper.effects.reads.inputs.insert(declared);
+        helper
+            .effects
+            .reads
+            .through_parameters
+            .insert(ParameterId(0), BTreeSet::from([FieldId(declared.0)]));
+        helper.body.instructions.push(instruction(
+            Some(rows),
+            Operation::CollectionRead {
+                collection: ValueId(0),
+            },
+        ));
     });
 }
 

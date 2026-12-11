@@ -29,7 +29,8 @@ pub enum Shape {
     Optional(&'static Shape),
     Nullable(&'static Shape),
     Record(&'static [Shape]),
-    Pair(&'static Shape, &'static Shape),
+    /// An array of exactly two values with positional shapes.
+    ArrayPair(&'static Shape, &'static Shape),
     Either(&'static Shape, &'static Shape),
     RegExpGroups,
 }
@@ -333,7 +334,7 @@ profile! {
     73 => ArraySpread [ARRAY] [] None, ARRAY, None, collection!(Array, "spread");
     74 => ArrayLength [ARRAY] [] None, Number, None, collection!(Array, "length");
     75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, collection!(Array, "keys");
-    76 => ArrayEntries [ARRAY] [] None, Array(&Pair(&Number, &ITEM)), None, collection!(Array, "entries");
+    76 => ArrayEntries [ARRAY] [] None, Array(&ArrayPair(&Number, &ITEM)), None, collection!(Array, "entries");
     77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, collection!(Array, "destructure");
     78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "index");
     79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "at");
@@ -364,7 +365,7 @@ profile! {
         Record(&[OPTIONAL_ITEM, RecordRest]), None, collection!(Record, "destructure");
     104 => RecordKeys [RECORD] [] None, STRINGS, None, collection!(Record, "Object.keys");
     105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, collection!(Record, "Object.values");
-    106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Pair(&String, &ITEM)), None,
+    106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&ArrayPair(&String, &ITEM)), None,
         collection!(Record, "Object.entries");
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, collection!(Record, "Object.assign");
 }

@@ -243,12 +243,7 @@ impl Schema<'_> {
         ty: TypeId,
         sources: u128,
     ) -> Check {
-        let TypeDef::Reference { kind } = self.ty(ty)? else {
-            return Ok(());
-        };
-        if binding_reference(kind)
-            && let Some(expected) = self.parameter_binding(callee, parameter, ty)?
-        {
+        if let Some(expected) = self.required_binding(callee, parameter, ty)? {
             require(
                 sources != 0 && sources & (UNBOUND | LOCAL) == 0,
                 UndeclaredRead,
@@ -261,6 +256,21 @@ impl Schema<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Returns the input whose identity a caller must establish for the argument.
+    pub fn required_binding(
+        &self,
+        function: FunctionId,
+        parameter: ParameterId,
+        ty: TypeId,
+    ) -> Check<Option<InputId>> {
+        match self.ty(ty)? {
+            TypeDef::Reference { kind } if binding_reference(kind) => {
+                self.parameter_binding(function, parameter, ty)
+            }
+            _ => Ok(None),
+        }
     }
 }
 
