@@ -1,8 +1,14 @@
 import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { FakeTime } from "@std/testing/time";
-import { FAILURE_WINDOW_MS, type LargerRunner, type Runner, type RunnersMessage, type Trouble } from "./runner-board.ts";
-import { jobNewsOf, type News, runNewsOf } from "./runner-jobs.ts";
+import {
+  FAILURE_WINDOW_MS,
+  type LargerRunner,
+  type Runner,
+  type RunnersMessage,
+  type Trouble,
+} from "./runner-board.ts";
+import { jobNewsOf, type News, recentKindsOf, runNewsOf } from "./runner-jobs.ts";
 import {
   dashboardRunnersGitHub,
   RunnersFeed,
@@ -266,7 +272,7 @@ describe("runners-feed", () => {
     });
 
     /** The IDs of the jobs the feed holds. */
-    const heldJobs = () => [...feed.accessForTestingOnly.tracker.jobs.keys()];
+    const heldJobs = () => [...feed.accessForTestingOnly.tracker.jobs.keys()].sort((a, b) => a - b);
 
     /** Opens the relay and a page, and returns the page's socket once what it reads is read. */
     async function openPage(): Promise<FakeSocket> {
@@ -277,6 +283,143 @@ describe("runners-feed", () => {
     }
 
     describe("constructor()", () => {
+      it("writes the kinds of job that ran lately to the file it is given, which a feed started later takes in", async () => {
+        using _time = new FakeTime(NOW);
+        const directory = await Deno.makeTempDir();
+        try {
+          const file = `${directory}/recent.json`;
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          await writing.accessForTestingOnly.loaded();
+          await relay.open();
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", conclusion: "success" })));
+          await writing.accessForTestingOnly.saved();
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 2, { labels: ["macos-latest"] })));
+          await writing.accessForTestingOnly.saved();
+
+          const reading = new RunnersFeed(new FakeGitHub(), new FakeRelay().webhooks, VERSION, file);
+          await reading.accessForTestingOnly.loaded();
+          expect(reading.accessForTestingOnly.tracker.recent()).toEqual([
+            { owner: "example", labels: ["ubuntu-latest"], runnerGroup: null, at: NOW },
+          ]);
+          expect(JSON.parse(await Deno.readTextFile(file))).toEqual(reading.accessForTestingOnly.tracker.recent());
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("writes, once it can, what it could not write before, with what changed since", async () => {
+        using _time = new FakeTime(NOW);
+        const directory = await Deno.makeTempDir();
+        try {
+          const file = `${directory}/later/recent.json`;
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          await writing.accessForTestingOnly.loaded();
+          await relay.open();
+          using errors = stub(console, "error");
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", runner_group_name: "x" })));
+          await writing.accessForTestingOnly.saved();
+          expect(errors.calls.length).toBe(1);
+
+          await Deno.mkdir(`${directory}/later`);
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 2, { labels: ["a"], status: "completed", runner_group_name: "x" })));
+          await relay.deliver("workflow_job", jobPayload(apiJob(13, 3, { labels: ["b"], status: "completed", runner_group_name: "x" })));
+          await writing.accessForTestingOnly.saved();
+          const written = async () =>
+            recentKindsOf(JSON.parse(await Deno.readTextFile(file))).map((kind) => kind.labels[0]).sort();
+          expect(await written()).toEqual(["a", "b", "ubuntu-latest"]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("writes on the tick what it could not write before", async () => {
+        using _time = new FakeTime(NOW);
+        const directory = await Deno.makeTempDir();
+        try {
+          const file = `${directory}/later/recent.json`;
+          const writing = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          await relay.open();
+          using _errors = stub(console, "error");
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", runner_group_name: "x" })));
+          await writing.accessForTestingOnly.saved();
+
+          await Deno.mkdir(`${directory}/later`);
+          await writing.tick();
+          await writing.accessForTestingOnly.saved();
+          expect(recentKindsOf(JSON.parse(await Deno.readTextFile(file))).map((kind) => kind.labels)).toEqual([
+            ["ubuntu-latest"],
+          ]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("takes in what another feed wrote to the file before it writes there itself", async () => {
+        using _time = new FakeTime(NOW);
+        const directory = await Deno.makeTempDir();
+        try {
+          const file = `${directory}/recent.json`;
+          const other = new FakeRelay();
+          const first = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const second = new RunnersFeed(new FakeGitHub(), other.webhooks, VERSION, file);
+          await first.accessForTestingOnly.loaded();
+          await second.accessForTestingOnly.loaded();
+          await relay.open();
+          await other.open();
+          await other.deliver("workflow_job", jobPayload(apiJob(21, 2, { labels: ["macos-latest"] })));
+          await other.deliver("workflow_job", jobPayload(apiJob(21, 2, { labels: ["macos-latest"], status: "completed", conclusion: "success" })));
+          await second.accessForTestingOnly.saved();
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1)));
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1, { status: "completed", conclusion: "success" })));
+          await first.accessForTestingOnly.saved();
+
+          const labels = recentKindsOf(JSON.parse(await Deno.readTextFile(file))).map((kind) => kind.labels[0]);
+          expect(labels.sort()).toEqual(["macos-latest", "ubuntu-latest"]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("sends the pages that opened before it read its file a snapshot holding what it read", async () => {
+        const directory = await Deno.makeTempDir();
+        try {
+          const file = `${directory}/recent.json`;
+          await Deno.writeTextFile(file, JSON.stringify([{ owner: "example", labels: ["linux"], runnerGroup: null, at: Date.now() }]));
+          const loading = new RunnersFeed(github, relay.webhooks, VERSION, file);
+          const socket = new FakeSocket();
+          github.holdRepositories = Promise.withResolvers();
+          github.holdRunners = Promise.withResolvers();
+
+          void loading.serve(socket);
+          expect(socket.snapshots.map((snapshot) => snapshot.tracker.recent.length)).toEqual([0]);
+          await loading.accessForTestingOnly.loaded();
+          expect(socket.snapshots.map((snapshot) => snapshot.tracker.recent.length)).toEqual([0, 1]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("takes in no kinds of job from a file that is missing, that is not JSON, or that does not hold them", async () => {
+        const directory = await Deno.makeTempDir();
+        try {
+          const missing = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/missing.json`);
+          await Deno.writeTextFile(`${directory}/other.json`, JSON.stringify([{ owner: "example", labels: [1] }, 7]));
+          await Deno.writeTextFile(`${directory}/broken.json`, "[{");
+          const broken = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/broken.json`);
+          await broken.accessForTestingOnly.loaded();
+          expect(broken.accessForTestingOnly.tracker.recent()).toEqual([]);
+          const other = new RunnersFeed(github, relay.webhooks, VERSION, `${directory}/other.json`);
+          await missing.accessForTestingOnly.loaded();
+          await other.accessForTestingOnly.loaded();
+
+          expect(missing.accessForTestingOnly.tracker.recent()).toEqual([]);
+          expect(other.accessForTestingOnly.tracker.recent()).toEqual([]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
       it("forwards a `workflow_job` delivery to every open page as news", async () => {
         await relay.open();
         const socket = new FakeSocket();
@@ -383,14 +526,14 @@ describe("runners-feed", () => {
         expect(github.repositoryReads).toBe(2);
       });
 
-      it("takes in nothing, and reads nothing, for a delivery heard while no page is open", async () => {
+      it("takes in a delivery heard while no page is open, and reads nothing for it", async () => {
         await relay.open();
         await relay.end();
 
         await relay.deliver("workflow_job", jobPayload(apiJob(11, 1)));
 
         expect(github.repositoryReads).toBe(0);
-        expect(heldJobs()).toEqual([]);
+        expect(heldJobs()).toEqual([11]);
       });
 
       it("reads the jobs again for a delivery once the last read that succeeded started `RELAY_VOUCH_MS` ago, and not before", async () => {
@@ -570,7 +713,7 @@ describe("runners-feed", () => {
           expect(socket.snapshots).toEqual([{
             type: "snapshot",
             version: VERSION,
-            tracker: { jobs: [], runs: [], pullRequests: [], outcomes: [] },
+            tracker: { jobs: [], runs: [], pullRequests: [], outcomes: [], recent: [] },
             runners: [],
             larger: [],
             trouble: SILENT,
@@ -940,23 +1083,23 @@ describe("runners-feed", () => {
           expect([github.repositoryReads, github.runnerReads]).toEqual([2, 2]);
         });
 
-        it("forgets the jobs once no page is open, takes in no deliveries, and has the next page read at once", async () => {
+        it("keeps the jobs once no page is open, takes in deliveries, and has the next page read at once", async () => {
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
           const socket = await openPage();
           expect(heldJobs()).toEqual([11]);
 
           feed.forget(socket);
-          expect(heldJobs()).toEqual([]);
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, { status: "completed", conclusion: "success" })));
           await relay.deliver("workflow_job", jobPayload(apiJob(12, 1)));
-          expect(heldJobs()).toEqual([]);
+          expect(heldJobs()).toEqual([12]);
+          expect(feed.accessForTestingOnly.tracker.recent().length).toBe(1);
           expect(github.repositoryReads).toBe(1);
 
           const next = new FakeSocket();
           await feed.serve(next);
-          expect(jobIds(next.snapshots[0])).toEqual([]);
+          expect(jobIds(next.snapshots[0])).toEqual([12]);
           expect(github.repositoryReads).toBe(2);
-          expect(heldJobs()).toEqual([11]);
         });
       });
 
@@ -1141,19 +1284,42 @@ describe("runners-feed", () => {
       });
 
       describe("prime()", () => {
-        it("replaces the jobs held with those GitHub's API lists, and sends every page a snapshot", async () => {
+        it("takes in what GitHub's API lists over the jobs held, forgets those of a deleted run, and sends every page a snapshot", async () => {
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
           const socket = await openPage();
           await relay.deliver("workflow_job", jobPayload(apiJob(10, 9)));
           const snapshotsBefore = socket.snapshots.length;
 
-          github.jobsOf.set(1, [apiJob(12, 1)]);
+          github.jobsOf.set(1, [apiJob(11, 1, { status: "completed", conclusion: "success" }), apiJob(12, 1)]);
           await feed.prime();
 
           expect(heldJobs()).toEqual([12]);
           expect(socket.snapshots.length).toBe(snapshotsBefore + 1);
           expect(jobIds(socket.snapshots.at(-1))).toEqual([12]);
+        });
+
+        it("keeps what the relay delivered of a job of a run under way when the read is older", async () => {
+          await openPage();
+          const running = { status: "in_progress", runner_name: "ci-mac-01-2", runner_group_name: "cf-mac" };
+          await relay.deliver("workflow_job", jobPayload(apiJob(11, 1, running)));
+          await relay.deliver("workflow_job", jobPayload(apiJob(12, 1, running)));
+          await relay.deliver("workflow_job", jobPayload(apiJob(13, 1)));
+          await relay.deliver("workflow_job", jobPayload(apiJob(14, 1, running)));
+          github.runs.set(REPO, [apiRun(1)]);
+          github.jobsOf.set(1, [
+            apiJob(11, 1),
+            apiJob(12, 1, { ...running, runner_name: "" }),
+            apiJob(14, 1, { status: "completed", conclusion: "success" }),
+          ]);
+
+          await feed.prime();
+
+          const jobs = feed.accessForTestingOnly.tracker.jobs;
+          expect(heldJobs()).toEqual([11, 12, 13]);
+          expect([jobs.get(11)?.running, jobs.get(11)?.runner]).toEqual([true, "ci-mac-01-2"]);
+          expect([jobs.get(12)?.running, jobs.get(12)?.runner]).toEqual([true, "ci-mac-01-2"]);
+          expect(jobs.get(13)?.running).toBe(false);
         });
 
         it("takes in again what the relay delivered during the read, after what the read said", async () => {
@@ -1329,7 +1495,7 @@ describe("runners-feed", () => {
 
           expect(github.runsRead.sort()).toEqual([...others, REPO].sort());
           expect(github.mostReadingRuns).toBe(2);
-          expect(heldJobs()).toEqual([20]);
+          expect(heldJobs()).toEqual([20, 21, 22]);
           expect(github.runReads).toEqual([]);
         });
 
@@ -1404,11 +1570,12 @@ describe("runners-feed", () => {
           await relay.deliver("workflow_job", jobPayload(apiJob(31, 3)));
           github.runs.set(REPO, [apiRun(1), apiRun(2), apiRun(3)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
+          github.jobsOf.set(3, [apiJob(31, 3, { status: "completed", conclusion: "success" })]);
           github.failingJobs.set(2, new Error("HTTP 500"));
 
           await feed.prime();
 
-          expect(heldJobs().sort()).toEqual([11, 21]);
+          expect(heldJobs()).toEqual([11, 21]);
           expect(socket.trouble).toEqual(failed(`${REPO}: HTTP 500`));
         });
 

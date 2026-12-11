@@ -144,7 +144,7 @@ describe("runners-feed", () => {
     describe("instance members", () => {
       describe("open()", () => {
         describe("given a WebSocket request with the key", () => {
-          it("upgrades it to a socket that opens with a snapshot, and forgets the jobs once that last page closes", async () => {
+          it("upgrades it to a socket that opens with a snapshot, and keeps the jobs once that last page closes", async () => {
             await relay.open();
             await serving(async (open) => {
               const { socket, status } = await open();
@@ -155,7 +155,7 @@ describe("runners-feed", () => {
               expect(heldJobs()).toEqual([11]);
 
               await socket.close();
-              expect(heldJobs()).toEqual([]);
+              expect(heldJobs()).toEqual([11]);
             });
           });
 

@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 import * as runnerBoard from "./runner-board.ts";
 import type { LargerRunner, Runner } from "./runner-board.ts";
 import * as runnerGl from "./runner-gl.ts";
@@ -22,9 +23,7 @@ const {
   boardTokens,
   buildBoard,
   compareTuples,
-  forgetBeyond,
   newSteadiness,
-  remembersMore,
   runTitle,
   steadyBoard,
 } = runnerBoard;
@@ -48,14 +47,12 @@ interface ScriptCopies {
   boxCount: typeof boxCount;
   buildBoard: typeof buildBoard;
   followRunners: typeof followRunners;
-  forgetBeyond: typeof forgetBeyond;
   heapDiameter: typeof heapDiameter;
   HeapWorld: typeof HeapWorld;
   JobTracker: typeof JobTracker;
   layoutBoard: typeof layoutBoard;
   leaveStep: typeof leaveStep;
   newSteadiness: typeof newSteadiness;
-  remembersMore: typeof remembersMore;
   RunColors: typeof RunColors;
   RunnersView: typeof RunnersView;
   runTitle: typeof runTitle;
@@ -100,8 +97,8 @@ function evaluate(script: string, fetch: Fetch = unavailable, WebSocket: SocketC
     "WebSocket",
     `${declarations}
 return {
-  abbreviateHashes, BallRenderer, boardTokens, boxCount, buildBoard, followRunners, forgetBeyond,
-  heapDiameter, HeapWorld, JobTracker, layoutBoard, leaveStep, newSteadiness, openSocket, remembersMore,
+  abbreviateHashes, BallRenderer, boardTokens, boxCount, buildBoard, followRunners,
+  heapDiameter, HeapWorld, JobTracker, layoutBoard, leaveStep, newSteadiness, openSocket,
   RunColors, RunnersView, runTitle, startLeaving, steadyBoard, steerStep,
 };
 }`,
@@ -142,14 +139,12 @@ const ORIGINALS: ScriptCopies = {
   boxCount,
   buildBoard,
   followRunners,
-  forgetBeyond,
   heapDiameter,
   HeapWorld,
   JobTracker,
   layoutBoard,
   leaveStep,
   newSteadiness,
-  remembersMore,
   RunColors,
   RunnersView,
   runTitle,
@@ -235,6 +230,7 @@ function exercise(use: ScriptCopies) {
       LARGER,
       { "spare": 3, "GitHub-hosted": 500, "ubuntu-*": 9 },
       (runId) => tracker.pullRequest(runId),
+      tracker.recent(),
     );
   const memory = use.newSteadiness();
   const first = board();
@@ -246,9 +242,7 @@ function exercise(use: ScriptCopies) {
   tracker.take(job(16, 3, { status: "completed", conclusion: "success" }));
   tracker.take({ kind: "run", id: 2, attempt: 1, status: "completed", conclusion: "cancelled", pullRequest: null });
   const later = board();
-  const remembered = use.remembersMore(memory, later);
   const resteadied = use.steadyBoard(later, memory);
-  use.forgetBeyond(memory, later);
 
   const diameter = use.heapDiameter(12, 120, 90, 16);
   const heap = new use.HeapWorld(120, 90, diameter);
@@ -278,7 +272,6 @@ function exercise(use: ScriptCopies) {
     layout,
     counts: steadied.pools.flatMap((pool) => pool.boxes.map((box) => use.boxCount(box))),
     later,
-    remembered,
     resteadied,
     memory,
     heap: { diameter: heap.diameter, resting: heap.resting, steps: heapSteps, balls },
@@ -419,6 +412,7 @@ describe("runners-page", () => {
     });
 
     it("declares every name the runner modules use, so its copies do what the modules do", () => {
+      using _time = new FakeTime(Date.parse("2026-11-24T12:00:00Z"));
       const copies = evaluate(runnersScript(VERSION));
       const ran = exercise(copies);
 

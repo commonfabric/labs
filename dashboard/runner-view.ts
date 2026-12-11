@@ -16,10 +16,8 @@ import {
   boardTokens,
   buildBoard,
   FAILURE_WINDOW_MS,
-  forgetBeyond,
   type LargerRunner,
   newSteadiness,
-  remembersMore,
   type Runner,
   type PageMessage,
   type RunnersMessage,
@@ -227,10 +225,8 @@ export class RunnersView {
    * ended, and every other that has gone simply going. Shown `afresh`, as
    * when the page opens, the board starts again: nothing
    * leaves, pools are set out in order, and queues drop into their heaps from
-   * just above. Shown to `regrow`, the board lets its circles grow again, and
-   * forgets the pools and boxes it was keeping empty, as it otherwise does
-   * only once keeping them would make the balls smaller; a queue's heap still
-   * sizes its balls as `HeapWorld.plan()` says. While the system
+   * just above. Shown to `regrow`, the board lets its circles grow again; a
+   * queue's heap still sizes its balls as `HeapWorld.plan()` says. While the system
    * asks for less motion, the board changes without moving anything.
    */
   show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
@@ -244,11 +240,10 @@ export class RunnersView {
       this.#balls.clear();
     } else if (regrow) {
       this.#largest = CIRCLE_SIZES[0];
-      forgetBeyond(this.#steadiness, board);
     }
     const now = this.#now();
     const { width, height } = this.#size();
-    let steadied = steadyBoard(board, this.#steadiness);
+    const steadied = steadyBoard(board, this.#steadiness);
     const present = new Set(boardTokens(board).map((token) => token.id));
     const ending = [...this.#balls.values()].filter((ball) =>
       !present.has(ball.token.id) && outcome(ball.token.id) !== undefined
@@ -257,14 +252,7 @@ export class RunnersView {
     for (const colors of [this.#themes.dark, this.#themes.light]) colors.update([...steadied.runs, ...ending, ...leaving]);
     this.#colors = this.#themes[document.documentElement.dataset.theme === "light" ? "light" : "dark"];
     const measure = this.#measure();
-    let layout = layoutBoard(steadied, width, height, this.#largest, measure);
-    // Pools and boxes kept empty give way once they would make the circles
-    // smaller or leave a pool off the board.
-    if ((layout.size < this.#largest || layout.hidden > 0) && remembersMore(this.#steadiness, board)) {
-      forgetBeyond(this.#steadiness, board);
-      steadied = steadyBoard(board, this.#steadiness);
-      layout = layoutBoard(steadied, width, height, this.#largest, measure);
-    }
+    const layout = layoutBoard(steadied, width, height, this.#largest, measure);
     this.#largest = layout.size;
     this.#layout = layout;
     this.#elements.board.setAttribute("aria-label", layout.texts[0]?.text ?? "");
@@ -1024,10 +1012,12 @@ export function followRunners(
   now: () => number = Date.now,
 ): RunnersView {
   const view = new RunnersView(elements);
-  const tracker = new JobTracker();
+  const tracker = new JobTracker(now);
   let runners: readonly Runner[] = [];
   let larger: readonly LargerRunner[] = [];
   let shown = false;
+  // How many kinds of job that ran lately the board last showed.
+  let kinds = 0;
   let snapshotShown = false;
   let pending = 0;
   // The socket open or opening, and when it last carried anything or started
@@ -1048,12 +1038,15 @@ export function followRunners(
   const show = (afresh: boolean, regrow = false) => {
     cancelAnimationFrame(pending);
     pending = 0;
+    const recent = tracker.recent();
+    kinds = recent.length;
     const board = buildBoard(
       tracker.jobs.values(),
       runners,
       larger,
       RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
+      recent,
     );
     view.show(board, (id) => tracker.outcome(id), afresh, regrow);
     shown = true;
@@ -1066,7 +1059,7 @@ export function followRunners(
   };
   const lost = (heard: boolean) => {
     socket = null;
-    tracker.replace([]);
+    tracker.forget();
     elements.status.hidden = true;
     live(false);
     show(false);
@@ -1095,7 +1088,11 @@ export function followRunners(
     } else if (message.type === "delivery") {
       // A hidden page draws no frames, so its bars would not cross the chart.
       if (!document.hidden) showLatency(elements, message.latency);
-    } else if (message.type !== "ping") {
+    } else if (message.type === "ping") {
+      // A kind of job kept on the board leaves it once a day has passed,
+      // which no news says.
+      if (tracker.recent().length < kinds) showSoon();
+    } else {
       throw new Error("the dashboard sent a message the runners page does not understand");
     }
   };

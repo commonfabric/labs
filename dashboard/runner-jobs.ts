@@ -73,9 +73,28 @@ export interface ActiveJob {
   readonly url: string;
 }
 
+/**
+ * A kind of job that ran or waited lately: what its jobs asked for, the last
+ * runner group one of them was known to be in, and when the last of them
+ * left.
+ */
+export interface RecentKind {
+  readonly owner: string;
+  readonly labels: readonly string[];
+  readonly runnerGroup: string | null;
+  /** When the last job of the kind left, in milliseconds. */
+  readonly at: number;
+}
+
 /** Everything a `JobTracker` holds, as JSON can carry it. */
 export interface TrackerSnapshot {
   readonly jobs: readonly ActiveJob[];
+  /**
+   * Each kind of job that ran lately, with how long ago its last job left,
+   * in milliseconds, so that a tracker with another clock takes it in as
+   * meant.
+   */
+  readonly recent: readonly (Omit<RecentKind, "at"> & { readonly age: number })[];
   /** Each run's latest attempt, and the attempt that finished, if one did. */
   readonly runs: readonly (readonly [number, number, number])[];
   readonly pullRequests: readonly (readonly [number, number])[];
@@ -104,12 +123,16 @@ export function outcomeOf(conclusion: string | null): Outcome {
 /**
  * Holds the jobs queued and running, and how the latest jobs to end ended.
  *
- * Deliveries can arrive out of order, so news that a job is queued after news
- * that it runs, or any news of a job after news that it ended, is out of date
- * and changes nothing. A run attempted again drops the jobs of its earlier
- * attempt, and news of an earlier attempt changes nothing. A run that ends
- * ends every job of it still held: as passed if it passed, and otherwise as
- * neither, since nothing says how they would have ended.
+ * Deliveries can arrive out of order, and GitHub's API can answer with an
+ * older state of a job than a delivery gave, so news that a job is queued
+ * after news that it runs, or any news of a job after news that it ended, is
+ * out of date and changes nothing, and news that a job runs that names no
+ * runner leaves it on the runner it was heard to run on. A run attempted again
+ * drops the jobs of its earlier attempt, and news of an earlier attempt
+ * changes nothing. A run that ends ends every job of it still held: as passed
+ * if it passed, and otherwise as neither, since nothing says how they would
+ * have ended. Each kind of job whose last job left within `recently` is
+ * remembered, so that the board can keep a place for it.
  */
 export class JobTracker {
   #jobs = new Map<number, ActiveJob>();
@@ -117,6 +140,13 @@ export class JobTracker {
   #finished = new Map<number, number>();
   #pullRequests = new Map<number, number>();
   #outcomes = new Map<number, Outcome>();
+  #recent = new Map<string, RecentKind>();
+  #now: () => number;
+
+  /** Constructs an instance that reads the time, in milliseconds, from `now`. */
+  constructor(now: () => number = Date.now) {
+    this.#now = now;
+  }
 
   /** The jobs queued and running, by ID. */
   get jobs(): ReadonlyMap<number, ActiveJob> {
@@ -133,6 +163,12 @@ export class JobTracker {
     return this.#pullRequests.get(runId);
   }
 
+  /** Returns each kind of job whose last job left within `recently`. */
+  recent(): RecentKind[] {
+    const now = this.#now();
+    return [...this.#recent.values()].filter((kind) => now - kind.at < JobTracker.recently);
+  }
+
   /** Takes in `news`, and returns whether the jobs held changed. */
   take(news: News): boolean {
     const held = this.#jobs.size;
@@ -144,15 +180,31 @@ export class JobTracker {
   }
 
   /**
-   * Forgets every job held, apart from those `keep` picks out, and takes in
-   * `news` afresh, keeping what it knew of how jobs and runs ended and which
-   * attempt of each run is the latest.
+   * Forgets the jobs held that `drop` picks out, every one unless it is
+   * given, keeping what it knew of how jobs and runs ended and which attempt
+   * of each run is the latest.
    */
-  replace(news: readonly News[], keep: (job: ActiveJob) => boolean = () => false): void {
-    const kept = [...this.#jobs.values()].filter(keep);
-    this.#jobs.clear();
-    for (const job of kept) this.#jobs.set(job.id, job);
-    for (const item of news) this.take(item);
+  forget(drop: (job: ActiveJob) => boolean = () => true): void {
+    for (const job of this.#jobs.values()) {
+      if (drop(job)) this.#leave(job);
+    }
+  }
+
+  /**
+   * Takes in `kinds`, kinds of job remembered elsewhere, keeping of each kind
+   * whichever left later, as having left no later than now, and the runner
+   * group known of it.
+   */
+  remember(kinds: readonly RecentKind[]): void {
+    const now = this.#now();
+    for (const kind of kinds) {
+      const key = JobTracker.#kindOf(kind);
+      const held = this.#recent.get(key);
+      const at = Math.min(kind.at, now);
+      if ((held?.at ?? -Infinity) < at) {
+        this.#recent.set(key, { ...kind, runnerGroup: kind.runnerGroup ?? held?.runnerGroup ?? null, at });
+      }
+    }
   }
 
   /** Returns everything held, as JSON can carry it. */
@@ -164,6 +216,7 @@ export class JobTracker {
       ),
       pullRequests: [...this.#pullRequests],
       outcomes: [...this.#outcomes],
+      recent: this.recent().map(({ at, ...kind }) => ({ ...kind, age: this.#now() - at })),
     };
   }
 
@@ -178,6 +231,9 @@ export class JobTracker {
     );
     this.#pullRequests = new Map(snapshot.pullRequests);
     this.#outcomes = new Map(snapshot.outcomes);
+    this.#recent = new Map(
+      snapshot.recent.map(({ age, ...kind }) => [JobTracker.#kindOf(kind), { ...kind, at: this.#now() - Math.max(0, age) }]),
+    );
   }
 
   /**
@@ -189,8 +245,8 @@ export class JobTracker {
     const latest = this.#attempts.get(run) ?? 0;
     if (attempt < latest) return false;
     if (attempt > latest) {
-      for (const [id, job] of this.#jobs) {
-        if (job.runId === run && job.attempt < attempt) this.#jobs.delete(id);
+      for (const job of this.#jobs.values()) {
+        if (job.runId === run && job.attempt < attempt) this.#leave(job);
       }
       this.#attempts.set(run, attempt);
       // A run that still has jobs held keeps its attempt, so that news of
@@ -206,6 +262,8 @@ export class JobTracker {
     const held = this.#jobs.get(news.id);
     if (news.status === "completed") {
       this.#ended(news.id, outcomeOf(news.conclusion));
+      // A job that ran is of a kind that ran lately, whether or not it was held.
+      if (news.runnerGroup) this.#note(news);
       return held !== undefined;
     }
     const running = news.status === "in_progress";
@@ -230,7 +288,7 @@ export class JobTracker {
       running,
       since: Number.isNaN(since) ? null : since,
       labels: news.labels,
-      runner: running && news.runner ? news.runner : null,
+      runner: running ? news.runner || held?.runner || null : null,
       runnerGroup: news.runnerGroup || null,
       url: news.url,
     });
@@ -261,14 +319,41 @@ export class JobTracker {
 
   /** Helper for the take methods, which notes that job `id` ended `outcome`. */
   #ended(id: number, outcome: Outcome): void {
-    this.#jobs.delete(id);
+    const job = this.#jobs.get(id);
+    if (job) this.#leave(job);
     this.#outcomes.set(id, outcome);
     JobTracker.#prune(this.#outcomes);
+  }
+
+  /** Helper for the methods that drop jobs, which drops `job`, noting its kind. */
+  #leave(job: ActiveJob): void {
+    this.#jobs.delete(job.id);
+    this.#note(job);
+  }
+
+  /**
+   * Helper for the methods that take in news, which notes that the last job
+   * of the kind of `job` left now, and forgets the kinds whose last job left
+   * longer ago than `recently`.
+   */
+  #note(job: Pick<RecentKind, "owner" | "labels" | "runnerGroup">): void {
+    const at = this.#now();
+    for (const [key, kind] of this.#recent) {
+      if (at - kind.at >= JobTracker.recently) this.#recent.delete(key);
+    }
+    const key = JobTracker.#kindOf(job);
+    const runnerGroup = job.runnerGroup || (this.#recent.get(key)?.runnerGroup ?? null);
+    this.#recent.set(key, { owner: job.owner, labels: job.labels, runnerGroup, at });
   }
 
   /** How many ended jobs, runs, and pull requests are remembered at most. */
   static get remembered(): number {
     return 4000;
+  }
+
+  /** How long a kind of job is remembered after its last job left, in milliseconds. */
+  static get recently(): number {
+    return 24 * 60 * 60_000;
   }
 
   /**
@@ -280,6 +365,16 @@ export class JobTracker {
     if (map.size <= most + most / 5) return;
     const keys = [...map.keys()].filter((key) => !kept.has(key)).sort((a, b) => a - b);
     for (const key of keys.slice(0, map.size - most)) map.delete(key);
+  }
+
+  /**
+   * Returns what tells a kind of job apart: its owner and the labels it asks
+   * for, whatever their order and case, or, for one that asks for none, its
+   * runner group.
+   */
+  static #kindOf(kind: Pick<RecentKind, "owner" | "labels" | "runnerGroup">): string {
+    const labels = kind.labels.map((label) => label.toLowerCase()).sort();
+    return JSON.stringify([kind.owner, labels.length ? labels : kind.runnerGroup]);
   }
 }
 
@@ -329,6 +424,21 @@ export function jobNewsOf(job: unknown, fullName: string): JobNews | undefined {
     startedAt: text(job.started_at),
     url: text(url) ?? `https://github.com/${fullName}/actions/runs/${runId}`,
   };
+}
+
+/**
+ * Reads the kinds of job in `value`, as JSON carries what `JobTracker.recent()`
+ * returns, leaving out each entry that does not have the shape of one.
+ */
+export function recentKindsOf(value: unknown): RecentKind[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter(isObjectNotArray).flatMap(({ owner, labels, runnerGroup, at }) => {
+    const names = Array.isArray(labels) ? labels.filter((label) => typeof label === "string") : [];
+    return typeof owner === "string" && Array.isArray(labels) && names.length === labels.length &&
+        (typeof runnerGroup === "string" || runnerGroup === null) && typeof at === "number"
+      ? [{ owner, labels: names, runnerGroup, at }]
+      : [];
+  });
 }
 
 /**
