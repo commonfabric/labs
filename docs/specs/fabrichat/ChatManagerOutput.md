@@ -29,21 +29,17 @@ interface ChatManagerOutput {
     catalogRevision?: string;
   })[];
 
-  /** The outcome of each request, by the `requestId` its caller chose. */
-  requests: Record<
-    string,
-    | { status: "pending" }
-    | {
-      status: "done";
-      entry?: ChatIndexEntry;
-      delivery?: "offered" | "noticed";
-    }
-    | {
-      status: "refused";
-      reason: string;
-      code?: "space-own-chat" | "shared-inbox";
-    }
-  >;
+  /**
+   * The outcome of each request, by the `requestId` its caller chose, for as
+   * long as the manager keeps it.
+   */
+  requests: Record<string, ChatRequestOutcome>;
+
+  /** The outcomes of the latest starts this session sent, latest first. */
+  startOutcomes: PerSession<{
+    requestId: string;
+    outcome: ChatRequestOutcome;
+  }[]>;
 
   /** Notices this user's requests have produced that no one has delivered. */
   outgoingNotices: PerUser<{
@@ -103,6 +99,26 @@ interface ChatManagerOutput {
 }
 ```
 
+A request's outcome:
+
+```ts
+// Shown for illustration only.
+type ChatRequestOutcome =
+  | { status: "pending" }
+  | {
+    status: "done";
+    entry?: ChatIndexEntry;
+    delivery?: "offered" | "noticed";
+    at?: FabricEpochNsec;
+  }
+  | {
+    status: "refused";
+    reason: string;
+    code?: "space-own-chat" | "shared-inbox";
+    at?: FabricEpochNsec;
+  };
+```
+
 Principals are DIDs throughout.
 
 ## Where the role lives
@@ -145,17 +161,21 @@ which the room sends.
 ## Views
 
 The manager offers its facts and streams as a `[VIEWS]` group, `chats`, for
-hosts that draw natively: `rooms`, `direct`, `requests`, `outgoingNotices`,
-`people`, `askedPeople`, `askForPeople`, and every stream below. A native client
-drives the manager through that group as it drives a room through the room's
-`room` group (see [`clients.md`](clients.md#showing-a-room)).
+hosts that draw natively: `rooms`, `direct`, `requests`, `startOutcomes`,
+`outgoingNotices`, `people`, `askedPeople`, `askForPeople`, and every stream
+below. A native client drives the manager through that group as it drives a
+room through the room's `room` group (see
+[`clients.md`](clients.md#showing-a-room)).
 
 ## Scopes
 
-Everything a manager stores is `PerSpace` in the user's home space (see
+Everything a manager stores about the user's rooms and requests is `PerSpace`
+in the user's home space (see
 [scopes](../scoped-cell-instances.md#summary)). A home space admits only its
-user, so `PerSpace` there means one instance for that user, which is why nothing
-it stores needs to be `PerUser` or `PerSession`.
+user, so `PerSpace` there means one instance for that user, which is why none
+of it needs to be `PerUser` or `PerSession`. What a manager keeps about a
+session's own starts, `startOutcomes`, is `PerSession`, as the end of this
+section says.
 
 `outgoingNotices`, which leaves out a notice whose room's roster attests its
 recipient, is `PerUser` all the same, though each room's `participants` is shared by
@@ -181,7 +201,9 @@ hasn't resolved, or which finds none, as a runtime acting as a profile the
 user's home doesn't list does, would otherwise tell the user's other sessions,
 whose profile has resolved, that they can't start a chat. For the same reason a
 start is taken as the profile of the session that sends it, and a start from a
-session that has none is refused.
+session that has none is refused. `startOutcomes` is `PerSession` too: it holds
+the starts the session sent, so a client finds its own starts there among no
+other session's.
 
 ## Facts
 
@@ -275,10 +297,27 @@ session that has none is refused.
   chose: `pending`, then `done` or `refused`. `done` carries the entry, except
   for `forget`, whose entry is no longer in `rooms`. `refused` carries a reason,
   prose for a person, and a refusal a client can act on carries a `code` as
-  well, which stays the same whatever the reason says. An implementation MAY
-  discard a `done` or `refused` outcome after a retention period it documents. A
-  request sent again after that starts afresh: an `openDirect` still finds the
-  existing room, but a `createGroup` creates another.
+  well, which stays the same whatever the reason says. `at`, where present, is
+  when the implementation dated the outcome: when it recorded it, or, for one
+  recorded undated, when it first found it. An implementation MAY discard a
+  `done` or `refused` outcome after a retention period it documents, and MAY
+  discard the earliest dated past a count it documents; it never discards a
+  `pending` one.
+  [`FabriChatManager`](FabriChatManager.md#how-long-outcomes-are-kept) keeps
+  each for fifteen days, among the latest 200, not counting catalog
+  adoptions'. A request sent again after
+  its outcome is discarded starts afresh: an `openDirect` still finds the
+  existing room, but a `createGroup` creates another. So a reader waiting on a
+  request of its own reads it soon after sending it, and a session waiting on a
+  start of its own reads `startOutcomes`.
+- **`startOutcomes`** holds, for each session, the outcomes of the latest
+  sixteen starts it sent, `openDirect` and `createGroup`, latest first, each
+  under the start's `requestId` and as `requests` records it. A start sent
+  again under an id already decided is put first again, with its outcome, so a
+  client that resends a start whose outcome it never saw learns it there, from
+  whichever of its sessions it resends. The list is the session's own, and
+  holds a copy of each outcome rather than a link into `requests`, so a reader
+  of it reads nothing of `requests`.
 - **`outgoingNotices`** holds each notice this user's requests have produced,
   until a client reports it delivered, the room's roster lists a profile
   attesting its recipient, who then needs no telling, or the room is
@@ -347,6 +386,8 @@ instead, and makes each read load the room's documents.
   long list SHOULD show the row's `activity`.
 - **One request's outcome** is read at `requests.<requestId>`, which delivers
   that outcome alone. `requests` is one document, which the reader holds whole.
+  The outcome of a start of the session's own is also read at `startOutcomes`,
+  which holds no more than a few.
 - **Opening a room** is where a room that is gone, or no longer admits the
   user, shows: the runtime reports that it can't reach the room's space, as
   [`clients.md`](clients.md#opening-a-room) says.
@@ -357,7 +398,8 @@ Each stream is a one-way, asynchronous request to the manager. Sending an event
 finishes when the event is accepted, not when it takes effect, and returns no
 value. So every event carries a `requestId` its sender chooses, and the manager
 records the outcome under that id in `requests`: `pending`, then `done` or
-`refused`. A sender watches for it there. An event a stream does not admit, by
+`refused`. A sender watches for it there, and the sender of a start can watch
+its session's `startOutcomes` instead. An event a stream does not admit, by
 the rules below, is not a request, and records no outcome.
 
 Each stream below is written as a call, with its event's keys as the parameters:
