@@ -217,22 +217,25 @@ describe("setsrc revision pin", () => {
     });
   });
 
-  it("refuses, writing nothing, an id the log already holds: a retry of a write that landed, and another writer's id", async () => {
+  it("refuses as held, writing nothing, an id the log already holds, whatever the pins: a retry of a write that landed, and another writer's id", async () => {
     const piece = await pieces.create(named("P"), { input: {} });
     const read = await state(piece);
     const landed = await piece.setPattern(named("Q"), {
+      expectedPattern: read.pattern,
       expectedRevision: read.revisionId,
       revisionId: "write-1",
     });
 
-    // The retry of a write whose answer was lost, pinned as before: the pin
-    // refuses it first, and the head it names is the write's own id.
+    // The retry of a write whose answer was lost, pinned as before: both
+    // pins no longer hold, and the held id is what it hears.
     const retry = await piece.setPattern(named("Q"), {
+      expectedPattern: read.pattern,
       expectedRevision: read.revisionId,
       revisionId: "write-1",
     }).then(() => undefined, (error) => error);
-    expect(retry).toBeInstanceOf(PieceSourceChangedError);
+    expect(retry).toBeInstanceOf(PieceSourceRevisionExistsError);
     expect(retry.message).toContain("write-1");
+    expect(retry.message).toContain("as its latest revision");
 
     // Unpinned, the id alone refuses it.
     const duplicate = await piece.setPattern(named("R"), {

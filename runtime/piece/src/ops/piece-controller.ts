@@ -657,9 +657,11 @@ export interface PatternUpdateOptions {
    * The id the revision this update appends gets, in place of a fresh random
    * one, in the form {@link isCallerSourceRevisionId} accepts. A log that
    * already holds it refuses with {@link PieceSourceRevisionExistsError},
-   * checked when the update reads the piece and again in the commit, so a
-   * caller that lost the answer to a write can retry it, or read the log, and
-   * know whether it landed.
+   * checked when the update reads the piece, before either pin. That answer
+   * says only that the id is in the log: a caller that lost the answer to a
+   * write and retries it learns the write landed when nobody else could have
+   * chosen the id, and otherwise reads the log
+   * ({@link getPieceSourceRevisions}) for the revision's pattern.
    */
   revisionId?: string;
 
@@ -5854,6 +5856,19 @@ export class PieceController<T = unknown> {
         if (expected === undefined) {
           throw new Error("piece missing source state");
         }
+        // The held id first, whatever the pins say: a caller retrying a
+        // write whose answer it lost hears that its id is in the log, which
+        // its pins, now stale, would not tell it.
+        if (
+          chosenRevisionId !== undefined &&
+          getPieceSourceRevisions(this.#cell).some((revision) =>
+            revision.revisionId === chosenRevisionId
+          )
+        ) {
+          throw new PieceSourceRevisionExistsError(
+            revisionExistsMessage(chosenRevisionId, expected.revisionId),
+          );
+        }
         const pinned = options?.expectedPattern;
         if (
           pinned !== undefined &&
@@ -5867,16 +5882,6 @@ export class PieceController<T = unknown> {
           );
         }
         assertRevisionPin(expected, options?.expectedRevision, "write");
-        if (
-          chosenRevisionId !== undefined &&
-          getPieceSourceRevisions(this.#cell).some((revision) =>
-            revision.revisionId === chosenRevisionId
-          )
-        ) {
-          throw new PieceSourceRevisionExistsError(
-            revisionExistsMessage(chosenRevisionId, expected.revisionId),
-          );
-        }
         if (
           pinned !== undefined || options?.expectedRevision !== undefined
         ) {

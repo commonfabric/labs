@@ -416,7 +416,7 @@ describe("piece-command-actions", () => {
       expect(head(card)).toBe(before);
     });
 
-    it("ends a check with exit status 3 for a stale revision pin or a held revision id, and reports a piece that passes both", async () => {
+    it("ends a check with exit status 3 for a stale revision pin or a held revision id, naming the held id before any pin, and reports a piece that passes both", async () => {
       const card = await create(CARD, { title: "Checked" });
       await setsrc(card.id, revised("first"), { revisionId: "cfs-held" });
       const directory = await Deno.makeTempDir();
@@ -439,9 +439,15 @@ describe("piece-command-actions", () => {
       };
       try {
         for (
-          const options of [{ expectRevision: "none" }, {
-            revisionId: "cfs-held",
-          }]
+          const options of [
+            { expectRevision: "none" },
+            { revisionId: "cfs-held" },
+            {
+              expect: `${"Z".repeat(43)}#default`,
+              expectRevision: "none",
+              revisionId: "cfs-held",
+            },
+          ]
         ) {
           await expect(checkPieceSourceFromCommand(
             { ...target(card.id), ...options },
@@ -449,9 +455,16 @@ describe("piece-command-actions", () => {
             checkDeps,
           )).rejects.toThrow(ExitSentinel);
         }
-        expect(codes).toEqual([PIN_REFUSED_EXIT_CODE, PIN_REFUSED_EXIT_CODE]);
+        expect(codes).toEqual([
+          PIN_REFUSED_EXIT_CODE,
+          PIN_REFUSED_EXIT_CODE,
+          PIN_REFUSED_EXIT_CODE,
+        ]);
         expect(printed[0]).toContain("ends at revision cfs-held");
         expect(printed[1]).toContain("already holds revision cfs-held");
+        // A held id is named before pins that do not hold, as the update
+        // names it.
+        expect(printed[2]).toContain("already holds revision cfs-held");
 
         const { report } = await checkPieceSourceFromCommand(
           {

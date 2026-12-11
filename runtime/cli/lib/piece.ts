@@ -2871,8 +2871,8 @@ export async function setPiecePattern(
  * imports and pinned program — rather than an approximation of it. With
  * `options.expectedPattern` or `options.expectedRevision` it also refuses a
  * piece off that pin, and with `options.revisionId` a piece whose source log
- * already holds that id, as the update would; the update checks all three
- * again when it commits.
+ * already holds that id, before either pin, as the update would; the update
+ * checks all three again when it commits.
  *
  * @throws PieceSourceChangedError when the piece is off
  * `options.expectedPattern` or `options.expectedRevision`;
@@ -2901,6 +2901,21 @@ export async function checkPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
+  const revisions =
+    options.revisionId === undefined && options.expectedRevision === undefined
+      ? []
+      : getPieceSourceRevisions(piece.getCell());
+  // The held id first, whatever the pins say, as the update checks it.
+  const chosen = options.revisionId;
+  if (
+    chosen !== undefined &&
+    revisions.some((revision) => revision.revisionId === chosen)
+  ) {
+    throw new PieceSourceRevisionExistsError(
+      `The piece's source log already holds revision ${chosen}, which ` +
+        `this check was given as the id of the revision to append.`,
+    );
+  }
   const pinned = options.expectedPattern;
   if (pinned !== undefined) {
     const current = piecePatternPointer(pieces.runtime, piece.getCell());
@@ -2916,30 +2931,14 @@ export async function checkPiecePattern(
       );
     }
   }
-  if (
-    options.expectedRevision !== undefined || options.revisionId !== undefined
-  ) {
-    const revisions = getPieceSourceRevisions(piece.getCell());
+  if (options.expectedRevision !== undefined) {
     const head = revisions.at(-1)?.revisionId ?? null;
     const where = (revision: string | null) =>
       revision === null ? "is empty" : `ends at revision ${revision}`;
-    if (
-      options.expectedRevision !== undefined &&
-      head !== options.expectedRevision
-    ) {
+    if (head !== options.expectedRevision) {
       throw new PieceSourceChangedError(
         `The piece's source log ${where(head)}, not the one that ` +
           `${where(options.expectedRevision)} this check was given.`,
-      );
-    }
-    const chosen = options.revisionId;
-    if (
-      chosen !== undefined &&
-      revisions.some((revision) => revision.revisionId === chosen)
-    ) {
-      throw new PieceSourceRevisionExistsError(
-        `The piece's source log already holds revision ${chosen}, which ` +
-          `this check was given as the id of the revision to append.`,
       );
     }
   }

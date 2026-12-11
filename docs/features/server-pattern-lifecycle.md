@@ -99,7 +99,8 @@ refuses any write to the source after that read. One that names `revisionId`
 appends its revision under that id, of 1 to 128 letters, digits, `.`, `_`, `:`
 or `-`, starting with a letter or a digit and not `none` (another is
 `invalid-request`), and is refused `revision-exists` when the log already holds
-it. A memory server takes both while it advertises `patternLifecycleRevisions`;
+it, whatever its pins say: the verb checks the id before either pin. A memory
+server takes both while it advertises `patternLifecycleRevisions`;
 an older one reads past them.
 
 Once creation commits, a preparation or completion refusal returns the created
