@@ -1,11 +1,13 @@
 /**
  * Renders every tile the same way, turning each one's `TileView` into the same
- * markup whatever produced it. The shell around them wraps the grid and the
- * wide tiles in the page, together with the client that listens for updates.
+ * markup whatever produced it. The shell around them wraps the grid in the
+ * page, together with the links to the other pages and the client that
+ * listens for updates.
  */
 
-import type { Status } from "./types.ts";
+import type { Status, TilePage } from "./types.ts";
 export { renderTile } from "./tile-render.ts";
+import { escapeHtml } from "./tile-render-values.ts";
 import { REPOS_PATH } from "./repo-page-href.ts";
 import {
   BOTTOM_CHART_RULES,
@@ -14,12 +16,7 @@ import {
   tileContentRules,
 } from "./chart-layout.ts";
 import { SPARKLINE_HEIGHT } from "./lib.ts";
-import {
-  STATUS_EDGE,
-  STATUS_WASH,
-  TEXTURE_ALPHA,
-  TEXTURE_WIDTH,
-} from "./palette.ts";
+import { STATUS_EDGE, STATUS_WASH } from "./palette.ts";
 import { faviconHref, faviconLink, type FaviconStatus } from "./favicon.ts";
 import { GREEN_STAR_RULES } from "./green-star.ts";
 import { paintStatusFavicon } from "./favicon-client.ts";
@@ -28,6 +25,12 @@ import { followUpdates, liveUpdateStream } from "./stream-client.ts";
 import { paintDashboardMessageInput } from "./dashboard-message-client.ts";
 import { reconcileTiles } from "./tiles-client.ts";
 import { receivedText } from "./sent-text.ts";
+import {
+  MAX_TILE_ASPECT,
+  TEXTURE_LAYER_PCT,
+  textureRules,
+} from "./texture.ts";
+import { formatViewerTimes } from "./viewer-times.ts";
 import { DASHBOARD_HEADER_RULES, dashboardHeader } from "./dashboard-header.ts";
 import {
   DASHBOARD_MESSAGE_FADE_MS,
@@ -65,105 +68,13 @@ const STALE_GRACE_MS = 10_000;
 
 export const FAVICON_CRY_AFTER_MS = 60 * 60 * 1000;
 
-// A texture tile is this tall, and one line's worth of it repeats down the
-// layer at that spacing. The width is the pattern's own period, so the tile
-// holds a whole number of them and repeats across without a seam.
-const TEXTURE_HEIGHT = 24;
-
-/**
- * A tiling mask of one stroked path, for the texture that sits behind a tile's
- * flat color wash. The mask lets CSS paint the path with the active theme's
- * status color. The path is drawn in a `period` by `TEXTURE_HEIGHT` space, and
- * its corners come to a point.
- *
- * A path has to begin and end on the left and right edges of that space,
- * heading the same way at both, so the two ends butt together where the
- * pattern repeats. The round cap is what makes that joint clean: it fills the
- * stroke out to the edge, and the part that reaches past is clipped away.
- */
-function strokeTexture(path: string, period: number): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" ` +
-    `width="${period}" height="${TEXTURE_HEIGHT}" ` +
-    `viewBox="0 0 ${period} ${TEXTURE_HEIGHT}">` +
-    `<path d="${path}" fill="none" stroke="black" ` +
-    `stroke-width="${TEXTURE_WIDTH}" stroke-linecap="round"/></svg>`;
-  const mask = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
-  return `--texture-mask:${mask};mask-size:${period}px ${TEXTURE_HEIGHT}px;` +
-    `-webkit-mask-size:${period}px ${TEXTURE_HEIGHT}px;` +
-    `mask-image:var(--texture-mask);-webkit-mask-image:var(--texture-mask)`;
-}
-
-// The wave rises and falls once across its period, which is long enough for a
-// stroke this wide to follow without a crest reaching the trough below it. It
-// starts and ends halfway up a rise, which is where the pattern repeats.
-const WAVE_PERIOD = 60;
-const WAVE_TEXTURE = strokeTexture(
-  `M0 12q${WAVE_PERIOD / 4} -8 ${WAVE_PERIOD / 2} 0t${WAVE_PERIOD / 2} 0`,
-  WAVE_PERIOD,
-) + `;background-color:${statusLayer("warn", TEXTURE_ALPHA)}`;
-// Two turns of the zig-zag, which puts its period at half the tile. It starts
-// and ends halfway along a run rather than on a corner, which keeps every
-// corner inside a tile, where the join between its two runs draws the point.
-const ZIGZAG_TEXTURE = strokeTexture(
-  "M0 12l6-6 12 12 12-12 12 12 6-6",
-  48,
-) + `;background-color:${statusLayer("bad", TEXTURE_ALPHA)}`;
-// Two copies of the same dot grid make a triangular lattice, where each dot has
-// six neighbors at one distance rather than a square lattice's four near ones
-// and four far ones. The copies are one dot spacing apart across, one spacing
-// times the square root of three apart down, and the second copy is shifted by
-// half of each. That puts its dots above the midpoint of the gap between two
-// dots of the first copy, one spacing away from both, and the same distance
-// again from the two below.
-const DOT_SPACING_PX = 16;
-const DOT_ROW_PX = DOT_SPACING_PX * Math.sqrt(3);
-const DOT_STIPPLE = `radial-gradient(${
-  statusLayer("unknown", 0.15)
-} 1px,transparent 1px)`;
-const DOT_TEXTURE = [
-  `background-image:${DOT_STIPPLE},${DOT_STIPPLE};`,
-  `background-position:0 0,${DOT_SPACING_PX / 2}px ${
-    (DOT_ROW_PX / 2).toFixed(2)
-  }px;`,
-  `background-size:${DOT_SPACING_PX}px ${DOT_ROW_PX.toFixed(2)}px`,
-].join("");
-
-// The tallest a tile is taken to be against its own width. The grid gives a
-// tile at least 220 pixels across and lets its height follow its content, and
-// the tightest the two come is a little under square, on the narrowest layout
-// the grid produces. The margin above that carries a label or a sub line that
-// wraps onto another line or two.
-const MAX_TILE_ASPECT = 1.5;
-
-// The side of the square texture layer, as a percentage of the tile's width.
-// Turning the layer sweeps its corners inward, so half its side has to reach
-// the tile's corner from the tile's center — the tile's half-diagonal — at
-// whatever angle the texture is turned to.
-const TEXTURE_LAYER_PCT = Math.ceil(Math.hypot(1, MAX_TILE_ASPECT) * 100);
-
-/**
- * The texture a box of each class in `scopes` wears for its status, drawn in
- * the `.texture` layer it holds first, as its own first child or as the first
- * child of its link (linkedBox). The box needs a stacking context of its own
- * and to clip its overflow, as a tile has.
- */
-export function textureRules(scopes: readonly string[]): string {
-  const each = (status: Status) =>
-    scopes.map((scope) => `.${scope}.${status} .texture::before`).join(",");
-  return `.texture{position:absolute;inset:0;z-index:-1;overflow:hidden;mask-image:linear-gradient(to bottom,#000 15%,transparent 70%)}
-  .texture::before{content:"";position:absolute;top:50%;left:50%;width:${TEXTURE_LAYER_PCT}%;aspect-ratio:1;transform:translate(-50%,-50%) rotate(var(--turn,30deg))}
-  ${each("unknown")}{${DOT_TEXTURE}}
-  ${each("warn")}{${WAVE_TEXTURE};--turn:120deg}
-  ${each("bad")}{${ZIGZAG_TEXTURE}}`;
-}
-
 const STATUSES: readonly Status[] = ["good", "warn", "bad", "unknown"];
 
 // A tile's own color: the wash behind it and the border around it, both
 // stronger the more serious the status is. An unknown tile takes neither and
 // keeps the neutral border below.
 const TILE_RULES = STATUSES.filter((s) => s !== "unknown").map((s) =>
-  `  .tile.${s},.tile.wide.${s}{border-color:${
+  `  .tile.${s}{border-color:${
     statusLayer(s, STATUS_EDGE[s])
   };background:${statusLayer(s, STATUS_WASH[s])}}`
 ).join("\n");
@@ -173,33 +84,54 @@ const BIG_RULES = STATUSES.map((s) =>
 )
   .join("");
 
-type ViewerTimeElement = Pick<HTMLTimeElement, "dateTime" | "textContent">;
+/**
+ * The styles of a tile, wherever it is shown: its box, its color and texture,
+ * and its contents.
+ */
+export const TILE_STYLES = `${TILE_BOX_RULE}
+  ${BOTTOM_CHART_RULES}
+${TILE_RULES}
+  .tile.unknown{border-color:var(--border-strong)}
+  /* Each status carries a texture as well as a color, so the dashboard reads at a
+     glance and without relying on color alone: dots for gray, waves for
+     amber, zig-zags for red. The waves run across the zig-zags, a quarter turn
+     from the angle the others take. The texture layer covers the tile, up to
+     ${MAX_TILE_ASPECT} times as tall as it is wide, and the top of a taller
+     tile, as tall as that. It sits above the color wash and below the
+     content. It carries the fade: whole for its top seventh, thinning from
+     there, and gone seven tenths of the way down. Inside it the texture is
+     turned on an angle, on a square layer centered on it and measured from
+     the tile's width. Turning a box sweeps its corners inward, so the layer
+     only still covers the box if half its side reaches the box's corner from
+     the center. That distance is the box's half-diagonal, which
+     ${TEXTURE_LAYER_PCT}% of the width clears for a box up to
+     ${MAX_TILE_ASPECT} times as tall as it is wide. The fade is measured
+     against the box and the texture is drawn in the turned frame, which is
+     why they are two boxes rather than one. */
+  ${textureRules(["tile"])}
+  ${tileContentRules(SPARKLINE_HEIGHT)}
+  ${BIG_RULES}
+  ${GREEN_STAR_RULES}
+  a.cell{display:block}
+  a.cell:hover{outline:1px solid var(--accent);outline-offset:-1px}
+  a.tile.link:hover,.tile.link:has(>.tile-head:hover){border-color:var(--border-hover)}
+  .ev{display:flex;align-items:center;gap:11px;padding:6px 0;font-size:13px}.ev+.ev{border-top:1px solid var(--divider)}
+  .ev .t{color:var(--text-muted);min-width:54px;flex:none}
+  .evtxt{flex:1;min-width:0;overflow:clip;overflow-clip-margin:3px;text-overflow:ellipsis;white-space:nowrap}
+  .evtxt a{color:inherit;text-decoration:none;transition:color .1s}.evtxt:has(:focus-visible){white-space:normal}.evtxt a:hover{color:var(--text-strong)}.evtxt a.pr{color:var(--accent)}.evtxt a.pr:hover{text-decoration:underline}
+  .evdur{color:var(--text-muted);text-decoration:none;text-align:right;min-width:64px;flex:none;font-variant-numeric:tabular-nums}
+  a.evdur:hover{color:var(--accent)}
+  .evarrow{color:var(--icon-subtle);text-decoration:none;flex:none;font-size:11px;transition:color .1s}
+  .evarrow:hover{color:var(--text-subtle)}`;
 
-/** Replace marked absolute timestamps with the viewer's local wall-clock time. */
-export function formatViewerTimes(
-  times: Iterable<ViewerTimeElement> = document.querySelectorAll<
-    HTMLTimeElement
-  >(
-    "time[data-viewer-time][datetime]",
-  ),
-  formatter: { format(value: number): string } = new Intl.DateTimeFormat(
-    undefined,
-    {
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    },
-  ),
-): void {
-  for (const time of times) {
-    const at = Date.parse(time.dateTime);
-    if (Number.isFinite(at)) time.textContent = formatter.format(at);
-  }
-}
+/** The link at the foot of the dashboard that opens `page`. */
+const pageLink = (page: TilePage): string =>
+  `<a class="pill" href="${escapeHtml(page.path)}">${escapeHtml(page.icon)} ${
+    escapeHtml(page.title)
+  }</a>`;
 
-function renderShell(
+export function shell(
   gridHtml: string,
-  wideHtml: string,
   ago: number,
   refreshMs: number,
   shellVersion: string,
@@ -207,6 +139,7 @@ function renderShell(
   serverRedSince: number | null = null,
   serverRedAgeMs: number | null = null,
   message: DashboardMessage = { text: "", updatedAt: null, revision: 0 },
+  pages: readonly TilePage[] = [],
 ): string {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dashboard — LIVE</title>
 ${DASHBOARD_THEME_HEAD}
@@ -216,51 +149,19 @@ ${DASHBOARD_THEME_STYLES}
   body{margin:0;background:var(--page);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;padding:18px 20px 26px;max-width:1100px;margin:0 auto}
   ${DASHBOARD_HEADER_RULES}
   ${DASHBOARD_GRID_RULE}
-  ${TILE_BOX_RULE}
-  ${BOTTOM_CHART_RULES}
-  .tile.wide{margin-bottom:12px}
-${TILE_RULES}
-  .tile.unknown,.tile.wide.unknown{border-color:var(--border-strong)}
-  /* Each status carries a texture as well as a color, so the dashboard reads at a
-     glance and without relying on color alone: dots for gray, waves for
-     amber, zig-zags for red. The waves run across the zig-zags, a quarter turn
-     from the angle the others take. The texture layer covers the tile and sits
-     above the color wash and below the content. It carries the fade: whole
-     for the top seventh of the tile, thinning from there, and gone seven
-     tenths of the way down. Inside it the texture is turned on an angle, on a
-     square layer centered on the tile and measured from the tile's width.
-     Turning a box sweeps its corners inward, so the layer only still covers
-     the tile if half its side reaches the tile's corner from the center. That
-     distance is the tile's half-diagonal, which ${TEXTURE_LAYER_PCT}% of the
-     width clears for a tile up to ${MAX_TILE_ASPECT} times as tall as it is
-     wide. The fade is measured against the tile and the texture is drawn in
-     the turned frame, which is why they are two boxes rather than one. */
-  ${textureRules(["tile"])}
-  ${tileContentRules(SPARKLINE_HEIGHT)}
-  ${BIG_RULES}
-  ${GREEN_STAR_RULES}
-  a.cell{display:block}
-  a.cell:hover{outline:1px solid var(--accent);outline-offset:-1px}
-  a.tile.link:hover,.tile.link:has(>.tile-head:hover){border-color:var(--border-hover)}
-  .evscroll{max-height:340px;overflow:auto}
-  .ev{display:flex;align-items:center;gap:11px;padding:6px 0;font-size:13px;border-top:1px solid var(--divider)}.ev:first-child{border-top:0}
-  .ev .t{color:var(--text-muted);min-width:54px;flex:none}
-  .evtxt{flex:1;min-width:0;overflow:clip;overflow-clip-margin:3px;text-overflow:ellipsis;white-space:nowrap}
-  .evtxt a{color:inherit;text-decoration:none;transition:color .1s}.evtxt:has(:focus-visible){white-space:normal}.evtxt a:hover{color:var(--text-strong)}.evtxt a.pr{color:var(--accent)}.evtxt a.pr:hover{text-decoration:underline}
-  .evdur{color:var(--text-muted);text-decoration:none;text-align:right;min-width:64px;flex:none;font-variant-numeric:tabular-nums}
-  a.evdur:hover{color:var(--accent)}
-  .evarrow{color:var(--icon-subtle);text-decoration:none;flex:none;font-size:11px;transition:color .1s}
-  .evarrow:hover{color:var(--text-subtle)}
+  ${TILE_STYLES}
   .note{font-size:11px;color:var(--text-faint);margin-top:14px}
   code{background:var(--surface-code);padding:1px 5px;border-radius:4px}
-  /* The ways to the repository pages and the runners page sit at the foot of
-     the page, across from the theme switch. */
+  /* The ways to the repository pages, the runners page, and the pages of
+     tiles shown on their own sit at the foot of the page, across from the
+     theme switch. */
   .foot{display:flex;align-items:flex-end;gap:12px}
 </style></head><body>
   ${dashboardHeader(message.text, DASHBOARD_MESSAGE_MAX_LENGTH, ago)}
   <div class="grid" id="dashboard-grid">${gridHtml}</div>
-  <div id="dashboard-wide">${wideHtml}</div>
-  <div class="foot"><a class="pill" href="${REPOS_PATH}">▤ Repositories</a><a class="pill" href="${RUNNERS_PATH}">● Runners</a>${dashboardThemeToggle()}</div>
+  <div class="foot"><a class="pill" href="${REPOS_PATH}">▤ Repositories</a><a class="pill" href="${RUNNERS_PATH}">● Runners</a>${
+    pages.map(pageLink).join("")
+  }${dashboardThemeToggle()}</div>
 ${DASHBOARD_THEME_CLIENT}
 <script>
   const REFRESH = ${refreshMs};
@@ -299,7 +200,6 @@ ${DASHBOARD_THEME_CLIENT}
   ${formatViewerTimes.toString()}
   formatViewerTimes();
   const grid = document.getElementById('dashboard-grid');
-  const wide = document.getElementById('dashboard-wide');
   let base = ${ago};
   let t0 = Date.now();
   let faviconServerRedSince = ${serverRedSince};
@@ -403,26 +303,18 @@ ${DASHBOARD_THEME_CLIENT}
     );
     paintDashboardMessage(now);
   }
-  // The markup of each of the two lists of tiles as the stream last sent it,
-  // which each update's edits apply to.
-  let markup = { grid: '', wide: '' };
-  function updateTiles(container, html) {
-    const template = document.createElement('template');
-    template.innerHTML = html;
-    formatViewerTimes(template.content.querySelectorAll('time[data-viewer-time][datetime]'));
-    reconcileTiles(container, Array.from(template.content.children));
-  }
+  // The markup of the tiles as the stream last sent it, which each update's
+  // edits apply to.
+  let markup = '';
   const updates = followUpdates(() => new EventSource('/events'), RED_AFTER, paint, {
     update: (data) => {
       const update = JSON.parse(data);
       if (update.shellVersion !== SHELL_VERSION) { location.reload(); return; }
-      // Edits that cannot be applied to either list leave both as they were.
-      markup = {
-        grid: receivedText(markup.grid, update.gridHtml),
-        wide: receivedText(markup.wide, update.wideHtml),
-      };
-      updateTiles(grid, markup.grid);
-      updateTiles(wide, markup.wide);
+      markup = receivedText(markup, update.gridHtml);
+      const template = document.createElement('template');
+      template.innerHTML = markup;
+      formatViewerTimes(template.content.querySelectorAll('time[data-viewer-time][datetime]'));
+      reconcileTiles(grid, Array.from(template.content.children));
       base = update.ageSeconds;
       t0 = Date.now();
       faviconServerRedSince = update.faviconRedSince;
@@ -439,28 +331,4 @@ ${DASHBOARD_THEME_CLIENT}
   document.addEventListener('visibilitychange', paint);
   addEventListener('online', paint);
 </script></body></html>`;
-}
-
-export function shell(
-  gridHtml: string,
-  wideHtml: string,
-  ago: number,
-  refreshMs: number,
-  shellVersion: string,
-  status: FaviconStatus,
-  serverRedSince: number | null = null,
-  serverRedAgeMs: number | null = null,
-  message: DashboardMessage = { text: "", updatedAt: null, revision: 0 },
-): string {
-  return renderShell(
-    gridHtml,
-    wideHtml,
-    ago,
-    refreshMs,
-    shellVersion,
-    status,
-    serverRedSince,
-    serverRedAgeMs,
-    message,
-  );
 }
