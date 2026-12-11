@@ -2720,7 +2720,8 @@ authority. A caller enqueues
 `{caller, profile, idempotencyKey, task,
 instructions?, context?, resultSchema?, tools?, maxModelTurns?, maxInputBytes?,
 maxOutputTokens?, imageAttachments?, depth?, tags?, domains?, reasoningEffort?,
-browserHost?, inputs?, foreignSpaces?, interactive?, hostMounts?}`
+browserHost?, inputs?, foreignSpaces?, interactive?, hostMounts?,
+conversation?}`
 with `POST /jobs`, bounded at 1 MiB of UTF-8 JSON before parsing, reads a job
 with `GET /jobs/<id>` or the newest with `GET /jobs?limit=n` (narrowed to one
 caller's or one profile's jobs with `caller=` and `profile=`), stops one with
@@ -2751,6 +2752,17 @@ null at the end of retained history; otherwise pass it as `before`, keeping the
 same filters, to read the next page. Jobs added between pages do not shift the
 continuation. An unknown cursor is refused. These are read filters on the
 private socket, not grants of authority over a job.
+
+`conversation` is the caller's own name for the conversation a job belongs to, a
+nonempty string of at most 200 UTF-16 code units. A follow-up keeps its
+predecessor's. Each caller names its own conversations, and the runner holds at
+most one queued or running job in each: a job to be added to a conversation
+whose job has not ended is refused as `409 conversation_busy`, and so is a
+message that would open a follow-up beside one. A key the runner already holds
+is answered first, with its job. A caller reads a conversation with
+`GET /jobs?caller=…&conversation=…`, which requires `caller`; with `limit=1` the
+answer is the conversation's newest job, whose state says whether it has ended.
+A job that names no conversation is in none, and starts whatever else runs.
 
 `interactive` is an optional boolean indicating that a person is waiting.
 Interactive queued jobs start ahead of every queued background job, oldest first
@@ -3021,6 +3033,7 @@ Every refusal is `{ok: false, code, error}`:
 | 403    | `not_callers`          | The body names another caller.                                                                 |
 | 409    | `not_continuable`      | The finished head, including an interrupted one, has no complete recorded checkpoint.          |
 | 409    | `follow_up_only`       | `instructions`, `imageAttachments` or `inputs` sent to a queued or running head before cancel. |
+| 409    | `conversation_busy`    | The message would open a follow-up while another job of the named conversation has not ended.  |
 | 400    | `unknown_profile`      | Opening a follow-up or admitting attachments needs a profile no longer named.                  |
 | 400    | `beyond_profile`       | The follow-up request exceeds or invalidates its profile.                                      |
 | 409    | `idempotency_conflict` | The caller's key already names another request or route.                                       |

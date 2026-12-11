@@ -1227,6 +1227,201 @@ describe("local-jobs/store", () => {
     });
   });
 
+  describe("a named conversation", () => {
+    /** A request for a job of the conversation named `conversation`. */
+    const named = (conversation: string, task?: string): LocalJobRequest => ({
+      ...request(task),
+      conversation,
+    });
+
+    /** Helper for tests, which narrows an enqueue to its refusal. */
+    const refused = (result: ReturnType<LocalJobStore["enqueue"]>) => {
+      if (!("refusal" in result)) throw new Error("The job was not refused.");
+      return result.refusal;
+    };
+
+    it("adds a job only when none of the conversation's jobs is queued or running", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+
+        expect(refused(store.enqueue("cfs:chat", "ask", "b", named("conv-1"))))
+          .toEqual({
+            code: "conversation_busy",
+            error: "Job `job-1` of conversation `conv-1` has not ended.",
+          });
+        store.claimNext();
+        expect(
+          refused(store.enqueue("cfs:chat", "ask", "b", named("conv-1"))).code,
+        ).toBe("conversation_busy");
+        expect(store.list(10).map((job) => job.id)).toEqual(["job-1"]);
+
+        store.finish("job-1", { state: "failed" });
+        const { job } = added(
+          store.enqueue("cfs:chat", "ask", "b", named("conv-1")),
+        );
+        expect(job).toMatchObject({
+          id: "job-2",
+          state: "queued",
+          request: { conversation: "conv-1" },
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("leaves another conversation, another caller and a job that names none to start beside a live job", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+
+        added(store.enqueue("cfs:chat", "ask", "b", named("conv-2")));
+        added(store.enqueue("cfs:weaver", "ask", "c", named("conv-1")));
+        added(store.enqueue("cfs:chat", "ask", "d", request()));
+        added(store.enqueue("cfs:chat", "ask", "e", request()));
+
+        expect(store.list(10).map((job) => job.state)).toEqual(
+          Array(5).fill("queued"),
+        );
+      } finally {
+        store.close();
+      }
+    });
+
+    it("returns the job a key already names, whatever runs in its conversation", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+
+        const again = added(
+          store.enqueue("cfs:chat", "ask", "a", named("conv-1")),
+        );
+
+        expect(again).toMatchObject({ created: false, job: { id: "job-1" } });
+        expect(store.enqueue("cfs:chat", "ask", "a", named("conv-2")))
+          .toHaveProperty("conflict");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("keeps a follow-up in its predecessor's conversation", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        const accepted = store.acceptMessage("job-1", {
+          caller: "cfs:chat",
+          idempotencyKey: "b",
+          message: "And another?",
+        });
+        if ("code" in accepted) throw new Error(accepted.code);
+
+        expect(accepted.job).toMatchObject({
+          id: "job-2",
+          continues: "job-1",
+          request: { conversation: "conv-1", task: "And another?" },
+        });
+        expect(
+          refused(store.enqueue("cfs:chat", "ask", "c", named("conv-1"))).error,
+        ).toBe("Job `job-2` of conversation `conv-1` has not ended.");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("refuses a message that would open a follow-up beside a live job of the conversation, and takes one the live job holds", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+        store.claimNext();
+        store.finish("job-1", { state: "completed", recordedRun: true });
+        added(store.enqueue("cfs:chat", "ask", "b", named("conv-1")));
+        const message = (key: string) => ({
+          caller: "cfs:chat",
+          idempotencyKey: key,
+          message: key,
+        });
+
+        expect(store.acceptMessage("job-1", message("c"))).toEqual({
+          code: "conversation_busy",
+          error: "Job `job-2` of conversation `conv-1` has not ended.",
+        });
+        expect(store.get("job-1")?.continuedBy).toBeUndefined();
+        expect(store.acceptMessage("job-2", message("d"))).toMatchObject({
+          created: true,
+          message: { delivery: "pending", jobId: "job-2" },
+        });
+
+        store.requestCancel("job-2");
+        expect(store.acceptMessage("job-1", message("c"))).toMatchObject({
+          created: true,
+          message: { delivery: "follow-up", jobId: "job-3" },
+        });
+      } finally {
+        store.close();
+      }
+    });
+
+    it("lists a caller's conversation alone, newest first", () => {
+      const store = openStore();
+      try {
+        added(store.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+        store.requestCancel("job-1");
+        added(store.enqueue("cfs:chat", "ask", "b", named("conv-2")));
+        added(store.enqueue("cfs:weaver", "ask", "c", named("conv-1")));
+        added(store.enqueue("cfs:chat", "ask", "d", request()));
+        added(store.enqueue("cfs:chat", "ask", "e", named("conv-1")));
+        const keys = (of: Parameters<LocalJobStore["list"]>[1]) =>
+          store.list(10, of).map((job) => job.idempotencyKey);
+
+        expect(keys({ caller: "cfs:chat", conversation: "conv-1" })).toEqual([
+          "e",
+          "a",
+        ]);
+        expect(
+          store.list(1, { caller: "cfs:chat", conversation: "conv-1" })[0],
+        ).toMatchObject({ idempotencyKey: "e", state: "queued" });
+        expect(keys({ caller: "cfs:chat", conversation: "conv-3" })).toEqual(
+          [],
+        );
+        expect(keys({ caller: "cfs:weaver", conversation: "conv-1" })).toEqual([
+          "c",
+        ]);
+        expect(keys({
+          caller: "cfs:chat",
+          conversation: "conv-1",
+          before: "job-5",
+        })).toEqual(["a"]);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("keeps a conversation's jobs across a reopen", async () => {
+      const directory = await Deno.makeTempDir();
+      const path = join(directory, "jobs.sqlite");
+      try {
+        const first = LocalJobStore.open(path);
+        added(first.enqueue("cfs:chat", "ask", "a", named("conv-1")));
+        first.close();
+
+        const store = LocalJobStore.open(path);
+        try {
+          expect(
+            refused(store.enqueue("cfs:chat", "ask", "b", named("conv-1")))
+              .code,
+          ).toBe("conversation_busy");
+        } finally {
+          store.close();
+        }
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+  });
+
   describe("claimNext()", () => {
     it("starts the oldest queued job, and returns `undefined` with none left", () => {
       const store = openStore();

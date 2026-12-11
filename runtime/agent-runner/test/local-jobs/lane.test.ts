@@ -172,7 +172,7 @@ const laneWith = (
     profile = "ask",
   ) => {
     const enqueued = store.enqueue("cfs:weaver", profile, key, request);
-    if ("conflict" in enqueued) throw new Error(enqueued.conflict);
+    if (!("job" in enqueued)) throw new Error("The job was not added.");
     lane.kick();
     return enqueued.job.id;
   };

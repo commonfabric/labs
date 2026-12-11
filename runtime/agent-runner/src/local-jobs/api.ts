@@ -10,11 +10,16 @@
  *   instructions?, context?, quotedContext?, resultSchema?, tools?, maxModelTurns?,
  *   maxInputBytes?, maxOutputTokens?, imageAttachments?, depth?, tags?,
  *   domains?, reasoningEffort?, browserHost?, inputs?, foreignSpaces?,
- *   interactive?, hostMounts?}`,
+ *   interactive?, hostMounts?, conversation?}`,
  *   where `inputs` maps a name to a piece address and `foreignSpaces` a
  *   space DID an input names to the origin serving it;
  *   answers `201` with the new job, or `200` with the one the key already
  *   names for the same request.
+ *   `conversation` is the caller's name for the conversation the job belongs
+ *   to, nonempty and at most 200 UTF-16 code units, which follow-ups keep. A
+ *   job to be added to a conversation that holds a queued or running job is
+ *   `409 conversation_busy`, and so is a message that would open a follow-up
+ *   beside one; a key the store already holds is answered first.
  *   `interactive` is a boolean: these jobs are ordered first and may use
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message
@@ -29,7 +34,9 @@
  *   participates in idempotency and is inherited by follow-ups. An ungranted
  *   name or writable access to a readonly grant is `400 beyond_profile`.
  * - `GET /jobs?limit=n` — the newest matching jobs, with optional `caller`
- *   and `profile` filters. `contextKey` and `contextValue` together match a
+ *   and `profile` filters. `conversation`, named with its `caller`, keeps
+ *   that caller's conversation, so `limit=1` answers its newest job and
+ *   whether it has ended. `contextKey` and `contextValue` together match a
  *   top-level context string or a string member of its array. Values may be
  *   empty and have at most 4,096 UTF-16 code units; names and cursor ids
  *   are nonempty and have at most 200. `nextCursor` is the id of the last
@@ -285,6 +292,7 @@ const enqueueRequestOf = (
     browserHost,
     interactive,
     hostMounts,
+    conversation,
   } = value as Record<string, unknown>;
   const name = (field: unknown) =>
     typeof field === "string" && field.length > 0 &&
@@ -293,6 +301,12 @@ const enqueueRequestOf = (
     return {
       error:
         "`caller`, `profile` and `idempotencyKey` must be nonempty strings.",
+    };
+  }
+  if (conversation !== undefined && !name(conversation)) {
+    return {
+      error:
+        `\`conversation\`, when named, must be a nonempty string of at most ${MAX_NAME_LENGTH} UTF-16 code units.`,
     };
   }
   if (typeof task !== "string" || task.length === 0) {
@@ -427,6 +441,7 @@ const enqueueRequestOf = (
     request: {
       task,
       ...(interactive !== undefined ? { interactive } : {}),
+      ...(typeof conversation === "string" ? { conversation } : {}),
       ...(mounts !== undefined ? { hostMounts: mounts } : {}),
       ...attachments,
       ...(instructions !== undefined ? { instructions } : {}),
@@ -819,6 +834,7 @@ async (request: Request): Promise<Response> => {
       const of: {
         caller?: string;
         profile?: string;
+        conversation?: string;
         contextKey?: string;
         contextValue?: string;
         before?: string;
@@ -827,6 +843,7 @@ async (request: Request): Promise<Response> => {
         const field of [
           "caller",
           "profile",
+          "conversation",
           "contextKey",
           "contextValue",
           "before",
@@ -859,6 +876,13 @@ async (request: Request): Promise<Response> => {
           400,
           "invalid_request",
           "`contextKey` and `contextValue` must be supplied together; the key must be a simple identifier.",
+        );
+      }
+      if (of.conversation !== undefined && of.caller === undefined) {
+        return refuse(
+          400,
+          "invalid_request",
+          "`conversation` must be named with the `caller` whose conversation it is.",
         );
       }
       if (of.before !== undefined && store.get(of.before) === undefined) {
@@ -916,7 +940,11 @@ async (request: Request): Promise<Response> => {
         return refuse(409, "idempotency_conflict", enqueued.conflict);
       }
       if ("refusal" in enqueued) {
-        return refuse(400, enqueued.refusal.code, enqueued.refusal.error);
+        return refuse(
+          enqueued.refusal.code === "conversation_busy" ? 409 : 400,
+          enqueued.refusal.code,
+          enqueued.refusal.error,
+        );
       }
       if (enqueued.created) options.kick();
       return json(enqueued.created ? 201 : 200, { job: enqueued.job });
