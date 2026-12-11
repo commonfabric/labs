@@ -1,0 +1,12 @@
+[package]
+name = "commonfabric-core-workloads"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-ir = { path = "../ir" }
+
+[dev-dependencies]
+serde_json = "=1.0.157"

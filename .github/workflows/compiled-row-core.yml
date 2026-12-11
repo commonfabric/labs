@@ -53,3 +53,11 @@ jobs:
         run: |
           cargo build --locked --package commonfabric-core-floors --target wasm32-unknown-unknown --profile wasm-release --lib
           ./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm
+
+      - name: Build the WebAssembly ABI and report its gzipped size
+        run: |
+          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
+          ./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+
+      - name: Compare both ABI builds and reject the UTF-16 mutant
+        run: bash tests/two_builds/run.sh
