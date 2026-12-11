@@ -478,6 +478,50 @@ A _space parked on disk_ holds no view at all.
   first read after a wake is a seek in a stored index or a derived
   relation, and it reads pages in proportion to the rows returned.
 
+### Values that are not available
+
+A derived value is a value, or it is _unavailable_ with a reason. A
+computation never receives an unavailable value as if it were data.
+
+| Reason | Meaning | Ends |
+| --- | --- | --- |
+| Pending | A request it depends on is waiting for its response (EFFECT-8) | When the response settles |
+| Syncing | A source it reads is not loaded or cannot be reached (XSPACE-1) | When the source answers |
+| Refused | The kernel refused a read it depends on: for confidentiality, or because a value does not carry an integrity the reader requires (LABEL-92) | When the state it was decided on changes |
+| Error | A computation it depends on failed. It carries a kind, such as a type that did not match, a failed assertion, or a failed effect, and a message that holds no value, schema, or stack | When its inputs change |
+| Obsolete | Its source was retired. It may carry guidance on what replaces it | Never, for that source |
+
+- **VIEW-79.** Each expression of a view and each input of a computation
+  holds a value or one of these reasons. A reason is not a value of the
+  expression's type: it is not stored in a field, compared, or passed to a
+  function. A source's refusal and its being unavailable stay distinct
+  from zero rows through every operator (LABEL-43, XSPACE-1).
+- **VIEW-80.** A computation one of whose inputs is unavailable does not
+  run, and its result is unavailable. With several such inputs the result
+  takes the reason that ranks first: error, obsolete, and refused before
+  pending, and pending before syncing, and among equals the first in the
+  order the inputs are written. A message and a kind travel with the
+  reason.
+- **VIEW-81.** A _guard_ is the one way an expression reads a reason
+  (LANG-92). A guarded computation runs with the input unavailable and
+  sees which reason it has. The compiler records, per input path, which
+  computations guard it, and all others propagate.
+- **VIEW-82.** In a row-set read, a row one of whose required fields is
+  refused is a withheld row, and the read's row mode decides: strict
+  refuses the read, and `skip` drops the row where the owning schema
+  permits (LABEL-40). A row whose required field is pending or syncing
+  makes the read pending or syncing, since a row that may yet appear is
+  not dropped.
+- **VIEW-83.** A reason carries the label of what decided it: the label of
+  the request for pending, of the source for syncing, and of the refused
+  value for refused. A reason a viewer may not learn is delivered to that
+  viewer as refused, with no kind and no message.
+- **VIEW-84.** A handler whose event or state input is unavailable is not
+  run. Its event is refused, with the reason and the input named as
+  LABEL-50 allows. A derived relation stores no row for an unavailable
+  result and keeps the reason beside the view, so a transient reason
+  writes nothing durable.
+
 ### Queries that take parameters
 
 - **VIEW-61.** A query that takes parameters is evaluated where its rows
@@ -723,6 +767,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-22. Audit of a one-shot skip.** A one-shot `skip` read that drops
   a contributor is followed at once by a kill and a restart. Its audit
   record is present. A one-shot read that drops nothing wrote nothing.
+- **T-VIEW-24. Unavailable values.** For each of the five reasons, a
+  computation that reads the value does not run and its consumers three
+  levels down are unavailable with the same reason, in the engine and in
+  plain evaluation. A guard on the first level runs and sees the reason.
+  With two unavailable inputs the result has the reason VIEW-80 ranks
+  first. A handler with an unavailable input is not run and writes
+  nothing. A row-set read over a refused field is refused when strict and
+  drops the row under `skip`, and over a pending field is pending. A
+  pending result writes nothing to the store. A reason whose label the
+  viewer may not read arrives as refused with no message.
 - **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000
   groups whose contributors are of two classes reads a number of derived
   rows proportional to 50 for a count, on a first read and for a new viewer

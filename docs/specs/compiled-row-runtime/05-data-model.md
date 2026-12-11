@@ -349,15 +349,19 @@ pieces.
 A pattern reference lets a host make instances of a pattern it does not
 name.
 
-- **DATA-72.** A pattern reference is a row of a relation the system keeps
-  in each space. It holds the pattern it names, the hash of the plan it
-  was made from, a map from each bound input to its value or reference,
-  and, for each bound reference, who bound it. The row is interned by its
-  content, so two references that name one pattern with equal bindings are
-  one row and are equal (DATA-14). A field holds the row's identifier. The
-  space holds the plan of every pattern reference stored in it: storing
-  one installs its verified plan if the space lacks it, in the same
-  transaction, and a plan stays while a row names it.
+- **DATA-72.** A pattern reference holds the pattern it names, the hash of
+  the plan it was made from, the space that holds that plan, which is the
+  reference's _home_, a map from each bound input to its value or
+  reference, and, for each bound reference, who bound it. Two references
+  with the same content are equal (DATA-14), and a space interns the ones
+  it stores as rows of a relation the system keeps, so a field holds a
+  row's identifier. Storing a pattern reference in another space, or
+  passing it there, copies no plan: the value says where the plan is. A
+  space that makes an instance from the reference, or applies it per row,
+  reads the plan from the home by its hash, checks it against the hash,
+  verifies it, and installs it then (PLAN-19). While the home cannot be
+  reached and the space lacks the plan, the instance cannot be made and a
+  per-row application is unavailable (XSPACE-1, VIEW-79).
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference
@@ -381,7 +385,10 @@ name.
 - **DATA-76.** A pattern reference carries the label of where it was
   obtained (DATA-12), joined with the labels of what is bound in it. Which
   plan an instance runs was chosen by that value, so the instance's
-  existence carries the reference's label.
+  existence carries the reference's label. The part of that label that
+  comes from where the reference was found is released when a person's
+  gesture installs the reference somewhere (LABEL-94). The labels of what
+  is bound in it are not.
 - **DATA-77.** A sub-pattern applied per row from a pattern reference
   (LANG-89) is DATA-36 with the plan taken from the row. Its state rows
   name the owning row, the site, and the pattern, so a row whose reference
@@ -389,10 +396,14 @@ name.
   and finds its earlier state again if the reference changes back. The
   rows are evaluated grouped by plan, each plan once (DATA-44).
 - **DATA-78.** All instances of a pattern in a space run one version of its
-  plan (D20), and a pattern reference names the pattern, so after an
-  upgrade it makes instances of the new version. An upgrade that removes or
-  changes the type of an input some stored pattern reference binds is
-  refused, as LIFE-12 refuses any upgrade that would break stored state.
+  plan (D20), the version that space holds. A pattern reference whose hash
+  names a later version than the space holds makes no instance there until
+  the space is upgraded
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)), and one that
+  names an earlier version makes an instance of the version the space
+  holds. An upgrade that removes or changes the type of an input some
+  stored pattern reference binds is refused, as LIFE-12 refuses any
+  upgrade that would break stored state.
 
 - **DATA-79.** A verb reference names a verb of an instance, or a handler
   with its state bound. It can be bound as an input of an instance and of
@@ -578,8 +589,10 @@ pattern that owns it, or kept somewhere else and referred to.
   pattern is given a reference with one input bound. It stores it, a
   second instance reads it and stores it again, and each makes an instance
   from it: the two references are equal, the two instances are not, and
-  each instance has its own state. Storing the reference in a space that
-  lacks the plan installs it. Binding a bound input, an input the plan
+  each instance has its own state. Storing the reference in a second space
+  copies no plan there, making an instance in that space installs the plan
+  from the reference's home, and with the home unreachable the instance is
+  not made. Binding a bound input, an input the plan
   lacks, and a value of the wrong shape are each refused, and so is making
   an instance with a required input missing. A principal who may read the
   reference and may not write the host's collection cannot make an
@@ -612,10 +625,11 @@ pattern that owns it, or kept somewhere else and referred to.
 
 ## Open questions
 
-- **A pattern reference in another space.** Passing one to another space
-  installs its plan there, after the receiving space verifies it. What
-  that costs for a large plan, and whether the receiver may refuse a
-  pattern it has not approved, is for
+- **A home that goes away.** A pattern reference names one home. A space
+  that has made an instance holds the plan itself, and a space that only
+  stores the reference depends on the home. Whether a reference should
+  name more than one space that holds the plan, and whether a receiving
+  space may refuse to install a pattern it has not approved, is for
   [Across spaces and servers](12-across-spaces-and-servers.md).
 - **Bound references that go stale.** A pattern reference can hold a
   reference to a row that is later removed. Making an instance from it

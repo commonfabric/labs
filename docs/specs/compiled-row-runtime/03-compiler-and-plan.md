@@ -268,7 +268,8 @@ an `Apply`.
 | A call of an input typed as a function from parameters to rows | `Input`, with the arguments as its parameters |
 | A read of a collection whose type is an interface (LANG-62) | `Members`, with the interface |
 | `rows.map((row) => <row.kind ... />)`, where `row.kind` is a pattern reference | `PerRowRef`, with the site's interface (LANG-89) |
-| `rows.filter((r) => hasIntegrity<R>(r.field))` | `Filter` whose predicate is `label.meets` (LANG-91) |
+| A read of rows typed `RequiresIntegrity<T, R>` | The read's row mode, with `label.meets` deciding which rows are withheld (LANG-91, LABEL-92) |
+| A guard such as `isPending(x)` or `hasIntegrity<R>(x)` | A guarded input of the computation (VIEW-81) |
 | `rows.flatMap(f)`, where `f` reads only its row | `Map` that gives one row per element of `f`'s result, each with a sub-key (DATA-41) |
 | `const name: Kept<T> = expression` | The expression's query, with a kept derived relation that holds its result (VIEW-19, LANG-83) |
 | `searchText(rows, query, options)`, and a `slice` of it | `TextSearch` over the call site's text index, then a `Window`. Over a map or a filter of a collection, the index is the collection's, with the map composed into the fields and the filter's comparisons as parts ([Search](15-search.md#computed-collections)) |
@@ -377,7 +378,7 @@ The instructions, by group:
 | References | `ref.eq`. `row.get(row, field)` and `row.exists(row)` read through a row reference. `field.get(ref)` reads through a field reference. |
 | Queries | `query(id, args)`: runs a query of the plan with arguments and gives its rows as an array, or one row that may be absent |
 | Writes | `row.create(relation, record)`, `row.set(row, field, value)`, `row.remove(row)`, `field.set(ref, value)`, `coll.append`, `coll.insert`, `coll.move`, `coll.remove`, `instance.create(use, bindings)` |
-| Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). |
+| Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
 | Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79) |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
 | Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |

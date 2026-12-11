@@ -44,13 +44,40 @@ across viewers is in
   join of the labels of the fields it returns. An array of values has one
   label, the join of its elements'. Elements that need separate labels are
   rows of a collection (LANG-11).
-- **LABEL-92.** A test of the integrity a value carries (LANG-91) is the
-  kernel's comparison of the value's integrity with a requirement, the
-  same function that decides a write (LABEL-47), over the label the value
-  has at the read. Its result carries the confidentiality of the value it
-  tested, and where it decides which rows appear it goes to their
-  existence (LABEL-36). It adds no integrity to anything. This requirement
-  is proposed, and is a row of [Rulings needed](#rulings-needed).
+- **LABEL-92.** A reader can require integrity of what it reads, with
+  `RequiresIntegrity` on an input, on a field of a query's row type, or on
+  an event's argument. The kernel decides whether a value meets the
+  requirement with the comparison that decides a write (LABEL-47), over
+  the label the value has at the read. A value that does not meet it is
+  withheld from that reader, as a value above the reader's clearance is.
+  Everything that holds for a withheld value holds here: a single value is
+  unavailable and refused (VIEW-79), a row in a row-set read falls under
+  the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
+  is typed as LABEL-91 says. The outcome carries the confidentiality of
+  the value tested, and where it decides which rows appear it goes to
+  their existence (LABEL-36). Nothing gains integrity by being read. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
+- **LABEL-93.** A handler that requires integrity of an input is not run
+  when the input does not carry it, and its event is refused as an event
+  of the wrong type is (VIEW-84). A derived computation that requires it
+  is not run either, and its result is unavailable and refused, which its
+  consumers propagate (VIEW-80). Where declared labels already show that
+  the requirement holds, the static check accepts the site and nothing is
+  tested at run time (LABEL-89).
+- **LABEL-94.** A person's gesture on a reviewed surface that names a
+  pattern reference and the place to install it, such as adding a kind of
+  reaction to a chat, is evidence (LABEL-25) that the person intends that
+  place to hold the reference. Given that evidence, the write of the
+  reference there is checked without the confidentiality the reference
+  carries from where it was found, so the stored reference and the
+  instances made from it carry the destination's label and not the label
+  of the conversation the kind was suggested in. The release covers that
+  reference and that destination only (LABEL-76), changes no stored label
+  at the source, and does not cover the labels of values bound into the
+  reference. Without the evidence, DATA-76 applies in full. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-4.** An expiry time is kept beside the label and not inside it, so
   a sliding expiry creates no new identifier.
 - **LABEL-5.** Joins and checks are memoized by identifier. A memo entry is
@@ -649,13 +676,23 @@ requirements are changed to say so when this engine implements D13.
   gesture evidence built by the client is refused, or the field is ignored
   and the decision is the session's. Evidence under a keyed hash that the
   verifier itself could have produced is not accepted as a signature.
-- **T-LABEL-29. A test of integrity.** Over rows whose field carries the
-  integrity a requirement names and rows whose field does not, a filter by
-  `hasIntegrity` returns the first set, in the engine and in plain
-  evaluation. A write that requires the integrity is admitted for a row
-  the filter kept and is refused for one it did not, with no test before
-  it. The filter's result carries the tested field's confidentiality in
-  each row's existence, and the paired-worlds test holds over it.
+- **T-LABEL-29. An integrity a reader requires.** Over rows whose field
+  carries the integrity a reader requires and rows whose field does not, a
+  strict read is refused and a `skip` read returns the first set where the
+  schema permits `skip`, in the engine and in plain evaluation. A handler
+  that requires the integrity runs for an input that carries it and is not
+  run for one that does not, with the event refused and nothing written. A
+  derived value over an input that lacks it is unavailable and refused,
+  and so are its consumers. The outcome carries the tested field's
+  confidentiality in each row's existence, and the paired-worlds test
+  holds over it.
+- **T-LABEL-30. Release by a gesture.** A pattern reference found in a
+  confidential conversation is installed in a chat by a person's gesture:
+  the stored reference and an instance made from it carry the chat's
+  label. The same write with no gesture evidence, with evidence that names
+  another reference, and with evidence that names another chat each leave
+  the conversation's label on the reference. A value bound into the
+  reference keeps its label in every case.
 - **T-LABEL-28. The site of a refusal.** In two states that differ only in
   a confidential row, a handler's write is refused in one and not reached
   in the other. A viewer who may not read the row receives the same uniform
@@ -744,8 +781,8 @@ None of these is assumed by any milestone before its ruling.
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
-| A predicate over the integrity a value carries | LANG-91 and LABEL-92 let a query keep the rows whose value meets an integrity requirement. Today integrity only admits or refuses a write. The specification has to say whether integrity may be read as a condition, and what the result's label is. |
-| A pattern chosen by a labeled value | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. Whether that is the whole of the flow has to be confirmed. |
+| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. |
+| A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 
 ## Open questions

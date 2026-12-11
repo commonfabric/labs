@@ -42,6 +42,7 @@ answers differently.
 5. M4.9 and M4.10 start when M4.2 to M4.5 are merged, run at the same
    time, and report the search targets with M4.8's figures.
 6. M4.11 starts when M4.9 and M4.10 are merged.
+7. M4.12 starts when M4.1 is merged and runs beside the others.
 
 ## Work packages
 
@@ -247,6 +248,20 @@ answers differently.
   indexes, T-SEARCH-7, T-SEARCH-10 for vectors, and T-SEARCH-15 for
   nearest. M4.1's harness runs for every nearest view of the search plan,
   with its parks and wakes (T-VIEW-1).
+
+### M4.12 Values that are not available
+
+- [ ] **Goal.** Every expression and input holds a value or a reason:
+      pending, syncing, refused, error, or obsolete. A computation with an
+      unavailable input does not run, a guard is the one way to read a
+      reason, and a handler with an unavailable input is not run.
+- **Read first.** Queries, views, and rules: "Values that are not
+  available".
+- **Files owned.** `runtime/core/exec/src/availability/`.
+- **Rules.** A reason is never stored in a field, and a transient reason
+  writes nothing durable. The recomputing evaluator carries reasons too,
+  so M4.1's harness compares them.
+- **Tests.** T-VIEW-24.
 
 ### M4.11 Kept collections
 

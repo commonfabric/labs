@@ -502,16 +502,23 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   [the language survey](#the-language-survey) settles. A handler applied
   to its state, as `rate({ ratings })`, stays the form for a handler, and
   a pattern needs another, because calling a pattern makes an instance.
-- **LANG-91.** `hasIntegrity<R>(value)` is true when the value carries the
-  integrity that the requirement `R` names, by the comparison that decides
-  a write (LABEL-47). It is a type guard: where it is true the value's
-  type is `Integrity<T, R>`, so a write that requires `R` is accepted by
-  the static check. It reads what the value carries and endorses nothing.
-  In a `filter` it keeps the rows whose value meets the requirement and
-  passes over the others, as `kinds.filter((k) =>
-  hasIntegrity<Reviewed>(k.summary))` does. Its result is labeled as
-  LABEL-92 says. This requirement is proposed, and is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LANG-91.** A reader requires integrity by type: `RequiresIntegrity<T,
+  R>` on an input, on a field of a row type a query reads, or on an event
+  argument. A value that does not carry `R` is withheld from that reader
+  (LABEL-92): a handler is not run, a derived value is unavailable, and a
+  row falls under the read's row mode, so a list typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
+  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
+  wants both cases: it is true when the value carries `R`, and where it is
+  true the value's type is `Integrity<T, R>`. Its spelling is a
+  placeholder. This requirement is proposed with LABEL-92.
+- **LANG-92.** A value that is not available (VIEW-79) is read only through
+  a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
+  `isObsolete`, each a type guard over a value of any type, with `message`
+  readable where `hasError` or `isObsolete` holds. An expression that uses
+  no guard needs none: it waits or propagates, and the view shows nothing
+  at that position. A guard is how a view shows "Loading" or an error. The
+  spellings are placeholders.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,

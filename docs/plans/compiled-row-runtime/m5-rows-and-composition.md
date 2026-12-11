@@ -231,15 +231,21 @@ the same number of rows to open as a room with 120.
 - **Tests.** T-DATA-22. M4.1's harness runs for every view that applies a
   row's reference (T-VIEW-1).
 
-### M5.12 A test of integrity
+### M5.12 An integrity a reader requires, and release by a gesture
 
-- [ ] **Goal.** `label.meets` in the function instruction set, by the
-      kernel's own comparison, usable as a filter's predicate.
-- **Needs.** M5.6, and the ruling on a predicate over integrity. Without
-  the ruling this package stays open and no later milestone assumes it.
-- **Read first.** Labels and policy: LABEL-92. Pattern language: LANG-91.
+- [ ] **Goal.** A value that lacks an integrity its reader requires is
+      withheld from that reader, by the kernel's own comparison: row modes
+      apply, a handler is not run, and a derived value is unavailable. A
+      gesture that installs a pattern reference releases the label of
+      where it was found.
+- **Needs.** M5.6, [M4.12](m4-views-and-demand.md), M5.11, and the two
+  rulings: an integrity a reader requires, and a pattern chosen by a
+  labeled value. Without them this package stays open and no later
+  milestone assumes it.
+- **Read first.** Labels and policy: LABEL-92 to LABEL-94. Pattern
+  language: LANG-91.
 - **Files owned.** `runtime/core/exec/src/label_test/`.
-- **Tests.** T-LABEL-29.
+- **Tests.** T-LABEL-29 and T-LABEL-30.
 
 ### M5.7 The room's plan and figures
 

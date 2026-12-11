@@ -151,6 +151,10 @@ defined once, here or in the module that owns it, and the module is named.
 - **Pattern reference.** A value that names a pattern, with some of its
   inputs bound. A host that does not name the pattern can store it, pass
   it on, and make instances from it ([05](05-data-model.md)).
+- **Unavailable.** What a derived value is when it has no value: pending,
+  syncing, refused, error, or obsolete. A computation that reads it does
+  not run, and a guard is the one way to read the reason
+  ([07](07-queries-views-and-rules.md)).
 - **Interface relation.** One row per member of a collection of instances,
   holding the interface fields its reader lists, orders, filters, or
   searches by, so that a listing reads no member's plan
