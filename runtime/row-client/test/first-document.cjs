@@ -51,7 +51,7 @@ async function check(browser) {
           .waitFor();
         break;
       case "fabrichat":
-        await content.locator('textarea[name="text"]:enabled').waitFor();
+        await content.locator(".chat-composer textarea:enabled").waitFor();
         break;
       case "topics":
         await content.getByText("First document topic", { exact: true })
@@ -75,7 +75,7 @@ async function check(browser) {
   await observer.page.getByText(markup, { exact: true }).waitFor();
   assert.equal(await observer.page.locator("#untrusted-document").count(), 0);
   assert.equal(
-    await observer.page.locator('textarea[name="text"]:enabled:visible')
+    await observer.page.locator(".chat-composer textarea:enabled:visible")
       .count(),
     0,
   );

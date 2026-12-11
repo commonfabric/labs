@@ -29,7 +29,7 @@ async function measure(browser) {
       globalThis.roomInput = new Promise((resolve) => {
         document.addEventListener("input", (event) => {
           if (
-            event.isTrusted && event.target.matches('textarea[name="text"]')
+            event.isTrusted && event.target.matches(".chat-composer textarea")
           ) {
             resolve(performance.now());
           }
@@ -38,7 +38,7 @@ async function measure(browser) {
       globalThis.roomReady = new Promise((resolve) => {
         const observer = new MutationObserver(() => {
           const field = document.querySelector(
-            '#content[data-view-source="authoritative"] textarea[name="text"]:enabled',
+            '#content[data-view-source="authoritative"] .chat-composer textarea:enabled',
           );
           if (!field) return;
           observer.disconnect();
@@ -72,7 +72,7 @@ async function measure(browser) {
       ).frame
       : await (await firstResponse).json();
     assert.equal(frame.actor.id, actor);
-    const composer = page.locator('textarea[name="text"]');
+    const composer = page.locator(".chat-composer textarea");
     assert.equal(await composer.inputValue(), "Test draft");
     await page.getByText("Message " + messages, { exact: true }).waitFor();
     const requests = await page.evaluate(

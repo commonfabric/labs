@@ -66,7 +66,7 @@ async function scopedBootstrap(browser, scenario) {
       });
       assert.equal(status, 403);
     } else {
-      await page.locator('textarea[name="text"]:enabled').waitFor();
+      await page.locator(".chat-composer textarea:enabled").waitFor();
     }
   } finally {
     await context.close();
