@@ -682,9 +682,11 @@ feeds go dormant before the assertion sees it.
 
 The second is whether anything must drain the scheduler between that wait and
 the read. `Runtime.settled()` in `runtime/runner/src/runtime.ts` loops
-`scheduler.idleWithPendingCommits()`, `storageManager.synced()`, and a wait on
-every in-flight async built-in, returning from the round in which nothing is
-left to track — so the last thing it awaits is the storage sync. Applying what
+`scheduler.idleWithPendingCommits()`, `storageManager.synced()`, and then a
+wait on every in-flight async built-in or, with none, on the throttle and
+debounce windows holding back an observed re-run, returning from the round in
+which nothing is left to track or held — so the last thing it awaits is the
+storage sync. Applying what
 a sync delivered schedules reactive work, so the graph looks as though it could
 be dirty when `settled()` returns.
 
