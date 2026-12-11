@@ -24,6 +24,11 @@ const view = (page) => page.getByRole("region", { name: "Pattern view" });
 const action = (page, name) => page.getByRole("form", { name, exact: true });
 
 async function checkAuthored(writer, reader) {
+  const evaluations = async () =>
+    Number(
+      await writer.locator("#content").getAttribute("data-wasm-evaluations"),
+    );
+  const before = await evaluations();
   const title = "Check the compiled template";
   const component = writer.locator("cf-input[name=title]");
   await writer.waitForFunction(() =>
@@ -124,10 +129,7 @@ async function checkAuthored(writer, reader) {
   );
   assert.deepEqual(submissions, ["add"]);
   assert.equal(await row(reader).getByRole("button").count(), 0);
-  assert.equal(
-    await writer.locator("#content").getAttribute("data-wasm-evaluations"),
-    null,
-  );
+  assert.equal(await evaluations(), before);
   let release;
   const held = new Promise((resolve) => release = resolve);
   const check = (request) =>
@@ -154,10 +156,7 @@ async function checkAuthored(writer, reader) {
   }
   await row(reader).getByText("Completed", { exact: true }).waitFor();
   await source(writer);
-  assert.equal(
-    await writer.locator("#content").getAttribute("data-wasm-evaluations"),
-    "1",
-  );
+  assert.equal(await evaluations(), before + 1);
   await reader.reload();
   await row(reader).getByText("Completed", { exact: true }).waitFor();
   console.log(
@@ -346,6 +345,17 @@ async function run() {
         .getByRole("link", { name, exact: true }).click();
       await writer.getByRole("heading", { level: 1, name }).waitFor();
       await source(writer);
+      if (name === "Lunch Poll") {
+        const join = writer.getByRole("button", { name: "Join", exact: true });
+        await join.waitFor();
+        assert.deepEqual(componentRequests, []);
+        await writer.getByLabel("Your name").fill("Component test");
+        await join.click();
+        await writer.locator("cf-button.vote").first().waitFor();
+        await writer.evaluate(() =>
+          customElements.whenDefined("cf-button").then(() => true)
+        );
+      }
     }
 
     assert.deepEqual(componentRequests, ["/src/bindings/cf-button.js"]);

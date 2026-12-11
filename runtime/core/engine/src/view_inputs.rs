@@ -94,7 +94,7 @@ impl ViewInputs {
                 self.visit(tables, yes);
                 self.visit(tables, no);
             }
-            Expr::Eq(left, right) | Expr::Add(left, right) => {
+            Expr::Eq(left, right) | Expr::Less(left, right) | Expr::Add(left, right) => {
                 self.visit(tables, left);
                 self.visit(tables, right);
             }

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/lunch_poll",
-  "revision": 13,
+  "revision": 14,
   "relations": [
     {
       "id": "bb9bf98c41e77dc1002efc2a23fe19f9ec4e1eb4cb915a289384c317ba20d5c0",
@@ -378,6 +378,28 @@
       "path": [
         "write",
         "logVisit",
+        "visits"
+      ]
+    },
+    {
+      "id": "2a7fc5c2e81d478fdf182c31e1f3ad809e8ca60b880e0af4746903fd807976c8",
+      "path": [
+        "output",
+        "placeStats"
+      ]
+    },
+    {
+      "id": "fff6731377fb911f7c44fb420000e48af3f918090e8a9fdae807d61a02572916",
+      "path": [
+        "verb",
+        "logVisitOn"
+      ]
+    },
+    {
+      "id": "621529e5d9c9e7ab541a385959635bb829a95096f37c6c85dca8cb3b89a3d6e5",
+      "path": [
+        "write",
+        "logVisitOn",
         "visits"
       ]
     }

@@ -35,6 +35,73 @@ async function click(page, button, action, args, keyboard = false) {
   assert.deepEqual(saved.request().postDataJSON().args, args);
 }
 
+async function recastWhilePending(page, card) {
+  const target = card.getByRole("button", { name: "Rule out Noodles" });
+  await target.focus();
+  await page.evaluate(() => globalThis.scrollTo(0, 160));
+  const button = await target.elementHandle();
+  const at = () =>
+    button.evaluate((element) => {
+      const ballot = document.querySelector(".poll-ballot");
+      return {
+        disabled:
+          Array.from(ballot.querySelectorAll("cf-button.vote")).filter((b) =>
+            b.disabled
+          ).length,
+        focused: element.matches(":focus-within"),
+        connected: element.isConnected,
+        y: element.getBoundingClientRect().top,
+        scroll: globalThis.scrollY,
+        top: document.querySelector("#content").getBoundingClientRect().top +
+          globalThis.scrollY,
+        count: ballot.querySelectorAll("[data-option]").length,
+      };
+    });
+  let release;
+  const hold = new Promise((resolve) => release = resolve);
+  let posts = 0;
+  const handler = async (route) => {
+    posts++;
+    await hold;
+    await route.continue();
+  };
+  await page.route("**/api/event", handler);
+  const before = await at();
+  const submitted = page.waitForRequest((req) =>
+    new URL(req.url()).pathname === "/api/event" &&
+    req.postDataJSON().action === "cast"
+  );
+  const saved = intent(page, "cast");
+  let pending, busy;
+  try {
+    await target.press("Enter");
+    await submitted;
+    await page.locator('#content[data-view-source="prediction"]').waitFor();
+    pending = await at();
+    busy = await page.locator("#content").getAttribute("aria-busy");
+    await page.keyboard.press("Enter");
+  } finally {
+    release();
+  }
+  const response = await saved;
+  assert.equal(response.status(), 200);
+  assert.deepEqual(response.request().postDataJSON().args, {
+    color: "red",
+    optionId: "noodles",
+  });
+  await page.locator('#content[data-view-source="authoritative"]').waitFor();
+  await page.getByText("Saved", { exact: true }).waitFor();
+  await page.unroute("**/api/event", handler);
+  const confirmed = await at();
+  assert.ok(before.focused && before.connected && before.scroll > 0);
+  assert.equal(before.disabled, 0);
+  assert.deepEqual(pending, before);
+  assert.deepEqual(confirmed, before);
+  assert.equal(busy, "true");
+  assert.equal(await page.locator("#content").getAttribute("aria-busy"), null);
+  assert.equal(posts, 1);
+}
+
 async function denied(page, origin, action, args) {
   const response = await page.request.post(new URL("/api/event", origin).href, {
     data: {
@@ -134,13 +201,7 @@ async function check(origin, cookies) {
     );
     const retained = await guestNoodles.elementHandle();
 
-    await click(
-      guest,
-      guestNoodles.getByRole("button", { name: "Rule out Noodles" }),
-      "cast",
-      { color: "red", optionId: "noodles" },
-      true,
-    );
+    await recastWhilePending(guest, guestNoodles);
     await guestNoodles.getByLabel("Rank 10", { exact: true }).waitFor();
     assert.ok(
       await retained.evaluate((element) =>

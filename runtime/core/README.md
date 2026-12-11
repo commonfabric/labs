@@ -232,9 +232,9 @@ ordinary store still constructs the query image and orders matching rows. The
 installed row-local flatMap subset is described below. General loops over
 detached arrays run through the structured kernel.
 
-The packaged local build measures 234,990 gzip bytes for the default module,
+The packaged local build measures 239,214 gzip bytes for the default module,
 105,848 for search and 175,183 for text with callbacks and structured kernels,
-totaling 516,021 bytes. The default module has a 250,000-byte provisional guard.
+totaling 520,245 bytes. The default module has a 250,000-byte provisional guard.
 These measurements exclude JavaScript and headers.
 
 ## Kept row-local flatMap

@@ -87,20 +87,9 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let sink = held_sink(&tx, id, fixture)?;
-        let active_embedding = sink.name != crate::effects::embedding::SINK
-            || embedding::dispatchable(&tx, id, fixture.embedding.as_ref())?;
-        let authorized = writer
-            && scheduled_authorized(&tx, id, fixture, &self.programs)?
-            && (sink.name != TOOL_SINK || bound_tool(&tx, id, fixture, &self.programs)?);
-        let outcome = db_effects::reserve(
-            &tx,
-            id,
-            &session.id,
-            now,
-            &sink,
-            authorized && active_embedding,
-        )
-        .map_err(failure)?;
+        let authorized = writer && dispatch_authorized(&tx, id, fixture, &self.programs, &sink)?;
+        let outcome =
+            db_effects::reserve(&tx, id, &session.id, now, &sink, authorized).map_err(failure)?;
         tx.commit()?;
         self.writer.sync_effects(&self.db, Some(id))?;
         Ok((session.id, outcome))
@@ -360,9 +349,7 @@ impl Store {
             return Ok(None);
         };
         let sink = held_sink(&tx, &id, fixture)?;
-        let authorized = writer
-            && scheduled_authorized(&tx, &id, fixture, &self.programs)?
-            && (sink.name != TOOL_SINK || bound_tool(&tx, &id, fixture, &self.programs)?);
+        let authorized = writer && dispatch_authorized(&tx, &id, fixture, &self.programs, &sink)?;
         let outcome =
             db_effects::reserve(&tx, &id, &actor, now, &sink, authorized).map_err(failure)?;
         if matches!(outcome, db_effects::Dispatch::Refused) {
@@ -422,6 +409,19 @@ fn bound_tool(
         .as_ref()
         .and_then(|binding| programs.get(&binding.workload));
     crate::effects::tools::bound(tx, id, fixture.tool.as_ref(), program)
+}
+
+fn dispatch_authorized(
+    tx: &Transaction<'_>,
+    id: &str,
+    fixture: &Fixture,
+    programs: &std::collections::BTreeMap<String, super::Program>,
+    sink: &db_effects::Sink<'_>,
+) -> Result<bool> {
+    Ok(scheduled_authorized(tx, id, fixture, programs)?
+        && (sink.name != TOOL_SINK || bound_tool(tx, id, fixture, programs)?)
+        && (sink.name != crate::effects::embedding::SINK
+            || embedding::dispatchable(tx, id, fixture.embedding.as_ref())?))
 }
 
 fn scheduled_authorized(

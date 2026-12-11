@@ -412,7 +412,7 @@
           <a href="/default/topics">Open snapshot board</a></li>
           <li><strong>FabriChat.</strong> A local room owner can add or remove a member by address. Members can send and reply. The sender can also show a thread reply in the main conversation. Removing a member closes the live feed. Members can send attachment-only messages and react to roots or replies. The new Files disclosure lists attachments from roots and replies, including closed threads. The server checks room and author permissions. Sends and replies lack the original reviewed-composer requirement, and message bylines lack verified CFC authorship. The original standalone file store, profile invitations and external file references remain open.</li>
           <li><strong>Lunch Poll.</strong> Voting, recasting and clearing a mark work for independent voters.
-          A host can add, rename and remove options or reset the vote. A new day in the poll’s timezone starts a fresh round. The host can record the chosen restaurant with “We went here.” Everyone can see the visit date and its green, yellow and red totals after the next vote or reset. Backdated visits, cumulative rankings and profile badges remain open. The ballot now keeps cards in their original order as votes change. “All options · ranked” opens a separate summary. On the same 390 × 844 joined-voter fixture, the first vote moved from 982 px to 524 px. All three choices fit at 320 px. Profile-linked names, named voter swatches and saved cuisine art remain open.</li>
+          A host can add, rename and remove options or reset the vote. A new day in the poll’s timezone starts a fresh round. The host can record the chosen restaurant with “We went here.” Everyone can see the visit date and its green, yellow and red totals after the next vote or reset. A host can backdate a visit to a listed restaurant, using today’s vote totals. “Lunch stats” ranks the five most visited places across retained history. These operations are in the pattern source. The ballot keeps cards in their original order as votes change. Save feedback stays in the header, and a pending vote keeps the other cards in place. “All options · ranked” opens a separate summary. On the same 390 × 844 joined-voter fixture, the first vote moved from 982 px to 524 px. All three choices fit at 320 px. Profile-linked names, named voter swatches and saved cuisine art remain open.</li>
           <li><strong>Home.</strong> Create and select separate local profiles, edit the selected one and rename a personal room. A rename keeps the room link and its messages.
           The Favorites tab opens General and your personal rooms. A favorite follows a room through rename. Selecting a local profile changes the Home view. In build 24, shared FabriChat rooms appear here while the selected user has access. A member can favorite, open, or leave a room. Revocation removes the room from Home and Favorites. A later grant requires a new favorite. Production profile provisioning and invitations remain open.</li>
         </ul>
@@ -426,6 +426,33 @@
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/row-patterns/HOME-PARITY.md">Home audit</a>
         </nav>
+      </section>
+      <section id="host-specialization">
+        <h2>Workload-specific code remaining</h2>
+        <p>The finish line is zero application-specific behavior in the native host and browser shell.
+          Each replacement must work under a different pattern name with the same authorization,
+          survive a populated upgrade where needed, and allow the original dispatch branch to be deleted.</p>
+        <ul>
+          <li><strong>Lunch Poll.</strong> Native code still selects the calendar, midnight rollover and ballot storage by plan.
+            The browser still formats poll dates and fills participant names and vote totals.
+            Backdated visits and historical rankings are authored. Next dependencies are declared clock inputs,
+            generic storage layouts, compiled templates and compatible upgrades (M2, M4.4, M7.5, M8.2, M11.2).</li>
+          <li><strong>Topics.</strong> Named host services maintain activity, search, paging, references and discussion reads.
+            The shell coordinates search and detail navigation. The replacements are authorized indexed windows, derived
+            relations, text search and routes opened by target ID (M4.2–M4.9, M5 and M8).</li>
+          <li><strong>FabriChat and Home.</strong> The host resolves room membership, shared-room favorites, reactions
+            and attachments. The shell still manages threads, file controls and parts of the room directory.
+            Row ownership, authorized references, cross-space access and component bindings cover much of this
+            (M5, M6, M7 and M8). The plan has no separate teardown task for the room-file API.
+            Trusted UI and body authorship still need the applicable CFC rulings.</li>
+          <li><strong>Checklist.</strong> A dedicated endpoint and plan pin implement retained undo for one check.
+            M11.3 covers general undo. A second pattern must be able to request the same conditional inverse.</li>
+          <li><strong>Upgrades.</strong> The server still recognizes specific predecessor digests and physical tables.
+            M11.2 and M11.4 cover compatible upgrades and transition. Existing receipts and old data must reopen
+            from declared migration evidence. M12.5 retires the replaced engine after the production switch.</li>
+        </ul>
+        <p>M7.9 compares compiled workloads with their hand-written plans. M11.1 checks the original tests and
+          rendered controls. The individual deletions above are tracked by this fork in addition to those gates.</p>
       </section>
       <section id="milestones">
         <h2>Milestone progress</h2>
@@ -550,7 +577,7 @@
             <li><span class="package-id">M4.7</span><span class="package-copy"><b>Incremental forms, one operator at a time</b> Topic search and activity updates have incremental paths.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.8</span><span class="package-copy"><b>The board&#x27;s plan and figures</b> A populated board and scale trials exercise the indexed path; the complete figures remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.9</span><span class="package-copy"><b>Text search</b> FTS5, scoped results and subscribed updates run on the board.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M4.10</span><span class="package-copy"><b>Nearest search</b> A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. General label classes and index migration remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M4.10</span><span class="package-copy"><b>Nearest search</b> A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. A bounded cache keeps separate nearest windows for alternating authorized partitions. General label classes and index migration remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.11</span><span class="package-copy"><b>Kept collections</b> Kept rows have stable keys and grouped reads; the complete collection contract remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
           </ol>
           <!-- end assessment -->
@@ -640,7 +667,7 @@
             <li><span class="package-id">M7.3</span><span class="package-copy"><b>Expressions and derived values</b> An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.4</span><span class="package-copy"><b>Handlers</b> Checked handlers lower to mutations and selected effects.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.5</span><span class="package-copy"><b>Views</b> Authored templates, keyed rows and component bindings lower for the playable patterns.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. The single-action pin keeps its identity. General query and reference inputs remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M7.6</span><span class="package-copy"><b>Composition</b> Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.7</span><span class="package-copy"><b>The complete verifier</b> Full static label-derivation verification remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
             <li><span class="package-id">M7.8</span><span class="package-copy"><b>Static verdicts in the plan</b> An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M7.9</span><span class="package-copy"><b>The workloads compiled, and the census</b> Four workloads compile from source; full census and target qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -662,7 +689,7 @@
             <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.2</span><span class="package-copy"><b>Templates</b> The template renderer mounts keyed controls and updates them from authorized views.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M8.3</span><span class="package-copy"><b>Bindings for existing components</b> Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M8.4</span><span class="package-copy"><b>Pending events</b> Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.4</span><span class="package-copy"><b>Pending events</b> Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.5</span><span class="package-copy"><b>The first screen</b> Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.6</span><span class="package-copy"><b>Trusted actions and guest frames</b> M8.6 is waiting for CFC rulings on session-key gesture evidence and the browser render boundary. The row spec defines the reviewed-action protocol. Ordinary Chat sends and replies lack the original trusted UI guard. An isolated trial was withheld. Verified message authorship and guest policy remain open.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
             <li><span class="package-id">M8.7</span><span class="package-copy"><b>The figures</b> A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -777,6 +804,7 @@
         <nav
           aria-label="Supporting records">
 <a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR</a>
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-vote-feedback-and-history.md">Voting without a layout shift and compiling Lunch stats</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-kept-items-and-undo.md">Editing a projected row, shared-batch undo, Topics wake and dialog Stop</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-lunch-ballot-and-storage.md">Lunch ballot comparison, storage conversion and dialog history</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-reviewed-chat-and-child-upgrades.md">FabriChat reviewed sends, authorship and component upgrades</a>

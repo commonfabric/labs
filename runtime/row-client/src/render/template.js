@@ -318,6 +318,16 @@ function compileElement(template) {
         );
         if (tag === "form") {
           Object.assign(args, Object.fromEntries(new FormData(element)));
+          for (
+            const date of element.querySelectorAll('input[type="date"][name]')
+          ) {
+            const day = date.valueAsNumber / 86_400_000;
+            if (!Number.isSafeInteger(day)) {
+              host.reportUnavailable?.("Choose a valid calendar date.");
+              return;
+            }
+            args[date.name] = day;
+          }
         }
         host.action(
           action.verb,
@@ -372,9 +382,11 @@ function compileElement(template) {
         element.hidden = !writable && attrs["data-readonly"] !== "disabled";
         if (tag === "form") element.inert = !writable || host.saving();
         else {
+          const busy = host.busy?.() &&
+            (tag === "button" || tag === "cf-button");
           element.disabled = !writable ||
             Boolean(read(attrs.disabled, scope)) ||
-            host.saving();
+            (host.saving() && !busy);
         }
       }
       if (

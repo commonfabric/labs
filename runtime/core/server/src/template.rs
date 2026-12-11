@@ -597,7 +597,10 @@ fn check_child_placement(
                 if binding.site != site
                     || action.get("local").is_some()
                     || action["args"].get(&binding.owner).is_some()
-                    || !matches!(value["tag"].as_str(), Some("button" | "cf-button"))
+                    || !matches!(
+                        value["tag"].as_str(),
+                        Some("button" | "cf-button" | "cf-checkbox")
+                    )
                 {
                     return Err(invalid());
                 }
@@ -945,6 +948,16 @@ impl<'a> Validator<'a> {
         {
             return Err(invalid());
         }
+        if tag == "input"
+            && node["attrs"]["type"] == "date"
+            && !node["field"].as_str().is_some_and(|field| {
+                self.text_form.is_some_and(|verb| {
+                    self.display["verbs"][verb]["args"][field]["type"] == "integer"
+                })
+            })
+        {
+            return Err(invalid());
+        }
         if tag == "cf-input"
             && (!node["field"].as_str().is_some_and(|field| {
                 self.text_form.is_some_and(|verb| {
@@ -1109,6 +1122,19 @@ pub(crate) fn check_display(
 mod tests {
     use super::check_display;
     use serde_json::json;
+
+    #[test]
+    fn native_date_field_is_bound_to_an_integer_argument() {
+        let form = json!({"tag":"form","attrs":{},"action":{"verb":"log","args":{}},
+                          "children":[{"tag":"input","attrs":{"type":"date","name":"day"},
+                                       "field":"day","children":[]}]});
+        let plan = json!({"events":{"log":[]}});
+        let display =
+            |kind| json!({"verbs":{"log":{"args":{"day":{"type":kind}}}},"template":[form]});
+        assert!(check_display(&display("integer"), &plan, None).is_ok());
+        assert!(check_display(&display("string"), &plan, None).is_err());
+        assert!(check_display(&json!({"template":[form["children"][0]]}), &plan, None).is_err());
+    }
 
     #[test]
     fn ordered_list_only_uses_keyed_projected_arrays() {

@@ -1323,16 +1323,18 @@ export function lowerTemplate(
             child.tag === "select" || child.tag === "cf-input"
           ) {
             const field = child.attrs.name;
+            const date = child.tag === "input" && child.attrs.type === "date";
+
             if (
               typeof field !== "string" || found.has(field) ||
               !Object.hasOwn(inputs, field) ||
-              inputs[field].type !== "string" ||
-              (child.attrs.type && child.attrs.type !== "text" &&
+              inputs[field].type !== (date ? "integer" : "string") ||
+              (!date && child.attrs.type && child.attrs.type !== "text" &&
                 !(child.tag === "input" && child.attrs.type === "url"))
             ) {
               return refuse(
                 opening,
-                "Use one named text field per string form argument",
+                "Bind each form field to one compatible verb argument",
               );
             }
             found.add(field);

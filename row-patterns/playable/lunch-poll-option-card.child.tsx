@@ -123,25 +123,27 @@ export const PollOptionCard = forwardChildPattern(
           >
             <span aria-hidden="true">🔴</span>
           </cf-button>
-          {view.ownVotes.some((v) => v.optionId === item.$key) && (
-            <button
-              type="button"
-              className="text-button"
-              data-readonly="disabled"
-              aria-label={view.ownVotes.some((v) =>
-                  v.optionId === item.$key && v.color === "green"
-                )
-                ? "Clear my green vote"
-                : view.ownVotes.some((v) =>
-                    v.optionId === item.$key && v.color === "yellow"
+          <div className="poll-clear-slot">
+            {view.ownVotes.some((v) => v.optionId === item.$key) && (
+              <button
+                type="button"
+                className="text-button"
+                data-readonly="disabled"
+                aria-label={view.ownVotes.some((v) =>
+                    v.optionId === item.$key && v.color === "green"
                   )
-                ? "Clear my yellow vote"
-                : "Clear my red vote"}
-              onClick={() => verbs.clearMyVote({})}
-            >
-              Clear my vote
-            </button>
-          )}
+                  ? "Clear my green vote"
+                  : view.ownVotes.some((v) =>
+                      v.optionId === item.$key && v.color === "yellow"
+                    )
+                  ? "Clear my yellow vote"
+                  : "Clear my red vote"}
+                onClick={() => verbs.clearMyVote({})}
+              >
+                Clear my vote
+              </button>
+            )}
+          </div>
         </div>
       )}
     </li>

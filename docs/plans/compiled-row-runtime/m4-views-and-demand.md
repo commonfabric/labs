@@ -304,9 +304,11 @@ revisions advance on changes to that actor's source rows. A mutation writes
 the derived vector, class revision, visible revision, row, and receipt in the
 same SQLite transaction. Deletion zeros the index entry before removal.
 A change to a retained neighbor's other fields reaches the viewer through a
-fresh row projection even when distances are reused. One bounded in-process
-window caches neighbor keys and distances against the exact index namespace
-and class revision.
+fresh row projection even when distances are reused. Each open store retains
+up to 16 recent windows and 1 MiB of accounted vector and neighbor storage.
+Windows are keyed by the admitted index namespace and check the committed class
+revision in the read transaction. An oversized result is returned without
+retention. Reopening clears the cache.
 
 The reproducible disk-backed probe runs
 `cargo test --locked -p commonfabric-row-server measure_nearest_store_path -- --ignored --nocapture`
@@ -318,6 +320,16 @@ one cold authorized range scan, zero warm vector scans, and zero whole-relation
 loads. The measured interval covers the ordinary Store read path and excludes
 HTTP latency, startup, seeding, and any guarantee about OS page-cache residency.
 It compares the two results against fresh engine recomputation.
+
+The matched multi-workload probe runs
+`cargo test --locked -p commonfabric-row-server measure_alternating_nearest_windows -- --ignored --nocapture`.
+It alternates 80 requests across two workloads and two admitted issuers with
+10,000 vectors per partition. On the local debug build the one-entry cache
+took 1.433 s and made 80 authorized range scans. Bounded retention took 72 ms
+and made four scans. The views match and neither run loads a whole relation.
+A separate regression changes one issuer's vectors and observes only that
+window rebuild. These figures exclude HTTP, setup and cold filesystem
+qualification.
 
 `runtime/core/server/tests/nearest.py` installs authored source and checks the
 HTTP view, issuer isolation with a hidden exact match, replacement, deletion,

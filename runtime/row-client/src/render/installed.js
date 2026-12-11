@@ -162,6 +162,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
     reportUnavailable: fail,
     saving: () => state.saving,
+    busy: () => state.busy,
     // Authored forms keep native input values until their action is accepted.
     getDraft: (key, field) => drafts.get(key)?.get(field),
     setDraft(key, field, value) {

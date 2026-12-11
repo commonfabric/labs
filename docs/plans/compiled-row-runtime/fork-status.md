@@ -13,6 +13,23 @@ with outside decisions recorded. A runnable slice in this table does not close
 the milestone's acceptance gate. The
 [proposal's checklist](README.md#milestones) retains those gates.
 
+The fork's completion condition also requires zero workload-specific behavior
+in the serving host and browser shell. Demo selection and authored source
+can live in the catalog. Calendar, grants, file access, indexes, rendering
+and undo must be bound through verified declarations usable by an independently
+named pattern. The host cannot select application behavior by a workload name,
+a known plan digest, a magic table name or a fixture-only route. Compatible
+upgrades must use the general migration mechanism or an explicit transition
+artifact; a historical digest comparison for one migration does not grant the
+running application a capability.
+
+The [host inventory](../../../runtime/row-client/implementation.html#host-specialization)
+tracks the remaining branches. A replacement is verified with a second source
+under another name, the original workload's behavior and authorization tests,
+and a populated reopen or upgrade where state exists. The final audit includes
+runtime dispatch, browser adapters, routes and storage registration. Performance
+and original-pattern parity retain their own milestone gates.
+
 | Milestone | Running or verified on the fork | Outstanding work |
 | --- | --- | --- |
 | M0 | Rust native/Wasm builds, workload controls, local runtime and hardware probes | Complete comparable floors and control records. Reference machine, stable media and signed-off Wasm budget need outside evidence. |

@@ -211,6 +211,11 @@ impl SharedViews {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn bound_nearest_for_test(&self, capacity: usize, bytes: usize) {
+        self.state().nearest = super::nearest::Cache::bounded(capacity, bytes);
+    }
+
     pub(super) fn has_consumers(&self) -> bool {
         !self.state().consumers.is_empty()
     }
@@ -294,6 +299,10 @@ impl SharedViews {
         state.views.retain(|key, _| key.workload != name);
         state.release_empty_maps();
     }
+    pub(super) fn discard_nearest(&self) {
+        self.state().nearest = super::nearest::Cache::default();
+    }
+
     pub(super) fn clear(&self) {
         let mut state = self.state();
         state.views = BTreeMap::new();

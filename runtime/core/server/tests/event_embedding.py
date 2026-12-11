@@ -4,14 +4,18 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import hashlib
 import math
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import time
 import uuid
+from unittest.mock import patch
 
-from effects_loopback import Handler, action, actor, effect_path, host, sink, terminal
+from effects_loopback import Handler, action, actor, effect_path, host, request, sink, terminal
+from backup import backup, restore
 from installed_pattern import loader
 from space_fairness import percentile
 
@@ -90,12 +94,17 @@ def expected(rows, model):
     ]
 
 
-def check(binary, records):
+def embedding_artifact():
     fixture = Path(__file__).with_name("fixtures") / "event-embedding.ts"
     artifact = json.loads(loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Event embedding"))
     artifact["embedding"] = {"relation": "documents", "key": "id", "text": "text",
                              "write": "write", "remove": "remove", "output": "hits",
                              "target": [0.0, 0.0], "limit": 4}
+    return artifact
+
+
+def check(binary, records):
+    artifact = embedding_artifact()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="embed-fixture-") as directory, sink(EmbeddingHandler) as server:
         root = Path(directory)
         database, operator = root / "rows.sqlite", root / "op"
@@ -208,11 +217,187 @@ def check(binary, records):
     print("Passed event-owned embedding decode, restart, stale replacement and deletion, exact nearest and model/dimension fencing")
 
 
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def predispatch(binary, root, artifact):
+    database, operator = root / "queued.sqlite", root / "queued"
+    with sink(EmbeddingHandler) as server:
+        with host(binary, database, server, operator=operator, embedding=MODEL_A,
+                  pause_scheduled=True) as (port, _):
+            original = loader.install(operator, "default", WORKLOAD, json.dumps(artifact))
+            candidate = {**artifact["plan"], "embedding": artifact["embedding"]}
+            assert original["digest"] == digest(candidate)
+            assert action(port, f"/plans/{WORKLOAD}.json?digest={original['digest']}") == candidate
+            for change in ({"target": [1.0, 0.0]}, {"limit": 1}):
+                different = {**artifact, "embedding": {**artifact["embedding"], **change}}
+                alias = "different-" + next(iter(change))
+                receipt = loader.install(operator, "default", alias, json.dumps(different))
+                assert receipt["digest"] != original["digest"]
+                assert receipt["digest"] == digest({**artifact["plan"], "embedding": different["embedding"]})
+                try:
+                    loader.install(operator, "default", WORKLOAD, json.dumps(different))
+                except ValueError as error:
+                    assert "Pattern ID already belongs" in str(error), error
+                else:
+                    raise AssertionError("Reinstallation accepted a different query binding")
+            _, writer = actor(port)
+            explicit = event(port, writer, "write", {"id": "explicit", "text": "row-000"})["effectId"]
+            event(port, writer, "remove", {"id": "explicit"})
+            with request(port, effect_path(explicit, "dispatch"), writer, {}) as result:
+                assert result.status == 422
+            discarded = event(port, writer, "write", {"id": "deleted", "text": "row-001"})["effectId"]
+            event(port, writer, "remove", {"id": "deleted"})
+            replaced = event(port, writer, "write", {"id": "replacement", "text": "row-002"})["effectId"]
+            revoked, lost_writer = actor(port)
+            ungranted = event(port, lost_writer, "write", {"id": "revoked", "text": "row-008"})["effectId"]
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("DELETE FROM sessions WHERE actor=?", (revoked,))
+            valid = event(port, writer, "write", {"id": "replacement", "text": "row-003"})["effectId"]
+            assert server.calls.empty()
+        with host(binary, database, server, port=port, operator=operator, embedding=MODEL_A):
+            assert server.calls.get(timeout=8)["key"] == valid
+            wait_index(database, 1)
+            assert query(port, writer) == expected({"replacement": "row-003"}, MODEL_A["model"])
+            assert server.calls.empty()
+            for stale in (explicit, discarded, replaced):
+                assert terminal(port, writer, stale) == {"kind": "error", "text": None}
+            with closing(sqlite3.connect(database)) as db:
+                assert db.execute(
+                    "SELECT COUNT(*) FROM crr_effect_attempt WHERE id IN (?,?,?,?)",
+                    (explicit, discarded, replaced, ungranted),
+                ).fetchone() == (0,)
+        with host(binary, database, server, port=port, operator=operator, embedding=MODEL_A,
+                  pause_scheduled=True):
+            old_profile = event(port, writer, "write", {"id": "profile", "text": "row-004"})["effectId"]
+        with host(binary, database, server, port=port, operator=operator, embedding=MODEL_B):
+            current = event(port, writer, "write", {"id": "later", "text": "row-005"})["effectId"]
+            assert server.calls.get(timeout=8)["key"] == current
+            assert terminal(port, writer, old_profile) == {"kind": "error", "text": None}
+            assert terminal(port, writer, current)["kind"] == "record"
+            assert server.calls.empty()
+
+        with host(binary, database, server, port=port, operator=operator, embedding=MODEL_B,
+                  pause_scheduled=True):
+            old_generation = event(port, writer, "write", {"id": "before-restore", "text": "row-006"})["effectId"]
+            snapshot = root / "before-restore.sqlite"
+            backup(database, snapshot, binary=binary)
+        restore(snapshot, database, binary=binary)
+        with host(binary, database, server, port=port, operator=operator, embedding=MODEL_B):
+            current = event(port, writer, "write", {"id": "after-restore", "text": "row-007"})["effectId"]
+            assert server.calls.get(timeout=8)["key"] == current
+            assert terminal(port, writer, old_generation)["kind"] != "record"
+            assert terminal(port, writer, current)["kind"] == "record"
+            assert server.calls.empty()
+
+        with closing(sqlite3.connect(database)) as db:
+            assert db.execute("SELECT COUNT(*) FROM crr_scheduled_effect WHERE done=0").fetchone() == (0,)
+            assert db.execute(
+                "SELECT COUNT(*) FROM crr_effect_attempt WHERE id IN (?,?)", (old_profile, old_generation),
+            ).fetchone() == (0,)
+    print("Pinned target and limit; stale explicit and scheduled admissions advanced without connector calls")
+
+
+def legacy_identity(binary, previous, root, artifact):
+    database, operator = root / "legacy.sqlite", root / "legacy"
+    body = {"id": "kept", "text": "row-003"}
+    retry = str(uuid.uuid4())
+    with sink(EmbeddingHandler) as server:
+        with host(previous, database, server, operator=operator, embedding=MODEL_A) as (port, _):
+            old = loader.install(operator, "default", WORKLOAD, json.dumps(artifact))
+            assert old["digest"] == digest(artifact["plan"])
+            _, writer = actor(port)
+            receipt = event(port, writer, "write", body, id=retry)
+            assert server.calls.get(timeout=8)["key"] == receipt["effectId"]
+            wait_index(database, 1)
+            view = query(port, writer)
+        with host(previous, database, server, operator=operator, port=port, embedding=MODEL_A,
+                  pause_scheduled=True):
+            pending_retry = str(uuid.uuid4())
+            pending = {"id": "pending", "text": "row-009"}
+            old_pending = event(port, writer, "write", pending, id=pending_retry)
+            assert server.calls.empty()
+        for launch in range(2):
+            with host(binary, database, server, operator=operator, port=port, embedding=MODEL_A):
+                if launch == 0:
+                    assert server.calls.get(timeout=8)["key"] == old_pending["effectId"]
+                    wait_index(database, 2)
+                assert event(port, writer, "write", pending, id=pending_retry) == old_pending
+                assert action(port, f"/plans/{WORKLOAD}.json?digest={old['digest']}") == artifact["plan"]
+                assert loader.install(operator, "default", WORKLOAD, json.dumps(artifact)) == {
+                    **old, "installed": False,
+                }
+                assert event(port, writer, "write", body, id=retry) == receipt
+                assert query(port, writer) == view + expected({"pending": pending["text"]}, MODEL_A["model"])
+                assert server.calls.empty()
+        with closing(sqlite3.connect(database)) as db, db:
+            retained, = db.execute(
+                "SELECT artifact FROM crr_installed_patterns WHERE name=?", (WORKLOAD,),
+            ).fetchone()
+            changed = json.loads(retained)
+            changed["embedding"]["target"][0] = 100.0
+            db.execute(
+                "UPDATE crr_installed_patterns SET artifact=? WHERE name=?", (json.dumps(changed), WORKLOAD),
+            )
+        rejected = subprocess.run([binary, database, str(port)], capture_output=True, text=True, timeout=10)
+        assert rejected.returncode != 0 and "Conflicting installed embedding binding" in rejected.stderr
+    print("Legacy index, digest and receipts survive upgrade; changed retained target fails closed")
+
+
+def configured_identity(binary, previous, root, artifact):
+    database = root / "configured.sqlite"
+    catalog = root / "catalog.json"
+
+    def configure(entry):
+        catalog.write_text(json.dumps([{
+            "id": WORKLOAD, "private": False, "predict": False,
+            "file": str(Path(__file__).with_name("fixtures") / "event-embedding.ts"),
+            "artifact": entry,
+        }]))
+
+    configure(artifact)
+    with patch.dict("os.environ", {"CF_ROW_CATALOG": str(catalog)}), sink(EmbeddingHandler) as server:
+        with host(binary, database, server, embedding=MODEL_A) as (port, _):
+            _, writer = actor(port)
+            assert query(port, writer) == []
+            request_id = event(port, writer, "write", {"id": "configured", "text": "row-001"})["effectId"]
+            assert server.calls.get(timeout=8)["key"] == request_id
+            assert terminal(port, writer, request_id)["kind"] == "record"
+        altered = {**artifact, "embedding": {**artifact["embedding"], "limit": 1}}
+        configure(altered)
+        refusal = subprocess.run([binary, database, str(port)], capture_output=True, text=True, timeout=10)
+        assert refusal.returncode != 0 and "Configured embedding query differs" in refusal.stderr
+        configure(artifact)
+        if previous is not None:
+            database = root / "unbound-legacy-catalog.sqlite"
+            with host(previous, database, server, port=port, embedding=MODEL_A) as (port, _):
+                _, writer = actor(port)
+                request_id = event(port, writer, "write", {"id": "configured", "text": "row-001"})["effectId"]
+                assert server.calls.get(timeout=8)["key"] == request_id
+                assert terminal(port, writer, request_id)["kind"] == "record"
+            # The old developer catalog stored neither the artifact nor its target.
+            # An editable replacement cannot supply evidence of the previous query.
+            configure(altered)
+            refusal = subprocess.run([binary, database, str(port)], capture_output=True, text=True, timeout=10)
+            assert refusal.returncode != 0 and "Configured embedding query differs" in refusal.stderr
+    print("Configured embedding queries reject changed or unproven bindings")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--records", type=int, default=100)
+    parser.add_argument("--previous-binary", type=Path, help="Optional host before embedding bindings were pinned")
     options = parser.parse_args()
     if not 4 <= options.records <= 1000:
         parser.error("Choose 4 to 1,000 records")
-    check(options.binary.resolve(), options.records)
+    binary = options.binary.resolve()
+    check(binary, options.records)
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="embedding-binding-") as path:
+        artifact = embedding_artifact()
+        predispatch(binary, Path(path), artifact)
+        previous = options.previous_binary.resolve() if options.previous_binary else None
+        if previous:
+            legacy_identity(binary, previous, Path(path), artifact)
+        configured_identity(binary, previous, Path(path), artifact)

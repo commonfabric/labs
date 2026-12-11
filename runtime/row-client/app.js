@@ -1036,6 +1036,8 @@ function showPollPeriod(period) {
   // shifting it into the browser's device timezone.
   const date = new Date(period.date + "T00:00:00Z");
   if (!Number.isFinite(date.valueOf())) return;
+  const dateField = content.querySelector("[data-poll-visit-date]");
+  if (dateField && dateField.max !== period.date) dateField.max = period.date;
   const text = pollDateLabel.format(date) + " · " + period.timezone;
   if (label.textContent !== text) label.textContent = text;
   const days = content.querySelectorAll("[data-visit-day]");
@@ -1088,6 +1090,7 @@ function render() {
     ? pending.view ?? state.view
     : state.view;
   const saving = templateHost.saving();
+  const busy = state.fresh && Boolean(pending);
   const room = workload === "fabrichat" ? roomLabel(view) : undefined;
   const signature = [
     view,
@@ -1096,6 +1099,7 @@ function render() {
     state.search,
     state.topicDetail,
     state.fresh,
+    busy,
     room,
     replyRoot,
     reactionRoot,
@@ -1174,6 +1178,7 @@ function render() {
       canWrite: context.canWrite,
       fresh: state.fresh,
       saving,
+      busy,
     });
     installed.chatFiles?.(content, view, {
       instance,
@@ -1212,7 +1217,8 @@ function render() {
     : view === state.view
     ? "authoritative"
     : "prediction";
-  content.removeAttribute("aria-busy");
+  if (busy) content.setAttribute("aria-busy", "true");
+  else content.removeAttribute("aria-busy");
 }
 
 function heading(title, description = "") {

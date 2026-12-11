@@ -52,6 +52,12 @@ async function run() {
   try {
     const owner = await browser.newPage();
     const outsider = await browser.newPage();
+    const reader = await browser.newPage();
+    const readerSession = await reader.request.get(
+      new URL("api/session?role=reader", origin).href,
+    );
+    assert.equal((await readerSession.json()).actor.role, "reader");
+    await reader.goto(origin);
     for (const page of [owner, outsider]) {
       page.setDefaultTimeout(8000);
       await open(page, main);
@@ -62,6 +68,7 @@ async function run() {
     assert.equal(first.shown.length, 2);
     assert.ok(first.shown.every(({ done }) => done === false));
     assert.deepEqual((await view(outsider, main)).shown, []);
+    assert.deepEqual((await view(reader, main)).shown, []);
     assert.equal(await input.question("defaults\n"), "continue");
     const target = first.shown.at(-1);
     const key = target.$key;
@@ -78,13 +85,34 @@ async function run() {
       done: true,
     });
     await denied(outsider, { $child: token, done: true });
+    const readOnly = await submit(reader, main, "setDone", {
+      $child: token,
+      done: true,
+    });
+    assert.equal(readOnly.status, 403);
+    assert.equal(
+      readOnly.body.error.message,
+      "This local session is read-only",
+    );
 
+    const checkbox = card(owner, title).getByRole("checkbox", {
+      name: "Completed " + title,
+      exact: true,
+    });
+    const checkedCheckbox = (checked) =>
+      card(owner, title).getByRole("checkbox", {
+        name: "Completed " + title,
+        exact: true,
+        checked,
+      });
+    await checkedCheckbox(false).waitFor();
+    const checkboxElement = await checkbox.elementHandle();
     const moved = await card(owner, title).elementHandle();
     const complete = card(owner, title).getByRole("button", {
       name: "Complete",
     });
     await complete.click();
-    await card(owner, title).getByText("Completed").waitFor();
+    await card(owner, title).getByText("Completed", { exact: true }).waitFor();
     await button(owner, "Move " + title).click();
     await owner.waitForFunction(
       (title) =>
@@ -100,11 +128,50 @@ async function run() {
       true,
     );
     await moved.dispose();
+
+    await checkedCheckbox(true).waitFor();
+    const check = async (done, activate) => {
+      const confirmed = owner.waitForResponse((response) => {
+        const request = response.request();
+        if (
+          request.method() !== "POST" || !response.url().endsWith("/api/event")
+        ) {
+          return false;
+        }
+        return request.postDataJSON()?.action === "setDone";
+      });
+      await activate();
+      const response = await confirmed;
+      assert.equal(response.status(), 200);
+      assert.deepEqual(response.request().postDataJSON().args, {
+        $child: token,
+        done,
+      });
+      await card(owner, title).getByText(done ? "Completed" : "Open", {
+        exact: true,
+      }).waitFor();
+      await checkedCheckbox(done).waitFor();
+      assert.deepEqual(
+        (await view(owner, main)).shown.map(({ done }) => done),
+        [done, false],
+      );
+    };
+    await check(false, () => checkbox.press("Space"));
+    await check(true, () => checkbox.click());
+    assert.equal(
+      await checkbox.evaluate(
+        (element, previous) => element === previous,
+        checkboxElement,
+      ),
+      true,
+    );
+    await checkboxElement.dispose();
+
     await button(owner, "Hide " + title).click();
     await card(owner, title).waitFor({ state: "detached" });
     await denied(owner, { $child: token, done: false });
     await button(owner, "Show " + title).click();
-    await card(owner, title).getByText("Completed").waitFor();
+    await card(owner, title).getByText("Completed", { exact: true }).waitFor();
     assert.deepEqual(
       (await view(owner, main)).shown[0].$childBindings,
       target.$childBindings,
@@ -125,10 +192,11 @@ async function run() {
       false,
     ]);
     await open(owner, main);
-    await card(owner, title).getByText("Completed").waitFor();
+    await card(owner, title).getByText("Completed", { exact: true }).waitFor();
     assert.equal(await input.question("restart\n"), "continue");
     await owner.reload();
-    await card(owner, title).getByText("Completed").waitFor();
+    await card(owner, title).getByText("Completed", { exact: true }).waitFor();
+    await checkedCheckbox(true).waitFor();
     const restarted = (await view(owner, main)).shown[0];
     assert.equal(restarted.$key, key);
     assert.deepEqual(restarted.$childBindings, target.$childBindings);

@@ -29,13 +29,15 @@
         <header class="page-header">
           <h1 id="title">Workspace</h1>
           <p id="description"></p>
-          <a id="pattern-source" href="./source/lunch_poll" target="_blank"
-            rel="noopener">Pattern source</a>
+          <div class="page-tools">
+            <a id="pattern-source" href="./source/lunch_poll" target="_blank"
+              rel="noopener">Pattern source</a>
+            <div class="feedback">
+              <p id="notice" role="status" aria-atomic="true"></p>
+              <button id="notice-retry" type="button" hidden>Retry</button>
+            </div>
+          </div>
         </header>
-        <div class="feedback">
-          <p id="notice" role="status" aria-atomic="true"></p>
-          <button id="notice-retry" type="button" hidden>Retry</button>
-        </div>
         <details id="shared-chat" hidden>
           <summary>Shared rooms</summary>
           <p id="shared-chat-status" role="status"></p>

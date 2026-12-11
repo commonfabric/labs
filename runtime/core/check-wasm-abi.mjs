@@ -919,3 +919,78 @@ if (flowCli) {
     "Authored installed Number reduction matches JavaScript, native and WebAssembly.",
   );
 }
+
+{
+  const plan = {
+    tables: {
+      visits: {
+        fields: {
+          issuer: "string",
+          place: "string",
+          likes: "integer",
+          ordinal: "integer",
+        },
+        read: "issuer",
+        write: "issuer",
+      },
+    },
+    events: {},
+    view: {
+      places: {
+        $: "rollup",
+        rows: { $: "rows", table: "visits" },
+        key: "place",
+        totals: ["likes"],
+        sort: [{ field: "count", desc: true }, { field: "likes", desc: true }],
+        tie: "ordinal",
+        inputLimit: 4,
+        limit: 3,
+      },
+    },
+  };
+  const visits = {
+    '["ada","a"]': { issuer: "ada", place: "Pita", likes: 3, ordinal: 7 },
+    '["ada","b"]': { issuer: "ada", place: "Pita", likes: 1, ordinal: 6 },
+    '["ada","c"]': { issuer: "ada", place: "Soup", likes: 4, ordinal: 1 },
+    '["ada","d"]': { issuer: "ada", place: "Curry", likes: 4, ordinal: 3 },
+    '["ben","a"]': { issuer: "ben", place: "Pita", likes: 90, ordinal: 0 },
+  };
+  assert.equal(JSON.parse(exchange(install, JSON.stringify(plan))).ok, true);
+  for (
+    const [id, expected] of [
+      ["ada", [
+        { $key: "Pita", count: 2, likes: 4 },
+        { $key: "Soup", count: 1, likes: 4 },
+        { $key: "Curry", count: 1, likes: 4 },
+      ]],
+      ["ben", [{ $key: "Pita", count: 1, likes: 90 }]],
+      ["cy", []],
+    ]
+  ) {
+    const turn = {
+      op: "read",
+      actor: { id, role: "reader" },
+      snapshot: { visits },
+    };
+    const result = roundTrip(JSON.stringify({ ...turn, plan }));
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.deepEqual(result.view.places, expected);
+    assert.deepEqual(runPrepared(turn), result);
+  }
+  const overBound = {
+    op: "read",
+    actor: { id: "ada", role: "reader" },
+    snapshot: {
+      visits: {
+        ...visits,
+        '["ada","e"]': { issuer: "ada", place: "Pita", likes: 1, ordinal: 8 },
+      },
+    },
+  };
+  const refusal = roundTrip(JSON.stringify({ ...overBound, plan }));
+  assert.equal(refusal.error.code, "range_error");
+  assert.deepEqual(runPrepared(overBound), refusal);
+  console.log(
+    "Native, one-shot and prepared WebAssembly rollups match three audience oracles and the input bound.",
+  );
+}

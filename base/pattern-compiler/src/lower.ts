@@ -1957,6 +1957,37 @@ export class Lowering {
     ) {
       return { $: "item", field: "$key" };
     }
+    if (this.#isCall(node, "rollupBy", prototype, 7)) {
+      const [source, key, fields, order, tie, input, output] = node.arguments;
+      const rows = this.#rows(source, bindings);
+      const names = (array: ts.Expression) =>
+        ts.isArrayLiteralExpression(array) &&
+          array.elements.every(ts.isStringLiteral)
+          ? array.elements.map((entry) => (entry as ts.StringLiteral).text)
+          : undefined;
+      const totals = names(fields);
+      const descending = names(order);
+      if (
+        !rows || !ts.isStringLiteral(key) || !ts.isStringLiteral(tie) ||
+        !ts.isNumericLiteral(input) || !ts.isNumericLiteral(output) ||
+        !totals || !descending
+      ) {
+        return refuse(
+          node,
+          "Use declared rollup fields and literal row bounds",
+        );
+      }
+      return {
+        $: "rollup",
+        rows,
+        key: key.text,
+        totals,
+        sort: descending.map((field) => ({ field, desc: true })),
+        tie: tie.text,
+        inputLimit: Number(input.text),
+        limit: Number(output.text),
+      };
+    }
     if (
       this.#isCall(node, "countBy", prototype, 2) &&
       ts.isStringLiteral(node.arguments[1])
@@ -2112,6 +2143,35 @@ export class Lowering {
     ) {
       const row = this.#find(node.left, bindings, event);
       if (row) return { $: "exists", ...row };
+    }
+    if (ts.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind;
+      if (
+        kind === ts.SyntaxKind.LessThanToken ||
+        kind === ts.SyntaxKind.GreaterThanToken ||
+        kind === ts.SyntaxKind.LessThanEqualsToken ||
+        kind === ts.SyntaxKind.GreaterThanEqualsToken
+      ) {
+        if (
+          ![node.left, node.right].every((operand) =>
+            this.#checker.isTypeAssignableTo(
+              this.#checker.getTypeAtLocation(operand),
+              this.#checker.getNumberType(),
+            )
+          )
+        ) return refuse(node, "Compare integer expressions");
+        const swapped = kind === ts.SyntaxKind.GreaterThanToken ||
+          kind === ts.SyntaxKind.LessThanEqualsToken;
+        const less = {
+          $: "lt",
+          left: this.#expr(swapped ? node.right : node.left, bindings, event),
+          right: this.#expr(swapped ? node.left : node.right, bindings, event),
+        };
+        return kind === ts.SyntaxKind.LessThanEqualsToken ||
+            kind === ts.SyntaxKind.GreaterThanEqualsToken
+          ? { $: "not", value: less }
+          : less;
+      }
     }
     if (
       ts.isBinaryExpression(node) &&

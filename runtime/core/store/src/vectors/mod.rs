@@ -267,6 +267,27 @@ impl Window {
         Ok(changed)
     }
 
+    pub fn index_id(&self) -> &str {
+        &self.index
+    }
+
+    /// Accounts for the variable-sized vector and neighbor storage.
+    pub fn retained_bytes(&self) -> usize {
+        self.index.capacity()
+            + self.target.source().len()
+            + size_of_val(self.target.components())
+            + self.rows.capacity() * size_of::<Neighbor>()
+            + self
+                .rows
+                .iter()
+                .map(|row| row.key.capacity())
+                .sum::<usize>()
+    }
+
+    pub fn into_rows(self) -> Vec<Neighbor> {
+        self.rows
+    }
+
     pub fn rows(&self) -> &[Neighbor] {
         &self.rows
     }

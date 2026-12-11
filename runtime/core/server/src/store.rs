@@ -755,7 +755,10 @@ impl Store {
             let result = self
                 .shared_views
                 .read_embedding(&tx, name, program, binding, actor, profile)?;
-            tx.commit()?;
+            if let Err(error) = tx.commit() {
+                self.shared_views.discard_nearest();
+                return Err(error.into());
+            }
             return Ok(result);
         }
         let scope = room.as_ref().map(|(scope, _)| scope.as_str());
@@ -791,6 +794,7 @@ impl Store {
         }
         if let Err(error) = tx.commit() {
             self.shared_views.remove(name);
+            self.shared_views.discard_nearest();
             return Err(error.into());
         }
         self.image = image;
@@ -1924,7 +1928,7 @@ fn compiled_workload_digests_match_their_release() {
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
         (crate::HOME_PLAN, upgrade::HOME_V5, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V6, false),
-        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V7, false),
+        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V8, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();
         let program = Program::load(plan, private, false).unwrap();

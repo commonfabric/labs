@@ -44,11 +44,7 @@ def check(binary, browser):
     playable = ROOT / "row-patterns/playable"
     source = playable / "lunch_poll.tsx"
     prior = json.loads((playable / "history/lunch_poll-v7-inline.json").read_bytes())
-    current = json.loads(subprocess.check_output([
-        "deno", "run", "--frozen", "--no-prompt", "--allow-read", "--allow-env",
-        "base/pattern-compiler/src/cli.ts", "--artifact", source,
-        source.with_suffix(".lock.json"), "Lunch Poll",
-    ], cwd=ROOT))
+    current = json.loads((playable / "history/lunch_poll-v7-ballot.json").read_bytes())
     prior_plan = json.dumps(prior["plan"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     assert sha256(prior_plan).hexdigest() == "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
     assert prior["plan"] == current["plan"]
@@ -59,7 +55,8 @@ def check(binary, browser):
     assert activated["plan"] == card["plan"] and activated["fieldLock"]["revision"] == 12
     assert current["display"]["template"] != activated["display"]["template"]
     assert current["fieldLock"]["revision"] == 13 and card["fieldLock"]["revision"] == 11
-    assert current["display"]["sourceModules"][MODULE] == (playable / MODULE).read_text()
+    child_source = current["display"]["sourceModules"][MODULE]
+    assert sha256(child_source.encode()).hexdigest() == "88b7a8f2f5cab5ec53f4b76919a4fdeb936c20e44471579475f78daec63ed7eb"
     assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 3}
     with tempfile.TemporaryDirectory(prefix="row-lunch-card-") as folder:
         directory = Path(folder)
@@ -108,8 +105,10 @@ def check(binary, browser):
         db = directory / "copied-poll.sqlite"
         backup(original, db, binary=binary)
         copyfile(str(original) + ".restore.sqlite", str(db) + ".restore.sqlite")
+        ballot = directory / "ballot-v7.json"
+        ballot.write_text(json.dumps(current))
         report = json.loads(subprocess.check_output(
-            [binary, "--upgrade-workload", db, WORKLOAD], text=True,
+            [binary, "--upgrade-workload", db, WORKLOAD, ballot], text=True,
         ))
         assert report["from"] == report["to"] == sha256(prior_plan).hexdigest()
         assert report["rewrittenRows"] == 0 and report["addedEvents"] == []

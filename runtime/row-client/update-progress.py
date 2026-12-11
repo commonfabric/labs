@@ -64,7 +64,7 @@ P A parked Topics list rebuilds on return if its saved batch predates retained h
 P Topic search and activity updates have incremental paths.
 P A populated board and scale trials exercise the indexed path; the complete figures remain open.
 P FTS5, scoped results and subscribed updates run on the board.
-P A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. General label classes and index migration remain open.
+P A served authored nearest query was tested with 100,000 visible and 100,000 hidden rows. A bounded cache keeps separate nearest windows for alternating authorized partitions. General label classes and index migration remain open.
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
     "m5": """
@@ -91,7 +91,7 @@ P A child application has a permanent lock identity. An explicit rename preserve
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
-P Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. The single-action pin keeps its identity. General query and reference inputs remain open.
+P Lunch Poll keeps ballot cards in insertion order and passes each option with its current rank into an imported card that forwards four parent actions. In local tests a separately installed provider exports two actions on one item. A parent template upgrade kept the same action handles and saved mark across restart. A real cf-checkbox uses the same occurrence token through reorder and reopen. The single-action pin keeps its identity. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
 P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.
 P Four workloads compile from source; full census and target qualification remain open.
@@ -100,7 +100,7 @@ P Four workloads compile from source; full census and target qualification remai
 P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and updates them from authorized views.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
-P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
+P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 X M8.6 is waiting for CFC rulings on session-key gesture evidence and the browser render boundary. The row spec defines the reviewed-action protocol. Ordinary Chat sends and replies lack the original trusted UI guard. An isolated trial was withheld. Verified message authorship and guest policy remain open.
 P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.

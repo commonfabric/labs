@@ -56,6 +56,7 @@ pub(super) enum Expr {
         no: Box<Self>,
     },
     Eq(Box<Self>, Box<Self>),
+    Less(Box<Self>, Box<Self>),
     Add(Box<Self>, Box<Self>),
 }
 
@@ -89,6 +90,15 @@ pub(super) enum Aggregate {
     Max,
     Sum,
     NumberSum,
+    Rollup(Box<Rollup>),
+}
+
+pub(super) struct Rollup {
+    totals: Vec<String>,
+    sort: Vec<SortColumn>,
+    tie: String,
+    input_limit: usize,
+    limit: usize,
 }
 
 pub(super) struct Query {
@@ -361,6 +371,96 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
             verify_keys(object, &["$", "rows"])?;
             Expr::Count(member("rows")?)
         }
+        "rollup" => {
+            verify_keys(
+                object,
+                &[
+                    "$",
+                    "rows",
+                    "key",
+                    "totals",
+                    "sort",
+                    "tie",
+                    "inputLimit",
+                    "limit",
+                ],
+            )?;
+            let mut source = member("rows")?;
+            let Expr::Rows { table: name, query } = source.as_mut() else {
+                return Err(invalid("Rollup requires visible rows"));
+            };
+            let schema = table(tables, name)?;
+            let key = string(object, "key")?;
+            let tie = string(object, "tie")?;
+            let included = |field: &str| {
+                query
+                    .project
+                    .as_ref()
+                    .is_none_or(|project| project.iter().any(|name| name == field))
+            };
+            let integer_field = |field: &str| {
+                matches!(schema.fields.get(field), Some(FieldType::Integer)) && included(field)
+            };
+            if !matches!(schema.fields.get(key), Some(FieldType::String))
+                || !included(key)
+                || !integer_field(tie)
+                || !query.columns.is_empty()
+            {
+                return Err(invalid(
+                    "Rollup requires a projected string key and integer tie field",
+                ));
+            }
+            let totals = array(object, "totals")?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|field| *field != "count" && integer_field(field))
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("Invalid rollup total"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let sort = sort_columns(object)?;
+            if totals.is_empty()
+                || totals.len() > 8
+                || totals
+                    .iter()
+                    .enumerate()
+                    .any(|(index, field)| totals[..index].contains(field))
+                || sort.is_empty()
+                || sort.len() > 9
+                || sort
+                    .iter()
+                    .any(|column| column.field != "count" && !totals.contains(&column.field))
+            {
+                return Err(invalid("Invalid rollup columns"));
+            }
+            let bound = |field| {
+                object
+                    .get(field)
+                    .and_then(Value::as_u64)
+                    .filter(|value| (1..=512).contains(value))
+                    .map(|value| value as usize)
+                    .ok_or_else(|| invalid("Invalid rollup bound"))
+            };
+            let input_limit = bound("inputLimit")?;
+            let limit = bound("limit")?;
+            if limit > input_limit {
+                return Err(invalid("Rollup output bound exceeds its input bound"));
+            }
+            query.limit = query.limit.min(input_limit + 1);
+            Expr::Aggregate {
+                source,
+                field: key.to_owned(),
+                kind: Aggregate::Rollup(Box::new(Rollup {
+                    totals,
+                    sort,
+                    tie: tie.to_owned(),
+                    input_limit,
+                    limit,
+                })),
+            }
+        }
         "groupCount" | "max" | "sum" | "numberSum" => {
             verify_keys(object, &["$", "rows", "field"])?;
             let mut source = member("rows")?;
@@ -428,13 +528,13 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
                 no: member("else")?,
             }
         }
-        "add" | "eq" => {
+        "add" | "eq" | "lt" => {
             verify_keys(object, &["$", "left", "right"])?;
             let (left, right) = (member("left")?, member("right")?);
-            if operator == "eq" {
-                Expr::Eq(left, right)
-            } else {
-                Expr::Add(left, right)
+            match operator {
+                "eq" => Expr::Eq(left, right),
+                "lt" => Expr::Less(left, right),
+                _ => Expr::Add(left, right),
             }
         }
         _ => return Err(invalid(format!("Unknown expression operator `{operator}`"))),
@@ -554,6 +654,9 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 return integer_result(Some(maximum));
             }
             let evaluated = evaluate(source)?;
+            if let Aggregate::Rollup(spec) = kind {
+                return rollup(values(&evaluated)?, field, spec);
+            }
             let values = values(&evaluated)?
                 .iter()
                 .map(|row| {
@@ -591,6 +694,9 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
         )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
         Expr::Eq(left, right) => Ok(json!(evaluate(left)? == evaluate(right)?)),
+        Expr::Less(left, right) => Ok(json!(
+            integer(&evaluate(left)?)? < integer(&evaluate(right)?)?
+        )),
         Expr::Add(left, right) => {
             integer_result(commonfabric_core_reference::row_scalars::add_integer(
                 integer(&evaluate(left)?)?,
@@ -669,6 +775,54 @@ fn aggregate(
         return Ok(json!(numbers.into_iter().max().unwrap_or(0)));
     }
     integer_result(numbers.into_iter().try_fold(0_i64, i64::checked_add))
+}
+
+fn rollup(rows: &[Value], key: &str, spec: &Rollup) -> Result<Value> {
+    if rows.len() > spec.input_limit {
+        return Err(failure("range_error", "Rollup exceeds its input bound"));
+    }
+    let mut groups: BTreeMap<&str, (usize, i64, Vec<i64>)> = BTreeMap::new();
+    for row in rows {
+        let name = row
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| failure("invalid_value", "Missing rollup key"))?;
+        let tie = integer(&row[&spec.tie])?;
+        let group = groups
+            .entry(name)
+            .or_insert_with(|| (0, tie, vec![0; spec.totals.len()]));
+        group.0 += 1;
+        group.1 = group.1.min(tie);
+        for (field, sum) in spec.totals.iter().zip(&mut group.2) {
+            *sum = sum
+                .checked_add(integer(&row[field])?)
+                .ok_or_else(|| failure("range_error", "Rollup total overflow"))?;
+        }
+    }
+    let mut results = groups
+        .into_iter()
+        .map(|(name, (count, tie, totals))| {
+            let mut row = Row::new();
+            row.insert("$key".to_owned(), json!(name));
+            row.insert("count".to_owned(), json!(count));
+            for (field, total) in spec.totals.iter().zip(totals) {
+                row.insert(field.clone(), integer_result(Some(total))?);
+            }
+            Ok((row, tie))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    results.sort_by(|(left, left_tie), (right, right_tie)| {
+        compare_columns(&spec.sort, |field| compare(&left[field], &right[field]))
+            .then_with(|| left_tie.cmp(right_tie))
+            .then_with(|| compare(&left["$key"], &right["$key"]))
+    });
+    Ok(Value::Array(
+        results
+            .into_iter()
+            .take(spec.limit)
+            .map(|(row, _)| Value::Object(row))
+            .collect(),
+    ))
 }
 
 fn datum(key: &str, row: &Row, name: &str) -> Value {
@@ -755,7 +909,7 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
         })
         .transpose()?;
     let relation = context.relation(name)?;
-    let mut rows: Vec<_> = relation
+    let rows = relation
         .as_deref()
         .into_iter()
         .flatten()
@@ -774,8 +928,12 @@ fn rows(context: &Context, name: &str, query: &Query) -> Result<Value> {
                         .is_some_and(|related| table.allows_read(context.actor, key, related))
                 })
             })
-        })
-        .collect();
+        });
+    let mut rows: Vec<_> = if query.columns.is_empty() {
+        rows.take(query.limit).collect()
+    } else {
+        rows.collect()
+    };
     if !query.columns.is_empty() {
         rows.sort_by(|(left_key, left), (right_key, right)| {
             compare_columns(&query.columns, |field| {

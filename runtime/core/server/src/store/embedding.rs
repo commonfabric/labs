@@ -129,9 +129,61 @@ impl Declaration {
     }
 }
 
+/// Retain the executable identity of a pre-binding store so its receipts and
+/// vector index continue to address the same admitted plan.
+pub(super) fn restore_identity(program: &mut Program, persisted: &str) -> Result<()> {
+    if program.digest == persisted || program.embedding.is_none() {
+        return Ok(());
+    }
+    let mut legacy = program.plan.clone();
+    let removed = legacy
+        .as_object_mut()
+        .and_then(|plan| plan.remove("embedding"));
+    if removed.is_none() || hash(legacy.to_string().as_bytes()) != persisted {
+        return Err(Failure::new(
+            409,
+            "Conflicting installed embedding identity",
+        ));
+    }
+    program.plan = legacy;
+    program.digest = persisted.to_owned();
+    Ok(())
+}
+
+pub(super) fn pin(db: &Connection, workload: &str, program: &Program) -> Result<()> {
+    let bound = program.embedding.as_ref().map(|binding| {
+        hash(
+            json!(["embedding-binding/v1", program.digest, binding])
+                .to_string()
+                .as_bytes(),
+        )
+    });
+    let old: Option<String> = db
+        .query_row(
+            "SELECT binding FROM crr_embedding_bindings WHERE workload=?1",
+            [workload],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(old) = old {
+        if bound.as_deref() != Some(old.as_str()) {
+            return Err(Failure::new(409, "Conflicting installed embedding binding"));
+        }
+    } else if let Some(bound) = bound {
+        db.execute(
+            "INSERT INTO crr_embedding_bindings VALUES(?1,?2)",
+            params![workload, bound],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS crr_embedding_jobs(
+        "CREATE TABLE IF NOT EXISTS crr_embedding_bindings(
+            workload TEXT PRIMARY KEY, binding TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_embedding_jobs(
             id TEXT PRIMARY KEY REFERENCES crr_outbox(id),
             workload TEXT NOT NULL, row_key TEXT NOT NULL, model TEXT NOT NULL,
             dimension INTEGER NOT NULL, generation INTEGER NOT NULL,
@@ -337,11 +389,12 @@ pub(super) fn read(
     let public = !super::has_cfc_metadata(tx)?;
     if public && let Some(profile) = profile.filter(|profile| binding.supports(profile)) {
         let index = index(name, program, profile, generation(tx)?);
-        for neighbor in cache.query(tx, index, Metric::Euclidean, binding.limit, || {
+        let neighbors = cache.query(tx, index, Metric::Euclidean, binding.limit, || {
             profile
                 .vector(&binding.target)
                 .ok_or_else(|| Failure::new(500, "Invalid embedding search target"))
-        })? {
+        })?;
+        for neighbor in neighbors.iter() {
             let row = row_storage::seek(tx, name, "", &binding.relation, &neighbor.key)?
                 .ok_or_else(|| Failure::new(500, "Missing embedding source row"))?;
             hits.push(Nearest::hit(&neighbor.key, &row, neighbor.distance));
@@ -352,7 +405,9 @@ pub(super) fn read(
             "SELECT revision FROM spaces WHERE workload=? AND scope=''",
             [name],
             |row| row.get(0),
-        )?
+        )
+        .optional()?
+        .unwrap_or(0i64)
     } else {
         0i64
     };

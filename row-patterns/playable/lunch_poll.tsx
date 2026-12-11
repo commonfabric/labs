@@ -16,6 +16,7 @@ import {
   rankedRows,
   requestId,
   require,
+  rollupBy,
   rowKey,
   seedRows,
   submit,
@@ -92,6 +93,14 @@ interface RankedOption extends OptionCard {
   yellow: Integer;
 }
 
+interface PlaceStat {
+  $key: string;
+  count: Integer;
+  green: Integer;
+  yellow: Integer;
+  red: Integer;
+}
+
 interface Visible {
   options: OptionCard[];
   joined: boolean;
@@ -102,6 +111,7 @@ interface Visible {
   ranking: RankedOption[];
   recentVisits: ({ $key: string } & Visit)[];
   visitCount: Integer;
+  placeStats: PlaceStat[];
 }
 
 interface Verbs {
@@ -114,6 +124,7 @@ interface Verbs {
   removeOption: Verb<{ optionId: string }>;
   resetVotes: Verb<Record<string, never>>;
   logVisit: Verb<{ optionId: string }>;
+  logVisitOn: Verb<{ optionId: string; day: Integer }>;
   removeVisit: Verb<{ visitId: string }>;
 }
 
@@ -327,6 +338,48 @@ const logVisit = handler<
   });
 });
 
+const logVisitOn = handler<
+  { optionId: string; day: Integer },
+  Pick<Poll, "hosts" | "options" | "periodRound" | "periodVotes" | "visits">
+>((
+  event,
+  { hosts, options, periodRound, periodVotes, visits },
+  { issuer, utcDay },
+) => {
+  require(hosts.hasKey(issuer));
+  require(
+    hosts.field(issuer, "epoch") === hosts.reduce(
+      (latest, claim) => Math.max(latest, claim.epoch),
+      hosts[0]?.epoch ?? 0,
+    ),
+  );
+  require(utcDay !== 0);
+  require(event.day >= 1 && event.day <= utcDay);
+  require(options.hasKey(event.optionId));
+  require(visits.length !== 200);
+  const round = periodRound.hasKey("active")
+    ? periodRound.field("active", "round")!
+    : 0;
+  visits.putKey(requestId(), {
+    title: options.field(event.optionId, "title")!,
+    ordinal: visits.reduce((latest, visit) =>
+      Math.max(latest, visit.ordinal), visits[0]?.ordinal ?? 0) + 1,
+    day: event.day,
+    green: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "green"
+    ).length,
+    yellow: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "yellow"
+    ).length,
+    red: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "red"
+    ).length,
+  });
+});
+
 const removeVisit = handler<
   { visitId: string },
   Pick<Poll, "hosts" | "visits">
@@ -415,9 +468,18 @@ export default pattern<Poll, Output>((
     })).toSorted((a, b) =>
       (a.red - b.red) || (b.green - a.green) || (a.ordinal - b.ordinal)
     ),
+    placeStats: rollupBy(
+      visits,
+      "title",
+      ["green", "yellow", "red"],
+      ["count", "green"],
+      "ordinal",
+      200,
+      5,
+    ),
     visitCount: visits.length,
     recentVisits: visits.toSorted((a, b) =>
-      (b.ordinal - a.ordinal) || compareRowKeys(a, b)
+      (b.day - a.day) || (b.ordinal - a.ordinal) || compareRowKeys(a, b)
     ).slice(0, 8).map((visit) => ({
       $key: rowKey(visit),
       title: visit.title,
@@ -428,6 +490,13 @@ export default pattern<Poll, Output>((
       red: visit.red,
     })),
     logVisit: logVisit({ hosts, options, periodRound, periodVotes, visits }),
+    logVisitOn: logVisitOn({
+      hosts,
+      options,
+      periodRound,
+      periodVotes,
+      visits,
+    }),
     removeVisit: removeVisit({ hosts, visits }),
     join: join({ roster, hosts }),
     claimHost: claimHost({ roster, hosts }),
@@ -478,9 +547,9 @@ export default pattern<Poll, Output>((
             </section>
           )}
         {view.ranking.some((tally) =>
-          tally.red + tally.green + tally.yellow
-        ) &&
-          (
+            tally.red + tally.green + tally.yellow
+          )
+          ? (
             <section className="poll-leader" aria-label="Top choice">
               <p className="poll-label">
                 <span aria-hidden="true">🏆</span> Top choice
@@ -494,6 +563,16 @@ export default pattern<Poll, Output>((
                 {view.ranking[0]?.red ?? 0}
                 {" ruled out"}
               </p>
+            </section>
+          )
+          : (
+            <section
+              className="poll-leader poll-leader-empty"
+              aria-label="Poll tally"
+            >
+              <p className="poll-label">Current tally</p>
+              <h3>No votes yet</h3>
+              <p className="meta">Vote to reveal the top choice.</p>
             </section>
           )}
         {view.options.length && (
@@ -595,6 +674,41 @@ export default pattern<Poll, Output>((
             </ol>
           </section>
         )}
+        {view.placeStats.length && (
+          <section className="panel poll-stats" aria-label="Lunch stats">
+            <h2>
+              <span aria-hidden="true">📊</span> Lunch stats
+            </h2>
+            <ol>
+              {view.placeStats.map((place) => (
+                <li key={place.$key}>
+                  <span className="poll-place-title">{place.$key}</span>
+                  <span aria-label={place.count + " visits"}>
+                    {place.count + "×"}
+                  </span>
+                  <span
+                    className="poll-tally green"
+                    aria-label={place.green + " liked"}
+                  >
+                    {place.green}
+                  </span>
+                  <span
+                    className="poll-tally yellow"
+                    aria-label={place.yellow + " neutral"}
+                  >
+                    {place.yellow}
+                  </span>
+                  <span
+                    className="poll-tally red"
+                    aria-label={place.red + " ruled out"}
+                  >
+                    {place.red}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )}
         {view.joined && (
           <section
             className="panel poll-host-controls"
@@ -613,6 +727,33 @@ export default pattern<Poll, Output>((
                       Add option
                     </button>
                   </form>
+                  {view.visitCount === 200 ? null : (
+                    <form
+                      className="form poll-backdate"
+                      onSubmit={submit(verbs.logVisitOn)}
+                    >
+                      <label className="field">
+                        Restaurant<select name="optionId">
+                          {view.options.map((option) => (
+                            <option key={option.$key} value={option.$key}>
+                              {option.title}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="field">
+                        Visit date<input
+                          type="date"
+                          name="day"
+                          required
+                          data-poll-visit-date=""
+                        />
+                      </label>
+                      <button type="submit" className="primary">
+                        Record dated visit
+                      </button>
+                    </form>
+                  )}
                   <details>
                     <summary>Reset votes</summary>
                     <p>Clear current votes for every participant?</p>

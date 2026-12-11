@@ -12,7 +12,7 @@ use super::view_clock::{MILLIS_PER_DAY, host_millis};
 pub(super) fn supported(program: &Program) -> bool {
     matches!(
         program.digest.as_str(),
-        super::upgrade::LUNCH_V6 | super::upgrade::LUNCH_V7
+        super::upgrade::LUNCH_V6 | super::upgrade::LUNCH_V7 | super::upgrade::LUNCH_V8
     )
 }
 

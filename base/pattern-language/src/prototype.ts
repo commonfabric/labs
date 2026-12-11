@@ -58,6 +58,17 @@ export declare function countBy<Row extends object, Field extends keyof Row>(
   field: Field,
 ): { key: Row[Field]; count: Integer }[];
 
+/** Groups visible records by string key and returns bounded integer totals. */
+export declare function rollupBy<Row extends object, Total extends keyof Row>(
+  rows: readonly Row[],
+  key: keyof Row,
+  totals: readonly Total[],
+  descending: readonly ("count" | Total)[],
+  tie: keyof Row,
+  inputLimit: number,
+  outputLimit: number,
+): ({ $key: string; count: Integer } & Record<Total, Integer>)[];
+
 /** An existing same-relation wire link. The empty string denotes no parent. */
 export type LocalRowLink = string;
 

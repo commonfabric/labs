@@ -39,6 +39,25 @@ pub(super) fn check_catalog(db: &Connection, seeds: &BTreeMap<String, Program>) 
                 "Catalog partition or prediction mode differs from this store",
             ));
         }
+        if program.embedding.is_some() {
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT plan_hash FROM spaces WHERE workload=?1 AND scope=''",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored
+                .as_ref()
+                .is_some_and(|digest| digest != &program.digest)
+            {
+                return Err(Failure::new(
+                    409,
+                    "Configured embedding query differs from the stored identity",
+                ));
+            }
+        }
+        super::embedding::pin(&tx, id, program)?;
     }
     tx.commit()?;
     Ok(())
@@ -49,14 +68,17 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
         "CREATE TABLE IF NOT EXISTS crr_installed_patterns(
         name TEXT PRIMARY KEY, digest TEXT NOT NULL, artifact TEXT NOT NULL)",
     )?;
-    let mut query = db.prepare("SELECT name, digest, artifact FROM crr_installed_patterns")?;
+    let tx = db.unchecked_transaction()?;
+    let mut query = tx.prepare("SELECT name, digest, artifact FROM crr_installed_patterns")?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
         let name: String = row.get(0)?;
         let digest: String = row.get(1)?;
         let artifact: Artifact = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let owner = super::scalar_observation::owner(db, &name)?;
-        let program = artifact.verified_program(owner.is_some(), false)?;
+        let owner = super::scalar_observation::owner(&tx, &name)?;
+        let mut program = artifact.verified_program(owner.is_some(), false)?;
+        super::embedding::restore_identity(&mut program, &digest)?;
+        super::embedding::pin(&tx, &name, &program)?;
         if owner.is_some() != program.observation.is_some() {
             return Err(Failure::new(
                 409,
@@ -67,6 +89,9 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
             return Err(Failure::new(409, "Conflicting installed plan identity"));
         }
     }
+    drop(rows);
+    drop(query);
+    tx.commit()?;
     Ok(())
 }
 
@@ -299,6 +324,12 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        if let Some((digest, body)) = &prior
+            && body == &encoded
+        {
+            super::embedding::restore_identity(&mut program, digest)?;
+            super::embedding::pin(&tx, name, &program)?;
+        }
         if prior.is_some() || self.programs.contains_key(name) {
             if prior
                 .as_ref()
@@ -332,6 +363,7 @@ impl Store {
         super::locked_primitive::install(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
         open_space(&tx, name, observation_owner.unwrap_or(""), &program)?;
+        super::embedding::pin(&tx, name, &program)?;
         tx.execute(
             "INSERT INTO crr_installed_patterns VALUES(?,?,?)",
             params![name, program.digest, encoded],

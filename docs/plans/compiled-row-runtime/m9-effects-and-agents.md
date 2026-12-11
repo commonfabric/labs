@@ -290,6 +290,16 @@ and latest request still match. A newer write or delete invalidates the prior
 result in the ordinary commit. Switching the configured model starts a separate
 index namespace.
 
+Explicit and scheduled dispatch use the same current binding, writer, job,
+model, dimension and restore-generation checks. A queued stale request settles
+without opening the connector and the dispatcher continues to the next request.
+Fresh installed plan identities include the verified embedding declaration, so
+query target and window limit participate in the digest. Reopening a legacy
+operator-installed pattern pins its previously retained declaration and keeps
+the old plan and vector index identity for exact replay. A legacy developer
+catalog kept only a raw plan digest, with no retained declaration to verify.
+The host refuses to adopt an unproven query for that existing catalog workload.
+
 The HTTP fixture checks restart and exact provider identity, stale completion
 after replacement and delete, invalid responses, refusal with protected policy,
 and agreement with an independent exact nearest calculation. On a disposable

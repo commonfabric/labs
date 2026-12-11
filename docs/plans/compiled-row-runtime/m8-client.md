@@ -68,6 +68,17 @@ M8.7 last.
   component for the new client holds no file of `runtime-client`,
   `runner`, or `html`. The ceiling on the whole client is M8.5's test.
 
+The installed occurrence-card fixture binds the original `cf-checkbox` to
+a keyed child's stored Boolean through the existing lazy component handle.
+Its action uses the same verified owner token as the sibling button. The
+[Chromium rehearsal](../../../runtime/core/tests/composition/child_occurrences.py)
+exercises the original button, keyboard and pointer checkbox changes, stable
+element and row identity after reorder, and state after host reopen. A second
+actor and a read-only session cannot use the captured action token. The
+fixture keeps its existing executable plan and field lock. The checkbox is
+part of the newly installed display fragment. Previously installed consumers
+keep their pinned provider fragment.
+
 ### M8.4 Pending events
 
 - [ ] **Goal.** A handler whose lookups the client holds runs locally in

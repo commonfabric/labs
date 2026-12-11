@@ -440,3 +440,71 @@ fn numeric_folds_share_fuel_within_an_event_but_not_across_events() {
     let view = evaluate(request("read", plan, snapshot(4_096), "ada", "writer"));
     assert_eq!(view["view"], json!({"credit":4096.0,"debit":4096.0}));
 }
+
+#[test]
+fn rollup_is_bounded_and_aggregates_only_the_viewers_rows() {
+    let mut authored = plan();
+    authored["events"] = json!({});
+    authored["tables"]["notes"]["fields"]["ordinal"] = json!("integer");
+    authored["view"]["rollup"] = json!({
+        "$":"rollup","rows":{"$":"rows","table":"notes"},
+        "key":"body","totals":["rank"],"sort":[{"field":"count","desc":true},{"field":"rank","desc":true}],
+        "tie":"ordinal","inputLimit":5,"limit":3
+    });
+    let stored = json!({"notes":{
+        "[\"ada\",\"a\"]":{"issuer":"ada","body":"red","rank":4,"ordinal":5},
+        "[\"ada\",\"b\"]":{"issuer":"ada","body":"red","rank":1,"ordinal":3},
+        "[\"ada\",\"c\"]":{"issuer":"ada","body":"blue","rank":5,"ordinal":2},
+        "[\"ada\",\"d\"]":{"issuer":"ada","body":"green","rank":5,"ordinal":1},
+        "[\"bea\",\"e\"]":{"issuer":"bea","body":"red","rank":100,"ordinal":0}
+    }});
+    let reply = evaluate(request(
+        "read",
+        authored.clone(),
+        stored.clone(),
+        "ada",
+        "reader",
+    ));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        reply["view"]["rollup"],
+        json!([
+            {"$key":"red","count":2,"rank":5},
+            {"$key":"green","count":1,"rank":5},
+            {"$key":"blue","count":1,"rank":5}
+        ])
+    );
+    assert_eq!(
+        evaluate(request(
+            "read",
+            authored.clone(),
+            stored.clone(),
+            "bea",
+            "reader"
+        ))["view"]["rollup"],
+        json!([{"$key":"red","count":1,"rank":100}])
+    );
+    assert_eq!(
+        evaluate(request(
+            "read",
+            authored.clone(),
+            stored.clone(),
+            "elsewhere",
+            "reader"
+        ))["view"]["rollup"],
+        json!([])
+    );
+    authored["view"]["rollup"]["inputLimit"] = json!(3);
+    assert_eq!(
+        evaluate(request(
+            "read",
+            authored.clone(),
+            stored.clone(),
+            "ada",
+            "reader"
+        ))["error"]["code"],
+        "range_error"
+    );
+    authored["view"]["rollup"]["totals"] = json!(["body"]);
+    assert!(CompiledPlan::compile(authored).is_err());
+}

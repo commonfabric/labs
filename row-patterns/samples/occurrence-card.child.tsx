@@ -54,6 +54,12 @@ export const Card = childPattern(
       <button type="button" onClick={() => verbs.setDone({ done: !item.done })}>
         {item.done ? "Reopen" : "Complete"}
       </button>
+      <cf-checkbox
+        checked={item.done}
+        oncf-change={() => verbs.setDone({ done: !item.done })}
+      >
+        {"Completed " + item.title}
+      </cf-checkbox>
     </article>
   ),
   { relation: "progress", defaults: { done: false } },

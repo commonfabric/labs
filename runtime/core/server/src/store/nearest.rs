@@ -1,6 +1,9 @@
 //! Maintains and queries the derived nearest index in the ordinary row transaction.
 
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, VecDeque},
+};
 
 use commonfabric_core_engine::Nearest;
 use commonfabric_core_oplib::{Fuel, vector::Vector};
@@ -13,6 +16,8 @@ use crate::{Failure, Result};
 
 const CLASS: u32 = 0;
 const SCAN_FUEL: u64 = 8_000_000;
+const CACHE_WINDOWS: usize = 16;
+const CACHE_BYTES: usize = 1024 * 1024;
 
 fn index(name: &str, program: &Program, scope: &str, issuer: &str) -> String {
     // Delimited canonical encoding keeps the plan and actor namespaces separate.
@@ -125,10 +130,35 @@ pub(super) fn apply(
     Ok(())
 }
 
-#[derive(Default)]
-pub(super) struct Cache(Option<(String, Window)>);
+struct CachedWindow {
+    window: Window,
+    bytes: usize,
+}
+
+pub(super) struct Cache {
+    windows: VecDeque<CachedWindow>,
+    capacity: usize,
+    byte_budget: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self::bounded(CACHE_WINDOWS, CACHE_BYTES)
+    }
+}
 
 impl Cache {
+    pub(super) fn bounded(capacity: usize, byte_budget: usize) -> Self {
+        Self {
+            windows: VecDeque::new(),
+            capacity,
+            byte_budget,
+        }
+    }
+
+    /// The verified index namespace binds the plan and its fixed query, plus
+    /// the authorized scope or issuer. Window checks the committed revision
+    /// of the selected class again in the current SQLite snapshot.
     pub(super) fn query(
         &mut self,
         tx: &Transaction<'_>,
@@ -136,16 +166,33 @@ impl Cache {
         metric: commonfabric_core_oplib::vector::Metric,
         limit: usize,
         target: impl FnOnce() -> Result<Vector>,
-    ) -> Result<&[Neighbor]> {
-        if self.0.as_ref().is_none_or(|(active, _)| *active != index) {
-            self.0 = Some((
-                index.clone(),
-                Window::new(index, BTreeSet::from([CLASS]), target()?, metric, limit),
-            ));
-        }
-        let (_, window) = self.0.as_mut().unwrap();
+    ) -> Result<Cow<'_, [Neighbor]>> {
+        let found = self
+            .windows
+            .iter()
+            .position(|entry| entry.window.index_id() == index);
+        let mut window = match found.and_then(|at| self.windows.remove(at)) {
+            Some(cached) => cached.window,
+            None => Window::new(index, BTreeSet::from([CLASS]), target()?, metric, limit),
+        };
         window.update_in(tx, &mut Fuel::new(SCAN_FUEL))?;
-        Ok(window.rows())
+        let bytes = window.retained_bytes();
+        if self.capacity == 0 || bytes > self.byte_budget {
+            return Ok(Cow::Owned(window.into_rows()));
+        }
+
+        let mut used: usize = self.windows.iter().map(|entry| entry.bytes).sum();
+        while self.windows.len() >= self.capacity || used > self.byte_budget - bytes {
+            used -= self
+                .windows
+                .pop_front()
+                .expect("cache exceeds a bound")
+                .bytes;
+        }
+        self.windows.push_back(CachedWindow { window, bytes });
+        Ok(Cow::Borrowed(
+            self.windows.back().expect("just inserted").window.rows(),
+        ))
     }
 }
 
@@ -165,7 +212,7 @@ pub(super) fn read(
         if nearest.issuer_only { viewer } else { "" },
     );
     let mut hits = Vec::new();
-    for neighbor in cache.query(tx, index, nearest.metric, nearest.limit, || {
+    let neighbors = cache.query(tx, index, nearest.metric, nearest.limit, || {
         let components = nearest
             .target
             .components()
@@ -174,7 +221,8 @@ pub(super) fn read(
             .collect::<Vec<_>>();
         Vector::new("numbers", &components, &mut Fuel::new(32))
             .map_err(|_| Failure::new(500, "Invalid verified target vector"))
-    })? {
+    })?;
+    for neighbor in neighbors.iter() {
         let row = row_storage::seek(tx, name, scope, &nearest.relation, &neighbor.key)?
             .ok_or_else(|| Failure::new(500, "Missing nearest source row"))?;
         if nearest.issuer_only && issuer(nearest, &row)? != viewer {
@@ -198,6 +246,7 @@ mod tests {
     };
 
     const WORKLOAD: &str = "nearest-probe";
+    const SECOND: &str = "nearest-probe-sibling";
 
     thread_local! {
         static INDEX_SCANS: Cell<usize> = const { Cell::new(0) };
@@ -222,38 +271,42 @@ mod tests {
             "initial":{},"events":{},
             "view":{"hits":{"$":"nearest","table":"points","columns":["n"],"target":[0],"metric":"euclidean","limit":2}}
         }), false, false).unwrap();
-        Store::open(path, BTreeMap::from([(WORKLOAD.into(), program)])).unwrap()
+        Store::open(
+            path,
+            BTreeMap::from([(WORKLOAD.into(), program.clone()), (SECOND.into(), program)]),
+        )
+        .unwrap()
     }
 
-    fn seed(store: &mut Store, count: u64, commit: bool) {
-        let program = &store.programs[WORKLOAD];
+    fn seed(store: &mut Store, workload: &str, count: u64, commit: bool) {
+        let program = &store.programs[workload];
         let tx = store.db.transaction().unwrap();
-        open_space(&tx, WORKLOAD, "", program).unwrap();
+        open_space(&tx, workload, "", program).unwrap();
         for index in 0..count {
             let key = json!(["alice", index.to_string()]).to_string();
             let row = json!({"issuer":"alice", "n":index + 2});
             apply(
                 &tx,
-                WORKLOAD,
+                workload,
                 "",
                 program,
                 &json!([{"table":"points","key":key,"row":row}]),
             )
             .unwrap();
-            row_storage::write(&tx, WORKLOAD, "", "points", &key, row.as_object()).unwrap();
+            row_storage::write(&tx, workload, "", "points", &key, row.as_object()).unwrap();
 
             // An equally large separate issuer partition includes a winning vector.
             let key = json!(["bob", index.to_string()]).to_string();
             let row = json!({"issuer":"bob","n":index});
             apply(
                 &tx,
-                WORKLOAD,
+                workload,
                 "",
                 program,
                 &json!([{"table":"points","key":key,"row":row}]),
             )
             .unwrap();
-            row_storage::write(&tx, WORKLOAD, "", "points", &key, row.as_object()).unwrap();
+            row_storage::write(&tx, workload, "", "points", &key, row.as_object()).unwrap();
         }
         if commit {
             tx.commit().unwrap();
@@ -267,14 +320,14 @@ mod tests {
         let temp = TempDirectory::new();
         let path = temp.0.join("nearest.sqlite");
         let mut store = open(&path);
-        seed(&mut store, 2, false);
+        seed(&mut store, WORKLOAD, 2, false);
         let viewer = Session {
             id: "alice".into(),
             role: Role::Reader,
         };
         let first = store.read_as(WORKLOAD, &viewer, None).unwrap();
         assert!(first.reply["view"]["hits"].as_array().unwrap().is_empty());
-        seed(&mut store, 3, true);
+        seed(&mut store, WORKLOAD, 3, true);
         let updated = store.read_as(WORKLOAD, &viewer, None).unwrap();
         assert_eq!(updated.reply["view"]["hits"][0]["row"]["n"], 2);
         drop(store);
@@ -282,6 +335,139 @@ mod tests {
         assert_eq!(
             store.read_as(WORKLOAD, &viewer, None).unwrap().reply,
             updated.reply
+        );
+    }
+
+    fn viewers() -> [Session; 2] {
+        ["alice", "bob"].map(|id| Session {
+            id: id.into(),
+            role: Role::Reader,
+        })
+    }
+
+    #[test]
+    fn separate_authorized_partitions_reuse_only_their_current_windows() {
+        let temp = TempDirectory::new();
+        let mut store = open(&temp.0.join("nearest.sqlite"));
+        for name in [WORKLOAD, SECOND] {
+            seed(&mut store, name, 4, true);
+        }
+        let viewers = viewers();
+        let queries = [
+            (WORKLOAD, &viewers[0]),
+            (SECOND, &viewers[0]),
+            (WORKLOAD, &viewers[1]),
+            (SECOND, &viewers[1]),
+        ];
+        let read = |store: &mut Store, (name, viewer): (&str, &Session)| {
+            store.read_as(name, viewer, None).unwrap().reply["view"]["hits"].clone()
+        };
+        store.db.trace(Some(trace));
+        INDEX_SCANS.set(0);
+        let initial = queries.map(|query| read(&mut store, query));
+        assert_eq!(INDEX_SCANS.get(), 4);
+        assert_eq!(initial[0][0]["row"]["n"], 2);
+        assert_eq!(initial[2][0]["row"]["n"], 0);
+        for (query, expected) in queries.into_iter().zip(&initial) {
+            assert_eq!(read(&mut store, query), *expected);
+        }
+        assert_eq!(INDEX_SCANS.get(), 4);
+        let tx = store.db.transaction().unwrap();
+        let key = json!(["alice", "0"]).to_string();
+        let row = json!({"issuer":"alice","n":500});
+        apply(
+            &tx,
+            WORKLOAD,
+            "",
+            &store.programs[WORKLOAD],
+            &json!([{"table":"points","key":key,"row":row}]),
+        )
+        .unwrap();
+        row_storage::write(&tx, WORKLOAD, "", "points", &key, row.as_object()).unwrap();
+        tx.commit().unwrap();
+
+        for (query, expected) in queries[1..].iter().copied().zip(&initial[1..]) {
+            assert_eq!(read(&mut store, query), *expected);
+        }
+        assert_eq!(INDEX_SCANS.get(), 4);
+        assert_eq!(read(&mut store, queries[0])[0]["row"]["n"], 3);
+        assert_eq!(INDEX_SCANS.get(), 5);
+    }
+
+    #[test]
+    fn retention_bounds_keep_recent_queries_and_skip_oversized_windows() {
+        let temp = TempDirectory::new();
+        let mut store = open(&temp.0.join("nearest.sqlite"));
+        let tx = store.db.transaction().unwrap();
+        let mut cache = Cache::bounded(2, 1024);
+        let query = |cache: &mut Cache, index: &str| {
+            let rows = cache
+                .query(
+                    &tx,
+                    index.into(),
+                    commonfabric_core_oplib::vector::Metric::Euclidean,
+                    2,
+                    || Ok(Vector::new("numbers", &[0.0], &mut Fuel::new(2)).unwrap()),
+                )
+                .unwrap();
+            matches!(rows, Cow::Borrowed(_))
+        };
+        for key in ["a", "b", "a", "c"] {
+            assert!(query(&mut cache, key));
+        }
+        assert_eq!(cache.windows[0].window.index_id(), "a");
+        assert_eq!(cache.windows[1].window.index_id(), "c");
+        assert!(!query(&mut cache, &"oversized".repeat(128)));
+        assert_eq!(cache.windows.len(), 2);
+
+        let mut small = Cache::bounded(16, cache.windows[0].bytes);
+        assert!(query(&mut small, "a"));
+        assert!(query(&mut small, "b"));
+        assert_eq!(small.windows.len(), 1);
+        assert_eq!(small.windows[0].window.index_id(), "b");
+    }
+
+    #[test]
+    #[ignore = "local alternating nearest windows benchmark"]
+    fn measure_alternating_nearest_windows() {
+        let temp = TempDirectory::new();
+        let path = temp.0.join("nearest.sqlite");
+        let mut store = open(&path);
+        for name in [WORKLOAD, SECOND] {
+            seed(&mut store, name, 10_000, true);
+        }
+        drop(store);
+        let [alice, bob] = viewers();
+        let work = [
+            (WORKLOAD, &alice),
+            (SECOND, &alice),
+            (WORKLOAD, &bob),
+            (SECOND, &bob),
+        ];
+        let sample = |capacity| {
+            let mut store = open(&path);
+            store
+                .shared_views
+                .bound_nearest_for_test(capacity, CACHE_BYTES);
+            store.db.trace(Some(trace));
+            INDEX_SCANS.set(0);
+            SNAPSHOT_LOADS.set(0);
+            let start = Instant::now();
+            let mut views = Vec::new();
+            for _ in 0..20 {
+                for (name, viewer) in work {
+                    views.push(store.read_as(name, viewer, None).unwrap().reply["view"].clone());
+                }
+            }
+            assert_eq!(SNAPSHOT_LOADS.get(), 0);
+            (views, INDEX_SCANS.get(), start.elapsed())
+        };
+        let (old, old_scans, old_time) = sample(1);
+        let (new, new_scans, new_time) = sample(CACHE_WINDOWS);
+        assert_eq!(old, new);
+        assert_eq!((old_scans, new_scans), (80, 4));
+        println!(
+            "nearest queries=80 vectors_per_partition=10000 old_scans={old_scans} old={old_time:?} retained_scans={new_scans} retained={new_time:?}"
         );
     }
 
@@ -296,7 +482,7 @@ mod tests {
             let temp = TempDirectory::new();
             let path = temp.0.join("nearest.sqlite");
             let mut store = open(&path);
-            seed(&mut store, count, true);
+            seed(&mut store, WORKLOAD, count, true);
             drop(store);
             let mut store = open(&path);
             store.db.trace(Some(trace));
