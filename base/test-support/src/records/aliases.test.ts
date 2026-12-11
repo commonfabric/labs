@@ -485,5 +485,19 @@ describe("aliases", () => {
       await expect(loadAliasResolver(file)).rejects
         .toThrow("is not an alias directory");
     });
+
+    it("throws a failure to look at the path rather than reading it as absent", async () => {
+      // A directory nobody may enter hides what is inside it, which is not
+      // the same as there being nothing there.
+      const locked = join(directory, "locked");
+      await Deno.mkdir(join(locked, "aliases"), { recursive: true });
+      await Deno.chmod(locked, 0o000);
+      try {
+        await expect(loadAliasResolver(join(locked, "aliases"))).rejects
+          .toThrow(Deno.errors.PermissionDenied);
+      } finally {
+        await Deno.chmod(locked, 0o700);
+      }
+    });
   });
 });
