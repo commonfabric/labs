@@ -57,9 +57,15 @@ export interface Writable<T> {
   readonly set: (value: T) => void;
 }
 
+/** A non-callable marker for a verb whose event contains `null`. */
+interface InvalidVerb {
+  /** Distinguishes the marker from a bound handler. */
+  readonly [verb]: false;
+}
+
 /** Finds explicit nulls in data, including writable fields and verb events. */
 type ContainsNull<T, Seen = never> = unknown extends T ? false
-  : T extends null ? true
+  : T extends null | InvalidVerb ? true
   : T extends Seen ? false
   : T extends { readonly [field]: true; get(): infer Value }
     ? ContainsNull<Value, Seen | T>
@@ -145,10 +151,9 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = ((event: Event) => void) & {
-  /** Carries the payload check into the contextual type of an export. */
-  readonly [verb]: IsStoredType<Event>;
-};
+export type Verb<Event> = IsStoredType<Event> extends true
+  ? ((event: Event) => void) & { readonly [verb]: true }
+  : InvalidVerb;
 
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
   readonly __ct_cfc__?: Pick<
@@ -227,19 +232,34 @@ type StoredOutput = {
     | (Key extends symbol ? JSXElement : never);
 };
 
-/** Context for the body's result, including the view and policy metadata. */
-type PatternOutput<Output> =
-  & Output
-  & (
-    [keyof Output] extends [never] ? StoredOutput
-      : { readonly [UI]?: JSXElement; readonly __ct_cfc__?: unknown }
-  );
+/** Gives broad output fields a stored shape and preserves callable fields. */
+type StoredOutputField<Value> = unknown extends Value ? StoredOutputValue
+  : Value extends (...args: never[]) => unknown ? Value
+  : Value extends object
+    ? [keyof Value] extends [never] ? StoredOutput : StoredOutputFields<Value>
+  : Value;
+
+/** Checks only declared fields, preserving optional fields and tuple positions. */
+type StoredOutputFields<Value> = {
+  [Key in keyof Value]: Key extends typeof UI | "__ct_cfc__" ? Value[Key]
+    : StoredOutputField<Value[Key]>;
+};
+
+/** Context for each branch of the body's result, including view and metadata. */
+type PatternOutput<Output> = Output extends unknown ?
+    & Output
+    & ([keyof Output] extends [never] ? StoredOutput
+      : StoredOutputFields<Output> & {
+        readonly [UI]?: JSXElement;
+        readonly __ct_cfc__?: unknown;
+      })
+  : never;
 
 /**
  * Declares a pattern whose body can be evaluated for a viewer.
  * Inference checks the body's full return type. Explicit output declarations
- * check the declared data types. An output type without keys gives the return
- * value a recursive context for its stored fields.
+ * check their declared fields. Broadly typed fields and keyless results give
+ * the return value a recursive context for stored data.
  */
 export declare function pattern<
   Input extends object,
@@ -261,7 +281,7 @@ export declare function pattern<
     & ((
       input: PatternState<Input>,
       context: PatternContext,
-    ) => PatternOutput<NoInfer<Output>>)
+    ) => NoInfer<PatternOutput<Output>>)
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>,
 ): Pattern<Input, Output>;

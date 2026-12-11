@@ -1,34 +1,40 @@
 # Compiled row authoring types
 
-Import declarations from `@commonfabric/pattern-language`. The TypeScript
-compiler checks the shapes in the source. The language checker and runtime
-handle symbol resolution, reference provenance, default and scope semantics, and
-policy enforcement. The package uses the policy definitions in
-`@commonfabric/api/cfc-authoring`.
+Import declarations from `@commonfabric/pattern-language`. TypeScript checks
+assignability and the data types visible at these declarations. The planned
+[L.3 strict checker](../../docs/plans/compiled-row-runtime/language-lane.md#l3-the-strict-checker)
+checks the source against the compiled-row language rules, including
+restrictions on stored values, symbol resolution, and reference provenance.
+Those rules disallow `any` and reserve `unknown` for opaque values. The package
+uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
-`undefined` is the only empty value of stored state. A row, input, output, event
-payload, or query parameter whose data type includes `null` is a compile error.
-`null` remains a distinct JavaScript value inside functions and in decoded
-external data. Map it to `undefined` or another permitted value before passing
-it into stored state. Creation inputs may omit fields whose types include
-`undefined` or declare a `Default<T, Value>`.
+The authoring declarations use `undefined` as the empty stored value. They
+reject nullable data types where TypeScript can see them, including in rows,
+inputs, outputs, event payloads, and query parameters. `null` remains a distinct
+JavaScript value inside functions and in decoded external data. Map it to
+`undefined` or another permitted value before passing it into stored state.
+Creation inputs may omit fields whose types include `undefined` or declare a
+`Default<T, Value>`.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
 annotated input parameter. With inference, the check walks the body's full
-inferred return type. When `Output` declares fields, the check walks their
-declared types recursively. Fields can use interfaces, including nested
-interfaces and arrays of interfaces. A body can omit optional fields and include
-`[UI]` alongside its declared fields. TypeScript compares an unannotated
-callback's return type structurally, so extra fields can pass when the declared
-fields match. Use an explicit return annotation or `satisfies` on the returned
-record literal to check for excess properties.
+inferred return type. When `Output` declares fields, TypeScript checks each
+union branch against its declared types. Fields declared as `object`, `unknown`,
+or `any` get a recursive stored-value context, including in nested records and
+arrays. Fields can use interfaces, including nested interfaces and arrays of
+interfaces. A body can omit optional fields and include `[UI]` alongside its
+declared fields. TypeScript compares an unannotated callback's return type
+structurally, so extra fields can pass when the declared fields match. Use an
+explicit return annotation or `satisfies` on the returned record literal to
+check for excess properties.
 
 With `pattern<Input>(body)`, the exposed output type is `object`. A body whose
 output type declares no keys can return arbitrary stored fields alongside
 `[UI]`. The contextual return type checks those fields recursively.
 
 A handler body finishes synchronously and returns `void` or `undefined`.
+`Verb<Event>` is callable only when the event type passes the stored data check.
 
 TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
 package's JSX declarations. Put an instance from `Members<Interface>` in JSX as

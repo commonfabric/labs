@@ -266,6 +266,15 @@ export const nestedInterfaceField: DetailGroup = interfaceFields.group;
 export const readonlyInterfaceArray: readonly Details[] = interfaceFields.items;
 export const optionalCount: number | undefined = interfaceFields.count;
 
+export const unionOutput = pattern<
+  { detailed: boolean },
+  { details: Details } | { summary: DetailGroup }
+>(({ detailed }) =>
+  detailed
+    ? { details, [UI]: <span>{details.title}</span> }
+    : { summary: group, [UI]: <span>{group.summary.title}</span> }
+);
+
 const inferredInterfaceOutput = pattern(({ id }: { id: string }) => ({
   id,
   details,
@@ -327,6 +336,33 @@ export const nullDeclaredField = pattern<object, { details: Details }>(
   // @ts-expect-error A declared interface field cannot be replaced with `null`.
   () => ({ details: null }),
 );
+export const broadFields = pattern<
+  object,
+  { value: unknown; items: readonly [string, object] }
+>(() => ({ value: { count: 1 }, items: ["entry", { count: 2 }] }));
+
+export const nullableObjectField = pattern<object, { value: object }>(
+  // @ts-expect-error A field declared as `object` cannot contain nested nulls.
+  () => ({ value: { invalid: null } }),
+);
+export const nullableUnknownField = pattern<object, { value: unknown }>(
+  // @ts-expect-error A field declared as `unknown` cannot be returned as `null`.
+  () => ({ value: null }),
+);
+export const nullableObjectArray = pattern<
+  object,
+  { items: readonly object[] }
+>(
+  // @ts-expect-error Broadly typed array elements still have stored fields.
+  () => ({ items: [{ invalid: null }] }),
+);
+export const nullableNestedObject = pattern<
+  object,
+  { box: { value?: object } }
+>(
+  // @ts-expect-error An optional nested `object` field cannot contain null.
+  () => ({ box: { value: { invalid: null } } }),
+);
 export const nullableOptionalOutput = pattern<
   object,
   { title?: string | null }
@@ -372,6 +408,7 @@ export const emptyOutput = pattern<{ id: string }, Record<never, never>>(
 export function exportedVerbTypeChecks(
   rename: Verb<Details>,
   nullableRename: Verb<{ title: string; invalid: null }>,
+  nullableStringRename: Verb<string | null>,
 ) {
   const valid = pattern<object, { rename: Verb<Details> }>(() => ({ rename }));
   const standalone = pattern<object>(() => ({ rename }));
@@ -386,7 +423,11 @@ export function exportedVerbTypeChecks(
     // @ts-expect-error A declared verb's event cannot contain null either.
     () => ({ rename: nullableRename }),
   );
-  return { valid, standalone, invalid, invalidDeclared };
+  const invalidCallable = pattern<object, { rename: (event: string) => void }>(
+    // @ts-expect-error A nullable verb cannot be exported as a plain callable.
+    () => ({ rename: nullableStringRename }),
+  );
+  return { valid, standalone, invalid, invalidDeclared, invalidCallable };
 }
 
 export function nullableReference(
