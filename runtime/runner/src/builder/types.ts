@@ -331,6 +331,13 @@ export type Frame = {
   parent?: Frame;
   cause?: unknown;
   generatedIdCounter: number;
+  /**
+   * Put before each id this frame's counter hands a list element anchored
+   * into a document of its own (`frameAnchorIds()`). Only a runtime's default
+   * frame has one, its own (`pushRuntimeDefaultFrame()`), since its counter
+   * starts at zero in every runtime and it has no cause to tell them apart.
+   */
+  anchorIdPrefix?: string;
   implementationIdentity?: ImplementationIdentity;
   runtime?: Runtime;
   tx?: IExtendedStorageTransaction;
