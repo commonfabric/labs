@@ -34,6 +34,19 @@ export function sharedChatPanel(panel, request) {
     return node;
   }
 
+  function membershipRemoval(label, command) {
+    const button = element("button", label);
+    button.type = "button";
+    button.addEventListener("click", (event) => {
+      if (!hasBrowserActivation(event)) {
+        status.textContent = activationRequired;
+        return;
+      }
+      void change(command, button);
+    });
+    return button;
+  }
+
   function show({ actor, canWrite, rooms }) {
     const address = element("input");
     address.value = actor;
@@ -70,19 +83,19 @@ export function sharedChatPanel(panel, request) {
         const roster = element("ul");
         for (const member of room.members) {
           const row = element("li", member + " ");
-          const revoke = element("button", "Remove member");
-          revoke.type = "button";
-          revoke.addEventListener("click", (event) => {
-            if (!hasBrowserActivation(event)) {
-              status.textContent = activationRequired;
-              return;
-            }
-            void change({ action: "revoke", member, room: room.id }, revoke);
-          });
-          row.append(revoke);
+          row.append(membershipRemoval("Remove member", {
+            action: "revoke",
+            member,
+            room: room.id,
+          }));
           roster.append(row);
         }
         if (room.members.length) section.append(roster);
+      } else if (canWrite) {
+        section.append(membershipRemoval("Leave room", {
+          action: "leave",
+          room: room.id,
+        }));
       }
       sections.push(section);
     }

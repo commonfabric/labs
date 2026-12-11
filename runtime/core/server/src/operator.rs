@@ -21,9 +21,16 @@ use serde_json::{Value, json};
 
 type Spaces = Arc<BTreeMap<String, App>>;
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallOptions {
+    observation_owner: Option<String>,
+}
+
 async fn install(
     State(spaces): State<Spaces>,
     Params((space, name)): Params<(String, String)>,
+    Query(options): Query<InstallOptions>,
     Json(artifact): Json<Artifact>,
 ) -> Result<Json<Value>> {
     let space = spaces
@@ -31,7 +38,10 @@ async fn install(
         .cloned()
         .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
     let receipt = space
-        .with_store(move |db| db.install_pattern(&name, artifact))
+        .with_store(move |db| match options.observation_owner {
+            Some(owner) => db.install_pattern_with_observation_owner(&name, artifact, Some(&owner)),
+            None => db.install_pattern(&name, artifact),
+        })
         .await?;
     Ok(Json(receipt))
 }

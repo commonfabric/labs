@@ -224,6 +224,7 @@ impl CompiledPlan {
             time: None,
             item: None,
             base: None,
+            fold_fuel: None,
         };
         flat.expand(&context, key, source)
             .map_err(|error| error.message)

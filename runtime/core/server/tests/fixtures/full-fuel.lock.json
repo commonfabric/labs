@@ -1,0 +1,80 @@
+{
+  "format": 1,
+  "lineage": "full-fuel-fairness-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "e3368199ae7d83748e9e63e9cd4d61578fdd8a469e73688562d80643607ea68a",
+      "name": "ledger",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "b98662c740e4d4bd0debce7d32d03e9d28cd6ffe880df6089cabe02d101ac6cd",
+          "name": "credit",
+          "storage": "credit",
+          "type": "integer"
+        },
+        {
+          "id": "854f84f254a6aded6de3145f50e8a71d2294b485cbb8e71fee10474f79702969",
+          "name": "debit",
+          "storage": "debit",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "b8729c6473084edf8090ee07d1ccc2594394b9e0cf596bd5eb1f9fee8d9f6ae1",
+      "name": "marks",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "fb13af3ed0c99f72a5b2a11a1fb57e5601106cad9ca03d023f954a17671a87bf",
+          "name": "set",
+          "storage": "set",
+          "type": "boolean"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "dfe56a3e6c596d3fa95d4fd4e9852a13e7bd1aa0b4eae2f16f77bcaee3686c07",
+      "path": [
+        "output",
+        "marked"
+      ]
+    },
+    {
+      "id": "8498bdc98b276191bf435acf11a45a92e0d12f7973af8d1bd8330446509a6fed",
+      "path": [
+        "verb",
+        "burn"
+      ]
+    },
+    {
+      "id": "fd288756075d7be8c4a932d1ccc3c851b8ab0659bf89ca88e1f84013cb6b56d1",
+      "path": [
+        "verb",
+        "seed"
+      ]
+    },
+    {
+      "id": "a5eb40a673828c271513469d1fabbee04209692206d236f463191df9c8f15f06",
+      "path": [
+        "write",
+        "burn",
+        "marks"
+      ]
+    },
+    {
+      "id": "41d8beae715f8eec36945aaacd2b19e4ebe29ba3f5c6d6140c11cca3f5829746",
+      "path": [
+        "write",
+        "seed",
+        "ledger"
+      ]
+    }
+  ]
+}

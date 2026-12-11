@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [First document, shared room favorites and protected ballots](development/2026-12-10-compiled-row-first-document-and-shared-home.md) — 2026-12-10, reviewed response ordering, membership-scoped preferences and executable identity.
+
 - [Public topic links, trusted controls and migration fairness](development/2026-12-10-compiled-row-links-activation-and-fairness.md) — 2026-12-10, link ownership, browser activation and a 500,000-row migration with 92 neighbors.
 
 - [Giving each poll option its own controls](development/2026-12-10-compiled-row-playable-child-and-confirmation.md) — 2026-12-10, a playable child component, preserved ballots and caller-confirmed tool proposals.

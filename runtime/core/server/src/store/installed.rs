@@ -55,7 +55,14 @@ pub(super) fn restore(db: &Connection, programs: &mut BTreeMap<String, Program>)
         let name: String = row.get(0)?;
         let digest: String = row.get(1)?;
         let artifact: Artifact = serde_json::from_str(&row.get::<_, String>(2)?)?;
-        let program = artifact.verified_program(false, false)?;
+        let owner = super::scalar_observation::owner(db, &name)?;
+        let program = artifact.verified_program(owner.is_some(), false)?;
+        if owner.is_some() != program.observation.is_some() {
+            return Err(Failure::new(
+                409,
+                "Invalid persisted scalar observation binding",
+            ));
+        }
         if digest != program.digest || programs.insert(name, program).is_some() {
             return Err(Failure::new(409, "Conflicting installed plan identity"));
         }
@@ -239,7 +246,16 @@ impl Store {
 }
 
 impl Store {
-    pub(crate) fn install_pattern(&mut self, name: &str, mut artifact: Artifact) -> Result<Value> {
+    pub(crate) fn install_pattern(&mut self, name: &str, artifact: Artifact) -> Result<Value> {
+        self.install_pattern_with_observation_owner(name, artifact, None)
+    }
+
+    pub(crate) fn install_pattern_with_observation_owner(
+        &mut self,
+        name: &str,
+        mut artifact: Artifact,
+        observation_owner: Option<&str>,
+    ) -> Result<Value> {
         if !crate::directory::valid_name(name)
             || artifact.source.as_ref().is_none_or(String::is_empty)
             || artifact
@@ -253,8 +269,14 @@ impl Store {
                 "Expected a pattern ID, source and display title",
             ));
         }
+        if artifact.observation.is_some() != observation_owner.is_some() {
+            return Err(Failure::new(
+                422,
+                "A scalar observation requires an operator owner binding",
+            ));
+        }
         self.link_child(&mut artifact)?;
-        let mut program = artifact.verified_program(false, false)?;
+        let mut program = artifact.verified_program(observation_owner.is_some(), false)?;
         let encoded = serde_json::to_string(&artifact)?;
         let tx = self
             .db
@@ -263,34 +285,54 @@ impl Store {
         if super::child_viewers::enabled(&program) {
             super::child_viewers::install_owner_index(&tx)?;
         }
-        let prior: Option<String> = tx
+        let prior: Option<(String, String)> = tx
             .query_row(
-                "SELECT artifact FROM crr_installed_patterns WHERE name=?",
+                "SELECT digest,artifact FROM crr_installed_patterns WHERE name=?",
                 [name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if self.programs.contains_key(name) {
-            if prior.as_deref() == Some(encoded.as_str())
-                && self.programs[name].digest == program.digest
+        if prior.is_some() || self.programs.contains_key(name) {
+            if prior
+                .as_ref()
+                .is_none_or(|(digest, body)| digest != &program.digest || body != &encoded)
+                || super::scalar_observation::owner(&tx, name)?.as_deref() != observation_owner
+                || self
+                    .programs
+                    .get(name)
+                    .is_some_and(|p| p.digest != program.digest)
             {
-                return Ok(json!({"id":name,"digest":program.digest,"installed":false}));
+                return Err(Failure::new(
+                    409,
+                    "Pattern ID already belongs to an installed version",
+                ));
             }
-            return Err(Failure::new(
-                409,
-                "Pattern ID already belongs to an installed version",
-            ));
+            let receipt = json!({"id":name,"digest":program.digest,"installed":false});
+            if !self.programs.contains_key(name) {
+                // A prior commit can have reached the database before its label checkpoint.
+                program.install_windows(name, &tx)?;
+                tx.commit()?;
+                self.writer.sync_labels(&self.db)?;
+                self.programs.insert(name.to_owned(), program);
+            }
+            return Ok(receipt);
+        }
+        if let Some((owner, observation)) = observation_owner.zip(program.observation.as_deref()) {
+            observation.bind(&tx, name, owner)?;
         }
         collection_layout::install_in(&tx, name, &program.layouts)?;
         super::locked_text::install_program(&tx, name, &program)?;
         super::locked_primitive::install(&tx, name, &program)?;
         program.install_windows(name, &tx)?;
-        open_space(&tx, name, "", &program)?;
+        open_space(&tx, name, observation_owner.unwrap_or(""), &program)?;
         tx.execute(
             "INSERT INTO crr_installed_patterns VALUES(?,?,?)",
             params![name, program.digest, encoded],
         )?;
         tx.commit()?;
+        if observation_owner.is_some() {
+            self.writer.sync_labels(&self.db)?;
+        }
         let receipt = json!({"id":name,"digest":program.digest,"installed":true});
         self.programs.insert(name.to_owned(), program);
         Ok(receipt)

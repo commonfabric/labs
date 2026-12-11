@@ -30,6 +30,7 @@ mod peer_generation;
 mod public_rules;
 pub(crate) mod room_access;
 mod row_storage;
+mod scalar_observation;
 mod source_debug;
 mod topics_activity;
 mod topics_links;
@@ -85,6 +86,7 @@ pub(crate) struct Program {
     layout_source: Value,
     field_lock: Option<Value>,
     predecessors: BTreeMap<String, Program>,
+    observation: Option<Arc<scalar_observation::Observation>>,
 }
 
 impl Program {
@@ -158,6 +160,7 @@ impl Program {
             layout_source: json!({}),
             field_lock: None,
             predecessors: BTreeMap::new(),
+            observation: None,
             source_file: None,
             source: None,
             display: Arc::default(),
@@ -548,6 +551,7 @@ impl Store {
              );",
         )?;
         checklist_undo::install(&db)?;
+        scalar_observation::install_schema(&db)?;
         crate::effects::tools::install(&db)?;
         if version == 0 {
             let tx = db.transaction()?;
@@ -672,7 +676,8 @@ impl Store {
             .programs
             .get(name)
             .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
-        if program.compiled.direct_nearest().is_some()
+        if program.observation.is_some()
+            || program.compiled.direct_nearest().is_some()
             || program.compiled.kept_flat_map().is_some()
             || !program.layouts.is_empty()
             || program.windows.is_some()
@@ -957,6 +962,9 @@ fn read_view(
     let program = programs
         .get(name)
         .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
+    if let Some(observation) = &program.observation {
+        return observation.read(tx, name, actor);
+    }
     let scope = instance.unwrap_or(if program.private_space { &actor.id } else { "" });
     let revision = open_space(tx, name, scope, program)?;
     let (revision, time, clock) = read_time(tx, name, scope, program, revision)?;
@@ -1046,6 +1054,9 @@ fn read_view(
     };
     require_success(&output)?;
     let mut view = output["view"].take();
+    if name == "home" && room_access::home_directory(program) {
+        room_access::extend_home(tx, actor, &mut view)?;
+    }
     if let Some(clock) = clock {
         view["period"] = clock.metadata()?;
     }
@@ -1345,6 +1356,9 @@ fn apply_event(
 ) -> Result<Turn> {
     let event = &admission.event;
     let name = event.workload.as_str();
+    if let Some(observation) = &program.observation {
+        observation.admit(tx, event, actor)?;
+    }
     use crate::{effects::tools, sequencer::HostInput};
     let undo = match input {
         Some(HostInput::Undo(request)) => Some(request),
@@ -1460,6 +1474,18 @@ fn apply_event(
         (Some(checklist_undo::Outcome::Restore(args)), _) | (_, Some(args)) => Cow::Owned(args),
         _ => bind_child_args(tx, program, name, scope, actor, event)?,
     };
+    let home_target = args.get("roomId").and_then(Value::as_str).filter(|_| {
+        name == "home"
+            && match event.action.as_str() {
+                "activateRoom" => room_access::home_directory(program),
+                "addFavorite" => room_access::home_shared_favorites(program),
+                _ => false,
+            }
+    });
+    let home_admission = match home_target {
+        Some(key) => room_access::admitted_home_room(tx, actor, key)?,
+        None => None,
+    };
     let ingress = writer.take();
     #[cfg(test)]
     crash_tests::point("assigned");
@@ -1511,6 +1537,7 @@ fn apply_event(
                 scope,
                 layouts: &program.layouts,
                 image: &log.image,
+                admitted_room: home_target.zip(home_admission.as_deref()),
             },
             &actor.id,
             actor.role.wire(),

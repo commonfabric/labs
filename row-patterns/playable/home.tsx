@@ -75,6 +75,7 @@ interface Home {
 interface RoomCard {
   $key: string;
   title: string;
+  sharedRoom?: boolean;
 }
 
 type ProfileCard = Profile & { $key: string };
@@ -261,12 +262,12 @@ export default pattern<Home, Output>((
       <section className="panel home-spaces" aria-label="Spaces">
         <h2>My Spaces</h2>
         <p className="meta">
-          Open the shared General room or create a personal room only you can
-          open.
+          Open General, a shared room you can access, or a personal room.
         </p>
         {view.rooms.map((room) => (
           <div key={room.$key} className="room">
             <h3>{room.title}</h3>
+            {room.sharedRoom && <p className="meta">Shared room</p>}
             <div className="actions">
               <button
                 type="button"
@@ -275,28 +276,38 @@ export default pattern<Home, Output>((
               >
                 {view.activeRoom === room.$key ? "Selected" : "Select"}
               </button>
-              <a className="action-link" href="#fabrichat">Open room</a>
-              {view.favorites.some((favorite) => favorite.$key === room.$key)
-                ? (
-                  <button
-                    type="button"
-                    data-writer-only=""
-                    aria-label={"Remove " + room.title + " from favorites"}
-                    onClick={() => verbs.removeFavorite({ roomId: room.$key })}
-                  >
-                    Unfavorite
-                  </button>
-                )
-                : (
-                  <button
-                    type="button"
-                    data-writer-only=""
-                    aria-label={"Add " + room.title + " to favorites"}
-                    onClick={() => verbs.addFavorite({ roomId: room.$key })}
-                  >
-                    Favorite
-                  </button>
-                )}
+              <a
+                className="action-link"
+                href={room.sharedRoom
+                  ? "#fabrichat?instance=" + room.$key
+                  : "#fabrichat"}
+              >
+                Open room
+              </a>
+              <span className="actions">
+                {view.favorites.some((favorite) => favorite.$key === room.$key)
+                  ? (
+                    <button
+                      type="button"
+                      data-writer-only=""
+                      aria-label={"Remove " + room.title + " from favorites"}
+                      onClick={() =>
+                        verbs.removeFavorite({ roomId: room.$key })}
+                    >
+                      Unfavorite
+                    </button>
+                  )
+                  : (
+                    <button
+                      type="button"
+                      data-writer-only=""
+                      aria-label={"Add " + room.title + " to favorites"}
+                      onClick={() => verbs.addFavorite({ roomId: room.$key })}
+                    >
+                      Favorite
+                    </button>
+                  )}
+              </span>
             </div>
           </div>
         ))}
@@ -368,7 +379,7 @@ export default pattern<Home, Output>((
             <div className="actions">
               <a
                 className="action-link"
-                href={favorite.shared
+                href={favorite.shared && !favorite.sharedRoom
                   ? "#fabrichat"
                   : "#fabrichat?instance=" + favorite.$key}
               >

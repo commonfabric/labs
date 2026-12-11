@@ -4,9 +4,10 @@ const { chromium } = require("playwright");
 
 const { forwarding } = require("./delay-relay.cjs");
 
-const { origin, delayed, cookie, actor, messages } = JSON.parse(
-  fs.readFileSync(0),
-);
+const { origin, delayed, cookie, actor, messages, document: embedded } = JSON
+  .parse(
+    fs.readFileSync(0),
+  );
 
 async function measure(browser) {
   const context = await browser.newContext();
@@ -51,14 +52,25 @@ async function measure(browser) {
         });
       });
     });
-    const firstResponse = page.waitForResponse((response) =>
-      new URL(response.url()).pathname.endsWith("/api/first")
+    const firstResponse = embedded
+      ? undefined
+      : page.waitForResponse((response) =>
+        new URL(response.url()).pathname.endsWith("/api/first")
+      );
+    const documentResponse = await page.goto(
+      origin + (embedded ? "spaces/trial/fabrichat" : "trial/fabrichat"),
+      { waitUntil: "commit" },
     );
-    await page.goto(origin + "trial/fabrichat", { waitUntil: "commit" });
     const ready = await page.evaluate(() => globalThis.roomReady);
     await page.keyboard.insertText("Test draft");
     const input = await page.evaluate(() => globalThis.roomInput);
-    const frame = await (await firstResponse).json();
+    const frame = embedded
+      ? JSON.parse(
+        (await documentResponse.text()).match(
+          /<script type="application\/json" id="row-first-document">([^<]*)<\/script>/,
+        )[1],
+      ).frame
+      : await (await firstResponse).json();
     assert.equal(frame.actor.id, actor);
     const composer = page.locator('textarea[name="text"]');
     assert.equal(await composer.inputValue(), "Test draft");
@@ -77,7 +89,27 @@ async function measure(browser) {
           })),
       input,
     );
-    return { messages, readyMs: ready, inputMs: input, requests };
+    const navigation = await page.evaluate(() => {
+      const entry = performance.getEntriesByType("navigation")[0];
+      return {
+        responseStart: entry.responseStart,
+        responseEnd: entry.responseEnd,
+        encodedBodySize: entry.encodedBodySize,
+        transferSize: entry.transferSize,
+      };
+    });
+    assert.equal(
+      requests.filter(({ path }) => path.endsWith("/api/first")).length,
+      embedded ? 0 : 1,
+    );
+    return {
+      messages,
+      embedded,
+      navigation,
+      readyMs: ready,
+      inputMs: input,
+      requests,
+    };
   } finally {
     await context.close();
   }

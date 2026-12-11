@@ -58,18 +58,15 @@ pub enum InterpretError {
     LabelJoin,
 }
 
-/// Runs one verified function and returns its observation record.
-pub fn interpret<K: LabelKernel>(
-    program: &VerifiedFunction<'_>,
-    arguments: &[Labeled<Value, K::Label>],
-    budget: u64,
-    kernel: &K,
-) -> Result<Observation<K::Label>, InterpretError> {
-    let function = program.function();
-    if arguments.len() != function.parameters.len()
+/// Validates authenticated host scalar arguments before either evaluator runs.
+pub fn validate_arguments<L>(
+    parameters: &[commonfabric_core_ir::function::Type],
+    arguments: &[Labeled<Value, L>],
+) -> Result<(), InterpretError> {
+    if arguments.len() != parameters.len()
         || arguments
             .iter()
-            .zip(&function.parameters)
+            .zip(parameters)
             .any(|(arg, ty)| arg.value.ty() != *ty || verify_value(&arg.value).is_err())
     {
         return Err(InterpretError::InvalidArguments);
@@ -84,6 +81,18 @@ pub fn interpret<K: LabelKernel>(
     if total_units > MAX_INPUT_UNITS {
         return Err(InterpretError::InvalidArguments);
     }
+    Ok(())
+}
+
+/// Runs one verified function and returns its observation record.
+pub fn interpret<K: LabelKernel>(
+    program: &VerifiedFunction<'_>,
+    arguments: &[Labeled<Value, K::Label>],
+    budget: u64,
+    kernel: &K,
+) -> Result<Observation<K::Label>, InterpretError> {
+    let function = program.function();
+    validate_arguments(&function.parameters, arguments)?;
     let arguments = arguments
         .iter()
         .map(|arg| Labeled {

@@ -142,6 +142,7 @@ jobs:
           python3 -B server/tests/typed_votes.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/checklist_lifecycle.py target/debug/commonfabric-row-server
+          python3 -B server/tests/labeled_vote.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_installation.py target/debug/commonfabric-row-server
@@ -189,8 +190,10 @@ jobs:
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
+          python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server

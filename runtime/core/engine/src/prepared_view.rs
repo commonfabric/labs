@@ -199,6 +199,7 @@ fn view_context<'a>(
         time,
         item: None,
         base: None,
+        fold_fuel: None,
     }
 }
 

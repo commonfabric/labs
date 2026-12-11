@@ -102,6 +102,8 @@ pub(crate) struct Artifact {
     pub(crate) field_lock: Value,
     pub(crate) source: Option<String>,
     pub(crate) display: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observation: Option<super::scalar_observation::Declaration>,
 }
 
 struct Change {
@@ -889,6 +891,11 @@ impl Artifact {
             .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
             .with_field_lock(&self.field_lock.to_string())?;
+        if let Some(observation) = &self.observation {
+            // A client pin covers all executable bytes, including the scalar entry.
+            program.plan["observation"] = serde_json::to_value(observation)?;
+            program.digest = super::hash(program.plan.to_string().as_bytes());
+        }
         if let Some(display) = &self.display {
             super::source_debug::verify(&program, self.source.as_deref(), display)?;
             program.child_bindings =
@@ -905,10 +912,20 @@ impl Artifact {
         check_child_sites(&lock, &program)?;
         program.source = self.source.as_deref().map(Into::into);
         program.display = self.display.clone().unwrap_or_default().into();
+        program.observation = self
+            .observation
+            .as_ref()
+            .map(|declaration| declaration.verify(&program).map(std::sync::Arc::new))
+            .transpose()?;
         Ok(program)
     }
 
     fn program(&self, installed: &Program) -> Result<Program> {
+        if installed.observation.is_some() || self.observation.is_some() {
+            return Err(refused(
+                "Scalar observation bindings require a separate installation",
+            ));
+        }
         let candidate = self.verified_presentation(
             installed.private_space,
             installed.predict,

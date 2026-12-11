@@ -54,6 +54,7 @@ fn artifact(old: bool) -> Artifact {
         collections: json!({}),
         source: None,
         display: None,
+        observation: None,
         field_lock: json!({
             "format":1,"lineage":"test lineage","revision": if old {1} else {2},
             "relations":[{"id":identity(1),"name":"entries","write":"issuer","read":"all","fields":history}]

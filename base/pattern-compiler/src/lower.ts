@@ -1757,11 +1757,13 @@ export class Lowering {
     ) {
       return refuse(node, "Use a statically known value");
     }
-    if (!event && ts.isCallExpression(node)) {
-      const nearest = this.#nearest(node, bindings);
-      if (nearest) return nearest;
-      const flat = this.#flatMapProjection(node, bindings);
-      if (flat) return flat;
+    if (ts.isCallExpression(node)) {
+      if (!event) {
+        const nearest = this.#nearest(node, bindings);
+        if (nearest) return nearest;
+        const flat = this.#flatMapProjection(node, bindings);
+        if (flat) return flat;
+      }
       const fold = this.#numberFold(node, bindings);
       if (fold) return fold;
     }

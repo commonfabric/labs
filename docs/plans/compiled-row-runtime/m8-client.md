@@ -184,6 +184,24 @@ open.
       through the proxy.
 - **Role.** The measurer.
 
+The compiled host can send the authorized first frame as inert JSON in the
+document for a canonical workload address, including a pattern installed after startup. The server assembles the
+authorized frame before it emits document bytes. In single-space
+mode this works with the existing session on `/default/` workload paths.
+With a directory it uses the equivalent one-segment document paths under
+`/spaces/<space>/`, where the browser already sends that space's session
+cookie. An existing host resource such as the progress page keeps its URL. The unscoped canonical named paths, topic and room deep links, and
+missing or stale sessions still use the normal first-frame request. Document
+responses carry `no-store`.
+
+The browser consumes the frame once for the matching initial route and
+opens the scoped subscription after first paint. A durable change committed
+after document delivery is picked up by that subscription. This removes
+the separate first-data request on the scoped document route. Public asset
+requests are still separate, and the experiment does not establish
+T-CLIENT-9's full previously unseen client bundle, cross-space badge
+accounting, or reference-machine time target.
+
 ## Gate
 
 - M8.1 passes.

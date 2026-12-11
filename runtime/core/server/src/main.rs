@@ -23,7 +23,7 @@ mod view_delta;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, OriginalUri, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -274,14 +274,14 @@ async fn change_shared_chat_room(
     Json(command): Json<store::room_access::Command>,
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
-    let (rooms, change) = app
+    let (rooms, changes) = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
             let change = db.change_chat_room(&actor, command)?;
             Ok((db.chat_rooms(&actor), change))
         })
         .await?;
-    if let Some(change) = change {
+    for change in changes {
         app.changes.publish(change);
     }
     session_response(&app, rooms?, None)
@@ -435,24 +435,35 @@ async fn first(
             } else {
                 identify(db, token.as_deref(), query.role)?
             };
-            let mut reply = db.read_as(&query.workload, &actor, query.instance)?.reply;
-            if let Some(key) = query.topic {
-                reply["topicDetail"] = match db.topic_detail(&key, &actor) {
-                    Ok(detail) => detail,
-                    Err(error) if error.status == StatusCode::NOT_FOUND => {
-                        json!({"key":key, "error":error.message})
-                    }
-                    Err(error) => return Err(error),
-                };
-            }
-            let program = &db.programs[&query.workload];
-            if program.display["template"].is_array() {
-                reply["descriptor"] = source::describe(&query.workload, program);
-            }
+            let reply = first_reply(db, &query.workload, &actor, query.instance, query.topic)?;
             Ok((reply, cookie))
         })
         .await?;
     session_response(&app, body, cookie)
+}
+
+fn first_reply(
+    db: &mut Store,
+    workload: &str,
+    actor: &session_role::Session,
+    instance: Option<InstanceId>,
+    topic: Option<String>,
+) -> Result<Value> {
+    let mut reply = db.read_as(workload, actor, instance)?.reply;
+    if let Some(key) = topic {
+        reply["topicDetail"] = match db.topic_detail(&key, actor) {
+            Ok(detail) => detail,
+            Err(error) if error.status == StatusCode::NOT_FOUND => {
+                json!({"key":key, "error":error.message})
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    let program = &db.programs[workload];
+    if program.display["template"].is_array() {
+        reply["descriptor"] = source::describe(workload, program);
+    }
+    Ok(reply)
 }
 
 #[derive(Deserialize)]
@@ -595,16 +606,24 @@ async fn implementation_status(State(app): State<App>) -> Result<Response> {
 
 async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     let key = request.uri().path();
-    let file = app
-        .assets
-        .get(key)
-        .ok_or_else(|| Failure::new(404, "Unknown asset"))?;
-    Ok(file.response(request.headers()))
+    if let Some(file) = app.assets.get(key) {
+        return Ok(file.response(request.headers()));
+    }
+    if !app.space_name.is_empty()
+        && key
+            .strip_prefix('/')
+            .and_then(first_document_workload)
+            .is_some()
+    {
+        return address_shell(State(app), request).await;
+    }
+    Err(Failure::new(404, "Unknown asset"))
 }
 
 async fn address_shell(State(app): State<App>, request: Request) -> Result<Response> {
     use std::fmt::Write;
     let page = &app.assets["/"];
+    let mime = page.mime;
     let shell = std::str::from_utf8(&page.body).map_err(Failure::internal)?;
     let space = if app.space_name.is_empty() {
         "default"
@@ -615,32 +634,107 @@ async fn address_shell(State(app): State<App>, request: Request) -> Result<Respo
         "<head><base href=\"{}\" data-row-space=\"{space}\"><link rel=\"modulepreload\" href=\"./src/address.js\">",
         app.cookie_path,
     );
-    // Hint only simple canonical startup slugs. Hyphenated and encoded
-    // addresses use the browser's normal parser and fetch.
-    if request.uri().query().is_none()
-        && let Some(id) = request.uri().path().strip_prefix(&format!("/{space}/"))
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        && app.db.has_startup_program(id)
+    let path = request
+        .extensions()
+        .get::<OriginalUri>()
+        .map_or(request.uri(), |original| &original.0)
+        .path();
+    let suffix = if app.space_name.is_empty() {
+        path.strip_prefix("/default/")
+    } else {
+        path.strip_prefix(&app.cookie_path)
+    };
+    let first_request = if request.method() == axum::http::Method::GET
+        && request.uri().query().is_none()
+        && let Some(workload) = suffix.and_then(first_document_workload)
+        && let Some(token) = cookie(request.headers(), &app.cookie_name)
     {
-        write!(
-            &mut head,
-            r#"<link rel="preload" as="fetch" crossorigin data-row-first href="./api/first?workload={id}&amp;existing=true">"#,
-        ).expect("write HTML hint");
-    }
+        Some((workload, token))
+    } else {
+        // Hint only simple canonical startup slugs. Hyphenated and encoded
+        // addresses use the browser's normal parser and fetch.
+        if request.uri().query().is_none()
+            && let Some(id) = path.strip_prefix(&format!("/{space}/"))
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && app.db.has_startup_program(id)
+        {
+            write!(
+                &mut head,
+                r#"<link rel="preload" as="fetch" crossorigin data-row-first href="./api/first?workload={id}&amp;existing=true">"#,
+            )
+            .expect("write HTML hint");
+        }
+        None
+    };
     // The host supplies the only base URL, rooted at its existing cookie scope.
     let policy =
         HeaderValue::from_str(&CONTENT_POLICY.replace("base-uri 'none'", "base-uri 'self'"))
             .map_err(Failure::internal)?;
+    if let Some((workload, token)) = first_request
+        && let Ok(Some(data)) = app
+            .with_store(move |db| {
+                let Some(actor) = db.principal(Some(&token))? else {
+                    return Ok(None);
+                };
+                let frame = first_reply(db, &workload, &actor, None, None)?;
+                Ok(Some(json!({ "workload": workload, "frame": frame })))
+            })
+            .await
+    {
+        // A raw-text script closes on markup regardless of the script MIME.
+        let json = data.to_string().replace('<', "\\u003c");
+        write!(
+            &mut head,
+            r#"<script type="application/json" id="row-first-document">{json}</script>"#,
+        )
+        .expect("write first screen");
+    }
     Ok((
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static(page.mime)),
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
             (header::CONTENT_SECURITY_POLICY, policy),
+            (header::VARY, HeaderValue::from_static("Cookie")),
         ],
         shell.replacen("<head>", &head, 1),
     )
         .into_response())
+}
+
+// Match the canonical ASCII workload IDs from base/addresses/src/row-slug.ts.
+fn first_document_workload(slug: &str) -> Option<String> {
+    let plain = |id: &str| {
+        !id.starts_with("row-id-")
+            && id.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+    };
+    if let Some(hex) = slug.strip_prefix("row-id-") {
+        if hex.is_empty()
+            || hex.len() > 128
+            || !hex.len().is_multiple_of(2)
+            || !hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        let id = String::from_utf8(bytes).ok()?;
+        return (!plain(&id)
+            && id.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+            }))
+        .then_some(id);
+    }
+    (slug.len() <= 64 && plain(slug)).then(|| slug.to_owned())
 }
 
 fn address_routes(space: &str, app: App) -> Router {

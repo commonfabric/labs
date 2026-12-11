@@ -48,7 +48,7 @@ P Batch, wake and storage measurements cover selected loads.
 P Meaning, retry and convergence checks cover the playable vote flow.
 D Hand-written poll fixtures exercise joining, casting and reading votes.
 P A recomputing evaluator agrees with independent fixture reads; full generated coverage remains open.
-O The full paired-world label and observability suite remains open.
+P The protected-ballot fixture evaluates compiled Boolean branches and compares the visible output for worlds differing in one protected ballot. General vote tallies, grants, integrity and timing remain open.
 D Three independent Chromium subscribers converge after casts, recasts and retries.
 D The native HTTP host serves votes, reads and committed receipts.
 D Chromium runs the compiled poll and predicts eligible gestures in Wasm.
@@ -75,14 +75,14 @@ P Two people can give a shared row different private child state. A private writ
 P Bound row keys and issuer-scoped effects retain provenance in selected rewrites.
 P The child verb can write to an authorized row; general writes through references remain open.
 P FabriChat has indexed roots and bounded reply reads; full performance qualification remains open.
-P Home has compiled profiles, room selection and measured first screens.
+P Home has compiled profiles and room selection. Build 24 uses the shared-room roster to list, select and favorite admitted rooms. Revocation and leave retire the member’s selection and favorite.
 """,
     "m6": """
 P Multi-space isolation, replay and revocation have local tests.
 D A configured public projection reads across independently stored spaces.
 P Public cross-space rules deliver durable events; protected rules remain open.
 D Named spaces wake on demand and release their store on idle park.
-P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. While a 93rd space migrated 500,000 rows, the worst neighbor went from 64.90 to 98.23 ms (1.51×). Full-fuel events and reference hardware remain open.
+P In two trials across 92 neighbors, the largest per-space p95 ratios were 1.73× and 15.13×. The shorter trial had eight samples per condition per space. While a 93rd space migrated 500,000 rows, the worst neighbor went from 64.90 to 98.23 ms (1.51×). During 3,022 numeric-fold fuel faults the worst ratio was 1.42×. These local controls leave full operator metering and reference qualification open.
 P Matched storage trials exist; Gate A still needs the complete figures.
 """,
     "m7": """
@@ -97,12 +97,12 @@ P An authored write report identifies the source read and destination, calls the
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
-P Chromium exercises the four workloads, independent users, browser recovery and navigation. The single-response cold-open and trusted-gesture acceptance cases remain open.
+P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and updates them from authorized views.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
-P The candidate checks native activation for selected controls, including Remove member. FabriChat still accepts sends and replies without server-verified evidence from the reviewed composer. Guest-frame policy remains open.
+P The live client checks native activation for selected controls, including Remove member. FabriChat still accepts sends and replies without server-verified evidence from the reviewed composer. Guest-frame policy remains open.
 P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.
 P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input, cf-button and cf-checkbox. Package-wide dependency removal remains open.
 """,

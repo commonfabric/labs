@@ -59,6 +59,7 @@ let firstPreload =
   navigator.onLine && initialNavigation?.type !== "back_forward"
     ? document.querySelector("link[data-row-first]")?.href
     : undefined;
+let firstDocument = document.querySelector("#row-first-document");
 let firstFrameEpoch = 0;
 const startupPatterns = new Map(
   Array.from(
@@ -1237,7 +1238,12 @@ function route() {
   // deno-lint-ignore cf-imports/no-inline-module-import -- Keep the grammar out of hash-route boot.
   import("./src/address.js").then((module) => {
     if (requestId !== addressGeneration) return;
-    const target = module.resolveAddress(new URL(location.href), addressSpace);
+    const url = new URL(location.href);
+    const base = new URL(document.baseURI).pathname;
+    if (base !== "/" && url.pathname.startsWith(base)) {
+      url.pathname = "/" + addressSpace + "/" + url.pathname.slice(base.length);
+    }
+    const target = module.resolveAddress(url, addressSpace);
     if (target.workload !== undefined && !validPatternId(target.workload)) {
       throw new Error("Unknown view");
     }
@@ -1429,17 +1435,24 @@ function preloadRenderer(path) {
 }
 
 function discardFirstPreload() {
+  firstDocument?.remove();
+  firstDocument = undefined;
   firstPreload = undefined;
   firstFrameEpoch++;
 }
 
 async function firstFrame(params, current) {
+  const documentFrame = firstDocument;
   const preload = firstPreload;
-  firstPreload = undefined;
+  discardFirstPreload();
   const epoch = firstFrameEpoch;
   const fresh = () =>
     current() && epoch === firstFrameEpoch &&
     location.href === initialNavigation?.name;
+  if (documentFrame && fresh() && initialNavigation?.type !== "back_forward") {
+    const { workload, frame } = JSON.parse(documentFrame.textContent);
+    if (params.toString() === scope(workload).toString()) return frame;
+  }
   if (
     fresh() &&
     preload ===

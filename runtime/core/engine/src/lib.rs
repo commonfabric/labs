@@ -2,12 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 mod nearest;
+pub mod observation;
 pub use nearest::Nearest;
 mod view_inputs;
 pub use view_inputs::{ReadClass, ViewInputs};
@@ -23,6 +24,8 @@ pub use row_source::RowSource;
 mod prepared_view;
 use prepared_view::evaluate_view;
 pub use prepared_view::{ParkedView, PreparedView};
+
+const NUMBER_FOLD_FUEL: u64 = 131_072;
 
 type Tables = BTreeMap<String, Table>;
 type Row = Map<String, Value>;
@@ -534,6 +537,7 @@ struct EventInputs<'a> {
     id: Option<&'a str>,
     time: Option<i64>,
     source: Option<&'a dyn RowSource>,
+    fold_fuel: &'a Cell<u64>,
 }
 
 impl Mutation {
@@ -555,6 +559,7 @@ impl Mutation {
             time: inputs.time,
             item: None,
             base: inputs.source.map(|s| (s, &*touched)),
+            fold_fuel: Some(inputs.fold_fuel),
         };
         if let Some(condition) = &self.condition
             && !boolean(&eval(&context, condition)?)?
@@ -698,6 +703,7 @@ struct Context<'a> {
     time: Option<i64>,
     item: Option<&'a Value>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
+    fold_fuel: Option<&'a Cell<u64>>,
 }
 
 impl CompiledPlan {
@@ -739,6 +745,7 @@ impl CompiledPlan {
                         id,
                         time,
                         source: None,
+                        fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
                     },
                     event.as_deref(),
                     &mut snapshot,
@@ -757,6 +764,7 @@ impl CompiledPlan {
             time,
             item: None,
             base: None,
+            fold_fuel: None,
         };
         let view = evaluate_view(&context, &self.view, None)?;
         let patches = patches(&snapshot, touched);
@@ -891,6 +899,7 @@ impl CompiledPlan {
                     id: Some(stamp.allocation),
                     time: stamp.time,
                     source: Some(source),
+                    fold_fuel: &Cell::new(NUMBER_FOLD_FUEL),
                 },
                 Some(event),
                 &mut snapshot,

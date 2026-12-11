@@ -114,13 +114,17 @@ impl Writer {
         };
         commonfabric_core_store::labels::journal::install_schema(&writer.journal)
             .map_err(Failure::internal)?;
-        commonfabric_core_store::labels::journal::checkpoint(db, &mut writer.journal, &writer.id)
-            .map_err(Failure::internal)?;
+        writer.sync_labels(db)?;
         commonfabric_core_store::effects::journal::install_schema(&writer.journal)
             .map_err(Failure::internal)?;
         writer.sync_effects(db, None)?;
         writer.reserve(db)?;
         Ok(writer)
+    }
+
+    pub(super) fn sync_labels(&mut self, db: &Connection) -> Result<()> {
+        commonfabric_core_store::labels::journal::checkpoint(db, &mut self.journal, &self.id)
+            .map_err(Failure::internal)
     }
 
     pub(super) fn sync_effects(&mut self, db: &Connection, request: Option<&str>) -> Result<()> {

@@ -56,26 +56,69 @@ The original Spaces screen opens pieces and real space DIDs. The compiled Spaces
 screen presents General and actor-owned chat instances. Self, agents, social
 spaces, and production profile provisioning still depend on the original host.
 
+## Shared rooms in Spaces
+
+Home lists General, personal rooms and shared FabriChat rooms admitted for the
+signed-in local actor. A shared entry uses its stable address and remains
+separate from an equally named personal room. The owner grants an existing
+member address in FabriChat. The new entry appears in that member's Home, where
+they can select it or open the shared conversation. Receiving a grant does not
+make the room the current selection. The shared conversation's membership
+controls let the member **Leave room** or the owner **Remove member**.
+
+Home reads room titles through the same current-generation grant that guards
+opening and posting in FabriChat. Select supplies the already-authorized target
+to the existing Home verb within its transaction. Revocation and leaving remove
+the Home entry, clear its selection and favorite for that member, and close a
+revoked conversation stream. Personal and General favorites and unrelated
+selections retain their normal behavior. After restoring a backup, invalidated
+grants and their preferences stay hidden. Granting access in the new restore
+generation discards those stale preferences so the member can select or favorite
+anew.
+
+The executable Home V5 stays at the same digest. The stopped
+`commonfabric-row-server --upgrade-workload DATABASE home` command advances a
+previously cut-over V5 store to lock revision 9 without rewriting existing Home
+rows or receipts. Earlier executable versions retain their normal cutovers. The
+[acceptance check](../runtime/core/server/tests/home_shared_directory.py) covers
+the old artifact, grant and revoke in two browser contexts, a canonical room
+address, exact replay, restart, and restore.
+
+The original Home keeps DID-keyed catalog entries and manages their labels and
+membership through production host interfaces. The local directory covers
+addressed FabriChat rooms. Production space registration, invites, catalog
+archives and resolved profile grants remain open.
+
 ## Favoriting a room
 
-Mark General or a personal room as a favorite from Spaces. A separate
-**Favorites** tab opens the room or removes it from the list. The tab stays
-selected on reload. Favorite membership uses the room's stable ID and the
-signed-in actor, so repeat or concurrent adds create one membership and repeat
-removes are harmless. Rooms with the same title stay distinct. Favoriting
-preserves the room's normal access check. Renaming an owned room updates the
-favorite title through the same stable target.
+Mark General, a personal room, or an admitted shared room as a favorite from
+Spaces. The **Favorites** tab stays selected on reload and offers the original
+room link and an Unfavorite button. Each favorite is keyed by the room's stable
+ID and the signed-in actor. Repeated or concurrent adds create one membership,
+and repeated removes are harmless. Renaming a personal room updates its favorite
+by identity, so two rooms with the same title stay distinct.
 
-The stopped V4-to-V5 cutover adds an empty issuer-owned relation without
-rewriting profiles, room labels, selections or receipts. The
-[acceptance check](../runtime/core/server/tests/home_favorites.py) covers two
-actors, a concurrent add, exact retries after restart, and a private target
-denied to another actor. Its Chrome check covers the separate tab, live rename
-across same-actor tabs, opening the original room and persistence after reload.
+Favoriting a shared room uses the same current grant as opening the
+conversation. Home saves the actor's favorite reference and resolves the title
+from the authorized directory. Revoking a grant or leaving removes only the
+matching member's shared favorite. Restoring a backup invalidates the member
+grant and hides its old favorite. A new grant discards the stale favorite and
+requires an explicit new add. Replaying an older add still returns its receipt.
+The room owner retains access under the existing restore rules.
 
-The original favorites bind arbitrary piece cells and keep discovery tags, user
-tags, and optional source space names. Those features, pre-keyed entry adoption,
-and membership-managed shared rooms remain open in the local list.
+The stopped V4-to-V5 cutover adds an empty issuer-owned relation. The V5 display
+lock upgrade adds shared Favorites with the same executable digest, storage
+schema and verb identities. The
+[personal favorites check](../runtime/core/server/tests/home_favorites.py)
+covers a concurrent add and an independent actor denied access. The
+[shared directory check](../runtime/core/server/tests/home_shared_directory.py)
+covers a populated upgrade, unchanged receipts, scoped favorites, opening from
+Favorites in Chromium, live revocation, restart, restore and re-grant.
+
+The original favorites bind arbitrary piece cells and retain discovery tags,
+user tags, and optional source space names. The local list covers room targets.
+Arbitrary pieces, tags, source-space metadata, and adoption of pre-keyed entries
+remain open.
 
 ## Selecting a second local profile
 

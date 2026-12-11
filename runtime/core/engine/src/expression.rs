@@ -561,7 +561,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                         .ok_or_else(|| failure("invalid_value", "Missing aggregate field"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            aggregate(kind, &values)
+            aggregate(kind, &values, context.fold_fuel)
         }
         Expr::Key(parts) => {
             let parts = parts.iter().map(evaluate).collect::<Result<Vec<_>>>()?;
@@ -618,7 +618,11 @@ fn integer_result(value: Option<i64>) -> Result<Value> {
         .ok_or_else(|| failure("invalid_value", "Integer result exceeds range"))
 }
 
-fn aggregate(kind: &Aggregate, values: &[&Value]) -> Result<Value> {
+fn aggregate(
+    kind: &Aggregate,
+    values: &[&Value],
+    budget: Option<&std::cell::Cell<u64>>,
+) -> Result<Value> {
     if matches!(kind, Aggregate::NumberSum) {
         use commonfabric_core_reference::row_scalars::{FoldError, sum_numbers};
         if values.len() > commonfabric_core_oplib::collections::MAX_ELEMENTS {
@@ -628,8 +632,14 @@ fn aggregate(kind: &Aggregate, values: &[&Value]) -> Result<Value> {
             .iter()
             .map(|value| integer(value).map(|value| value as f64))
             .collect::<Result<Vec<_>>>()?;
-        let mut fuel = commonfabric_core_oplib::Fuel::new(131_072);
-        let total = sum_numbers(input, &mut fuel).map_err(|error| match error {
+        let mut fuel = commonfabric_core_oplib::Fuel::new(
+            budget.map_or(crate::NUMBER_FOLD_FUEL, std::cell::Cell::get),
+        );
+        let total = sum_numbers(input, &mut fuel);
+        if let Some(budget) = budget {
+            budget.set(fuel.remaining());
+        }
+        let total = total.map_err(|error| match error {
             FoldError::Fuel => failure("fuel_exhausted", "Number fold exceeds its fuel bound"),
             FoldError::Size => failure("range_error", "Number fold exceeds its row bound"),
             FoldError::Step => failure("invalid_value", "Invalid Number fold step"),
@@ -919,6 +929,7 @@ impl super::CompiledPlan {
                 time: None,
                 item: None,
                 base: None,
+                fold_fuel: None,
             },
             expr,
         )

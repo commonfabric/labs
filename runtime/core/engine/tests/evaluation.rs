@@ -392,3 +392,51 @@ fn utc_day_requires_a_valid_host_stamp_and_accepts_the_unix_epoch() {
         .unwrap();
     assert_eq!(epoch.read("ada", "writer", false)["view"]["day"], 0);
 }
+
+#[test]
+fn numeric_folds_share_fuel_within_an_event_but_not_across_events() {
+    let fold = |field| {
+        json!({
+            "$":"numberSum", "rows":{"$":"rows","table":"ledger"}, "field":field,
+        })
+    };
+    let require_fold = |field| {
+        json!({
+            "op":"require",
+            "test":{"$":"eq","left":{"$":"eq","left":fold(field),"right":0},"right":false},
+        })
+    };
+    let plan = json!({
+        "tables":{
+            "ledger":{"fields":{"credit":"integer","debit":"integer"},"write":"writer","read":"all"},
+            "marks":{"fields":{"set":"boolean"},"write":"writer","read":"all"}
+        },
+        "events":{"burn":[
+            {"op":"put","table":"marks","key":"mark","fields":{"set":true}},
+            require_fold("credit"), require_fold("debit")
+        ]},
+        "view":{"credit":fold("credit"),"debit":fold("debit")}
+    });
+    let snapshot = |count| {
+        let ledger = (0..count)
+            .map(|key| (format!("row{key}"), json!({"credit":1,"debit":1})))
+            .collect::<serde_json::Map<String, Value>>();
+        json!({"ledger":ledger})
+    };
+    // A reducer step uses 20 units including its charge and the
+    // interpreter's entry, instruction, 16-byte addition, and exit.
+    for (count, succeeds) in [(3_276, true), (3_277, false), (3_276, true)] {
+        let mut run = request("event", plan.clone(), snapshot(count), "ada", "writer");
+        run["event"] = json!("burn");
+        let reply = evaluate(run);
+        assert_eq!(reply["ok"], succeeds, "{reply}");
+        if succeeds {
+            assert_eq!(reply["patches"][0]["row"]["set"], true, "{reply}");
+        } else {
+            assert_eq!(reply["error"]["code"], "fuel_exhausted", "{reply}");
+            assert!(reply.get("patches").is_none());
+        }
+    }
+    let view = evaluate(request("read", plan, snapshot(4_096), "ada", "writer"));
+    assert_eq!(view["view"], json!({"credit":4096.0,"debit":4096.0}));
+}
