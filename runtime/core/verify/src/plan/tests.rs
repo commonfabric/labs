@@ -135,7 +135,7 @@ fn fixture() -> ExecutablePlan {
         header: Header {
             format_version: 1,
             language_version: 1,
-            execution_profile: ProfileHash([0; 32]),
+            execution_profile: BOOTSTRAP_EXECUTION_PROFILE,
             lineage: LineageId([0; 32]),
         },
         types,
@@ -409,14 +409,16 @@ fn regexp_literals_use_the_same_subset_and_limits_as_oplib() {
             &"gimsu".encode_utf16().collect::<Vec<_>>(),
         )
         .unwrap_err();
-        mutation(&plan, InvalidRegExp(ConstantId(1), reason), |plan| {
-            let Constant::Regex {
-                source: original, ..
-            } = &mut plan.constants[1]
-            else {
-                unreachable!()
-            };
-            *original = source;
+        required_mutation("CORE-50 regexp dialect", || {
+            mutation(&plan, InvalidRegExp(ConstantId(1), reason), |plan| {
+                let Constant::Regex {
+                    source: original, ..
+                } = &mut plan.constants[1]
+                else {
+                    unreachable!()
+                };
+                *original = source;
+            });
         });
     }
 }
@@ -463,6 +465,95 @@ fn null_is_confined_to_transient_values() {
 }
 
 #[test]
+fn durable_effect_requests_reject_null_nested_in_records() {
+    let (mut plan, _) = Observation::Effect.fixture(0);
+    let record = TypeId(plan.types.len() as u32);
+    let signature = TypeId(record.0 + 1);
+    plan.types.extend([
+        TypeDef::Record {
+            fields: BTreeMap::from([(0, field(UNIT))]),
+        },
+        TypeDef::Signature {
+            parameters: vec![],
+            result: record,
+        },
+    ]);
+    let producer = &mut plan.functions[2];
+    producer.signature = signature;
+    producer.body.instructions = vec![
+        instruction(
+            Some(UNIT),
+            Operation::Constant {
+                constant: ConstantId(2),
+            },
+        ),
+        instruction(
+            Some(record),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: 0,
+                    value: ValueId(0),
+                }],
+            },
+        ),
+    ];
+    producer.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    plan.functions[0].calls.insert(FunctionId(2));
+    plan.functions[0].body.instructions[0] = instruction(
+        Some(record),
+        Operation::Call {
+            function: FunctionId(2),
+            arguments: vec![],
+        },
+    );
+    required_mutation("LANG-96 nested durable request", || {
+        mutation(&plan, StoredNull(NULL), |plan| {
+            plan.types[record.0 as usize] = TypeDef::Record {
+                fields: BTreeMap::from([(0, field(NULL))]),
+            };
+            plan.functions[2].body.instructions[0] = instruction(Some(NULL), Operation::Null);
+        });
+    });
+}
+
+#[test]
+fn refuses_forged_reference_literals() {
+    let mut plan = fixture();
+    let bytes = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Bytes);
+    for (check, ty, value) in [
+        ("T-DATA-3 integer", INT, Literal::Int { value: 1 }),
+        (
+            "T-DATA-3 string",
+            STRING,
+            Literal::String {
+                value: "row".into(),
+            },
+        ),
+        (
+            "T-DATA-3 bytes",
+            bytes,
+            Literal::Bytes {
+                value: Bytes(vec![1]),
+            },
+        ),
+    ] {
+        plan.constants.push(Constant::Value { ty, value });
+        required_mutation(check, || {
+            mutation(&plan, InvalidReferenceOrigin, |plan| {
+                let Some(Constant::Value { ty, .. }) = plan.constants.last_mut() else {
+                    unreachable!()
+                };
+                *ty = ROW_REF;
+            });
+        });
+        plan.constants.pop();
+    }
+}
+
+#[test]
 fn schema_and_reference_mutations() {
     let mut plan = fixture();
     mutation(&plan, InvalidFieldLayout, |plan| {
@@ -490,12 +581,6 @@ fn schema_and_reference_mutations() {
                 field: FIELD,
             },
         };
-    });
-    mutation(&plan, InvalidReferenceOrigin, |plan| {
-        let Constant::Value { ty, .. } = &mut plan.constants[0] else {
-            unreachable!()
-        };
-        *ty = ROW_REF;
     });
     mutation(&plan, UnknownInterface(InterfaceId(3)), |plan| {
         plan.types.push(TypeDef::Reference {
@@ -849,6 +934,11 @@ fn recursive_calls_use_declared_contracts_and_check_argument_mapping() {
     ));
     mutation(&plan, UndeclaredCall(FunctionId(3)), |plan| {
         plan.functions[4].calls.clear()
+    });
+    required_mutation("PLAN-44 recursive contract", || {
+        mutation(&plan, UndeclaredReferenceWrite, |plan| {
+            Observation::ReferenceWrite.remove(&mut plan.functions[3].effects);
+        });
     });
     mutation(&plan, UnknownFunction(FunctionId(99)), |plan| {
         let Operation::Call { function, .. } =
@@ -1412,17 +1502,360 @@ fn rejects_operand_changes_and_unproven_optional_projections() {
 }
 
 #[test]
-fn rejects_unknown_profile_operation_after_checking_its_regex_reference() {
-    let plan = fixture();
-    mutation(&plan, UnknownLibraryOperation(LibraryOpId(9)), |plan| {
-        plan.functions[2].body.instructions.push(instruction(
-            Some(STRING),
+fn admits_typed_library_operations_for_the_bootstrap_profile() {
+    use BootstrapLibraryOp::*;
+
+    let mut plan = fixture();
+    let source = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String { value: "A".into() },
+    });
+    let body = &mut plan.functions[2].body;
+    body.instructions.push(instruction(
+        Some(STRING),
+        Operation::Constant { constant: source },
+    ));
+    for (op, arguments, regex, result) in [
+        (StringLength, vec![ValueId(0)], None, NUMBER),
+        (StringConcat, vec![ValueId(0), ValueId(0)], None, STRING),
+        (StringCharAt, vec![ValueId(0), ValueId(1)], None, STRING),
+        (RegExpTest, vec![ValueId(0)], Some(ConstantId(1)), BOOL),
+        (RegExpSearch, vec![ValueId(0)], Some(ConstantId(1)), NUMBER),
+    ] {
+        body.instructions.push(instruction(
+            Some(result),
             Operation::Library {
-                op: LibraryOpId(9),
-                arguments: vec![],
-                regex: Some(ConstantId(1)),
+                op: LibraryOpId(op as u32),
+                arguments,
+                regex,
             },
         ));
+    }
+    verify_plan(&plan).unwrap();
+
+    let unknown = ProfileHash([0; 32]);
+    required_mutation("PLAN-13 unsupported profile", || {
+        mutation(&plan, UnsupportedExecutionProfile(unknown), |plan| {
+            plan.header.execution_profile = unknown;
+        });
+    });
+    for (check, expected, operation) in [
+        (
+            "CORE-31 library id",
+            UnknownLibraryOperation(LibraryOpId(9)),
+            Operation::Library {
+                op: LibraryOpId(9),
+                arguments: vec![ValueId(0)],
+                regex: None,
+            },
+        ),
+        (
+            "CORE-31 library arity",
+            LibraryArity(LibraryOpId(StringLength as u32)),
+            Operation::Library {
+                op: LibraryOpId(StringLength as u32),
+                arguments: vec![],
+                regex: None,
+            },
+        ),
+        (
+            "CORE-31 library argument",
+            OperandType,
+            Operation::Library {
+                op: LibraryOpId(StringLength as u32),
+                arguments: vec![ValueId(1)],
+                regex: None,
+            },
+        ),
+        (
+            "CORE-50 library regexp operand",
+            InvalidConstant,
+            Operation::Library {
+                op: LibraryOpId(RegExpTest as u32),
+                arguments: vec![ValueId(0)],
+                regex: Some(source),
+            },
+        ),
+    ] {
+        required_mutation(check, || {
+            mutation(&plan, expected, |plan| {
+                let index = if expected == InvalidConstant { 4 } else { 5 };
+                plan.functions[2].body.instructions[index].operation = operation;
+            });
+        });
+    }
+    required_mutation("CORE-31 library result", || {
+        mutation(&plan, ResultType, |plan| {
+            plan.functions[2].body.instructions[5].result = Some(STRING);
+        });
+    });
+}
+
+#[test]
+fn installed_plans_retain_reusable_compiled_regexp_literals() {
+    let plan = fixture();
+    let owned =
+        InstalledPlan::from_executable(plan.clone(), executable_hash(&plan).unwrap()).unwrap();
+    let literal = ConstantId(1);
+    for verified in [verify_plan(&plan).unwrap(), owned.verified()] {
+        let search = verified.regexp(literal).unwrap();
+        assert!(verified.regexp(ConstantId(0)).is_none());
+        for (text, expected) in [("zzAAA", Some(2)), ("zzz", None)] {
+            assert_eq!(
+                search(
+                    &Text::from(text).to_utf16(),
+                    &mut commonfabric_core_oplib::Fuel::new(100_000)
+                ),
+                Ok(expected),
+            );
+        }
+    }
+    assert!(std::ptr::eq(
+        owned.verified().regexp(literal).unwrap(),
+        owned.verified().regexp(literal).unwrap()
+    ));
+}
+
+#[test]
+fn installation_refuses_an_underivable_lattice_pair() {
+    use commonfabric_core_kernel::{
+        DeclaredPolicy, FlowVerdict, Label, LabelExpr as KernelExpr,
+        UnknownPolicy as KernelUnknownPolicy, check_flows,
+    };
+
+    for (present, missing) in [(PolicyId(0), PolicyId(1)), (PolicyId(1), PolicyId(0))] {
+        let mut plan = fixture();
+        let public = Label::default();
+        let known = KernelExpr::Declared(0);
+        let unknown = KernelExpr::Declared(1);
+        let policies = [DeclaredPolicy::ConfidentialityOnly(&public)];
+        assert_eq!(
+            check_flows(&policies, &[(&known, &known)]),
+            Ok(vec![FlowVerdict::Allowed])
+        );
+        let policy = plan.policies.remove(&POLICY).unwrap();
+        plan.policies.insert(present, policy);
+        let join = |right| LabelExpr::Join {
+            terms: vec![
+                LabelExpr::Declared { policy: present },
+                LabelExpr::Declared { policy: right },
+            ],
+        };
+        plan.functions[2].result_label = join(present);
+        let install = |plan: &ExecutablePlan| {
+            InstalledPlan::install(
+                &encode_executable(plan).unwrap(),
+                executable_hash(plan).unwrap(),
+            )
+        };
+        install(&plan).unwrap();
+        required_mutation("T-LABEL-8 underivable pair", || {
+            assert_eq!(
+                check_flows(&policies, &[(&known, &unknown)]),
+                Err(KernelUnknownPolicy(1))
+            );
+            plan.functions[2].result_label = join(missing);
+            assert_rejection(install(&plan).unwrap_err(), UnknownPolicy(missing));
+        });
+    }
+}
+
+#[test]
+fn local_reference_call_obligations_require_target_relation_coverage() {
+    use super::effects::{UNBOUND, cover};
+
+    let plan = fixture();
+    let schema = Schema::new(&plan, &[]).unwrap();
+    let destination = FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    };
+    let mut caller = EffectSummary::default();
+    caller.reads.relations.insert(RELATION);
+    caller.reads.fields.insert(destination.clone());
+    caller.writes.insert(destination);
+    let mut helper = EffectSummary::default();
+    helper
+        .reads
+        .through_parameters
+        .insert(REF_PARAM, BTreeSet::from([FIELD]));
+    helper
+        .writes_through_parameters
+        .insert(FIELD_PARAM, BTreeSet::from([FIELD]));
+    let check = |schema: &Schema<'_>, caller: &EffectSummary| {
+        cover(schema, caller, &helper, |parameter| {
+            let ty = if parameter == REF_PARAM {
+                ROW_REF
+            } else {
+                WRITABLE
+            };
+            Ok((UNBOUND, Some(ty)))
+        })
+    };
+    check(&schema, &caller).unwrap();
+    required_mutation("CORE-42 local reference read at call", || {
+        let mut missing_read = caller.clone();
+        missing_read.reads.fields.clear();
+        assert_rejection(check(&schema, &missing_read).unwrap_err(), UndeclaredRead);
+    });
+    required_mutation("CORE-42 local reference write at call", || {
+        let mut missing_write = caller.clone();
+        missing_write.writes.clear();
+        assert_rejection(check(&schema, &missing_write).unwrap_err(), UndeclaredWrite);
+    });
+    required_mutation("CORE-42 unresolved call reference", || {
+        let mut unresolved = plan.clone();
+        unresolved.relations.clear();
+        let schema = Schema::new(&unresolved, &[]).unwrap();
+        assert_rejection(check(&schema, &caller).unwrap_err(), InvalidReferenceOrigin);
+    });
+}
+
+#[test]
+fn call_obligations_follow_exact_binding_identity() {
+    let mut plan = fixture();
+    let collection = TypeId(plan.types.len() as u32);
+    let helper_signature = TypeId(collection.0 + 1);
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Signature {
+            parameters: vec![collection],
+            result: UNIT,
+        },
+    ]);
+    let TypeDef::Signature { parameters, .. } = &mut plan.types[HANDLER_SIG.0 as usize] else {
+        unreachable!()
+    };
+    parameters[REF_PARAM.0 as usize] = collection;
+    let first = InputId(0);
+    let second = InputId(3);
+    plan.inputs.get_mut(&first).unwrap().ty = collection;
+    plan.inputs.insert(second, plan.inputs[&first].clone());
+    let caller = FunctionId(0);
+    let helper = FunctionId(2);
+    plan.functions[2].signature = helper_signature;
+    plan.functions[0]
+        .effects
+        .reads
+        .inputs
+        .extend([first, second]);
+    plan.functions[2].effects.reads.inputs.insert(first);
+    let check = |plan: &ExecutablePlan| {
+        Schema::new(plan, &[])?.cover_binding(
+            caller,
+            helper,
+            ParameterId(0),
+            collection,
+            1_u128 << REF_PARAM.0,
+        )
+    };
+    check(&plan).unwrap();
+    required_mutation("CORE-42 exact helper binding", || {
+        plan.functions[2].effects.reads.inputs = BTreeSet::from([second]);
+        assert_rejection(check(&plan).unwrap_err(), UndeclaredRead);
+    });
+}
+
+#[test]
+fn collection_field_read_requires_both_relations() {
+    use super::query::QueryCheck;
+
+    let mut plan = query_fixture();
+    let collection = TypeId(plan.types.len() as u32);
+    let holder_row = TypeId(collection.0 + 1);
+    let holder = RelationId(1);
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::Collection { row_type: ROW },
+        },
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, field(collection))]),
+        },
+    ]);
+    let mut relation = plan.relations[&RELATION].clone();
+    relation.row_type = holder_row;
+    let slot = relation.fields.get_mut(&FIELD).unwrap();
+    slot.ty = field(collection);
+    slot.default = None;
+    plan.relations.insert(holder, relation);
+    let field = FieldUse {
+        relation: holder,
+        field: FIELD,
+    };
+    let source = ViewInput::Relation { relation: holder };
+    let target = ViewInput::ThroughField {
+        field: field.clone(),
+        target: RELATION,
+    };
+    let schema = Schema::new(&plan, &[]).unwrap();
+    let mut query = plan.queries[&QUERY].clone();
+    query.inputs.extend([source.clone(), target.clone()]);
+    query.parameters.push(Parameter {
+        id: REF_PARAM,
+        ty: ROW_REF,
+        source: ParameterSource::Caller,
+    });
+    let node = QueryNode {
+        row_type: ROW,
+        operator: Operator::CollectionPointRead {
+            collection: CollectionSource::Field { field },
+            reference: QueryArgument::Parameter { id: REF_PARAM },
+        },
+    };
+    let check = |query: &QueryDef| {
+        QueryCheck {
+            schema: &schema,
+            query,
+        }
+        .operator(0, &node, &[])
+    };
+    check(&query).unwrap();
+    for (check_id, dependency) in [
+        ("PLAN-25 collection field holder", source),
+        ("PLAN-25 collection field target", target),
+    ] {
+        required_mutation(check_id, || {
+            let mut changed = query.clone();
+            changed.inputs.remove(&dependency);
+            assert_rejection(check(&changed).unwrap_err(), UndeclaredQueryInput);
+        });
+    }
+}
+
+#[test]
+fn per_row_identity_belongs_to_the_consumed_edge() {
+    use super::query::QueryCheck;
+
+    let mut plan = query_fixture();
+    let other_relation = RelationId(1);
+    plan.relations
+        .insert(other_relation, plan.relations[&RELATION].clone());
+    let schema = Schema::new(&plan, &[]).unwrap();
+    let query = &plan.queries[&QUERY];
+    let check = QueryCheck {
+        schema: &schema,
+        query,
+    };
+    check
+        .per_row_identity(&query.output, query, &query.identity)
+        .unwrap();
+    required_mutation("PLAN-26 unrelated per-row identity", || {
+        let mut unrelated = query.clone();
+        unrelated.nodes[0].operator = Operator::Scan {
+            relation: other_relation,
+        };
+        unrelated.inputs.insert(ViewInput::Relation {
+            relation: other_relation,
+        });
+        assert_rejection(
+            check
+                .per_row_identity(&query.output, &unrelated, &query.identity)
+                .unwrap_err(),
+            QueryIdentity,
+        );
     });
 }
 
@@ -1463,12 +1896,41 @@ fn rejects_oversized_structured_depth() {
 
 thread_local! {
     static COVERED_RULES: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+    static COVERED_SPEC_CHECKS: RefCell<BTreeSet<&'static str>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+const REQUIRED_SPEC_MUTATIONS: &[&str] = &[
+    "CORE-31 library argument",
+    "CORE-31 library arity",
+    "CORE-31 library id",
+    "CORE-31 library result",
+    "CORE-42 exact helper binding",
+    "CORE-42 local reference read at call",
+    "CORE-42 local reference write at call",
+    "CORE-42 unresolved call reference",
+    "CORE-50 library regexp operand",
+    "CORE-50 regexp dialect",
+    "LANG-96 nested durable request",
+    "PLAN-13 unsupported profile",
+    "PLAN-25 collection field holder",
+    "PLAN-25 collection field target",
+    "PLAN-26 unrelated per-row identity",
+    "PLAN-44 recursive contract",
+    "T-DATA-3 bytes",
+    "T-DATA-3 integer",
+    "T-DATA-3 string",
+    "T-LABEL-8 underivable pair",
+];
+
+fn required_mutation(check: &'static str, run: impl FnOnce()) {
+    run();
+    COVERED_SPEC_CHECKS.with_borrow_mut(|seen| seen.insert(check));
 }
 
 fn assert_rejection(actual: PlanRejection, expected: PlanRejection) {
     assert_eq!(actual, expected);
     COVERED_RULES.with_borrow_mut(|rules| {
-        rules.insert(actual.rule());
+        rules.insert(expected.rule());
     });
 }
 
@@ -1479,6 +1941,8 @@ fn every_rejection_rule_has_a_mutation() {
         encoding_bounds_and_noncanonical_numbers,
         regexp_literals_use_the_same_subset_and_limits_as_oplib,
         null_is_confined_to_transient_values,
+        durable_effect_requests_reject_null_nested_in_records,
+        refuses_forged_reference_literals,
         schema_and_reference_mutations,
         query_export_and_template_mutations,
         all_handler_observations_are_required_directly_and_two_calls_down,
@@ -1491,7 +1955,12 @@ fn every_rejection_rule_has_a_mutation() {
         applies_recompute_only_when_declared,
         verifies_event_lookups_session_reads_and_prediction,
         rejects_operand_changes_and_unproven_optional_projections,
-        rejects_unknown_profile_operation_after_checking_its_regex_reference,
+        admits_typed_library_operations_for_the_bootstrap_profile,
+        installation_refuses_an_underivable_lattice_pair,
+        local_reference_call_obligations_require_target_relation_coverage,
+        call_obligations_follow_exact_binding_identity,
+        collection_field_read_requires_both_relations,
+        per_row_identity_belongs_to_the_consumed_edge,
         rejects_oversized_structured_depth,
         named_imports_resolve_against_verified_hashes_and_compare_type_shapes,
     ] {
@@ -1506,6 +1975,13 @@ fn every_rejection_rule_has_a_mutation() {
             missing.is_empty(),
             "Missing verifier mutations: {missing:?}"
         );
+    });
+    COVERED_SPEC_CHECKS.with_borrow(|seen| {
+        let expected = REQUIRED_SPEC_MUTATIONS
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(*seen, expected, "Required specification mutations");
     });
 }
 

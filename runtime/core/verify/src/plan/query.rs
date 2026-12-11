@@ -13,9 +13,10 @@ impl Schema<'_> {
             };
             check.dependencies()?;
             let mut sources = Vec::with_capacity(query.nodes.len());
+            let mut identities = Vec::with_capacity(query.nodes.len());
             for (index, node) in query.nodes.iter().enumerate() {
                 self.ty(node.row_type)?;
-                check.operator(index, node)?;
+                check.operator(index, node, &identities)?;
                 if query.evaluation == Evaluation::Incremental {
                     check.incremental(id, &sources, &node.operator)?;
                 }
@@ -27,6 +28,11 @@ impl Schema<'_> {
                     _ => None,
                 };
                 sources.push(source);
+                identities.push(check.trace_identity(
+                    NodeId(index as u32),
+                    &node.operator,
+                    &identities,
+                )?);
             }
             check.edge(&query.output, query.nodes.len())?;
             check.identity(&query.identity)?;
@@ -377,7 +383,141 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
-    fn operator(&self, index: usize, node: &QueryNode) -> Check {
+    fn trace_identity(
+        &self,
+        node: NodeId,
+        operator: &Operator,
+        prior: &[ElementIdentity],
+    ) -> Check<ElementIdentity> {
+        let trace = |edge: &QueryEdge| prior[edge.node.0 as usize].clone();
+        let traced = |edge: &QueryEdge| trace(edge) != ElementIdentity::Untraced;
+        Ok(match operator {
+            Operator::Scan { .. }
+            | Operator::PointRead { .. }
+            | Operator::CollectionPointRead { .. } => ElementIdentity::Input { from: node },
+            Operator::Input { input, .. }
+                if matches!(
+                    self.schema.ty(self.schema.input(*input)?.ty)?,
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { .. }
+                    }
+                ) =>
+            {
+                ElementIdentity::Input { from: node }
+            }
+            Operator::Filter { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Map {
+                from,
+                sub_key: None,
+                ..
+            }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. } => trace(from),
+            Operator::Map {
+                from,
+                sub_key: Some(sub),
+                ..
+            } if traced(from) => ElementIdentity::SubKey {
+                from: from.node,
+                key: sub.key,
+                site: sub.site,
+            },
+            Operator::Join {
+                left, right, site, ..
+            } if traced(left) && traced(right) => ElementIdentity::Join {
+                left: left.node,
+                right: right.node,
+                site: *site,
+            },
+            Operator::Group {
+                from, key, site, ..
+            } if traced(from) => ElementIdentity::Group {
+                key: *key,
+                site: *site,
+            },
+            Operator::Distinct { from, key, site } if traced(from) => ElementIdentity::Distinct {
+                key: *key,
+                site: *site,
+            },
+            _ => ElementIdentity::Untraced,
+        })
+    }
+
+    pub(super) fn per_row_identity(
+        &self,
+        edge: &QueryEdge,
+        source: &QueryDef,
+        identity: &ElementIdentity,
+    ) -> Check {
+        require(
+            *identity != ElementIdentity::Untraced
+                && source.identity == *identity
+                && source.output == *edge
+                && source.row_set_mode == self.query.row_set_mode,
+            QueryIdentity,
+        )?;
+        self.schema.charge(
+            source.parameters.len()
+                + source
+                    .guards
+                    .iter()
+                    .map(|guard| 1 + guard.path.len())
+                    .sum::<usize>(),
+        )?;
+        require(
+            source.parameters == self.query.parameters && source.guards == self.query.guards,
+            QueryIdentity,
+        )?;
+        let mut pending = vec![edge.node];
+        let mut compared = std::collections::BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !compared.insert(id) {
+                continue;
+            }
+            self.schema.charge(1)?;
+            let index = id.0 as usize;
+            let node = &self.query.nodes[index];
+            match &node.operator {
+                Operator::Input { arguments, .. } => self.schema.charge(arguments.len())?,
+                Operator::Join {
+                    left, right, on, ..
+                } => {
+                    self.schema.charge(on.len())?;
+                    pending.extend([left.node, right.node]);
+                }
+                Operator::Group {
+                    from, aggregates, ..
+                } => {
+                    self.schema.charge(aggregates.len())?;
+                    pending.push(from.node);
+                }
+                Operator::Window { from, spec } => {
+                    self.schema.charge(spec.order.len())?;
+                    pending.push(from.node);
+                }
+                Operator::Distinct { from, .. }
+                | Operator::Filter { from, .. }
+                | Operator::Lookup { from, .. }
+                | Operator::Map { from, .. }
+                | Operator::Members { from, .. }
+                | Operator::Nearest { from, .. }
+                | Operator::TextSearch { from, .. } => pending.push(from.node),
+                _ => {}
+            }
+            require(source.nodes.get(index) == Some(node), QueryIdentity)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn operator(
+        &self,
+        index: usize,
+        node: &QueryNode,
+        identities: &[ElementIdentity],
+    ) -> Check {
         let edge = |edge| self.edge(edge, index);
         let s = self.schema;
         let out = node.row_type;
@@ -528,11 +668,7 @@ impl QueryCheck<'_, '_> {
                 let SubPlanMode::PerRow { query } = sub.mode else {
                     return Err(QueryIdentity);
                 };
-                let source = s.query(query)?;
-                require(
-                    source.output.row_type == owner && source.identity != ElementIdentity::Untraced,
-                    QueryIdentity,
-                )?;
+                self.per_row_identity(from, s.query(query)?, &identities[from.node.0 as usize])?;
                 if let Operator::PerRowRef { pattern, .. } = node.operator {
                     let pattern = s.row_field(owner, pattern)?;
                     require(
@@ -644,11 +780,27 @@ impl QueryCheck<'_, '_> {
                         s.query(*query)?.inputs.is_subset(&self.query.inputs),
                         UndeclaredQueryInput,
                     )?,
-                    CollectionSource::Field { field } => self.input(ViewInput::Relation {
-                        relation: field.relation,
-                    })?,
+                    CollectionSource::Field { field } => {
+                        self.collection_field_inputs(field, out)?
+                    }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn collection_field_inputs(&self, field: &FieldUse, row: TypeId) -> Check {
+        self.input(ViewInput::Relation {
+            relation: field.relation,
+        })?;
+        let targets = self.schema.relations_for(row);
+        require(!targets.is_empty(), UndeclaredQueryInput)?;
+        self.schema.charge(targets.len())?;
+        for &target in targets {
+            self.input(ViewInput::ThroughField {
+                field: field.clone(),
+                target,
+            })?;
         }
         Ok(())
     }

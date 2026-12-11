@@ -45,7 +45,7 @@ impl Schema<'_> {
             }
             self.effect_summary(&handler.effects, parameters, false)?;
             cover(self, &handler.effects, &function.effects, |param| {
-                Ok(1_u128 << param.0)
+                Ok((1_u128 << param.0, None))
             })?;
             if let Some(verb) = handler.exported_verb {
                 require(
@@ -57,11 +57,10 @@ impl Schema<'_> {
         for effect in self.plan.effects.values() {
             let (_, request) = self.pure(effect.request)?;
             require(!effect.sink.to_utf16().is_empty(), InvalidBinding)?;
+            self.storable(request)?;
+            self.storable(effect.response)?;
             require(
-                !matches!(
-                    self.ty(request)?,
-                    TypeDef::Signature { .. } | TypeDef::FunctionLocal { .. }
-                ),
+                !matches!(self.ty(request)?, TypeDef::Signature { .. }),
                 FunctionSignature,
             )?;
             require(
@@ -165,6 +164,87 @@ impl Schema<'_> {
         }
         Ok(())
     }
+
+    /// Finds the input a function's read contract assigns to a reference parameter.
+    pub fn parameter_binding(
+        &self,
+        function: FunctionId,
+        parameter: ParameterId,
+        ty: TypeId,
+    ) -> Check<Option<InputId>> {
+        let (parameters, _) = self.function_signature(function)?;
+        require(parameter_type(parameters, parameter)? == ty, UndeclaredRead)?;
+        let reads = &self.function(function)?.effects.reads.inputs;
+        let states = self.states_for(function);
+        let mut binding = None;
+        if states.is_empty() {
+            // The read summary identifies inputs by ID. A helper's type can
+            // select one of those IDs only when the declaration is unambiguous.
+            self.charge(reads.len())?;
+            for &id in reads {
+                if self.input(id)?.ty == ty {
+                    require(binding.is_none(), UndeclaredRead)?;
+                    binding = Some(id);
+                }
+            }
+        } else {
+            self.charge(states.len())?;
+            let declared = |state: &BTreeMap<ParameterId, InputId>| {
+                state
+                    .get(&parameter)
+                    .copied()
+                    .filter(|id| reads.contains(id))
+            };
+            binding = declared(states[0]);
+            require(
+                states.iter().all(|state| declared(state) == binding),
+                UndeclaredRead,
+            )?;
+        }
+        Ok(binding)
+    }
+
+    pub fn cover_binding(
+        &self,
+        caller: FunctionId,
+        callee: FunctionId,
+        parameter: ParameterId,
+        ty: TypeId,
+        sources: u128,
+    ) -> Check {
+        let TypeDef::Reference { kind } = self.ty(ty)? else {
+            return Ok(());
+        };
+        let local_row = match kind {
+            RefKind::Collection { row_type } => Some(*row_type),
+            RefKind::RowRef { .. } | RefKind::Query { .. } | RefKind::Output { .. } => None,
+            _ => return Ok(()),
+        };
+        if let Some(expected) = self.parameter_binding(callee, parameter, ty)? {
+            require(sources != 0 && sources & UNBOUND == 0, UndeclaredRead)?;
+            for source in origins(sources) {
+                require(
+                    self.parameter_binding(caller, source, ty)? == Some(expected),
+                    UndeclaredRead,
+                )?;
+            }
+        } else if let Some(row) = local_row {
+            // A relation-only collection contract accepts local collections.
+            let reads = &self.function(callee)?.effects.reads.relations;
+            let relations = self.relations_for(row);
+            self.charge(relations.len())?;
+            if relations.iter().any(|id| reads.contains(id)) {
+                for source in origins(sources) {
+                    require(
+                        self.states_for(caller).is_empty()
+                            && self.parameter_binding(caller, source, ty)?.is_none(),
+                        UndeclaredRead,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn parameter_type(types: &[TypeId], param: ParameterId) -> Check<TypeId> {
@@ -207,7 +287,7 @@ pub(super) fn cover(
     schema: &Schema<'_>,
     caller: &EffectSummary,
     callee: &EffectSummary,
-    origin: impl Fn(ParameterId) -> Check<u128>,
+    origin: impl Fn(ParameterId) -> Check<(u128, Option<TypeId>)>,
 ) -> Check {
     let read = &callee.reads;
     let formal = read
@@ -250,13 +330,44 @@ pub(super) fn cover(
         ),
     ] {
         for (&param, fields) in actual {
-            for source in origins(origin(param)?) {
+            if fields.is_empty() {
+                continue;
+            }
+            let (sources, ty) = origin(param)?;
+            require(sources != 0, InvalidReferenceOrigin)?;
+            for source in origins(sources) {
                 require(
                     declared
                         .get(&source)
                         .is_some_and(|allowed| fields.is_subset(allowed)),
                     rejection,
                 )?;
+            }
+            if sources & UNBOUND != 0 {
+                let kind = schema.reference(ty.ok_or(InvalidReferenceOrigin)?)?;
+                let row = match *kind {
+                    RefKind::RowRef { row_type }
+                    | RefKind::FieldRef { row_type, .. }
+                    | RefKind::Writable { row_type, .. } => row_type,
+                    _ => return Err(InvalidReferenceKind),
+                };
+                let relations = schema.relations_for(row);
+                require(!relations.is_empty(), InvalidReferenceOrigin)?;
+                schema.charge(relations.len().saturating_mul(fields.len()))?;
+                for &relation in relations {
+                    for &field in fields {
+                        let target = FieldUse { relation, field };
+                        if rejection == UndeclaredRead {
+                            require(
+                                caller.reads.relations.contains(&relation)
+                                    && caller.reads.fields.contains(&target),
+                                UndeclaredRead,
+                            )?;
+                        } else {
+                            require(caller.writes.contains(&target), UndeclaredWrite)?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -270,7 +381,7 @@ pub(super) fn cover(
     require(callee.removes.is_subset(&caller.removes), UndeclaredRemoval)?;
     for target in &callee.sends {
         if let EventTarget::VerbParameter { parameter } = target {
-            let sources = origin(*parameter)?;
+            let (sources, _) = origin(*parameter)?;
             require(
                 sources != 0
                     && sources & UNBOUND == 0

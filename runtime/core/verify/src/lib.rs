@@ -4,7 +4,10 @@
 
 mod plan;
 
-pub use plan::{InstalledPlan, PlanRejection, VerifiedPlan, verify_plan, verify_plan_with_imports};
+pub use plan::{
+    BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, InstalledPlan, PlanRejection, VerifiedPlan,
+    verify_plan, verify_plan_with_imports,
+};
 
 use commonfabric_core_ir::function::{
     Arm, Block, Exit, Function, FunctionId, Operation, Program, Type, Value, ValueId,

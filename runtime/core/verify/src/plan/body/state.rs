@@ -12,7 +12,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.row_type(value, false)?;
                 self.field_result(s.row_field(row, *field)?)?;
                 self.field_access(value, row, *field, false)?;
-                value.origins
+                0
             }
             Operation::RowExists { row } => {
                 let value = self.value(*row)?;
@@ -48,7 +48,7 @@ impl InstructionCheck<'_, '_, '_> {
                 } else {
                     self.field_result(ty)?;
                     self.field_access(value, row, field, false)?;
-                    value.origins
+                    0
                 }
             }
             Operation::RowCreate {
@@ -136,7 +136,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.arguments(arguments, params, FunctionSignature)?;
                 self.binding_read(value, row)?;
                 self.cardinality(row, cardinality)?;
-                value.origins
+                0
             }
             Operation::OutputRead {
                 output,
@@ -148,7 +148,7 @@ impl InstructionCheck<'_, '_, '_> {
                 };
                 self.binding_read(value, *row_type)?;
                 self.cardinality(*row_type, cardinality)?;
-                value.origins
+                0
             }
             Operation::CollectionRead { collection }
             | Operation::CollectionPointRead { collection, .. } => {
@@ -164,7 +164,7 @@ impl InstructionCheck<'_, '_, '_> {
                 } else {
                     self.cardinality(row, &Cardinality::Many)?;
                 }
-                value.origins
+                0
             }
             Operation::CollectionAppend { collection, value }
             | Operation::CollectionInsert {
@@ -475,6 +475,13 @@ impl InstructionCheck<'_, '_, '_> {
     fn field_access(&self, value: Value, row: TypeId, field: FieldId, write: bool) -> Check {
         let effects = &self.body.function.effects;
         let s = self.schema();
+        let relations = s.relations_for(row);
+        if relations.is_empty() && matches!(s.ty(value.ty)?, TypeDef::Reference { .. }) {
+            require(
+                value.origins != 0 && value.origins & UNBOUND == 0,
+                InvalidReferenceOrigin,
+            )?;
+        }
         if write {
             for parameter in origins(value.origins) {
                 covers_parameter(
@@ -484,12 +491,7 @@ impl InstructionCheck<'_, '_, '_> {
                     UndeclaredReferenceWrite,
                 )?;
             }
-            require(
-                !s.relations_for(row).is_empty()
-                    || (value.origins != 0 && value.origins & UNBOUND == 0),
-                InvalidReferenceOrigin,
-            )?;
-            for &relation in s.relations_for(row) {
+            for &relation in relations {
                 require(
                     effects.writes.contains(&FieldUse { relation, field }),
                     UndeclaredWrite,
@@ -504,7 +506,7 @@ impl InstructionCheck<'_, '_, '_> {
             }
         } else {
             self.read_row(row)?;
-            for &relation in s.relations_for(row) {
+            for &relation in relations {
                 require(
                     effects.reads.fields.contains(&FieldUse { relation, field }),
                     UndeclaredRead,
@@ -524,20 +526,33 @@ impl InstructionCheck<'_, '_, '_> {
 
     fn binding_read(&self, value: Value, row: TypeId) -> Check {
         let s = self.schema();
-        let reads = &self.body.function.effects.reads;
         self.read_row(row)?;
+        let local = matches!(
+            s.reference(value.ty)?,
+            RefKind::RowRef { .. } | RefKind::Collection { .. }
+        ) && !s.relations_for(row).is_empty();
         require(
-            reads
-                .inputs
-                .iter()
-                .any(|id| s.plan.inputs[id].ty == value.ty)
-                || !s.relations_for(row).is_empty(),
+            value.origins != 0 && (value.origins & UNBOUND == 0 || local),
             UndeclaredRead,
         )?;
-        for state in s.states_for(self.body.id) {
-            for param in origins(value.origins) {
-                let id = lookup(state, param, UnknownParameter(param))?;
-                require(reads.inputs.contains(id), UndeclaredRead)?;
+        for parameter in origins(value.origins) {
+            let states = s.states_for(self.body.id);
+            if states.is_empty() {
+                require(
+                    s.parameter_binding(self.body.id, parameter, value.ty)?
+                        .is_some()
+                        || local,
+                    UndeclaredRead,
+                )?;
+            } else {
+                s.charge(states.len())?;
+                for state in states {
+                    let input = lookup(state, parameter, UnknownParameter(parameter))?;
+                    require(
+                        self.body.function.effects.reads.inputs.contains(input),
+                        UndeclaredRead,
+                    )?;
+                }
             }
         }
         Ok(())

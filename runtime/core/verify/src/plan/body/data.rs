@@ -99,17 +99,23 @@ impl InstructionCheck<'_, '_, '_> {
                 arguments,
                 regex,
             } => {
-                for &arg in arguments {
-                    self.value(arg)?;
+                let signature = profile::library_signature(*op)?;
+                require(
+                    arguments.len() == signature.arguments.len(),
+                    LibraryArity(*op),
+                )?;
+                for (&argument, ty) in arguments.iter().zip(signature.arguments) {
+                    self.operand(argument, ty)?;
                 }
+                require(signature.regex == regex.is_some(), InvalidConstant)?;
                 if let Some(regex) = regex {
                     require(
                         matches!(s.constant(*regex)?, Constant::Regex { .. }),
                         InvalidConstant,
                     )?;
                 }
-                // The plan format carries an operation ID but no profile operation table.
-                return Err(UnknownLibraryOperation(*op));
+                self.result(&signature.result)?;
+                0
             }
             Operation::RecordNew { fields } => self.record_fields(self.outcome()?, fields, true)?,
             Operation::RecordGet { record, field } => {
@@ -262,21 +268,7 @@ impl InstructionCheck<'_, '_, '_> {
                     matches!(s.ty(result)?, TypeDef::Number | TypeDef::Int),
                     FunctionSignature,
                 )?;
-                require(
-                    self.body.function.calls.contains(compare),
-                    UndeclaredCall(*compare),
-                )?;
-                cover(
-                    s,
-                    &self.body.function.effects,
-                    &s.function(*compare)?.effects,
-                    |parameter| {
-                        values
-                            .get(parameter.0 as usize)
-                            .map(|value| value.origins)
-                            .ok_or(UnknownParameter(parameter))
-                    },
-                )?;
+                self.cover_call(*compare, &values)?;
                 self.exact_result(Some(array.ty))?;
                 array.origins
             }

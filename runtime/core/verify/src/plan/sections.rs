@@ -63,7 +63,7 @@ impl Schema<'_> {
             let (params, _) = self.function_signature(handler.function)?;
             self.effect_summary(&verb.effects, params, false)?;
             cover(self, &verb.effects, &handler.effects, |param| {
-                Ok(1_u128 << param.0)
+                Ok((1_u128 << param.0, None))
             })?;
             self.optional_policy(verb.caller_requirements)?;
             self.work(&verb.work)?;
@@ -569,6 +569,12 @@ impl Schema<'_> {
     }
 
     pub fn policies_and_labels(&self) -> Check {
+        let template_sizes: BTreeMap<_, _> = self
+            .plan
+            .templates
+            .iter()
+            .map(|(&id, template)| (id, (template, node_count(&template.root))))
+            .collect();
         for policy in self.plan.policies.values() {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
@@ -626,11 +632,9 @@ impl Schema<'_> {
                     })?;
                 }
                 LabelTarget::TemplateExistence { template, node } => {
-                    let template = self.template(*template)?;
-                    require(
-                        (*node as usize) < node_count(&template.root),
-                        InvalidLabelTarget,
-                    )?;
+                    let (template, size) =
+                        lookup(&template_sizes, *template, UnknownTemplate(*template))?;
+                    require((*node as usize) < *size, InvalidLabelTarget)?;
                     let query = self.query(self.view(template.view)?.query)?;
                     self.label(expr, &|param| {
                         query.parameters.iter().any(|p| p.id == param)

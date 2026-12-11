@@ -5,8 +5,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-use commonfabric_core_oplib::validate_regexp;
-
 use super::{PlanRejection::*, *};
 
 pub(super) type Fields = BTreeMap<FieldId, FieldType>;
@@ -342,7 +340,8 @@ impl<'a> Schema<'a> {
         Ok(())
     }
 
-    pub fn constants(&self) -> Check {
+    pub fn constants(&self) -> Check<CompiledRegexes> {
+        let mut regexes = BTreeMap::new();
         for (index, constant) in self.plan.constants.iter().enumerate() {
             match constant {
                 Constant::Value { ty, value } => self.literal(*ty, value)?,
@@ -364,12 +363,15 @@ impl<'a> Schema<'a> {
                     .into_iter()
                     .filter_map(|(flag, enabled)| enabled.then_some(flag as u16))
                     .collect::<Vec<_>>();
-                    validate_regexp(&source.to_utf16(), &flags)
-                        .map_err(|fault| InvalidRegExp(ConstantId(index as u32), fault))?;
+                    let id = ConstantId(index as u32);
+                    let compiled = source
+                        .compile_regexp(&flags)
+                        .map_err(|fault| InvalidRegExp(id, fault))?;
+                    regexes.insert(id, compiled);
                 }
             }
         }
-        Ok(())
+        Ok(regexes)
     }
 
     fn literal(&self, id: TypeId, literal: &Literal) -> Check {

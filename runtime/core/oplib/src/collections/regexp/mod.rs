@@ -17,12 +17,34 @@ use parser::{Flags, Node, Parser};
 /// Unsupported syntax is a syntax fault. The portable pattern, nesting, and
 /// capture limits produce range faults. Source and flags are UTF-16 code units.
 pub fn validate_regexp(source: &[u16], flags: &[u16]) -> std::result::Result<(), Fault> {
-    parse(source, flags)
-        .map(|_| ())
-        .map_err(|error| match error {
-            Error::Fault(fault) => fault,
-            _ => unreachable!("the regexp parser only returns syntax and range faults"),
-        })
+    parse_literal(source, flags).map(|_| ())
+}
+
+type RegExpSearch = dyn Fn(&[u16], &mut Fuel) -> Result<Option<usize>> + Send + Sync;
+
+impl Text {
+    /// Compiles a regexp literal into a reusable search over UTF-16 input.
+    pub fn compile_regexp(&self, flags: &[u16]) -> std::result::Result<Box<RegExpSearch>, Fault> {
+        let source = self.to_utf16();
+        let (node, flags, names) = parse_literal(&source, flags)?;
+        let captures = names.len();
+        let cost = (node.instructions() * source.len().max(1)) as u64;
+        Ok(Box::new(move |input, fuel| {
+            fuel.charge(cost)?;
+            let machine = Machine::new(node.clone(), &flags, input, captures, fuel)?;
+            Ok(machine.find(0, fuel)?.map(|entry| entry.start))
+        }))
+    }
+}
+
+fn parse_literal(
+    source: &[u16],
+    flags: &[u16],
+) -> std::result::Result<(Node, Flags, Captures), Fault> {
+    parse(source, flags).map_err(|error| match error {
+        Error::Fault(fault) => fault,
+        _ => unreachable!("the regexp parser only returns syntax and range faults"),
+    })
 }
 
 type Captures = Vec<Option<Vec<u16>>>;

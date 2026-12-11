@@ -332,13 +332,19 @@ impl<'p> Body<'_, 'p> {
             Operation::Loop { initial, body } => {
                 require(body.result == check.result, LoopSignature)?;
                 let mut values = check.arguments(initial, &body.parameters, LoopSignature)?;
-                // A continue can carry any reference argument into the next iteration.
+                // Later iterations can receive any compatible argument or local reference.
                 for value in &mut values {
-                    value.origins |= self.parameter_origins;
+                    if self.schema.contains_reference(value.ty)? {
+                        value.origins |= self.parameter_origins | UNBOUND;
+                    }
                     value.tag = Tag::Unknown;
                 }
-                for assigned in locals.iter_mut().flatten() {
-                    *assigned |= self.parameter_origins;
+                for (assigned, &ty) in locals.iter_mut().zip(&self.function.locals) {
+                    if let Some(assigned) = assigned
+                        && self.schema.contains_reference(ty)?
+                    {
+                        *assigned |= self.parameter_origins | UNBOUND;
+                    }
                 }
                 let (after, origins) = self.block(body, &values, locals.clone(), true, frames)?;
                 if let Some(after) = after {
@@ -474,6 +480,13 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         let target = s.function(function)?;
         let (types, result) = s.signature(target.signature)?;
         let values = self.arguments(arguments, types, FunctionSignature)?;
+        self.cover_call(function, &values)?;
+        Ok((result, values))
+    }
+
+    fn cover_call(&self, function: FunctionId, values: &[Value]) -> Check {
+        let s = self.schema();
+        let target = s.function(function)?;
         require(
             self.body.function.calls.contains(&function),
             UndeclaredCall(function),
@@ -484,10 +497,14 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         cover(s, &self.body.function.effects, &target.effects, |param| {
             values
                 .get(param.0 as usize)
-                .map(|value| value.origins)
+                .map(|value| (value.origins, Some(value.ty)))
                 .ok_or(UnknownParameter(param))
         })?;
-        Ok((result, values))
+        for (index, &value) in values.iter().enumerate() {
+            let parameter = ParameterId(index as u32);
+            s.cover_binding(self.body.id, function, parameter, value.ty, value.origins)?;
+        }
+        Ok(())
     }
 
     fn call(&self, id: FunctionId, arguments: &[ValueId]) -> Check<u128> {

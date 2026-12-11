@@ -7,3 +7,6 @@ publish = false
 [dependencies]
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-oplib = { path = "../oplib" }
+
+[dev-dependencies]
+commonfabric-core-kernel = { path = "../kernel" }

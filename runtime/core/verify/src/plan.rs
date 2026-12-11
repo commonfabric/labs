@@ -7,10 +7,12 @@ use commonfabric_core_ir::plan::*;
 mod body;
 mod effects;
 mod imports;
+mod profile;
 mod query;
 mod schema;
 mod sections;
 
+pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
 use schema::Schema;
 
 type Check<T = ()> = Result<T, PlanRejection>;
@@ -46,6 +48,7 @@ macro_rules! rejections {
 rejections! {
     Encoding(CodecError),
     HashMismatch,
+    UnsupportedExecutionProfile(ProfileHash),
     SizeLimit,
     BlockDepth,
     TypeDepth,
@@ -115,6 +118,7 @@ rejections! {
     UnprovenProjection,
     InvalidNumericOperation,
     UnknownLibraryOperation(LibraryOpId),
+    LibraryArity(LibraryOpId),
     UndeclaredCall(FunctionId),
     PureEffects,
     UndeclaredRead,
@@ -151,6 +155,35 @@ impl Error for PlanRejection {}
 pub struct VerifiedPlan<'a> {
     plan: &'a ExecutablePlan,
     hash: PlanHash,
+    regexes: Regexes<'a>,
+}
+
+type RegexSearch = dyn Fn(
+        &[u16],
+        &mut commonfabric_core_oplib::Fuel,
+    ) -> Result<Option<usize>, commonfabric_core_oplib::collections::Error>
+    + Send
+    + Sync;
+type CompiledRegexes = BTreeMap<ConstantId, Box<RegexSearch>>;
+
+enum Regexes<'a> {
+    Owned(CompiledRegexes),
+    Borrowed(&'a CompiledRegexes),
+}
+
+impl Regexes<'_> {
+    fn get(&self) -> &CompiledRegexes {
+        match self {
+            Self::Owned(regexes) => regexes,
+            Self::Borrowed(regexes) => regexes,
+        }
+    }
+}
+
+impl fmt::Debug for Regexes<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_list().entries(self.get().keys()).finish()
+    }
 }
 
 impl<'a> VerifiedPlan<'a> {
@@ -162,6 +195,11 @@ impl<'a> VerifiedPlan<'a> {
     /// Returns the hash of the canonical executable sections.
     pub fn hash(&self) -> PlanHash {
         self.hash
+    }
+
+    /// Returns the compiled search for a regexp constant, yielding a UTF-16 match offset.
+    pub fn regexp(&self, id: ConstantId) -> Option<&RegexSearch> {
+        self.regexes.get().get(&id).map(Box::as_ref)
     }
 
     /// Returns the verified classification of a function's labels.
@@ -196,6 +234,7 @@ impl<'a> VerifiedPlan<'a> {
 pub struct InstalledPlan {
     plan: ExecutablePlan,
     hash: PlanHash,
+    regexes: Regexes<'static>,
 }
 
 impl InstalledPlan {
@@ -223,8 +262,12 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        check_plan(&plan, imports)?;
-        Ok(Self { plan, hash })
+        let regexes = Regexes::Owned(check_plan(&plan, imports)?);
+        Ok(Self {
+            plan,
+            hash,
+            regexes,
+        })
     }
 
     /// Borrows the checked executable and its verified classifications.
@@ -232,6 +275,7 @@ impl InstalledPlan {
         VerifiedPlan {
             plan: &self.plan,
             hash: self.hash,
+            regexes: Regexes::Borrowed(self.regexes.get()),
         }
     }
 }
@@ -247,19 +291,28 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Check<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    check_plan(plan, imports)?;
-    Ok(VerifiedPlan { plan, hash })
+    let regexes = Regexes::Owned(check_plan(plan, imports)?);
+    Ok(VerifiedPlan {
+        plan,
+        hash,
+        regexes,
+    })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check {
+fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<CompiledRegexes> {
+    require(
+        plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
+        PlanRejection::UnsupportedExecutionProfile(plan.header.execution_profile),
+    )?;
     let schema = Schema::new(plan, imports)?;
-    schema.constants()?;
+    let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
     schema.function_bodies()?;
     schema.queries_and_views()?;
     schema.bindings_and_templates()?;
-    schema.policies_and_labels()
+    schema.policies_and_labels()?;
+    Ok(regexes)
 }
 
 fn require(condition: bool, rejection: PlanRejection) -> Check {
