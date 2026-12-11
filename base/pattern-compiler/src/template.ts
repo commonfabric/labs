@@ -30,7 +30,8 @@ export type TemplateNode =
     child: { site: string; collection: string; verb: string; owner: string };
     item: TemplateNode;
   }
-  | { test: Value; yes: TemplateNode[]; no: TemplateNode[] };
+  | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
+  | { effectText: string };
 
 function localLink(value: Value): boolean {
   if (typeof value === "string") return value.startsWith("#");
@@ -130,6 +131,7 @@ export function lowerTemplate(
   refuse: Refuse,
   eventSymbols: ReadonlyMap<ts.Symbol, string>,
   useChild: (child: ts.Symbol) => void,
+  loopbackVerbs: ReadonlySet<string>,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -152,6 +154,7 @@ export function lowerTemplate(
   const local: Record<string, { args: Record<string, Input> }> =
     adapter?.actions ?? {};
   const actions = { ...verbs, ...local };
+  const streamBindings = new Set<string>();
   const callback = input.arguments.at(-1)!;
   if (
     !ts.isArrowFunction(callback) || ts.isBlock(callback.body) ||
@@ -690,6 +693,30 @@ export function lowerTemplate(
       } else if (ts.isJsxExpression(child)) {
         const hole = child.expression;
         if (!hole) continue;
+        if (
+          ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
+          intrinsic(hole.expression, "effectText")
+        ) {
+          if (
+            presentation || scope.current !== model ||
+            hole.arguments.length !== 1
+          ) {
+            return refuse(
+              hole,
+              "Bind loopback response text in the root template scope",
+            );
+          }
+          const name = verb(hole.arguments[0], scope);
+          if (!loopbackVerbs.has(name) || streamBindings.has(name)) {
+            return refuse(
+              hole,
+              "Bind each scheduled loopback verb to at most one response slot",
+            );
+          }
+          streamBindings.add(name);
+          children.push({ effectText: name });
+          continue;
+        }
         const arm = (expression: ts.Expression): TemplateNode[] => {
           if (ts.isParenthesizedExpression(expression)) {
             return arm(expression.expression);

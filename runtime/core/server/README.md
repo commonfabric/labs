@@ -118,6 +118,43 @@ python3 -B runtime/core/server/tests/observer_session.py
 The [browser test](../../row-client/README.md) drives all four workloads from
 three independent browser sessions.
 
+## Rehearse a Checklist branch
+
+The local filesystem operator can checkpoint the exact installed
+[Checklist fixture](../../../row-patterns/samples/checklist.tsx) in an unlabeled
+store. A checkpoint is a read-only, content-addressed file made from one
+committed view of the fixture's public rows. Use a private existing checkpoint
+directory and a new branch directory.
+
+```sh
+mkdir -m 700 /tmp/checklist-points
+point=$("$server" --checkpoint-checklist "$database" /tmp/checklist-points)
+"$server" --fork-checklist "$point" /tmp/checklist-branch
+CF_ROW_CATALOG=/tmp/checklist-branch/catalog.json \
+  "$server" /tmp/checklist-branch/branch.sqlite 17368
+```
+
+Open [the branch Checklist](http://127.0.0.1:17368/#checklist) and make changes
+through its ordinary events. The branch has a fresh SQLite identity and serves
+only this fixture. Start it on its own loopback port with no operator socket or
+effect configuration. The new database starts with the fixture rows and fresh
+sessions, event log, and restore sidecar.
+
+```sh
+"$server" --compare-checklist "$point" "$database" /tmp/checklist-branch
+```
+
+The report compares the checkpoint, original store and branch and shows
+branch-only changes, main-only changes, agreement, and conflicts. A main write
+followed by a return to the original value still conflicts with a different
+branch value on the same row. Store lineage and recovery generation must match
+the checkpoint or recorded branch identity. The original database is opened
+read-only.
+
+This fixture rehearsal materializes a copy. Copy-on-write overlays, protected
+workloads, live grant propagation, effect simulation, merge, undo, and in-place
+recovery are deferred.
+
 ## Lunch Poll timezone
 
 Before the first dated observation or V5 ballot carry, configure the stopped
@@ -278,7 +315,16 @@ store generation. The journal also retains fixture authority changes and
 loopback effect attempts. The restore reconciles those records before the writer
 reopens.
 
-### Local effect streams
+Take a snapshot while the host runs. To restore it, stop this host and use the
+same database and its current journal. The restore replaces the target's rows
+and sessions with those in the snapshot.
+
+```sh
+python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server backup rows.sqlite snapshot.sqlite
+python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server restore snapshot.sqlite rows.sqlite
+```
+
+## Local effect streams
 
 The opt-in loopback fixture serves `GET /api/effects/{id}/stream` to the
 authenticated session that owns the effect and passes its label checks. Opening
@@ -294,20 +340,17 @@ bound as the connector. The server checks session and response access before
 delivering each frame. A consumer should insert chunk text with a text node and
 replace the accumulated text with the terminal result.
 
+The fixture's authored template uses `effectText(verbs.send)` in the browser
+that submitted the event. The compiler and artifact verifier bind the slot to a
+scheduled loopback verb. The browser opens the stream using its accepted
+receipt, displays chunks as text, and clears partial output when access is lost.
+A new accepted invocation replaces the previous display.
+
+Run the [loopback test](tests/effects_loopback.py) with `--browser` after
+installing the row client's Chromium test dependencies.
+
 The derived request scheduler remains gated on the specification ruling for a
-read that causes a durable write and exposes a viewer's demand to a sink. This
-fixture covers explicitly scheduled effects and provides an SSE transport for a
-response. The browser template language does not yet bind a streaming response
-hole.
-
-Take a snapshot while the host runs. To restore it, stop this host and use the
-same database and its current journal. The restore replaces the target's rows
-and sessions with those in the snapshot.
-
-```sh
-python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server backup rows.sqlite snapshot.sqlite
-python3 runtime/core/server/backup.py --server runtime/core/target/release/commonfabric-row-server restore snapshot.sqlite rows.sqlite
-```
+read that causes a durable write and exposes a viewer's demand to a sink.
 
 ## Named spaces and peer reads
 

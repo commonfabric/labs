@@ -162,5 +162,5 @@ multiple indistinguishable sites in one verb. The emitted schedule records the
 stable site ID from the pattern lock. Connector setup and dispatch remain host
 operations.
 
-The [loopback fixture](test/fixtures/loopback-effect.ts) schedules delivery
+The [loopback fixture](test/fixtures/loopback-effect.tsx) schedules delivery
 after validating a message and writing its public row.

@@ -182,7 +182,7 @@ describe("compilePattern", () => {
   });
 
   it("emits the locked loopback site only from an explicit public opt-in", async () => {
-    const source = new URL("./fixtures/loopback-effect.ts", import.meta.url);
+    const source = new URL("./fixtures/loopback-effect.tsx", import.meta.url);
     const lock = parseFieldLock(JSON.parse(
       await Deno.readTextFile(
         new URL("./fixtures/loopback-effect.lock.json", import.meta.url),
@@ -196,6 +196,29 @@ describe("compilePattern", () => {
     );
     const compiled = compilePattern(fromFileUrl(source), lock);
     assert(compiled.ok, JSON.stringify(compiled));
+    const root = compiled.template?.[0];
+    assert(root && typeof root === "object" && "children" in root);
+    assertEquals(root.children.at(-1), {
+      tag: "p",
+      attrs: { "aria-label": "Loopback response", role: "status" },
+      children: [{ effectText: "send" }],
+    });
+    await withSource(
+      (text) =>
+        text.replace("scheduleLoopback(message);", "").replace(
+          "  scheduleLoopback,\n",
+          "",
+        ),
+      (path) => {
+        const result = compilePattern(path, lock);
+        assert(!result.ok);
+        assertEquals(
+          result.diagnostics[0].message,
+          "Bind each scheduled loopback verb to at most one response slot",
+        );
+      },
+      source,
+    );
     const effect = lock.declarations?.find(({ path }) => path[0] === "effect");
     assert(effect);
     assertEquals(compiled.plan.events.send.at(-1), {
@@ -209,7 +232,8 @@ describe("compilePattern", () => {
         text.replace(
           "scheduleLoopback(message);",
           "if (message !== '') scheduleLoopback(message);",
-        ),
+        ).replace("{effectText(verbs.send)}", "response")
+          .replace("  effectText,\n", ""),
       (path) => {
         const invalid = compilePattern(path, lock);
         assert(!invalid.ok);

@@ -15,7 +15,7 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
 cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
-node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi
 bash check-wasm-size.sh
 ```
 
@@ -113,3 +113,40 @@ evaluation. A zero result reports a buffer protocol error. The browser can pass
 a plan by itself to `install(ptr, len)` and then use
 `evaluate_prepared(ptr, len)` for requests that omit the plan. A failed
 installation clears the instance’s prepared plan.
+
+## Declared flow checks
+
+The stateless CORE-99 entry point is `commonfabric_core_abi::check_flows`. The
+native `commonfabric-core-abi` binary accepts one frame from standard input,
+optionally followed by a newline. The Wasm `check_flows(address, len)` export
+uses the same `alloc`, packed reply address and length, and `dealloc` contract
+as `evaluate`. Its result has no plan handles and changes no installed state.
+
+Version 1 uses compact UTF-8 JSON, including the object member order shown
+below. Unknown fields, alternate escapes, whitespace within the frame, and
+out-of-order members are rejected. Array order is preserved. Each side of a pair
+is the join of its terms, and an empty side is the public label. `declared`
+indexes the policies array. The other term kinds are `param` with `index`,
+`field` with `relation` then `field`, `existence` with `relation`, `context`
+with `value`, and `dynamic` with no extra member.
+
+```sh
+printf '%s\n' '{"version":1,"policies":[{"kind":"confidentiality_only","confidentiality":[[{"user":"did:example:alice"}]]}],"pairs":[{"source":[{"kind":"declared","policy":0}],"destination":[]}]}' |
+  target/debug/commonfabric-core-abi
+```
+
+This request returns `{"ok":true,"verdicts":["refused"]}`. Other verdicts are
+`allowed` and `not_static`. Policy kind `runtime`, dynamic inputs and
+confidentiality atoms that depend on time yield `not_static`. The
+confidentiality-only profile recognizes `user`, `displayable_to_user`,
+`expires`, and `ttl`. Each result is a diagnostic for the supplied declarations.
+Write-side integrity, binding, authority, and trusted verification of
+derivations remain outside this entry point.
+
+The decoder caps input at 64 KiB before parsing. It also limits policy and pair
+counts to 128 each, clauses, alternatives, and terms to 16 per owner, and
+subject strings to 256 bytes. The work estimate counts expanded clauses and
+atoms on each side and caps the sum of pair products at 200,000. The allocation
+export still has the workspace's general request buffer limit. The decoder
+returns a stable error code for unsupported versions, malformed or noncanonical
+frames, request limits, and unknown policy indexes.

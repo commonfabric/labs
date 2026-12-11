@@ -91,7 +91,7 @@ pub(super) fn apply(
             let index = index(name, program, scope, issuer(nearest, row)?);
             let vector = nearest
                 .vector(row, &mut Fuel::new(32))
-                .ok_or_else(malformed)?;
+                .map_err(|_| malformed())?;
             vectors::put(
                 tx,
                 Entry {

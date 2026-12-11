@@ -114,6 +114,10 @@ M11.1's parity harness and M11.6's skill exist.
 - **Tests.** T-LIFE-8.
 - **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
 
+On the implementation fork an operator can checkpoint the supported public Checklist,
+start a fork with fresh credentials and compare changes on both sides. General
+branches, merge replay, undo and recovery still need the acceptance cases above.
+
 ### M11.4 The transition tool
 
 - [ ] **Goal.** A tool reads copies of today's databases and writes the

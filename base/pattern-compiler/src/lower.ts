@@ -458,6 +458,11 @@ export class Lowering {
         refuse,
         eventSymbols,
         (child) => children.delete(child),
+        new Set(
+          events.filter(([, steps]) =>
+            steps.some(({ op }) => op === "schedule")
+          ).map(([name]) => name),
+        ),
       );
     }
     for (const declaration of children.values()) {

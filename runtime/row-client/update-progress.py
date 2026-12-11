@@ -31,7 +31,7 @@ D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
 P Declared confidentiality flows use the pinned writer-fit decision. Dynamic inputs, write-side integrity and compiler integration remain open.
-P Byte entry points and hand-written workload fixtures exist for the supported plan format.
+P Native and Wasm also accept the same bounded canonical flow-check request. The full plan-handle ABI remains open.
 D CI builds both engines and compares their serialized results on the ABI corpus.
 """,
     "m2": """
@@ -111,7 +111,7 @@ P A controlled sink exercises dispatch, cancellation and recovery.
 P The local outbox commits typed requests atomically; general sink ceilings remain open.
 P A loopback connector handles retries; production HTTP and model connectors remain open.
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
-P Owner-scoped loopback streams deliver chunks, recheck the session and persist the terminal result. General sink labels and browser template bindings remain open.
+P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
 O Dialogs, agent tools and model-output authority remain open.
 O The two original effect workloads lack an end-to-end comparison.
 O The embedding connector has no qualified search workload yet.
@@ -127,7 +127,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
 P Compatible offline upgrades preserve rows and receipts; online migration remains open.
-P Restore journals cover recovery. Undo, branches and merge remain open.
+P An operator can checkpoint a public Checklist, run an independent fork and compare both histories. General undo, labeled branches and merge remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.
 P Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.
@@ -191,16 +191,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
+    plans = {p.name.split("-", 1)[0] for p in PLANS.glob("m[0-9]*-*.md")}
+    plans.add("language")
+    if plans != ASSESSMENTS.keys():
+        raise SystemExit("Numbered plans and tracker assessments disagree: " +
+                         ", ".join(sorted(plans.symmetric_difference(ASSESSMENTS))))
     old = TRACKER.read_text()
     # Match only the summaries in the milestone section. Stories and source links stay authored.
     pattern = (r'(<details\s+id="(m\d+|language)"[^>]*>\s*)<summary><span(?: class="milestone-id")?>([^<]+)</span> '
                r'(?:<b class="milestone-title">)?([^<]+)(?:</b>)?.*?</summary>'
                r'(.*?)</details>')
     result, matched = re.subn(pattern, render, old, flags=re.S)
-    if matched != len(ASSESSMENTS):
+    if matched != len(plans) or {m[1] for m in re.findall(pattern, old, re.S)} != plans:
         raise SystemExit("The milestone sections and progress assessments disagree")
+    repo = PLANS.parents[2]
+    pin = re.search(r'^deno = "([^"]+)"$', (repo / "mise.toml").read_text(), re.M)[1]
+    actual = subprocess.check_output(["deno", "--version"], cwd=repo, text=True).splitlines()[0].split()[1]
+    if actual != pin:
+        raise SystemExit(f"Run with repository Deno {pin}; found {actual}")
     result = subprocess.run(
-        ["deno", "fmt", "--ext=html", "-"], cwd=PLANS.parents[2],
+        ["deno", "fmt", "--ext=html", "-"], cwd=repo,
         input=result, text=True, stdout=subprocess.PIPE, check=True,
     ).stdout
     if args.check and old != result:

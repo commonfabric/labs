@@ -8,5 +8,6 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+commonfabric-core-abi = { path = "../abi" }
 commonfabric-core-engine = { path = "../engine" }
 serde_json = "1"

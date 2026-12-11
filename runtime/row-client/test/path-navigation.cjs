@@ -19,9 +19,22 @@ async function checkTopics(page, origin, space) {
   } catch (error) {
     throw new Error(await page.locator("main").innerText(), { cause: error });
   }
+  const coldRequests = [];
+  const recordCold = (request) => coldRequests.push(new URL(request.url()));
+  page.on("request", recordCold);
+  const firstFrame = page.waitForResponse((response) =>
+    new URL(response.url()).pathname.endsWith("/api/first")
+  );
   await page.reload();
+  const first = await (await firstFrame).json();
+  assert.equal(first.topicDetail.topic.key, "[1]");
   await topicHeading(page, `${space} path topic 1`).waitFor();
   await page.locator('#connection[data-transport="scoped"]').waitFor();
+  page.off("request", recordCold);
+  assert.equal(
+    coldRequests.some((url) => url.pathname.endsWith("/api/topic")),
+    false,
+  );
   const shellRequests = [];
   const recordNavigation = (request) => {
     const path = new URL(request.url()).pathname;

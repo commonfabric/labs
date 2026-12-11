@@ -349,6 +349,23 @@ function compileElement(template) {
   };
 }
 
+function compileEffectText(verb) {
+  return (parent, before, _initial, host) => {
+    const text = parent.ownerDocument.createTextNode("");
+    parent.insertBefore(text, before);
+    const unregister = host.bindEffectText?.(verb, text);
+    return {
+      first: text,
+      last: text,
+      update() {},
+      dispose() {
+        unregister?.();
+        text.remove();
+      },
+    };
+  };
+}
+
 function compileText(template) {
   return (parent, before, initial) => {
     const text = parent.ownerDocument.createTextNode("");
@@ -522,6 +539,8 @@ function compile(template) {
   if (!mount) {
     mount = Object.hasOwn(template, "rows")
       ? compileList(template)
+      : Object.hasOwn(template, "effectText")
+      ? compileEffectText(template.effectText)
       : Object.hasOwn(template, "test")
       ? compileRegion(template)
       : Object.hasOwn(template, "model")

@@ -500,7 +500,7 @@ function mutate(action, args, key, afterSave) {
     if (key && submitted === JSON.stringify(drafts.get(key))) {
       drafts.delete(key);
     }
-    afterSave?.();
+    afterSave?.(receipt);
     try {
       if (state.revision < receipt.revision) await refresh(name, room);
       if (isCurrent(name, room)) showNotice("Saved");
@@ -890,8 +890,8 @@ function render() {
       content,
       installed.descriptor,
       (verb, args, reset) =>
-        mutate(verb, args, undefined, () => {
-          reset?.();
+        mutate(verb, args, undefined, (receipt) => {
+          reset?.(receipt);
           if (
             workload === "fabrichat" && verb === "setReaction" &&
             reactionRoot === args.messageId
@@ -928,6 +928,7 @@ function render() {
         ? installed.presentation(view, context)
         : view,
       canWrite: context.canWrite,
+      fresh: state.fresh,
       saving,
     });
     installed.chatFiles?.(content, view, {
@@ -1192,6 +1193,8 @@ async function boot(name, room, generation) {
   status("Connecting…");
   const current = () => generation === routeGeneration && navigator.onLine;
   const params = scope(name, room);
+  const firstTopic = name === "topics" ? linkedTopic() : undefined;
+  if (firstTopic) params.set("topic", firstTopic);
   const role = new URLSearchParams(location.search).get("role");
   if (role === "reader") params.set("role", role);
   try {
@@ -1236,7 +1239,12 @@ async function boot(name, room, generation) {
       chatEditor = undefined;
     }
     actor = initial.actor;
-    if (name === "topics") selectedTopic = linkedTopic();
+    if (name === "topics") {
+      selectedTopic = linkedTopic();
+      if (firstTopic && selectedTopic === firstTopic && initial.topicDetail) {
+        record(name, room).topicDetail = initial.topicDetail;
+      }
+    }
     record(name, room).authored = installed?.descriptor.id === name &&
       Array.isArray(installed.descriptor.template);
     acceptView(name, room, initial.revision, initial, true);

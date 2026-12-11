@@ -2,7 +2,7 @@
 
 use crate::{Failure, Result};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const TAGS: &[&str] = &[
     "a", "article", "button", "cf-input", "details", "div", "form", "h2", "h3", "input", "label",
@@ -169,6 +169,7 @@ fn local_action(
 
 struct Validator<'a> {
     remaining: usize,
+    stream_bindings: BTreeSet<&'a str>,
     plan: &'a Value,
     display: &'a Value,
     presentation: Option<&'a str>,
@@ -402,6 +403,26 @@ impl<'a> Validator<'a> {
         let Some(object) = node.as_object() else {
             return self.value(node, depth, row, false);
         };
+        if let Some(effect) = object.get("effectText") {
+            let verb = effect
+                .as_str()
+                .filter(|verb| safe_name(verb))
+                .ok_or_else(invalid)?;
+            let scheduled = self.plan["events"][verb].as_array().is_some_and(|steps| {
+                steps
+                    .iter()
+                    .any(|step| step["op"] == "schedule" && step["sink"] == "loopback")
+            });
+            if object.len() != 1
+                || row
+                || self.presentation.is_some()
+                || !scheduled
+                || !self.stream_bindings.insert(verb)
+            {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
         if let Some(rows) = object.get("rows") {
             if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
                 || !only(object, &["rows", "key", "item"])
@@ -611,6 +632,7 @@ pub(crate) fn check_display(
     };
     let mut validator = Validator {
         remaining: 1024,
+        stream_bindings: BTreeSet::new(),
         plan,
         display,
         presentation,
@@ -626,6 +648,30 @@ pub(crate) fn check_display(
 mod tests {
     use super::check_display;
     use serde_json::json;
+
+    #[test]
+    fn effect_text_binds_one_slot_to_a_scheduled_loopback_export() {
+        let slot = json!({"effectText":"send"});
+        let plan = json!({"events":{"send":[{"op":"schedule","sink":"loopback"}]}});
+        assert!(check_display(&json!({"template":[slot]}), &plan, None).is_ok());
+        assert!(
+            check_display(
+                &json!({"template":[slot]}),
+                &json!({"events":{"send":[]}}),
+                None
+            )
+            .is_err()
+        );
+        assert!(check_display(&json!({"template":[slot,slot]}), &plan, None).is_err());
+        assert!(
+            check_display(
+                &json!({"template":[{"effectText":"send","url":"https://example.test"}]}),
+                &plan,
+                None
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn refuses_unverified_elements_foreign_links_and_nonexported_events() {

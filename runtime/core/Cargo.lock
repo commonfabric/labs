@@ -141,6 +141,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "commonfabric-core-abi"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-kernel",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "commonfabric-core-engine"
 version = "0.0.0"
 dependencies = [
@@ -222,6 +231,7 @@ dependencies = [
 name = "commonfabric-core-wasm"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-abi",
  "commonfabric-core-engine",
  "serde_json",
 ]

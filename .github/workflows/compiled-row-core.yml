@@ -89,7 +89,7 @@ jobs:
           cargo clippy --locked --package commonfabric-core-floors --features sqlite-vec-floor --all-targets -- -D warnings
 
       - name: 🔎 Check WebAssembly lints
-        run: cargo clippy --locked --package commonfabric-core-kernel --package commonfabric-core-ir --package commonfabric-core-oplib --package commonfabric-core-reference --package commonfabric-core-verify --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+        run: cargo clippy --locked --package commonfabric-core-abi --package commonfabric-core-kernel --package commonfabric-core-ir --package commonfabric-core-oplib --package commonfabric-core-reference --package commonfabric-core-verify --package commonfabric-core-engine --package commonfabric-core-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
 
       - name: 🧪 Build and test natively
         run: |
@@ -98,11 +98,11 @@ jobs:
 
       - name: 🧪 Test and build WebAssembly
         run: |
-          cargo test --locked -p commonfabric-core-kernel -p commonfabric-core-ir -p commonfabric-core-oplib -p commonfabric-core-reference -p commonfabric-core-verify --target wasm32-unknown-unknown --lib
+          cargo test --locked -p commonfabric-core-abi -p commonfabric-core-kernel -p commonfabric-core-ir -p commonfabric-core-oplib -p commonfabric-core-reference -p commonfabric-core-verify --target wasm32-unknown-unknown --lib
           cargo test --locked --package commonfabric-core-engine --target wasm32-unknown-unknown --lib --test evaluation
           cargo test --locked --package commonfabric-core-store --target wasm32-unknown-unknown --lib
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
-          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi
           bash check-wasm-size.sh
 
       - name: 🧪 Check the playable row sources
@@ -128,6 +128,7 @@ jobs:
           python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_votes.py target/debug/commonfabric-row-server
           python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/checklist_lifecycle.py target/debug/commonfabric-row-server
           python3 -B server/tests/chat_files.py target/debug/commonfabric-row-server
           python3 -B server/tests/typed_reactions.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
@@ -164,6 +165,7 @@ jobs:
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &
           server_pid=$!

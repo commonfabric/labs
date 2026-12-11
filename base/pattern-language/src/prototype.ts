@@ -193,4 +193,7 @@ export declare function childPattern<Row, Verbs, Element>(
 /** Schedules the opt-in local fixture connector at the handler's locked site. */
 export declare function scheduleLoopback(payload: string): void;
 
+/** Displays the text response to this browser's latest accepted loopback verb. */
+export declare function effectText<Event>(verb: (event: Event) => void): string;
+
 export { nearest, type NearestResult, toVector } from "./search.ts";

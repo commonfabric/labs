@@ -116,7 +116,7 @@ if (source === "--view-inputs" && option && !extra.length) {
         "       compile --lock-declarations SOURCE.ts LOCK\n" +
         "       compile --view-inputs SOURCE.ts [LOCK]\n" +
         "       compile --artifact-view-inputs SOURCE.ts [LOCK [TITLE]]\n" +
-        "       compile --add-relation SOURCE.ts LOCK RELATION\n" +
+        "       compile --add-relation SOURCE.ts LOCK RELATION [RELATION ...]\n" +
         "       compile --migrate-rows OLD_LOCK NEW_LOCK SNAPSHOT DEFAULTS",
     );
     Deno.exit(2);

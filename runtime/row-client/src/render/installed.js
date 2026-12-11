@@ -131,6 +131,7 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   const verbs = new Map(descriptor.verbs.map(({ name, args }) => [name, args]));
   const localForms = new Map();
   const drafts = new Map();
+  const effectSlots = new Map();
   let state;
   let mounted;
   const host = {
@@ -154,6 +155,29 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
       localForms.set(verb, reset);
       return () => {
         if (localForms.get(verb) === reset) localForms.delete(verb);
+      };
+    },
+    bindEffectText(verb, node) {
+      let generation = 0;
+      let close;
+      const show = (id) => {
+        const current = ++generation;
+        close?.();
+        close = undefined;
+        if (!id) return;
+        // deno-lint-ignore cf-imports/no-inline-module-import -- only stream-enabled verbs load the response display
+        void import("../streams/effect.js").then(({ displayEffectText }) => {
+          if (current === generation && state.fresh) {
+            close = displayEffectText(node, id);
+          }
+        }).catch(() => {
+          if (current === generation) node.data = "";
+        });
+      };
+      effectSlots.set(verb, show);
+      return () => {
+        show();
+        effectSlots.delete(verb);
       };
     },
     action(verb, supplied, _key, reset, local, child) {
@@ -185,12 +209,22 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
       if (child) {
         args.$child = { site: child.site, key: child.key, token: child.token };
       }
-      send(verb, args, reset);
+      send(verb, args, (receipt) => {
+        reset?.();
+        const id = receipt?.effectId;
+        if (
+          state.fresh && typeof id === "string" &&
+          /^cfrow1:[a-f0-9]{64}$/.test(id)
+        ) {
+          effectSlots.get(verb)?.(id);
+        }
+      });
     },
   };
   return {
     update(next) {
       state = next;
+      if (!next.fresh) { for (const show of effectSlots.values()) show(); }
       visible.dataset.canWrite = String(next.canWrite);
       if (mounted) mounted.update(next.view);
       else {mounted = mountTemplate(

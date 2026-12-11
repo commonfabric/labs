@@ -31,7 +31,17 @@ class Handler(socketserver.StreamRequestHandler):
         self.server.calls.put(request)
         text = request["text"]
         try:
-            if text == "stream 500":
+            if text == "authored stream":
+                self.part({"chunk": "<b>literal</b>"})
+                if not self.server.release.wait(6):
+                    return
+                self.part({"chunk": " settled"})
+            elif text == "authored revoke":
+                self.part({"chunk": "first"})
+                if not self.server.release_revocation.wait(6):
+                    return
+                self.part({"chunk": " confidential after revocation"})
+            elif text == "stream 500":
                 self.part({"chunk": "<p>0</p>"})
                 if not self.server.resume_chunks.wait(6):
                     return
@@ -73,6 +83,7 @@ def sink():
         server.guard = threading.Lock()
         server.release = threading.Event()
         server.resume_chunks = threading.Event()
+        server.release_revocation = threading.Event()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -80,6 +91,7 @@ def sink():
         finally:
             server.release.set()
             server.resume_chunks.set()
+            server.release_revocation.set()
             server.shutdown()
             worker.join(timeout=5)
 
@@ -337,7 +349,7 @@ def terminal(port, cookie, effect_id):
 
 
 def scheduled(binary, root, idempotent):
-    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     lock = fixture.with_suffix(".lock.json")
     artifact = loader.compile_source(fixture, lock, "Local Loopback Fixture")
     database = root / ("scheduled-idem.sqlite" if idempotent else "scheduled-once.sqlite")
@@ -406,7 +418,7 @@ def scheduled(binary, root, idempotent):
             assert server.calls.empty()
 
 def scheduled_rechecks(binary, root):
-    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
     for constraint in ("viewer-role", "endpoint"):
         database = root / f"scheduled-{constraint}.sqlite"
@@ -431,7 +443,7 @@ def scheduled_rechecks(binary, root):
 
 
 def scheduled_egress_contention(binary, root):
-    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
     database = root / "scheduled-contention.sqlite"
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-effect-op-") as path, sink() as server:
@@ -455,7 +467,7 @@ def scheduled_egress_contention(binary, root):
             assert server.calls.empty(), "Persisting the connector response sent it twice"
 
 def subscribed_chunks(binary, root):
-    source = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    source = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Stream fixture")
     database = root / "subscribed.sqlite"
     with tempfile.TemporaryDirectory(prefix="row-effects-stream-") as path, sink() as server:
@@ -536,7 +548,50 @@ def subscribed_chunks(binary, root):
 
 
 
-def check(binary):
+def authored_browser_stream(binary, root):
+    source = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
+    artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Stream fixture")
+    database = root / "authored-stream.sqlite"
+    with tempfile.TemporaryDirectory(prefix="row-effect-browser-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator) as (port, _):
+            loader.install(operator, "default", "loopback-effect", artifact)
+            script = ROOT / "runtime/row-client/test/effects-stream.cjs"
+            with subprocess.Popen(
+                ["node", script, f"http://127.0.0.1:{port}/"],
+                stdout=subprocess.PIPE,
+                text=True,
+            ) as browser, selectors.DefaultSelector() as selector:
+                try:
+                    selector.register(browser.stdout, selectors.EVENT_READ)
+                    assert selector.select(timeout=15), "Missing visible browser chunk"
+                    assert browser.stdout.readline().strip() == "received markup"
+                    initial = server.calls.get(timeout=3)
+                    assert initial["text"] == "authored stream"
+                    server.release.set()
+
+                    assert selector.select(timeout=15), "Missing revocation test request"
+                    message = json.loads(browser.stdout.readline())
+                    assert server.calls.get(timeout=3)["text"] == "authored revoke"
+                    with connect(database, "rw") as db:
+                        count = db.execute("DELETE FROM sessions WHERE actor=?", (message["actor"],)).rowcount
+                        assert count == 1
+                        db.commit()
+                    server.release_revocation.set()
+                    assert browser.wait(timeout=10) == 0
+                finally:
+                    if browser.poll() is None:
+                        browser.kill()
+                        browser.wait(timeout=5)
+            with connect(database, "ro") as db:
+                assert db.execute(
+                    "SELECT COUNT(*) FROM crr_effect_response WHERE id=? AND body=?",
+                    (initial["key"], "<b>literal</b> settled"),
+                ).fetchone() == (1,)
+
+
+
+def check(binary, browser=False):
     with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
         root = Path(directory)
         basic(binary, root)
@@ -549,10 +604,14 @@ def check(binary):
         scheduled_rechecks(binary, root)
         scheduled_egress_contention(binary, root)
         subscribed_chunks(binary, root)
+        if browser:
+            authored_browser_stream(binary, root)
     print("Passed authored and direct loopback commits, live chunks, cancellation, rechecks, crash and restore")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    check(parser.parse_args().binary.resolve())
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    check(args.binary.resolve(), args.browser)

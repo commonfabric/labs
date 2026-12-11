@@ -192,8 +192,9 @@ On a named board, a topic card links to `/<space>/top/N`. A same-tab click keeps
 the board subscription and session open. A fresh board row or search hit
 supplies the title and body preview while the detail read supplies the
 discussion and available actions. Returning to the board restores its scroll
-position and resumes a suspended search. A new tab or reload opens the same
-address independently. Fragment entry points use `#topics?number=N`.
+position and resumes a suspended search. A new tab or reload requests the
+addressed topic with the board in its first authorized response. Fragment entry
+points use `#topics?number=N`.
 
 ## Components in the original screens
 

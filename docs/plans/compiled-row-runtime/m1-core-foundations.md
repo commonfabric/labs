@@ -172,7 +172,7 @@ The Rust kernel retains the pinned result and the deployed runner retains its
 existing rejection.
 
 General policy-instantiation and write-side integrity requirements remain
-runtime checks. Compiler/ABI integration, acceptance of the plan verifier as a
+runtime checks. Compiler integration, acceptance of the plan verifier as a
 trusted flow-precision component, label canonicalization, full atom-registry
 coverage, and installation of a verified lattice are still open. The three
 pure static outcomes exercise the CORE-99 cases used by T-PLAN-19. The
@@ -191,6 +191,15 @@ authored diagnostic and paired execution coverage of that test remain open.
   core counts entries.
 - **Tests.** A plan built by hand passes the verifier and runs in the
   reference interpreter through the entry points, in both builds.
+
+The `abi` crate exposes a versioned, bounded canonical byte entry point for
+CORE-99. The standalone native binary and the Wasm export call the same
+decoder and kernel. The ABI comparison exercises allowed, refused, and
+dynamic outcomes, unknown policy indexes, malformed inputs, byte
+canonicalization, and work limits. The existing JSON evaluator and installed
+plan handles continue to serve the playable workloads. Canonical encoding for
+the other entry points, a unified plan builder, and the full handle protocol
+remain open.
 
 ### M1.9 The two builds agree
 

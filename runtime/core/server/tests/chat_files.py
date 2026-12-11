@@ -112,6 +112,7 @@ def check(binary):
             assert preview.getheader("Cache-Control") == "no-store"
             assert preview.getheader("X-Content-Type-Options") == "nosniff"
             downloaded, contents = request(port, "GET", route, peer.cookie)
+            assert downloaded.getheader("Cache-Control") == "no-store"
             assert contents == PNG and downloaded.getheader("Content-Disposition").startswith("attachment")
             owner.event("fabrichat", "editMessage", {"messageId": key, "text": "Edited photo"}, instance=instance)
             assert request(port, "GET", route, peer.cookie)[1] == PNG

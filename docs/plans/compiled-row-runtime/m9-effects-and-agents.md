@@ -121,6 +121,16 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - **Files owned.** `runtime/core/exec/src/streams/` and
   `runtime/row-client/src/streams/`, a directory no package of M8 owns.
 
+- **Local evidence.** The opt-in loopback fixture binds a compiled
+  `effectText` slot to an exported handler. Chromium receives live chunks
+  through the host and displays markup literally. The test revokes a session
+  with a partial response visible and observes the text clear. The native
+  socket test observes 500 parts with no SQLite changes from chunk delivery.
+  A settled response is durable and may be retrieved after restart.
+- **Open.** General demand-issued requests still depend on the M9.4 ruling.
+  This fixture has session-owner checks and connector label checks. Broader
+  label classes and shared display grants need separate evidence.
+
 ### M9.6 Dialogs, agents, and tools
 
 - [ ] **Goal.** A dialog is a relation of messages, a handler that adds

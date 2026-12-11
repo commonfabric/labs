@@ -396,6 +396,7 @@ async fn set_topic_card_limit(
 #[serde(deny_unknown_fields)]
 struct FirstQuery {
     workload: String,
+    topic: Option<String>,
     instance: Option<InstanceId>,
     #[serde(default)]
     role: session_role::Role,
@@ -406,6 +407,12 @@ async fn first(
     headers: HeaderMap,
     Query(query): Query<FirstQuery>,
 ) -> Result<Response> {
+    if query.topic.is_some() && (query.workload != "topics" || query.instance.is_some()) {
+        return Err(Failure::new(
+            400,
+            "A topic address requires the Topics board",
+        ));
+    }
     let token = cookie(&headers, &app.cookie_name);
     let (body, cookie) = app
         .with_store(move |db| {
@@ -421,6 +428,15 @@ async fn first(
                 identify(db, token.as_deref(), query.role)?
             };
             let mut reply = db.read_as(&query.workload, &actor, query.instance)?.reply;
+            if let Some(key) = query.topic {
+                reply["topicDetail"] = match db.topic_detail(&key, &actor) {
+                    Ok(detail) => detail,
+                    Err(error) if error.status == StatusCode::NOT_FOUND => {
+                        json!({"key":key, "error":error.message})
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
             let program = &db.programs[&query.workload];
             if program.display["template"].is_array() {
                 reply["descriptor"] = source::describe(&query.workload, program);
@@ -681,6 +697,35 @@ fn load_workloads(
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let inputs = release::Inputs::from_env()?;
+    if let Some(command @ ("--checkpoint-checklist" | "--fork-checklist" | "--compare-checklist")) =
+        env::args_os()
+            .nth(1)
+            .and_then(|arg| arg.into_string().ok())
+            .as_deref()
+    {
+        let paths: Vec<PathBuf> = env::args_os().skip(2).map(PathBuf::from).collect();
+        match (command, paths.as_slice()) {
+            ("--checkpoint-checklist", [database, directory]) => println!(
+                "{}",
+                store::lifecycle::checkpoint(database, directory)?.display()
+            ),
+            ("--fork-checklist", [checkpoint, directory]) => println!(
+                "{}",
+                store::lifecycle::fork(checkpoint, directory)?.display()
+            ),
+            ("--compare-checklist", [checkpoint, database, directory]) => println!(
+                "{}",
+                store::lifecycle::compare(checkpoint, database, directory)?
+            ),
+            _ => {
+                return Err(
+                    "Pass a checkpoint/database and a private directory as documented".into(),
+                );
+            }
+        }
+        return Ok(());
+    }
+
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--package-release")) {
         let mut paths = env::args_os().skip(2);
         let destination = paths.next().ok_or("Pass a new release directory")?;

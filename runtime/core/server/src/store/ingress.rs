@@ -248,15 +248,22 @@ impl Writer {
                     "Event ID was already used with different input",
                 ));
             }
-            // Existing entries predate the per-poll calendar and were UTC.
-            return Ok(if poll.is_some() {
-                day.unwrap_or(
-                    time.div_euclid(super::lunch_period::MILLIS_PER_DAY)
-                        * super::lunch_period::MILLIS_PER_DAY,
-                )
-            } else {
-                time
-            });
+            let admitted = match (poll, day) {
+                (Some(_), Some(day)) => day,
+                (Some(clock), None) => {
+                    // Legacy reservations kept the instant. Resolve it once using
+                    // the poll calendar, even if the board has advanced since.
+                    let day = clock.date_at(time)?;
+                    tx.execute(
+                        "UPDATE admitted_times SET poll_day=?3 WHERE store_id=?1 AND event_key=?2",
+                        params![self.id, key, day],
+                    )?;
+                    day
+                }
+                (None, _) => time,
+            };
+            tx.commit()?;
+            return Ok(admitted);
         }
         let now: i64 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -302,5 +309,67 @@ fn remember_timezone(journal: &Connection, id: &str, zone: &str) -> Result<()> {
             )?;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Store, batch_tests::TempDirectory, lunch_period};
+
+    #[test]
+    fn replay_of_legacy_reservation_keeps_the_civil_day_and_calendar_on_reopen() {
+        let dir = TempDirectory::new();
+        let path = dir.0.join("legacy.sqlite");
+        let mut store = Store::open(&path, Default::default()).unwrap();
+        let tx = store.db.transaction().unwrap();
+        lunch_period::configure(&tx, "America/Los_Angeles").unwrap();
+        tx.commit().unwrap();
+        let mut clock = lunch_period::Clock::load(&store.db).unwrap();
+        let midnight_utc = 20_000 * lunch_period::MILLIS_PER_DAY;
+        clock.day_start = midnight_utc + lunch_period::MILLIS_PER_DAY;
+        let writer = &mut store.writer;
+        writer
+            .journal
+            .execute(
+                "INSERT INTO admitted_times VALUES (?1,'vote','original',?2,NULL)",
+                params![writer.id, midnight_utc],
+            )
+            .unwrap();
+        assert!(
+            writer
+                .admission_time("vote", "different", Some(&clock))
+                .is_err()
+        );
+        assert_eq!(writer.lunch_timezone().unwrap(), None);
+        let expected = midnight_utc - lunch_period::MILLIS_PER_DAY;
+        assert_eq!(
+            writer
+                .admission_time("vote", "original", Some(&clock))
+                .unwrap(),
+            expected
+        );
+        drop(store);
+        let mut reopened = Store::open(&path, Default::default()).unwrap();
+        assert_eq!(
+            reopened.writer.lunch_timezone().unwrap().as_deref(),
+            Some("America/Los_Angeles")
+        );
+        let saved: i64 = reopened
+            .writer
+            .journal
+            .query_row(
+                "SELECT poll_day FROM admitted_times WHERE event_key='vote'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, expected);
+        assert!(
+            reopened
+                .writer
+                .remember_lunch_timezone("Asia/Tokyo")
+                .is_err()
+        );
     }
 }

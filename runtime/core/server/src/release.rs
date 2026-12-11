@@ -28,6 +28,7 @@ const CLIENT_FILES: &[(&str, &str)] = &[
     ("src/render/workloads.js", "text/javascript"),
     ("src/render/presentation.js", "text/javascript"),
     ("src/render/installed.js", "text/javascript"),
+    ("src/streams/effect.js", "text/javascript"),
     ("src/bindings/text-field.js", "text/javascript"),
     ("style.css", "text/css"),
     ("wasm-worker.js", "text/javascript"),

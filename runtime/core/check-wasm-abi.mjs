@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 
-const [native, wasm] = process.argv.slice(2);
+const [native, wasm, flowCli] = process.argv.slice(2);
 assert(
   native && wasm,
   "Pass the paths to the native CLI and WebAssembly module",
@@ -247,3 +247,112 @@ for (
 console.log(
   "Signed zero changes and no-ops match the native and WebAssembly ABI.",
 );
+
+if (flowCli) {
+  const { check_flows } = instance.exports;
+  const existingPlanRead = JSON.stringify({
+    op: "read",
+    actor: { id: "ada", role: "reader" },
+    snapshot: {},
+  });
+  const before = exchange(evaluate_prepared, existingPlanRead);
+  assert.equal(JSON.parse(before).ok, true);
+
+  const declared = (policy) => ({ kind: "declared", policy });
+  const dynamic = { kind: "dynamic" };
+  const pair = (source, destination) => ({ source, destination });
+  const confidentiality = (clauses) => ({
+    kind: "confidentiality_only",
+    confidentiality: clauses,
+  });
+  const expectFlow = (body, expected) => {
+    const wasmReply = exchange(check_flows, body);
+    const cli = spawnSync(flowCli, { input: body + "\n", encoding: "utf8" });
+    assert.equal(cli.status, 0, cli.stderr);
+    assert.equal(cli.stdout, wasmReply + "\n");
+    assert.deepEqual(JSON.parse(wasmReply), expected);
+  };
+  const refuse = (body, code) =>
+    expectFlow(body, { ok: false, error: { code } });
+  const privateAtom = { user: "did:key:alice" };
+  const publicLabel = confidentiality([]);
+  const alice = confidentiality([[privateAtom]]);
+  const policies = [
+    publicLabel,
+    alice,
+    { kind: "runtime" },
+    confidentiality([[{ expires: 30 }]]),
+  ];
+  const pairs = [
+    pair([declared(0), declared(1)], [declared(0)]),
+    pair([declared(0), declared(1)], [declared(1)]),
+    pair([{ kind: "existence", relation: 7 }], [declared(1)]),
+    pair([], [declared(0)]),
+    pair([declared(1)], [declared(2)]),
+    pair([declared(3)], [declared(1)]),
+  ];
+  const call = { version: 1, policies, pairs };
+  const valid = JSON.stringify(call);
+  expectFlow(valid, {
+    ok: true,
+    verdicts: [
+      "refused",
+      "allowed",
+      "not_static",
+      "allowed",
+      "not_static",
+      "not_static",
+    ],
+  });
+
+  refuse(" " + valid, "non_canonical");
+  refuse(JSON.stringify({ pairs, version: 1, policies }), "non_canonical");
+  refuse(
+    valid.replace("did:key:alice", "did:key:\\u0061lice"),
+    "non_canonical",
+  );
+  refuse(valid.replace('"version":1', '"version":2'), "unsupported_version");
+  refuse(
+    valid.replace('"version":1', '"version":1,"version":1'),
+    "invalid_request",
+  );
+  refuse(
+    JSON.stringify({ ...call, suppliedViewer: "alice" }),
+    "invalid_request",
+  );
+  refuse(
+    JSON.stringify({ ...call, pairs: [pair([dynamic, declared(23)], [])] }),
+    "unknown_policy",
+  );
+  refuse(
+    JSON.stringify({
+      ...call,
+      pairs: [pair([{ kind: "fictitious_grant" }], [])],
+    }),
+    "invalid_request",
+  );
+  refuse(
+    JSON.stringify({ ...call, pairs: [pair(Array(17).fill(declared(0)), [])] }),
+    "request_too_large",
+  );
+  const heavy = confidentiality(Array(8).fill(Array(8).fill(privateAtom)));
+  const repeated = Array(3).fill(declared(0));
+  refuse(
+    JSON.stringify({
+      version: 1,
+      policies: [heavy],
+      pairs: Array(5).fill(pair(repeated, repeated)),
+    }),
+    "request_too_large",
+  );
+  refuse(" ".repeat(64 * 1024 + 1), "request_too_large");
+  refuse(
+    JSON.stringify({ ...call, policies: [{ kind: "runtime", floor: [] }] }),
+    "invalid_request",
+  );
+  assert.equal(exchange(evaluate_prepared, existingPlanRead), before);
+
+  console.log(
+    "Canonical flow verdicts and decoder errors match across native and WebAssembly.",
+  );
+}

@@ -1,7 +1,7 @@
-//! Exact nearest over a direct relation and a fixed numeric target.
+//! Exhaustive nearest over a direct relation with components rounded to binary32.
 
 use commonfabric_core_oplib::{
-    Fuel,
+    Fault, Fuel,
     vector::{Metric, Prepared, Vector},
 };
 use serde_json::{Value, json};
@@ -79,13 +79,14 @@ impl Nearest {
         })
     }
 
-    pub fn vector(&self, row: &Row, fuel: &mut Fuel) -> Option<Vector> {
+    pub fn vector(&self, row: &Row, fuel: &mut Fuel) -> std::result::Result<Vector, Fault> {
         let components = self
             .columns
             .iter()
             .map(|column| row.get(column).and_then(Value::as_f64))
-            .collect::<Option<Vec<_>>>()?;
-        Vector::new("numbers", &components, fuel).ok()
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Fault::Range)?;
+        Vector::new("numbers", &components, fuel)
     }
 
     pub fn hit(key: &str, row: &Row, distance: f64) -> Value {
@@ -97,17 +98,22 @@ impl Nearest {
     pub(crate) fn read(&self, context: &Context<'_>) -> Result<Value> {
         let schema = table(&context.plan.tables, &self.relation)?;
         let mut fuel = Fuel::new(16_000_000);
-        let bad = |_| invalid("Nearest search exceeded its work bound");
+        let bad = |fault| match fault {
+            Fault::Fuel => invalid("Nearest search exceeded its work bound"),
+            _ => invalid("Invalid nearest source vector"),
+        };
         let query = Prepared::new(&self.target, self.metric, &mut fuel).map_err(bad)?;
         let relation = context.relation(&self.relation)?;
-        let mut matches = Vec::new();
+        type Hit<'a> = (f64, &'a String, &'a Row);
+        fn order((a, a_key, _): &Hit<'_>, (b, b_key, _): &Hit<'_>) -> std::cmp::Ordering {
+            a.total_cmp(b).then(a_key.cmp(b_key))
+        }
+        let mut matches = Vec::with_capacity(2 * self.limit);
         for (key, row) in relation.as_deref().into_iter().flatten() {
             if !schema.allows_read(context.actor, key, row) {
                 continue;
             }
-            let vector = self
-                .vector(row, &mut fuel)
-                .ok_or_else(|| invalid("Invalid nearest source vector"))?;
+            let vector = self.vector(row, &mut fuel).map_err(bad)?;
             if let Some(distance) = query
                 .distance(
                     vector.source(),
@@ -117,10 +123,14 @@ impl Nearest {
                 .map_err(bad)?
             {
                 matches.push((distance, key, row));
+                if matches.len() == 2 * self.limit {
+                    // Discard the farther half before scanning more candidates.
+                    matches.select_nth_unstable_by(self.limit, order);
+                    matches.truncate(self.limit);
+                }
             }
         }
-        matches
-            .sort_unstable_by(|(a, a_key, _), (b, b_key, _)| a.total_cmp(b).then(a_key.cmp(b_key)));
+        matches.sort_unstable_by(order);
         Ok(json!(
             matches
                 .into_iter()
@@ -170,7 +180,6 @@ mod tests {
         }
         let mut malformed = plan();
         let hit = malformed["view"]["hits"].as_object_mut().unwrap();
-        hit.remove("columns");
         hit.insert("unknown".into(), json!(1));
         assert!(CompiledPlan::compile(malformed).is_err());
         let mut nested = plan();

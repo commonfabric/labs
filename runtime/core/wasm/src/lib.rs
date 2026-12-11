@@ -41,6 +41,13 @@ mod browser {
         exchange(address, len, commonfabric_core_engine::evaluate_json)
     }
 
+    /// Runs the stateless, versioned flow-check entry point.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn check_flows(address: u32, len: u32) -> u64 {
+        exchange(address, len, commonfabric_core_abi::check_flows)
+    }
+
     /// Installs a verified plan in this instance for subsequent prepared requests.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]

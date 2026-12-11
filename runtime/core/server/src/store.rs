@@ -16,6 +16,7 @@ mod image;
 pub(crate) use image::Candidate as ImageCandidate;
 mod ingress;
 mod installed;
+pub(crate) mod lifecycle;
 mod locked_text;
 pub(crate) mod lunch_period;
 mod nearest;
