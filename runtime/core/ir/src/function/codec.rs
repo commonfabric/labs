@@ -13,7 +13,6 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LIST: usize = 1_024;
 const MAX_DEPTH: usize = 32;
 const MAX_STRING: usize = 32_768;
-const NAN: u64 = 0x7ff8_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
@@ -387,7 +386,7 @@ impl<'a> Reader<'a> {
 }
 
 fn number(bits: u64) -> Result<u64> {
-    if f64::from_bits(bits).is_nan() && bits != NAN {
+    if crate::canonical_number_bits(f64::from_bits(bits)) != bits {
         Err(Error::Number)
     } else {
         Ok(bits)
@@ -434,6 +433,8 @@ fn comparison(tag: u8) -> Result<Comparison> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NAN: u64 = 0x7ff8_0000_0000_0000;
 
     fn constant(value: Value) -> Program {
         let result = value.ty();

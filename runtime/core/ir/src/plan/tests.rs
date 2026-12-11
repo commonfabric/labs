@@ -1,0 +1,1015 @@
+use super::*;
+
+const ROW: TypeId = TypeId(7);
+const RELATION: RelationId = RelationId(1);
+const FIELD: FieldId = FieldId(1);
+const QUERY: QueryId = QueryId(0);
+const VIEW: ViewId = ViewId(0);
+const HANDLER: HandlerId = HandlerId(0);
+const EFFECT: EffectId = EffectId(0);
+const POLICY: PolicyId = PolicyId(0);
+const SITE: SiteId = SiteId([5; 32]);
+
+fn empty_plan() -> Plan {
+    Plan {
+        executable: ExecutablePlan {
+            header: Header {
+                format_version: 1,
+                language_version: 1,
+                execution_profile: ProfileHash([0; 32]),
+                lineage: LineageId([0; 32]),
+            },
+            types: Vec::new(),
+            relations: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            queries: BTreeMap::new(),
+            views: BTreeMap::new(),
+            constants: Vec::new(),
+            functions: Vec::new(),
+            handlers: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            sub_plans: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            interface: InterfaceDef::default(),
+        },
+        debug: None,
+    }
+}
+
+fn typed(ty: u32) -> FieldType {
+    FieldType {
+        ty: TypeId(ty),
+        optional: false,
+        requires_integrity: None,
+    }
+}
+
+fn edge(node: u32) -> QueryEdge {
+    QueryEdge {
+        node: NodeId(node),
+        row_type: ROW,
+    }
+}
+
+fn use_field() -> FieldUse {
+    FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    }
+}
+
+fn window() -> Window {
+    Window {
+        order: vec![
+            OrderKey {
+                column: OrderColumn::InputOrder,
+                direction: Direction::Ascending,
+            },
+            OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            },
+        ],
+        anchor: WindowAnchor::Start,
+        direction: Direction::Ascending,
+        offset: None,
+        count: QueryArgument::Parameter { id: ParameterId(2) },
+    }
+}
+
+fn export_name() -> ExportName {
+    ExportName {
+        current: "entry".into(),
+        former: BTreeSet::from(["item".into()]),
+    }
+}
+
+fn debug_info() -> DebugInfo {
+    DebugInfo {
+        compiler_version: "1.0".into(),
+        files: vec!["source.tsx".into()],
+        spans: vec![SourceSpan {
+            file: 0,
+            start: 7,
+            length: 6,
+        }],
+        diagnostics: vec![Diagnostic {
+            severity: DiagnosticSeverity::Notice,
+            message: "Possible scan".into(),
+            span: Some(0),
+            related: vec![],
+        }],
+        author_names: BTreeMap::from([(
+            DebugEntity::Function {
+                function: FunctionId(0),
+            },
+            "reduce".into(),
+        )]),
+        influences: BTreeMap::from([(
+            InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![1],
+                instruction: 0,
+            },
+            vec![Influence {
+                span: 0,
+                kind: InfluenceKind::Branch,
+                call_chain: vec![],
+            }],
+        )]),
+    }
+}
+
+fn generated_plan(seed: u32) -> Plan {
+    let mut plan = empty_plan();
+    let executable = &mut plan.executable;
+    let parameter = Parameter {
+        id: ParameterId(2),
+        ty: TypeId(2),
+        source: ParameterSource::Caller,
+    };
+    let effects = EffectSummary {
+        reads: ReadSummary {
+            relations: BTreeSet::from([RELATION]),
+            fields: BTreeSet::from([use_field()]),
+            ..ReadSummary::default()
+        },
+        writes: BTreeSet::from([use_field()]),
+        writes_through_parameters: BTreeMap::from([(ParameterId(1), BTreeSet::from([FIELD]))]),
+        creates: BTreeSet::from([RELATION]),
+        creates_instances: BTreeSet::from([SubPlanUseId(0)]),
+        removes: BTreeSet::from([RELATION]),
+        effects: BTreeSet::from([EFFECT]),
+        sends: BTreeSet::from([EventTarget::Handler { handler: HANDLER }]),
+        context: BTreeSet::from([ContextValue::Time]),
+    };
+    let work = WorkCounts {
+        rows_returned: true,
+        changes_since_read: true,
+        relations_scanned: BTreeSet::new(),
+        reference_hops: 1,
+        other_spaces: 0,
+        first_result_round_trips: 1,
+    };
+    let label = LabelExpr::Field { field: use_field() };
+    executable.types = vec![
+        TypeDef::Unit,
+        TypeDef::Bool,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Array { element: TypeId(3) },
+        TypeDef::Union {
+            cases: BTreeMap::from([(0, TypeId(0)), (1, TypeId(4))]),
+        },
+        TypeDef::Record {
+            fields: BTreeMap::from([(0, typed(5))]),
+        },
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, typed(6)), (FieldId(2), typed(5))]),
+        },
+        TypeDef::Signature {
+            parameters: vec![ROW],
+            result: TypeId(0),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: FIELD,
+            },
+        },
+        TypeDef::Reference {
+            kind: RefKind::Members {
+                interface: InterfaceId(0),
+            },
+        },
+        TypeDef::Available { value: TypeId(3) },
+    ];
+    executable.constants = vec![
+        Constant::Value {
+            ty: TypeId(6),
+            value: Literal::Record {
+                fields: vec![LiteralField {
+                    field: 0,
+                    value: Literal::Union {
+                        tag: 1,
+                        payload: Box::new(Literal::Array {
+                            elements: vec![Literal::String {
+                                value: Text::from_utf16(&[seed as u16, 0xd800, 0x61]),
+                            }],
+                        }),
+                    },
+                }],
+            },
+        },
+        Constant::Value {
+            ty: TypeId(2),
+            value: Literal::Number {
+                value: Number::new(match seed % 4 {
+                    0 => f64::NAN,
+                    1 => -0.0,
+                    2 => f64::INFINITY,
+                    _ => f64::from(seed),
+                }),
+            },
+        },
+        Constant::Regex {
+            source: "a+".into(),
+            global: false,
+            ignore_case: true,
+            multiline: false,
+            dot_all: false,
+            unicode: true,
+        },
+    ];
+    let relation = RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope: match seed % 3 {
+            0 => Scope::PerSpace,
+            1 => Scope::PerUser,
+            _ => Scope::PerSession,
+        },
+        fields: BTreeMap::from([
+            (
+                FIELD,
+                FieldDef {
+                    ty: typed(6),
+                    nested_path: None,
+                    storage: StorageClass::Packed,
+                    default: Some(ConstantId(0)),
+                    floor: None,
+                    write_ceiling: None,
+                },
+            ),
+            (
+                FieldId(2),
+                FieldDef {
+                    ty: typed(5),
+                    nested_path: Some(NestedPath {
+                        root: FIELD,
+                        members: vec![NestedMember::RecordField { slot: 0 }],
+                    }),
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: Some(POLICY),
+                    write_ceiling: Some(POLICY),
+                },
+            ),
+        ]),
+        owner_column: None,
+        policies: RelationPolicies::default(),
+        allow_skip: seed.is_multiple_of(2),
+        indexes: BTreeMap::from([
+            (
+                SearchIndexId(0),
+                IndexDef::Text {
+                    site: SITE,
+                    fields: vec![TextSearchField {
+                        column: FIELD,
+                        weight: Number::new(1.0),
+                    }],
+                    filter: None,
+                },
+            ),
+            (
+                SearchIndexId(1),
+                IndexDef::Vector {
+                    site: SiteId([6; 32]),
+                    key: FIELD,
+                    metric: Metric::Cosine,
+                    filter: None,
+                },
+            ),
+        ]),
+        source: RelationSource::Stored,
+    };
+    executable.relations.insert(RELATION, relation.clone());
+    executable.relations.insert(
+        RelationId(2),
+        RelationDef {
+            source: RelationSource::Interface {
+                collection: CollectionSource::Binding { input: InputId(1) },
+                interface: InterfaceId(0),
+                fields: BTreeMap::from([(FIELD, ExportFieldId(0))]),
+            },
+            ..relation.clone()
+        },
+    );
+    executable.relations.insert(
+        RelationId(3),
+        RelationDef {
+            source: RelationSource::Derived {
+                query: QUERY,
+                key: vec![FIELD],
+                kind: DerivedKind::Kept,
+            },
+            ..relation
+        },
+    );
+    executable.inputs.insert(
+        InputId(1),
+        InputDef {
+            ty: TypeId(10),
+            kind: InputKind::Reference {
+                reads: BTreeSet::from([FIELD]),
+                writes: BTreeSet::new(),
+            },
+            default: None,
+            requires_integrity: Some(POLICY),
+        },
+    );
+    executable.queries.insert(
+        QUERY,
+        QueryDef {
+            parameters: vec![
+                parameter.clone(),
+                Parameter {
+                    id: ParameterId(3),
+                    ty: TypeId(3),
+                    source: ParameterSource::Viewer,
+                },
+            ],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: RELATION },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: if seed.is_multiple_of(2) {
+                        Operator::TextSearch {
+                            from: edge(0),
+                            index: SearchIndexId(0),
+                            text: QueryArgument::Parameter { id: ParameterId(2) },
+                            mode: TextMatch::All,
+                            prefix: true,
+                        }
+                    } else {
+                        Operator::Nearest {
+                            from: edge(0),
+                            index: SearchIndexId(1),
+                            target: QueryArgument::Parameter { id: ParameterId(2) },
+                        }
+                    },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Window {
+                        from: edge(1),
+                        spec: window(),
+                    },
+                },
+            ],
+            output: edge(2),
+            viewer_dependent: true,
+            inputs: BTreeSet::from([
+                ViewInput::Relation { relation: RELATION },
+                ViewInput::Viewer,
+            ]),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![GuardedInput {
+                parameter: ParameterId(2),
+                path: vec![FIELD],
+                consumer: FunctionId(1),
+            }],
+        },
+    );
+    executable.views.insert(
+        VIEW,
+        ViewDef {
+            query: QUERY,
+            row_type: ROW,
+            demand: match seed % 3 {
+                0 => Demand::Maintained,
+                1 => Demand::Parked,
+                _ => Demand::Cold,
+            },
+            inputs: executable.queries[&QUERY].inputs.clone(),
+            kept: Some(RelationId(3)),
+            template: Some(TemplateId(0)),
+            label: label.clone(),
+        },
+    );
+    let unit_block = Block {
+        parameters: vec![],
+        result: None,
+        instructions: vec![],
+        exit: Exit::Yield { value: None },
+    };
+    let arm = Arm {
+        arguments: vec![],
+        body: unit_block.clone(),
+    };
+    executable.functions = vec![
+        Function {
+            signature: TypeId(8),
+            kind: FunctionKind::Handler,
+            locals: vec![TypeId(2)],
+            body: Block {
+                parameters: vec![ROW],
+                result: None,
+                instructions: vec![
+                    Instruction {
+                        result: Some(TypeId(2)),
+                        operation: Operation::Constant {
+                            constant: ConstantId(1),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::LocalSet {
+                            local: LocalId(0),
+                            value: ValueId(1),
+                        },
+                    },
+                    Instruction {
+                        result: Some(TypeId(1)),
+                        operation: Operation::RowExists { row: ValueId(0) },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::If {
+                            condition: ValueId(2),
+                            yes: Box::new(arm.clone()),
+                            no: Box::new(arm),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::Loop {
+                            initial: vec![],
+                            body: Box::new(unit_block),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::Call {
+                            function: FunctionId(1),
+                            arguments: vec![ValueId(0)],
+                        },
+                    },
+                ],
+                exit: Exit::Return { value: None },
+            },
+            effects: effects.clone(),
+            calls: BTreeSet::from([FunctionId(1)]),
+            result_label: label.clone(),
+        },
+        Function {
+            signature: TypeId(8),
+            kind: FunctionKind::Pure,
+            locals: vec![],
+            body: Block {
+                parameters: vec![ROW],
+                result: None,
+                instructions: vec![Instruction {
+                    result: Some(TypeId(6)),
+                    operation: Operation::RowGet {
+                        row: ValueId(0),
+                        field: FIELD,
+                    },
+                }],
+                exit: Exit::Return { value: None },
+            },
+            effects: EffectSummary {
+                reads: effects.reads.clone(),
+                ..EffectSummary::default()
+            },
+            calls: BTreeSet::new(),
+            result_label: label.clone(),
+        },
+    ];
+    executable.handlers.insert(
+        HANDLER,
+        HandlerDef {
+            function: FunctionId(0),
+            argument_row_type: ROW,
+            result: TypeId(0),
+            state: BTreeMap::from([(ParameterId(1), InputId(1))]),
+            exported_verb: Some(VerbId(0)),
+            effects: effects.clone(),
+        },
+    );
+    executable.rules.insert(
+        RuleId(0),
+        RuleDef {
+            query: QUERY,
+            trigger: RuleTrigger::Change,
+            handler: HANDLER,
+            principal: RulePrincipal::InstanceOwner,
+            mode: RuleMode::LatestState,
+            budget: RuleBudget {
+                fuel: u64::from(seed) + 500,
+                effects: 1,
+                interval_seconds: 30,
+            },
+        },
+    );
+    executable.effects.insert(
+        EFFECT,
+        EffectDef {
+            sink: "registry-key".into(),
+            request: FunctionId(1),
+            response: TypeId(3),
+            repeatable: false,
+            receiver: HANDLER,
+            request_label: label.clone(),
+        },
+    );
+    executable.templates.insert(
+        TemplateId(0),
+        TemplateDef {
+            view: VIEW,
+            root: TemplateNode::Element {
+                tag: "button".into(),
+                attributes: BTreeMap::new(),
+                children: vec![TemplateNode::Hole { hole: HoleId(0) }],
+                events: BTreeMap::from([(
+                    "click".into(),
+                    EventBinding {
+                        handler: HANDLER,
+                        argument_row_type: ROW,
+                        arguments: BTreeMap::from([(
+                            FIELD,
+                            EventArgument::Column { field: FIELD },
+                        )]),
+                        lookups: vec![],
+                        session_reads: BTreeSet::from([use_field()]),
+                        prediction: Prediction::Predict {
+                            holes: BTreeSet::from([HoleId(0)]),
+                        },
+                    },
+                )]),
+            },
+            holes: BTreeMap::from([(
+                HoleId(0),
+                Hole {
+                    field: FIELD,
+                    ty: TypeId(3),
+                    sink: SinkClass::Text,
+                },
+            )]),
+        },
+    );
+    executable.sub_plans.insert(
+        SubPlanUseId(0),
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Reference {
+                interface: InterfaceId(0),
+            },
+            bindings: BTreeMap::from([(InputId(1), Binding::Column { field: FIELD })]),
+            mode: SubPlanMode::PerRow { query: QUERY },
+        },
+    );
+    let atom = |kind, value: &'static str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal {
+            value: value.into(),
+        }],
+        guards: BTreeMap::from([(0, AtomParameter::Field { field: use_field() })]),
+        evidence: BTreeMap::new(),
+    };
+    executable.policies.insert(
+        POLICY,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: BTreeSet::from([PolicyClause {
+                    alternatives: BTreeSet::from([atom(0, "first"), atom(0, "second")]),
+                }]),
+            },
+            integrity: IntegrityExpr::Atom {
+                atom: atom(1, "source"),
+            },
+            authorship: Some(atom(0, "author")),
+            represented_principal: Some(atom(0, "subject")),
+            authorized_writers: None,
+        },
+    );
+    executable.labels.insert(
+        LabelTarget::ElementExistence {
+            query: QUERY,
+            node: NodeId(2),
+        },
+        label.clone(),
+    );
+    executable.interface.outputs.insert(
+        VIEW,
+        ExportOutput {
+            name: export_name(),
+            row_type: ROW,
+            fields: BTreeMap::from([(
+                ExportFieldId(0),
+                ExportField {
+                    name: export_name(),
+                    field: FIELD,
+                    ty: typed(6),
+                },
+            )]),
+            label,
+        },
+    );
+    executable.interface.queries.insert(
+        ExportQueryId(0),
+        ExportQuery {
+            name: export_name(),
+            query: QUERY,
+            parameters: vec![parameter],
+            row_type: ROW,
+            work: work.clone(),
+        },
+    );
+    executable.interface.verbs.insert(
+        VerbId(0),
+        ExportVerb {
+            name: export_name(),
+            handler: HANDLER,
+            argument_row_type: ROW,
+            result: TypeId(0),
+            effects,
+            caller_requirements: Some(POLICY),
+            work,
+        },
+    );
+    executable.interface.requires.insert(
+        InterfaceId(0),
+        MinimumInterface {
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::from([(
+                ExportFieldId(0),
+                ContractField {
+                    name: export_name(),
+                    ty: typed(11),
+                },
+            )]),
+            queries: BTreeMap::new(),
+            verbs: BTreeMap::new(),
+            allow_skip: false,
+        },
+    );
+    if seed.is_multiple_of(2) {
+        plan.debug = Some(debug_info());
+    }
+    plan
+}
+
+#[test]
+fn generated_plans_round_trip_each_section() {
+    for seed in 0..64 {
+        let plan = generated_plan(seed);
+        let bytes = encode_plan(&plan).unwrap();
+        assert_eq!(encode_plan(&plan).unwrap(), bytes);
+        let decoded = decode_plan(&bytes).unwrap();
+        assert_eq!(decoded, plan);
+        assert_eq!(encode_plan(&decoded).unwrap(), bytes);
+        let executable = encode_executable(&plan.executable).unwrap();
+        assert!(bytes.starts_with(&executable));
+        assert_eq!(decode_executable(&executable).unwrap(), plan.executable);
+    }
+}
+
+#[test]
+fn plan_hash_excludes_the_entire_debug_frame() {
+    let mut plan = generated_plan(0);
+    let original_hash = plan_hash(&plan).unwrap();
+    let original_bytes = encode_plan(&plan).unwrap();
+    let debug = plan.debug.as_mut().unwrap();
+    debug.files[0] = "elsewhere.ts".into();
+    debug.spans[0].start = 13;
+    debug.diagnostics[0].message = "Other diagnostic".into();
+    debug.author_names.clear();
+    debug.influences.clear();
+    debug.compiler_version = "2.0".into();
+    let revised_bytes = encode_plan(&plan).unwrap();
+    assert_ne!(revised_bytes, original_bytes);
+    assert_ne!(
+        revised_bytes[revised_bytes.len() - 32..],
+        original_bytes[original_bytes.len() - 32..]
+    );
+    assert_eq!(plan_hash(&plan).unwrap(), original_hash);
+    plan.debug = None;
+    assert_eq!(plan_hash(&plan).unwrap(), original_hash);
+}
+
+#[test]
+fn plan_hash_changes_when_an_executable_section_changes() {
+    let plan = generated_plan(0);
+    let original = plan_hash(&plan).unwrap();
+    let mutations: [fn(&mut ExecutablePlan); 16] = [
+        |p| p.header.language_version += 1,
+        |p| p.types.push(TypeDef::Unit),
+        |p| p.relations.get_mut(&RELATION).unwrap().allow_skip = false,
+        |p| p.inputs.clear(),
+        |p| p.queries.get_mut(&QUERY).unwrap().output.row_type = TypeId(2),
+        |p| p.views.get_mut(&VIEW).unwrap().demand = Demand::Cold,
+        |p| {
+            p.constants.pop();
+        },
+        |p| {
+            p.functions[0].body.instructions[0].operation = Operation::Constant {
+                constant: ConstantId(0),
+            }
+        },
+        |p| {
+            p.handlers
+                .get_mut(&HANDLER)
+                .unwrap()
+                .effects
+                .context
+                .remove(&ContextValue::Time);
+        },
+        |p| p.rules.clear(),
+        |p| p.effects.get_mut(&EFFECT).unwrap().repeatable = true,
+        |p| p.templates.clear(),
+        |p| p.sub_plans.clear(),
+        |p| p.policies.get_mut(&POLICY).unwrap().authorship = None,
+        |p| p.labels.clear(),
+        |p| p.interface.verbs.clear(),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = plan.clone();
+        mutate(&mut changed.executable);
+        assert_ne!(plan_hash(&changed).unwrap(), original, "section {index}");
+    }
+}
+
+#[test]
+fn rejects_truncation_trailing_bytes_unknown_tags_and_padded_integers() {
+    let mut plan = generated_plan(0);
+    let mut bytes = encode_plan(&plan).unwrap();
+    for end in 0..bytes.len() {
+        assert!(
+            decode_plan(&bytes[..end]).is_err(),
+            "prefix of length {end}"
+        );
+    }
+    bytes.push(0);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::TrailingBytes));
+
+    plan.debug = None;
+    let mut bytes = encode_plan(&plan).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(2)));
+
+    bytes.splice(5..6, [0x81, 0x00]);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidInteger));
+
+    let mut bytes = encode_plan(&plan).unwrap();
+    bytes[5] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnsupportedFormat));
+}
+
+#[test]
+fn debug_hash_binds_the_attachment_to_the_executable() {
+    let mut bytes = encode_plan(&generated_plan(0)).unwrap();
+    bytes[6] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidDebugHash));
+
+    let mut bytes = encode_plan(&generated_plan(0)).unwrap();
+    let last = bytes.last_mut().unwrap();
+    *last ^= 1;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidDebugHash));
+}
+
+#[test]
+fn rejects_noncanonical_sets_maps_and_over_limit_counts() {
+    // IDs 256 and 255 sort in this order by the encoded bytes, unlike Rust Ord.
+    let mut plan = empty_plan();
+    plan.executable.interface.collection_reads.insert(
+        HandlerId(0),
+        BTreeMap::from([
+            (InputId(255), CollectionRead::Point),
+            (InputId(256), CollectionRead::Set),
+        ]),
+    );
+    let bytes = encode_plan(&plan).unwrap();
+    let start = bytes.len() - 7;
+    assert_eq!(&bytes[start..], &[128, 2, 2, 255, 1, 1, 0]);
+    let mut reversed = bytes.clone();
+    reversed[start..start + 6].rotate_left(3);
+    assert_eq!(decode_plan(&reversed), Err(CodecError::UnorderedKey));
+    let mut duplicate = bytes;
+    duplicate[start + 3..start + 5].copy_from_slice(&[128, 2]);
+    assert_eq!(decode_plan(&duplicate), Err(CodecError::UnorderedKey));
+
+    plan.executable.interface.collection_reads.clear();
+    plan.executable.interface.relation_work.insert(
+        RELATION,
+        WorkCounts {
+            rows_returned: false,
+            changes_since_read: false,
+            relations_scanned: BTreeSet::from([RelationId(255), RelationId(256)]),
+            reference_hops: 0,
+            other_spaces: 0,
+            first_result_round_trips: 1,
+        },
+    );
+    let mut bytes = encode_plan(&plan).unwrap();
+    let position = bytes
+        .windows(5)
+        .position(|window| window == [2, 128, 2, 255, 1])
+        .unwrap();
+    bytes[position + 1..position + 5].rotate_left(2);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnorderedKey));
+
+    let mut bytes = encode_plan(&empty_plan()).unwrap();
+    bytes.splice(71..72, [0x81, 0x80, 0x04]); // Types count of 65,537.
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+}
+
+fn literal_plan(ty: TypeDef, value: Literal) -> Plan {
+    let mut plan = empty_plan();
+    plan.executable.types.push(ty);
+    plan.executable.constants.push(Constant::Value {
+        ty: TypeId(0),
+        value,
+    });
+    plan
+}
+
+#[test]
+fn rejects_noncanonical_floats_and_preserves_signed_zero() {
+    let number_plan = |value| {
+        literal_plan(
+            TypeDef::Number,
+            Literal::Number {
+                value: Number::new(value),
+            },
+        )
+    };
+    let nan = number_plan(f64::NAN);
+    let mut bytes = encode_plan(&nan).unwrap();
+    let canonical_nan = 0x7ff8_0000_0000_0000_u64.to_be_bytes();
+    let start = bytes
+        .windows(8)
+        .position(|window| window == canonical_nan)
+        .unwrap();
+    for bits in [
+        0x7ff8_0000_0000_0001_u64,
+        0x7ff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+    ] {
+        bytes[start..start + 8].copy_from_slice(&bits.to_be_bytes());
+        assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidFloat));
+    }
+    let negative = number_plan(-0.0);
+    assert_ne!(plan_hash(&negative), plan_hash(&number_plan(0.0)));
+    assert_eq!(
+        decode_plan(&encode_plan(&negative).unwrap()).unwrap(),
+        negative
+    );
+}
+
+#[test]
+fn t_plan_23_extended_utf8_round_trips_distinct_strings() {
+    let string_plan = |units: &[u16]| {
+        literal_plan(
+            TypeDef::String,
+            Literal::String {
+                value: Text::from_utf16(units),
+            },
+        )
+    };
+    let cases = [
+        (
+            [0xd800],
+            [0xed, 0xa0, 0x80],
+            "306591cf57384be52a064d2467319d351d4acaf2e89e31b88e391e68d4a5d4b1",
+        ),
+        (
+            [0xfffd],
+            [0xef, 0xbf, 0xbd],
+            "a59050fe94e6237f24769f0db2370d8226c658708f25f2b89e8aa1455b43ece3",
+        ),
+    ];
+    for (units, wire_text, expected_hash) in cases {
+        let plan = string_plan(&units);
+        let bytes = encode_plan(&plan).unwrap();
+        assert!(
+            bytes
+                .windows(4)
+                .any(|window| window == [3, wire_text[0], wire_text[1], wire_text[2]])
+        );
+        let digest = plan_hash(&plan)
+            .unwrap()
+            .0
+            .map(|byte| format!("{byte:02x}"))
+            .concat();
+        assert_eq!(digest, expected_hash);
+        let decoded = decode_plan(&bytes).unwrap();
+        assert_eq!(decoded, plan);
+    }
+    assert_ne!(
+        plan_hash(&string_plan(&[0xd800])),
+        plan_hash(&string_plan(&[0xfffd]))
+    );
+
+    let plan = string_plan(&[0xd83d, 0xde03]);
+    let bytes = encode_plan(&plan).unwrap();
+    let start = bytes
+        .windows(5)
+        .position(|window| window == [4, 0xf0, 0x9f, 0x98, 0x83])
+        .unwrap();
+    for invalid in [
+        &[6, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x83][..], // Non-canonical surrogate pair.
+        &[2, 0xc0, 0x80],                             // Overlong NUL.
+        &[2, 0xed, 0xa0],                             // Incomplete surrogate.
+        &[4, 0xf4, 0x90, 0x80, 0x80],                 // Above Unicode.
+    ] {
+        let mut malformed = bytes.clone();
+        malformed.splice(start..start + 5, invalid.iter().copied());
+        assert_eq!(decode_plan(&malformed), Err(CodecError::InvalidText));
+    }
+}
+
+#[test]
+fn rejects_integer_overflow_and_unknown_section_tags() {
+    let bytes = encode_plan(&empty_plan()).unwrap();
+    for malformed in [
+        &[0xff, 0xff, 0xff, 0xff, 0x10][..], // Greater than u32::MAX.
+        &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02], // Greater than u64::MAX.
+    ] {
+        let mut invalid = bytes.clone();
+        invalid.splice(6..7, malformed.iter().copied());
+        assert_eq!(decode_plan(&invalid), Err(CodecError::InvalidInteger));
+    }
+
+    let mut invalid = bytes;
+    invalid.splice(71..72, [1, 255]);
+    assert_eq!(decode_plan(&invalid), Err(CodecError::UnknownTag(255)));
+}
+
+#[test]
+fn rejects_nonfinite_vector_components_and_invalid_debug_utf8() {
+    let plan = literal_plan(
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+        Literal::Vector {
+            origin: VectorOrigin::Numbers,
+            components: vec![Component::new(1.0).unwrap()],
+        },
+    );
+    let mut bytes = encode_plan(&plan).unwrap();
+    let finite = 1.0_f32.to_be_bytes();
+    let start = bytes
+        .windows(4)
+        .position(|window| window == finite)
+        .unwrap();
+    bytes[start..start + 4].copy_from_slice(&f32::INFINITY.to_be_bytes());
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidFloat));
+
+    let mut plan = empty_plan();
+    plan.debug = Some(debug_info());
+    let mut bytes = encode_plan(&plan).unwrap();
+    let debug_start = encode_executable(&plan.executable).unwrap().len() + 1;
+    bytes[debug_start + 1] = 0xff;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidText));
+}
+
+#[test]
+fn enforces_depth_and_total_entry_limits_on_both_paths() {
+    let mut value = Literal::Unit;
+    for _ in 0..64 {
+        value = Literal::Some {
+            value: Box::new(value),
+        };
+    }
+    let plan = literal_plan(TypeDef::Unit, value);
+    assert_eq!(encode_plan(&plan), Err(CodecError::LimitExceeded));
+
+    let plan = literal_plan(TypeDef::Unit, Literal::Unit);
+    let mut bytes = encode_plan(&plan).unwrap();
+    const LITERAL: usize = 80;
+    assert_eq!(bytes[LITERAL], 0);
+    bytes.splice(LITERAL..LITERAL, [16; 64]);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+
+    let mut plan = empty_plan();
+    let full_list = vec![Literal::Unit; 65_536];
+    plan.executable.constants = (0..4)
+        .map(|_| Constant::Value {
+            ty: TypeId(0),
+            value: Literal::Array {
+                elements: full_list.clone(),
+            },
+        })
+        .collect();
+    assert_eq!(encode_plan(&plan), Err(CodecError::LimitExceeded));
+
+    let mut bytes = encode_plan(&empty_plan()).unwrap();
+    const CONSTANTS: usize = 76;
+    assert_eq!(bytes[CONSTANTS], 0);
+    let mut section = vec![4];
+    for _ in 0..4 {
+        section.extend([0, 0, 14, 128, 128, 4]);
+        section.extend([0; 65_536]);
+    }
+    bytes.splice(CONSTANTS..CONSTANTS + 1, section);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+}
