@@ -245,21 +245,20 @@ loom's root, so several social looms can each show one private loom.
 `participants` lists the Fabric profiles of the Loom's participants, each as the
 live profile cell in its own space, and is absent until someone joins. It is a
 link to the roster the root stores (`participantsLink()`, in
-`../social-space/participants.ts`, which every social space's root uses), so a
-reader reads what is stored, whether or not any runtime has derived anything of
-the Loom since. It records no DID and no name: a profile names its principal in
-its label, and its name and avatar are read from it when shown.
-`participants.tsx` holds the roster and `addParticipant({profile})`, the only
-writer its write contract admits; a write from any other action, or from another
-pattern holding the roster cell, is refused. Adding is a mergeable set add, so
-concurrent additions all land and a listed profile is not added twice. Any
-participant may add any document, a bare one that names no principal included,
-so the stored list is a set of claims: a consumer that needs the actual
-participants keeps only profiles whose principal currently holds access to the
-Loom's space, which hides an entry for anyone else and drops a removed member
-without deleting their entry. The root does not render the list: it holds
-claims, and only a consumer that can read the access list can say which are
-participants.
+`../social-space/participants.ts`, which a FabriChat room uses too), so a reader
+reads what is stored, whether or not any runtime has derived anything of the
+Loom since. It records no DID and no name: a profile names its principal in its
+label, and its name and avatar are read from it when shown. `participants.tsx`
+holds the roster and `addParticipant({profile})`, the only writer its write
+contract admits; a write from any other action, or from another pattern holding
+the roster cell, is refused. Adding is a mergeable set add, so concurrent
+additions all land and a listed profile is not added twice. Any participant may
+add any document, a bare one that names no principal included, so the stored
+list is a set of claims: a consumer that needs the actual participants keeps
+only profiles whose principal currently holds access to the Loom's space, which
+hides an entry for anyone else and drops a removed member without deleting their
+entry. The root does not render the list: it holds claims, and only a consumer
+that can read the access list can say which are participants.
 
 `members` is that reading, the Loom's space's member set, joined by
 `memberSet()` (`../social-space/member-set.ts`) from the space's access list and

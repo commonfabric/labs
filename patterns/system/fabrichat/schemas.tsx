@@ -493,6 +493,13 @@ export interface ChatRoomLink {
    * reads them: each a link, whose profile is read only through it.
    */
   participants?: ManagerProfileCell[];
+
+  /**
+   * Declared and never read: a room offers no `roster`. The manager's streams
+   * take events whose rooms are typed by this, so it stays declared to keep
+   * the event shapes those streams accept.
+   */
+  roster?: ManagerProfileCell[];
 }
 
 /**
@@ -511,10 +518,7 @@ export interface ChatContainer {
   /** Where the container keeps its space's file store. */
   fileStoreRecord?: FileStoreRecord;
 
-  /**
-   * The space's participants, as a social space's root offers them: a link to
-   * the roster it stores (`participantsLink()`).
-   */
+  /** The space's participants, as the space's root offers them. */
   participants?: ProfileCell[];
 
   /**

@@ -212,10 +212,11 @@ offers two halves of that:
   pattern in the space reads through `wish({ query: "#default" })`), name
   people, but each entry is a claim: any participant can add any profile, by
   joining the space ([shared-profile rosters](../shared-profile-rosters.md)). A
-  room in a space of its own is that root, and keeps them itself. Every root
-  offers them the same way, as a link to the roster it stores
-  (`participantsLink()`, in `patterns/system/social-space/participants.ts`),
-  so a reader reads what is stored without deriving the root.
+  room in a space of its own is that root, and keeps them itself. The Loom
+  root and such a room offer them the same way, as a link to the roster each
+  stores (`participantsLink()`, in
+  `patterns/system/social-space/participants.ts`), so a reader reads what is
+  stored without deriving the root.
 
 A **member set**, each principal the access list names with the participants
 whose profile is that principal's own (`profileOwnerOf()`), and with none for a

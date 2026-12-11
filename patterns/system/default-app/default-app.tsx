@@ -31,7 +31,6 @@ import {
 import { default as Note, type NotePiece } from "../notes/note.tsx";
 import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
-import { participantsLink } from "../social-space/participants.ts";
 
 import BacklinksIndex, {
   type MentionablePiece,
@@ -63,14 +62,11 @@ export interface PiecesListOutput {
 
   /**
    * Fabric profiles of the space's participants, each the live profile cell
-   * in its own space, in the order they were added; absent until someone
-   * joins. It is a link to the roster the space's root stores
-   * (`participantsLink()`), so a reader reads what is stored, whether or not
-   * any runtime has derived anything of the root since. Any participant may
-   * add any profile, so an entry is a claim: it does not say that the
-   * profile's principal holds access to the space.
+   * in its own space, in the order they were added. Any participant may add
+   * any profile, so an entry is a claim: it does not say that the profile's
+   * principal holds access to the space.
    */
-  participants?: ParticipantProfile[];
+  participants: ParticipantProfile[];
 
   /**
    * The members of the space (`memberSet()`): one for each principal its
@@ -442,7 +438,7 @@ export default pattern<PiecesListInput, PiecesListOutput>((_) => {
     // Exported handlers (bound to state cells for external callers)
     addPiece: addPiece({ pieceRegistry }),
     trackRecent: retiredAction({}),
-    participants: participantsLink(participants),
+    participants: roster,
     members: membersForUser,
     addParticipant: join,
     joinAsViewer: joinViewer,
