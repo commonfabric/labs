@@ -1170,7 +1170,8 @@ policy admit that label.
   that site, and comes with the result of the `browser_sessions` call that
   opens it, or in the first message where the scope's earlier jobs left one
   open, since a main agent that holds a released value opens no session. A
-  need to the task past the run's eighth comes to `none`. A payment card
+  need to the task past the run's eighth comes to `none`, and its receipt
+  records it as refused for the count. A payment card
   number in a string released to the task is replaced by words, and a value
   that otherwise holds one is not released. What a need says it is, the
   starter wrote, so the main agent is given it only where it could read a task

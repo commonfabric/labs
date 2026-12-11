@@ -338,10 +338,15 @@ describe("start-browsing", () => {
         needs.slice(0, MAX_TASK_RELEASES).map(({ what }) => what),
       );
       expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
-      expect(
-        receipts.filter((receipt) => receipt.type === "need")
-          .map((receipt) => receipt.outcome),
-      ).toEqual([...Array(MAX_TASK_RELEASES).fill("released"), "none"]);
+      const needReceipts = receipts.filter((receipt) =>
+        receipt.type === "need"
+      );
+      expect(needReceipts.map((receipt) => receipt.outcome)).toEqual([
+        ...Array(MAX_TASK_RELEASES).fill("released"),
+        "refused",
+      ]);
+      expect(needReceipts.at(-1)).toMatchObject({ reason: "count" });
+      expect(needReceipts.at(-1)).not.toHaveProperty("evidence");
     });
   });
 

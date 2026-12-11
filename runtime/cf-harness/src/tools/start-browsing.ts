@@ -402,8 +402,23 @@ export const startBrowsingTool: HarnessToolDefinition<
         const needBasis = basis === "uninfluenced" || assessor === undefined
           ? basis
           : needConsented(need, intentId, assessor);
-        // Every need to the task counts, whatever its outcome.
+        // Every need to the task counts, whatever its outcome, and one the run
+        // can no longer count is refused. The agent learns only that no value
+        // was released, and the receipt why.
         const counted = site === null ? sessions.claimTaskNeed() : undefined;
+        if (site === null && counted === undefined) {
+          await sessions.receipt({
+            type: "need",
+            at: new Date().toISOString(),
+            run: context.runId,
+            need,
+            outcome: "refused",
+            reason: "count",
+            label: { confidentiality: [...release.confidentiality] },
+          });
+          outcomes.push("none");
+          continue;
+        }
         const checked = validateNeedValue(schema, candidate);
         // Nothing released to the task holds a payment card number, and one
         // goes to a site only into a card-number field (CFC §13.13.19.15).
