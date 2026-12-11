@@ -378,15 +378,17 @@ fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
                             let barrier = barrier.clone();
                             scope.spawn(move || {
                                 barrier.wait();
-                                let (value, label) = storage[sample % 100];
-                                (value, label, memo[label])
+                                let (value, label) = probes::row(storage[sample % 100]);
+                                let allowed = probes::memo(memo[label]);
+                                ((value, label, allowed), probes::take_local())
                             })
                         })
                         .collect::<Vec<_>>()
                         .into_iter()
                         .map(|worker| {
-                            let (value, label, allowed) = probes::row(worker.join().unwrap());
-                            (value, label, probes::memo(allowed))
+                            let (result, counts) = worker.join().unwrap();
+                            probes::merge_local(counts);
+                            result
                         })
                         .collect::<Vec<_>>()
                 })

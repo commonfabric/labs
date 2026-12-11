@@ -16,6 +16,7 @@ SPEC.loader.exec_module(results)
 
 TARGETS = results.targets()
 REVISION = "a" * 40
+MAIN_REVISION = "b" * 40
 
 
 def observation(counts):
@@ -44,7 +45,7 @@ def fixture():
     for name, target in TARGETS.items():
         if target.absence_reason is None:
             controls[name] = observation(results.required_target_counts(target)) | {
-                "mainRevision": "b" * 40, "rawEvidence": "fixture", "dirty": False,
+                "mainRevision": MAIN_REVISION, "rawEvidence": "fixture", "dirty": False,
             }
     return floors, controls
 
@@ -95,7 +96,9 @@ class ResultsTest(unittest.TestCase):
             path.write_text(json.dumps([record | {"floor": key} for key, record in floors.items()]))
             with contextlib.redirect_stdout(io.StringIO()) as report:
                 with contextlib.redirect_stderr(io.StringIO()) as error:
-                    self.assertEqual(results.main(["--floor", str(path)]), 1)
+                    self.assertEqual(results.main([
+                        "--floor", str(path), "--expected-main-revision", MAIN_REVISION,
+                    ]), 1)
             self.assertEqual(report.getvalue(), "")
             self.assertIn("T-TGT-1: Missing floors: F15c", error.getvalue())
 
@@ -135,6 +138,68 @@ class ResultsTest(unittest.TestCase):
                 figure["counts"]["indexEntriesWritten"] = 1
                 report(floors, controls, {label: figure})
 
+    def test_durable_batch_requires_both_transactions_and_syncs(self):
+        label = (
+            "A burst of 100 concurrent events aimed at one pattern, until all are "
+            "durably settled, with no commit rolled back for a conflict"
+        )
+        floors, controls = fixture()
+        engine = observation(
+            results.CONTROL_COUNTS | results.DURABLE_COUNTS | {"transactions"}
+        )
+        for source, record in (("control", controls[label]), ("engine", engine)):
+            record["counts"].update(transactions=1, syncs=1)
+            for missing in ("transactions", "syncs"):
+                with self.subTest(source=source, missing=missing):
+                    del record["counts"][missing]
+                    with self.assertRaisesRegex(
+                        ValueError, f"{source}: missing counts {missing}",
+                    ):
+                        report(floors, controls, {label: engine})
+                    record["counts"][missing] = 1
+        report(floors, controls, {label: engine})
+
+    def test_publication_requires_controls_from_the_pinned_main_commit(self):
+        floors, controls = fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            floor_path = Path(directory) / "floors.json"
+            control_path = Path(directory) / "controls.json"
+            floor_path.write_text(json.dumps([
+                record | {"floor": key, "revision": REVISION, "dirty": False}
+                for key, record in floors.items()
+            ]))
+            args = ["--floor", str(floor_path), "--control", str(control_path)]
+            for pin, recorded, known_commit, expected in (
+                (None, MAIN_REVISION, True, "Publication requires --expected-main-revision"),
+                ("0" * 40, "0" * 40, False, "Publication requires --expected-main-revision"),
+                ("c" * 40, "c" * 40, False, "must name a local Git commit"),
+                (MAIN_REVISION, "0" * 40, True, "invalid measurement mainRevision"),
+                (MAIN_REVISION, "c" * 40, True, "differs from pinned main"),
+                (MAIN_REVISION, MAIN_REVISION, True, None),
+            ):
+                with self.subTest(pin=pin, recorded=recorded):
+                    control_path.write_text(json.dumps([
+                        record | {"target": key, "mainRevision": recorded}
+                        for key, record in controls.items()
+                    ]))
+                    pin_args = [] if pin is None else ["--expected-main-revision", pin]
+                    commit = subprocess.CompletedProcess(
+                        [], 0 if known_commit else 1, pin if known_commit else "",
+                    )
+                    with (
+                        patch.object(results.subprocess, "run", return_value=commit),
+                        patch.object(results.subprocess, "check_output",
+                                     side_effect=[REVISION, ""]),
+                        contextlib.redirect_stdout(io.StringIO()) as output,
+                        contextlib.redirect_stderr(io.StringIO()) as error,
+                    ):
+                        self.assertEqual(results.main(args + pin_args), bool(expected))
+                    if expected:
+                        self.assertIn(expected, error.getvalue())
+                        self.assertEqual(output.getvalue(), "")
+                    else:
+                        self.assertIn("Compiled row runtime results", output.getvalue())
+
     def test_publication_rejects_dirty_unstamped_and_stale_evidence(self):
         floors, controls = fixture()
         records = [
@@ -148,7 +213,9 @@ class ResultsTest(unittest.TestCase):
             control_path.write_text(json.dumps([
                 record | {"target": key} for key, record in controls.items()
             ]))
-            args = ["--floor", str(floor_path), "--control", str(control_path)]
+            args = ["--floor", str(floor_path), "--control", str(control_path),
+                    "--expected-main-revision", MAIN_REVISION]
+            commit = subprocess.CompletedProcess([], 0, MAIN_REVISION)
             for metadata, checkout_status, expected in (
                 ({"dirty": True}, "", "clean-tree evidence"),
                 ({"dirty": None}, "", "clean-tree evidence"),
@@ -160,11 +227,14 @@ class ResultsTest(unittest.TestCase):
                 with self.subTest(metadata=metadata, checkout_status=checkout_status):
                     records[0] = first | metadata
                     floor_path.write_text(json.dumps(records))
-                    with patch.object(results.subprocess, "check_output",
-                                      side_effect=[REVISION, checkout_status]):
-                        with contextlib.redirect_stdout(io.StringIO()) as output:
-                            with contextlib.redirect_stderr(io.StringIO()) as error:
-                                self.assertEqual(results.main(args), bool(expected))
+                    with (
+                        patch.object(results.subprocess, "run", return_value=commit),
+                        patch.object(results.subprocess, "check_output",
+                                     side_effect=[REVISION, checkout_status]),
+                        contextlib.redirect_stdout(io.StringIO()) as output,
+                        contextlib.redirect_stderr(io.StringIO()) as error,
+                    ):
+                        self.assertEqual(results.main(args), bool(expected))
                     if expected:
                         self.assertIn(expected, error.getvalue())
                         self.assertEqual(output.getvalue(), "")

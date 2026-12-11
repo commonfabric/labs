@@ -149,6 +149,8 @@ def required_target_counts(target):
     operations = {key.split("-")[0] for key, _ in target.floor}
     if operations & {"F6", "F7", "F8", "F21"}:
         counts |= DURABLE_COUNTS
+    if "F7" in operations:
+        counts.add("transactions")
     if operations & {"F12", "F18"}:
         counts.add("indexEntriesRead")
     if "F22" in operations:
@@ -425,14 +427,23 @@ def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targ
     return rows, misses
 
 
-def require_clean_evidence(records, *, revision=None, revision_field="revision"):
-    """Accept observations only when their recorded source was identified and clean."""
+def valid_revision(value):
+    """Recognize full, nonzero Git object IDs."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value) is not None
+        and bool(value.strip("0"))
+    )
+
+
+def require_clean_evidence(records, *, revision, revision_field="revision", source="checkout"):
+    """Require clean observations from the expected revision."""
     for key, record in records.items():
         recorded = record.get(revision_field)
-        if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded):
+        if not valid_revision(recorded):
             raise ValueError(f"{key}: missing or invalid measurement {revision_field}")
-        if revision is not None and recorded != revision:
-            raise ValueError(f"{key}: measurement revision {recorded} differs from checkout {revision}")
+        if recorded != revision:
+            raise ValueError(f"{key}: measurement revision {recorded} differs from {source} {revision}")
         if record.get("dirty") is not False:
             raise ValueError(f"{key}: measurement needs affirmative clean-tree evidence (dirty: false)")
 
@@ -451,6 +462,8 @@ def main(argv=None):
     parser.add_argument("--figures", action="append", type=Path, default=[])
     parser.add_argument("--run-floor", action="append", default=[])
     parser.add_argument("--run-control", action="append", default=[])
+    parser.add_argument("--expected-main-revision", metavar="SHA",
+                        help="Full Git commit hash of main pinned for the control measurements.")
     parser.add_argument("--sqlite-vectors", choices=["vec0", "ordinary"], default="vec0")
     parser.add_argument("--smoke", "--floors-only", dest="smoke", action="store_true",
                         help="Check local floors, including dirty or unstamped builds, outside publication.")
@@ -459,11 +472,20 @@ def main(argv=None):
     if args.smoke and (args.control or args.run_control or args.figures or args.check_targets):
         parser.error("--smoke accepts floor evidence only")
     try:
+        pinned_main = args.expected_main_revision
+        if not args.smoke and not valid_revision(pinned_main):
+            raise ValueError("Publication requires --expected-main-revision with a full commit hash")
         target_data = targets()
         floors = index(read_commands(args.floor, args.run_floor), "floor")
         validate_floors(floors, target_data, complete=not args.smoke)
         rows, misses = [], []
         if not args.smoke:
+            pinned_commit = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{pinned_main}^{{commit}}"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            if pinned_commit.returncode or pinned_commit.stdout.strip() != pinned_main:
+                raise ValueError(f"--expected-main-revision {pinned_main} must name a local Git commit")
             controls = index(read_commands(args.control, args.run_control), "target")
             figures = index(read_commands(args.figures, []), "target")
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -475,9 +497,10 @@ def main(argv=None):
             measured_controls = {
                 key: record for key, record in controls.items() if record.get("noCounterpart") is not True
             }
-            require_clean_evidence(measured_controls, revision_field="mainRevision")
-            if len({record["mainRevision"] for record in measured_controls.values()}) > 1:
-                raise ValueError("Control evidence spans multiple main revisions")
+            require_clean_evidence(
+                measured_controls, revision=pinned_main, revision_field="mainRevision",
+                source="pinned main",
+            )
             rows, misses = report(floors, controls, figures, target_data,
                                    sqlite_vectors=args.sqlite_vectors, check_targets=args.check_targets)
     except (OSError, OverflowError, ValueError, subprocess.CalledProcessError) as error:

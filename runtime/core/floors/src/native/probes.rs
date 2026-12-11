@@ -9,8 +9,10 @@ unsafe extern "C" {
     fn floor_take_vector_chunks() -> u64;
 }
 
+type LocalCounts = [u64; 9];
+
 thread_local! {
-    static COUNTS: Cell<[u64; 9]> = const { Cell::new([0; 9]) };
+    static COUNTS: Cell<LocalCounts> = const { Cell::new([0; 9]) };
 }
 
 pub(super) const NAMES: [&str; 12] = [
@@ -47,7 +49,7 @@ pub(super) fn take() -> [u64; 12] {
     let mut vfs = [0; 3];
     // The output array has the exact length and element type expected by C.
     unsafe { floor_take_probes(vfs.as_mut_ptr()) };
-    let mut values = COUNTS.take();
+    let mut values = take_local();
     // This accessor drains a C atomic and holds no SQLite pointers.
     values[3] += unsafe { floor_take_vector_chunks() };
     std::array::from_fn(|index| {
@@ -57,6 +59,20 @@ pub(super) fn take() -> [u64; 12] {
             vfs[index - values.len()]
         }
     })
+}
+
+/// Drain the current thread's counters so a worker can return them on join.
+pub(super) fn take_local() -> LocalCounts {
+    COUNTS.take()
+}
+
+/// Add a worker's counters to the current sample.
+pub(super) fn merge_local(worker_counts: LocalCounts) {
+    let mut counts = COUNTS.get();
+    for (count, observed) in counts.iter_mut().zip(worker_counts) {
+        *count += observed;
+    }
+    COUNTS.set(counts);
 }
 
 pub(super) fn observe<T>(column: usize, amount: usize, value: T) -> T {

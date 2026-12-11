@@ -83,6 +83,9 @@ strings and read their stdout as JSON. The default report requires all floor
 variants and a control decision for every target. `--floors-only` validates
 supplied floor observations for local smoke runs and is an alias for `--smoke`.
 Publication requires a clean checkout and clean, revision-stamped observations.
+Pass `--expected-main-revision SHA` with the full commit hash of `main` pinned
+for the control measurements. The commit must be available locally, and every
+measured control must record that hash as its `mainRevision`.
 `--sqlite-vectors ordinary` selects the M4.10 ordinary-table alternative. The
 search row shows both disk backends at 10 and 1,000 classes and marks any floor
 over the search budget. Use `--check-targets` on reference-qualified engine
@@ -108,6 +111,8 @@ entry after real controls are available.
   targets and TGT-16 for search and mixed-kind targets. An explicit waiver for
   one of those operations supplies
   `{target, noCounterpart: true, reason, source}`.
+- Targets using the F7 batch floor require `transactions` and `syncs` in both
+  control and engine evidence.
 - Engine figures use the same endpoint names as their controls and add the
   applicable operation counts. Durable events report `logRowsWritten`,
   `eventRowsWritten`, `indexEntriesWritten`, and `changeIndexEntriesWritten`.
