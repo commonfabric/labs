@@ -5770,17 +5770,6 @@ export class PieceController<T = unknown> {
         });
         const previousPattern = previous.pattern;
         const previousRef = previous.ref;
-        if (previous.pattern === undefined) {
-          if (!options?.dangerouslyAllowIncompatibleSchema) {
-            throw previous.failure;
-          }
-          pieceUpdateLogger.warn("set-pattern-current-unloadable", () => [
-            "the current pattern failed to load; replacing source from the",
-            `stored identity ref ${previousRef.identity}#${previousRef.symbol}`,
-            `under dangerouslyAllowIncompatibleSchema (${this.#cell.space})`,
-            previous.failure,
-          ]);
-        }
         const expected = getPieceSourceSnapshot(
           this.#cell,
           this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
@@ -5788,6 +5777,10 @@ export class PieceController<T = unknown> {
         if (expected === undefined) {
           throw new Error("piece missing source state");
         }
+        // The caller's precondition comes before what this runtime can do
+        // with the piece: a piece that moved off the pin onto a pattern that
+        // does not load here is refused as moved, which is what the caller
+        // acts on, not as a load failure.
         const pinned = options?.expectedPattern;
         if (
           pinned !== undefined &&
@@ -5799,6 +5792,17 @@ export class PieceController<T = unknown> {
               `${expected.pattern.symbol}, not the ${pinned.identity}#` +
               `${pinned.symbol} this write was proved against.`,
           );
+        }
+        if (previous.pattern === undefined) {
+          if (!options?.dangerouslyAllowIncompatibleSchema) {
+            throw previous.failure;
+          }
+          pieceUpdateLogger.warn("set-pattern-current-unloadable", () => [
+            "the current pattern failed to load; replacing source from the",
+            `stored identity ref ${previousRef.identity}#${previousRef.symbol}`,
+            `under dangerouslyAllowIncompatibleSchema (${this.#cell.space})`,
+            previous.failure,
+          ]);
         }
         const baseline = await preparePieceSourceTransitionBaseline(
           this.#pieces.runtime,
