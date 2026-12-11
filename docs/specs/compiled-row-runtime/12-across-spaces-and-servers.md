@@ -425,7 +425,11 @@ Label identifiers are local to a space
 ## Rulings needed
 
 Every row is also in
-[the table of module 08](08-labels-and-policy.md#rulings-needed).
+[the tables of module 08](08-labels-and-policy.md#rulings-needed). The owner
+has ruled on two: a cross-space subscription is checked as a flow to the
+source when it is made, and a statement whose existence is confidential is
+kept in its issuer's partition. The other four are parked until the
+milestone on two servers and the work on changes of access.
 
 | Item | Why it needs a ruling |
 | --- | --- |

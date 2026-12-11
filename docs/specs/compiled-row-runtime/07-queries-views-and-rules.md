@@ -53,6 +53,8 @@ labels, and an existence label.
 | Distinct | One row per distinct value |
 | Sort and window | The input in a stated order, restricted to a window |
 | Union | The rows of both inputs |
+| Per row, by reference | For each input row, the columns of the plan the row's pattern reference names, joined to the row, with the rows grouped by plan (DATA-77) |
+| Members | For each instance a collection of instances refers to, the fields of the reader's interface from the member's own plan, with each distinct plan evaluated once over its members (DATA-44) |
 | Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
 | Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |
 | Nearest | The input rows that have a vector, each with its distance from a target, in order of distance ([Search](15-search.md)) |
@@ -288,6 +290,54 @@ declares one only where the author asks.
 - **VIEW-32.** The plan verifier checks that the declared set covers every
   read in the view's operators and functions, and every other row of the
   table that applies to the view, and rejects a plan whose set omits one.
+- **VIEW-76.** A view that reads a collection of instances declares the
+  collection and the interface in its input set. What each member plan's
+  exported view reads is added to that set when the plan joins the
+  collection (DATA-69), from the member plan's own verified declaration,
+  so a write to a member's relation reaches the view as VIEW-35 says. The
+  verifier checks the reader's part when the reader's plan is installed
+  and a member's part when the member's plan is.
+- **VIEW-77.** A collection of instances has an _interface relation_: a
+  derived relation (VIEW-19) with one row per member, which holds the
+  fields of the reader's minimum (DATA-45) and every other interface field
+  that a view of the reader selects, orders, filters, or searches on. The
+  compiler declares it without being asked, because it has one row per
+  member and so cannot be larger than the collection. A commit that changes
+  what a member supplies for one of these fields writes the member's row
+  in the same transaction, by running that member's plan for that member
+  alone (VIEW-20). Indexes, text indexes, and vector indexes are declared
+  over it as over a stored collection (STORE-6, SEARCH-14). Each row
+  carries its member's labels and the `skip` permission its member's plan
+  declares (DATA-69), so a read of the relation is strict or `skip` row by
+  row as a read of that member's own relation would be (LABEL-40).
+- **VIEW-85.** A member has its row in the interface relation for as long
+  as it is in the collection, whatever its fields hold. Each field of the
+  row holds a value or a mark that it has none. VIEW-84's rule that a
+  derived relation stores no row for an unavailable result is for a
+  relation whose rows are results, and here a row is a member. A field
+  with the mark reads as unavailable, with the reason the member gives
+  when asked (VIEW-79): a terminal reason is stored beside the mark, and a
+  transient one is not stored, so after a wake the field reads as syncing
+  until the member answers. An index over the field holds the marked rows
+  in one place, after every value.
+- **VIEW-86.** The interface relation holds only fields that are the same
+  for every viewer. A field that a member computes from the viewer, or
+  holds in user scope or session scope, is not in it. A view that selects
+  such a field reads it by the grouped read of DATA-44 for the rows of its
+  window. A view that orders, filters, or searches on one reads every
+  member for each viewer, and the compiler reports that cost at the site
+  (VIEW-11). A field that a member binds from another space is in the
+  relation, and its row is written when the change arrives from that
+  space, in the transaction that applies the arrival
+  ([Across spaces and servers](12-across-spaces-and-servers.md)), and not
+  in the transaction of the source's commit. Until the first arrival the
+  field has the mark and reads as syncing.
+- **VIEW-78.** A window, a filter, an order, a search, or an aggregate over
+  fields the interface relation holds reads that relation and nothing of
+  any member. It loads and evaluates no member plan, and its work is that
+  of the same view over a collection with one plan, whatever the number of
+  distinct plans. A field the relation does not hold is read by the
+  grouped read of DATA-44 for the rows in the window.
 - **VIEW-33.** A viewer's time zone and locale are parameters of a query
   and not ambient state. Two viewers in different time zones read two
   parameter bindings of one view.
@@ -450,6 +500,51 @@ A _space parked on disk_ holds no view at all.
   first read after a wake is a seek in a stored index or a derived
   relation, and it reads pages in proportion to the rows returned.
 
+### Values that are not available
+
+A derived value is a value, or it is _unavailable_ with a reason. A
+computation never receives an unavailable value as if it were data.
+
+| Reason | Meaning | Ends |
+| --- | --- | --- |
+| Pending | A request it depends on is waiting for its response (EFFECT-8) | When the response settles |
+| Syncing | A source it reads is not loaded or cannot be reached (XSPACE-1) | When the source answers |
+| Refused | The kernel refused a read it depends on: for confidentiality, or because a value does not carry an integrity the reader requires (LABEL-92) | When the state it was decided on changes |
+| Error | A computation it depends on failed. It carries a kind, such as a type that did not match, a failed assertion, or a failed effect, and a message that holds no value, schema, or stack | When its inputs change |
+| Obsolete | Its source was retired. It may carry guidance on what replaces it | Never, for that source |
+
+- **VIEW-79.** Each expression of a view and each input of a computation
+  holds a value or one of these reasons. A reason is not a value of the
+  expression's type: it is not stored in a field, compared, or passed to a
+  function. A source's refusal and its being unavailable stay distinct
+  from zero rows through every operator (LABEL-43, XSPACE-1).
+- **VIEW-80.** A computation one of whose inputs is unavailable does not
+  run, and its result is unavailable. With several such inputs the result
+  takes the reason that ranks first: error, obsolete, and refused before
+  pending, and pending before syncing, and among equals the first in the
+  order the inputs are written. A message and a kind travel with the
+  reason.
+- **VIEW-81.** A _guard_ is the one way an expression reads a reason
+  (LANG-92). A guarded computation runs with the input unavailable and
+  sees which reason it has. The compiler records, per input path, which
+  computations guard it, and all others propagate.
+- **VIEW-82.** In a row-set read, a row one of whose required fields is
+  refused is a withheld row, and the read's row mode decides: strict
+  refuses the read, and `skip` drops the row where the owning schema
+  permits (LABEL-40). A row whose required field is pending or syncing
+  makes the read pending or syncing, since a row that may yet appear is
+  not dropped.
+- **VIEW-83.** A reason carries the label of what decided it: the label of
+  the request for pending, of the source for syncing, and of the refused
+  value for refused. A reason a viewer may not learn is delivered to that
+  viewer as refused, with no kind and no message.
+- **VIEW-84.** A handler whose event or state input is unavailable is not
+  run. Its event is refused, with the reason and the input named as
+  LABEL-50 allows. A derived relation stores no row for an unavailable
+  result, except as VIEW-85 says for an interface relation, and keeps the
+  reason beside the view, so a transient reason
+  writes nothing durable.
+
 ### Queries that take parameters
 
 - **VIEW-61.** A query that takes parameters is evaluated where its rows
@@ -511,8 +606,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   event from a person passes.
 - **VIEW-68.** A firing carries the label of everything that triggered it,
   including a trigger that a later change in the same coalescing window
-  canceled. This is a ruling [Labels and policy](08-labels-and-policy.md)
-  needs.
+  canceled. The owner has ruled this
+  ([Rulings needed](08-labels-and-policy.md#rulings-needed)).
 - **VIEW-69.** A budget is fuel and effect requests per interval, kept per
   rule and per label class of the trigger, so firings on confidential rows
   cannot use up the budget of public ones. The budget is checked before the
@@ -695,6 +790,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 - **T-VIEW-22. Audit of a one-shot skip.** A one-shot `skip` read that drops
   a contributor is followed at once by a kill and a restart. Its audit
   record is present. A one-shot read that drops nothing wrote nothing.
+- **T-VIEW-24. Unavailable values.** For each of the five reasons, a
+  computation that reads the value does not run and its consumers three
+  levels down are unavailable with the same reason, in the engine and in
+  plain evaluation. A guard on the first level runs and sees the reason.
+  With two unavailable inputs the result has the reason VIEW-80 ranks
+  first. A handler with an unavailable input is not run and writes
+  nothing. A row-set read over a refused field is refused when strict and
+  drops the row under `skip`, and over a pending field is pending. A
+  pending result writes nothing to the store. A reason whose label the
+  viewer may not read arrives as refused with no message.
 - **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000
   groups whose contributors are of two classes reads a number of derived
   rows proportional to 50 for a count, on a first read and for a new viewer

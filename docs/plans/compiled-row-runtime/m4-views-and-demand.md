@@ -42,6 +42,7 @@ answers differently.
 5. M4.9 and M4.10 start when M4.2 to M4.5 are merged, run at the same
    time, and report the search targets with M4.8's figures.
 6. M4.11 starts when M4.9 and M4.10 are merged.
+7. M4.12 starts when M4.1 is merged and runs beside the others.
 
 ## Work packages
 
@@ -213,7 +214,8 @@ answers differently.
   builds every match expression from tokens and never from a person's
   text. FTS5 and sqlite-vec are compiled into the binary, and loading an
   extension from a file is compiled out. Every text index has
-  `secure-delete` set.
+  `secure-delete` set and does not use `contentless_delete`, and a row's
+  entries are removed with the text as it was (SEARCH-16, SEARCH-18).
 - **Tests.** T-SEARCH-1 for text, T-SEARCH-2 for the tokenizer in both
   builds, T-SEARCH-3, T-SEARCH-4, T-SEARCH-5 and T-SEARCH-6 for text
   indexes, T-SEARCH-10, T-SEARCH-12, T-SEARCH-13, and T-SEARCH-15 for
@@ -224,10 +226,10 @@ answers differently.
 
 - [ ] **Goal.** `Nearest` over a vector index: the distance arithmetic of
       SEARCH-23 in the operation library, a scan of the memory image for a
-      loaded relation, a `vec0` table per call site with the part as its
-      partition key for one that is not loaded, each
-      candidate's distance computed again within the stated bound, and a
-      maintained window.
+      loaded relation, a `vec0` table per call site and origin of its
+      keys, with the part as its partition key, for one that is not
+      loaded, each candidate's distance computed again within the stated
+      bound, and a maintained window.
 - **Needs.** M4.2 to M4.5, and M0's search floors at many classes.
 - **Read first.** Search: "Vectors", "Computed collections", "The
   build".
@@ -235,7 +237,10 @@ answers differently.
   `runtime/core/store/src/vectors/`, and the nearest operator in
   `runtime/core/exec/`.
 - **Rules.** There is no approximate index. A vector is overwritten with
-  zeros before its row is removed from the index. If M0's floors showed
+  zeros before its row is removed from the index. A search reads only the
+  table of its target's origin (SEARCH-6, SEARCH-24). A part that needs
+  more candidates than one sqlite-vec query returns is read from the table
+  and scanned by the core (SEARCH-25). If M0's floors showed
   that sqlite-vec misses the targets at many classes, and the owner chose
   an ordinary table scanned by the core, this package builds that instead,
   and its figures are printed beside F23 and not F20.
@@ -243,6 +248,20 @@ answers differently.
   indexes, T-SEARCH-7, T-SEARCH-10 for vectors, and T-SEARCH-15 for
   nearest. M4.1's harness runs for every nearest view of the search plan,
   with its parks and wakes (T-VIEW-1).
+
+### M4.12 Values that are not available
+
+- [ ] **Goal.** Every expression and input holds a value or a reason:
+      pending, syncing, refused, error, or obsolete. A computation with an
+      unavailable input does not run, a guard is the one way to read a
+      reason, and a handler with an unavailable input is not run.
+- **Read first.** Queries, views, and rules: "Values that are not
+  available".
+- **Files owned.** `runtime/core/exec/src/availability/`.
+- **Rules.** A reason is never stored in a field, and a transient reason
+  writes nothing durable. The recomputing evaluator carries reasons too,
+  so M4.1's harness compares them.
+- **Tests.** T-VIEW-24.
 
 ### M4.11 Kept collections
 

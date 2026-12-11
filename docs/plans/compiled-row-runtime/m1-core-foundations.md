@@ -147,9 +147,9 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   function.
 - **Files owned.** `runtime/core/kernel/`.
 - **Rules.** A function takes no input the pseudocode lacks. A pair with no
-  entry is derived or is a fault. Nothing that
+  entry is derived or is a fault. What a row of
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
-  lists is built.
+  with no ruling proposes is built as proposed and marked with the row.
 - **Tests.** T-LABEL-2: the shared vectors pass here and in today's
   implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8. `check_flows` (CORE-99)
   answers the pairs of T-PLAN-19's three cases as the vectors say, with no

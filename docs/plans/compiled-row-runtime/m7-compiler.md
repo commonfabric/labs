@@ -99,7 +99,14 @@ counts a compiled plan has to match.
   derived relation, or fails with the reason (LANG-83). A `flatMap` whose
   function reads only its row lowers to a `Map` that gives a row per
   element.
-- **Tests.** T-SEARCH-17 and T-LANG-18.
+  A pattern's name used as a value lowers to `pattern.ref`, `bind` to
+  `pattern.bind`, a call of a pattern reference in a handler to
+  `instance.create_ref`, and one applied as an element to `PerRowRef`
+  (LANG-86 to LANG-89). The guards of LANG-92 lower to guarded inputs
+  (VIEW-81). A read that requires integrity, and `hasIntegrity`,
+  lower to `label.meets` (LANG-91), built as proposed and marked as
+  [M5.12](m5-rows-and-composition.md) is.
+- **Tests.** T-SEARCH-17, T-LANG-18, and T-LANG-19.
 
 ### M7.4 Handlers
 
@@ -128,9 +135,8 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** The plan verifier checks label derivations against the
       conservative join, so that static derivations are admitted.
-- **Needs.** The ruling that makes the verifier the trusted component for
-  flow precision. Without it, labels stay dynamic, and this package stays
-  open.
+- **Needs.** Nothing more. The owner has ruled that the verifier is the
+  trusted component for flow precision.
 - **Files owned.** `runtime/core/verify/` additions.
 - **Tests.** The paired-worlds test with static derivations on. A plan with
   a derivation narrower than its function's reads is rejected.

@@ -157,6 +157,13 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
+- **STORE-78.** A row is not limited to scalar fields. A nested record
+  that is one field (DATA-68) is stored as one value in the packed column,
+  and so is a tagged union and an array of values. A nested field with an
+  identifier of its own is a field of the layout like any other: in a
+  column of its own where a view selects or orders on it, and otherwise in
+  the packed column (STORE-7). A nested field with a label of its own has
+  its label beside it as any field's is (LABEL-3, LABEL-90).
 - **STORE-76.** A variable-width value longer than a stated threshold,
   proposed at 512 bytes, is stored once in `blobs` under the hash of its
   bytes, with a count of the rows that hold it, and the row holds the
@@ -210,6 +217,7 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
+| `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
 | `derived_<view>` | Rows of a derived relation | [07](07-queries-views-and-rules.md#derived-relations) |

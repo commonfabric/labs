@@ -11,8 +11,9 @@ specification in `commonfabric/specs`.
 The CFC specification decides what is allowed. This module decides where the
 engine does that work and how much of it there is. It states no rule about
 what CFC decides on its own authority: such a rule is cited from the
-specification, or it is a row in [Rulings needed](#rulings-needed), and code
-that depends on a ruling waits for it.
+specification, or it is a row in [Rulings needed](#rulings-needed). Code
+that depends on a row with no ruling is built as this module proposes, and
+the row is decided after the build.
 
 How labels are stored in a row is in
 [Store and commit](06-store-and-commit.md). How an author declares policy is
@@ -37,6 +38,47 @@ across viewers is in
   have separate places in the row header: declared, derived, link-carried,
   and existence. A field whose declared label differs from its row's has its
   own label column.
+- **LABEL-90.** A nested record none of whose fields declares a policy has
+  one label: the one its field declares, or its row's. A nested field that
+  declares a policy, such as a street inside an address, has a label of its
+  own (DATA-68), and a read that returns the enclosing record carries the
+  join of the labels of the fields it returns. An array of values has one
+  label, the join of its elements'. Elements that need separate labels are
+  rows of a collection (LANG-11).
+- **LABEL-92.** A reader can require integrity of what it reads, with
+  `RequiresIntegrity` on an input, on a field of a query's row type, or on
+  an event's argument. The kernel decides whether a value meets the
+  requirement with the comparison that decides a write (LABEL-47), over
+  the label the value has at the read. A value that does not meet it is
+  withheld from that reader, as a value above the reader's clearance is.
+  Everything that holds for a withheld value holds here: a single value is
+  unavailable and refused (VIEW-79), a row in a row-set read falls under
+  the read's row mode (LABEL-40, VIEW-82), and an aggregate over the rows
+  is typed as LABEL-91 says. The outcome carries the confidentiality of
+  the value tested, and where it decides which rows appear it goes to
+  their existence (LABEL-36). Nothing gains integrity by being read. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
+- **LABEL-93.** A handler that requires integrity of an input is not run
+  when the input does not carry it, and its event is refused as an event
+  of the wrong type is (VIEW-84). A derived computation that requires it
+  is not run either, and its result is unavailable and refused, which its
+  consumers propagate (VIEW-80). Where declared labels already show that
+  the requirement holds, the static check accepts the site and nothing is
+  tested at run time (LABEL-89).
+- **LABEL-94.** A person's gesture on a reviewed surface that names a
+  pattern reference and the place to install it, such as adding a kind of
+  reaction to a chat, is evidence (LABEL-25) that the person intends that
+  place to hold the reference. Given that evidence, the write of the
+  reference there is checked without the confidentiality the reference
+  carries from where it was found, so the stored reference and the
+  instances made from it carry the destination's label and not the label
+  of the conversation the kind was suggested in. The release covers that
+  reference and that destination only (LABEL-76), changes no stored label
+  at the source, and does not cover the labels of values bound into the
+  reference. Without the evidence, DATA-76 applies in full. This
+  requirement is proposed, and is a row of
+  [Rulings needed](#rulings-needed).
 - **LABEL-4.** An expiry time is kept beside the label and not inside it, so
   a sliding expiry creates no new identifier.
 - **LABEL-5.** Joins and checks are memoized by identifier. A memo entry is
@@ -58,7 +100,19 @@ across viewers is in
   caller obtains a view of an entry that it can change.
 - **LABEL-62.** The dictionary stores a label in the canonical form the
   specification gives for it, so two computations that produce the same
-  class produce the same identifier within a space.
+  class produce the same identifier within a space. Some kinds of atom are
+  the exception: they are kept as they are and are not normalized into the
+  clauses around them. An exchange unit,
+  `default_ceiling ⊓ (lower_ceiling ⊔ release_condition)`, is the first
+  such kind. It is interned as one atom, and a join with it is not
+  distributed through its meet, because distributing multiplies the
+  clauses with every exchange rule combined. Normalizing such an atom
+  fully would rarely give a more compact label, since these atoms rarely
+  repeat or absorb one another. The kernel's table lists the kinds kept as
+  they are. Two labels that mean the same class and differ only inside
+  such atoms may get two identifiers, so whether two labels are equal is
+  computed by the kernel and memoized (LABEL-5, LABEL-6), and is never
+  read from whether their identifiers are equal.
 - **LABEL-63.** The key of a memo entry holds every input of the decision
   it records: both identifiers, the sink, the viewer's principal where the
   decision is relative to a viewer, and the policy and grant positions. A
@@ -250,8 +304,8 @@ the meaning. In summary:
   place without an assignment, and two arms that cost different fuel
   differ in whether a later step runs. The depth of a control stack is not
   evidence either: two paths that reach a branch at the same depth can
-  carry different labels. A narrowing rule is a row of
-  [Rulings needed](#rulings-needed).
+  carry different labels. The owner has ruled that there is no narrowing
+  for now ([Rulings needed](#rulings-needed)).
 - **LABEL-80.** A test for whether a row is present carries the same label
   whether it finds the row or not: the label of the key, joined with the
   existence label the relation declares for rows the test could match.
@@ -311,9 +365,21 @@ timing the engine reports, and an audit record.
 
 - **LABEL-39.** A row-set read fails by default when a contributor is
   withheld, as §8.17 requires.
-- **LABEL-40.** Dropping withheld rows is a declared, policy-permitted,
-  audited `skip`. The permission is declared on the relation's schema. A
-  request cannot loosen a mode the schema declares.
+- **LABEL-40.** Dropping withheld rows is `skip`: declared, permitted by
+  policy, and audited. Strict is the mode of every read that says nothing.
+  `skip` is never a reader's choice. Only the schema of the relation that
+  owns the rows can permit it. A pattern, a query, a binding, an input, a
+  request, and a plan can each ask for strict where the schema permits
+  `skip`, and none can ask for `skip` where it does not.
+- **LABEL-91.** A schema permits `skip` for listings, for aggregates, or
+  for both, and names the two apart. In a listing (a filter, a projection,
+  a window, a join, a distinct, or a search) each returned row stands for
+  itself, and a reader who gets fewer rows is not told anything false. In
+  an aggregate (a count, a sum, a minimum, a maximum, or a group) one
+  value stands for every row, and a value computed without the withheld
+  rows reads as a total it is not. Permission for listings is therefore
+  not permission for aggregates, and the type of a `skip` aggregate says
+  that it may be partial, so code that needs a total does not accept it.
 - **LABEL-41.** The result of a `skip` carries the join of the rows that did
   contribute. The audit record of a `skip`, and any count of withheld rows,
   go to the audit log and are not returned to the viewer.
@@ -342,11 +408,12 @@ timing the engine reports, and an audit record.
 Holding a reference gives no permission to write, and passing one passes
 none (D6).
 
-- **LABEL-45.** A plan declares, for each reference it takes as input, the
-  fields it writes. The plan verifier checks that the declaration covers
-  every write in the plan's functions. A pattern may pass another a
-  reference that it only reads itself, and the recipient may declare that it
-  writes through it.
+- **LABEL-45.** A plan declares, for each reference it takes as input, and
+  for each writable field of an interface it reads members through
+  (LANG-85), the fields it writes. The plan verifier checks that the
+  declaration covers every write in the plan's functions. A pattern may
+  pass another a reference that it only reads itself, and the recipient
+  may declare that it writes through it.
 - **LABEL-46.** Each write is decided at commit by integrity. The write's
   integrity is that of the acting principal, the handler's plan, the values
   that flowed into what is written, and the supplier of the reference it is
@@ -455,7 +522,7 @@ requirements are changed to say so when this engine implements D13.
 | The acting principal, its clearance, and its integrity are parameters of the request | LABEL-24, LABEL-75 | T-LABEL-10, T-LABEL-27 | C-079, C-167, B-093 |
 | The server builds the gesture evidence that it then verifies, with defaults that pass | LABEL-25 | T-LABEL-27 | B-110, C-164, C-165 |
 | Code that decides flows sits outside the governed set of the correspondence gate, cites a section that does not exist, and is described as conforming to kernel functions that do not exist | LABEL-16, LABEL-17, LABEL-67, LABEL-68 | T-LABEL-26 | C-080, C-081, C-082, B-150 |
-| A join of labels has no canonical form, so equal classes get different identifiers | LABEL-62 | T-LABEL-8 | C-083 |
+| A join of labels has no canonical form, so equal classes get different identifiers, or a form that distributes every exchange rule grows with each rule combined | LABEL-62 | T-LABEL-8 | C-083 |
 | A memo of a boundary decision omits the viewer, the trust configuration, or a position that advances on revocation, so a revoked grant stays admitted | LABEL-5, LABEL-63 | T-LABEL-9 | C-084, B-073, B-065, A-007 |
 | Label identifiers in stored rows are indexes of one process's table. After a reopen their meaning is a placeholder, and an authorized reader is refused. | LABEL-2, LABEL-3 | T-LABEL-3 | C-085, B-071 |
 | A row's label is the join of all its fields' labels, so a public field of a mixed row is refused | LABEL-3, LABEL-36, LABEL-37 | T-LABEL-12 | B-052 |
@@ -495,7 +562,7 @@ requirements are changed to say so when this engine implements D13.
 | Nothing shapes or batches delivery, handlers read a millisecond clock, and a document claims timing bounds that no code implements | LABEL-54 to LABEL-60, LABEL-68, LABEL-87 | T-LABEL-16 | C-105, A-427 to A-430 |
 | A refusal says only that a write was refused, so its author cannot find the read that caused it, or it names the cause to a caller who may not read it | LABEL-88, LABEL-33 | T-LABEL-28 | B-172 |
 | An integrity floor is checked once for a write site, and a row whose values came from an unverified source passes with the rest | LABEL-22 | T-LABEL-9 | D-019 |
-| A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | The ruling on writes into a user-scope field | T-LABEL-28 | D-018 |
+| A bookmark, a draft, or a per-row flag on a confidential row is refused, or is kept readable after its owner loses access to the row | DATA-67 | T-DATA-21 | D-018 |
 
 ## Tests
 
@@ -547,7 +614,10 @@ requirements are changed to say so when this engine implements D13.
   is refused. A `skip` read where the schema permits it returns the
   contributors and writes an audit record the viewer cannot read. A request
   that asks for `skip` where the schema forbids it is refused, and the
-  refusal reaches a consumer in another space as a refusal.
+  refusal reaches a consumer in another space as a refusal. A plan whose
+  call site, input, or binding asks for `skip` over such a relation is
+  rejected by the verifier. Over a relation that permits `skip` for
+  listings only, a `skip` count is refused and a strict count is not.
 - **T-LABEL-14. Writes.** A reference passed for reading, written by a
   recipient that declares the write: admitted when the write's integrity
   meets the field's requirement; refused when the supplier is untrusted;
@@ -607,6 +677,23 @@ requirements are changed to say so when this engine implements D13.
   gesture evidence built by the client is refused, or the field is ignored
   and the decision is the session's. Evidence under a keyed hash that the
   verifier itself could have produced is not accepted as a signature.
+- **T-LABEL-29. An integrity a reader requires.** Over rows whose field
+  carries the integrity a reader requires and rows whose field does not, a
+  strict read is refused and a `skip` read returns the first set where the
+  schema permits `skip`, in the engine and in plain evaluation. A handler
+  that requires the integrity runs for an input that carries it and is not
+  run for one that does not, with the event refused and nothing written. A
+  derived value over an input that lacks it is unavailable and refused,
+  and so are its consumers. The outcome carries the tested field's
+  confidentiality in each row's existence, and the paired-worlds test
+  holds over it.
+- **T-LABEL-30. Release by a gesture.** A pattern reference found in a
+  confidential conversation is installed in a chat by a person's gesture:
+  the stored reference and an instance made from it carry the chat's
+  label. The same write with no gesture evidence, with evidence that names
+  another reference, and with evidence that names another chat each leave
+  the conversation's label on the reference. A value bound into the
+  reference keeps its label in every case.
 - **T-LABEL-28. The site of a refusal.** In two states that differ only in
   a confidential row, a handler's write is refused in one and not reached
   in the other. A viewer who may not read the row receives the same uniform
@@ -631,50 +718,90 @@ requirements are changed to say so when this engine implements D13.
 - [Effects and agents](10-effects-and-agents.md) checks sink ceilings.
 
 ## Rulings needed
-
 Under
 [the correspondence procedure](../../development/cfc-spec-correspondence.md)
-most of this design is host arrangement or conforming implementation. These
-items are, or may be, semantic gaps. None is assumed by any milestone before
-its ruling.
+most of this design is host arrangement or conforming implementation. The
+items below are, or may be, semantic gaps. Each is in one of three states.
+
+No row holds up the build. This runtime is written new, and some of these
+can only be decided well once it runs and there are measurements and
+patterns written against it. A row with no ruling is built as the
+requirement it names proposes. Each site built on such a row carries a
+marker that names the row, so the sites can be listed. After the build the
+owner goes through every parked and open row with what was learned, rules
+on it, and the ruling is filed with the CFC specification. A ruling that
+differs from what was built changes the code at the marked sites.
+
+### Ruled by the owner
+
+The owner has ruled on these, and a milestone may build on each as it is
+stated here. Each is still filed with the CFC specification under the
+correspondence procedure, which is where its text and its proof belong.
+
+| Item | Ruling |
+| --- | --- |
+| The plan verifier as the trusted component for flow precision | The verifier in the core is the trusted component of §8.9.1 where a label narrower than the conservative join is derived from labels the plan fixes (LABEL-19, LABEL-20). The compiler is not trusted (D16). |
+| A write into a user-scope or session-scope field of a value read from a confidential space-scope row | A scope is storage and addressing and adds no label. The value keeps its own label in any scope (DATA-67). |
+| A requirement stated on a reference, and the supplier's integrity counted in a write through it | A reference designates and carries no rights. A write through one is decided at commit by integrity against the requirements of the field, the reference, and the recipient's input, and the integrity of whoever supplied the reference always counts (D6, LABEL-45 to LABEL-50). |
+| A rule's event carrying its trigger's label | It carries the label of the change that triggered it, across spaces too (LABEL-82). |
+| A cross-space subscription as a flow to the source | It is checked as a flow to the source when the binding or the subscription is made. |
+| Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
+| Release on a frame tick to cleared viewers | Deltas to cleared viewers are released on a frame tick (LABEL-54). |
+| A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
+| Verifying a trusted action by recomputing its disclosure set | The disclosure set is recomputed. |
+| Gesture evidence signed by the session principal's key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
+| A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
+| Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
+| Ending a branch's contribution to the branch label | There is no narrowing for now: the branch label only grows (D12, LABEL-31). |
+| Membership and order labels kept apart from value labels in a projection | Kept apart. What decided membership, joins, and order goes to the existence component (LABEL-36 to LABEL-38). |
+| Fields of a joined annotation keeping separate labels | They keep separate labels. |
+| Statements, acceptance rules, and private statements kept in the issuer's partition | A statement whose existence is confidential is stored in its issuer's partition (LABEL-44). |
+| A write that accompanies the creation of a row whose existence is confidential | Every write of the event that creates such a row carries the row's existence label. |
+| The canonical form of a joined label | The specification's canonical form, with the kinds of atom the kernel's table lists, exchange units first, kept as they are and not distributed (LABEL-62). |
+| `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
+| A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
+| Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
+
+### Parked
+
+These are not ruled. Each is first needed by the milestone named, which
+builds it as proposed.
+
+| Item | Why it needs a ruling | First needed by |
+| --- | --- | --- |
+| A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. | M10 |
+| A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. | M10 |
+| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for a source on another server to evaluate a read as that viewer | M10 |
+| Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from the store monotonicity rules of §8.12 | M11 |
+| Declared-policy changes that are local to a branch | A rehearsal needs to test a tightened policy without changing the main line, while revocations and consumed claims stay global | M11 |
+| Rows already derived from a source that is later revoked | The engine relies on the stored label and retracts nothing. Whether that is sufficient has to be stated. | The work on changes of access |
+| Consumed claims kept per confidentiality class | LABEL-78 changes what a consume at one class can observe of another | The work on changes of access |
+| Which exchange rules run when a boundary check is given evidence bound to a value | A discharge bound to a value (LABEL-27, LABEL-76) adds a fact about that value at the commit check. The rules that the evaluation of a read applies to a value would have to run there too, or the discharge matches nothing. Which rules run at which stage is the specification's to say. | The work on changes of access |
+
+### Open
+
+These are not ruled. The work packages that need them build them as
+proposed.
 
 | Item | Why it needs a ruling |
 | --- | --- |
-| The plan verifier as the trusted component for flow precision | §8.9.1 requires the component asserting a label narrower than the conservative join to be trusted |
-| A write into a user-scope or session-scope field of a value read from a confidential space-scope row | The value's label and the partition's label are not comparable. Refusing the write refuses every bookmark, draft, and per-row flag on a confidential row. Storing the value under the partition's label alone leaves it readable after its owner loses access to the shared row. Storing it under the join of both, when the acting principal is cleared for the value, is proposed and is not in the specification. |
-| Which exchange rules run when a boundary check is given evidence bound to a value | A discharge bound to a value (LABEL-27, LABEL-76) adds a fact about that value at the commit check. The rules that the evaluation of a read applies to a value would have to run there too, or the discharge matches nothing. Which rules run at which stage is the specification's to say. |
-| Ending a branch's contribution to the branch label | Not part of this design (LABEL-31). A rule would have to be given for the reference interpreter and would have to cover early exits, faults, fuel, and local values changed in place. |
 | Labels on rows and columns in place of paths in a document | The envelope of §4.6.4 is defined over paths |
-| Statements, acceptance rules, and private statements kept in the issuer's partition | §8.5 and §8.17 cover collections and row-set reads, not a set formed across issuers and partitions. A reader's permission is not inferred from where a row is stored. |
-| Fields of a joined annotation keeping separate labels | The claim that a subject's integrity is unaffected needs to follow from §8.6 |
-| Membership and order labels kept apart from value labels in a projection | A list of public fields, taken from rows that also hold confidential fields, is released only if the existence component carries everything that decided membership and order |
-| A requirement stated on a reference, and the supplier's integrity counted in a write through it | Both change which writes are admitted. Whether the link-carried component of §8.12.8 already covers them has to be checked. |
-| A rule's event carrying its trigger's label | Flow-path confidentiality applied to a state-triggered event |
-| Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from the store monotonicity rules of §8.12 |
-| Declared-policy changes that are local to a branch | A rehearsal needs to test a tightened policy without changing the main line, while revocations and consumed claims stay global |
-| Verifying a trusted action by recomputing its disclosure set | §6 and §18.4 specify retrieving a render snapshot |
-| Release on a frame tick to cleared viewers | The specification puts timing outside the label model, and the timing requirements describe shaping per event |
-| Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | The timing requirements cap a pattern's sustained input deliveries. D13 replaces that cap, for gestures, with a bound per principal. |
-| A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. |
-| A cross-space subscription as a flow to the source | The source learns that the reader is interested, and when |
-| A request issued by a derived value | The sink learns that a viewer looked, and when, and a read causes a durable write |
-| Guest frames as opaque functions | An output label equal to the join of everything delivered so far |
 | The label of a test for a row's presence | LABEL-80 gives an absent result the existence label the relation declares. The specification's rule on existence labels has to confirm that this is the label, and say what a relation declares. |
 | A strict read and a withheld row outside its window | Whether a strict read is refused for a withheld row that no window of the result would show is not stated, and the answer decides what a refusal reveals |
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
-| The canonical form of a joined label | LABEL-62 needs the specification to give one, including whether a clause that another clause implies is absorbed |
-| A write that accompanies the creation of a row whose existence is confidential | An authored counter that such an event advances reveals the creation. Whether the event's writes all carry the created row's existence label has to be ruled. |
-| Consumed claims kept per confidentiality class | LABEL-78 changes what a consume at one class can observe of another |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
-| A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. |
-| Rows already derived from a source that is later revoked | The engine relies on the stored label and retracts nothing. Whether that is sufficient has to be stated. |
-| A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for a source on another server to evaluate a read as that viewer |
-| A label check performed by the kernel in the browser | The render boundary of §18.4 is specified for a renderer the runtime trusts. Part of the check here runs on the viewer's device, from redacted label entries. [Client and rendering](09-client-and-rendering.md#rulings-needed) states the case. |
-| Gesture evidence signed by the session principal's key | Whether a signature by the key the session authenticated with is evidence that a person made the gesture on the reviewed surface |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
+| The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
+| An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. |
+| A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
+| A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 
 ## Open questions
 
+- **Which kinds of atom are kept as they are.** LABEL-62 names exchange
+  units. Whether other kinds belong in the kernel's table, and how often
+  two labels of one class then get two identifiers in the pattern corpus,
+  is not measured.
 - **The rate of the bound per principal and the size of the cap on
   machine-paced input** are not decided.
 - **How a refusal names the requirement it failed** without revealing a

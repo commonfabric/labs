@@ -118,18 +118,29 @@ placeholders that
   the numbers rounded to 32 bits. Comparing vectors of two types is a
   compile error. A vector is a value: it can be a stored field, a key, and
   an argument, and its components are not read by index. A component that
-  is not finite is a fault where the vector is made.
+  is not finite is a fault where the vector is made. A vector value also
+  holds its _origin_: for a vector from a sink, the digest of the model and
+  the dimension the sink's binding names (SEARCH-30), and for one from
+  `toVector`, its dimension. The type cannot name these, because a sink is
+  bound after the pattern is compiled, and a vector stored in a field under
+  one binding is still there under the next. Two vectors are compared only
+  when their origins are equal (SEARCH-23).
 
 ### Tokens
 
 - **SEARCH-7.** There is one tokenizer, in the operation library, built
-  from the pinned Unicode data (CORE-90). It normalizes a text to NFD,
-  removes combining marks, and applies full case folding. A token is then a
-  maximal run of letters and numbers, except that each character of a
-  script written without spaces between words (Han, Hiragana, Katakana,
-  Thai, Lao, Khmer, and Myanmar, as the tokenizer's table lists them) is a
-  token of its own. Every other character separates tokens. There is no
-  stemming and no list of words left out.
+  from the pinned Unicode data (CORE-90). It normalizes a text to NFD and
+  applies full case folding. It then removes each combining mark that
+  follows a letter of the Latin, Greek, or Cyrillic script, where a mark is
+  an accent, so `résumé` and `resume` are one token. A mark of any other
+  script is kept, because there it is often a vowel: without its marks a
+  Hindi or a Thai word is another word. A token is then a maximal run of
+  letters, numbers, and the marks that follow them, except that in a script
+  written without spaces between words (Han, Hiragana, Katakana, Thai, Lao,
+  Khmer, and Myanmar, as the tokenizer's table lists them) each letter,
+  with the marks that follow it, is a token of its own. Every other
+  character separates tokens. There is no stemming and no list of words
+  left out.
 - **SEARCH-8.** The tokenizer reports, for each token, its start and end in
   the original text in UTF-16 code units, which is how a JavaScript string
   is indexed (LANG-75). A span in a result is one such range in one field.
@@ -141,8 +152,9 @@ placeholders that
 - **SEARCH-10.** A query has no syntax. It is tokenized like any text, and
   no character in it is an operator, a column filter, a quotation, or a
   wildcard. The store builds the FTS5 match expression from the tokens,
-  each written as a quoted string, and never passes a person's text to FTS5
-  as an expression. A query with no tokens matches no row.
+  each written as a quoted string with the header of a part (SEARCH-15),
+  and never passes a person's text to FTS5 as an expression. A query with
+  no tokens matches no row.
 
 ### Ranking
 
@@ -169,7 +181,8 @@ with k1 = 1.2 and b = 0.75
   operation library's `ln` (CORE-93) and the sums in the order the formula
   states, so the engine, both builds, and the reference give the same bits.
   A field whose average length is zero adds nothing. The parameters are
-  constants of the language and not options.
+  constants of the language and not options. With `prefix`, the query's
+  last token is a term of its own, even where an earlier token equals it.
 - **SEARCH-12.** The statistics `N`, `avg`, and `n` are those of the rows
   the viewer may read, as LANG-2 says. The store keeps them per part
   (SEARCH-15). A part's _contribution class_ is the row's existence label
@@ -192,7 +205,6 @@ with k1 = 1.2 and b = 0.75
 CREATE VIRTUAL TABLE search_7d10 USING fts5(
   f_1, f_2,               -- the searched fields, in call-site order
   content = '',           -- the index holds no copy of the text
-  contentless_delete = 1, -- a row is removed by its number alone
   detail = 'full',        -- positions, so each token's count is known
   tokenize = 'core'       -- the tokenizer the core registers
 );
@@ -222,7 +234,8 @@ CREATE TABLE search_stats (
 - **SEARCH-14.** The plan declares a text index for each call site of
   `searchText`, by its collection and its fields, as it declares any other
   index (STORE-6). An author declares none (LANG-7). The collection is a
-  stored collection, a collection input, or a kept collection (LANG-83),
+  stored collection, a collection input, a kept collection (LANG-83), or
+  the interface relation of a collection of instances (VIEW-77),
   and [Computed collections](#computed-collections) says which of these a
   search over a computed collection reads. A field computed from the row
   is held in a per-row derived relation (VIEW-19), and the index reads it
@@ -239,7 +252,10 @@ CREATE TABLE search_stats (
 - **SEARCH-16.** The text index, `search_rows`, and `search_stats` are
   written in the batch's transaction (STORE-26), from the rows the batch
   changed. The work is proportional to the tokens of the changed fields,
-  and not to the size of the index.
+  and not to the size of the index. The entries of a changed or removed
+  row are removed with FTS5's `delete` command, which takes the row's
+  number and each field's text as it was. The store reads that text, and
+  the part the row was in, before it overwrites the row.
 - **SEARCH-17.** The text index is a function of the stored rows and is not
   logged. A test rebuilds it from the rows and compares, after every event
   of a generated sequence that includes a crash, a removal, an undo, and a
@@ -248,7 +264,10 @@ CREATE TABLE search_stats (
   commit path, and until it is complete its searches run on the recomputing
   evaluator (VIEW-23).
 - **SEARCH-18.** The text index has FTS5's `secure-delete` option set, so
-  removing a row removes its entries from the index's pages. With the
+  the `delete` command of SEARCH-16 removes a row's entries from the
+  index's pages. The index does not use FTS5's `contentless_delete`
+  option. With it, a removal records only the row's number, and the row's
+  entries stay in the file whether or not `secure-delete` is set. With the
   incremental vacuum of STORE-64, once retention has removed the last row
   version and the last log record that hold a value, no page of the
   database file holds a token of it.
@@ -262,14 +281,18 @@ CREATE TABLE search_stats (
   `n(t)` is counted for each term, and the core drops the rows that
   `match: "all"` excludes.
   An auxiliary function the store registers with FTS5 returns each row's
-  count of each token per field, and the core computes every score. SQL
-  chooses rows and computes no score (STORE-5).
+  count of each token per field and the number of tokens in each field,
+  which FTS5 keeps per row, and the core computes every score. SQL chooses
+  rows and computes no score (STORE-5).
 - **SEARCH-20.** The core scores every matching row of the parts it reads
   and keeps the window by a heap. The work is proportional to the entries
   of the query's tokens in those parts, and does not grow with rows of
   other parts or with rows that hold none of the tokens. A method that
   stops before scoring every match is admitted only with a test against
-  this one.
+  this one. The index holds each token's position among its field's tokens
+  and not its place in the text, so the core finds the spans of the
+  window's rows by tokenizing their fields again (SEARCH-8), and those of
+  no other row.
 - **SEARCH-21.** A maintained text search is computed again when a commit
   changes the index in a part the view reads, because a change to the
   statistics changes every score. There is no incremental form (D11). A
@@ -283,7 +306,8 @@ CREATE TABLE search_stats (
 ### Vectors
 
 ```sql
--- One vector index: a collection, and the key of one call site.
+-- One table of a vector index: the key of one call site over a
+-- collection, for the keys of one origin (SEARCH-6).
 CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   part INTEGER PARTITION KEY,                   -- the part (SEARCH-15)
   v    FLOAT[768] DISTANCE_METRIC = cosine      -- the key, as stored
@@ -301,16 +325,23 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   sqrt(dot(b, b)))`, and the Euclidean distance is the square root of the
   sum of squared differences. A vector whose norm is zero has no cosine
   distance, so its row is left out of a cosine search, and a zero target
-  gives an empty result. A row whose vector has another type or another
-  dimension than the target's is left out.
+  gives an empty result. A row whose vector's origin differs from the
+  target's (SEARCH-6) is left out.
 - **SEARCH-24.** The plan declares a vector index for each call site of
-  `nearest`, by its collection and its key, and SEARCH-14 says which
-  collections it may be over. The key is held in a per-row derived relation
-  (VIEW-19), and the index is a `vec0` table of the sqlite-vec extension
-  with the row's part (SEARCH-15) as its partition key. The part's
-  contribution class is the row's existence label joined with the key's
-  label. It is written in the batch's transaction when a key changes, and
-  SEARCH-17 applies to it as to a text index.
+  `nearest`, by its collection, its key, and its metric, and SEARCH-14
+  says which collections it may be over. The key is held in a per-row
+  derived relation (VIEW-19). A `vec0` column of the sqlite-vec extension
+  has one dimension, so the index is one `vec0` table for each origin its
+  keys have (SEARCH-6), made when the first key of that origin is written
+  and dropped when it holds none. A search reads the table of its target's
+  origin. A row's number in the table is its number in `search_rows`, and
+  its partition key is its part (SEARCH-15), whose contribution class is
+  the row's existence label joined with the key's label. A key that
+  SEARCH-23 leaves out of every search is not written. The index is
+  written in the batch's transaction when a key changes, and SEARCH-17
+  applies to it as to a text index. sqlite-vec does not change a row's
+  partition key in place, so a row whose part changes is removed and
+  written again.
 - **SEARCH-25.** When the relation is loaded, its keys are in the memory
   image, and the core scans the keys of the parts the viewer may read
   (SEARCH-19) with the arithmetic of SEARCH-23. When it is not, sqlite-vec's
@@ -320,7 +351,11 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   candidates until the next one's sqlite-vec distance exceeds the window's
   last distance by more than a bound on the difference between the two
   arithmetics. The bound is derived from the dimension, and the derivation
-  is stated in the store's source. Either way the result is exact.
+  is stated in the store's source. A sqlite-vec query has no cursor and
+  returns at most 4,096 rows, so asking for more is a new query with a
+  larger count, and where a part would need more than that, the store
+  reads the part's vectors from the table and the core scans them. Either
+  way the result is exact.
 - **SEARCH-26.** A search is exact. There is no approximate index, whose
   result would depend on the order rows were added. The work of a search is
   proportional to the vectors in the parts the viewer may read times the
@@ -353,8 +388,9 @@ CREATE VIRTUAL TABLE vectors_2b81 USING vec0(
   when the row's text is written and not when someone first searches. The
   requests of many rows are one firing (EFFECT-28), are coalesced
   (EFFECT-26), are within the call site's budget (EFFECT-29), and are
-  charged to the configured payer (EFFECT-53). Until a row's response is
-  `ok`, the row is left out of the search (SEARCH-2).
+  charged to the configured payer (EFFECT-53). No viewer's demand fires
+  these requests, so their payer is not a viewer. Until a row's response
+  is `ok`, the row is left out of the search (SEARCH-2).
 - **SEARCH-32.** The label of the text has to flow to the sink's ceiling
   (EFFECT-23). A row whose text does not is never sent, its embedding reads
   as an error that says so, and the row is left out. A vector carries the
@@ -508,12 +544,13 @@ design is known to risk, and the evidence column is empty.
   over the viewer's rows: rows, order, scores, distances, spans, labels, and
   refusals. The cases include an empty query, a query of one character, a
   prefix query, `match: "any"`, weights, empty fields, equal scores, a
-  removed row, and a row that moved in its collection.
+  removed row, a row that moved in its collection, and keys of two
+  dimensions in one collection.
 - **T-SEARCH-2. Tokenizer vectors.** The operation library and the
   reference implementation pass one file of vectors that covers case
-  folding that changes length, combining marks, each script of SEARCH-7,
-  characters outside the basic plane, unpaired surrogates, and spans in
-  UTF-16 code units.
+  folding that changes length, marks that are removed and marks that are
+  kept, each script of SEARCH-7, characters outside the basic plane,
+  unpaired surrogates, and spans in UTF-16 code units.
 - **T-SEARCH-3. Hidden rows change nothing.** Two worlds differ only in
   rows of classes the viewer may not read, in any number and with any text.
   The viewer's results, scores, and labels are the same in both, and so
@@ -527,18 +564,21 @@ design is known to risk, and the evidence column is empty.
   sequence that includes a crash, a removal, an undo, and a plan upgrade,
   each text index, its statistics, and each vector index equal a rebuild
   from the rows: every token's rows, and every row's vector.
-- **T-SEARCH-6. Nothing stays in the file.** A row with a distinctive token
-  and a distinctive vector is written and removed, retention passes it,
-  and the incremental vacuum and a checkpoint run. Neither the database
-  file nor its write-ahead log holds the token's bytes or the vector's
-  bytes.
+- **T-SEARCH-6. Nothing stays in the file.** A row is written with a
+  distinctive token and a distinctive vector, changed to a second token
+  and a second vector, and removed. Retention passes it, and the
+  incremental vacuum and a checkpoint run. Neither the database file nor
+  its write-ahead log holds the bytes of either token or of either
+  vector.
 - **T-SEARCH-7. Close vectors.** Vectors built so that 32-bit and 64-bit
   arithmetic rank them differently at the window's last place give the
-  reference's order on the loaded path and through sqlite-vec.
+  reference's order on the loaded path and through sqlite-vec. So does a
+  window that starts past the 4,096 rows one sqlite-vec query returns.
 - **T-SEARCH-8. Another model.** Binding the embedding sink to another
   model requests new embeddings. Until they arrive the rows are left out,
   and the connector's record shows no request was answered from the old
-  model's vectors.
+  model's vectors. A vector that a handler stored in a field under the old
+  binding is left out of a search whose target comes from the new one.
 - **T-SEARCH-9. Embeddings when rows are written.** Writing 1,000 rows
   enqueues their requests in one firing and within the budget, with no
   viewer present. Changing a row's text requests again, and opening a view
@@ -604,7 +644,8 @@ design is known to risk, and the evidence column is empty.
 
 This module states no rule of its own. It depends on the row "a request
 issued by a derived value" in
-[Rulings needed](08-labels-and-policy.md#rulings-needed), for embeddings.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), for embeddings,
+which the owner has ruled.
 
 ## Open questions
 
@@ -615,6 +656,11 @@ issued by a derived value" in
 - **Scripts written without spaces.** One token per character finds every
   word but ranks loosely. Pairs of characters, or a dictionary, are the
   alternatives.
+- **Marks in Hebrew and Arabic.** SEARCH-7 keeps the marks of every
+  script but Latin, Greek, and Cyrillic. The vowel points of Hebrew and
+  Arabic are optional in writing, so a pointed word does not find the
+  same word written without points. Removing them is a row of the
+  tokenizer's table that is not decided.
 - **Collections larger than an exact search allows.** SEARCH-26 has no
   approximate index. An approximate index would need a definition of its
   result that the recomputation test can check, or a declared tolerance
@@ -641,12 +687,16 @@ issued by a derived value" in
 - **Where the embedding model runs.** A model in the server's process sends
   no text outside it. A connector to a service is simpler. The choice is
   the owner's.
-- **sqlite-vec's maturity.** sqlite-vec has not reached version 1.0, and
-  its documentation advises against many small partitions, which many small
-  contribution classes, or a filter by a value with many values, would
-  make. If the floor of M0 shows either to be a
-  problem, the vectors are stored as values in an ordinary table and the
-  core scans them, which SEARCH-25 already defines for a loaded relation.
+- **What sqlite-vec is for.** sqlite-vec has not reached version 1.0, and
+  its documentation advises against partitions of fewer than about a
+  hundred vectors, which many small contribution classes, or a filter by a
+  value with many values, would make. Its search of a `vec0` table is
+  itself a scan of each partition read, so what it saves is loading the
+  vectors into the memory image, and not the scan. If the floor of M0
+  shows small partitions to be a problem, or shows no gain over reading
+  the vectors from an ordinary table, the vectors are stored as values in
+  an ordinary table and the core scans them, which SEARCH-25 already
+  defines for a loaded relation.
 - **Storing a vector twice.** SEARCH-33 keeps a vector in the response and
   in the index. Whether the response can refer to the index's copy is not
   decided.

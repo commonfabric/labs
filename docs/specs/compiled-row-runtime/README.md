@@ -33,8 +33,10 @@ the pattern runs.
 The Contextual Flow Control (CFC) specification stays the authority on what is
 allowed. This specification changes where label work happens and how much of
 it there is. Each place where it needs a ruling is listed in
-[Labels and policy](08-labels-and-policy.md#rulings-needed), and nothing that
-depends on a ruling is built before the ruling exists.
+[Labels and policy](08-labels-and-policy.md#rulings-needed) with its state:
+ruled by the owner, parked for a later milestone, or open. A parked or an
+open row does not hold up the build: what depends on it is built as
+proposed and marked, and the owner rules on it after the build.
 
 ## What is replaced and what is kept
 
@@ -110,22 +112,22 @@ open to review.
 | D3 | The authoring language is TypeScript and JSX. Types declare state. Code uses JavaScript's own methods, and a name is added only where JavaScript has nothing for the job. | Ruled |
 | D4 | The language is strictly typed, so that a function can later be compiled and not only interpreted. The interpreter is the default and the oracle. | Ruled |
 | D5 | The system mints every identity. An author declares no key and builds none. | Ruled |
-| D6 | A reference designates and carries no rights. What may be written is decided by integrity at commit, with requirements that the field, the reference, or the recipient's input can state. | Ruled, and needs a ruling in the CFC specification |
-| D7 | Any field may be stored, computed, or kept elsewhere, and a reader does not declare which. The engine knows per column before it reads a row. | Ruled as a capability to keep. The mechanism is proposed. |
-| D8 | A sub-pattern applied per row is one plan. Its state is a relation that references the owning row. | Proposed |
+| D6 | A reference designates and carries no rights. What may be written is decided by integrity at commit, with requirements that the field, the reference, or the recipient's input can state. | Ruled |
+| D7 | Any field may be stored, computed, or kept elsewhere, and a reader does not declare which. The engine knows per column before it reads a row. | Ruled |
+| D8 | A sub-pattern applied per row is one plan. Its state is a relation that references the owning row. | Ruled |
 | D9 | The CFC kernel is written in Rust from the specification's pseudocode, under the correspondence procedure, and not ported from the existing implementation. | Ruled |
-| D10 | SQLite is the only storage engine. The engine adds no storage format of its own. | Proposed |
-| D11 | An evaluator that recomputes from current rows defines every view. Incremental maintenance is added per operator where a count of work shows the need. | Proposed |
-| D12 | A run has one branch label, which only grows. Every observation a caller can make carries a label. | Proposed |
-| D13 | A person's gestures are delivered without a per-pattern cap, with a bound per principal. Input a machine paces stays capped. Deltas to cleared viewers are released on a frame tick. | Ruled, and needs a ruling in the timing requirements |
-| D14 | A derived value may issue only an effect that is safe to repeat. An effect that changes the outside world leaves from a handler's commit. | Proposed |
-| D15 | The server host is its own Rust process. Services that are not about spaces stay where they are and are reached as connectors. | Proposed |
-| D16 | The compiler is TypeScript, runs at build time, and is not trusted. The plan verifier in the core is what an installation trusts. | Proposed |
+| D10 | SQLite is the only storage engine. The engine adds no storage format of its own. | Ruled |
+| D11 | An evaluator that recomputes from current rows defines every view. Incremental maintenance is added per operator where a count of work shows the need. | Ruled |
+| D12 | A run has one branch label, which only grows. Every observation a caller can make carries a label. | Ruled |
+| D13 | A person's gestures are delivered without a per-pattern cap, with a bound per principal. Input a machine paces stays capped. Deltas to cleared viewers are released on a frame tick. | Ruled |
+| D14 | A derived value may issue only an effect that is safe to repeat. An effect that changes the outside world leaves from a handler's commit. | Ruled |
+| D15 | The server host is its own Rust process. Services that are not about spaces stay where they are and are reached as connectors. | Ruled |
+| D16 | The compiler is TypeScript, runs at build time, and is not trusted. The plan verifier in the core is what an installation trusts. | Ruled |
 | D17 | Work proceeds one end-to-end slice at a time, with controls and floors recorded first, and no latency is reported for a slice before its meaning tests pass. | Proposed |
-| D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first. | Ruled as a capability to build. The mechanism is proposed. |
+| D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first. | Ruled |
 | D19 | The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back. | Ruled |
 | D20 | All instances of a pattern in a space run one version of its plan and are upgraded together. | Ruled |
-| D21 | Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return. | Ruled as a capability to build. The mechanism is proposed. |
+| D21 | Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return. | Ruled |
 
 ## Conventions
 
@@ -144,7 +146,10 @@ open to review.
   happening.
 - **CFC.** No module states a rule about what CFC decides on its own
   authority. Such a rule is cited from the specification by section, or it is
-  a row in [Rulings needed](08-labels-and-policy.md#rulings-needed).
+  a row in [Rulings needed](08-labels-and-policy.md#rulings-needed), which
+  also records what the owner has ruled. A row with no ruling does not
+  hold up the build: it is built as proposed, marked, and decided after
+  the build with what was learned.
 - **Examples** are invented, as
   [the documentation rules](../../README.md#examples-in-documentation)
   require: a bakery, its orders, flavors, and tasters. An existing pattern is

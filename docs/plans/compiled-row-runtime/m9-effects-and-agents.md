@@ -8,8 +8,7 @@ Specification:
 [Effects and agents](../../specs/compiled-row-runtime/10-effects-and-agents.md).
 
 Needs: Gate A. Compiled patterns that use effects need [M7](m7-compiler.md).
-The work packages on requests from derived values need the ruling on that
-row of
+The owner has ruled on requests from derived values, in
 [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 
 ## Why effects are their own milestone
@@ -23,7 +22,7 @@ sink that may not see it cannot be taken back.
 
 ## Work packages
 
-M9.1 first. M9.2 and M9.3 at the same time. M9.4 needs M9.2 and the ruling.
+M9.1 first. M9.2 and M9.3 at the same time. M9.4 needs M9.2.
 M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 
 ### M9.1 Tests against a sink the test controls
@@ -98,7 +97,7 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       and enqueues nothing. A response row is keyed by the instance, the
       call site, the digest, the label class of the request, and the
       freshness bucket where the call site declares one.
-- **Needs.** The ruling.
+- **Needs.** M9.2.
 - **Read first.** Effects and agents: "Requests from derived values".
 - **Files owned.** The lowering in `base/pattern-compiler/` and the rule
   template in `runtime/core/exec/`.
@@ -158,7 +157,8 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
   returns fixed vectors in `runtime/core/workloads/search/`.
 - **Rules.** The embedding sink is repeatable. A text whose label does not
   flow to the sink's ceiling is never sent. No vector from one model is
-  compared with one from another.
+  compared with one from another: each vector holds its origin
+  (SEARCH-6), a stored one included.
 - **Tests.** T-SEARCH-8 and T-SEARCH-9.
 - **Done when.** The search workload runs with its vectors from the test
   connector, and its figures are taken again.
@@ -168,5 +168,4 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - M9.1 passes, including after a restart at each step.
 - No request reaches a sink whose ceiling its label does not flow to, in
   any test.
-- M9.4 to M9.6 and M9.8 are merged, or recorded as waiting for a
-  ruling.
+- M9.4 to M9.6 and M9.8 are merged.

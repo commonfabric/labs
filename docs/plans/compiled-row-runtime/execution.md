@@ -35,8 +35,12 @@ An implementer never reviews or measures its own work package.
    lessons the work packages list.
 2. Check that the gate of the milestone before it is recorded as holding.
 3. Check each work package's open questions against the modules' "Open
-   questions" and "Rulings needed". A work package that depends on one does
-   not start. Report it to the owner.
+   questions" and "Rulings needed". A work package that depends on an
+   open question that states a default builds the default. One that
+   depends on an open question with no default does not start, and it is
+   reported to the owner. One that
+   depends on a row of "Rulings needed" starts, builds what the row's
+   requirement proposes, and marks the site.
 4. Create the milestone's integration branch from `main`.
 
 ## A work package brief
@@ -121,6 +125,7 @@ of the specification is named neither by a work package nor here.
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
 | T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 |
+| T-CORE-17 | M3.4, with M7.4 for what the compiler reports about the handler |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
 | T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
 | T-LABEL-11 | M8.6 |
@@ -214,8 +219,9 @@ the recomputation test covers it from its first commit.
 Stop, report, and wait when any of these happens. Do not choose and go on.
 
 - A gate does not hold.
-- A work package needs something that a module lists under "Open questions"
-  or "Rulings needed".
+- A work package needs something that a module lists under "Open
+  questions" with no default. A row of "Rulings needed" is not a reason
+  to stop.
 - Two modules contradict each other.
 - A requirement cannot be met as written.
 - A figure is more than five times its floor and the cause is not found

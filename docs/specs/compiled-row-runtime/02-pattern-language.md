@@ -147,11 +147,16 @@ State is declared by TypeScript types, and by nothing else.
   `handler<Event, State>(fn)`, and the function's parameters are not
   described a second time.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
-  `string`, a decimal, bytes, `Principal`, a literal union, a record of
+  `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
+  reference to an instance typed by an interface it exports (LANG-62), a
+  pattern reference (LANG-86), a literal union, a record of
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
-  row may hold nested records and arrays of values.
+  row may hold nested records, tagged unions, and arrays of values, to any
+  depth, as `address: { street, city }` in a person's row. They are stored
+  in the row, and a nested field may declare a policy of its own
+  (DATA-68, LABEL-90).
 - **LANG-81.** A `Principal` value names a person or an agent. It supports
   `===`, `!==`, and use as the key of a lookup or a join, such as a join to
   a profile for a name to show. No expression reads its text, builds one
@@ -171,14 +176,13 @@ State is declared by TypeScript types, and by nothing else.
   type is in the space scope. Scope is carried from the type through
   storage, queries, and rendering
   ([Data model](05-data-model.md#scopes)).
-- **LANG-13.** A value read from a user-scope or session-scope field carries
-  that scope's label. Writing it to a field of a wider scope is a flow that
-  the commit check decides, and where both scopes are known from the types
-  the compiler reports it as an error. The other direction is also a flow:
-  a value read from a confidential space-scope row and written to a user-scope
-  or session-scope field, as a bookmark, a draft, or a per-row flag does.
-  What label that stored value carries is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **LANG-13.** A scope says where a value is stored and who addresses it.
+  It is not a policy, and it adds no label to a value (DATA-67). A handler
+  may read a draft from a session-scope field and write it to a space-scope
+  field, and may copy a value of a space-scope row into a user-scope field
+  as a bookmark or a per-row flag: in both, the value keeps the label it
+  had. An author who wants a per-user or per-session field to be private
+  declares a policy type on it, as on any field.
 - **LANG-14.** A default is a type wrapped around a field's type,
   `Default<T, V>`. A row that was never written reads as its defaults.
 - **LANG-15.** A _statement_ is a row type that extends `Statement`. The
@@ -394,12 +398,25 @@ ends.
   with its own state and its own handlers, and its state follows the row
   through a reorder
   ([Data model](05-data-model.md#state-owned-by-a-row)).
-- **LANG-55.** An element name that resolves to neither a known component
-  nor a pattern is a compile error.
+- **LANG-55.** An element name that resolves to none of a known component,
+  a pattern, a pattern reference (LANG-89), and a member of a collection
+  of instances (LANG-84) is a compile error.
 - **LANG-56.** An event attribute is bound to a verb, to a handler applied
   to its state, or to a field reference. The arguments are expressions over
   the row and the view's values. An event attribute the compiler cannot
   bind is a compile error.
+- **LANG-93.** An action on one item of a list passes the item: the
+  attribute's argument is the row, as in `onCheck={toggle({ item })}`,
+  which the compiler passes as a reference (DATA-10). The handler then
+  takes no list, cannot test membership, and reads and writes that row
+  alone. The reference is the item's opaque identifier: a row has no `id`
+  field (LANG-3), and an event from a client names a row by a reference.
+  A handler that is given the reference and the list, and finds the row by
+  `list.find((r) => r === item)`, is treated the same way for labels and
+  conflicts (CORE-103, CORE-104), and differs only in that its answer also
+  carries the label of the row's membership in that list. One verb for a
+  whole list that takes the item as an argument is therefore as narrow as
+  a handler made per item.
 - **LANG-57.** View state, such as a draft or an expanded flag, is a field
   with a scope type, usually `PerSession`. There is no second kind of state
   for views.
@@ -430,6 +447,90 @@ ends.
   provides: a stable reference, an order, and a text to show when no richer
   view is available. A member whose pattern the reader does not know is
   listed, quoted, and shown through that minimum.
+- **LANG-84.** A member of a collection of instances is placed in JSX as a
+  value, as `{member}` inside an element. That mounts the member's own view
+  there, or the reader's minimum where the member's plan exports no view
+  (CLIENT-41). It holds inside an item of the reader's own sub-pattern,
+  beside the reader's own elements, as in a chat message that frames a
+  body of a kind the chat does not name. The spelling is a placeholder that
+  [the language survey](#the-language-survey) settles.
+- **LANG-85.** An interface can export a field typed `Writable<T>` and a
+  verb. A reader writes such a field with `set`, and sends such a verb an
+  event, through any member. The reader's plan declares the write and the
+  send against the interface's field and verb, as it declares a write
+  through an input (LABEL-45), and the write is admitted or refused at
+  commit like any write through a reference (D6).
+A pattern is also a value. A host that is handed a kind after it was
+compiled can store it, pass it on, and make instances of it:
+
+```tsx
+// Shown for illustration only.
+interface CardInput { flavor: Flavor; table: Table }
+type CardKind = PatternRef<{ flavor: Flavor }, Card>;
+
+interface Input {
+  kinds: PerSpace<CardKind[]>;
+  cards: PerSpace<Card[]>;
+}
+
+// Whoever offers a kind binds what it knows and leaves the rest open.
+const offer = handler<{ table: Table }, { kinds: CardKind[] }>(
+  ({ table }, { kinds }) => {
+    kinds.push(TastingCard.bind({ table }));
+  },
+);
+
+// The host supplies the rest. It never names `TastingCard`.
+const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
+  ({ kind, flavor }, { cards }) => {
+    cards.push(kind({ flavor }));
+  },
+);
+```
+
+- **LANG-86.** An expression that names a pattern is a _pattern
+  reference_, typed `PatternRef<Input, Output>`: a pattern that still
+  needs `Input` and exports at least `Output`. It can be a field, an
+  element of a collection, an input, an event argument, and an operand of
+  `===`. A pattern whose inputs and exports fit is accepted where the type
+  is asked for, whichever pattern it is, so the holder need not name it.
+- **LANG-87.** `kind.bind(inputs)` gives a pattern reference with those
+  inputs bound and with them removed from its `Input` type. A bound input
+  is a value or a reference, as an input of any instance is (DATA-33). An
+  input that is bound cannot be bound again: the type no longer has it, so
+  the call does not compile, and the core refuses it wherever a plan asks
+  (DATA-73). Binding makes no instance and runs nothing.
+- **LANG-88.** A handler makes an instance by calling a pattern reference
+  with its remaining inputs, as it calls a pattern it names (LANG-41,
+  LANG-58). Each call makes a new instance. The result is a reference to
+  the instance, typed by `Output`, and it is a member like any other of a
+  collection typed by that interface (LANG-62).
+- **LANG-89.** In a view, a pattern reference read from a row is applied
+  as an element, as `rows.map((row) => <row.kind flavor={row.flavor} />)`.
+  It is a sub-pattern applied per row (LANG-54): no instance is made, and
+  its state belongs to the row, kept apart for each plan the row has
+  named.
+- **LANG-90.** The spellings `PatternRef` and `bind` are placeholders that
+  [the language survey](#the-language-survey) settles. A handler applied
+  to its state, as `rate({ ratings })`, stays the form for a handler, and
+  a pattern needs another, because calling a pattern makes an instance.
+- **LANG-91.** A reader requires integrity by type: `RequiresIntegrity<T,
+  R>` on an input, on a field of a row type a query reads, or on an event
+  argument. A value that does not carry `R` is withheld from that reader
+  (LABEL-92): a handler is not run, a derived value is unavailable, and a
+  row falls under the read's row mode, so a list typed
+  `RequiresIntegrity<Kind, Reviewed>[]` under `skip` holds the reviewed
+  kinds only. `hasIntegrity<R>(value)` is the guard for a reader that
+  wants both cases: it is true when the value carries `R`, and where it is
+  true the value's type is `Integrity<T, R>`. Its spelling is a
+  placeholder. This requirement is proposed with LABEL-92.
+- **LANG-92.** A value that is not available (VIEW-79) is read only through
+  a guard: `isPending`, `isSyncing`, `isRefused`, `hasError`, and
+  `isObsolete`, each a type guard over a value of any type, with `message`
+  readable where `hasError` or `isObsolete` holds. An expression that uses
+  no guard needs none: it waits or propagates, and the view shows nothing
+  at that position. A guard is how a view shows "Loading" or an error. The
+  spellings are placeholders.
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -474,7 +575,11 @@ ends.
   compile time to a method of the standard library table, to a function of
   the authoring types, or to a function in the pattern's own modules. A
   function value is passed only to a standard method that takes a callback,
-  as a sub-pattern's input of a function type, or as a query input.
+  as a sub-pattern's input of a function type, or as a query input. The
+  one call that does not resolve at compile time is a call of a pattern
+  reference (LANG-88, LANG-89): its target is the plan the reference
+  names, and the core checks that plan against the site's interface when
+  the call is made (DATA-74).
 - **LANG-71.** A closure captures values that do not change after capture.
   Capturing a variable that is assigned after the closure is created is a
   compile error.
@@ -531,7 +636,7 @@ Each exclusion has a replacement in the language or outside it.
 | `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
 | `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
 | `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
-| `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance |
+| `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance; a pattern reference (LANG-86) |
 | Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |
 | Module-level variables that change | A function has no state outside its arguments | A field with a scope type |
 | A property name computed from a value | Fields are known when the pattern is compiled | A collection of rows with a field to look up by; a local `Map` |
@@ -666,7 +771,8 @@ implementation plan sets out.
   draft typed `PerSession` stays in its tab, a preference typed `PerUser`
   follows the user and is not visible to the second user, and a shared field
   reaches both. A handler that copies the preference into a shared field
-  fails to compile.
+  compiles, and fails to compile once the preference's field declares a
+  policy that the shared field's does not admit.
 - **T-LANG-12. Composition.** One consumer, unchanged, reads from two
   providers that store their rows differently and pass it a query. Two
   sub-patterns passed the same field each see the other's write. A card
@@ -692,6 +798,13 @@ implementation plan sets out.
   string, and `JSON.stringify` of a value that holds one or holds a
   reference are each compile errors. In the bakery example, a vote that
   changes the ranking moves an entry of the ranked list and moves no card.
+- **T-LANG-19. Pattern references.** A host that names no card pattern
+  stores a bound reference, passes it through a second pattern, and makes
+  two instances from it, and plain evaluation gives the same rows. Binding
+  a bound input, calling a reference with an input missing, and passing a
+  pattern whose exports lack a field of `Output` each fail to compile, with
+  the input or the field named. A row's reference applied as an element
+  has state per row.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored
@@ -723,6 +836,9 @@ implementation plan sets out.
 
 ## Open questions
 
+- **Binding by position.** JavaScript's own `bind` binds leading
+  arguments, and a pattern takes one record. Whether the survey keeps the
+  name or picks one with no existing meaning is open.
 - **A value that is passed and not read.** A pattern that routes or lays
   out values it has no need to read still holds them as readable values or
   as references it can compare. A wrapper type, `Opaque<T>`, would let it

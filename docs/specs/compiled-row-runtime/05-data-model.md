@@ -57,6 +57,13 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   on a field by its identifier and never by its position or its name. Two
   patterns written apart have separate locks and so separate identifiers,
   and a binding between them matches fields once, as DATA-34 says.
+- **DATA-68.** A record nested in a row, a tagged union, and an array of
+  values are part of the row. None is a row, has an identity, or can be
+  referred to apart from its row. A nested field has a permanent field
+  identifier of its own, assigned when the pattern is compiled as DATA-6
+  says, where it declares a policy of its own or a view selects or orders
+  on it, and its path, such as `address.street`, names it in the lock. A
+  nested record none of whose fields does either is one field.
 - **DATA-7.** A field's type distinguishes three things: a field that holds
   no value, a field that holds a value, and, in an update, a field the update
   does not mention. A read of a row that does not exist is a fourth thing,
@@ -85,7 +92,7 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
 
 ### References
 
-A _reference_ is a value that names something. There are five kinds:
+A _reference_ is a value that names something. There are seven kinds:
 
 | Kind | Names | Written by an author as |
 | --- | --- | --- |
@@ -94,6 +101,8 @@ A _reference_ is a value that names something. There are five kinds:
 | Collection | One stored or derived collection | An array of rows passed as an input |
 | Output | One exported output of one instance | The result of applying a pattern |
 | Query | An exported view that takes parameters, with the values it captured | A function from parameters to rows, passed as an input |
+| Pattern | A pattern, with the inputs bound so far | A pattern's name, or the result of `bind` |
+| Verb | One verb of one instance, or one handler with its state bound | A handler applied to its state, or a verb of an instance, passed as an input |
 
 - **DATA-8.** A reference cannot be made from a string, a number, or a hash.
   The function representation has no operation that produces one from data,
@@ -203,14 +212,19 @@ A relation is in one of three scopes, as
   unchanged through storage, queries, and rendering. A draft typed per
   session stays in its session across two tabs of one user. A preference
   typed per user follows the user across sessions.
-- **DATA-67.** A value read from a user-scope or a session-scope field
-  carries its partition's label. Writing it to a field of a wider scope is a
-  flow that [Labels and policy](08-labels-and-policy.md) decides like any
-  other, and it is refused where the partition's label does not flow to the
-  field's. A value of a confidential space-scope row written into a user-scope
-  or session-scope field is the other direction, and what label it is
-  stored under is a row of
-  [Rulings needed](08-labels-and-policy.md#rulings-needed).
+- **DATA-67.** A scope is storage and addressing only. It is not a
+  confidentiality label, and a partition has no label. A value read from a
+  user-scope or a session-scope field carries the label it was written
+  with and the policy its field declares, and nothing for its partition.
+  So a public value held in a session-scope field, such as a draft or a
+  chosen tab, is written back to a space-scope field with no more label
+  than it had. A value read from a confidential space-scope row and written
+  into a user-scope or a session-scope field keeps its own label there, so
+  a person who loses access to the row can no longer read the copy. A
+  field that is to be private to its user or session declares a policy
+  that says so. The sequence numbers of DATA-25 keep the count of one
+  partition's writes out of another's and add no label to a value
+  (LABEL-81).
 
 ### Collections
 
@@ -241,13 +255,15 @@ that holds its plan's hash and its owner.
 - **DATA-32.** Creating an instance writes its row, its bindings, and the
   rows of state its inputs supply. It compiles nothing and evaluates nothing.
 - **DATA-33.** Each input of an instance has one _binding_: a stored value,
-  or a reference of one of the five kinds. A binding is a row, and changing
+  or a reference of one of the seven kinds. A binding is a row, and changing
   it is an event that is admitted like any other write.
 - **DATA-34.** When a binding is made or changed, the core checks the
   source's exported shape against the shape the reader's plan states. A
   field is matched by its exported name, or by a former name that the
   source's lock records for it, and then by its type, by whether it may
-  hold no value, and by whether a row-set read may skip withheld rows. A
+  hold no value, and by whether a row-set read may skip withheld rows. An
+  input or an export of a function type, such as a query or a verb, is
+  matched by the types of its parameters and of its result. A
   source may export fields the reader does not ask for. No registry of
   field identifiers is shared between patterns. The binding stores the map
   from each of the reader's field identifiers to the source's, and from
@@ -297,11 +313,115 @@ pieces.
   written.
 - **DATA-44.** A read of such a collection groups its references by plan and
   evaluates each plan once over its instances. Its work grows with the number
-  of distinct plans and not with the number of rows.
+  of distinct plans and not with the number of rows. Where every member may
+  be of a different plan, that is the number of rows, so a listing does not
+  read members this way: it reads the collection's interface relation
+  (VIEW-77, VIEW-78), and this grouped read is left for interface fields
+  that relation does not hold.
+- **DATA-71.** A member's plan is loaded on the server when an event is sent
+  to the member, when a commit changes a relation of the member, or when a
+  view mounts the member's own view, and not when the member is listed. A
+  client is sent a member's plan when it mounts the member's own view
+  (CLIENT-41), and not for a row the reader draws from interface fields
+  with its own template.
 - **DATA-45.** A reader's interface can state a minimum that every member
   provides, such as a stable reference, an order, and a text to show when no
   richer view is available. What that text reveals is bounded by the labels
   of the member's content.
+
+- **DATA-69.** A plan joins a collection of instances when its first
+  member is added. The core then checks the plan's exported shape against
+  the interface the collection's type states, as DATA-34 checks a binding,
+  and stores the field map for that plan with the `skip` permission the
+  plan's schema declares. Members that permit `skip` and members that do
+  not can be in one collection: under a read that asks for `skip`, a
+  withheld row of the first kind is dropped and a withheld row of the
+  second kind refuses the read (LABEL-40). A collection whose interface
+  type states that its members permit `skip` refuses, at this check, a
+  plan that does not. An add of a member whose plan fails the check
+  is refused. Later members of the plan use the stored map. The reader's
+  plan is not compiled again and does not change.
+- **DATA-70.** Such a collection is read in two steps. Which members there
+  are, and in what order, is a row-set read of the collection's
+  occurrences, in the mode LABEL-39 to LABEL-41 give it. Each member's
+  fields are then read through its reference, one member at a time. A
+  member the viewer may not read gives a refusal for that member
+  (DATA-35), which a view shows through the minimum of DATA-45 or as
+  unavailable, and no other member is refused for it. An aggregate or an
+  order over a field of the members reads every member, and is a row-set
+  read of them.
+
+A pattern reference lets a host make instances of a pattern it does not
+name.
+
+- **DATA-72.** A pattern reference holds the pattern it names, the hash of
+  the plan it was made from, the space that holds that plan, which is the
+  reference's _home_, a map from each bound input to its value or
+  reference, and, for each bound reference, who bound it. Two references
+  with the same content are equal (DATA-14), and a space interns the ones
+  it stores as rows of a relation the system keeps, so a field holds a
+  row's identifier. Storing a pattern reference in another space, or
+  passing it there, copies no plan: the value says where the plan is. A
+  space that makes an instance from the reference, or applies it per row,
+  reads the plan from the home by its hash, checks it against the hash,
+  verifies it, and installs it then (PLAN-19). While the home cannot be
+  reached and the space lacks the plan, the instance cannot be made and a
+  per-row application is unavailable (XSPACE-1, VIEW-79).
+- **DATA-73.** Binding gives the row for the old bindings and the new ones
+  together. An input that is bound is refused a second binding, and an
+  input the plan does not have is refused. Each bound value or reference
+  is checked against the plan's input as DATA-34 checks a binding. Binding
+  writes at most the interned row, makes no instance, and evaluates
+  nothing.
+- **DATA-74.** Making an instance from a pattern reference is DATA-32 with
+  the bound inputs and the supplied ones as its bindings. It is refused
+  when an input the plan requires is in neither. The first time a site
+  applies a plan, the core checks the plan's inputs and exports against
+  the interface the site states (PLAN-88), as DATA-34 checks a binding,
+  and keeps the field map for that site and plan. Each instance has a new
+  identifier, minted at the site that made it (DATA-17).
+- **DATA-75.** A pattern reference grants nothing (D6). Making an instance
+  is a write, admitted by the integrity of whoever acts against the
+  requirements of the collection or the field that will hold it, like any
+  create. A reference bound into a pattern reference carries no right
+  either: a write through it by an instance made later is decided at that
+  commit, with the integrity of whoever bound it counted as the supplier's
+  (LABEL-46 to LABEL-48).
+- **DATA-76.** A pattern reference carries the label of where it was
+  obtained (DATA-12), joined with the labels of what is bound in it. Which
+  plan an instance runs was chosen by that value, so the instance's
+  existence carries the reference's label. The part of that label that
+  comes from where the reference was found is released when a person's
+  gesture installs the reference somewhere (LABEL-94). The labels of what
+  is bound in it are not.
+- **DATA-77.** A sub-pattern applied per row from a pattern reference
+  (LANG-89) is DATA-36 with the plan taken from the row. Its state rows
+  name the owning row, the site, and the pattern, so a row whose reference
+  changes to another pattern starts that pattern's state from its defaults
+  and finds its earlier state again if the reference changes back. The
+  rows are evaluated grouped by plan, each plan once (DATA-44).
+- **DATA-78.** All instances of a pattern in a space run one version of its
+  plan (D20), the version that space holds. A pattern reference whose hash
+  names a later version than the space holds makes no instance there until
+  the space is upgraded
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)), and one that
+  names an earlier version makes an instance of the version the space
+  holds. An upgrade that removes or changes the type of an input some
+  stored pattern reference binds is refused, as LIFE-12 refuses any
+  upgrade that would break stored state.
+
+- **DATA-79.** A verb reference names a verb of an instance, or a handler
+  with its state bound. It can be bound as an input of an instance and of
+  a pattern reference, as a `publish` that a host hands to a kind it does
+  not name. Calling it in a handler sends its event (CORE-102), and binding
+  it to an event attribute sends the gesture's event to it (LANG-56). It
+  grants nothing: the event it sends is admitted or refused like any
+  other.
+- **DATA-80.** An instance is removed as a row is. A handler removes it
+  through a reference to it, admitted as DATA-55 says against the
+  instance's owner, and its state rows and bindings go with it (DATA-53).
+  An instance that a handler made and placed only in a collection its
+  maker owns is removed with its last occurrence there (DATA-29).
 
 ### Where a value comes from
 
@@ -374,7 +494,7 @@ pattern that owns it, or kept somewhere else and referred to.
 | A lookup tells a hidden row from a missing one, and a clearance decision uses labels carried in an object the caller holds | DATA-61 | T-DATA-3 | C-096 |
 | A stored value that has the shape of a reference is imported as a real one and gains its authority | DATA-8, DATA-60 | T-DATA-16 | B-139, A-110 |
 | A sub-pattern applied per row cannot have its own state, so the state is kept in the parent's relations under keys the author builds | DATA-36 to DATA-42 | T-DATA-7, T-DATA-8 | C-004, A-033 |
-| Scope is a property of which relation a row is in, is not carried from the type to storage and rendering, and a per-user value is copied into a shared relation | DATA-23 to DATA-26, DATA-67 | T-DATA-13, T-DATA-21 | C-013, B-134, B-023 |
+| Scope is a property of which relation a row is in, is not carried from the type to storage and rendering, and a per-user value that its policy keeps private is copied into a shared relation | DATA-23 to DATA-26, DATA-67 | T-DATA-13, T-DATA-21 | C-013, B-134, B-023 |
 | A row that refers to a removed row persists, and reattaches when a new row is created under the old key | DATA-15, DATA-53, DATA-54, DATA-65 | T-DATA-20 | B-024, B-025 |
 | A hand-maintained index of derived rows goes stale when its source is edited | DATA-3, DATA-59 | T-DATA-20 | B-026 |
 | Two children cannot be given the same writable field | DATA-33, DATA-63 | T-DATA-17 | B-132 |
@@ -432,7 +552,17 @@ pattern that owns it, or kept somewhere else and referred to.
   and a source that is empty are three different results at the reader.
 - **T-DATA-12. Collections of instances.** A list of 500 instances of five
   plans is read with five plan evaluations. A plan installed after the reader
-  appears in the list through the reader's minimum interface.
+  appears in the list through the reader's minimum interface. A member
+  whose plan's shape does not match the interface is refused when it is
+  added. A write to a relation of one member's plan changes the reader's
+  view, and a window ordered by an interface field that the plans supply
+  differently reads the window's rows and not every member. With one
+  member the viewer may not read, that member shows as unavailable and the
+  others are read. The reader writes a `Writable` field and sends a verb of
+  the interface through a member of a plan it does not name. With 10,000
+  members of 10,000 plans, a window ordered by an interface field loads
+  and evaluates no member plan, on a maintained view and after a wake from
+  disk, and a change to one member's title runs one member plan.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.
@@ -460,9 +590,28 @@ pattern that owns it, or kept somewhere else and referred to.
   read their reference as absent. A new option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
-- **T-DATA-21. Scope and label.** A handler that copies a per-user
-  preference into a space-scope field is refused where the user's label
-  does not flow to the field's.
+- **T-DATA-22. Pattern references.** A host whose plan names no card
+  pattern is given a reference with one input bound. It stores it, a
+  second instance reads it and stores it again, and each makes an instance
+  from it: the two references are equal, the two instances are not, and
+  each instance has its own state. Storing the reference in a second space
+  copies no plan there, making an instance in that space installs the plan
+  from the reference's home, and with the home unreachable the instance is
+  not made. Binding a bound input, an input the plan
+  lacks, and a value of the wrong shape are each refused, and so is making
+  an instance with a required input missing. A principal who may read the
+  reference and may not write the host's collection cannot make an
+  instance. A write by an instance through a bound field reference is
+  refused where the binder's integrity does not meet the field's
+  requirement. A row's reference applied per row keeps state per row and
+  per pattern, and 1,000 rows of 10 patterns are evaluated in 10 groups.
+- **T-DATA-21. Scope and label.** A handler copies a public per-user
+  preference into a space-scope field and is admitted, and a draft read
+  from a session-scope field is written to a space-scope field with the
+  label it was typed under. The same copy from a per-user field that
+  declares a policy private to its user is refused. A value of a
+  confidential space-scope row copied into a per-user field reads as a
+  refusal to its holder once the holder loses access to the row.
 
 ## Interfaces to other modules
 
@@ -481,6 +630,27 @@ pattern that owns it, or kept somewhere else and referred to.
 
 ## Open questions
 
+- **A home that goes away.** A pattern reference names one home. A space
+  that has made an instance holds the plan itself, and a space that only
+  stores the reference depends on the home. Whether a reference should
+  name more than one space that holds the plan, and whether a receiving
+  space may refuse to install a pattern it has not approved, is for
+  [Across spaces and servers](12-across-spaces-and-servers.md).
+- **Bound references that go stale.** A pattern reference can hold a
+  reference to a row that is later removed. Making an instance from it
+  gives an instance whose input reads as absent (DATA-15). That is the
+  default. Whether making it should be refused is looked at again after
+  the build.
+- **An interface field stored twice.** A member that stores a field of the
+  interface holds it in its own relation, and the interface relation holds a
+  copy (VIEW-77). The default is to keep the copy, as M5.9 builds it. Whether
+  such a field can live only in the interface relation, as a column the
+  member's plan reads and writes there, is looked at if the copy's cost shows
+  in M5.10's figures.
+- **Many plans in one process.** A board with a plan per topic can touch
+  thousands of plans over a day. The process keeps verified plans by hash
+  in a cache bounded in bytes, and what a first use of a plan costs after
+  it was evicted is not measured.
 - **The hash function for minting.** HMAC-SHA-256 is proposed. A measurement
   of minting cost in the burst workload decides whether another function is
   needed.

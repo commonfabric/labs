@@ -102,8 +102,8 @@ M8.7 last.
       what it showed, and its gesture evidence comes from something the
       server did not construct. A guest frame is an opaque function with
       declared inputs and outputs.
-- **Needs.** The rulings on verifying a trusted action and on guest frames
-  in
+- **Needs.** Nothing more. The rulings on verifying a trusted action, on
+  gesture evidence, on the check in the browser, and on guest frames are in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions", "Guest frames".
   Labels and policy: LABEL-25 to LABEL-28.
@@ -143,8 +143,13 @@ M8.7 last.
 
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
+- The three end-to-end rows of
+  [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
+  hold in browsers on the mixed list and the mixed board. These two run
+  from the hand-written plans of [M5.10](m5-rows-and-composition.md),
+  because their member plans are generated and the language lane writes
+  no source for them.
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
-- M8.6 is merged with T-CLIENT-16 passing in a browser, or recorded as
-  waiting for its rulings.
+- M8.6 is merged with T-CLIENT-16 passing in a browser.

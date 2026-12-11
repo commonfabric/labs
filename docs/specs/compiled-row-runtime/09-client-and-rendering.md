@@ -111,7 +111,7 @@ open.
 | `unsubscribe` | Client to server | A subscription number |
 | `event` | Client to server | A client event identifier, the instance and the verb, the owning row where the verb belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
 | `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
-| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, and the outcomes of this session's events that those positions include |
+| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 
@@ -273,9 +273,10 @@ instance of the sub-pattern's template per item.
   bindings in an item belong to that item's row.
 - **CLIENT-41.** In a collection that holds instances of different patterns,
   each item mounts its own plan's template. The plans the client lacks arrive
-  in the same response as the rows. An item whose plan does not export the
-  view the reader asks for is drawn from the reader's minimum interface of
-  DATA-45.
+  in the same response as the rows, whether that is a `first` or a `frame`
+  that adds a member of a plan the client does not hold. An item whose
+  plan does not export the view the reader asks for is drawn from the
+  reader's minimum interface of DATA-45.
 
 ### Pending events
 
@@ -715,17 +716,19 @@ process, with the registered `cf-*` components.
 ## Rulings needed
 
 This module depends on these rows of
-[Rulings needed](08-labels-and-policy.md#rulings-needed): verifying a trusted
-action by recomputing its disclosure set, release on a frame tick to cleared
-viewers, delivering a person's gestures without a cap per pattern, and guest
-frames as opaque functions.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), each of which the
+owner has ruled: verifying a trusted action by recomputing its disclosure
+set, release on a frame tick to cleared viewers, delivering a person's
+gestures without a cap per pattern, guest frames as opaque functions, a
+label check performed by the kernel in the browser on a value computed from
+session-scope rows, and gesture evidence signed with the session
+principal's key by the shell. The last is evidence at the assurance of the
+client shell and the session's key, and the server never mints it.
 
-Three further items may be semantic gaps. They are also in that table:
+One further item is open. It is also in that table:
 
 | Item | Why it needs a ruling |
 | --- | --- |
-| A label check performed by the kernel in the browser, on a value computed from session-scope rows | The render boundary of §18.4 is specified for a renderer the runtime trusts. Here part of the check runs on the viewer's device, from redacted label entries. |
-| Gesture evidence signed with the session principal's key by the shell | §6 states what evidence must establish. Whether a signature by the principal's own client meets it, and at what assurance level, is the specification's to say. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
 
 ## Open questions

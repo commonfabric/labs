@@ -148,6 +148,17 @@ defined once, here or in the module that owns it, and the module is named.
 - **Part.** The rows of a search index in one contribution class, and with
   one set of values where the search is over a filter. A search reads only
   the parts its viewer may read ([15](15-search.md)).
+- **Pattern reference.** A value that names a pattern, with some of its
+  inputs bound. A host that does not name the pattern can store it, pass
+  it on, and make instances from it ([05](05-data-model.md)).
+- **Unavailable.** What a derived value is when it has no value: pending,
+  syncing, refused, error, or obsolete. A computation that reads it does
+  not run, and a guard is the one way to read the reason
+  ([07](07-queries-views-and-rules.md)).
+- **Interface relation.** One row per member of a collection of instances,
+  holding the interface fields its reader lists, orders, filters, or
+  searches by, so that a listing reads no member's plan
+  ([07](07-queries-views-and-rules.md)).
 - **Kept collection.** A computed collection that the author typed
   `Kept<T>`, which the engine stores as a derived relation so that an index
   can be read over it ([02](02-pattern-language.md),

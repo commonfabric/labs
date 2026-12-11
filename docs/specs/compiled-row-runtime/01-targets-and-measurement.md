@@ -135,6 +135,38 @@ Conditions:
 - Each figure is taken at 10,000 and at 100,000 rows (TGT-32), and the
   entries or vectors the search read are printed beside it.
 
+## Mixed-kind targets
+
+A collection whose members are instances of plans its reader does not name
+is held to the targets of the same collection with one plan. These figures
+state that. Today's runtime has no such collection, so they have floors and
+no control (TGT-16).
+
+| Operation | Median | p95 |
+| --- | --- | --- |
+| Cold open of a list of 1,000 messages of 10 plans, from navigation to an interactive first screen of 50 messages | 250 ms | 500 ms |
+| The same when the 50 messages are of 50 plans and the client holds none of them | 250 ms | 500 ms |
+| Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, ordered by a field of the interface | 0.1 ms | 0.4 ms |
+| Wake that board from parked on disk, and return its first window | 15 ms | 40 ms |
+| One event that changes a topic's title, through the durable commit, with the board's order updated | 1.5 ms | 4.0 ms |
+| Adding a topic of a plan the space does not hold, where the process holds the verified plan by its hash, through the shape check and the durable commit | 2.0 ms | 5.0 ms |
+| Shared edit of a topic of a plan the second viewer's client does not hold, from the author's gesture to the second viewer seeing the board's row change | 100 ms | 250 ms |
+
+Conditions:
+
+- The conditions of the end-to-end targets hold for the first, second, and
+  last rows, and those of the server targets for the others.
+- Each figure is taken with 1 plan, 10 plans, 100 plans, and one plan per
+  member, and at 1,000 and 10,000 members (TGT-32). The first figure of
+  each set is the same collection with one plan, and the others are printed
+  beside it.
+- The plan evaluations, the plans loaded on the server, the plans sent to
+  the client, and the rows read are counted and printed beside each
+  figure. A window over fields of the interface loads and evaluates no
+  member plan (VIEW-78).
+- Verifying a plan the process has not seen is measured and printed apart,
+  and is not part of a figure.
+
 ## What the end-to-end budgets leave
 
 At 50 ms per round trip, most of each budget is network time, so the number of
@@ -202,7 +234,10 @@ Eight constraints follow:
 
 A target is measured on a named workload. Each workload is an existing
 pattern, rewritten in [the pattern language](02-pattern-language.md), with a
-fixed data set and a fixed sequence of actions.
+fixed data set and a fixed sequence of actions. "A mixed list" and "A
+mixed board" are the exceptions: they are written for this specification,
+to exercise a collection whose members are of kinds its reader does not
+name.
 
 | Workload | What it is | Targets it covers |
 | --- | --- | --- |
@@ -213,6 +248,8 @@ fixed data set and a fixed sequence of actions.
 | Server operations | One benchmark per row of the server tables, in one process with no client | The server targets within one space and on demand |
 | Many spaces | A join across two spaces, a rule fired across spaces, and a read of 100 spaces in memory and parked | The server targets across spaces |
 | Two servers | Two server processes with an injected round trip: a mirror, a pushed delta, a read across 20 remote spaces, a fenced commit, and a revocation racing each | The server targets across servers |
+| A mixed list | A chat of 1,000 messages that are instances of 10 plans exporting one interface, with one more plan installed while the chat is open. The plans supply the interface's title differently: one stores it, one computes it, one binds it to another instance's output, and one row has it overridden. Members carry different confidentiality and integrity labels and a nested field with a label of its own. Each member's view has a verb and a writable field. | The mixed-kind targets for a list, with the counts of T-DATA-12, T-DATA-9, and T-LABEL-13 |
+| A mixed board | The Topics board at 1,000 and 10,000 topics, where every topic is an instance of a plan that exports the board's minimum (a title, a status, an order, and a text to show) and may be of a different plan: 1, 10, and 100 plans, and one plan per topic. The board lists, orders, filters, and searches by the minimum, a topic is opened, edited, and created, and one create is of a plan the space does not hold. | The mixed-kind targets for a board, and the board's own targets at each number of plans |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
 
 ## How a figure is taken

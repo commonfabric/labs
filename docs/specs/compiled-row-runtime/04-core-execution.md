@@ -362,12 +362,42 @@ branch label, and what the callee adds stays after it returns.
   order carry the join of the existence labels of the rows considered and
   the labels of the fields that the predicate and the order read
   (LABEL-36).
+- **CORE-103.** A lookup of one row in a collection by a reference to it
+  is a _point read_, not a query. It gives an optional whose presence
+  carries that row's existence label, the label of that row's occurrence
+  in the collection, and the reference's link-carried label. No other
+  member's existence, fields, or occurrence is read, and none contributes
+  to the result's label, to the branch label, or to the labels of what the
+  handler then writes. A reference names one row and a row's identifier
+  never changes, so the answer cannot depend on another row. A row has no
+  identifier field (DATA-1), so a reference is the one value that names
+  it. A lookup by any field, including one declared unique, is a query
+  under CORE-56, because which row holds a value depends on every row's
+  field.
+- **CORE-104.** A handler that reaches rows of a collection only through
+  references and point reads has those rows as its read set and its write
+  set, and the collection is not among its inputs for the flow analysis
+  (PLAN-82) or for conflict detection. Binding a collection to a handler
+  adds nothing by itself: what counts is what the handler reads.
 - **CORE-57.** A write, a creation, an outbox entry, and a sent event are
   staged in the run and carry the join of their value's label and the branch
   label. The commit check of
   [Labels and policy](08-labels-and-policy.md#where-checks-run) receives
   that label, the entity, and the position, and never a label that omits the
   branch label.
+- **CORE-102.** A sent event runs after the handler that sent it, in the
+  same batch and the same transaction when its target is in the same
+  space. Its acting principal is the acting principal of the event that
+  caused it (LABEL-24), and the sender's plan is counted in its integrity
+  as the supplier of a reference is (LABEL-46). If it is refused or
+  faults, the event that caused it is refused with it and nothing of
+  either is committed, and the refusal names the sent event's site
+  (LABEL-88). Sent events that send again run the same way, within the
+  originating event's fuel. A sent event whose target is in another space
+  is a separate event there
+  ([Across spaces and servers](12-across-spaces-and-servers.md)). This
+  requirement is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **CORE-58.** A fault ends the run. It carries the branch label joined with
   the labels of the operands that caused it. Everything the run staged is
   discarded: writes, creations with the identifiers and order keys they
@@ -759,6 +789,15 @@ which CORE-20, CORE-21, and CORE-61 remove.
   passes T-CORE-4, and turning it off changes no observation.
 - **T-CORE-15. Time.** Two events submitted a minute apart read times a
   minute apart. No code in the core reads a clock.
+- **T-CORE-17. One item of a list.** A list holds a public item and an item
+  whose existence and fields are confidential. A handler that sets a box on
+  the public item, given the row's reference, given the reference and the list
+  to find it in, and written as one verb for the list, in each case writes a
+  public value, has one row in its read set and its write set, and does not
+  conflict with a concurrent write to the other item. Two worlds that differ
+  only in the confidential item give the same outcome, label, and fuel. The
+  same handler written with a lookup by a title field carries the labels of
+  the titles of the rows considered.
 - **T-CORE-16. Size.** The shipped WebAssembly build is within its ceiling,
   and equals the committed build byte for byte.
 
@@ -790,8 +829,9 @@ This module states no rule about what CFC decides. Two of its mechanisms
 depend on rows of
 [Rulings needed](08-labels-and-policy.md#rulings-needed) in Labels and
 policy: the plan verifier as the trusted component for flow precision
-(CORE-47), and writes through a reference (CORE-42). Until the first is
-ruled, every function's labels are computed dynamically.
+(CORE-47), and writes through a reference (CORE-42). The owner has ruled
+on both, so a function's labels may be derived statically where the
+verifier admits the derivation.
 
 ## Open questions
 
