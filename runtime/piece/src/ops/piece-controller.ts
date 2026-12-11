@@ -5614,13 +5614,33 @@ export class PieceController<T = unknown> {
    * storage or creating module-update authority. Reads retain their normal
    * server-demand semantics. Apply validates retained input and source currency
    * again at commit time.
+   *
+   * With `options.expectedPattern`, the pattern the verdict is about has to be
+   * that one: the pin is compared with the pattern this call loaded to judge
+   * the candidate against, so a piece that moves off it before that read is
+   * refused rather than judged on another pattern.
+   *
+   * @throws PieceSourceChangedError when the pattern the review would read is
+   * not `options.expectedPattern`.
    */
   async checkPattern(
     program: RuntimeProgram,
+    options: { expectedPattern?: { identity: string; symbol: string } } = {},
   ): Promise<PatternCompatibilityReport> {
     await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false });
+    const pinned = options.expectedPattern;
+    if (
+      pinned !== undefined &&
+      (previous.ref.identity !== pinned.identity ||
+        previous.ref.symbol !== pinned.symbol)
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece is on ${previous.ref.identity}#${previous.ref.symbol}, ` +
+          `not the ${pinned.identity}#${pinned.symbol} this check was given.`,
+      );
+    }
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
       program,
       { space: this.#pieces.getSpace(), persist: false },

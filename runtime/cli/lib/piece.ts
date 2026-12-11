@@ -58,7 +58,6 @@ import {
   type PatternUpdateReceipt,
   PieceController,
   PieceInputPathError,
-  piecePatternPointer,
   type PiecePatternRef,
   PiecesController,
   type PieceSourceActionResult,
@@ -2855,22 +2854,14 @@ export async function checkPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
-  const pinned = options.expectedPattern;
-  if (pinned !== undefined) {
-    const current = piecePatternPointer(pieces.runtime, piece.getCell());
-    if (
-      current?.identity !== pinned.identity || current.symbol !== pinned.symbol
-    ) {
-      throw new PieceSourceChangedError(
-        `The piece is on ${
-          current === undefined
-            ? "no pattern"
-            : `${current.identity}#${current.symbol}`
-        }, not the ${pinned.identity}#${pinned.symbol} this check was given.`,
-      );
-    }
-  }
-  return await piece.checkPattern(program);
+  // The pin is compared with the pattern the review reads, so the verdict is
+  // about the pattern the caller pinned.
+  return await piece.checkPattern(
+    program,
+    options.expectedPattern === undefined
+      ? {}
+      : { expectedPattern: options.expectedPattern },
+  );
 }
 
 /** What a piece runs now: the pattern it points at and that pattern's source. */

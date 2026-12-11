@@ -291,6 +291,66 @@ describe("piece-command-actions", () => {
     });
   });
 
+  describe("checkPieceSourceFromCommand() while the piece moves", () => {
+    it("ends with exit status 3 when the piece moves off the `expect` pin before the check reads it", async () => {
+      const card = await create(CARD, { title: "Moving" });
+      const pin = getPieceSourceSnapshot(card.getCell())!.pattern;
+      // The pattern another writer moves the piece onto: CARD with a result
+      // field the candidate, CARD itself, does not have.
+      const moved = program(
+        CARD.files[0].contents.replace(
+          "    addTag,\n",
+          "    addTag,\n    extra: title,\n",
+        ),
+      );
+      expect(moved.files[0].contents).toContain("extra: title");
+      // The other writer lands after the piece is opened for the check and
+      // before the check reads the pattern it judges the candidate against:
+      // the window the check's verdict has to be pinned across.
+      const open = pieces.get.bind(pieces);
+      pieces.get = (async (...args: Parameters<typeof pieces.get>) => {
+        const opened = await open(...args);
+        const check = opened.checkPattern.bind(opened);
+        opened.checkPattern = async (...checkArgs) => {
+          await card.setPattern(moved);
+          return await check(...checkArgs);
+        };
+        return opened;
+      }) as typeof pieces.get;
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const printed: string[] = [];
+      const codes: number[] = [];
+      class ExitSentinel extends Error {}
+      try {
+        await expect(checkPieceSourceFromCommand(
+          { ...target(card.id), expect: `${pin.identity}#${pin.symbol}` },
+          mainPath,
+          {
+            checkPiecePattern: (
+              ...[config, entry, options]: Parameters<typeof checkPiecePattern>
+            ) => checkPiecePattern(config, entry, options, deps),
+            exit: {
+              printError: (message: string) => printed.push(message),
+              exit: (code: number): never => {
+                codes.push(code);
+                throw new ExitSentinel();
+              },
+            },
+          },
+        )).rejects.toThrow(ExitSentinel);
+
+        expect(codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+        expect(printed[0]).toContain(
+          `not the ${pin.identity}#${pin.symbol} this check was given.`,
+        );
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+  });
+
   describe("viewPieceFromCommand()", () => {
     it("renders the piece's view as a tree", async () => {
       const card = await create(CARD, { title: "Viewed" });
