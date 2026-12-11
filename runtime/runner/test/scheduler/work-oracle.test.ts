@@ -36,6 +36,7 @@ function pendingEffectState(nodes: NodeRegistry, effect: Action) {
     isLiveAction: () => true,
     hasActiveDebounceTimer: () => false,
     getNextEligibleRunTime: () => undefined,
+    windowClosesAt: () => undefined,
     isConvergenceHoldActive: () => false,
     isConvergenceBackoffDeferred: () => false,
   } satisfies PullSchedulingState;
@@ -78,10 +79,58 @@ function computationState(nodes: NodeRegistry) {
     },
     hasActiveDebounceTimer: () => false,
     getNextEligibleRunTime: () => undefined,
+    windowClosesAt: () => undefined,
     isConvergenceHoldActive: () => false,
     isConvergenceBackoffDeferred: () => false,
   } satisfies PullSchedulingState;
   return { state, live, pending, asked };
+}
+
+/**
+ * Pull-scheduling state over one invalid computation, `computation`, that has
+ * already run and whose re-run is deferred for 50 milliseconds, by a debounce
+ * window when `window` is set and by a backoff otherwise, and demanded by an
+ * effect when `demanded` is set.
+ */
+function deferredComputationState(
+  { demanded, window }: { demanded: boolean; window: boolean },
+) {
+  const nodes = new NodeRegistry();
+  const computation: Action = function computation() {};
+  nodes.register(computation, "computation");
+  nodes.setStatus(computation, "invalid");
+  const effects = new Set<Action>();
+  const pullRunnable = {
+    effects,
+    isDemandedPullComputation: () => demanded,
+    shouldRunFirstPullComputationInDemandContext: () => false,
+    isThrottled: () => false,
+    isDebouncedComputationWaiting: () => window,
+  };
+  const state = {
+    nodes,
+    pending: new Set<Action>(),
+    effects,
+    materializerIndex: {
+      scopeKeyIdentity: () => ({ principal: "did:test:oracle" }),
+      materializersByEntity: new Map(),
+      effects,
+      getMaterializerWriteEnvelopes: () => undefined,
+      isMaterializer: () => false,
+    },
+    pendingPullRunnableState: pullRunnable,
+    dirtyPullRunnableState: pullRunnable,
+    dirtyPullRunnableStateWithDebounce: pullRunnable,
+    isLiveAction: () => demanded,
+    hasActiveDebounceTimer: () => window,
+    getNextEligibleRunTime: (_action: Action, now?: number) =>
+      (now ?? performance.now()) + 50,
+    windowClosesAt: (_action: Action, now: number) =>
+      window ? now + 50 : undefined,
+    isConvergenceHoldActive: () => true,
+    isConvergenceBackoffDeferred: () => false,
+  } satisfies PullSchedulingState;
+  return { state, computation };
 }
 
 /** Registers one never-ran computation per name, in order. */
@@ -299,6 +348,44 @@ describe("work-oracle", () => {
         runnableNow: true,
         deferredIdleBlocking: false,
       });
+    });
+
+    it("lists a demanded re-run a debounce defers, which idle() does not wait for", () => {
+      const { state, computation } = deferredComputationState({
+        demanded: true,
+        window: true,
+      });
+      const assessment = assessPullWork(state);
+
+      expect(assessment.runnableNow).toBe(false);
+      expect(assessment.nextWakeAt).toBeDefined();
+      expect(assessment.windowHeld).toEqual(
+        new Map([[computation, assessment.nextWakeAt]]),
+      );
+      expect(assessment.deferredIdleBlocking).toBe(false);
+    });
+
+    it("lists nothing for a deferred re-run that nothing demands", () => {
+      const { state } = deferredComputationState({
+        demanded: false,
+        window: true,
+      });
+
+      expect(assessPullWork(state)).toEqual({
+        runnableNow: false,
+        deferredIdleBlocking: false,
+      });
+    });
+
+    it("lists nothing for a demanded re-run a backoff defers", () => {
+      const { state } = deferredComputationState({
+        demanded: true,
+        window: false,
+      });
+      const assessment = assessPullWork(state);
+
+      expect(assessment.nextWakeAt).toBeDefined();
+      expect(assessment.windowHeld).toBeUndefined();
     });
 
     it("returns no work for a pending effect that was never registered", () => {

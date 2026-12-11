@@ -229,6 +229,7 @@ import {
   WakeShaper,
 } from "./wake-shaping.ts";
 import {
+  assessPullWork,
   type DirtyPullRunnableState,
   type DirtyPullRunnableStateWithDebounce,
   hasIdleBlockingDeferredPullWork as hasIdleBlockingDeferredPullWorkState,
@@ -1182,6 +1183,40 @@ export class Scheduler {
    */
   isIdleWithPendingCommits(): boolean {
     return this.#quiescenceBlocker(true) === undefined;
+  }
+
+  /**
+   * Waits out the throttle and debounce windows holding back runs of work an
+   * effect observes. Resolves `true` once an idle episode has ended after the
+   * last of those windows closed or none of those runs is held any longer.
+   * Resolves `false` when no such run is held, or when no wake is armed to
+   * end one or the scheduler is disposed before that, so a caller that
+   * repeats it while it resolves `true` cannot spin. A window on a re-run of
+   * an already-ran computation lets `idle()` pass.
+   */
+  async waitOutWindows(): Promise<boolean> {
+    if (this.#disposed) return false;
+    const { windowHeld } = assessPullWork(this.#pullSchedulingState);
+    if (windowHeld === undefined) return false;
+    let until = -Infinity;
+    for (const closesAt of windowHeld.values()) {
+      until = Math.max(until, closesAt);
+    }
+    const stillHeld = (now: number) => {
+      for (const action of windowHeld.keys()) {
+        if (this.#gates.windowClosesAt(action, now) !== undefined) return true;
+      }
+      return false;
+    };
+    while (!this.#disposed && this.#gates.hasWakeTimer()) {
+      const now = performance.now();
+      if (now >= until || !stillHeld(now)) return true;
+      // Released when an idle episode ends. A node that becomes eligible
+      // during the pass that ends it is runnable by then, so the caller's
+      // next settle runs it.
+      await new Promise<void>((resolve) => this.#idlePromises.push(resolve));
+    }
+    return false;
   }
 
   /**
@@ -3765,6 +3800,7 @@ export class Scheduler {
         this.#gates.hasActiveDebounceTimer(action),
       getNextEligibleRunTime: (action, now) =>
         this.#getNextEligibleRunTime(action, now),
+      windowClosesAt: (action, now) => this.#gates.windowClosesAt(action, now),
       // Engaged only while an initial rehydration is being applied (synchronous
       // post-phase-7). MUST NOT read backgroundTasks: that set holds work such
       // as an event-driven piece start (events.ts) or a sidecar pattern launch,

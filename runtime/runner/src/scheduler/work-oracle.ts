@@ -70,6 +70,12 @@ export interface PullSchedulingState {
     now: number,
   ) => number | undefined;
 
+  /**
+   * Returns when a throttle or debounce window holding `action` back closes,
+   * as of the caller's clock sample.
+   */
+  readonly windowClosesAt: (action: Action, now: number) => number | undefined;
+
   // Per-action escape valve for convergence-backoff-deferred work. Keeping the
   // episode count on the gated node prevents one non-settling subgraph from
   // releasing idle() for an unrelated future convergence wave.
@@ -242,6 +248,14 @@ export interface PullWorkAssessment {
    * deferred reruns must not block idle() through their window.
    */
   readonly deferredIdleBlocking: boolean;
+
+  /**
+   * Each deferred idle-relevant node whose run a throttle or debounce window
+   * holds back, re-runs of already-ran computations included, with the time
+   * that window closes. `runtime.settled()` waits these out; `idle()` waits
+   * only for those `deferredIdleBlocking` counts.
+   */
+  readonly windowHeld?: ReadonlyMap<Action, number>;
 }
 
 export function assessPullWork(
@@ -252,6 +266,7 @@ export function assessPullWork(
   const now = performance.now();
   let nextWakeAt: number | undefined;
   let deferredIdleBlocking = false;
+  let windowHeld: Map<Action, number> | undefined;
 
   const futureRunWaitsForIdle = (action: Action): boolean => {
     // Escape valve: once a non-settling episode has spent its backoff-pass
@@ -290,6 +305,11 @@ export function assessPullWork(
         ? nextEligibleAt
         : Math.min(nextWakeAt, nextEligibleAt);
       deferredIdleBlocking ||= futureRunWaitsForIdle(action);
+      const closesAt = state.windowClosesAt(action, now);
+      if (closesAt !== undefined) {
+        windowHeld ??= new Map();
+        windowHeld.set(action, closesAt);
+      }
     }
   };
 
@@ -346,6 +366,7 @@ export function assessPullWork(
     runnableNow,
     ...(nextWakeAt !== undefined ? { nextWakeAt } : {}),
     deferredIdleBlocking,
+    ...(windowHeld !== undefined ? { windowHeld } : {}),
   };
 }
 

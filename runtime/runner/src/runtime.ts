@@ -2709,7 +2709,10 @@ export class Runtime {
    * others. This is the "wait for everything, including async builtin I/O"
    * companion to `idle()` (which intentionally returns before that I/O so
    * handlers don't block on the network). Bounded: a builtin whose result
-   * re-triggers more async work converges in a few rounds.
+   * re-triggers more async work converges in a few rounds. It also waits out
+   * each throttle or debounce window that holds back a re-run of work an
+   * effect observes, as a round of its own: a loop that keeps re-arming a
+   * window holds this for at most `maxRounds` rounds.
    */
   async settled(maxRounds = 50): Promise<void> {
     for (let round = 0; round < maxRounds; round++) {
@@ -2723,8 +2726,11 @@ export class Runtime {
       // Work queued while storage synced is work the barrier above has
       // stopped watching.
       if (!this.scheduler.isIdleWithPendingCommits()) continue;
-      if (this.#pendingAsyncWork.size === 0) return;
-      await Promise.allSettled([...this.#pendingAsyncWork.keys()]);
+      if (this.#pendingAsyncWork.size > 0) {
+        await Promise.allSettled([...this.#pendingAsyncWork.keys()]);
+      } else if (!await this.scheduler.waitOutWindows()) {
+        return;
+      }
     }
   }
 
@@ -2900,6 +2906,10 @@ export class Runtime {
       // closing path skips it because a caller who let the store close has no
       // reader left to mislead, and waiting on the network in every teardown is a
       // real cost; here the caller is about to read what this runtime wrote.
+      // It waits out the throttle and debounce windows holding back an
+      // observed re-run for the same reason: the cancellation below would drop
+      // that re-run, and the store would keep output its inputs no longer give.
+      // Windows met one after another add up.
       //
       // BEFORE the cancellation below, not after: `stopAll()` and
       // `scheduler.dispose()` would cut a writeback's reactive cascade midway,

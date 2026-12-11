@@ -1281,6 +1281,18 @@ the bound is exhausted, `idle()` resolves while retry wakes continue at their
 rate-limited cadence; every actual idle boundary resets the episode counters so
 a later, unrelated demand wave receives its own full convergence allowance.
 
+`runtime.settled()` waits out what `idle()` lets pass. Once its commit-aware
+rounds are quiet, it asks the scheduler for the deferred nodes that `idle()`
+tracks whose run a throttle or debounce window holds back, re-runs of
+already-ran computations included, as a `wish` re-run is held after its inputs
+change. It waits until an idle episode ends after the last of those windows
+closes, then settles again, and repeats while a window still holds such a run
+back, at most `maxRounds` times. A chain of windows, or paths that converge
+through windows of different lengths, are followed to the end; a loop that
+keeps re-arming a window holds `settled()` for `maxRounds` windows. A backoff
+alone does not hold `settled()`, though one that outlasts a window on the same
+node lengthens the wait for it.
+
 A disposed scheduler releases idle waiters — those already parked, at dispose,
 and any requested afterwards. Quiescence is final once nothing can run again,
 and the conditions above are all reached through the execute loop, which a
