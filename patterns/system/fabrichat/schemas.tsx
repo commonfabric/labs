@@ -495,10 +495,14 @@ export interface ChatRoomLink {
   participants?: ManagerProfileCell[];
 
   /**
-   * Declared and never read: a room offers no `roster`. The manager's streams
-   * take events whose rooms are typed by this, so it stays declared to keep
-   * the event shapes those streams accept.
+   * Declared and never read: a room offers no `roster`. It is kept only for
+   * the compatibility of the manager's stream schemas: the streams take events
+   * whose rooms this types, so removing it changes the event shapes the
+   * manager's contract, and Home's through it, accept.
    */
+  // TODO(chat-room-link-roster): Remove once the manager's and Home's
+  // contracts take a declared break at these event paths, which for Home, a
+  // required pattern, needs a named override.
   roster?: ManagerProfileCell[];
 }
 
