@@ -1199,6 +1199,31 @@ describe("prompt-loop with browser sessions", () => {
       });
     });
 
+    it("leaves the person's messages with the driver while a run started on the job's last turn works, which no turn of the job's agent is left to read", async () => {
+      const { loop } = jobLoop(
+        new FakeBrowserHost(),
+        [
+          toolCallTurn("call-start", "start_browsing", {
+            task: "Find blue socks.",
+          }),
+          toolCallTurn("call-list", "browser_sessions", { action: "list" }),
+          finalTurn("Shop A has them."),
+        ],
+        [],
+      );
+      const pending = [{ content: "Only wool ones.", authorizedBy: INTENT }];
+      let asked = 0;
+
+      await expect(loop.runPrompt({
+        prompt: "find me blue socks",
+        maxModelTurns: 1,
+        takeMessages: () => ++asked === 1 ? [] : pending.splice(0),
+      })).rejects.toThrow("max model turns");
+
+      expect(asked).toBe(1);
+      expect(pending).toHaveLength(1);
+    });
+
     it("denies the job's agent a run's answer whose label its read ceiling does not admit, and gives it one whose label it admits", async () => {
       const answerUnder = async (reader: string) => {
         const { loop } = jobLoop(

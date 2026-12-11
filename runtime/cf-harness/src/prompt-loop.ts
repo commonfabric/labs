@@ -4315,10 +4315,12 @@ export class CfHarnessPromptLoop {
             : undefined;
         },
         runMain: (spec, signal, parentToolCallId) => {
+          // A message the run takes is held for the agent's next turn, so on
+          // its last turn the run takes none, and the driver keeps them.
           const take = options.takeMessages;
           return this.#runBrowsingMain(starter, spec, {
             ...childOptions(signal, parentToolCallId),
-            ...(take !== undefined
+            ...(take !== undefined && modelTurns < maxModelTurns
               ? { takeMessages: () => take(modelTurns) }
               : {}),
           });

@@ -1192,7 +1192,10 @@ policy admit that label.
   that never changes. A job's receipts are listed whenever it has any.
 - **Messages.** Every message to a job that may start runs reaches its agent,
   with the intent the runner minted over it. A message that arrives while a
-  run works stops the run, and the agent reads it at its next turn. The agent
+  run works stops the run, and the agent reads it at its next turn. A run
+  started on the agent's last turn takes no message, since no turn is left to
+  read it, and the message stays with the runner, as one does that arrives
+  as a job ends. The agent
   gives a message to a browsing run on the terms of a task text: it starts the
   run again, with `continues: true`, to go on from the run it started last,
   which keeps that run's count of needs. What the person declined in a run

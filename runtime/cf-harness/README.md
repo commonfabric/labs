@@ -4065,15 +4065,17 @@ one site, held until the main agent opens a locked-down session there. Each
 start, refused or not, is recorded in a `start` receipt. The run's answer, the
 main agent's final text, returns with the label of everything it read, and the
 agent observes it only where its read ceiling admits that label. A message to
-the job reaches its agent: one that arrives while a run works stops the run, and
-the agent may give it to the run by starting it again with `continues: true`;
-the run state records where the latest run is (`browsingRun`), and a follow-up
-carries that, so a later job's agent goes on from it too, when it browsed for
-the same person in the same browsing scope and its transcript is all labeled.
-The run state of a browsing run records whose browsing it does and in which
-scope (`browses`), and the harness refuses to continue or resume such a run as a
-job. A job's report keeps the label of all its run read, as `resultLabel`, and
-the runner stores each turn's text and each receipt with its label.
+the job reaches its agent: one that arrives while a run works stops the run,
+unless the run started on the agent's last turn, when the run goes on and the
+message stays with the driver; the agent may give it to the run by starting it
+again with `continues: true`; the run state records where the latest run is
+(`browsingRun`), and a follow-up carries that, so a later job's agent goes on
+from it too, when it browsed for the same person in the same browsing scope and
+its transcript is all labeled. The run state of a browsing run records whose
+browsing it does and in which scope (`browses`), and the harness refuses to
+continue or resume such a run as a job. A job's report keeps the label of all
+its run read, as `resultLabel`, and the runner stores each turn's text and each
+receipt with its label.
 
 A job that may browse holds each payment card number the person wrote as a
 reference that no model reads (`src/browsing/card-numbers.ts`): 13 to 19 digits
