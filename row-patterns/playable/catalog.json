@@ -86,6 +86,10 @@
     "predict": false,
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/home-v4.json",
+        "digest": "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992"
+      },
+      {
         "path": "row-patterns/playable/history/home-v3.json",
         "digest": "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5"
       },

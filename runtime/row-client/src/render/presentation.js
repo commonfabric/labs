@@ -170,7 +170,9 @@ export function topicModel(
     loaded?.key !== selectedTopic;
   const boardRow = waitingForDetail && fresh && !detailError
     ? all.find(({ $key }) => $key === selectedTopic) ??
-      matches?.find(({ $key }) => $key === selectedTopic)
+      matches?.find(({ $key }) => $key === selectedTopic) ??
+      supplemental.find(({ $key }) => $key === selectedTopic) ??
+      (topicDetail?.key === selectedTopic ? topicDetail.link : undefined)
     : undefined;
   const preview = boardRow && {
     $key: boardRow.$key,

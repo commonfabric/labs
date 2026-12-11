@@ -21,6 +21,8 @@ const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b0
 const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
 pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
 
+pub(super) const HOME_V5: &str = "3a9cb60c3cc56940e100cd7a8777e51a3ef40b664e36dac57f5ba03fd9e62e35";
+
 const ONLINE_ROW_LIMIT: usize = 512;
 const ONLINE_BYTES_LIMIT: usize = 4 * 1024 * 1024;
 const ONLINE_FIELD_LIMIT: usize = 16;
@@ -933,7 +935,8 @@ impl Program {
             (LUNCH_V3, LUNCH_V5 | LUNCH_V6 | LUNCH_V7) => LUNCH_V4,
             (LUNCH_V4, LUNCH_V6 | LUNCH_V7) => LUNCH_V5,
             (LUNCH_V5, LUNCH_V7) => LUNCH_V6,
-            (HOME_V2, HOME_V4) => HOME_V3,
+            (HOME_V2, HOME_V4 | HOME_V5) => HOME_V3,
+            (HOME_V3, HOME_V5) => HOME_V4,
             (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => {
                 FABRICHAT_V3
             }
@@ -1089,6 +1092,17 @@ fn classify_upgrade(
             ));
         }
         return Ok((changes, vec![action.into()]));
+    }
+    if before.digest == HOME_V4 && after.digest == HOME_V5 {
+        if !changes.is_empty()
+            || before.plan["initial"] != after.plan["initial"]
+            || before.predict != after.predict
+            || before.private_space != after.private_space
+            || before.layout_source != after.layout_source
+        {
+            return Err(refused("The favorites upgrade changes existing storage"));
+        }
+        return Ok((changes, vec!["addFavorite".into(), "removeFavorite".into()]));
     }
     if before.digest == HOME_V3 && after.digest == HOME_V4 {
         // The two new actor-scoped relations start empty. The original profile remains in place.
@@ -1486,7 +1500,7 @@ impl Store {
         }
         if matches!(
             (old.digest.as_str(), next.digest.as_str()),
-            (HOME_V2, HOME_V3) | (HOME_V3, HOME_V4)
+            (HOME_V2, HOME_V3) | (HOME_V3, HOME_V4) | (HOME_V4, HOME_V5)
         ) && (workload != "home" || !defaults.is_empty())
         {
             return Err(refused(

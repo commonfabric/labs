@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Keeping a room favorite and undoing a check](development/2026-12-10-compiled-row-room-favorites-and-undo.md) — 2026-12-10, stable room links, navigation previews and conditional Checklist undo.
+
 - [Recording a lunch visit and recovering peer delivery](development/2026-12-10-compiled-row-visits-and-peer-recovery.md) — 2026-12-10, vote snapshots, stalled mirrors, destination restore and saturated local writes.
 
 - [Showing one FabriChat reply in two places](development/2026-12-10-compiled-row-thread-placement-and-upgrades.md) — 2026-12-10, component authority, kept projections, online layout migration and checkpoint pressure.

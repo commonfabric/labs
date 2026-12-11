@@ -526,6 +526,17 @@ async fn commit(
     Ok((status, Json(turn.reply)).into_response())
 }
 
+async fn undo_checklist(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(request): Json<store::checklist_undo::Request>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let turn = app.sequencer.undo(token, request).await?;
+    let status = StatusCode::from_u16(turn.status).map_err(Failure::internal)?;
+    Ok((status, Json(turn.reply)).into_response())
+}
+
 async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let actor = app
@@ -1084,6 +1095,7 @@ fn routes(app: App) -> Router {
         .route("/api/search", get(search_topics))
         .route("/api/search/subscribe", get(subscription::search))
         .route("/api/event", post(commit))
+        .route("/api/checklist/undo", post(undo_checklist))
         .route("/api/effects", post(effects::queue))
         .route("/api/effects/{id}", get(effects::status))
         .route("/api/effects/{id}/dispatch", post(effects::dispatch))

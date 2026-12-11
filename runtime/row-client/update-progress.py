@@ -97,7 +97,7 @@ P An authored write report identifies the source read and destination, calls the
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
-D Chromium exercises the four workloads, independent users and browser recovery.
+P Chromium exercises the four workloads, independent users, browser recovery and navigation. The single-response cold-open and trusted-gesture acceptance cases remain open.
 D The template renderer mounts keyed controls and updates them from authorized views.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
@@ -127,7 +127,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
 P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. General transforms, undo and retention decisions remain open.
-P An operator can checkpoint a public Checklist, run an independent fork and compare both histories. General undo, labeled branches and merge remain open.
+P An operator can checkpoint, fork and compare a public Checklist. Its current writer can undo their own retained check through the host API. The history window is 257 Checklist batches. Labeled undo, merge and general branches remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.
 P Rewrites and the pattern-rewrite skill exist. Broader author trials remain open.

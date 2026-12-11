@@ -98,6 +98,33 @@ async function run(origin, mode) {
     await page.getByText("Path checklist item", { exact: true }).waitFor();
 
     await page.goto(`${origin}/${name}/home`);
+    const spaces = page.getByRole("region", { name: "Spaces" });
+    const favorites = page.getByRole("link", {
+      name: "Favorites",
+      exact: true,
+    });
+    await spaces.waitFor();
+    assert.equal(
+      new URL(await favorites.getAttribute("href"), page.url()).pathname,
+      "/" + name + "/home",
+    );
+    const homeRequests = [];
+    const countHomeRequests = (request) => {
+      if (
+        request.isNavigationRequest() ||
+        new URL(request.url()).pathname.endsWith("/api/first")
+      ) {
+        homeRequests.push(request.url());
+      }
+    };
+    page.on("request", countHomeRequests);
+    await favorites.click();
+    await page.getByRole("region", { name: "Favorites" }).waitFor();
+    assert.equal(new URL(page.url()).search, "?tab=favorites");
+    await page.goBack();
+    await spaces.waitFor();
+    page.off("request", countHomeRequests);
+    assert.deepEqual(homeRequests, []);
     await page.getByLabel("Private room name").fill("Path owner room");
     await page.getByRole("button", { name: "Create private room" }).click();
     await headline(page, "Path owner room").waitFor();

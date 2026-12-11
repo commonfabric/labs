@@ -609,13 +609,13 @@ function showTopicScreen(key) {
   closeTopicStream();
   const state = record("topics");
   selectedTopic = key;
-  state.topicDetail = key === null
-    ? { key, error: "Unknown topic" }
-    : undefined;
   if (key !== undefined) closeTopicSearch();
   if (key) {
     void openTopic(key, false);
   } else {
+    state.topicDetail = key === null
+      ? { key, error: "Unknown topic" }
+      : undefined;
     if (
       key === undefined && state.search?.query !== undefined && !searchStream
     ) {
@@ -801,17 +801,21 @@ async function openTopic(key, navigate = true) {
   if (navigate) {
     const number = key.match(/^\[([1-9]\d*)\]$/)?.[1];
     if (number && addressSpace && addressModule) {
-      visitTopicPath(addressModule.topicPath(addressSpace, number));
+      visitPath(addressModule.topicPath(addressSpace, number));
     } else if (number) location.hash = "topics?number=" + number;
     return;
   }
   const state = record("topics");
   selectedTopic = key;
   const previous = state.topicDetail?.topic;
+  const linked = previous?.mentions?.find((row) => row.key === key) ??
+    previous?.backlinks?.find((row) => row.key === key);
   const pending = {
     key,
     loading: true,
     topic: previous?.key === key ? previous : undefined,
+    // A link in the open discussion can already name an off-window topic.
+    link: linked && { $key: key, number: linked.number, title: linked.title },
   };
   state.topicDetail = pending;
   render();
@@ -916,12 +920,12 @@ function invokePresentationAction(verb, args) {
   }
 }
 
-function visitTopicPath(path) {
+function visitPath(path) {
   history.pushState(null, "", path);
   route();
 }
 
-function followTopicLink(event) {
+function followPath(event) {
   const link = event.currentTarget;
   if (
     event.defaultPrevented || event.button !== 0 || event.metaKey ||
@@ -929,7 +933,7 @@ function followTopicLink(event) {
     link.hasAttribute("download") || link.target && link.target !== "_self"
   ) return;
   event.preventDefault();
-  visitTopicPath(link.href);
+  visitPath(link.href);
 }
 
 function linkCanonicalDestinations() {
@@ -938,7 +942,7 @@ function linkCanonicalDestinations() {
     const board = content.querySelector('.topic-back[href="#topics"]');
     if (board) {
       board.href = addressModule.topicBoardPath(addressSpace);
-      board.onclick = followTopicLink;
+      board.onclick = followPath;
     }
     for (const link of content.querySelectorAll('a[href^="#topics?number="]')) {
       const number = new URLSearchParams(link.hash.split("?", 2)[1]).get(
@@ -946,20 +950,31 @@ function linkCanonicalDestinations() {
       );
       if (number) {
         link.href = addressModule.topicPath(addressSpace, number);
-        link.onclick = followTopicLink;
+        link.onclick = followPath;
       }
     }
     return;
   }
   if (workload !== "home") return;
+  for (const tab of content.querySelectorAll("a[data-home-tab]")) {
+    const url = new URL(location.href);
+    url.hash = "";
+    if (tab.dataset.homeTab === "spaces") url.searchParams.delete("tab");
+    else url.searchParams.set("tab", tab.dataset.homeTab);
+    tab.href = url.href;
+    tab.onclick = followPath;
+  }
   for (
-    const link of content.querySelectorAll('a[href^="#fabrichat?instance="]')
+    const link of content.querySelectorAll(
+      'a[href="#fabrichat"], a[href^="#fabrichat?instance="]',
+    )
   ) {
     const room = new URLSearchParams(
       link.hash.slice(link.hash.indexOf("?") + 1),
     )
       .get("instance");
-    if (room) link.href = addressModule.roomPath(addressSpace, room);
+    link.href = addressModule.roomPath(addressSpace, room ?? undefined);
+    link.onclick = followPath;
   }
 }
 
@@ -1110,7 +1125,7 @@ function render() {
     content.dataset.template = "built-in";
   } else mounted.update(legacyTemplates.models[workload](view, context));
   if (workload === "lunch_poll") showPollPeriod(state.view.period);
-  if (workload === "home") showHomeTab(location.hash.split("?", 2)[1]);
+  if (workload === "home") showHomeTab();
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
   }
@@ -1152,9 +1167,12 @@ async function openInstalled(generation) {
   }
 }
 
-function showHomeTab(query) {
-  const tab = new URLSearchParams(query).get("tab") === "profile"
-    ? "profile"
+function showHomeTab() {
+  const query = addressSpace ? location.search : location.hash.split("?", 2)[1];
+  const requested = new URLSearchParams(query).get("tab");
+  const tab = requested === "profile" ||
+      requested === "favorites" && content.querySelector(".home-favorites")
+    ? requested
     : "spaces";
   content.dataset.homeTab = tab;
   for (const link of content.querySelectorAll("[data-home-tab]")) {
@@ -1214,7 +1232,7 @@ function changeRoute() {
     : startupPatterns.keys().next().value;
   const next = validPatternId(requested) ? requested : preferred;
   if (next === "home") {
-    showHomeTab(search);
+    showHomeTab();
     if (workload === "home" && record("home").fresh) return;
   } else delete content.dataset.homeTab;
   if (next === "topics" && workload === "topics" && record("topics").fresh) {

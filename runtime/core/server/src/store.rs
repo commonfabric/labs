@@ -17,6 +17,7 @@ mod event_source;
 mod fabrichat_reactions;
 mod image;
 pub(crate) use image::Candidate as ImageCandidate;
+pub(crate) mod checklist_undo;
 mod ingress;
 mod installed;
 mod kept_rows;
@@ -537,6 +538,7 @@ impl Store {
                FOREIGN KEY(workload,scope) REFERENCES spaces(workload,scope)
              );",
         )?;
+        checklist_undo::install(&db)?;
         if version == 0 {
             let tx = db.transaction()?;
             tx.execute_batch(
@@ -748,6 +750,22 @@ impl Store {
     /// Process one space's arrivals in order. A store failure rolls back
     /// earlier events in the transaction before any response is released.
     pub(crate) fn submit(&mut self, batch: &[Admission]) -> Result<Vec<Result<Turn>>> {
+        self.submit_inner(batch, None)
+    }
+
+    pub(crate) fn submit_undo(
+        &mut self,
+        admission: &Admission,
+        undo: &checklist_undo::Request,
+    ) -> Result<Vec<Result<Turn>>> {
+        self.submit_inner(std::slice::from_ref(admission), Some(undo))
+    }
+
+    fn submit_inner(
+        &mut self,
+        batch: &[Admission],
+        undo: Option<&checklist_undo::Request>,
+    ) -> Result<Vec<Result<Turn>>> {
         let actors = batch
             .iter()
             .map(|entry| {
@@ -830,6 +848,7 @@ impl Store {
                         writer: &mut self.writer,
                         fixture: self.effect_fixture.as_deref(),
                         rules: &self.rules,
+                        undo,
                     },
                 )
             });
@@ -1087,6 +1106,7 @@ struct CommitResources<'a> {
     writer: &'a mut Writer,
     fixture: Option<&'a crate::effects::Fixture>,
     rules: &'a [crate::rules::Rule],
+    undo: Option<&'a checklist_undo::Request>,
 }
 
 fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
@@ -1312,10 +1332,25 @@ fn apply_event(
         writer,
         fixture,
         rules,
+        undo,
     }: CommitResources<'_>,
 ) -> Result<Turn> {
     let event = &admission.event;
     let name = event.workload.as_str();
+    if undo.is_some()
+        && (event.instance.is_some()
+            || !scope.is_empty()
+            || admission.incoming.is_some()
+            || admission.fence.is_some()
+            || admission.attachments.is_some()
+            || !rules.is_empty()
+            || !checklist_undo::allowed(tx, program, name)?)
+    {
+        return Err(Failure::new(
+            403,
+            "Undo requires the local public Checklist fixture",
+        ));
+    }
     let attachments = admission.attachments.as_ref();
     let composing = name == "fabrichat"
         && matches!(
@@ -1328,20 +1363,31 @@ fn apply_event(
         return Err(Failure::new(422, "Message attachment bundle unavailable"));
     }
     let mut revision = open_space(tx, name, scope, program)?;
-    let request = match attachments {
-        Some(bundle) => json!([event.action, event.args, bundle.fingerprint()]),
-        None => json!([event.action, event.args]),
+    let request = if let Some(undo) = undo {
+        json!([undo.original_event_id])
+    } else {
+        match attachments {
+            Some(bundle) => json!([event.action, event.args, bundle.fingerprint()]),
+            None => json!([event.action, event.args]),
+        }
     }
     .to_string();
     let receipt_sql = "SELECT request,status,response FROM receipts
                         WHERE workload=? AND scope=? AND actor=? AND action=? AND event_id=?";
-    let prior: Option<(String, u16, String)> = tx
-        .query_row(
+    let prior: Option<(String, u16, String)> = if undo.is_some() {
+        tx.query_row(
+            "SELECT request,status,response FROM crr_checklist_undo_receipts WHERE actor=? AND event_id=?",
+            params![actor.id,event.id.to_string()],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).optional()?
+    } else {
+        tx.query_row(
             receipt_sql,
             params![name, scope, actor.id, event.action, event.id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
-        .optional()?;
+        .optional()?
+    };
     if let Some((saved, status, reply)) = prior {
         if request != saved {
             return Err(Failure::new(
@@ -1369,7 +1415,15 @@ fn apply_event(
     } else {
         None
     };
-    let args = bind_child_args(tx, program, name, scope, actor, event)?;
+    let undo_outcome = undo
+        .map(|request| checklist_undo::prepare(tx, &actor.id, request))
+        .transpose()?;
+    let restored = matches!(undo_outcome, Some(checklist_undo::Outcome::Restore(_)));
+    let skipped = matches!(undo_outcome, Some(checklist_undo::Outcome::Changed));
+    let args = match undo_outcome {
+        Some(checklist_undo::Outcome::Restore(args)) => std::borrow::Cow::Owned(args),
+        _ => bind_child_args(tx, program, name, scope, actor, event)?,
+    };
     let ingress = writer.take();
     #[cfg(test)]
     crash_tests::point("assigned");
@@ -1396,7 +1450,14 @@ fn apply_event(
     } else {
         None
     };
-    let (output, request_site) = if archived_edit {
+    let (output, request_site) = if skipped {
+        (json!({"ok":true,"patches":[]}), None)
+    } else if undo.is_some() && !restored {
+        (
+            json!({"ok":false,"error":{"code":"undo_unavailable","message":"Undo input is unavailable"}}),
+            None,
+        )
+    } else if archived_edit {
         (
             json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}}),
             None,
@@ -1493,6 +1554,9 @@ fn apply_event(
             false,
         )
     };
+    if undo.is_some() && status == 200 {
+        reply["undo"] = json!(if skipped { "skipped" } else { "restored" });
+    }
     if changed && scope.is_empty() && !rules.is_empty() && public_rules::is_public(program) {
         public_rules::stage(
             tx,
@@ -1522,7 +1586,13 @@ fn apply_event(
     if let Some(effect_id) = effect_id {
         reply["effectId"] = json!(effect_id);
     }
-    tx.execute(
+    if undo.is_some() {
+        tx.execute(
+            "INSERT INTO crr_checklist_undo_receipts(actor,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?)",
+            params![actor.id,event.id.to_string(),request,status,reply.to_string(),ingress.to_be_bytes()],
+        )?;
+    } else {
+        tx.execute(
         "INSERT INTO receipts(workload,scope,actor,action,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?,?,?,?)",
         params![
             name,
@@ -1535,7 +1605,9 @@ fn apply_event(
             reply.to_string(),ingress.to_be_bytes()
         ],
     )?;
+    }
     if let Some(index) = request_site
+        && undo.is_none()
         && admission.incoming.is_none()
         && admission.fence.is_none()
         && scope.is_empty()
@@ -1709,7 +1781,7 @@ fn apply(
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
-        (crate::HOME_PLAN, upgrade::HOME_V4, true),
+        (crate::HOME_PLAN, upgrade::HOME_V5, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V7, false),
     ] {

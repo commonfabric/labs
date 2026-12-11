@@ -185,9 +185,22 @@ both operations or selecting a field of the wrong type is refused.
 - **Tests.** T-LIFE-8.
 - **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
 
-On the implementation fork an operator can checkpoint the supported public Checklist,
-start a fork with fresh credentials and compare changes on both sides. General
-branches, merge replay, undo and recovery still need the acceptance cases above.
+An operator can checkpoint the supported public Checklist, start a fork
+with fresh credentials, and compare changes on both sides.
+
+The exact local, unlabeled Checklist also supports an authenticated
+`POST /api/checklist/undo` with an `id` and `originalEventId`. The
+host keeps receipts for this operation separately from authored verbs.
+It restores the `done`
+column from the prior-row log through the ordinary `check` handler,
+with the undo caller's current writer authorization and its own durable
+receipt. A newer patch to the row produces a retained skipped outcome,
+even if a later writer put the same value back. The original receipt and
+any other rows remain intact. The guard reads at most 257 recent batch
+records from the indexed Checklist history and requires an original check attributable to a single-event
+batch. Labeled stores, rules, remote and fenced admissions, and other
+plans are outside this fixture. General undo across retained history,
+redo, branch overlays, merge replay, and owner recovery remain open.
 
 ### M11.4 The transition tool
 

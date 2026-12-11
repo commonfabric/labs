@@ -57,6 +57,11 @@ interface PersonalRoom extends Statement {
   id: string;
 }
 
+interface Favorite extends Statement {
+  roomId: string;
+  shared: boolean;
+}
+
 interface Home {
   rooms: PerSpace<LocalRelation<Room, "owner">>;
   profiles: PerUser<Writable<Profile | null>>;
@@ -64,6 +69,7 @@ interface Home {
   selectedProfiles: PerUser<Writable<ProfileSelection | null>>;
   activations: PerUser<Writable<Activation | null>>;
   privateRooms: PerUser<LocalRelation<PersonalRoom, "issuer", "issuer">>;
+  favorites: PerUser<LocalRelation<Favorite, "issuer", "issuer">>;
 }
 
 interface RoomCard {
@@ -80,6 +86,7 @@ interface Visible {
   namedProfiles: ProfileCard[];
   selectedProfile: string | null;
   privateRooms: RoomCard[];
+  favorites: (RoomCard & { shared: boolean })[];
 }
 
 interface Verbs {
@@ -90,6 +97,8 @@ interface Verbs {
   activateRoom: Verb<Activation>;
   addRoom: Verb<Room>;
   renameRoom: Verb<RoomTitle>;
+  addFavorite: Verb<Activation>;
+  removeFavorite: Verb<Activation>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -178,6 +187,28 @@ const rename = handler<RoomTitle, Pick<Home, "privateRooms">>(
   },
 );
 
+const addFavorite = handler<
+  Activation,
+  Pick<Home, "rooms" | "privateRooms" | "favorites">
+>(
+  (event, { rooms, privateRooms, favorites }, { issuer }) => {
+    const shared = rooms.hasKey(event.roomId);
+    const key = compositeKey(issuer, event.roomId);
+    require(shared || privateRooms.hasKey(key));
+    favorites.putKey(key, {
+      roomId: event.roomId,
+      shared: shared,
+    }, favorites.hasKey(key) === false);
+  },
+);
+
+const removeFavorite = handler<Activation, Pick<Home, "favorites">>(
+  (event, { favorites }, { issuer }) => {
+    const key = compositeKey(issuer, event.roomId);
+    favorites.deleteKey(key, favorites.hasKey(key));
+  },
+);
+
 export default pattern<Home, Output>((
   {
     rooms,
@@ -186,7 +217,9 @@ export default pattern<Home, Output>((
     selectedProfiles,
     activations,
     privateRooms,
+    favorites,
   },
+  { viewer },
 ) => ({
   rooms: rooms.toSorted(compareRowKeys).map((row) => ({
     $key: rowKey(row),
@@ -202,6 +235,15 @@ export default pattern<Home, Output>((
     compareText(a.id, b.id) || compareRowKeys(a, b)
   )
     .map((row) => ({ $key: row.id, title: row.title })),
+  favorites: favorites.map((row) => ({
+    $key: row.roomId,
+    shared: row.shared,
+    title: row.shared
+      ? rooms.field(row.roomId, "title")!
+      : privateRooms.field(compositeKey(viewer, row.roomId), "title")!,
+  })).toSorted((a, b) => compareText(a.$key, b.$key)),
+  addFavorite: addFavorite({ rooms, privateRooms, favorites }),
+  removeFavorite: removeFavorite({ favorites }),
   editProfile: edit({ profiles }),
   createProfile: createProfile({ namedProfiles }),
   selectProfile: selectProfile({ namedProfiles, selectedProfiles }),
@@ -213,6 +255,7 @@ export default pattern<Home, Output>((
     <div className="stack home-directory">
       <div className="home-tabs" aria-label="Home sections">
         <a href="#home" data-home-tab="spaces">Spaces</a>
+        <a href="#home?tab=favorites" data-home-tab="favorites">Favorites</a>
         <a href="#home?tab=profile" data-home-tab="profile">Profile</a>
       </div>
       <section className="panel home-spaces" aria-label="Spaces">
@@ -233,6 +276,27 @@ export default pattern<Home, Output>((
                 {view.activeRoom === room.$key ? "Selected" : "Select"}
               </button>
               <a className="action-link" href="#fabrichat">Open room</a>
+              {view.favorites.some((favorite) => favorite.$key === room.$key)
+                ? (
+                  <button
+                    type="button"
+                    data-writer-only=""
+                    aria-label={"Remove " + room.title + " from favorites"}
+                    onClick={() => verbs.removeFavorite({ roomId: room.$key })}
+                  >
+                    Unfavorite
+                  </button>
+                )
+                : (
+                  <button
+                    type="button"
+                    data-writer-only=""
+                    aria-label={"Add " + room.title + " to favorites"}
+                    onClick={() => verbs.addFavorite({ roomId: room.$key })}
+                  >
+                    Favorite
+                  </button>
+                )}
             </div>
           </div>
         ))}
@@ -253,6 +317,27 @@ export default pattern<Home, Output>((
               >
                 Open room
               </a>
+              {view.favorites.some((favorite) => favorite.$key === room.$key)
+                ? (
+                  <button
+                    type="button"
+                    data-writer-only=""
+                    aria-label={"Remove " + room.title + " from favorites"}
+                    onClick={() => verbs.removeFavorite({ roomId: room.$key })}
+                  >
+                    Unfavorite
+                  </button>
+                )
+                : (
+                  <button
+                    type="button"
+                    data-writer-only=""
+                    aria-label={"Add " + room.title + " to favorites"}
+                    onClick={() => verbs.addFavorite({ roomId: room.$key })}
+                  >
+                    Favorite
+                  </button>
+                )}
             </div>
             <form
               className="form"
@@ -271,6 +356,36 @@ export default pattern<Home, Output>((
           </label>
           <button type="submit" className="primary">Create private room</button>
         </form>
+      </section>
+      <section className="panel home-favorites" aria-label="Favorites">
+        <h2>Favorites</h2>
+        {view.favorites.length === 0 && (
+          <p className="meta">No favorites yet.</p>
+        )}
+        {view.favorites.map((favorite) => (
+          <div key={favorite.$key} className="room">
+            <h3>{favorite.title}</h3>
+            <div className="actions">
+              <a
+                className="action-link"
+                href={favorite.shared
+                  ? "#fabrichat"
+                  : "#fabrichat?instance=" + favorite.$key}
+              >
+                Open room
+              </a>
+              <button
+                type="button"
+                data-writer-only=""
+                aria-label={"Remove " + favorite.title + " from favorites"}
+                onClick={() =>
+                  verbs.removeFavorite({ roomId: favorite.$key })}
+              >
+                Unfavorite
+              </button>
+            </div>
+          </div>
+        ))}
       </section>
       <section className="panel home-profiles" aria-label="Profile">
         <h2>Profile</h2>

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/home",
-  "revision": 5,
+  "revision": 7,
   "relations": [
     {
       "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
@@ -120,6 +120,32 @@
           "name": "profileId",
           "storage": "profileId",
           "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "f9e2c982dd9154dafea1a31b9889d95d0e92ba01fc8db008c7869a9357e69a27",
+      "name": "favorites",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "2a6be2b872cedafebe45bef9ef55a2ddfa47fc6e7c43d4cd7e9e0a92610d5576",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "371fae5ed1e11fa3571be8d3106d7ddfe4fec684f1a90f34b9c08db3aa5c5071",
+          "name": "roomId",
+          "storage": "roomId",
+          "type": "string"
+        },
+        {
+          "id": "0ac7e796fbc3ba533a75b77f318300aac3657767c2d59fd9e6237f4bdfd1b0f3",
+          "name": "shared",
+          "storage": "shared",
+          "type": "boolean"
         }
       ]
     }
@@ -270,6 +296,35 @@
         "write",
         "selectProfile",
         "selectedProfiles"
+      ]
+    },
+    {
+      "id": "e481f53a666a40829a3f8bce3264ec5be282f4fc1f77e6d7bd5b48db3d7ec9dc",
+      "path": [
+        "output",
+        "favorites"
+      ]
+    },
+    {
+      "id": "813417afc5f0ce315d28f06c6166605c791e0fd5a50a1f0785ab762ff0a68fea",
+      "path": [
+        "verb",
+        "addFavorite"
+      ]
+    },
+    {
+      "id": "b14dbcc101acde9966ad80ca2f9b0d78e6ee613a13000ec94b0375fa9ada0346",
+      "path": [
+        "verb",
+        "removeFavorite"
+      ]
+    },
+    {
+      "id": "50b8d0651ec5c410c0994fff0249d7b64a86b76c5132b51ad3ec2bd47b864bf7",
+      "path": [
+        "write",
+        "addFavorite",
+        "favorites"
       ]
     }
   ]

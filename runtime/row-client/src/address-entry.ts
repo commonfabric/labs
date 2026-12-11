@@ -63,10 +63,10 @@ export function topicBoardPath(spaceName: string): string {
   return appViewToUrlPath({ spaceName, pieceSlug: "topics" });
 }
 
-export function roomPath(spaceName: string, instance: string): string {
+export function roomPath(spaceName: string, instance?: string): string {
   return appViewToUrlPath({
     spaceName,
     pieceSlug: "fabrichat",
-    pieceMember: roomMember(instance),
+    pieceMember: instance ? roomMember(instance) : undefined,
   });
 }

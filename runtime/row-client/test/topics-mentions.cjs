@@ -70,7 +70,28 @@ async function run(origin) {
     );
     assert.equal(await body.getByRole("link").count(), 1);
     assert.match(await body.textContent(), /#2 is plain text/);
-    await localLabel.click();
+    let resume;
+    const held = new Promise((resolve) => {
+      resume = resolve;
+    });
+    await writer.route("**/api/topic?**", async (route) => {
+      await held;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      // The current discussion names this target outside the board's window.
+      const targetHeading = await peer.locator(".topic-detail h2").innerText();
+      await localLabel.click();
+      await writer.getByRole("heading", { name: "#1 " + targetHeading })
+        .waitFor();
+      assert.equal(await writer.getByText("Loading topic…").count(), 0);
+      assert.equal(
+        await writer.getByRole("button", { name: "Post comment" }).count(),
+        0,
+      );
+    } finally {
+      resume();
+    }
     await writer.waitForURL(target);
     await writer.getByRole("link", { name: /Browser prose source/ }).click();
     await writer.waitForURL(source.href);

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from uuid import uuid4
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -118,7 +119,105 @@ def check(binary):
     print("Checklist checkpoint and branch: immutable bytes, isolated events, overlap, reopen and refusal")
 
 
+def undo(binary):
+    with TemporaryDirectory(prefix="row-checklist-undo-", dir="/tmp") as tmp:
+        folder = Path(tmp)
+        store, operator = folder / "undo.sqlite", folder / "op"
+        source = ROOT / "row-patterns/samples/checklist.tsx"
+        artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Checklist")
+        first, changed, undo_id = [str(uuid4()) for _ in range(3)]
+        probe = folder / "author-undo.tsx"
+        authored = source.read_text().replace("check", "undoCheck")
+        lock_data = json.loads(source.with_suffix(".lock.json").read_text())
+        lock_data["lineage"] += "-independent"
+        for declaration in lock_data["declarations"]:
+            declaration["path"] = ["undoCheck" if token == "check" else token for token in declaration["path"]]
+        probe.write_text(authored)
+        probe_lock = probe.with_suffix(".lock.json")
+        probe_lock.write_text(json.dumps(lock_data))
+        probe_artifact = loader.compile_source(probe, probe_lock, "Authored undo verb")
+
+        def reverse(actor, original, *, event_id=None, status=200):
+            return call(actor.port, "/api/checklist/undo", actor.cookie, {
+                "id": event_id or str(uuid4()), "originalEventId": original,
+            }, status=status)[0]
+        with host(binary, store, operator, 0) as (process, port):
+            loader.install(operator, "default", "checklist", artifact)
+            loader.install(operator, "default", "author-undo", probe_artifact)
+            author, other = Actor(port), Actor(port)
+            author.event("author-undo", "add", {"title": "Independent"})
+            author.event("checklist", "add", {"title": "Restore this"})
+            author.event("checklist", "add", {"title": "Keep their change"})
+            ids = {title: row["$key"] for title, row in rows(author).items()}
+            first_args = {"id": ids["Restore this"], "done": True}
+            changed_args = {"id": ids["Keep their change"], "done": True}
+            original = author.event("checklist", "check", first_args, event_id=first)
+            author.event("checklist", "check", changed_args, event_id=changed)
+            other.event("checklist", "check", {**changed_args, "done": False})
+            other.event("checklist", "check", changed_args)
+            assert all(row["done"] for row in rows(author).values())
+            assert reverse(other, first, status=422)["error"]["code"] == "undo_unavailable"
+            skipped_id = str(uuid4())
+            skipped = reverse(author, changed, event_id=skipped_id)
+            assert skipped["undo"] == "skipped" and rows(author)["Keep their change"]["done"]
+            probe_id = author.view("author-undo")["items"][0]["$key"]
+            for i in range(260):
+                author.event("author-undo", "undoCheck", {"id": probe_id, "done": i % 2 == 1},
+                             event_id=undo_id if i == 259 else None)
+            assert author.view("author-undo")["items"][0]["done"] is True
+            restored = reverse(author, first, event_id=undo_id)
+            assert restored["undo"] == "restored"
+            assert restored["revision"] == skipped["revision"] + 1
+            assert reverse(author, first, event_id=undo_id) == restored
+            ordinary = author.event("checklist", "check", {**first_args, "done": False}, event_id=undo_id)
+            assert ordinary["revision"] == restored["revision"] and "undo" not in ordinary
+            assert reverse(author, first, event_id=undo_id) == restored
+            assert {title: row["done"] for title, row in rows(other).items()} == {
+                "Restore this": False, "Keep their change": True,
+            }
+            process.kill()
+            process.wait(timeout=5)
+        with host(binary, store, operator, port):
+            assert reverse(author, first, event_id=undo_id) == restored
+            reverse(author, changed, event_id=undo_id, status=409)
+            assert author.event("checklist", "check", first_args, event_id=first) == original
+            assert rows(author)["Restore this"]["done"] is False
+            assert rows(author)["Keep their change"]["done"] is True
+            with sqlite3.connect(store) as db:
+                pending = db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone()
+                assert pending == (3,)
+                history_plan = db.execute(
+                    """EXPLAIN QUERY PLAN
+                       SELECT batch.events,batch.prior_rows,plan.digest FROM event_batches batch
+                       LEFT JOIN crr_batch_plan plan USING(sequence)
+                       WHERE batch.workload='checklist' AND batch.scope=''
+                       ORDER BY batch.sequence DESC LIMIT 257"""
+                ).fetchall()
+                assert any("crr_checklist_batch_history" in row[-1] for row in history_plan), history_plan
+                db.execute("INSERT INTO session_observers(actor) VALUES(?)", (author.id,))
+            assert "undo" not in reverse(author, first, event_id=undo_id, status=403)
+            assert "undo" not in reverse(author, changed, event_id=skipped_id, status=403)
+            assert "undo" not in reverse(author, changed, status=403)
+            with sqlite3.connect(store) as db:
+                assert db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone() == pending
+                db.execute("DELETE FROM session_observers WHERE actor=?", (author.id,))
+                db.execute("INSERT INTO crr_label_position(space,policy,grant) VALUES ('checklist',1,0)")
+            reverse(author, first, status=403)
+            with sqlite3.connect(store) as db:
+                assert db.execute("SELECT count(*) FROM crr_checklist_undo_receipts").fetchone() == pending
+                db.execute("DELETE FROM crr_label_position WHERE space='checklist'")
+            expiry = str(uuid4())
+            author.event("checklist", "check", first_args, event_id=expiry)
+            for _ in range(257):
+                other.event("checklist", "check", changed_args)
+            assert reverse(author, expiry, status=422)["error"]["code"] == "undo_unavailable"
+            assert rows(author)["Restore this"]["done"] is True
+    print("Checklist undo restored its own retained write and skipped a later writer's ABA")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    check(parser.parse_args().binary.resolve())
+    binary = parser.parse_args().binary.resolve()
+    check(binary)
+    undo(binary)

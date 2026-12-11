@@ -193,6 +193,10 @@ export async function checkHome(session: WorkloadSession) {
     () => session.event("bea", "activateRoom", { roomId: first }),
   );
   await session.event("ada", "activateRoom", { roomId: second });
+  await session.event("ada", "addFavorite", { roomId: first });
+  await assertRefused(
+    () => session.event("bea", "addFavorite", { roomId: first }),
+  );
   assertEquals(await session.read("ada"), {
     profile: { name: "Ada", bio: "Hello" },
     rooms: initial.rooms,
@@ -201,6 +205,7 @@ export async function checkHome(session: WorkloadSession) {
       title: "Engineering",
     }],
     activeRoom: second,
+    favorites: [{ $key: first, shared: false, title: "Design" }],
     namedProfiles: [],
     selectedProfile: null,
   });
@@ -209,6 +214,7 @@ export async function checkHome(session: WorkloadSession) {
     rooms: initial.rooms,
     privateRooms: [],
     activeRoom: null,
+    favorites: [],
     namedProfiles: [],
     selectedProfile: null,
   });

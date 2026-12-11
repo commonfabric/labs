@@ -409,8 +409,9 @@ cf-button.vote.red[aria-pressed="true"]::part(button) {
   border-bottom: 2px solid var(--forest);
   font-weight: 650;
 }
-#content[data-home-tab="profile"] .home-spaces,
-#content[data-home-tab="spaces"] .home-profiles {
+#content:not([data-home-tab="spaces"]) .home-spaces,
+#content:not([data-home-tab="profile"]) .home-profiles,
+#content:not([data-home-tab="favorites"]) .home-favorites {
   display: none;
 }
 .topics {

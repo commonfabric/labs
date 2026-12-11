@@ -18,7 +18,7 @@ use super::{Store, row_storage, snapshot, upgrade::Artifact};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Rows = BTreeMap<String, Item>;
 
-const PLAN: &str = "a22b1b0b4df3095d53468cfcbf66cb26bde21f3c43346c5ff8ed6d26310a33fd";
+pub(super) const PLAN: &str = "a22b1b0b4df3095d53468cfcbf66cb26bde21f3c43346c5ff8ed6d26310a33fd";
 const SOURCE_DIGEST: &str = "5eb4a0d4f61bffb147deafc18c47e9412b6671d0e6b5b2b87055fcef5ebbef3a";
 const BRANCH_DATABASE: &str = "branch.sqlite";
 const FORMAT: u32 = 1;
@@ -81,7 +81,7 @@ fn read_database(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-fn position(tx: &Transaction<'_>, since: Option<i64>) -> Result<Position> {
+pub(super) fn unlabeled_checklist(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
     let protected: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
              OR EXISTS(SELECT 1 FROM crr_view_grant)
@@ -92,7 +92,11 @@ fn position(tx: &Transaction<'_>, since: Option<i64>) -> Result<Position> {
         [],
         |row| row.get(0),
     )?;
-    if protected {
+    Ok(!protected)
+}
+
+fn position(tx: &Transaction<'_>, since: Option<i64>) -> Result<Position> {
+    if !unlabeled_checklist(tx)? {
         return Err("The Checklist rehearsal requires an unlabeled public fixture store".into());
     }
     let (store, generation, revision): (String, i64, i64) = tx
