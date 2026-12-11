@@ -82,19 +82,22 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
             let mut index: BTreeMap<_, _> = fields
                 .iter()
                 .enumerate()
-                .map(|(at, (key, _))| (key.clone(), at))
-                .collect();
+                .map(|(at, (key, _))| {
+                    fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
+                    Ok((key.clone(), at))
+                })
+                .collect::<Result<_>>()?;
             for record in args {
                 let Data::Record(additions) = record else {
                     return Err(Error::InvalidOperands);
                 };
                 for (key, value) in additions {
+                    fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
                     if key.iter().copied().eq("__proto__".encode_utf16())
                         && !index.contains_key(&key)
                     {
                         return Err(Error::InvalidOperands);
                     }
-                    fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
                     if let Some(&at) = index.get(&key) {
                         fields[at].1 = value;
                     } else {

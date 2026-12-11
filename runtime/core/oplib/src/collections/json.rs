@@ -1,13 +1,26 @@
-//! JSON for dense number arrays and inert local data without host callbacks.
+//! JSON syntax and typed boundary validation for inert local data.
+
+use std::collections::BTreeMap;
 
 use crate::{Fault, Fuel, numeric, text::Text, value::ScalarValue};
 
-use super::{Data, Error, Result, UNDEFINED, bytes_add, elements, record, text};
+use super::{
+    Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Result, UNDEFINED, VALUE_HEADER, boolean, bytes_add,
+    elements, record, text,
+};
 
 pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     let [value]: [Data; 1] = args.try_into().map_err(|_| Error::InvalidOperands)?;
     match op {
-        "parse number array" => parse(text(&value)?, fuel),
+        "parse number array" => parse_json(text(&value)?, fuel, |value, fuel| {
+            let Data::Array(values) = value else {
+                return Ok(false);
+            };
+            fuel.charge(values.len() as u64)?;
+            Ok(values
+                .iter()
+                .all(|value| matches!(value, Data::Scalar(ScalarValue::Number(_)))))
+        }),
         "stringify" if value == UNDEFINED => Ok(UNDEFINED),
         "stringify" => {
             let mut output = Vec::new();
@@ -18,69 +31,218 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     }
 }
 
-fn trim(value: &str) -> &str {
-    value.trim_matches([' ', '\t', '\r', '\n'])
+/// Parses ECMAScript JSON and checks the result against a caller's declared
+/// boundary type. The validator uses the same fuel budget.
+pub fn parse_json(
+    units: &[u16],
+    fuel: &mut Fuel,
+    validate: impl FnOnce(&Data, &mut Fuel) -> Result<bool>,
+) -> Result<Data> {
+    if units.len() > MAX_VALUE_BYTES / 2 {
+        return Err(Fault::Range.into());
+    }
+    fuel.charge((units.len() as u64 * 2).max(1))?;
+    let mut parser = Parser {
+        rest: units,
+        fuel,
+        output_bytes: 0,
+    };
+    let value = parser.value(0)?;
+    if !parser.next().is_empty() || !validate(&value, parser.fuel)? {
+        return Err(Fault::Syntax.into());
+    }
+    Ok(value)
 }
 
-fn parse(units: &[u16], fuel: &mut Fuel) -> Result<Data> {
-    let text = String::from_utf16(units).map_err(|_| Fault::Syntax)?;
-    let body = trim(&text)
-        .strip_prefix('[')
-        .and_then(|array| array.strip_suffix(']'))
-        .ok_or(Fault::Syntax)?;
-    let mut values = Vec::new();
-    if !trim(body).is_empty() {
-        for token in body.split(',') {
-            elements(values.len() + 1)?;
-            let token = trim(token);
-            if !is_json_number(token.as_bytes()) {
+struct Parser<'a> {
+    rest: &'a [u16],
+    fuel: &'a mut Fuel,
+    output_bytes: usize,
+}
+
+impl Parser<'_> {
+    fn next(&mut self) -> &[u16] {
+        let whitespace = self
+            .rest
+            .iter()
+            .take_while(|unit| matches!(unit, 9 | 10 | 13 | 32))
+            .count();
+        self.rest = &self.rest[whitespace..];
+        self.rest
+    }
+
+    fn eat(&mut self, unit: u8) -> bool {
+        if self.next().first() != Some(&u16::from(unit)) {
+            return false;
+        }
+        self.rest = &self.rest[1..];
+        true
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        self.output_bytes = bytes_add(self.output_bytes, bytes)?;
+        Ok(self.fuel.charge(bytes as u64)?)
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Data> {
+        if depth > MAX_DEPTH {
+            return Err(Fault::Range.into());
+        }
+        self.reserve(VALUE_HEADER)?;
+        match self.next().first().copied() {
+            Some(91) => self.array(depth),
+            Some(123) => self.object(depth),
+            Some(34) => self
+                .string()
+                .map(|units| Data::Scalar(ScalarValue::String(units))),
+            Some(116) => self.keyword(b"true", boolean(true)),
+            Some(102) => self.keyword(b"false", boolean(false)),
+            Some(110) => self.keyword(b"null", Data::Null),
+            Some(45 | 48..=57) => self.number(),
+            _ => Err(Fault::Syntax.into()),
+        }
+    }
+
+    fn keyword(&mut self, literal: &[u8], value: Data) -> Result<Data> {
+        for byte in literal {
+            if self.take()? != u16::from(*byte) {
                 return Err(Fault::Syntax.into());
             }
-            values.push(Data::number(numeric::number_from_text(
-                &Text::from(token),
-                fuel,
-            )?));
         }
-    }
-    Ok(Data::Array(values))
-}
-
-fn is_json_number(bytes: &[u8]) -> bool {
-    fn digits(mut bytes: &[u8]) -> Option<&[u8]> {
-        if !bytes.first().is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        while bytes.first().is_some_and(u8::is_ascii_digit) {
-            bytes = &bytes[1..];
-        }
-        Some(bytes)
+        Ok(value)
     }
 
-    let bytes = bytes.strip_prefix(b"-").unwrap_or(bytes);
-    let mut rest = if let Some(rest) = bytes.strip_prefix(b"0") {
-        rest
-    } else if let Some(rest) = digits(bytes) {
-        rest
-    } else {
-        return false;
-    };
-    if let Some(fraction) = rest.strip_prefix(b".") {
-        let Some(next) = digits(fraction) else {
-            return false;
-        };
-        rest = next;
+    fn take(&mut self) -> Result<u16> {
+        let (&unit, rest) = self.rest.split_first().ok_or(Fault::Syntax)?;
+        self.rest = rest;
+        Ok(unit)
     }
-    if let [b'e' | b'E', exponent @ ..] = rest {
-        let exponent = match exponent {
-            [b'+' | b'-', rest @ ..] => rest,
-            other => other,
-        };
-        let Some(next) = digits(exponent) else {
-            return false;
-        };
-        rest = next;
+
+    fn string(&mut self) -> Result<Vec<u16>> {
+        if !self.eat(b'"') {
+            return Err(Fault::Syntax.into());
+        }
+        let mut output = Vec::new();
+        loop {
+            let unit = match self.take()? {
+                34 => return Ok(output),
+                92 => match self.take()? {
+                    unit @ (34 | 47 | 92) => unit,
+                    98 => 8,
+                    102 => 12,
+                    110 => 10,
+                    114 => 13,
+                    116 => 9,
+                    117 => {
+                        let mut hex = 0;
+                        for _ in 0..4 {
+                            let digit = char::from_u32(self.take()?.into())
+                                .and_then(|c| c.to_digit(16))
+                                .ok_or(Fault::Syntax)?;
+                            hex = (hex << 4) | digit as u16;
+                        }
+                        hex
+                    }
+                    _ => return Err(Fault::Syntax.into()),
+                },
+                0..=31 => return Err(Fault::Syntax.into()),
+                unit => unit,
+            };
+            self.reserve(2)?;
+            output.push(unit);
+        }
     }
-    rest.is_empty()
+
+    fn number(&mut self) -> Result<Data> {
+        let start = self.rest;
+        self.rest = self.rest.strip_prefix(&[45]).unwrap_or(self.rest);
+        if let Some(tail) = self.rest.strip_prefix(&[48]) {
+            self.rest = tail;
+        } else {
+            self.digits()?;
+        }
+        if let Some(tail) = self.rest.strip_prefix(&[46]) {
+            self.rest = tail;
+            self.digits()?;
+        }
+        if let [69 | 101, tail @ ..] = self.rest {
+            self.rest = match tail {
+                [43 | 45, after_sign @ ..] => after_sign,
+                _ => tail,
+            };
+            self.digits()?;
+        }
+        let units = &start[..start.len() - self.rest.len()];
+        self.fuel.charge(units.len() as u64)?;
+        Ok(Data::number(numeric::number_from_text(
+            &Text::from_utf16(units),
+            self.fuel,
+        )?))
+    }
+
+    fn digits(&mut self) -> Result<()> {
+        let count = self
+            .rest
+            .iter()
+            .take_while(|unit| matches!(unit, 48..=57))
+            .count();
+        if count == 0 {
+            return Err(Fault::Syntax.into());
+        }
+        self.rest = &self.rest[count..];
+        Ok(())
+    }
+
+    fn array(&mut self, depth: usize) -> Result<Data> {
+        self.take()?;
+        let mut values = Vec::new();
+        if !self.eat(b']') {
+            loop {
+                elements(values.len() + 1)?;
+                values.push(self.value(depth + 1)?);
+                if self.eat(b']') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return Err(Fault::Syntax.into());
+                }
+            }
+        }
+        Ok(Data::Array(values))
+    }
+
+    fn object(&mut self, depth: usize) -> Result<Data> {
+        self.take()?;
+        let mut fields: Vec<(Vec<u16>, Data)> = Vec::new();
+        let mut positions = BTreeMap::new();
+        if !self.eat(b'}') {
+            loop {
+                let key = self.string()?;
+                if !self.eat(b':') {
+                    return Err(Fault::Syntax.into());
+                }
+                let value = self.value(depth + 1)?;
+                self.fuel
+                    .charge((key.len() as u64 * 2 + VALUE_HEADER as u64) * 64)?;
+                if let Some(&index) = positions.get(&key) {
+                    let field: &mut (Vec<u16>, Data) = &mut fields[index];
+                    field.1 = value;
+                } else {
+                    elements(fields.len() + 1)?;
+                    positions.insert(key.clone(), fields.len());
+                    fields.push((key, value));
+                }
+                if self.eat(b'}') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return Err(Fault::Syntax.into());
+                }
+            }
+        }
+        record::enumerate(&mut fields, self.fuel)?;
+        Ok(Data::Record(fields))
+    }
 }
 
 fn append(out: &mut Vec<u16>, part: &[u16], fuel: &mut Fuel) -> Result<()> {

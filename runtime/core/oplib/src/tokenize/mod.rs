@@ -99,7 +99,7 @@ fn scan(points: impl Iterator<Item = (Option<char>, usize, usize)>) -> Vec<Token
 
 /// Tokenize storage text, including unpaired UTF-16 surrogates as separators.
 pub fn tokenize(text: &Text, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
-    fuel.charge(text.index_key().len() as u64)?;
+    fuel.charge((text.index_key().len() as u64).max(1))?;
     Ok(scan(char::decode_utf16(text.to_utf16()).map(
         |point| match point {
             Ok(point) => (Some(point), point.len_utf16(), point.len_utf8()),
@@ -110,7 +110,7 @@ pub fn tokenize(text: &Text, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
 
 /// Tokenize valid UTF-8 text from SQLite and preserve offsets for its tokenizer.
 pub fn utf8(text: &str, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
-    fuel.charge(text.len() as u64)?;
+    fuel.charge((text.len() as u64).max(1))?;
     Ok(scan(text.chars().map(|point| {
         (Some(point), point.len_utf16(), point.len_utf8())
     })))

@@ -7,7 +7,11 @@ mod parse;
 pub use format::{to_decimal, to_fixed, to_radix};
 pub use parse::{number_from_text, parse_float, parse_int};
 
-use super::{Fault, Fuel, text::is_whitespace};
+use super::{
+    Fault, Fuel,
+    text::{Text, is_whitespace},
+    value::ScalarValue,
+};
 
 const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 
@@ -15,6 +19,33 @@ const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 pub fn number_from_number(number: f64, fuel: &mut Fuel) -> Result<f64, Fault> {
     fuel.charge(8)?;
     Ok(canonical(number))
+}
+
+/// Converts a typed scalar to binary64. A bounded bigint must fit exactly.
+pub fn number_from_scalar(value: &ScalarValue, fuel: &mut Fuel) -> Result<f64, Fault> {
+    match value {
+        ScalarValue::Number(bits) => number_from_number(f64::from_bits(*bits), fuel),
+        ScalarValue::String(units) => {
+            fuel.charge((units.len() as u64).saturating_mul(2).max(1))?;
+            number_from_text(&Text::from_utf16(units), fuel)
+        }
+        ScalarValue::Int(value) => {
+            fuel.charge(8)?;
+            let rounded = *value as f64;
+            if rounded as i128 != i128::from(*value) {
+                return Err(Fault::Range);
+            }
+            Ok(rounded)
+        }
+        ScalarValue::Bool(value) => {
+            fuel.charge(1)?;
+            Ok(f64::from(u8::from(*value)))
+        }
+        ScalarValue::Unit => {
+            fuel.charge(1)?;
+            Ok(NAN)
+        }
+    }
 }
 
 /// Math operations with one pinned software approximation on both targets.
@@ -279,6 +310,69 @@ pub fn parse_integer(input: &str, fuel: &mut Fuel) -> Result<i64, Fault> {
     }
     let value = i64::try_from(magnitude).map_err(|_| Fault::Range)?;
     Ok(if negative { -value } else { value })
+}
+
+/// Converts an integral binary64 to a bounded bigint, faulting on loss.
+pub fn integer_from_number(value: f64, fuel: &mut Fuel) -> Result<i64, Fault> {
+    fuel.charge(8)?;
+    if !value.is_finite() || value.fract() != 0.0 {
+        return Err(Fault::Range);
+    }
+    const END: f64 = 9_223_372_036_854_775_808.0;
+    if !(-END..END).contains(&value) {
+        return Err(Fault::Range);
+    }
+    Ok(value as i64)
+}
+
+/// Converts a typed scalar to a bounded bigint.
+pub fn integer_from_scalar(value: &ScalarValue, fuel: &mut Fuel) -> Result<i64, Fault> {
+    match value {
+        ScalarValue::Number(bits) => integer_from_number(f64::from_bits(*bits), fuel),
+        ScalarValue::String(units) => {
+            fuel.charge((units.len() as u64).saturating_mul(2).max(1))?;
+            let utf8 = String::from_utf16(units).map_err(|_| Fault::Syntax)?;
+            parse_integer(&utf8, fuel)
+        }
+        ScalarValue::Int(value) => as_int64(*value, fuel),
+        ScalarValue::Bool(value) => {
+            fuel.charge(1)?;
+            Ok(i64::from(*value))
+        }
+        ScalarValue::Unit => {
+            fuel.charge(1)?;
+            Err(Fault::Syntax)
+        }
+    }
+}
+
+/// Raises a bounded bigint to a nonnegative exponent with checked arithmetic.
+pub fn integer_power(value: i64, exponent: i64, fuel: &mut Fuel) -> Result<i64, Fault> {
+    fuel.charge(16)?;
+    match (value, exponent) {
+        (_, exponent) if exponent < 0 => Err(Fault::Range),
+        (_, 0) => Ok(1),
+        (0 | 1, _) => Ok(value),
+        (-1, exponent) => Ok(if exponent % 2 == 0 { 1 } else { -1 }),
+        (base, exponent) => {
+            let exponent = u32::try_from(exponent).map_err(|_| Fault::Range)?;
+            base.checked_pow(exponent).ok_or(Fault::Range)
+        }
+    }
+}
+
+/// Shifts a bounded bigint. A negative count reverses the direction.
+pub fn integer_shift(value: i64, count: i64, left: bool, fuel: &mut Fuel) -> Result<i64, Fault> {
+    fuel.charge(16)?;
+    let magnitude = count.unsigned_abs();
+    if magnitude > 63 {
+        return Err(Fault::Range);
+    }
+    if left != (count < 0) {
+        i64::try_from(i128::from(value) << magnitude).map_err(|_| Fault::Range)
+    } else {
+        Ok(value >> magnitude)
+    }
 }
 
 /// Formats a bigint in decimal and charges its operand and output bytes.

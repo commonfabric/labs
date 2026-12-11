@@ -1,3 +1,5 @@
+mod portable;
+
 use std::{cmp::Ordering, collections::BTreeSet};
 
 use serde_json::{Value, json};
@@ -96,7 +98,7 @@ fn unary(name: &str) -> Option<Unary> {
 #[test]
 fn bounded_integers_match_every_bigint_vector() {
     let vectors = cases(include_str!("../vectors/bigint.json"));
-    assert_eq!(vectors.len(), 55);
+    assert_eq!(vectors.len(), 72);
     for case in vectors {
         let name = case["operation"].as_str().unwrap();
         let input = &case["inputs"];
@@ -115,6 +117,25 @@ fn bounded_integers_match_every_bigint_vector() {
                 "BigInt(x)" => numeric::parse_integer(input[0].as_str().unwrap(), &mut fuel)
                     .map(|n| json!({"bigint":n.to_string()}))
                     .unwrap_or_else(fault),
+                "BigInt(scalar)" => {
+                    numeric::integer_from_scalar(&portable::scalar(&input[0]), &mut fuel)
+                        .map(|n| json!({"bigint":n.to_string()}))
+                        .unwrap_or_else(fault)
+                }
+                "BigInt(number)" => numeric::integer_from_number(number(&input[0]), &mut fuel)
+                    .map(|n| json!({"bigint":n.to_string()}))
+                    .unwrap_or_else(fault),
+                "**" | "<<" | ">>" => {
+                    let (left, right) = (bigint(&input[0]), bigint(&input[1]));
+                    let result = if name == "**" {
+                        numeric::integer_power(left, right, &mut fuel)
+                    } else {
+                        numeric::integer_shift(left, right, name == "<<", &mut fuel)
+                    };
+                    result
+                        .map(|n| json!({"bigint":n.to_string()}))
+                        .unwrap_or_else(fault)
+                }
                 "String" => json!(numeric::format_integer(bigint(&input[0]), &mut fuel).unwrap()),
                 "asIntN" => {
                     assert_eq!(number(&input[0]), 64.0);
@@ -155,6 +176,10 @@ fn binary64_subset_matches_number_and_math_vectors() {
             } else if matches!(name, "min" | "max") {
                 let args: Vec<_> = input.as_array().unwrap().iter().map(number).collect();
                 number_out(numeric::extremum(&args, name == "max", &mut fuel).unwrap())
+            } else if name == "Number(scalar)" {
+                numeric::number_from_scalar(&portable::scalar(&input[0]), &mut fuel)
+                    .map(number_out)
+                    .unwrap_or_else(fault)
             } else if name == "Number(x)" {
                 if input[0].get("f64").is_some() {
                     number_out(numeric::number_from_number(number(&input[0]), &mut fuel).unwrap())
@@ -207,7 +232,7 @@ fn binary64_subset_matches_number_and_math_vectors() {
             count += 1;
         }
     }
-    assert_eq!(count, 287);
+    assert_eq!(count, 297);
 }
 
 #[test]
@@ -333,14 +358,34 @@ fn text_operations_match_code_unit_and_code_point_vectors() {
             "toLowerCase" | "toUpperCase" => {
                 text_out(value.case(name == "toUpperCase", &mut fuel).unwrap())
             }
-            "normalize" | "sort" => continue,
+            "replace callback" => text_out(
+                value
+                    .replace_with(
+                        &text(&input[1]),
+                        false,
+                        &mut fuel,
+                        |matched, index, _, fuel| {
+                            fuel.charge(matched.len() as u64)?;
+                            Ok(Text::from(
+                                format!("${index}:{}", String::from_utf16(matched).unwrap())
+                                    .as_str(),
+                            ))
+                        },
+                    )
+                    .unwrap(),
+            ),
+            "sort" => portable::sort_text(input, &mut fuel),
+            #[cfg(feature = "text")]
+            "normalize" => portable::normalize(input, &mut fuel),
+            #[cfg(not(feature = "text"))]
+            "normalize" => continue,
             _ => panic!("unexpected text operation {name}"),
         };
         assert_eq!(output, case["output"], "{name} {input}");
         assert!(fuel.remaining() < 10_000);
         count += 1;
     }
-    assert_eq!(count, 265);
+    assert_eq!(count, if cfg!(feature = "text") { 287 } else { 279 });
 }
 
 #[test]
@@ -351,36 +396,40 @@ fn storage_keys_sort_exactly_as_the_code_point_comparator() {
         Text::from_utf16(&[0xd800]),
         Text::from_utf16(&[0xdc00]),
         Text::from("\u{e000}"),
+        Text::from("\u{ffff}"),
         Text::from("\u{10000}"),
         Text::from("\u{10ffff}"),
         Text::from_utf16(&[0x00ff, 0xd800, 0x0000]),
     ];
+    let points = |value: &Text| {
+        char::decode_utf16(value.to_utf16())
+            .map(|point| {
+                point.map_or_else(
+                    |unpaired| u32::from(unpaired.unpaired_surrogate()),
+                    u32::from,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     let mut fuel = Fuel::new(10_000);
     for a in &values {
         for b in &values {
-            let expected = |value: &Text| {
-                char::decode_utf16(value.to_utf16())
-                    .map(|point| {
-                        point.map_or_else(
-                            |unpaired| u32::from(unpaired.unpaired_surrogate()),
-                            u32::from,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let expected = expected(a).cmp(&expected(b));
+            let expected = points(a).cmp(&points(b));
             assert_eq!(a.compare(b, &mut fuel).unwrap(), expected);
             assert_eq!(a.index_key().cmp(b.index_key()), expected);
         }
     }
-    assert_eq!(
-        values
-            .iter()
-            .map(Text::index_key)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        values.len()
-    );
+    let keys: BTreeSet<_> = values.iter().map(Text::index_key).collect();
+    let indexed: Vec<_> = keys
+        .into_iter()
+        .map(|key| Text::from_index_key(key).unwrap())
+        .collect();
+    let mut expected = values.to_vec();
+    expected.sort_by_key(points);
+    assert_eq!(indexed, expected);
+    let mut utf16_mutant = values.to_vec();
+    utf16_mutant.sort_by_key(Text::to_utf16);
+    assert_ne!(indexed, utf16_mutant);
     let high = Text::from_utf16(&[0xd800]);
     let low = Text::from_utf16(&[0xdc00]);
     assert_eq!(
@@ -475,7 +524,7 @@ fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
 fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
     use crate::{search, tokenize, vector};
     let vectors = cases(include_str!("../vectors/search.json"));
-    assert_eq!(vectors.len(), 22);
+    assert_eq!(vectors.len(), 23);
     for case in vectors {
         let input = case["inputs"].as_array().unwrap();
         let operation = case["operation"].as_str().unwrap();
@@ -605,7 +654,7 @@ fn empty_vectors_and_skipped_distances_consume_fuel() {
         Vector::new("public", &[], &mut Fuel::new(0)),
         Err(Fault::Fuel)
     ));
-    let empty = Vector::new("public", &[], &mut Fuel::new(1)).unwrap();
+    let empty = Vector::new("public", &[], &mut Fuel::new(6)).unwrap();
     for metric in [Metric::Euclidean, Metric::Cosine] {
         assert!(matches!(
             Prepared::new(&empty, metric, &mut Fuel::new(0)),
@@ -712,6 +761,7 @@ fn number_text_grammar_and_radix_rounding_match_binary64_boundaries() {
 
 #[test]
 fn unicode_case_preserves_lone_surrogates_and_context_sensitive_sigma() {
+    assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
     let mut fuel = Fuel::new(1000);
     let text = Text::from_utf16(&[0x391, 0x3a3, 0xd800, 0x3a3, 0x301, 0x391]);
     let lower = text.case(false, &mut fuel).unwrap();
@@ -775,7 +825,7 @@ fn decimal_format_uses_even_shortest_ties_and_half_up_fixed_ties() {
 }
 
 #[test]
-fn radix_formatting_preserves_exact_power_of_two_digits_and_bounds_other_bases() {
+fn radix_formatting_preserves_exact_power_of_two_digits_and_formats_other_bases() {
     let mut fuel = Fuel::new(10_000);
     assert_eq!(
         numeric::to_radix(0.1, 16.0, &mut fuel).unwrap(),
@@ -799,10 +849,13 @@ fn radix_formatting_preserves_exact_power_of_two_digits_and_bounds_other_bases()
         numeric::to_radix(-0.0, 16.0, &mut fuel).unwrap(),
         Some(Text::from("0"))
     );
-    assert_eq!(numeric::to_radix(1.25, 3.0, &mut fuel).unwrap(), None);
+    assert_eq!(
+        numeric::to_radix(1.25, 3.0, &mut fuel).unwrap(),
+        Some(Text::from("1.020202020202020202020202020202021"))
+    );
     assert_eq!(
         numeric::to_radix(2.0f64.powi(60), 3.0, &mut fuel).unwrap(),
-        None
+        Some(Text::from("21200101122222021102111220121112210000"))
     );
     assert_eq!(
         numeric::to_radix(f64::NAN, 37.0, &mut fuel),

@@ -1,4 +1,6 @@
-//! Generate Rust tables from the reference's pinned Unicode data.
+//! Generates Rust tables from the reference's pinned Unicode data.
+
+#![forbid(unsafe_code)]
 use serde_json::Value;
 use std::{env, fmt::Write, fs, path::PathBuf};
 
@@ -6,6 +8,7 @@ fn main() {
     const UCD: &str = "../../../base/pattern-language/src/unicode-data.json";
     println!("cargo:rerun-if-changed={UCD}");
     let data: Value = serde_json::from_str(&fs::read_to_string(UCD).unwrap()).unwrap();
+    assert_eq!(data["version"], "17.0.0");
     let mut output = String::new();
     for (source, name) in [
         ("marks", "MARKS"),

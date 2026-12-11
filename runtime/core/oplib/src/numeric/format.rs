@@ -132,10 +132,8 @@ pub fn to_fixed(value: f64, digits: f64, fuel: &mut Fuel) -> Result<Text, Fault>
     Ok(Text::from(result.as_str()))
 }
 
-/// Formats an explicit radix when the portable implementation fixes the digits.
-///
-/// Power-of-two bases cover every binary64 value. Other nondecimal bases
-/// support safe integers; fractional and larger inputs are unsupported.
+/// Formats a binary64 in an explicit radix from 2 through 36.
+/// Nondecimal digit selection is pinned to binary64 arithmetic.
 pub fn to_radix(value: f64, radix: f64, fuel: &mut Fuel) -> Result<Option<Text>, Fault> {
     fuel.charge(16)?;
     let radix = radix.trunc();
@@ -178,22 +176,73 @@ pub fn to_radix(value: f64, radix: f64, fuel: &mut Fuel) -> Result<Option<Text>,
             result.push(char::from_digit(number, radix).expect("valid radix digit"));
         }
     } else {
-        let value = value.abs();
-        if value.fract() != 0.0 || value > 9_007_199_254_740_991.0 {
-            return Ok(None);
-        }
-        let radix = u64::from(radix);
-        let mut integer = value as u64;
-        let mut reversed = Vec::new();
-        while integer != 0 {
-            fuel.charge(1)?;
-            let digit = (integer % radix) as u32;
-            reversed.push(char::from_digit(digit, radix as u32).expect("valid radix digit"));
-            integer /= radix;
-        }
-        result.extend(reversed.into_iter().rev());
+        format_nonbinary(value.abs(), radix, &mut result, fuel)?;
     }
     Ok(Some(Text::from(result.as_str())))
+}
+
+fn format_nonbinary(
+    value: f64,
+    radix: u32,
+    result: &mut String,
+    fuel: &mut Fuel,
+) -> Result<(), Fault> {
+    let base = f64::from(radix);
+    let mut integer = value.trunc();
+    let mut fraction = value - integer;
+    let mut tail = Vec::new();
+    // Stop when the next digit cannot change the represented binary64.
+    let mut delta = ((value.next_up() - value) * 0.5).max(f64::from_bits(1));
+    while fraction >= delta && fraction > 0.0 {
+        fuel.charge(1)?;
+        fraction *= base;
+        delta *= base;
+        let digit = fraction as u8;
+        fraction -= f64::from(digit);
+        tail.push(digit);
+        if (fraction > 0.5 || (fraction == 0.5 && digit % 2 == 1)) && fraction + delta > 1.0 {
+            // Carry into the nearest digit that can be incremented.
+            while let Some(last) = tail.pop() {
+                fuel.charge(1)?;
+                if u32::from(last) + 1 < radix {
+                    tail.push(last + 1);
+                    break;
+                }
+            }
+            if tail.is_empty() {
+                integer += 1.0;
+            }
+            break;
+        }
+    }
+
+    let mut digits = Vec::new();
+    while {
+        let quotient = integer / base;
+        quotient.next_up() - quotient > 1.0
+    } {
+        fuel.charge(1)?;
+        digits.push('0');
+        integer /= base;
+    }
+    loop {
+        fuel.charge(1)?;
+        let remainder = integer % base;
+        digits.push(char::from_digit(remainder as u32, radix).expect("valid radix digit"));
+        integer = (integer - remainder) / base;
+        if integer == 0.0 {
+            break;
+        }
+    }
+    result.extend(digits.into_iter().rev());
+    if !tail.is_empty() {
+        result.push('.');
+        result.extend(
+            tail.into_iter()
+                .map(|digit| char::from_digit(digit.into(), radix).expect("valid radix digit")),
+        );
+    }
+    Ok(())
 }
 
 fn special(value: f64) -> Option<&'static str> {

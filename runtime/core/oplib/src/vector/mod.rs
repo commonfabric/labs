@@ -16,7 +16,8 @@ pub struct Vector {
 impl Vector {
     /// Round once to binary32 and refuse overflow or a nonfinite input.
     pub fn new(source: &str, values: &[f64], fuel: &mut Fuel) -> Result<Self, Fault> {
-        fuel.charge((values.len() as u64).max(1))?;
+        let work = (values.len() as u64).saturating_add(source.len() as u64);
+        fuel.charge(work.max(1))?;
         let components = values
             .iter()
             .map(|value| {
@@ -68,11 +69,10 @@ impl<'a> Prepared<'a> {
             }
             Metric::Cosine => {
                 fuel.charge((target.components.len() as u64).max(1))?;
-                sum(target
+                libm::sqrt(sum(target
                     .components
                     .iter()
-                    .map(|value| f64::from(*value) * f64::from(*value)))
-                .sqrt()
+                    .map(|value| f64::from(*value) * f64::from(*value))))
             }
         };
         Ok(Self {
@@ -89,8 +89,8 @@ impl<'a> Prepared<'a> {
         components: impl ExactSizeIterator<Item = f32>,
         fuel: &mut Fuel,
     ) -> Result<Option<f64>, Fault> {
+        fuel.charge(source.len().min(self.target.source.len()).max(1) as u64)?;
         if source != self.target.source || components.len() != self.target.components.len() {
-            fuel.charge(1)?;
             return Ok(None);
         }
         let lanes = components.len() as u64;
@@ -99,12 +99,11 @@ impl<'a> Prepared<'a> {
             Metric::Euclidean => {
                 fuel.charge(lanes.max(1))?;
                 let mut invalid = false;
-                let distance = sum(paired.map(|(row, target)| {
+                let distance = libm::sqrt(sum(paired.map(|(row, target)| {
                     invalid |= !row.is_finite();
                     let delta = f64::from(row) - f64::from(target);
                     delta * delta
-                }))
-                .sqrt();
+                })));
                 if invalid {
                     Err(Fault::Range)
                 } else {
@@ -127,7 +126,7 @@ impl<'a> Prepared<'a> {
                     squared[index % 8] += row * row;
                     products[index % 8] += row * f64::from(target);
                 }
-                let norm = combine(squared).sqrt();
+                let norm = libm::sqrt(combine(squared));
                 if norm == 0.0 {
                     return Ok(None);
                 }

@@ -1,0 +1,422 @@
+//! Shared fixture replay for the portable operation entry points.
+
+use super::{bigint, cases, fault, number, number_out, text, text_out, undefined};
+use crate::{
+    Fault, Fuel,
+    collections::{self, Data, Error, Family, UNDEFINED},
+    text::Text,
+    value::ScalarValue,
+};
+use serde_json::{Value, json};
+
+fn decode(value: &Value) -> Data {
+    match value {
+        Value::Null => Data::Null,
+        Value::Bool(value) => Data::Scalar(ScalarValue::Bool(*value)),
+        Value::String(_) => Data::text(value.as_str().unwrap()),
+        Value::Array(items) => Data::Array(items.iter().map(decode).collect()),
+        Value::Object(_) if value.get("f64").is_some() => Data::number(number(value)),
+        Value::Object(_) if value.get("bigint").is_some() => {
+            Data::Scalar(ScalarValue::Int(bigint(value)))
+        }
+        Value::Object(_) if value.get("utf16").is_some() => {
+            Data::Scalar(ScalarValue::String(text(value).to_utf16()))
+        }
+        Value::Object(_) if *value == undefined() => UNDEFINED,
+        Value::Object(_) if value.get("record").is_some() => Data::Record(
+            value["record"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|field| (text(&field[0]).to_utf16(), decode(&field[1])))
+                .collect(),
+        ),
+        Value::Object(fields) => Data::Record(
+            fields
+                .iter()
+                .map(|(key, value)| (key.encode_utf16().collect(), decode(value)))
+                .collect(),
+        ),
+        Value::Number(_) => panic!("fixture numbers must carry binary64 bits"),
+    }
+}
+
+pub(super) fn scalar(value: &Value) -> ScalarValue {
+    let Data::Scalar(scalar) = decode(value) else {
+        panic!("fixture must be scalar");
+    };
+    scalar
+}
+
+fn encode(data: Data) -> Value {
+    match data {
+        Data::Null => Value::Null,
+        UNDEFINED => undefined(),
+        Data::Scalar(ScalarValue::Bool(value)) => json!(value),
+        Data::Scalar(ScalarValue::Number(bits)) => number_out(f64::from_bits(bits)),
+        Data::Scalar(ScalarValue::Int(integer)) => json!({ "bigint": integer.to_string() }),
+        Data::Scalar(ScalarValue::String(units)) => text_out(Text::from_utf16(&units)),
+        Data::Array(items) => Value::Array(items.into_iter().map(encode).collect()),
+        Data::Record(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, value)| (String::from_utf16(&key).unwrap(), encode(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn outcome(result: Result<Data, Error>) -> Value {
+    match result {
+        Ok(data) => encode(data),
+        Err(Error::Fault(failure)) => fault(failure),
+        Err(other) => panic!("unexpected operation error: {other:?}"),
+    }
+}
+
+fn run_callback(op: &str, mut args: Vec<Data>, fuel: &mut Fuel) -> Result<Data, Error> {
+    if op == "for of" {
+        args.push(Data::text("sum"));
+        args.push(Data::number(0.0));
+    }
+    let Data::Scalar(ScalarValue::String(rule)) = args.remove(1) else {
+        panic!("callback selector");
+    };
+    let rule = String::from_utf16(&rule).unwrap();
+    let numeric = |value: &Data| match value {
+        Data::Scalar(ScalarValue::Number(bits)) => f64::from_bits(*bits),
+        _ => panic!("numeric callback input"),
+    };
+    let mut sum = 0.0;
+    if matches!(op, "forEach" | "for of") {
+        sum = numeric(&args.pop().unwrap());
+    }
+    let result = collections::run_array_with_callback(op, args, fuel, |params, fuel| {
+        fuel.charge(8)?;
+        let first = numeric(params[0]);
+        Ok(match rule.as_str() {
+            "even" => Data::Scalar(ScalarValue::Bool(first % 2.0 == 0.0)),
+            "ascending numbers" => Data::number(first - numeric(params[1])),
+            "times two" => Data::number(first * 2.0),
+            "duplicate" => Data::Array(vec![Data::number(first), Data::number(first)]),
+            "sum" if matches!(op, "forEach" | "for of") => {
+                sum += first;
+                UNDEFINED
+            }
+            "sum" => Data::number(first + numeric(params[1])),
+            _ => panic!("unrecognized fixture callback {rule}"),
+        })
+    })?;
+    Ok(if matches!(op, "forEach" | "for of") {
+        Data::number(sum)
+    } else {
+        result
+    })
+}
+
+#[test]
+fn local_operations_match_reference_vectors() {
+    let suites = [
+        (Family::Array, include_str!("../../vectors/array.json")),
+        (Family::Boolean, include_str!("../../vectors/boolean.json")),
+        (Family::Rows, include_str!("../../vectors/collection.json")),
+        (Family::Json, include_str!("../../vectors/json.json")),
+        (Family::Map, include_str!("../../vectors/map.json")),
+        (Family::Record, include_str!("../../vectors/record.json")),
+        (Family::Set, include_str!("../../vectors/set.json")),
+    ];
+    let mut count = 0;
+    for (family, suite) in suites {
+        for case in cases(suite) {
+            let op = case["operation"].as_str().unwrap();
+            let mut args: Vec<_> = case["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(decode)
+                .collect();
+            assert_eq!(
+                collections::run(family, op, args.clone(), &mut Fuel::new(0)),
+                Err(Error::Fault(Fault::Fuel))
+            );
+            let mut fuel = Fuel::new(1_000_000);
+            let result = match (family, op) {
+                (Family::Rows, _) => {
+                    args.insert(0, Data::text("id"));
+                    collections::run(family, op, args, &mut fuel)
+                }
+                (Family::Array, "Array.from") if args.len() == 1 => {
+                    collections::run(family, op, args, &mut fuel)
+                }
+                (Family::Array, "sort default") => {
+                    collections::run(family, "sort", args, &mut fuel)
+                }
+                (
+                    Family::Array,
+                    "find" | "findLast" | "findIndex" | "findLastIndex" | "some" | "every"
+                    | "filter" | "map" | "flatMap" | "reduce" | "reduceRight" | "forEach" | "sort"
+                    | "toSorted" | "Array.from" | "for of",
+                ) => run_callback(op, args, &mut fuel),
+                (Family::Json, "parse typed") => {
+                    let units = text(&case["inputs"][0]).to_utf16();
+                    collections::parse_json(&units, &mut fuel, |value, fuel| {
+                        fuel.charge(1)?;
+                        Ok(match args[1] {
+                            Data::Scalar(ScalarValue::Bool(true)) => {
+                                matches!(value, Data::Record(_))
+                            }
+                            _ => matches!(value, Data::Array(_)),
+                        })
+                    })
+                }
+                _ => collections::run(family, op, args, &mut fuel),
+            };
+            assert_eq!(outcome(result), case["output"], "{op}: {}", case["inputs"]);
+            assert!(fuel.remaining() < 1_000_000);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 123);
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regular_expressions_match_reference_vectors() {
+    let vectors = cases(include_str!("../../vectors/regexp.json"));
+    assert_eq!(vectors.len(), 107);
+    for case in vectors {
+        let op = case["operation"].as_str().unwrap();
+        let inputs = case["inputs"].as_array().unwrap();
+        let source = text(&inputs[0]).to_utf16();
+        let flags = text(&inputs[1]).to_utf16();
+        assert_eq!(collections::validate_regexp(&source, &flags), Ok(()));
+        if op == "replacement callback" {
+            let input = text(&inputs[2]).to_utf16();
+            let mut fuel = Fuel::new(1_000_000);
+            let result = collections::replace_regexp_with(
+                &source,
+                &flags,
+                &input,
+                true,
+                &mut fuel,
+                |entry, fuel| {
+                    let (start, end) = entry.captures[0].unwrap();
+                    assert_eq!(entry.names[0], Some("digit".encode_utf16().collect()));
+                    assert_eq!(&input[start..end], entry.matched);
+                    fuel.charge((end - start) as u64)?;
+                    let digit = String::from_utf16(&input[start..end]).unwrap();
+                    Ok(Text::from(format!("${}:{digit}", entry.index).as_str()))
+                },
+            )
+            .unwrap();
+            assert_eq!(text_out(result), case["output"]);
+            continue;
+        }
+        let args: Vec<_> = inputs.iter().map(decode).collect();
+        assert_eq!(
+            collections::run_text(op, args.clone(), &mut Fuel::new(0)),
+            Err(Error::Fault(Fault::Fuel))
+        );
+        let mut fuel = Fuel::new(1_000_000);
+        assert_eq!(
+            outcome(collections::run_text(op, args, &mut fuel)),
+            case["output"],
+            "{op}: {inputs:?}"
+        );
+        assert!(fuel.remaining() < 1_000_000);
+    }
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regexp_match_all_faults_before_copying_an_oversized_result() {
+    const FUEL: u64 = 64 * 1024 * 1024;
+    let input = "a".repeat(4_096);
+    let array_header = Data::Array(Vec::new()).weight().unwrap();
+    for pattern in ["a", "(?<letter>a)(?<missing>c)?(d)?"] {
+        let args = |source: &str| vec![Data::text(pattern), Data::text("g"), Data::text(source)];
+        let record_bytes = collections::run_text("exec", args(&input), &mut Fuel::new(FUEL))
+            .unwrap()
+            .weight()
+            .unwrap();
+        let max_matches = (collections::MAX_VALUE_BYTES - array_header) / record_bytes;
+        let fitting_input = format!(
+            "{}{}",
+            &input[..max_matches],
+            "b".repeat(input.len() - max_matches)
+        );
+
+        let mut fitting_fuel = Fuel::new(FUEL);
+        let fitting = collections::run_text("matchAll", args(&fitting_input), &mut fitting_fuel);
+        assert!(matches!(fitting, Ok(Data::Array(matches)) if matches.len() == max_matches));
+
+        let mut oversized_fuel = Fuel::new(FUEL);
+        assert_eq!(
+            collections::run_text("matchAll", args(&input), &mut oversized_fuel),
+            Err(Error::Fault(Fault::Range)),
+            "{pattern}"
+        );
+        // Scanning the nonmatching suffix costs less than copying one more input.
+        assert!(
+            oversized_fuel.remaining() >= fitting_fuel.remaining(),
+            "oversized result spent fuel copying an additional record for {pattern}"
+        );
+    }
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regexp_split_stops_when_a_capture_fills_the_limit() {
+    let args = vec![
+        Data::text("()"),
+        Data::text(""),
+        Data::text(&"a".repeat(collections::MAX_ELEMENTS)),
+        Data::number(2.0),
+    ];
+    assert_eq!(
+        collections::run_text("split", args, &mut Fuel::new(1_000_000)),
+        Ok(Data::Array(vec![Data::text("a"), Data::text("")]))
+    );
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regular_expression_validation_rejects_unsupported_syntax() {
+    for source in [
+        r"(a)\1",
+        r"(?<name>a)\k<name>",
+        r"(?<=a)b",
+        r"(?<!a)b",
+        r"a(?=b)",
+        r"a(?!b)",
+        r"\p{Script=Greek}",
+        r"[z-a]",
+        r"a{3,2}",
+        r"\u{110000}",
+    ] {
+        let source: Vec<_> = source.encode_utf16().collect();
+        assert_eq!(
+            collections::validate_regexp(&source, &[117]),
+            Err(Fault::Syntax)
+        );
+    }
+    for flags in ["gg", "y", "v", "d"] {
+        assert_eq!(
+            collections::validate_regexp(&[97], &flags.encode_utf16().collect::<Vec<_>>()),
+            Err(Fault::Syntax)
+        );
+    }
+    let source: Vec<_> = "(?:a{64}){64}".encode_utf16().collect();
+    assert_eq!(
+        collections::validate_regexp(&source, &[]),
+        Err(Fault::Range)
+    );
+}
+
+#[test]
+fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
+    let many = Text::from("1".repeat(100).as_str());
+    assert_eq!(numeric_parse_with_fuel(&many, 99), Err(Fault::Fuel));
+    let short = Text::from("1");
+    assert!(numeric_parse_with_fuel(&short, 99).is_ok());
+    let nested = Data::Array(vec![Data::text("x"); 256]);
+    let args = vec![nested, Data::text("long output")];
+    assert_eq!(
+        collections::run(Family::Array, "fill", args.clone(), &mut Fuel::new(10_000)),
+        Err(Error::Fault(Fault::Fuel))
+    );
+    assert!(collections::run(Family::Array, "fill", args, &mut Fuel::new(50_000)).is_ok());
+    let rows = vec![vec![Text::from("match")]; 256];
+    let query = Text::from("match");
+    assert!(matches!(
+        crate::search::search_text(&rows, &query, &Default::default(), &mut Fuel::new(100)),
+        Err(Fault::Fuel)
+    ));
+    let input: Vec<_> = "[0]".encode_utf16().collect();
+    assert_eq!(
+        collections::parse_json(&input, &mut Fuel::new(1), |_, _| panic!("ran validator")),
+        Err(Error::Fault(Fault::Fuel))
+    );
+}
+
+#[test]
+fn search_all_distinguishes_a_repeated_final_prefix_from_the_exact_term() {
+    let rows = vec![vec![Text::from("teapot")], vec![Text::from("tea teapot")]];
+    let options = crate::search::Options {
+        prefix: true,
+        any: false,
+        weights: None,
+    };
+    let hits = crate::search::search_text(
+        &rows,
+        &Text::from("tea tea"),
+        &options,
+        &mut Fuel::new(1_000),
+    )
+    .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].position, 1);
+    assert_eq!(hits[0].spans.len(), 2);
+}
+
+fn numeric_parse_with_fuel(input: &Text, fuel: u64) -> Result<f64, Fault> {
+    crate::numeric::number_from_text(input, &mut Fuel::new(fuel))
+}
+
+pub(super) fn sort_text(input: &Value, fuel: &mut Fuel) -> Value {
+    let args = vec![decode(input)];
+    outcome(collections::run(Family::Array, "sortText", args, fuel))
+}
+
+#[cfg(feature = "text")]
+pub(super) fn normalize(input: &Value, fuel: &mut Fuel) -> Value {
+    let args = input.as_array().unwrap().iter().map(decode).collect();
+    outcome(collections::run_text("normalize", args, fuel))
+}
+
+#[test]
+fn array_callbacks_receive_indices_and_stop_on_the_first_fault() {
+    let args = || vec![Data::Array(vec![Data::number(10.0), Data::number(20.0)])];
+    let mut fuel = Fuel::new(1_000);
+    assert_eq!(
+        collections::run_array_with_callback("map", args(), &mut fuel, |params, _| {
+            assert_eq!(params.len(), 3);
+            assert_eq!(params[2], &args()[0]);
+            Ok(params[1].clone())
+        }),
+        Ok(Data::Array(vec![Data::number(0.0), Data::number(1.0)]))
+    );
+    let mut calls = 0;
+    assert_eq!(
+        collections::run_array_with_callback("map", args(), &mut fuel, |_, fuel| {
+            calls += 1;
+            fuel.charge(u64::MAX)?;
+            unreachable!()
+        }),
+        Err(Error::Fault(Fault::Fuel))
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(fuel.remaining(), 0);
+}
+
+#[cfg(feature = "text")]
+#[test]
+fn regexp_exhausts_fuel_before_building_the_match_table() {
+    let args = || {
+        vec![
+            Data::text("a{32}"),
+            Data::text(""),
+            Data::text(&"a".repeat(512)),
+        ]
+    };
+    let mut fuel = Fuel::new(2_000);
+    assert_eq!(
+        collections::run_text("test", args(), &mut fuel),
+        Err(Error::Fault(Fault::Fuel))
+    );
+    assert_eq!(fuel.remaining(), 0);
+    assert_eq!(
+        collections::run_text("test", args(), &mut Fuel::new(200_000)),
+        Ok(Data::Scalar(ScalarValue::Bool(true)))
+    );
+}

@@ -3,7 +3,7 @@
 
 use super::{
     Fault, Fuel, Result,
-    parser::{Assertion, Atom, Flags, Node, Repeat, code_point},
+    parser::{Assertion, Atom, ClassPart, Flags, Kind, Node, code_point},
 };
 
 enum Inst {
@@ -12,6 +12,7 @@ enum Inst {
     Assert(Assertion, usize),
     Split(usize, usize),
     Save(usize, usize),
+    Clear(std::ops::Range<usize>, usize),
 }
 
 struct Program(Vec<Inst>);
@@ -46,24 +47,42 @@ impl Program {
                 self.emit(Inst::Save(index * 2, open))
             }
             Node::Repeat(repeat, greedy, node) => {
-                let branch = self.emit(Inst::Match);
-                let end = if matches!(repeat, Repeat::Optional) {
-                    next
+                let mut tail = next;
+                if let Some(max) = repeat.max {
+                    for _ in repeat.min..max {
+                        let body = self.iteration(&node, tail);
+                        tail = self.branch(body, next, greedy);
+                    }
                 } else {
-                    branch
-                };
-                let body = self.link(*node, end);
-                self.0[branch] = if greedy {
-                    Inst::Split(body, next)
-                } else {
-                    Inst::Split(next, body)
-                };
-                if matches!(repeat, Repeat::OneOrMore) {
-                    body
-                } else {
-                    branch
+                    let branch = self.emit(Inst::Match);
+                    let body = self.iteration(&node, branch);
+                    self.0[branch] = Self::split(body, next, greedy);
+                    tail = branch;
                 }
+                for _ in 0..repeat.min {
+                    tail = self.iteration(&node, tail);
+                }
+                tail
             }
+        }
+    }
+    fn iteration(&mut self, node: &Node, next: usize) -> usize {
+        let body = self.link(node.clone(), next);
+        match node.capture_range() {
+            Some(range) => self.emit(Inst::Clear(range.start * 2..range.end * 2, body)),
+            None => body,
+        }
+    }
+
+    fn branch(&mut self, body: usize, next: usize, greedy: bool) -> usize {
+        self.emit(Self::split(body, next, greedy))
+    }
+
+    fn split(body: usize, next: usize, greedy: bool) -> Inst {
+        if greedy {
+            Inst::Split(body, next)
+        } else {
+            Inst::Split(next, body)
         }
     }
 }
@@ -116,7 +135,7 @@ impl<'a> Machine<'a> {
             .0
             .iter()
             .map(|inst| match inst {
-                Inst::Atom(Atom::Class { ranges, .. }, _) => ranges.len(),
+                Inst::Atom(Atom::Class { parts, .. }, _) => parts.len(),
                 _ => 0,
             })
             .sum();
@@ -166,7 +185,7 @@ impl<'a> Machine<'a> {
                     Decision::Refused
                 }
             }
-            Inst::Save(_, next) => self.decide(*next, index),
+            Inst::Save(_, next) | Inst::Clear(_, next) => self.decide(*next, index),
             Inst::Split(first, second) => {
                 let second = *second;
                 if self.decide(*first, index).accepts() {
@@ -204,18 +223,42 @@ impl<'a> Machine<'a> {
                     || (self.flags.insensitive
                         && self.ascii_lower(character) == self.ascii_lower(*expected))
             }
-            Atom::Class { inverted, ranges } => {
+            Atom::Class { inverted, parts } => {
                 let folded = self.ascii_lower(character);
                 let upper = if (97..=122).contains(&folded) {
                     folded - 32
                 } else {
                     folded
                 };
-                let matches = ranges.iter().any(|(first, last)| {
-                    (*first..=*last).contains(&character)
-                        || (self.flags.insensitive
-                            && ((*first..=*last).contains(&folded)
-                                || (*first..=*last).contains(&upper)))
+                let matches = parts.iter().any(|part| match part {
+                    ClassPart::Range(first, last) => {
+                        let range = *first..=*last;
+                        range.contains(&character)
+                            || (self.flags.insensitive
+                                && (range.contains(&folded) || range.contains(&upper)))
+                    }
+                    ClassPart::Kind(kind, inverted) => {
+                        let matched = match kind {
+                            Kind::Digit => matches!(character, 48..=57),
+                            Kind::Word => word_character(if self.flags.insensitive {
+                                folded
+                            } else {
+                                character
+                            }),
+                            Kind::Space => crate::text::is_whitespace(character),
+                            Kind::Ascii => {
+                                character <= 127 || (self.flags.insensitive && folded <= 127)
+                            }
+                            Kind::AsciiHex => matches!(character, 48..=57 | 65..=70 | 97..=102),
+                            Kind::Any => true,
+                            Kind::WhiteSpace => {
+                                character == 0x85
+                                    || (character != 0xfeff
+                                        && crate::text::is_whitespace(character))
+                            }
+                        };
+                        matched != *inverted
+                    }
                 });
                 matches != *inverted
             }
@@ -238,7 +281,7 @@ impl<'a> Machine<'a> {
         } else {
             unit.into()
         };
-        matches!(point, 48..=57 | 65..=90 | 97..=122 | 95)
+        word_character(point)
     }
 
     fn assert(&self, kind: &Assertion, index: usize) -> bool {
@@ -273,6 +316,7 @@ impl<'a> Machine<'a> {
     fn capture(&self, start: usize, fuel: &mut Fuel) -> Result<Match> {
         let mut index = start;
         let mut pc = self.entry;
+        fuel.charge((self.capture_count * 2) as u64)?;
         let mut slots = vec![None; self.capture_count * 2];
         loop {
             fuel.charge(1)?;
@@ -285,6 +329,11 @@ impl<'a> Machine<'a> {
                 Inst::Assert(_, next) => *next,
                 Inst::Save(slot, next) => {
                     slots[*slot] = Some(index);
+                    *next
+                }
+                Inst::Clear(range, next) => {
+                    fuel.charge(range.len() as u64)?;
+                    slots[range.clone()].fill(None);
                     *next
                 }
                 Inst::Split(first, second) => {
@@ -309,4 +358,8 @@ impl<'a> Machine<'a> {
 
 fn line(character: u32) -> bool {
     matches!(character, 10 | 13 | 0x2028 | 0x2029)
+}
+
+fn word_character(point: u32) -> bool {
+    matches!(point, 48..=57 | 65..=90 | 97..=122 | 95)
 }
