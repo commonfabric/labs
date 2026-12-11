@@ -31,8 +31,10 @@ use commonfabric_core_engine::ScheduledSink;
 
 pub(crate) const TEXT_SINK: &str = "loopback-text/v1";
 pub(crate) const RECORD_SINK: &str = "loopback-record/v1";
+pub(crate) const TOOL_SINK: &str = "loopback-tool/v1";
 
 mod streams;
+pub(crate) mod tools;
 pub(crate) use streams::subscribe;
 
 #[derive(Deserialize)]
@@ -44,6 +46,8 @@ struct Config {
     protected_ceiling: bool,
     #[serde(default)]
     pause_scheduled: bool,
+    #[serde(default)]
+    tool: Option<tools::Binding>,
 }
 
 /// The installed, origin-fixed text effect capability.
@@ -59,6 +63,7 @@ pub(crate) struct Fixture {
     streams: streams::Streams,
     scheduled: Notify,
     pause_scheduled: bool,
+    pub(crate) tool: Option<tools::Binding>,
 }
 
 struct Active {
@@ -82,7 +87,11 @@ impl Fixture {
         } else {
             Label::default()
         };
+        if config.tool.as_ref().is_some_and(|tool| !tool.valid()) {
+            return Err("Invalid local tool binding".into());
+        }
         Ok(Self {
+            tool: config.tool,
             endpoint: config.endpoint,
             address: config.endpoint.to_string(),
             idempotent: config.idempotent,
@@ -115,6 +124,7 @@ impl Fixture {
             name: match sink {
                 ScheduledSink::Loopback => TEXT_SINK,
                 ScheduledSink::LoopbackRecord => RECORD_SINK,
+                ScheduledSink::LoopbackTool => TOOL_SINK,
             },
             endpoint: &self.address,
             ceiling: &self.ceiling,
@@ -438,15 +448,21 @@ async fn connect(
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(fixture.endpoint).await?;
     let record = attempt.sink == RECORD_SINK;
+    let tool = attempt.sink == TOOL_SINK;
     let mut request = json!({"key":attempt.key(),"text":attempt.payload});
     if record {
         request["response"] = json!("record");
+    }
+    if tool {
+        let binding = fixture.tool.as_ref().ok_or("Tool binding unavailable")?;
+        request["response"] = json!("tool");
+        request["handle"] = json!(&binding.handle);
     }
     let mut request = serde_json::to_vec(&request)?;
     request.push(b'\n');
     *write_started = true;
     socket.write_all(&request).await?;
-    if record {
+    if record || tool {
         const MAX_FRAME: usize = 32 * 1024;
         let mut frame = Vec::new();
         let mut decoder = BufReader::new(socket.take(MAX_FRAME as u64 + 1));
@@ -456,6 +472,9 @@ async fn connect(
         }
         if frame.last() != Some(&b'\n') {
             return Ok(db_effects::Outcome::Error);
+        }
+        if tool {
+            return Ok(tools::decode(&frame).unwrap_or(db_effects::Outcome::InvalidResponse));
         }
         let result = if let Ok(RecordEnvelope {
             record: RecordReply { answer, count },

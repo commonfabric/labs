@@ -87,6 +87,14 @@ pub(crate) struct Program {
 }
 
 impl Program {
+    pub(crate) fn supports_local_tool(&self, action: &str) -> bool {
+        self.source.is_some()
+            && !self.private_space
+            && self.compiled.all_rows_visible()
+            && self.child_bindings.is_empty()
+            && self.compiled.has_local_tool_verb(action)
+    }
+
     pub(crate) fn prediction_safe(&self) -> bool {
         !self.predict || self.compiled.all_rows_visible() && self.compiled.kept_flat_map().is_none()
     }
@@ -539,6 +547,7 @@ impl Store {
              );",
         )?;
         checklist_undo::install(&db)?;
+        crate::effects::tools::install(&db)?;
         if version == 0 {
             let tx = db.transaction()?;
             tx.execute_batch(
@@ -753,18 +762,18 @@ impl Store {
         self.submit_inner(batch, None)
     }
 
-    pub(crate) fn submit_undo(
+    pub(crate) fn submit_local(
         &mut self,
         admission: &Admission,
-        undo: &checklist_undo::Request,
+        input: &crate::sequencer::HostInput,
     ) -> Result<Vec<Result<Turn>>> {
-        self.submit_inner(std::slice::from_ref(admission), Some(undo))
+        self.submit_inner(std::slice::from_ref(admission), Some(input))
     }
 
     fn submit_inner(
         &mut self,
         batch: &[Admission],
-        undo: Option<&checklist_undo::Request>,
+        input: Option<&crate::sequencer::HostInput>,
     ) -> Result<Vec<Result<Turn>>> {
         let actors = batch
             .iter()
@@ -848,7 +857,7 @@ impl Store {
                         writer: &mut self.writer,
                         fixture: self.effect_fixture.as_deref(),
                         rules: &self.rules,
-                        undo,
+                        input,
                     },
                 )
             });
@@ -1106,7 +1115,7 @@ struct CommitResources<'a> {
     writer: &'a mut Writer,
     fixture: Option<&'a crate::effects::Fixture>,
     rules: &'a [crate::rules::Rule],
-    undo: Option<&'a checklist_undo::Request>,
+    input: Option<&'a crate::sequencer::HostInput>,
 }
 
 fn child_cause_key(actor: &Session, key: &str) -> Vec<u16> {
@@ -1330,11 +1339,37 @@ fn apply_event(
         writer,
         fixture,
         rules,
-        undo,
+        input,
     }: CommitResources<'_>,
 ) -> Result<Turn> {
     let event = &admission.event;
     let name = event.workload.as_str();
+    use crate::{effects::tools, sequencer::HostInput};
+    let undo = match input {
+        Some(HostInput::Undo(request)) => Some(request),
+        _ => None,
+    };
+    let tool = match input {
+        Some(HostInput::ConfirmTool(id)) => Some(id.as_str()),
+        _ => None,
+    };
+    let tool_args = if let Some(id) = tool {
+        let binding = fixture
+            .filter(|_| rules.is_empty() && scope.is_empty())
+            .and_then(|fixture| fixture.tool.as_ref())
+            .ok_or_else(|| Failure::new(404, "Tool proposal unavailable"))?;
+        let args = tools::args(tx, program, &actor.id, id, binding)?;
+        if let Some((status, response)) = tools::receipt(tx, id)? {
+            return Ok(Turn {
+                reply: serde_json::from_str(&response)?,
+                status,
+                change: None,
+            });
+        }
+        Some(args)
+    } else {
+        None
+    };
     if undo.is_some()
         && (event.instance.is_some()
             || !scope.is_empty()
@@ -1378,6 +1413,8 @@ fn apply_event(
             params![actor.id,event.id.to_string()],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional()?
+    } else if tool.is_some() {
+        None
     } else {
         tx.query_row(
             receipt_sql,
@@ -1418,8 +1455,8 @@ fn apply_event(
         .transpose()?;
     let restored = matches!(undo_outcome, Some(checklist_undo::Outcome::Restore(_)));
     let skipped = matches!(undo_outcome, Some(checklist_undo::Outcome::Changed));
-    let args = match undo_outcome {
-        Some(checklist_undo::Outcome::Restore(args)) => std::borrow::Cow::Owned(args),
+    let args = match (undo_outcome, tool_args) {
+        (Some(checklist_undo::Outcome::Restore(args)), _) | (_, Some(args)) => Cow::Owned(args),
         _ => bind_child_args(tx, program, name, scope, actor, event)?,
     };
     let ingress = writer.take();
@@ -1584,7 +1621,12 @@ fn apply_event(
     if let Some(effect_id) = effect_id {
         reply["effectId"] = json!(effect_id);
     }
-    if undo.is_some() {
+    if let Some(id) = tool {
+        tx.execute(
+            "INSERT INTO crr_local_tool_receipts(id,response,status,ingress) VALUES (?,?,?,?)",
+            params![id, reply.to_string(), status, ingress.to_be_bytes()],
+        )?;
+    } else if undo.is_some() {
         tx.execute(
             "INSERT INTO crr_checklist_undo_receipts(actor,event_id,request,status,response,ingress) VALUES (?,?,?,?,?,?)",
             params![actor.id,event.id.to_string(),request,status,reply.to_string(),ingress.to_be_bytes()],
@@ -1605,7 +1647,7 @@ fn apply_event(
     )?;
     }
     if let Some(index) = request_site
-        && undo.is_none()
+        && input.is_none()
         && admission.incoming.is_none()
         && admission.fence.is_none()
         && scope.is_empty()

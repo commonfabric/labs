@@ -29,6 +29,35 @@ vote leaves the first in place. The
 [batch suite](../runtime/core/server/src/store/lunch_batch_tests.rs) cover their
 respective entry points.
 
+## Imported option card
+
+The playable poll composes an imported
+[option card](playable/lunch-poll-option-card.child.tsx) for every ranked
+option, following the
+[original option card](../patterns/apps/lunch-poll/poll-option-card.tsx). Both
+take the parent view and forward parent-owned voting and host actions. The
+compiled card binds Like, Neutral, Rule out, Clear my vote, We went here and
+confirmed option removal using the current option key. The parent still owns day
+and round validation, issuer-specific marks and host authority. The card keeps
+the existing rendered layout, rank and accessible labels. Generated art,
+profile-linked swatches and the original legacy component's unranked placeholder
+remain separate contracts.
+
+The executable plan and rendered template match V7 before extraction. A
+previously cut-over V7 store can advance its presentation and source lock from
+revision 10 to 11 through the stopped command:
+
+```sh
+commonfabric-row-server --upgrade-workload DATABASE lunch_poll
+```
+
+Use the new package and a stopped database. A V7 store without a recorded
+cutover already uses the package's matching executable and its current display
+on open. Earlier executable versions retain their normal predecessor chain. The
+[rehearsal](../runtime/core/server/tests/lunch_card.py) runs the upgrade from a
+persisted inline V7, keeps its rows and exact receipts, then exercises the four
+child verbs with two independent Chrome sessions.
+
 ## Host option removal
 
 The host can confirm removing an active option. The compiled handler deletes

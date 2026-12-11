@@ -159,8 +159,36 @@ The compiled-pattern test holds the first connector attempt across a
 process kill, verifies the same external idempotency key on reopen, and
 compares the retained value after a second reopen. A wrong field type,
 an extra field, a text frame, an overflowing count, and an oversized
-frame all fail decoding under T-EFFECT-14. Dialogs, model-origin tool admission,
-derived issuance, and production connectors remain outside this fixture.
+frame all fail decoding under T-EFFECT-14. Dialogs, model-origin tool
+admission, derived issuance, and production connectors remain open.
+
+The local `scheduleLoopbackTool` fixture can return one data-only
+proposal. The loopback fixture's optional `tool` binding names its
+`handle`, `workload`, installed plan `digest`, `proposer` verb, and
+target `action`. The outbox retains that binding, the
+target's compiler-emitted scalar input contract, and the store
+generation. The connector receives the handle and no session credential.
+The response alone cannot run a verb. The proposal owner can confirm it
+through `POST /api/effects/{id}/confirm-tool`. The ordinary writer checks
+current session role, binding, response visibility, argument names and
+types, and the target handler's own preconditions. A distinct durable
+receipt keyed by effect ID retains the outcome for ordinal zero. Restore
+advances the store generation and fences proposals from the old
+generation.
+
+The native fixture holds an attempt across a process kill, verifies the
+same key on retry, confirms the proposal as the current writer, and
+compares receipts across reopen. It refuses a foreign caller, a demoted
+writer, an unknown handle, wrong or extra arguments, and an ordinary verb
+precondition failure. Cancelling an in-flight proposal prevents
+confirmation. The test drives one opt-in public, unlabeled tool with at
+most 16 string, Boolean, or safe Integer arguments. It exercises
+authenticated caller confirmation. Hardware-backed gestures, general
+agent/dialog state, and autonomous model-origin commits remain open.
+
+The local release build measured 249,806 compressed bytes for the cold
+Wasm module and 533,486 bytes across the cold, search, and text modules.
+The separate FlatMap profile measured 253,971 compressed bytes.
 
 ### M9.7 A workload with effects, and its figures
 

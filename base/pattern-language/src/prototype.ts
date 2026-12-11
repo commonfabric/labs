@@ -202,6 +202,12 @@ type ChildVerbs =
   | ChildHandler
   | readonly [ChildHandler, ChildHandler, ...ChildHandler[]];
 
+type ForwardedVerbs<Verbs, Owner extends string> = {
+  [Name in keyof Verbs]: Verbs[Name] extends Verb<infer Event>
+    ? Verb<Event & Record<Owner, string>>
+    : never;
+};
+
 /** Applies a row-owned child at a keyed occurrence of a kept projection.
  * Use a local verb name or bind one or more handlers declared in the child module.
  */
@@ -228,11 +234,38 @@ export declare function childPattern<
   },
 ): (input: { item: Omit<Row, keyof State>; key?: string }) => Element;
 
+/** Renders an imported item and forwards its actions to parent-owned verbs. */
+export declare function forwardChildPattern<
+  Row,
+  Verbs,
+  Model,
+  Owner extends string,
+  Element,
+>(
+  methods: readonly (keyof Verbs & string)[],
+  ownerArgument: Owner,
+  render: (
+    item: Row,
+    verbs: Verbs,
+    model: Readonly<Model>,
+    index: number,
+  ) => Element,
+): (input: {
+  item: Row;
+  model: Model;
+  index: number;
+  verbs: ForwardedVerbs<Verbs, Owner>;
+  key?: string;
+}) => Element;
+
 /** Schedules the opt-in local fixture connector at the handler's locked site. */
 export declare function scheduleLoopback(payload: string): void;
 
 /** Schedules the public loopback fixture with a typed record response. */
 export declare function scheduleLoopbackRecord(payload: string): void;
+
+/** Schedules an opt-in local proposal whose tool arguments require caller confirmation. */
+export declare function scheduleLoopbackTool(payload: string): void;
 
 /** Displays the text response to this browser's latest accepted loopback verb. */
 export declare function effectText<Event>(verb: (event: Event) => void): string;

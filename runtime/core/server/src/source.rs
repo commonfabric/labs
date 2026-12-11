@@ -129,13 +129,20 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
     let title = escape(&title);
     let file = escape(&file);
     use std::fmt::Write;
+    let mut links = String::new();
     let mut bundle = String::new();
     for (name, source) in modules.as_object().into_iter().flatten() {
         if let Some(source) = source.as_str() {
-            write!(&mut bundle, "<section><h2>{}</h2><pre tabindex=\"0\" data-source-module><code>{}</code></pre></section>",
-                escape(name), escape(source).replace('\r', "&#13;"))
+            // Verified module names are ASCII file stems followed by .child.tsx.
+            write!(&mut links, r##"<li><a href="#{name}">{name}</a></li>"##)
+                .expect("write module link");
+            write!(&mut bundle, "<section id=\"{name}\"><h2>{name}</h2><pre tabindex=\"0\" data-source-module><code>{}</code></pre></section>",
+                escape(source).replace('\r', "&#13;"))
                 .expect("write HTML string");
         }
+    }
+    if !links.is_empty() {
+        links = format!(r#"<nav aria-label="Imported modules"><ul>{links}</ul></nav>"#);
     }
     Ok(Html(format!(
         r#"<!doctype html>
@@ -143,7 +150,7 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
 <title>{title} · Pattern source</title><link rel="stylesheet" href="../style.css"></head>
 <body><main class="pattern-file"><nav><a href="../#{name}">Open {title}</a> · <a href="../plans/{name}.json">Compiled row plan</a></nav>
 <h1>{title} pattern source</h1><p><code>{file}</code></p>
-<details><summary>Plan SHA-256</summary><code>{digest}</code></details>
+<details><summary>Plan SHA-256</summary><code>{digest}</code></details>{links}
 <pre tabindex="0" aria-label="TypeScript pattern source"><code>{}</code></pre>{bundle}</main></body></html>"#,
         escape(&text).replace('\r', "&#13;")
     )))

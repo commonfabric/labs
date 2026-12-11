@@ -80,3 +80,15 @@ ambiguous non-idempotent send reaches an unknown outcome without another send.
 Restore preserves the binding of effects represented in the irreversible
 journal. Dynamic connector credentials, external destinations, private derived
 values, and response-handler integration remain open.
+
+## Confirming a proposed local action
+
+A public handler can call `scheduleLoopbackTool(text)` when the operator has
+bound its proposer and target to a specific program digest. The local connector
+returns a handle and arguments. The effect owner can read the settled proposal
+and confirm it with `POST /api/effects/{id}/confirm-tool`. The host checks the
+current writer role, configured binding, store generation and scalar argument
+contract, then runs the target's ordinary handler. Its receipt makes retrying a
+confirmation idempotent. Restore or a changed binding invalidates the
+outstanding proposal. The process restart and restore cases are exercised by the
+[loopback test](tests/effects_loopback.py).

@@ -33,8 +33,13 @@ pub(crate) struct Admission {
 
 enum Entry {
     Event(Admission),
-    Undo(Admission, crate::store::checklist_undo::Request),
+    Local(Admission, HostInput),
     Upgrade(Cutover),
+}
+
+pub(crate) enum HostInput {
+    Undo(crate::store::checklist_undo::Request),
+    ConfirmTool(String),
 }
 
 struct Cutover {
@@ -76,7 +81,7 @@ impl Sequencer {
                 async move { pressure.prepare_wal_turn().await }
             },
             |entry, error| match entry {
-                Entry::Event(entry) | Entry::Undo(entry, _) => {
+                Entry::Event(entry) | Entry::Local(entry, _) => {
                     let _ = entry.reply.send(Err(error));
                 }
                 Entry::Upgrade(entry) => {
@@ -202,23 +207,44 @@ impl Sequencer {
         token: Option<String>,
         request: crate::store::checklist_undo::Request,
     ) -> Result<Turn> {
+        let event = Event {
+            id: request.id,
+            workload: "checklist".into(),
+            action: "check".into(),
+            args: serde_json::json!({}),
+            instance: None,
+        };
+        self.enqueue_local(token, event, HostInput::Undo(request))
+            .await
+    }
+
+    pub(crate) async fn confirm_tool(
+        &self,
+        token: Option<String>,
+        event: Event,
+        effect: String,
+    ) -> Result<Turn> {
+        self.enqueue_local(token, event, HostInput::ConfirmTool(effect))
+            .await
+    }
+
+    async fn enqueue_local(
+        &self,
+        token: Option<String>,
+        event: Event,
+        input: HostInput,
+    ) -> Result<Turn> {
         let (reply, receive) = oneshot::channel();
         let admission = Admission {
             token,
-            event: Event {
-                id: request.id,
-                workload: "checklist".into(),
-                action: "check".into(),
-                args: serde_json::json!({}),
-                instance: None,
-            },
+            event,
             fence: None,
             incoming: None,
             attachments: None,
             reply,
         };
         self.sender
-            .try_send(Entry::Undo(admission, request))
+            .try_send(Entry::Local(admission, input))
             .map_err(|_| Failure::new(503, "The event queue is unavailable"))?;
         receive.await.map_err(Failure::internal)?
     }
@@ -344,9 +370,9 @@ async fn run_turns<T, Preparation, Guard>(
 }
 
 fn finish_entry(arrivals: &mut VecDeque<Entry>, db: &Space, subscribers: &Subscribers) {
-    let (first, undo) = match arrivals.pop_front().expect("a queued turn") {
+    let (first, input) = match arrivals.pop_front().expect("a queued turn") {
         Entry::Event(first) => (first, None),
-        Entry::Undo(admission, request) => (admission, Some(request)),
+        Entry::Local(admission, input) => (admission, Some(input)),
         Entry::Upgrade(upgrade) => {
             let Cutover {
                 workload,
@@ -389,7 +415,7 @@ fn finish_entry(arrivals: &mut VecDeque<Entry>, db: &Space, subscribers: &Subscr
     };
     let mut batch = vec![first];
     let outcome = db.with(|store| {
-        if undo.is_none() && batch[0].fence.is_none() {
+        if input.is_none() && batch[0].fence.is_none() {
             while let Some(Entry::Event(next)) = arrivals.front() {
                 if !same_batch(store, &batch[0], next) {
                     break;
@@ -400,8 +426,8 @@ fn finish_entry(arrivals: &mut VecDeque<Entry>, db: &Space, subscribers: &Subscr
                 batch.push(next);
             }
         }
-        let outcome = match &undo {
-            Some(request) => store.submit_undo(&batch[0], request),
+        let outcome = match &input {
+            Some(input) => store.submit_local(&batch[0], input),
             None => store.submit(&batch),
         };
         db.observe_wal_pressure(store);

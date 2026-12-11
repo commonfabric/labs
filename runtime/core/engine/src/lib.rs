@@ -406,6 +406,7 @@ fn compile_steps(
                     let sink = match sink.as_str() {
                         "loopback" => ScheduledSink::Loopback,
                         "loopback-record" => ScheduledSink::LoopbackRecord,
+                        "loopback-tool" => ScheduledSink::LoopbackTool,
                         _ => return Err(invalid("Unknown scheduled sink")),
                     };
                     let payload = compile(payload)?;
@@ -511,6 +512,7 @@ pub enum ScheduledSink {
     #[default]
     Loopback,
     LoopbackRecord,
+    LoopbackTool,
 }
 
 impl ScheduledSink {
@@ -826,6 +828,15 @@ impl CompiledPlan {
             .values()
             .flatten()
             .any(|step| matches!(step.operation, Instruction::Schedule { .. }))
+    }
+
+    /// Checks that a configured local tool exports an ordinary non-effect verb.
+    pub fn has_local_tool_verb(&self, event: &str) -> bool {
+        self.events.get(event).is_some_and(|steps| {
+            steps
+                .iter()
+                .all(|step| !matches!(step.operation, Instruction::Schedule { .. }))
+        })
     }
 
     /// Reports whether running this handler can read the recorded host time.

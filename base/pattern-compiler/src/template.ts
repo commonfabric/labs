@@ -250,9 +250,15 @@ export function lowerTemplate(
   type Scope = {
     current: ts.Symbol;
     index?: ts.Symbol;
+    model?: ts.Symbol;
     candidate?: ts.Symbol;
     textForm?: string;
-    child?: { verbs: ts.Symbol; methods: Map<string, string>; owner: string };
+    child?: {
+      verbs: ts.Symbol;
+      methods: Map<string, string>;
+      owner: string;
+      forwarded?: true;
+    };
   };
 
   function scalar(expression: ts.Expression, scope: Scope): Value {
@@ -383,7 +389,7 @@ export function lowerTemplate(
     }
     const parent = symbol(expression.expression);
     const name = expression.name.text;
-    if (parent === model) {
+    if (parent === model || parent === scope.model) {
       if (adapter ? !adapter.fields.includes(name) : !outputs.has(name)) {
         return refuse(expression, "Bind an exported output field");
       }
@@ -413,6 +419,113 @@ export function lowerTemplate(
     return name;
   }
 
+  function childProps(opening: ts.JsxSelfClosingElement, scope: Scope) {
+    const inputs = new Map<string, ts.Expression>();
+    for (const attribute of opening.attributes.properties) {
+      if (
+        !ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name) ||
+        !attribute.initializer || !ts.isJsxExpression(attribute.initializer) ||
+        !attribute.initializer.expression || inputs.has(attribute.name.text)
+      ) {
+        return refuse(attribute, "Bind each child input explicitly");
+      }
+      inputs.set(attribute.name.text, attribute.initializer.expression);
+    }
+    const key = inputs.get("key");
+    const item = inputs.get("item");
+    if (
+      !key || !ts.isPropertyAccessExpression(key) || key.name.text !== "$key" ||
+      !ts.isIdentifier(key.expression) ||
+      symbol(key.expression) !== scope.current ||
+      !item || !ts.isIdentifier(item) || symbol(item) !== scope.current
+    ) {
+      return refuse(
+        opening,
+        "The child key and binding must come from the current row",
+      );
+    }
+    return inputs;
+  }
+
+  function forwardChild(
+    opening: ts.JsxSelfClosingElement,
+    scope: Scope,
+    call: ts.CallExpression,
+  ): TemplateNode {
+    const [names, owner, render] = call.arguments;
+    if (
+      !ts.isArrayLiteralExpression(names) ||
+      names.elements.length < 1 || names.elements.length > 8 ||
+      !ts.isStringLiteral(owner) ||
+      !ts.isArrowFunction(render) || ts.isBlock(render.body) ||
+      render.parameters.length !== 4 ||
+      render.parameters.some(({ name }) => !ts.isIdentifier(name))
+    ) {
+      return refuse(
+        call,
+        "Declare child action names and render the item, verbs, model and index",
+      );
+    }
+    const declared = new Set<string>();
+    for (const name of names.elements) {
+      if (!ts.isStringLiteral(name) || declared.has(name.text)) {
+        return refuse(
+          name,
+          "Declare distinct child action names as string literals",
+        );
+      }
+      declared.add(name.text);
+    }
+    const inputs = childProps(opening, scope);
+    const values = inputs.get("model");
+    const index = inputs.get("index");
+    const bindings = inputs.get("verbs");
+    if (
+      inputs.size !== 5 ||
+      !values || !ts.isIdentifier(values) || symbol(values) !== model ||
+      !index || !ts.isIdentifier(index) || symbol(index) !== scope.index ||
+      !bindings || !ts.isObjectLiteralExpression(bindings)
+    ) {
+      return refuse(
+        opening,
+        "Supply the parent template model, current row index and verb bindings",
+      );
+    }
+    const methods = new Map<string, string>();
+    for (const entry of bindings.properties) {
+      if (
+        !ts.isPropertyAssignment(entry) || !ts.isIdentifier(entry.name) ||
+        !declared.has(entry.name.text) || methods.has(entry.name.text)
+      ) {
+        return refuse(entry, "Bind each declared child action once");
+      }
+      const name = verb(entry.initializer, scope);
+      const argument = verbs[name]?.args[owner.text];
+      if (argument?.type !== "string" || argument.required !== true) {
+        return refuse(
+          entry,
+          "The parent verb must accept the declared string owner argument",
+        );
+      }
+      methods.set(entry.name.text, name);
+    }
+    if (methods.size !== declared.size) {
+      return refuse(bindings, "Bind every declared child action");
+    }
+    const [item, actions, context, rank] = render.parameters;
+    return node(render.body, {
+      current: symbol(item.name),
+      model: symbol(context.name),
+      index: symbol(rank.name),
+      child: {
+        verbs: symbol(actions.name),
+        methods,
+        owner: owner.text,
+        forwarded: true,
+      },
+    });
+  }
+
   function childNode(
     opening: ts.JsxSelfClosingElement,
     scope: Scope,
@@ -428,11 +541,23 @@ export function lowerTemplate(
       ? declaration.initializer
       : undefined;
     if (
-      !call || !ts.isCallExpression(call) ||
-      !ts.isIdentifier(call.expression) ||
+      !call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression)
+    ) {
+      return refuse(opening, "Use a declared childPattern component");
+    }
+    if (
+      intrinsic(call.expression, "forwardChildPattern") &&
+      call.arguments.length === 3
+    ) {
+      useChild(child);
+      return forwardChild(opening, scope, call);
+    }
+    if (
       !intrinsic(call.expression, "childPattern") ||
       (call.arguments.length !== 3 && call.arguments.length !== 4)
-    ) return refuse(opening, "Use a declared childPattern component");
+    ) {
+      return refuse(opening, "Use a declared childPattern component");
+    }
     const [action, owner, render, state] = call.arguments;
     if (!ts.isStringLiteral(owner)) {
       return refuse(owner, "Name one string owner argument");
@@ -498,31 +623,7 @@ export function lowerTemplate(
         "The child's projected collection must be declared Kept",
       );
     }
-    const bindings = new Set<string>();
-    for (const attribute of opening.attributes.properties) {
-      if (!ts.isJsxAttribute(attribute) || !ts.isIdentifier(attribute.name)) {
-        return refuse(attribute, "Bind the current kept item explicitly");
-      }
-      const binding = attribute.name.text;
-      const value = attribute.initializer &&
-        ts.isJsxExpression(attribute.initializer) &&
-        attribute.initializer.expression;
-      if (
-        !value || bindings.has(binding) ||
-        !(binding === "key" && ts.isPropertyAccessExpression(value) &&
-            value.name.text === "$key" && ts.isIdentifier(value.expression) &&
-            symbol(value.expression) === scope.current ||
-          binding === "item" && ts.isIdentifier(value) &&
-            symbol(value) === scope.current)
-      ) {
-        return refuse(
-          attribute,
-          "The child key and binding must come from the current row",
-        );
-      }
-      bindings.add(binding);
-    }
-    if (bindings.size !== 2) {
+    if (childProps(opening, scope).size !== 2) {
       return refuse(opening, "Supply the kept item and its key");
     }
     let owned:
@@ -742,8 +843,13 @@ export function lowerTemplate(
         if (scope.child && Object.hasOwn(args, scope.child.owner)) {
           return refuse(
             attribute,
-            "The child owner is provided by the runtime",
+            scope.child.forwarded
+              ? "The current row supplies the child owner"
+              : "The child owner is provided by the runtime",
           );
+        }
+        if (scope.child?.forwarded) {
+          args[scope.child.owner] = { slot: "$key" };
         }
         if (
           Object.entries(actions[name].args).some(([field, input]) =>

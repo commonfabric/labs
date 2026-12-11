@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::Store;
 use crate::{
     Failure, Result, authenticated,
-    effects::{Fixture, RECORD_SINK, TEXT_SINK},
+    effects::{Fixture, RECORD_SINK, TEXT_SINK, TOOL_SINK},
 };
 use commonfabric_core_engine::ScheduledSink;
 
@@ -86,8 +86,10 @@ impl Store {
         let writer = session.require_writer().is_ok();
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        let authorized = writer && scheduled_authorized(&tx, id, fixture, &self.programs)?;
         let sink = held_sink(&tx, id, fixture)?;
+        let authorized = writer
+            && scheduled_authorized(&tx, id, fixture, &self.programs)?
+            && (sink.name != TOOL_SINK || bound_tool(&tx, id, fixture, &self.programs)?);
         let outcome =
             db_effects::reserve(&tx, id, &session.id, now, &sink, authorized).map_err(failure)?;
         tx.commit()?;
@@ -219,6 +221,20 @@ pub(super) fn stage_scheduled(
         event.id,
         &intent.site,
     ))?;
+    let tool_binding = if matches!(intent.sink, ScheduledSink::LoopbackTool) {
+        let binding = fixture
+            .tool
+            .as_ref()
+            .filter(|binding| binding.matches(program, event))
+            .ok_or_else(|| Failure::new(422, "Tool proposal binding unavailable"))?;
+        Some(
+            binding
+                .encoded(tx, program)?
+                .ok_or_else(|| Failure::new(422, "Unsupported tool input contract"))?,
+        )
+    } else {
+        None
+    };
     let sink = fixture.scheduled_sink(intent.sink);
     let public = Label::default();
     let held = db_effects::enqueue(
@@ -236,6 +252,12 @@ pub(super) fn stage_scheduled(
         true,
     )
     .map_err(failure)?;
+    if let Some(binding) = tool_binding {
+        tx.execute(
+            "INSERT INTO crr_local_tool_bindings(id,binding) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
+            params![held, binding],
+        )?;
+    }
     tx.execute(
         "INSERT INTO crr_scheduled_effect(id,workload,plan,endpoint,idempotent,ingress)
          VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
@@ -285,8 +307,10 @@ impl Store {
         let Some((id, actor, writer)) = pending else {
             return Ok(None);
         };
-        let authorized = writer && scheduled_authorized(&tx, &id, fixture, &self.programs)?;
         let sink = held_sink(&tx, &id, fixture)?;
+        let authorized = writer
+            && scheduled_authorized(&tx, &id, fixture, &self.programs)?
+            && (sink.name != TOOL_SINK || bound_tool(&tx, &id, fixture, &self.programs)?);
         let outcome =
             db_effects::reserve(&tx, &id, &actor, now, &sink, authorized).map_err(failure)?;
         if matches!(outcome, db_effects::Dispatch::Refused) {
@@ -327,9 +351,23 @@ fn held_sink<'a>(
     let sink = match name.as_deref() {
         Some(TEXT_SINK) => ScheduledSink::Loopback,
         Some(RECORD_SINK) => ScheduledSink::LoopbackRecord,
+        Some(TOOL_SINK) => ScheduledSink::LoopbackTool,
         _ => return Err(Failure::new(404, "Effect unavailable")),
     };
     Ok(fixture.scheduled_sink(sink))
+}
+
+fn bound_tool(
+    tx: &Transaction<'_>,
+    id: &str,
+    fixture: &Fixture,
+    programs: &std::collections::BTreeMap<String, super::Program>,
+) -> Result<bool> {
+    let program = fixture
+        .tool
+        .as_ref()
+        .and_then(|binding| programs.get(&binding.workload));
+    crate::effects::tools::bound(tx, id, fixture.tool.as_ref(), program)
 }
 
 fn scheduled_authorized(

@@ -91,7 +91,7 @@ P A child application has a permanent lock identity. An explicit rename preserve
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
-P Compiled parents can bind a row to an imported module or a pinned installed child fragment. An imported child can expose two to eight actions on the same item. Separately installed providers still expose one action. General query and reference inputs remain open.
+P Compiled parents can bind a row to an imported module or a pinned installed child fragment. An imported child can expose two to eight actions on the same item. Lunch Poll passes each ranked option into an imported card that forwards four parent actions. Separately installed providers still expose one action. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
 P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.
 P Four workloads compile from source; full census and target qualification remain open.
@@ -112,7 +112,7 @@ P The local outbox commits typed requests atomically; general sink ceilings rema
 P A loopback connector handles retries; production HTTP and model connectors remain open.
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
 P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
-P An authored public loopback handler can receive a validated answer and count, including after restart. Dialogs, agent tools and model-output authority remain open.
+P An authored public loopback handler can receive a validated answer and count, including after restart. A current writer can confirm one local proposal bound to a typed verb and replay its receipt. Autonomous model authority and full dialogs remain open.
 O The two original effect workloads lack an end-to-end comparison.
 O The embedding connector has no qualified search workload yet.
 """,

@@ -21,6 +21,8 @@ import {
   template,
 } from "@commonfabric/pattern-language/prototype";
 
+import { PollOptionCard } from "./lunch-poll-option-card.child.tsx";
+
 interface Option {
   title: string;
   ordinal: Integer;
@@ -527,118 +529,18 @@ export default pattern<Poll, Output>((
           </p>
           <ol className="ranking">
             {view.ranking.map((item, index) => (
-              <li key={item.$key} className="option" data-option={item.$key}>
-                <span className="rank" aria-label={"Rank " + (index + 1)}>
-                  {index + 1}
-                </span>
-                <div>
-                  <h3>{item.title}</h3>
-                  {view.canManage && (
-                    <details data-writer-only="">
-                      <summary>{"Remove " + item.title}</summary>
-                      <p>
-                        Remove this option and hide its votes from the poll?
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          verbs.removeOption({ optionId: item.$key })}
-                      >
-                        Yes, remove
-                      </button>
-                    </details>
-                  )}
-                  {(view.visitCount === 200 ? false : view.canManage) && (
-                    <button
-                      type="button"
-                      data-writer-only=""
-                      aria-label={"Log that we went to " + item.title +
-                        " (host)"}
-                      onClick={() =>
-                        verbs.logVisit({ optionId: item.$key })}
-                    >
-                      We went here
-                    </button>
-                  )}
-                  <p className="meta">
-                    {item.green}
-                    {" liked · "}
-                    {item.yellow}
-                    {" neutral · "}
-                    {item.red}
-                    {" ruled out"}
-                  </p>
-                </div>
-                <div className="votes">
-                  <cf-button
-                    type="button"
-                    id={"vote-green-" + item.$key}
-                    className="vote green"
-                    data-readonly="disabled"
-                    aria-label={"Like " + item.title}
-                    aria-pressed={view.ownVotes.some((v) =>
-                      v.optionId === item.$key && v.color === "green"
-                    )}
-                    disabled={!view.joined}
-                    onClick={() =>
-                      verbs.cast({ optionId: item.$key, color: "green" })}
-                  >
-                    Like
-                  </cf-button>
-                  <cf-button
-                    type="button"
-                    id={"vote-yellow-" + item.$key}
-                    className="vote yellow"
-                    data-readonly="disabled"
-                    aria-label={"Neutral " + item.title}
-                    aria-pressed={view.ownVotes.some((v) =>
-                      v.optionId === item.$key && v.color === "yellow"
-                    )}
-                    disabled={!view.joined}
-                    onClick={() =>
-                      verbs.cast({ optionId: item.$key, color: "yellow" })}
-                  >
-                    Neutral
-                  </cf-button>
-                  <cf-button
-                    type="button"
-                    id={"vote-red-" + item.$key}
-                    className="vote red"
-                    data-readonly="disabled"
-                    aria-label={"Rule out " + item.title}
-                    aria-pressed={view.ownVotes.some((v) =>
-                      v.optionId === item.$key && v.color === "red"
-                    )}
-                    disabled={!view.joined}
-                    onClick={() =>
-                      verbs.cast({ optionId: item.$key, color: "red" })}
-                  >
-                    Rule out
-                  </cf-button>
-                  {view.ownVotes.some((v) =>
-                    v.optionId === item.$key
-                  ) && (
-                    <button
-                      type="button"
-                      className="text-button"
-                      data-readonly="disabled"
-                      aria-label={view.ownVotes.some((v) =>
-                          v.optionId === item.$key && v.color === "green"
-                        )
-                        ? "Clear my green vote"
-                        : view.ownVotes.some((v) =>
-                            v.optionId === item.$key && v.color === "yellow"
-                          )
-                        ? "Clear my yellow vote"
-                        : "Clear my red vote"}
-                      onClick={() =>
-                        verbs.clearMyVote({ optionId: item.$key })}
-                    >
-                      Clear my vote
-                    </button>
-                  )}
-                </div>
-              </li>
+              <PollOptionCard
+                key={item.$key}
+                item={item}
+                model={view}
+                index={index}
+                verbs={{
+                  cast: verbs.cast,
+                  clearMyVote: verbs.clearMyVote,
+                  removeOption: verbs.removeOption,
+                  logVisit: verbs.logVisit,
+                }}
+              />
             ))}
           </ol>
         </section>
@@ -697,7 +599,8 @@ export default pattern<Poll, Output>((
                   </p>
                   <button
                     type="button"
-                    onClick={() => verbs.claimHost({})}
+                    onClick={() =>
+                      verbs.claimHost({})}
                   >
                     Claim host
                   </button>

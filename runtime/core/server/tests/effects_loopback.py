@@ -31,6 +31,17 @@ class Handler(socketserver.StreamRequestHandler):
         self.server.calls.put(request)
         text = request["text"]
         try:
+            if request.get("response") == "tool":
+                if text in ("held tool", "cancel tool") and first and not self.server.release.wait(6):
+                    return
+                handle = "outside-table" if text == "unknown tool" else request["handle"]
+                args = {"text": "label from connector", "approved": text != "verb refuses"}
+                if text == "wrong tool arg":
+                    args["approved"] = "true"
+                elif text == "extra tool arg":
+                    args["scope"] = "forbidden"
+                self.part({"tool": {"handle": handle, "arguments": args}})
+                return
             if request.get("response") == "record":
                 if text == "held record" and first and not self.server.release.wait(6):
                     return
@@ -114,10 +125,12 @@ def sink():
 
 @contextmanager
 def host(binary, db, server, *, idempotent=True, protected=False, port=0,
-         operator=None, pause_scheduled=False):
+         operator=None, pause_scheduled=False, tool=None):
     endpoint = "%s:%s" % server.server_address
     config = {"endpoint": endpoint, "idempotent": idempotent, "protected_ceiling": protected,
               "pause_scheduled": pause_scheduled}
+    if tool is not None:
+        config["tool"] = tool
     args = [binary, db, str(port)]
     if operator is not None:
         args.extend(["--operator-dir", operator])
@@ -497,6 +510,112 @@ def scheduled_record(binary, root):
     print("Typed loopback record: durable result and five refused shapes with no value")
 
 
+def tool_confirmation(binary, root):
+    source = ROOT / "base/pattern-compiler/test/fixtures/loopback-tool.tsx"
+    artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Caller-confirmed tool")
+    database = root / "scheduled-tool.sqlite"
+    before_confirmation = root / "tool-before-confirmation.sqlite"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-tool-op-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator) as (port, _):
+            digest = loader.install(operator, "default", "loopback-tool", artifact)["digest"]
+            owner, cookie = actor(port)
+            _, outside = actor(port)
+            unbound = {"id": str(uuid.uuid4()), "workload": "loopback-tool", "action": "ask",
+                       "args": {"text": "No ambient tool"}}
+            action(port, "/api/event", cookie, unbound, status=422)
+            assert server.calls.empty()
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT count(*) FROM crr_outbox").fetchone() == (0,)
+        spec = {"handle": "record-label", "workload": "loopback-tool", "digest": digest,
+                "proposer": "ask", "action": "write"}
+
+        def ask(text):
+            event = {"id": str(uuid.uuid4()), "workload": "loopback-tool", "action": "ask",
+                     "args": {"text": text}}
+            receipt = action(port, "/api/event", cookie, event)
+            return event, receipt
+
+        def confirm(effect, *, who=cookie, status=200):
+            return action(port, effect_path(effect, "confirm-tool"), who, {}, status=status)
+
+        def count():
+            return action(port, "/api/view?workload=loopback-tool", cookie)["view"]["count"]
+
+        with host(binary, database, server, operator=operator, port=port, tool=spec) as (_, child):
+            event, receipt = ask("held tool")
+            key = receipt["effectId"]
+            first = server.calls.get(timeout=6)
+            assert first == {"key": key, "text": "held tool", "response": "tool", "handle": "record-label"}
+            confirm(key, status=409)
+            assert count() == 0
+            child.kill()
+            child.wait(timeout=5)
+            server.release.set()
+        with host(binary, database, server, operator=operator, port=port, tool=spec):
+            assert server.calls.get(timeout=6) == first
+            proposal = terminal(port, cookie, key)
+            assert proposal == {"kind": "record", "value": {
+                "handle": "record-label", "arguments": {"text": "label from connector", "approved": True},
+            }}
+            assert count() == 0
+            confirm(key, who=outside, status=404)
+            backup(database, before_confirmation, binary=binary)
+            applied = confirm(key)
+            assert applied["ok"] and count() == 1
+            with connect(database, "ro") as db:
+                body, = db.execute(
+                    "SELECT body FROM row_values WHERE workload='loopback-tool' AND relation='marks'"
+                ).fetchone()
+                assert json.loads(body) == {"text": "label from connector"}
+                ingress, = db.execute("SELECT ingress FROM crr_local_tool_receipts WHERE id=?", (key,)).fetchone()
+                assert db.execute(
+                    """SELECT count(*) FROM event_batches b JOIN json_each(b.events) e
+                       WHERE b.workload='loopback-tool' AND e.value=?""",
+                    (str(int.from_bytes(ingress, "big")),),
+                ).fetchone() == (1,)
+            assert confirm(key) == applied
+            assert action(port, "/api/event", cookie, event) == receipt
+
+            for text in ("unknown tool", "wrong tool arg", "extra tool arg", "verb refuses"):
+                _, candidate = ask(text)
+                bad = candidate["effectId"]
+                assert server.calls.get(timeout=6)["key"] == bad
+                assert terminal(port, cookie, bad)["kind"] == "record"
+                failure = confirm(bad, status=422)
+                if text == "verb refuses":
+                    assert failure["error"]["code"] == "refused"
+                    assert confirm(bad, status=422) == failure
+                assert count() == 1
+
+            server.release.clear()
+            _, candidate = ask("cancel tool")
+            cancelled = candidate["effectId"]
+            assert server.calls.get(timeout=6)["key"] == cancelled
+            assert action(port, effect_path(cancelled, "cancel"), cookie, {}) == {"cancelled": True}
+            server.release.set()
+            assert terminal(port, cookie, cancelled)["kind"] == "cancelled"
+            confirm(cancelled, status=404)
+            assert count() == 1
+        with host(binary, database, server, operator=operator, port=port, tool={**spec, "handle": "replacement"}):
+            confirm(key, status=404)
+            assert count() == 1 and server.calls.empty()
+        with host(binary, database, server, operator=operator, port=port, tool=spec):
+            assert confirm(key) == applied and count() == 1
+            with connect(database, "rw") as db:
+                assert db.execute("SELECT count(*) FROM crr_local_tool_receipts").fetchone() == (2,)
+                db.execute("INSERT INTO session_observers VALUES(?)", (owner,))
+                db.commit()
+            confirm(key, status=403)
+            assert server.calls.empty()
+        restore(before_confirmation, database, binary=binary)
+        with host(binary, database, server, operator=operator, port=port, tool=spec):
+            assert count() == 0
+            confirm(key, status=404)
+            assert server.calls.empty()
+    print("Caller-confirmed tool: restart, ordinary commit, exact retry, restore fence, input and authority refusals, cancellation")
+
+
 def scheduled_rechecks(binary, root):
     fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
@@ -682,6 +801,7 @@ def check(binary, browser=False):
         scheduled(binary, root, True)
         scheduled(binary, root, False)
         scheduled_record(binary, root)
+        tool_confirmation(binary, root)
         scheduled_rechecks(binary, root)
         scheduled_egress_contention(binary, root)
         subscribed_chunks(binary, root)

@@ -41,7 +41,7 @@ export type Instruction =
   | { op: "require"; test: Expr }
   | {
     op: "schedule";
-    sink: "loopback" | "loopback-record";
+    sink: "loopback" | "loopback-record" | "loopback-tool";
     site: string;
     payload: Expr;
   }
@@ -206,7 +206,8 @@ export class Lowering {
           const name = this.#symbol(declaration.name);
           if (
             this.#isCall(value, "childPattern", prototype, 3) ||
-            this.#isCall(value, "childPattern", prototype, 4)
+            this.#isCall(value, "childPattern", prototype, 4) ||
+            this.#isCall(value, "forwardChildPattern", prototype, 3)
           ) {
             if (imported.has(name)) children.set(name, declaration);
             continue;
@@ -312,11 +313,15 @@ export class Lowering {
           }
           if (
             ts.isCallExpression(declaration.initializer) &&
-            this.#intrinsic(
+            (this.#intrinsic(
               declaration.initializer.expression,
               "childPattern",
               prototype,
-            )
+            ) || this.#intrinsic(
+              declaration.initializer.expression,
+              "forwardChildPattern",
+              prototype,
+            ))
           ) {
             children.set(this.#symbol(declaration.name), declaration);
             continue;
@@ -2061,12 +2066,12 @@ export class Lowering {
   ): Instruction[] {
     if (
       bound.arguments.length !== 1 || !ts.isBlock(body.body) ||
-      (body.parameters.length !== 2 && body.parameters.length !== 3) ||
+      body.parameters.length < 1 || body.parameters.length > 3 ||
       !ts.isIdentifier(body.parameters[0].name)
     ) {
       return refuse(
         body,
-        "Bind one append handler with named event and destructured state",
+        "Use a named event and destructure any handler state",
       );
     }
     const state = this.#state(body.parameters[1]);
@@ -2206,10 +2211,22 @@ export class Lowering {
         "scheduleLoopbackRecord",
         prototype,
       );
-      if (recordEffect || this.#isCall(call, "scheduleLoopback", prototype)) {
+      const proposedTool = this.#isCall(
+        call,
+        "scheduleLoopbackTool",
+        prototype,
+      );
+      if (
+        proposedTool || recordEffect ||
+        this.#isCall(call, "scheduleLoopback", prototype)
+      ) {
         return [this.#located({
           op: "schedule",
-          sink: recordEffect ? "loopback-record" : "loopback",
+          sink: proposedTool
+            ? "loopback-tool"
+            : recordEffect
+            ? "loopback-record"
+            : "loopback",
           site: "",
           payload: this.#expr(call.arguments[0], state, event),
         }, call)];

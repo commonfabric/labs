@@ -90,16 +90,20 @@ function byText(left: string, right: string): number {
 }
 
 /** Supplies authoring primitives to only the fixed, repository-owned test sources. */
-async function plain(fixture: Fixture) {
-  const javascript =
-    ts.transpileModule(await Deno.readTextFile(fixture.source), {
+async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
+  const transpile = (source: string, fileName: string) =>
+    ts.transpileModule(source, {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
         jsx: ts.JsxEmit.React,
         target: ts.ScriptTarget.ESNext,
       },
-      fileName: fromFileUrl(fixture.source),
+      fileName,
     }).outputText;
+  const javascript = transpile(
+    await Deno.readTextFile(fixture.source),
+    fromFileUrl(fixture.source),
+  );
   const keys = new WeakMap<object, string>();
   const rowKey = (row: Row) => {
     const value = keys.get(row);
@@ -110,6 +114,7 @@ async function plain(fixture: Fixture) {
   const prototype = {
     rowKey,
     template: (callback: unknown) => callback,
+    forwardChildPattern: () => undefined,
     compareRowKeys: (left: Row, right: Row) =>
       byText(rowKey(left), rowKey(right)),
     compareText: byText,
@@ -144,12 +149,32 @@ async function plain(fixture: Fixture) {
   };
   const exports: { default?: Pattern; initial?: Snapshot } = {};
   // The build never runs source code. This fixed test evaluates its trusted fixtures.
-  const load = new Function("require", "exports", javascript);
-  load((specifier: string) => {
+  const dependencies = new Map<string, Record<string, unknown>>();
+  function requireModule(specifier: string): unknown {
     if (specifier === "@commonfabric/pattern-language") return authoring;
-    assertEquals(specifier, "@commonfabric/pattern-language/prototype");
-    return prototype;
-  }, exports);
+    if (specifier === "@commonfabric/pattern-language/prototype") {
+      return prototype;
+    }
+    assert(
+      specifier.startsWith("./") &&
+        Object.hasOwn(sourceModules, specifier.slice(2)),
+    );
+    const module = specifier.slice(2);
+    const existing = dependencies.get(module);
+    if (existing) return existing;
+    const exports = {};
+    dependencies.set(module, exports);
+    new Function(
+      "require",
+      "exports",
+      transpile(sourceModules[module], module),
+    )(
+      requireModule,
+      exports,
+    );
+    return exports;
+  }
+  new Function("require", "exports", javascript)(requireModule, exports);
   const pattern = exports.default;
   assert(pattern);
   let committed = structuredClone(exports.initial ?? {});
@@ -280,7 +305,7 @@ async function check(fixture: Fixture) {
     Object.keys(fixture.tables).sort(),
     Object.keys(plan.tables).sort(),
   );
-  const reference = await plain(fixture);
+  const reference = await plain(fixture, compiled.sourceModules ?? {});
   const snapshot: Snapshot = {};
 
   async function native(request: Request) {

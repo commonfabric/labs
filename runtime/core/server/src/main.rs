@@ -1121,6 +1121,10 @@ fn routes(app: App) -> Router {
         .route("/api/effects", post(effects::queue))
         .route("/api/effects/{id}", get(effects::status))
         .route("/api/effects/{id}/dispatch", post(effects::dispatch))
+        .route(
+            "/api/effects/{id}/confirm-tool",
+            post(effects::tools::confirm),
+        )
         .route("/api/effects/{id}/stream", get(effects::subscribe))
         .route("/api/effects/{id}/cancel", post(effects::cancel))
         .route("/api/remote/{name}", post(peers::read))

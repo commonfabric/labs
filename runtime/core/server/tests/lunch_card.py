@@ -1,0 +1,109 @@
+"""Verify the previous playable Lunch Poll survives the card source cutover."""
+
+import argparse
+from contextlib import closing
+from hashlib import sha256
+import http.client
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+from unittest.mock import patch
+from uuid import uuid4
+
+from http_acceptance import Actor, running_server
+
+ROOT = Path(__file__).resolve().parents[4]
+WORKLOAD = "lunch_poll"
+MODULE = "lunch-poll-option-card.child.tsx"
+
+
+def source_page(port):
+    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+        connection.request("GET", "/source/lunch_poll")
+        with connection.getresponse() as response:
+            assert response.status == 200
+            return response.read().decode()
+
+
+def durable(database):
+    with sqlite3.connect(database) as connection:
+        return (
+            connection.execute("SELECT * FROM row_values ORDER BY 1,2,3,4").fetchall(),
+            connection.execute("SELECT * FROM receipts ORDER BY workload,scope,actor,action,event_id").fetchall(),
+        )
+
+
+def check(binary, browser):
+    playable = ROOT / "row-patterns/playable"
+    source = playable / "lunch_poll.tsx"
+    prior = json.loads((playable / "history/lunch_poll-v7-inline.json").read_bytes())
+    current = json.loads(subprocess.check_output([
+        "deno", "run", "--frozen", "--no-prompt", "--allow-read", "--allow-env",
+        "base/pattern-compiler/src/cli.ts", "--artifact", source,
+        source.with_suffix(".lock.json"), "Lunch Poll",
+    ], cwd=ROOT))
+    prior_plan = json.dumps(prior["plan"], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    assert sha256(prior_plan).hexdigest() == "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
+    assert prior["plan"] == current["plan"]
+    assert prior["display"]["template"] == current["display"]["template"]
+    assert current["display"]["sourceModules"][MODULE] == (playable / MODULE).read_text()
+    assert current["fieldLock"] == {**prior["fieldLock"], "revision": prior["fieldLock"]["revision"] + 1}
+    with tempfile.TemporaryDirectory(prefix="row-lunch-card-") as folder:
+        directory = Path(folder)
+        db = directory / "poll.sqlite"
+        catalog = directory / "before.json"
+        v6 = json.loads((playable / "history/lunch_poll-v6.json").read_bytes())
+        catalog.write_text(json.dumps([{
+            "id": WORKLOAD, "private": False, "predict": True,
+            "file": str(source), "artifact": v6,
+        }]))
+        previous_artifact = directory / "inline-v7.json"
+        previous_artifact.write_text(json.dumps(prior))
+        green = {"optionId": "noodles", "color": "green"}
+        yellow = {"optionId": "noodles", "color": "yellow"}
+        green_id, yellow_id = str(uuid4()), str(uuid4())
+        with patch.dict(os.environ, {"CF_ROW_CATALOG": str(catalog)}):
+            with running_server(binary, db) as port:
+                host, guest = Actor(port), Actor(port)
+                host.event(WORKLOAD, "join", {"name": "Host"})
+                guest.event(WORKLOAD, "join", {"name": "Guest"})
+        first = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", db, WORKLOAD, previous_artifact], text=True,
+        ))
+        assert first["to"] == sha256(prior_plan).hexdigest()
+        with running_server(binary, db, port):
+            cast_receipt = host.event(WORKLOAD, "cast", green, event_id=green_id)
+            guest_receipt = guest.event(WORKLOAD, "cast", yellow, event_id=yellow_id)
+            assert f"<h2>{MODULE}</h2>" not in source_page(port)
+        old = durable(db)
+        report = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", db, WORKLOAD], text=True,
+        ))
+        assert report["from"] == report["to"] == sha256(prior_plan).hexdigest()
+        assert report["rewrittenRows"] == 0 and report["addedEvents"] == []
+        assert durable(db) == old
+        with running_server(binary, db, port):
+            assert host.event(WORKLOAD, "cast", green, event_id=green_id) == cast_receipt
+            assert guest.event(WORKLOAD, "cast", yellow, event_id=yellow_id) == guest_receipt
+            assert f"<h2>{MODULE}</h2>" in source_page(port)
+            assert host.view(WORKLOAD)["ownVotes"] == [green]
+            assert guest.view(WORKLOAD)["ownVotes"] == [yellow]
+            assert durable(db) == old
+            if browser:
+                subprocess.run(
+                    ["node", "runtime/row-client/test/lunch-card.cjs", f"http://127.0.0.1:{port}/"],
+                    input=json.dumps({"host": host.cookie, "guest": guest.cookie}),
+                    text=True, check=True, timeout=65, cwd=ROOT,
+                )
+    print("Lunch Poll kept its compiled plan, display behavior, rows and exact receipts")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("server", type=Path)
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    check(args.server.resolve(), args.browser)

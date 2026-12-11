@@ -157,6 +157,9 @@ open. An offline upgrade that changes the executable kept query is refused.
   acting principal come from the context. An assignment to a destructured
   binding is an error.
 
+An event-only handler can omit the state parameter and bind an empty object.
+The compiler still checks every declared table binding when a handler uses state.
+
 ### M7.5 Views
 
 - [ ] **Goal.** JSX lowers to templates with holes, keyed lists, bindings
@@ -179,6 +182,15 @@ choice of all three colors, same-color withdrawal, shared tallies and resolved
 profile identity are outside this fixture. Changing an installed child's action
 interface and linking multiple verbs from a separately installed provider
 remain open. The previously supported single-verb provider link still works.
+
+The playable Lunch Poll uses the imported view-only form to forward four
+parent-owned verbs. The application binds the current item and map index, the
+explicit parent model and each exported action. The compiler inlines a
+checked ordinary template and supplies the row key for the declared owner
+argument. The server admits the existing verbs through their own authority
+checks. This form introduces no durable child state or new write capability.
+Its migration keeps the exact V7 executable and rendered template, and the
+incremented lock publishes the child module with the source.
 
 ### M7.6 Composition
 

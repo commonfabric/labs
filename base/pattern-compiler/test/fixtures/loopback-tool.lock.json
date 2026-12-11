@@ -1,0 +1,60 @@
+{
+  "format": 1,
+  "lineage": "loopback-tool-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "8e9b68e25173f0e7cec0f0a3b7f383bf91d14eaf58095df5a2b9f32cb4d86a37",
+      "name": "marks",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "5e045124dc321da215de15123b0e51dc3aa857afee91e3d55672e88ec3712fb5",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "b7167c278d7e11a61bd43d578a94f2b6c90de9f73c28b449a2776b82e9498846",
+      "path": [
+        "effect",
+        "ask",
+        "loopback-tool"
+      ]
+    },
+    {
+      "id": "a4cf1c3ff461d017efde13b98ef702dc150340ebf310a05820e4f0ea682d2b56",
+      "path": [
+        "output",
+        "count"
+      ]
+    },
+    {
+      "id": "b44f06fbc8db1fa281b470d06e9f3aaf8b26a7ef6f6a50447e7290aef9238d21",
+      "path": [
+        "verb",
+        "ask"
+      ]
+    },
+    {
+      "id": "ea4d2a31fb49beab1755783d7cad8d17df453ad57dec08404f17e5abaca61fee",
+      "path": [
+        "verb",
+        "write"
+      ]
+    },
+    {
+      "id": "f2e5e4db48c0b56dafefcffb6b5da74feacb1de33d787a4c9fb47c2d2707d3f2",
+      "path": [
+        "write",
+        "write",
+        "marks"
+      ]
+    }
+  ]
+}
