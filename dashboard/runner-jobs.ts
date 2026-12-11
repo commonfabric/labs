@@ -163,10 +163,16 @@ export class JobTracker {
     return this.#pullRequests.get(runId);
   }
 
-  /** Returns each kind of job whose last job left within `recently`. */
+  /**
+   * Returns each kind of job whose last job left within `recently`, and
+   * forgets the others.
+   */
   recent(): RecentKind[] {
     const now = this.#now();
-    return [...this.#recent.values()].filter((kind) => now - kind.at < JobTracker.recently);
+    for (const [key, kind] of this.#recent) {
+      if (now - kind.at >= JobTracker.recently) this.#recent.delete(key);
+    }
+    return [...this.#recent.values()];
   }
 
   /**
@@ -338,14 +344,10 @@ export class JobTracker {
 
   /**
    * Helper for the methods that take in news, which notes that the last job
-   * of the kind of `job` left now, and forgets the kinds whose last job left
-   * longer ago than `recently`.
+   * of the kind of `job` left now.
    */
   #note(job: Pick<RecentKind, "owner" | "labels" | "runnerGroup">): void {
     const at = this.#now();
-    for (const [key, kind] of this.#recent) {
-      if (at - kind.at >= JobTracker.recently) this.#recent.delete(key);
-    }
     const key = JobTracker.#kindOf(job);
     const runnerGroup = job.runnerGroup || (this.#recent.get(key)?.runnerGroup ?? null);
     this.#recent.set(key, { owner: job.owner, labels: job.labels, runnerGroup, at });

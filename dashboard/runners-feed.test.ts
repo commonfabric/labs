@@ -399,6 +399,22 @@ describe("runners-feed", () => {
         }
       });
 
+      it("takes in no kinds of job, and says so, when its file cannot be read", async () => {
+        const directory = await Deno.makeTempDir();
+        try {
+          using errors = stub(console, "error");
+          const unreadable = new RunnersFeed(github, relay.webhooks, VERSION, directory);
+          await unreadable.accessForTestingOnly.loaded();
+
+          expect(unreadable.accessForTestingOnly.tracker.recent()).toEqual([]);
+          expect(errors.calls.map((call) => call.args[0])).toEqual([
+            "runners page: reading the kinds of job that ran lately failed:",
+          ]);
+        } finally {
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
       it("takes in no kinds of job from a file that is missing, that is not JSON, or that does not hold them", async () => {
         const directory = await Deno.makeTempDir();
         try {

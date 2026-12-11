@@ -6,6 +6,7 @@ import {
   JobTracker,
   newsOf,
   outcomeOf,
+  recentKindsOf,
   type RunNews,
   runNewsOf,
 } from "./runner-jobs.ts";
@@ -726,6 +727,20 @@ describe("runner-jobs", () => {
           expect(tracker.outcome(oldest)).toBe("passed");
         });
       });
+    });
+  });
+
+  describe("recentKindsOf()", () => {
+    it("returns the entries of a list that have the shape of a kind of job, and leaves out the others", () => {
+      const kind = { owner: "acme", labels: ["linux"], runnerGroup: null, at: 5 };
+
+      expect(recentKindsOf([kind, { ...kind, runnerGroup: "cf-spot" }, { ...kind, labels: [1] }, { ...kind, at: "5" }, 7]))
+        .toEqual([kind, { ...kind, runnerGroup: "cf-spot" }]);
+    });
+
+    it("returns no kinds for a value that is not a list", () => {
+      expect(recentKindsOf({ owner: "acme", labels: [], runnerGroup: null, at: 5 })).toEqual([]);
+      expect(recentKindsOf(null)).toEqual([]);
     });
   });
 
