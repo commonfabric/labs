@@ -9,7 +9,10 @@ import {
   type MainBrowsingInputs,
 } from "../src/browsing/access.ts";
 import { BrowsingSessions } from "../src/browsing/sessions.ts";
-import { BrowsingStarter } from "../src/browsing/starter.ts";
+import {
+  BrowsingStarter,
+  givenMoreConfidentiality,
+} from "../src/browsing/starter.ts";
 import {
   browserTaskAtom,
   browsingPageCaveat,
@@ -1137,6 +1140,40 @@ describe("prompt-loop with browser sessions", () => {
             ),
           ).toEqual(["none", agrees ? "assessed" : "none"]);
         }
+      });
+
+      it("leave the receipt of the consent checker asked about a start labeled with what the job's agent was given beyond the person's words", async () => {
+        const receipts: BrowsingReceipt[] = [];
+        const { loop } = jobLoop(
+          new FakeBrowserHost(),
+          [
+            toolCallTurn("call-request", "start_browsing", { request: true }),
+            toolCallTurn("call-verdict", "answer", { value: true }),
+            finalTurn("Found them."),
+            finalTurn("Done."),
+          ],
+          [],
+          { receipts },
+        );
+        let given = false;
+
+        await loop.runPrompt({
+          prompt: "find me blue socks",
+          takeMessages: () => {
+            if (given) return [];
+            given = true;
+            return [{ content: "Only wool ones." }];
+          },
+        });
+
+        const checker = receipts.find((receipt) =>
+          receipt.type === "subagent" && receipt.role === "consent-checker"
+        );
+        // What the job's agent was given, released to the task with the
+        // start, and both caveats of text someone else may have written.
+        expect(checker?.label?.confidentiality).toEqual(
+          expect.arrayContaining(givenMoreConfidentiality(PERSON).slice(1)),
+        );
       });
 
       it("stop a run that is working, which the job's agent is told, and reach the job's agent at its next turn rather than the run", async () => {

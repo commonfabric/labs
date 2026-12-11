@@ -7810,8 +7810,9 @@ export class CfHarnessPromptLoop {
       question: receiptQuestionOf(spec),
       schema: spec.role === "finder" ? spec.need.schema : schema,
       // The harness writes into a checker's question what the page and the
-      // action showed.
-      label: { confidentiality: [...spec.shown ?? []] },
+      // action showed, and an asker that is not the main agent, such as a
+      // job's agent asking about a start, what it holds.
+      label: { confidentiality: shown },
     });
     const childLoop = new CfHarnessPromptLoop({
       engine: childEngine,
