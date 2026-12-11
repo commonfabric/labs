@@ -229,6 +229,45 @@
       background: color-mix(in srgb, var(--primary) 12%, transparent);
       border-inline-start-color: var(--primary);
     }
+    .toc-ext-link {
+      display: block;
+      padding: 0.45rem 0.65rem;
+      margin-top: 0.35rem;
+      border-radius: 0.45rem;
+      color: var(--link);
+      font-weight: 600;
+      background: color-mix(in srgb, var(--chart-2) 10%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--chart-2) 38%, var(--border));
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .toc-ext-link:hover {
+      background: color-mix(in srgb, var(--chart-2) 18%, var(--content));
+    }
+    .cta-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--primary-foreground);
+      background: var(--primary);
+      border: 1px solid var(--primary);
+    }
+    .cta-pill-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.35rem 0.75rem;
+      border-radius: 9999px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--link);
+      background: color-mix(in srgb, var(--primary) 10%, var(--content));
+      border: 1px solid color-mix(in srgb, var(--primary) 38%, var(--border));
+    }
     .diagram-frame {
       background: var(--content);
       border: 1px solid var(--card-border);
@@ -320,6 +359,12 @@
         Common Fabric executes agent-authored multiplayer programs (<strong>patterns</strong>) governed by <strong>Contextual Flow Control (CFC)</strong> and backed by an append-only verifiable execution log. Grounded in the working, verified <strong><code class="font-mono">@commonfabric/compiled-runtime</code></strong> prototype (<code class="font-mono">33</code> Deno test suites / <code class="font-mono">345</code> steps + <code class="font-mono">16</code> Rust unit tests, compiling <code class="font-mono">298.7 KB</code> across all <code class="font-mono">6</code> self-contained untrusted <code class="font-mono">.tsx</code> app modules into <code class="font-mono">120</code> <code class="font-mono">.wasm</code>-verified <code class="font-mono">TypedSsaFunction</code>s, <code class="font-mono">52</code> relations/statements, <code class="font-mono">177</code> <code class="font-mono">GraphOperator</code>s, <code class="font-mono">22</code> <code class="font-mono">UiSurfaceManifest</code>s, and <code class="font-mono">0</code> <code class="font-mono">LegacyCompartmentNode</code>s executed 100% through a pattern-agnostic <code class="font-mono">SpaceHost</code> + <code class="font-mono">PlanBundleRuntime</code> + <code class="font-mono">DemandIvmEngine</code> with zero use-case-specific host code, mechanically enforced by <code class="font-mono">purity-gate.test.ts</code>), this explainer walks every layer—from pure <code class="font-mono">.tsx</code> compilation and the <code class="font-mono">#![forbid(unsafe_code)]</code> safe-Rust SSA VM inner modules (<code class="font-mono">core_types</code>, <code class="font-mono">verifier</code>, <code class="font-mono">vm</code>, <code class="font-mono">lthash</code>, isolated behind a thin <code class="font-mono">#[unsafe(no_mangle)]</code> WASM C-ABI arena export shim in <code class="font-mono">rust/lib.rs</code>) down to binary tuple storage, split interned CFC labels, clearance-sound incremental views, WAN federation, live bundled Lit <code class="font-mono">cf-*</code> UI rendering, <code class="font-mono">&lt;TrustedSurface&gt;</code> verification, why we moved off <code class="font-mono">main</code>'s dynamic architecture, and how <strong>PR #10481 (<code class="font-mono">compiled-row-runtime</code>)</strong> turns every prototype lesson into the clean-slate production specification.
       </p>
 
+      <div class="flex flex-wrap items-center gap-2 pt-1 text-xs">
+        <a href="compiled-row-runtime-10481-explainer.html" target="_blank" rel="noopener" class="cta-pill">Open PR #10481 HTML Explainer ("The compiled row runtime, explained") ↗</a>
+        <a href="#ch12" class="cta-pill-secondary">Jump to PR #10472 → #10481 10-Shift Delta ↓</a>
+        <a href="https://github.com/commonfabric/labs/pull/10481" target="_blank" rel="noopener" class="cta-pill-secondary">PR #10481 on GitHub ↗</a>
+      </div>
+
       <!-- Proposal Legend Strip -->
       <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1 text-xs">
         <div class="sub-box p-2.5 space-y-0.5">
@@ -382,6 +427,7 @@
         <a class="toc-link" href="#ch10">10. Simulator, Tradeoffs &amp; Process Rules</a>
         <a class="toc-link" href="#ch11">11. Attribution, 6 Shifts &amp; 26 Lessons</a>
         <a class="toc-link" href="#ch12">12. Next: PR #10481 Row-Runtime Spec</a>
+        <a class="toc-ext-link" href="compiled-row-runtime-10481-explainer.html" target="_blank" rel="noopener">↗ Open PR #10481 HTML Explainer</a>
       </nav>
 
       <main class="lg:col-span-9 space-y-8 min-w-0">
@@ -681,6 +727,7 @@
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 01 • D17, D21 • M0</span>
+                <a href="compiled-row-runtime-10481-explainer.html#targets" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1037,6 +1084,7 @@ if (verdict.classification === "reactive-write-refactor") {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 02 &amp; 03 • D2–D4, D8, D18</span>
+                <a href="compiled-row-runtime-10481-explainer.html#author" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1193,6 +1241,7 @@ self.overlay.insert((relation_id, pk_owned), OverlayEntry::Written(tuple));</cod
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 04 • D1, D12, D15 • CORE-1..21</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m04" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1383,6 +1432,7 @@ const nextSeq = partition.kind === "space"
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 05 &amp; 08 • D5, D6, D13</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m05" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1541,6 +1591,7 @@ impl LtHash {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 06 • D10 • STORE-1..78</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m06" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1724,6 +1775,7 @@ export const Inbox = defineRelation("inbox", {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 08 • D9, D18 • LABEL-1..88</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m08" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -1880,6 +1932,7 @@ const parallelRes = await this.#transport.callParallelRpcs(serverCalls, input.co
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 07, 12 &amp; 15 • D11, D21</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m07" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2012,6 +2065,7 @@ const parallelRes = await this.#transport.callParallelRpcs(serverCalls, input.co
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 09 • D1 • CLIENT-1..79</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m09" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2147,6 +2201,7 @@ for (const target of attestation.disclosedTargets) {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 09 • CLIENT-42..51, 65..80</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m09" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2281,6 +2336,7 @@ for (const doc of input.snapshot) {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Modules 10 &amp; 13 • D2, D19, D20 • LIFE-1..55</span>
+                <a href="compiled-row-runtime-10481-explainer.html#m13" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2393,6 +2449,7 @@ for (const doc of input.snapshot) {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Module 14 &amp; Plan • D17 • M0–M12</span>
+                <a href="compiled-row-runtime-10481-explainer.html#plan" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2737,6 +2794,7 @@ for (const doc of input.snapshot) {
               <div class="font-bold text-sm text-[var(--foreground)]">What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes in This Layer</div>
               <div class="flex flex-wrap items-center gap-2">
                 <span class="px-2 py-0.5 rounded badge-spec font-mono font-semibold">Ledgers A–D → Modules 00–15</span>
+                <a href="compiled-row-runtime-10481-explainer.html#lessons" target="_blank" rel="noopener" class="text-[var(--link)] font-semibold">10481 explainer ↗</a>
                 <a href="#ch12" class="text-[var(--link)] font-semibold">Full spec delta →</a>
               </div>
             </div>
@@ -2756,9 +2814,15 @@ for (const doc of input.snapshot) {
         <!-- ================================================================ -->
         <section id="ch12" aria-labelledby="h-ch12" class="chapter-card p-5 sm:p-7 space-y-6">
           <div class="space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 12 • CLEAN-SLATE SPECIFICATION &amp; EXECUTION PLAN (PR #10481)</span>
-              <span class="px-2 py-0.5 rounded-full badge-spec text-xs font-mono font-semibold">docs/specs/compiled-row-runtime/ • Modules 00–15 • Decisions D1–D21 • Milestones M0–M12</span>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-mono font-semibold text-[var(--primary)]">CHAPTER 12 • CLEAN-SLATE SPECIFICATION &amp; EXECUTION PLAN (PR #10481)</span>
+                <span class="px-2 py-0.5 rounded-full badge-spec text-xs font-mono font-semibold">docs/specs/compiled-row-runtime/ • Modules 00–15 • Decisions D1–D21 • Milestones M0–M12</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <a href="compiled-row-runtime-10481-explainer.html" target="_blank" rel="noopener" class="cta-pill">Read PR #10481's Full HTML Explainer ↗</a>
+                <a href="https://github.com/commonfabric/labs/pull/10481" target="_blank" rel="noopener" class="cta-pill-secondary">PR #10481 on GitHub ↗</a>
+              </div>
             </div>
             <h2 id="h-ch12" class="text-lg sm:text-xl font-bold">Where This Goes Next: What PR #10481 (<code class="font-mono">compiled-row-runtime</code>) Changes and Why</h2>
           </div>
@@ -3089,7 +3153,7 @@ for (const doc of input.snapshot) {
     });
 
     // --- Desktop Scroll-Spy TOC ---
-    const tocLinks = Array.from(document.querySelectorAll(".toc-link"));
+    const tocLinks = Array.from(document.querySelectorAll(".toc-link")).filter(a => (a.getAttribute("href") || "").startsWith("#"));
     const chapters = tocLinks.map(a => document.querySelector(a.getAttribute("href"))).filter(Boolean);
     const spy = new IntersectionObserver(entries => {
       entries.forEach(entry => {

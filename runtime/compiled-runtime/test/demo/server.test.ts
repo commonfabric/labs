@@ -214,6 +214,23 @@ describe("CompiledRuntimeDemoApp", () => {
     expect(explainerRes.status).toBe(200);
     const explainerHtml = await explainerRes.text();
     expect(explainerHtml).toContain("<!DOCTYPE html>");
+    expect(explainerHtml).toContain(
+      "compiled-row-runtime-10481-explainer.html",
+    );
+
+    const explainer10481Res = await app.handleRequest(
+      new Request("http://demo.local/explainer-10481"),
+    );
+    expect(explainer10481Res.status).toBe(200);
+    const explainer10481Html = await explainer10481Res.text();
+    expect(explainer10481Html).toContain("The compiled row runtime, explained");
+
+    const relative10481Res = await app.handleRequest(
+      new Request(
+        "http://demo.local/compiled-row-runtime-10481-explainer.html",
+      ),
+    );
+    expect(relative10481Res.status).toBe(200);
   });
 
   it("lazily serves and caches the Common UI v2 custom-element bundle on GET /assets/cf-ui.js", async () => {

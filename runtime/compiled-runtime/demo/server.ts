@@ -51,6 +51,15 @@ const EXPLAINER_PATH = join(
   "plans",
   "compiled-relational-runtime-explainer.html",
 );
+const EXPLAINER_10481_PATH = join(
+  THIS_DIR,
+  "..",
+  "..",
+  "..",
+  "docs",
+  "plans",
+  "compiled-row-runtime-10481-explainer.html",
+);
 const TEXT_ENCODER = new TextEncoder();
 
 const SURFACE_ROUTE_RE = /^\/api\/spaces\/([^/]+)\/surface$/;
@@ -708,8 +717,24 @@ export class CompiledRuntimeDemoApp {
         });
       }
 
-      if (method === "GET" && path === "/explainer") {
+      if (
+        method === "GET" &&
+        (path === "/explainer" ||
+          path === "/compiled-relational-runtime-explainer.html")
+      ) {
         const html = await Deno.readTextFile(EXPLAINER_PATH);
+        return new Response(html, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+
+      if (
+        method === "GET" &&
+        (path === "/explainer-10481" ||
+          path === "/compiled-row-runtime-10481-explainer.html")
+      ) {
+        const html = await Deno.readTextFile(EXPLAINER_10481_PATH);
         return new Response(html, {
           status: 200,
           headers: { "content-type": "text/html; charset=utf-8" },

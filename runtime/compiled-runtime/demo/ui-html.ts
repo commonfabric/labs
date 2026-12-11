@@ -2983,6 +2983,7 @@ export function renderDemoHtml(): string {
           </label>
           <button id="btn-refresh" type="button" class="cf-btn cf-btn-secondary cf-btn-sm">Refresh</button>
           <a href="/explainer" target="_blank" rel="noopener" class="cf-btn cf-btn-ghost cf-btn-sm">Architecture Explainer ↗</a>
+          <a href="/explainer-10481" target="_blank" rel="noopener" class="cf-btn cf-btn-ghost cf-btn-sm">PR #10481 Explainer ↗</a>
         </div>
       </div>
 

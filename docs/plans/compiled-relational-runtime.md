@@ -1,8 +1,10 @@
 # Compiled relational runtime
 
 **Status:** forward-looking architecture and latency contract. Companion visual
-walkthrough:
-[`compiled-relational-runtime-explainer.html`](compiled-relational-runtime-explainer.html).
+walkthroughs:
+[`compiled-relational-runtime-explainer.html`](compiled-relational-runtime-explainer.html)
+and the clean-slate `compiled-row-runtime` specification guide
+[`compiled-row-runtime-10481-explainer.html`](compiled-row-runtime-10481-explainer.html).
 
 Common Fabric executes agent-authored reactive multiplayer programs
 (**patterns**) whose information flows are governed by Contextual Flow Control
