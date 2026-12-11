@@ -127,7 +127,9 @@ export {
 export {
   joinSocialSpaceOf,
   joinVisitedSpaceOf,
+  type ProfileListing,
   type RoomAcceptance,
+  type RosterListing,
   type SocialSpaceJoin,
   type SocialSpaceVisit,
 } from "./join-social-space.ts";

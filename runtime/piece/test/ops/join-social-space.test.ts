@@ -31,6 +31,7 @@ import {
 } from "../../src/ops/join-social-space.ts";
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import { acceptRoom } from "../../src/ops/share-intake.ts";
+import { callVerb } from "../../src/verb-call.ts";
 import { installCustomRoot } from "../install-custom-root.ts";
 
 /** The principal that owns every space a case makes. */
@@ -284,19 +285,19 @@ describe("join-social-space", () => {
   }
 
   /**
-   * A space of the owner's, declaring `kind`, granting the joiner `WRITE`
-   * unless `granted` is false, whose root is the stand-in titled `title`,
-   * `untitled` as `rootProgram()` says, at the address the genesis reserves
-   * for a room's.
+   * A space of the owner's, declaring `kind`, granting the joiner `grant`,
+   * `WRITE` by default and nothing where it is `none`, whose root is the
+   * stand-in titled `title`, `untitled` as `rootProgram()` says, at the
+   * address the genesis reserves for a room's.
    */
   async function socialSpace(
     kind: "fabrichat-room" | "loom",
     title = "Lunch",
-    granted = true,
+    grant: "WRITE" | "READ" | "none" = "WRITE",
     untitled = false,
   ): Promise<MemorySpace> {
     const space = await ownerRuntime.createSpace({
-      grants: granted ? { [joiner.did()]: "WRITE" } : {},
+      grants: grant === "none" ? {} : { [joiner.did()]: grant },
       spaceKind: kind,
       ...(kind === "fabrichat-room"
         ? { root: (created) => ({ cause: inSpaceRootCause(created) }) }
@@ -442,8 +443,13 @@ describe("join-social-space", () => {
     }).pull() ?? []) as Record<string, unknown>[];
   }
 
-  /** The spaces of the profiles the root of `space` lists. */
+  /**
+   * The spaces of the profiles the root of `space` lists, as the owner reads
+   * them once every write the server holds has reached the owner.
+   */
   async function rosterOf(space: MemorySpace): Promise<string[]> {
+    await runtime.idle();
+    await ownerRuntime.storageManager.pullOpenSpacesToHead();
     const root = ownerRuntime.getSpaceCell(space).key("defaultPattern")
       .resolveAsCell();
     const listed = await root.key("participants" as never).asSchema({
@@ -451,6 +457,64 @@ describe("join-social-space", () => {
       items: { asCell: ["cell"] },
     }).pull() as Cell<unknown>[] | undefined;
     return (listed ?? []).map((each) => each.resolveAsCell().space);
+  }
+
+  /**
+   * A profile `by` creates, named `name`, as a cell of `by`'s, with its
+   * space: the joiner's by default. Each name has a creating host of its own.
+   */
+  async function profileOf(
+    by: Runtime = runtime,
+    name = "Grace",
+  ): Promise<{ cell: Cell<unknown>; space: MemorySpace }> {
+    const cell = by.getCellFromLink(
+      await createProfileThroughHome(by, name, {
+        hostCause: `profile host ${name}`,
+      }),
+    );
+    await cell.sync();
+    return { cell, space: cell.resolveAsCell().space };
+  }
+
+  /** The newest commit the server holds in `space`, as the joiner reads it. */
+  async function headOf(space: MemorySpace): Promise<number> {
+    await runtime.idle();
+    const head = await runtime.storageManager.open(space).serverHeadSeq?.();
+    if (head === undefined) throw new Error("No head is readable");
+    return head;
+  }
+
+  /** Has `joinerHome` list `space`, of `kind`, in its catalog. */
+  async function catalogue(
+    joinerHome: Cell<unknown>,
+    space: MemorySpace,
+    kind: "fabrichat-room" | "loom",
+  ): Promise<void> {
+    sendEvent(joinerHome.key("registerSharedSpace" as never), {
+      space,
+      host: HOST,
+      kind,
+    });
+    await runtime.idle();
+  }
+
+  /** Adds `profile` to the roster of the root of `space`, as `by`. */
+  async function addToRoster(
+    by: Runtime,
+    space: MemorySpace,
+    profile: Cell<unknown>,
+  ): Promise<void> {
+    const slot = by.getSpaceCell(space).key("defaultPattern");
+    await slot.sync();
+    const root = slot.resolveAsCell();
+    const added = await callVerb(
+      by,
+      root.getAsNormalizedFullLink(),
+      "addParticipant",
+      { profile: profile.resolveAsCell().getAsLink() },
+    );
+    expect(added.status).toBe("settled");
+    await by.idle();
   }
 
   describe("joinSocialSpaceOf()", () => {
@@ -487,6 +551,31 @@ describe("join-social-space", () => {
         { space, keepArchived: false },
       ]);
       expect(await rosterOf(space)).toEqual([profileSpace]);
+    });
+
+    it("lists the profile once, writing nothing in the space for a join made again", async () => {
+      const space = await socialSpace("loom");
+      const profile = await profileOf();
+      const joinerHome = await home();
+      const join = () =>
+        joinSocialSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+          "loom",
+          profile.space,
+        );
+
+      const first = await join();
+      const listed = await headOf(space);
+      const again = await join();
+      const rejoined = await headOf(space);
+
+      expect(first).toEqual({ decision: "registered", listed: true });
+      expect(again).toEqual({ decision: "existing", listed: true });
+      expect(await rosterOf(space)).toEqual([profile.space]);
+      expect(rejoined).toBe(listed);
     });
 
     it("has a room Home lists already accepted again, so that a join made again accepts it", async () => {
@@ -669,7 +758,7 @@ describe("join-social-space", () => {
       const space = await socialSpace(
         "fabrichat-room",
         "Direct chat",
-        true,
+        "WRITE",
         true,
       );
       const joinerHome = await home();
@@ -723,7 +812,7 @@ describe("join-social-space", () => {
     });
 
     it("returns the refusal vetting gives, registering nothing, for a room the joiner cannot write to", async () => {
-      const space = await socialSpace("fabrichat-room", "Lunch", false);
+      const space = await socialSpace("fabrichat-room", "Lunch", "none");
       const joinerHome = await home();
 
       const joined = await joinSocialSpaceOf(
@@ -740,29 +829,9 @@ describe("join-social-space", () => {
   });
 
   describe("joinVisitedSpaceOf()", () => {
-    /** A profile of the joiner's, as a cell, with its space. */
-    async function joinersProfile(): Promise<{
-      cell: Cell<unknown>;
-      space: string;
-    }> {
-      const cell = runtime.getCellFromLink(
-        await createProfileThroughHome(runtime, "Grace"),
-      );
-      await cell.sync();
-      return { cell, space: cell.resolveAsCell().space };
-    }
-
-    /** The newest commit the server holds in `space`, as the joiner reads it. */
-    async function headOf(space: MemorySpace): Promise<number> {
-      await runtime.idle();
-      const head = await runtime.storageManager.open(space).serverHeadSeq?.();
-      if (head === undefined) throw new Error("No head is readable");
-      return head;
-    }
-
     it("lists a Loom Home's catalog holds no entry for, with Home's first profile on its roster, and tells the chat manager of its conversation", async () => {
       const space = await socialSpace("loom");
-      const profile = await joinersProfile();
+      const profile = await profileOf();
       const joinerHome = await home("recording", undefined, {
         profiles: [profile.cell],
       });
@@ -847,8 +916,8 @@ describe("join-social-space", () => {
     });
 
     it("lists nothing, sends nothing and throws nothing for a room or a Loom the visitor cannot read", async () => {
-      const room = await socialSpace("fabrichat-room", "Lunch", false);
-      const loom = await socialSpace("loom", "Lunch", false);
+      const room = await socialSpace("fabrichat-room", "Lunch", "none");
+      const loom = await socialSpace("loom", "Lunch", "none");
       const joinerHome = await home();
 
       const visits = [
@@ -865,7 +934,7 @@ describe("join-social-space", () => {
       })));
     });
 
-    it("opens no space for a visit to a space Home's catalog lists, beyond the visited one the chat manager's room is vetted in", async () => {
+    it("opens no space for a visit to a space Home's catalog lists, beyond the visited one", async () => {
       const others = [
         await socialSpace("fabrichat-room"),
         await socialSpace("loom"),
@@ -898,17 +967,22 @@ describe("join-social-space", () => {
         };
       };
 
-      // With no chat manager to tell, a visit reads only Home's catalog
-      // entry; with one, the room it declares is vetted in the visited space.
+      // Of Home's catalog, a visit reads only the visited space's entry. The
+      // space itself is vetted for listing the user on its roster, whether
+      // or not there is a chat manager to tell of the room it declares, so
+      // the second visit finds it open already.
       const unmanaged = await visitListed(await home("none"));
       const joinerHome = await home();
       const managed = await visitListed(joinerHome);
 
       expect(unmanaged).toEqual({
-        visit: { decision: "no-chat-manager" },
+        visit: { listed: "no-profile", decision: "no-chat-manager" },
+        opened: [space],
+      });
+      expect(managed).toEqual({
+        visit: { listed: "no-profile", decision: "sent" },
         opened: [],
       });
-      expect(managed).toEqual({ visit: { decision: "sent" }, opened: [space] });
       expect(await recorded(joinerHome, "accepted")).toEqual([]);
       expect(await recorded(joinerHome, "joined")).toEqual([{ space }]);
     });
@@ -946,7 +1020,7 @@ describe("join-social-space", () => {
 
     it("joins nothing again for a room the chat manager lists, writing nothing in the room's space, where the first visit listed it", async () => {
       const space = await socialSpace("fabrichat-room");
-      const profile = await joinersProfile();
+      const profile = await profileOf();
       const manager = await chatManager();
       const joinerHome = await home("given", manager, {
         catalog: "given",
@@ -981,7 +1055,227 @@ describe("join-social-space", () => {
         joined: { decision: "registered", listed: true, accept: "sent" },
         decision: "sent",
       });
-      expect(again).toEqual({ decision: "sent" });
+      expect(again).toEqual({ listed: "found", decision: "sent" });
+    });
+
+    describe("for a space Home's catalog holds", () => {
+      for (const kind of ["fabrichat-room", "loom"] as const) {
+        it(`lists the user on the roster of a \`${kind}\` space that misses them, and writes nothing there on the next visit`, async () => {
+          const space = await socialSpace(kind);
+          const profile = await profileOf();
+          const joinerHome = await home("none", undefined, {
+            profiles: [profile.cell],
+          });
+          await catalogue(joinerHome, space, kind);
+          const unvisited = await headOf(space);
+
+          const first = await joinVisitedSpaceOf(
+            runtime,
+            joinerHome,
+            joiner.did(),
+            space,
+          );
+          const listed = await headOf(space);
+          const roster = await rosterOf(space);
+          const again = await joinVisitedSpaceOf(
+            runtime,
+            joinerHome,
+            joiner.did(),
+            space,
+          );
+          const revisited = await headOf(space);
+
+          expect(first).toEqual({
+            listed: "added",
+            decision: "no-chat-manager",
+          });
+          expect(roster).toEqual([profile.space]);
+          expect(listed).toBeGreaterThan(unvisited);
+          expect(again).toEqual({
+            listed: "found",
+            decision: "no-chat-manager",
+          });
+          expect(await rosterOf(space)).toEqual([profile.space]);
+          expect(revisited).toBe(listed);
+          expect(
+            (await recorded(joinerHome, "registered")).map((each) =>
+              each.space
+            ),
+          ).toEqual([space]);
+        });
+      }
+
+      it("lists the user on a Loom's own roster, which its chat room lists, and writes nothing there on the next visit", async () => {
+        const space = await ownerRuntime.createSpace({
+          grants: { [joiner.did()]: "WRITE" },
+          spaceKind: "loom",
+        });
+        const loom = await placeRoot(
+          { runtime: ownerRuntime, identity: owner },
+          space,
+          await resolveLocalProgram(
+            ownerRuntime.harness.resolve.bind(ownerRuntime.harness),
+            { root: PATTERNS, main: `${PATTERNS}system/loom/main.tsx` },
+          ),
+        );
+        const ensured = await callVerb(
+          ownerRuntime,
+          loom.getAsNormalizedFullLink(),
+          "ensureChatRoom",
+          {},
+        );
+        expect(ensured.status).toBe("settled");
+        const profile = await profileOf();
+        const joinerHome = await home("none", undefined, {
+          profiles: [profile.cell],
+        });
+        await catalogue(joinerHome, space, "loom");
+        const unvisited = await headOf(space);
+
+        const first = await joinVisitedSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+        );
+        const listed = await headOf(space);
+        const again = await joinVisitedSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+        );
+        const revisited = await headOf(space);
+        const chat = await loom.asSchema({
+          type: "object",
+          properties: { chatRoom: { type: "unknown", asCell: ["cell"] } },
+        }).key("chatRoom").pull();
+        const chatParticipants = await chat!.resolveAsCell().asSchema({
+          type: "object",
+          properties: {
+            participants: {
+              type: "array",
+              items: { type: "unknown", asCell: ["cell"] },
+            },
+          },
+        }).key("participants").pull();
+
+        expect(first).toEqual({ listed: "added", decision: "no-chat-manager" });
+        expect(again).toEqual({ listed: "found", decision: "no-chat-manager" });
+        expect(await rosterOf(space)).toEqual([profile.space]);
+        expect(
+          (chatParticipants ?? []).map((each) => each.resolveAsCell().space),
+        ).toEqual([profile.space]);
+        expect(listed).toBeGreaterThan(unvisited);
+        expect(revisited).toBe(listed);
+      });
+
+      it("adds nothing to the roster of a space the user can only read, or cannot open", async () => {
+        const readable = await socialSpace("loom", "Lunch", "READ");
+        const closed = await socialSpace("fabrichat-room", "Lunch", "none");
+        const profile = await profileOf();
+        const joinerHome = await home("none", undefined, {
+          profiles: [profile.cell],
+        });
+        await catalogue(joinerHome, readable, "loom");
+        await catalogue(joinerHome, closed, "fabrichat-room");
+        const unvisited = await headOf(readable);
+
+        const visits = [
+          await joinVisitedSpaceOf(runtime, joinerHome, joiner.did(), readable),
+          await joinVisitedSpaceOf(runtime, joinerHome, joiner.did(), closed),
+        ];
+
+        expect(visits).toEqual([0, 1].map(() => ({
+          listed: "recipient-access-refused",
+          decision: "no-chat-manager",
+        })));
+        expect(await rosterOf(readable)).toEqual([]);
+        expect(await rosterOf(closed)).toEqual([]);
+        expect(await headOf(readable)).toBe(unvisited);
+      });
+
+      it("adds none of the user's profiles to a roster listing one of them that is not the one Home puts first", async () => {
+        const space = await socialSpace("loom");
+        const first = await profileOf(runtime, "Grace");
+        const second = await profileOf(runtime, "Grace Hopper");
+        const joinerHome = await home("none", undefined, {
+          profiles: [first.cell, second.cell],
+        });
+        await catalogue(joinerHome, space, "loom");
+        await addToRoster(runtime, space, second.cell);
+        const unvisited = await headOf(space);
+
+        const visit = await joinVisitedSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+        );
+
+        expect(visit).toEqual({ listed: "found", decision: "no-chat-manager" });
+        expect(await rosterOf(space)).toEqual([second.space]);
+        expect(await headOf(space)).toBe(unvisited);
+      });
+
+      it("opens no space but the visited one where the roster lists the user, the profiles it lists being in spaces of their own", async () => {
+        const space = await socialSpace("loom");
+        const profile = await profileOf();
+        await addToRoster(runtime, space, profile.cell);
+        const owners = await profileOf(ownerRuntime, "Ada");
+        await addToRoster(ownerRuntime, space, owners.cell);
+        const joinerHome = await home("none", undefined, {
+          profiles: [profile.cell],
+        });
+        await catalogue(joinerHome, space, "loom");
+        // A runtime of the joiner's that has read Home and the profile it
+        // lists, as a shell's has by the time it shows a piece, and nothing
+        // of the visited space.
+        const visiting = runtimeAs(joiner);
+        const visitingHome = visiting.getCellFromLink(
+          joinerHome.getAsNormalizedFullLink(),
+        );
+        await visitingHome.sync();
+        await visiting.getCellFromLink(profile.cell.getAsNormalizedFullLink())
+          .resolveAsCell().sync();
+        const before = new Set(visiting.storageManager.openedSpaces?.());
+
+        const visit = await joinVisitedSpaceOf(
+          visiting,
+          visitingHome,
+          joiner.did(),
+          space,
+        );
+        await visiting.idle();
+        const opened = (visiting.storageManager.openedSpaces?.() ?? []).filter(
+          (each) => !before.has(each),
+        );
+
+        expect(visit).toEqual({ listed: "found", decision: "no-chat-manager" });
+        expect(opened).toEqual([space]);
+        expect(await rosterOf(space)).toEqual([profile.space, owners.space]);
+      });
+
+      it("returns `no-profile`, adding nothing, where Home lists no profile", async () => {
+        const space = await socialSpace("fabrichat-room");
+        const joinerHome = await home("none");
+        await catalogue(joinerHome, space, "fabrichat-room");
+        const unvisited = await headOf(space);
+
+        const visit = await joinVisitedSpaceOf(
+          runtime,
+          joinerHome,
+          joiner.did(),
+          space,
+        );
+
+        expect(visit).toEqual({
+          listed: "no-profile",
+          decision: "no-chat-manager",
+        });
+        expect(await rosterOf(space)).toEqual([]);
+        expect(await headOf(space)).toBe(unvisited);
+      });
     });
   });
 });

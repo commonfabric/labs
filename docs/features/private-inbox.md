@@ -1305,12 +1305,28 @@ above), once it finds that the user can write to the space: by the kind the
 space declares, or as a Loom's where it declares none, with the profile Home's
 `#profile` puts first. So Home registers a room or a Loom, and has its chat
 manager accept a room, restoring an entry the person archived; where Home
-lists a profile, that profile goes onto the space's roster. A space of a kind the share intake does not
-admit, or one vetting refuses as that kind, is registered nowhere. Of Home's
-catalog, the worker reads only the entry for the visited space, which loads no
-other space the catalog lists. A space the catalog holds an entry for skips
-this step, so Home registers nothing for it and no roster entry is written by
-this step; what the second step writes is said below.
+lists a profile, that profile goes onto the space's roster. A space of a kind
+the share intake does not admit, or one vetting refuses as that kind, is
+registered nowhere. Of Home's catalog, the worker reads only the entry for the
+visited space, which loads no other space the catalog lists.
+
+A space the catalog holds an entry for, archived included, is not joined again:
+Home registers nothing for it. Instead, once the space passes the same vetting,
+the visit lists the user on its roster where none of their profiles is there.
+It reads the participants the space's root offers (`participants`, a link to
+the roster the root stores) as links, and compares each with the profiles Home
+lists, so it loads none of the profiles the roster names, each in its owner's
+space, and nothing outside the visited space. Where the roster lists one of the
+user's profiles, which is every visit after the first that lists them, this
+step sends nothing and writes nothing in the space. Otherwise the profile
+Home's `#profile` puts first goes to the root's `addParticipant`, as it does
+when the space is joined, and that add, as every add to the roster does,
+loads each profile the roster lists to compare it; a Loom's declared
+conversation keeps no roster of its own, so visiting it lists the user on the
+Loom's. A user who can only read the space, or whose Home lists no profile, is
+listed nowhere. So a member the roster misses, such as one accepted before their
+profile resolved, is listed the next time they open the space. What the second
+step writes is said below.
 
 Second, the visit tells Home's chat manager of the room the space declares. If
 Home has no `chatManager.joinRoom` stream, this step returns `no-chat-manager`

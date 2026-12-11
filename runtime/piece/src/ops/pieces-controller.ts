@@ -2470,8 +2470,9 @@ export class PiecesController<T = unknown> {
   /**
    * Joins the identity to `space`, a space it visits, as
    * `joinVisitedSpaceOf()` says: Home lists a social space its catalog holds
-   * no entry for, and the identity's chat manager is told of the room the
-   * space declares. This controller must be over the identity's Home space,
+   * no entry for, the identity is listed on the roster of one it holds an
+   * entry for where none of its profiles is, and the identity's chat manager
+   * is told of the room the space declares. This controller must be over the identity's Home space,
    * and Home is brought up, created where it has no root, so a caller that
    * must not create Home checks first that it exists.
    *

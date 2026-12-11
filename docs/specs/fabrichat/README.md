@@ -313,7 +313,10 @@ design, as below.
   (`patterns/system/loom/participants.tsx`): the manager that creates or
   accepts the room adds its user, from an event that follows. A member whose
   manager has done neither, or who was listed before their profile resolved,
-  is not on the roster until they send the room's `joinAsViewer`
+  is not on the roster until they open the room in the labs shell, which lists
+  their profile where the roster lists none of theirs
+  ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)),
+  or another host sends the room's `joinAsViewer`
   (`patterns/system/social-space/join-as-viewer.ts`), which lists the sender's
   own profile, as every social space's root does. A room in an existing
   social space keeps none: it lists that space's participants, and joining it
