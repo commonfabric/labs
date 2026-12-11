@@ -41,7 +41,8 @@ export function chatModel(
   { saving, room, instance, actor, replyRoot, reactionRoot, editor, canWrite },
 ) {
   const replies = new Map();
-  const roots = [];
+  const main = [];
+  const crossPosts = new Set((view.mainReplies ?? []).map((row) => row.$key));
   const reactions = new Map();
   const edited = new Set(
     (view.messageEdits ?? []).map(({ messageId }) => messageId),
@@ -65,8 +66,8 @@ export function chatModel(
     edited: edited.has(row.$key),
   });
   for (const row of view.messages) {
-    if (!row.replyTo) roots.push(row);
-    else {
+    if (!row.replyTo || crossPosts.has(row.$key)) main.push(row);
+    if (row.replyTo) {
       if (!replies.has(row.replyTo)) replies.set(row.replyTo, []);
       replies.get(row.replyTo).push(row);
     }
@@ -74,19 +75,24 @@ export function chatModel(
   return {
     room,
     canWrite,
-    hasMessages: roots.length > 0,
+    hasMessages: main.length > 0,
     send: formModel(instance ? `send:${instance}` : "send", saving, {
       label: `Message ${room}`,
     }),
-    threads: roots.map((root) => {
-      const base = present(root);
-      const rows = replies.get(base.key) ?? [];
+    threads: main.map((message) => {
+      const base = present(message);
+      const rootKey = message.replyTo || base.key;
+      const rows = replies.get(rootKey) ?? [];
       return {
         ...base,
-        opened: replyRoot === base.key,
+        rootKey,
+        alsoToMain: view.replyPlacement?.[0]?.alsoToMain === true,
+        opened: replyRoot === rootKey,
         canWrite,
         replies: replyRoot === base.key ? rows.map(present) : [],
-        replyLabel: rows.length
+        replyLabel: message.replyTo
+          ? "Open thread"
+          : rows.length
           ? `${rows.length} ${rows.length === 1 ? "reply" : "replies"}`
           : "Reply",
         reply: formModel(`reply:${instance ?? "general"}:${base.key}`, saving, {
@@ -324,6 +330,8 @@ export const authoredModels = {
         text,
         opened,
         replyLabel,
+        rootKey,
+        alsoToMain,
         replies,
         reactionOpen,
         reactions,
@@ -339,6 +347,8 @@ export const authoredModels = {
       text,
       opened,
       replyLabel,
+      rootKey,
+      alsoToMain,
       threadPreview: `Replying to: ${topicSnippet(text)}`,
       replies: replies.map(projected),
       reactionOpen,
@@ -353,7 +363,9 @@ export const authoredModels = {
       hasMessages: model.hasMessages,
       messageLabel: model.send.label,
       threads,
-      threadPanel: threads.filter((thread) => thread.opened),
+      threadPanel: threads.filter((thread) =>
+        thread.opened && thread.$key === thread.rootKey
+      ),
     };
   },
   topics(view, context) {
@@ -432,7 +444,12 @@ function bindFileDirectory(disclosure, slot, instance) {
   }
 
   async function load() {
-    if (!fresh || !disclosure.open || !disclosure.isConnected) return;
+    if (!disclosure.open || !disclosure.isConnected) return;
+    if (!fresh) {
+      status.textContent = "Reconnect to load room files.";
+      slot.replaceChildren(status);
+      return;
+    }
     request?.abort();
     const current = new AbortController();
     request = current;
@@ -663,7 +680,7 @@ function createComposerFiles(slot) {
 export function selectedChatFiles(content, action) {
   const form = action === "send"
     ? ".chat-composer"
-    : action === "reply"
+    : action === "reply" || action === "postReply"
     ? ".chat-thread-composer"
     : undefined;
   if (!form) return;

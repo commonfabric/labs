@@ -33,6 +33,7 @@ const nodes = new Set([
   "article",
   "button",
   "cf-button",
+  "cf-checkbox",
   "cf-input",
   "details",
   "div",
@@ -145,7 +146,7 @@ function compileElement(template) {
   for (const name of Object.keys(attrs)) {
     if (
       !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role|target|rel)$/
-        .test(name)
+        .test(name) && !(tag === "cf-checkbox" && name === "checked")
     ) {
       throw new Error(`Unsupported template attribute ${name}`);
     }
@@ -153,7 +154,8 @@ function compileElement(template) {
   const mountChildren = children.map(compile);
   const prototypes = new WeakMap();
   const entries = Object.entries(attrs).filter(([name]) =>
-    tag !== "cf-input" || name !== "value"
+    (tag !== "cf-input" || name !== "value") &&
+    (tag !== "cf-checkbox" || name !== "checked")
   );
   const bound = Object.fromEntries(
     entries.filter(([, value]) => isBinding(value)),
@@ -186,6 +188,7 @@ function compileElement(template) {
     const releaseForm = tag === "form" && action?.local
       ? host.bindLocalForm?.(action.verb, () => element.reset())
       : undefined;
+    let checkboxPort;
     let textPort;
     let pendingValue = "";
     let disposed = false;
@@ -271,7 +274,7 @@ function compileElement(template) {
         element.addEventListener("compositionstart", () => composing = true);
         element.addEventListener("compositionend", () => composing = false);
       }
-      element.addEventListener(tag === "form" ? "submit" : "click", (event) => {
+      const activate = (event) => {
         if (tag === "form") {
           event.preventDefault();
           if (composing || element.dataset.composing) return;
@@ -309,13 +312,33 @@ function compileElement(template) {
             : undefined,
           action.local === true,
         );
-      });
+      };
+      if (tag === "cf-checkbox") {
+        loadCheckbox().then(({ bindCheckbox }) => {
+          if (disposed) return;
+          checkboxPort = bindCheckbox(
+            element,
+            Boolean(read(attrs.checked, scope)),
+            activate,
+          );
+        }).catch(() => {
+          if (!disposed) {
+            host.reportUnavailable?.(
+              "The checkbox could not load. Reopen this view to retry.",
+            );
+          }
+        });
+      } else {element.addEventListener(
+          tag === "form" ? "submit" : "click",
+          activate,
+        );}
     }
     const childMounts = mountChildren.map((mount) =>
       mount(element, null, initial, host)
     );
     function update(next) {
       scope = next;
+      checkboxPort?.publish(Boolean(read(attrs.checked, scope)));
       bindProperties(
         bound,
         element,
@@ -361,6 +384,7 @@ function compileElement(template) {
       dispose() {
         disposed = true;
         closedDisclosure?.removeEventListener("toggle", activateText);
+        checkboxPort?.dispose();
         textPort?.dispose();
         releaseForm?.();
         for (const child of childMounts) child.dispose();
@@ -368,6 +392,22 @@ function compileElement(template) {
       },
     };
   };
+}
+
+let checkboxModule;
+let checkboxAttempts = 0;
+
+function loadCheckbox() {
+  if (!checkboxModule) {
+    const attempt = checkboxAttempts++;
+    const url = "../bindings/cf-checkbox.js" +
+      (attempt ? `?retry=${attempt}` : "");
+    checkboxModule = import(url).catch((error) => {
+      checkboxModule = undefined;
+      throw error;
+    });
+  }
+  return checkboxModule;
 }
 
 let buttonModule;

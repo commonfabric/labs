@@ -47,6 +47,29 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   transactions of the length a request takes are open on other
   connections throughout.
 
+The local compiled host checks the main WAL passively at 4 MiB and on
+park. At the 8 MiB event-turn watermark, a space waits for its managed
+read snapshots before taking a shared writer worker. A separate
+connection backfills the WAL in passive mode. The space keeps new
+snapshots out through one resumed write so SQLite can reuse the file.
+The prior batch's durable results can be delivered while the gate runs.
+An unmanaged snapshot can prevent reuse and cause a retryable busy
+response. The watermark is checked between turns, so a single admitted
+batch can cross it.
+
+Local sustained qualification ran both postures on Apple M5 Max and
+APFS. With 2,000 HTTP writes and four cold-view clients on distinct
+private scopes, the earlier scheduler peaked at 38.57–61.12 MB across
+two trials. The gate peaked at 8.45–8.47 MB and each trial committed
+its follow-up write. Writer p95 ranged from 73.03 to 89.20 ms in the
+baseline trials and from 79.10 to 79.27 ms with the gate. The integrated
+host repeated the HTTP test at 8.45 MB and committed the follow-up.
+In the native fixture, 10,000 unpaced single-event commits and two
+managed readers produced a 359.15 MB peak in the baseline posture and
+8.43 MB with the gate. All 42 pressured turns resumed. The sustained
+100,000-commit test on reference hardware and the bounds for external
+connections remain open.
+
 ### M2.2 Events
 
 - [ ] **Goal.** Admission assigns each event a durable ingress identifier

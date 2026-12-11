@@ -2,6 +2,7 @@ import {
   handler,
   pattern,
   type PerSpace,
+  type PerUser,
   type Statement,
   UI,
   type Verb,
@@ -13,6 +14,7 @@ import {
   type Integer,
   type LocalRelation,
   type LocalRowLink,
+  requestId,
   require,
   rowKey,
   submit,
@@ -25,7 +27,17 @@ interface Message extends Statement {
   sequence: Integer;
 }
 
+interface ReplyPlacement {
+  alsoToMain: boolean;
+}
+
+interface MainReply extends Statement {
+  rootId: string;
+}
+
 interface Room {
+  replyPlacement: PerUser<LocalRelation<ReplyPlacement, "self", "self">>;
+  mainReplies: PerSpace<LocalRelation<MainReply, "issuer">>;
   messages: PerSpace<LocalRelation<Message, "issuer">>;
   reactions: PerSpace<LocalRelation<ReactionFact, "issuer">>;
   messageEdits: PerSpace<LocalRelation<MessageEdit, "issuer">>;
@@ -59,7 +71,11 @@ interface Reply extends Send {
   rootId: string;
 }
 
+interface PlacedReply extends Reply, ReplyPlacement {}
+
 interface Visible {
+  replyPlacement: ReplyPlacement[];
+  mainReplies: { $key: string }[];
   messages: {
     $key: string;
     issuer: Message["issuer"];
@@ -75,6 +91,9 @@ interface Visible {
 }
 
 interface Verbs {
+  setReplyPlacement: Verb<ReplyPlacement>;
+  postReply: Verb<PlacedReply>;
+  postReplyAttached: Verb<PlacedReply>;
   send: Verb<Send>;
   reply: Verb<Reply>;
   sendAttached: Verb<Send>;
@@ -141,6 +160,50 @@ const replyAttached = handler<Reply, Pick<Room, "messages">>(
   },
 );
 
+const postReply = handler<PlacedReply, Pick<Room, "messages" | "mainReplies">>(
+  (event, { messages, mainReplies }, { issuer }) => {
+    const root = messages.find((row) => rowKey(row) === event.rootId);
+    require(root !== undefined);
+    require(root.replyTo === "");
+    require(cleanText(event.text) !== "");
+    const key = compositeKey(issuer, requestId());
+    require(messages.hasKey(key) === false);
+    messages.putKey(key, {
+      text: event.text,
+      replyTo: event.rootId,
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+    mainReplies.putKey(key, { rootId: event.rootId }, event.alsoToMain);
+  },
+);
+
+const postReplyAttached = handler<
+  PlacedReply,
+  Pick<Room, "messages" | "mainReplies">
+>(
+  (event, { messages, mainReplies }, { issuer }) => {
+    const root = messages.find((row) => rowKey(row) === event.rootId);
+    require(root !== undefined);
+    require(root.replyTo === "");
+    const key = compositeKey(issuer, requestId());
+    require(messages.hasKey(key) === false);
+    messages.putKey(key, {
+      text: event.text,
+      replyTo: event.rootId,
+      sequence: messages.reduce((max, row) =>
+        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,
+    });
+    mainReplies.putKey(key, { rootId: event.rootId }, event.alsoToMain);
+  },
+);
+
+const setReplyPlacement = handler<ReplyPlacement, Pick<Room, "replyPlacement">>(
+  (event, { replyPlacement }, { issuer }) => {
+    replyPlacement.putKey(issuer, { alsoToMain: event.alsoToMain });
+  },
+);
+
 const quickEmoji = (emoji: string): boolean =>
   emoji === "👍"
     ? true
@@ -194,7 +257,7 @@ const editMessage = handler<
 );
 
 export default pattern<Room, Output>((
-  { messages, reactions, messageEdits },
+  { messages, reactions, messageEdits, mainReplies, replyPlacement },
 ) => ({
   messages: messages.toSorted((a, b) =>
     (a.sequence - b.sequence) || compareRowKeys(a, b)
@@ -205,6 +268,15 @@ export default pattern<Room, Output>((
       text: row.text,
       replyTo: row.replyTo,
     })),
+  mainReplies: mainReplies.toSorted(compareRowKeys).map((row) => ({
+    $key: rowKey(row),
+  })),
+  replyPlacement: replyPlacement.toSorted(compareRowKeys).map((row) => ({
+    alsoToMain: row.alsoToMain,
+  })),
+  setReplyPlacement: setReplyPlacement({ replyPlacement }),
+  postReply: postReply({ messages, mainReplies }),
+  postReplyAttached: postReplyAttached({ messages, mainReplies }),
   send: send({ messages }),
   reply: reply({ messages }),
   sendAttached: sendAttached({ messages }),
@@ -336,7 +408,7 @@ export default pattern<Room, Output>((
                         className="text-button chat-reply-link"
                         aria-expanded={thread.opened}
                         onClick={() =>
-                          verbs.toggleReply({ row: thread.$key })}
+                          verbs.toggleReply({ row: thread.rootKey })}
                       >
                         {thread.replyLabel}
                       </button>
@@ -366,7 +438,7 @@ export default pattern<Room, Output>((
               <button
                 type="button"
                 className="text-button"
-                onClick={() => verbs.toggleReply({ row: thread.$key })}
+                onClick={() => verbs.toggleReply({ row: thread.rootKey })}
               >
                 Close thread
               </button>
@@ -467,9 +539,19 @@ export default pattern<Room, Output>((
                 </div>
               </article>
             ))}
+            <cf-checkbox
+              checked={thread.alsoToMain}
+              oncf-change={() =>
+                verbs.setReplyPlacement({ alsoToMain: !thread.alsoToMain })}
+            >
+              Also send to the conversation
+            </cf-checkbox>
             <form
               className="form chat-thread-composer"
-              onSubmit={submit(verbs.reply, { rootId: thread.$key })}
+              onSubmit={submit(verbs.postReply, {
+                rootId: thread.rootKey,
+                alsoToMain: thread.alsoToMain,
+              })}
             >
               <label className="field">
                 Your reply<textarea

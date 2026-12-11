@@ -41,6 +41,7 @@ export function viewInputs(plan: Plan) {
         case "get":
         case "exists":
         case "nearest":
+        case "flatMapRows":
           add(expr.table);
           break;
         case "utcDay":

@@ -4,6 +4,10 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["flat-map"]
+flat-map = []
+
 [dependencies]
 commonfabric-core-oplib = { path = "../oplib" }
 commonfabric-core-reference = { path = "../reference" }

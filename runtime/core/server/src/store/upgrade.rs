@@ -1,4 +1,4 @@
-//! Atomic offline upgrades of compatible local plans in a populated space.
+//! Atomic cutovers of compatible local plans in a populated space.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +18,20 @@ pub(super) const LUNCH_V6: &str =
 const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
 const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
 pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
+
+const ONLINE_ROW_LIMIT: usize = 512;
+const ONLINE_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+const ONLINE_FIELD_LIMIT: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct OnlineUpgrade {
+    expected_digest: String,
+    expected_lock_revision: u64,
+    artifact: Artifact,
+    #[serde(default)]
+    defaults: Map<String, Value>,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -623,6 +637,9 @@ pub(super) const FABRICHAT_V5: &str =
 pub(super) const FABRICHAT_V6: &str =
     "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e";
 
+pub(super) const FABRICHAT_V8: &str =
+    "945b8645da7940fcb67f628adac37cc7217316186d80cbeeecf675486ad6c47d";
+
 fn normalize_original_message_body(old: &Program, new: &Program, events: &mut Value) -> Result<()> {
     if old.digest != FABRICHAT_V2 || new.digest != FABRICHAT_V3 {
         return Ok(());
@@ -659,7 +676,12 @@ fn normalize_option_membership(expression: &mut Value) {
 
 fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<Vec<String>> {
     let option_removal = old.digest == LUNCH_V4 && new.digest == LUNCH_V5;
+    let chat_placement_revision = old.digest == FABRICHAT_V6 && new.digest == FABRICHAT_V8;
     let mut new_view = new.plan["view"].clone();
+    if chat_placement_revision && let Some(view) = new_view.as_object_mut() {
+        view.remove("mainReplies");
+        view.remove("replyPlacement");
+    }
     if option_removal {
         normalize_option_membership(&mut new_view);
     }
@@ -742,6 +764,10 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
         && new.digest == super::topics_activity::TOPICS_V5;
     let topic_comment_revision = old.digest == super::topics_activity::TOPICS_V3
         && new.digest == super::topics_activity::TOPICS_V4;
+    if chat_placement_revision {
+        unbound.remove("mainReplies");
+        unbound.remove("replyPlacement");
+    }
     if topic_comment_revision {
         unbound.remove("commentChanges");
     }
@@ -757,6 +783,11 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
                 && matches!(name.as_str(), "renameTopic" | "editTopicBody"))
                 || chat_attachment_revision
                     && matches!(name.as_str(), "sendAttached" | "replyAttached")
+                || chat_placement_revision
+                    && matches!(
+                        name.as_str(),
+                        "postReply" | "postReplyAttached" | "setReplyPlacement"
+                    )
                 || home_rename
                 || topic_comment
                 || option_removal && name == "removeOption"
@@ -784,7 +815,11 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS crr_plan_versions (
+        "CREATE TABLE IF NOT EXISTS crr_batch_plan (
+           sequence INTEGER PRIMARY KEY REFERENCES event_batches(sequence) ON DELETE CASCADE,
+           digest TEXT NOT NULL, lock_revision INTEGER
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS crr_plan_versions (
            workload TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL,
            artifact TEXT NOT NULL, PRIMARY KEY(workload, revision)
          ) STRICT, WITHOUT ROWID;
@@ -896,9 +931,12 @@ impl Program {
             (LUNCH_V3, LUNCH_V5 | LUNCH_V6) => LUNCH_V4,
             (LUNCH_V4, LUNCH_V6) => LUNCH_V5,
             (HOME_V2, HOME_V4) => HOME_V3,
-            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6) => FABRICHAT_V3,
-            (FABRICHAT_V3, FABRICHAT_V5 | FABRICHAT_V6) => FABRICHAT_V4,
-            (FABRICHAT_V4, FABRICHAT_V6) => FABRICHAT_V5,
+            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => {
+                FABRICHAT_V3
+            }
+            (FABRICHAT_V3, FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => FABRICHAT_V4,
+            (FABRICHAT_V4, FABRICHAT_V6 | FABRICHAT_V8) => FABRICHAT_V5,
+            (FABRICHAT_V5, FABRICHAT_V8) => FABRICHAT_V6,
             (
                 super::topics_activity::TOPICS_V2,
                 super::topics_activity::TOPICS_V4 | super::topics_activity::TOPICS_V5,
@@ -958,6 +996,13 @@ fn classify_upgrade(
     old: &Lock,
     next: &Lock,
 ) -> Result<(Vec<Change>, Vec<String>)> {
+    if before.digest != after.digest
+        && (before.compiled.kept_flat_map().is_some() || after.compiled.kept_flat_map().is_some())
+    {
+        return Err(refused(
+            "Kept flatMap upgrades require a derived relation rebuild",
+        ));
+    }
     if before.compiled.direct_nearest().is_some() || after.compiled.direct_nearest().is_some() {
         return Err(refused("Nearest plan upgrades require an index migration"));
     }
@@ -1259,13 +1304,122 @@ impl Store {
             .ok_or_else(|| refused("Unknown installed workload"))
     }
 
+    pub(super) fn check_transform(
+        &self,
+        workload: &str,
+        request: &super::transform::Transform,
+    ) -> Result<super::locked_primitive::Layout> {
+        let old = self
+            .programs
+            .get(workload)
+            .ok_or_else(|| refused("Unknown installed workload"))?;
+        let from = check_lock(
+            old.field_lock
+                .as_ref()
+                .ok_or_else(|| refused("Missing field lock"))?,
+            old,
+        )?;
+        if request.expected_digest != old.digest || request.expected_lock_revision != from.revision
+        {
+            return Err(Failure::new(409, "The migration predecessor changed"));
+        }
+        let next = request.artifact.program(old)?;
+        let to = check_lock(&request.artifact.field_lock, &next)?;
+        let (changes, events) = classify_upgrade(old, &next, &from, &to)?;
+        if old.source_file.is_some()
+            || old.source.is_none()
+            || old.private_space
+            || old.predict
+            || !old.compiled.all_rows_visible()
+            || !old.layouts.is_empty()
+            || old.windows.is_some()
+            || !old.child_bindings.is_empty()
+            || old.display != next.display
+            || old.plan["tables"] != next.plan["tables"]
+            || old.plan["view"] != next.plan["view"]
+            || !changes.is_empty()
+            || !events.is_empty()
+            || to.revision.checked_sub(1) != Some(from.revision)
+        {
+            return Err(refused(
+                "A transform needs a compatible local public typed relation",
+            ));
+        }
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
+              OR EXISTS(SELECT 1 FROM crr_view_grant)
+              OR EXISTS(SELECT 1 FROM crr_confidentiality)
+              OR EXISTS(SELECT 1 FROM crr_integrity)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(refused(
+                "Labeled stores need a label-preserving migration proof",
+            ));
+        }
+        super::locked_primitive::layouts(&self.db, workload)?
+            .into_iter()
+            .find(|(relation, layout)| {
+                relation == &request.relation && layout.integer_storage(&request.field_id).is_some()
+            })
+            .map(|(_, layout)| layout)
+            .ok_or_else(|| refused("Select an existing locked Integer field"))
+    }
+
+    pub(super) fn complete_transform(
+        &mut self,
+        workload: &str,
+        request: super::transform::Transform,
+        layout: super::locked_primitive::Layout,
+    ) -> Result<Value> {
+        let expected = (request.expected_digest, request.expected_lock_revision);
+        self.cutover_workload(
+            workload,
+            request.artifact,
+            Map::new(),
+            Some(expected),
+            Some(layout),
+        )
+    }
+
+    pub(crate) fn upgrade_online(
+        &mut self,
+        workload: &str,
+        request: OnlineUpgrade,
+    ) -> Result<Value> {
+        self.cutover_workload(
+            workload,
+            request.artifact,
+            request.defaults,
+            Some((request.expected_digest, request.expected_lock_revision)),
+            None,
+        )
+    }
+
     /// Upgrades all populated instances of one workload in this locked database.
     pub(crate) fn upgrade_workload(
         &mut self,
         workload: &str,
-        mut artifact: Artifact,
+        artifact: Artifact,
         defaults: Map<String, Value>,
     ) -> Result<Value> {
+        self.cutover_workload(workload, artifact, defaults, None, None)
+    }
+
+    fn cutover_workload(
+        &mut self,
+        workload: &str,
+        mut artifact: Artifact,
+        defaults: Map<String, Value>,
+        expected: Option<(String, u64)>,
+        shadow: Option<super::locked_primitive::Layout>,
+    ) -> Result<Value> {
+        if shadow.is_none() && super::transform::staged(&self.db, workload)? {
+            return Err(Failure::new(
+                409,
+                "Complete the staged transformation first",
+            ));
+        }
         let old = self
             .programs
             .get(workload)
@@ -1295,6 +1449,14 @@ impl Store {
                 .ok_or_else(|| refused("The installed plan has no field lock"))?,
             old,
         )?;
+        if let Some((digest, revision)) = &expected
+            && (digest != &old.digest || *revision != old_lock.revision)
+        {
+            return Err(Failure::new(
+                409,
+                "The installed version changed. Reload the current plan and lock",
+            ));
+        }
         let mut next = artifact.program(old)?;
         if old.digest == LUNCH_V3
             && next.digest == LUNCH_V4
@@ -1318,6 +1480,7 @@ impl Store {
             (FABRICHAT_V3, FABRICHAT_V4)
                 | (FABRICHAT_V4, FABRICHAT_V5)
                 | (FABRICHAT_V5, FABRICHAT_V6)
+                | (FABRICHAT_V6, FABRICHAT_V8)
         ) && (workload != "fabrichat" || !defaults.is_empty())
         {
             return Err(refused(
@@ -1332,10 +1495,75 @@ impl Store {
         }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
+        if expected.is_some() {
+            if old.source_file.is_some()
+                || old.source.is_none()
+                || artifact.source.as_ref().is_none_or(String::is_empty)
+                || old.display.as_ref() != next.display.as_ref()
+                || !old.child_bindings.is_empty()
+                || next_lock.revision.checked_sub(1) != Some(old_lock.revision)
+                || !added_events.is_empty()
+                || old_lock.relations.len() != next_lock.relations.len()
+                || changes.iter().any(|change| {
+                    change
+                        .old
+                        .keys()
+                        .any(|field| !change.new.contains_key(field))
+                })
+            {
+                return Err(refused(
+                    "Online upgrade requires a compatible installed field rename or addition",
+                ));
+            }
+            let additions = changes
+                .iter()
+                .flat_map(|change| {
+                    change
+                        .new
+                        .iter()
+                        .filter(|(name, _)| !change.old.contains_key(*name))
+                })
+                .map(|(_, field)| field)
+                .collect::<Vec<_>>();
+            if additions.len() > ONLINE_FIELD_LIMIT
+                || defaults.len() != additions.len()
+                || serde_json::to_vec(&defaults)?.len() > 8192
+                || additions.iter().any(|field| {
+                    !defaults.get(&field.id).is_some_and(|value| {
+                        scalar(value, field) && value.as_str().is_none_or(|text| text.len() <= 1024)
+                    })
+                })
+            {
+                return Err(refused(
+                    "Online upgrade requires one bounded typed default per added field",
+                ));
+            }
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
+        if expected.is_some() {
+            let registered: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM crr_installed_patterns WHERE name=?1)",
+                [workload],
+                |row| row.get(0),
+            )?;
+            if !registered {
+                return Err(refused("Online upgrade requires an installed workload"));
+            }
+            if !changes.is_empty() {
+                let (rows, bytes): (usize, usize) = tx.query_row(
+                    "SELECT count(*),coalesce(sum(length(CAST(body AS BLOB))),0)
+                     FROM (SELECT body FROM row_values WHERE workload=?1 LIMIT ?2)",
+                    params![workload, ONLINE_ROW_LIMIT + 1],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if rows > ONLINE_ROW_LIMIT || bytes > ONLINE_BYTES_LIMIT {
+                    return Err(refused("Online addition exceeds its row or byte bound"));
+                }
+            }
+        }
         let (instances, other): (u64, u64) = tx.query_row(
             "SELECT count(*), count(CASE WHEN plan_hash<>?2 THEN 1 END) FROM spaces WHERE workload=?1",
             params![workload, old.digest],
@@ -1404,13 +1632,18 @@ impl Store {
             updated += rows;
             retired += fields;
         }
+        let transformed = shadow
+            .map(|layout| {
+                super::transform::swap(&tx, workload, &layout, next_lock.revision, boundary)
+            })
+            .transpose()?;
         primitive.finish(&tx, workload)?;
         super::locked_primitive::check(&tx, workload, &next)?;
         next.install_windows(workload, &tx)?;
         let carry = carries_lunch
             .then(|| super::lunch_period::carry_undated(&tx))
             .transpose()?;
-        if old.digest != next.digest {
+        if old.digest != next.digest || expected.is_some() {
             tx.execute(
                 "UPDATE spaces SET plan_hash=?2,revision=revision+1 WHERE workload=?1",
                 params![workload, next.digest],
@@ -1430,6 +1663,9 @@ impl Store {
             "retainedFields": retired,
             "throughBatch": boundary,
         });
+        if let Some(progress) = transformed {
+            report["transformation"] = progress;
+        }
         if let Some(carry) = carry {
             report["undatedVoteCarry"] = carry;
         }
@@ -1437,6 +1673,12 @@ impl Store {
             "INSERT INTO crr_plan_cutovers(workload,revision,through_batch,prior_digest,report) VALUES (?1,?2,?3,?4,?5)",
             params![workload, next_lock.revision, boundary, old.digest, report.to_string()],
         )?;
+        if expected.is_some() {
+            tx.execute(
+                "UPDATE crr_installed_patterns SET digest=?2,artifact=?3 WHERE name=?1",
+                params![workload, next.digest, serde_json::to_string(&artifact)?],
+            )?;
+        }
         tx.commit()?;
         self.programs.insert(workload.into(), next);
         self.shared_views.remove(workload);

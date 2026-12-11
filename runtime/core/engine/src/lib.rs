@@ -12,6 +12,10 @@ pub use nearest::Nearest;
 mod view_inputs;
 pub use view_inputs::{ReadClass, ViewInputs};
 mod expression;
+#[cfg(feature = "flat-map")]
+mod flat_map;
+#[cfg(feature = "flat-map")]
+pub use flat_map::KeptFlatMap;
 mod row_source;
 use expression::{Expr, compile as compile_expr, eval};
 pub use expression::{HeldRowPrediction, PublicWindow};

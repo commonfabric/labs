@@ -190,6 +190,31 @@ def check(binary):
             assert writer.event("fabrichat", "editMessage", edit, event_id=edit_id) == first_edit
             route = f"/api/chat-files/{file_id}?" + urlencode({"instance": instance})
             assert request(port, "GET", route, writer.cookie)[1] == PNG
+        stored = durable()
+        placement_report = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", database, "fabrichat"], text=True,
+        ))
+        assert placement_report["from"] == compose_report["to"]
+        assert placement_report["rewrittenRows"] == 0
+        assert sorted(placement_report["addedEvents"]) == ["postReply", "postReplyAttached", "setReplyPlacement"]
+        assert durable() == stored
+        with running_server(binary, database, port):
+            assert peer.view("fabrichat") == {**after_edit, "composeFiles": True, "mainReplies": [], "replyPlacement": []}
+            assert writer.event("fabrichat", "send", old, event_id=event_id) == receipt
+            writer.event("fabrichat", "setReplyPlacement", {"alsoToMain": True})
+            assert writer.view("fabrichat")["replyPlacement"] == [{"alsoToMain": True}]
+            assert peer.view("fabrichat")["replyPlacement"] == []
+            args = {"rootId": root_id, "text": "Both views", "alsoToMain": True}
+            post_id = str(uuid4())
+            post = writer.event("fabrichat", "postReply", args, event_id=post_id)
+            posted = peer.view("fabrichat")
+            row, = [row for row in posted["messages"] if row["text"] == "Both views"]
+            assert posted["mainReplies"] == [{"$key": row["$key"]}]
+            assert call(port, thread, peer.cookie)[0]["view"]["mainReplies"] == posted["mainReplies"]
+        with running_server(binary, database, port):
+            assert writer.event("fabrichat", "postReply", args, event_id=post_id) == post
+            assert writer.view("fabrichat")["replyPlacement"] == [{"alsoToMain": True}]
+            assert peer.view("fabrichat") == posted
     print("FabriChat stopped upgrades preserve messages and reactions; prior authors can edit exact bodies without moving the root or reply")
 
 

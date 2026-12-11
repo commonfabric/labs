@@ -120,6 +120,7 @@ const allowedTags = new Set([
   "article",
   "button",
   "cf-button",
+  "cf-checkbox",
   "cf-input",
   "details",
   "div",
@@ -689,9 +690,12 @@ export function lowerTemplate(
           );
         }
         key = true;
-      } else if (name === "onClick") {
+      } else if (name === "onClick" || name === "oncf-change") {
         if (
-          action || !["button", "cf-button"].includes(tag) || !value ||
+          action || (sourceName === "oncf-change"
+            ? tag !== "cf-checkbox"
+            : !["button", "cf-button"].includes(tag)) ||
+          !value ||
           !ts.isArrowFunction(value) ||
           value.parameters.length || !ts.isCallExpression(value.body) ||
           value.body.arguments.length !== 1 ||
@@ -745,7 +749,11 @@ export function lowerTemplate(
           ...(Object.hasOwn(local, name) ? { local: true } : {}),
         };
       } else {
-        if (!allowedAttribute.test(name) || Object.hasOwn(attrs, name)) {
+        if (
+          (!allowedAttribute.test(name) &&
+            !(tag === "cf-checkbox" && name === "checked")) ||
+          Object.hasOwn(attrs, name)
+        ) {
           return refuse(
             attribute,
             "Unsupported or duplicate template attribute",
@@ -798,6 +806,15 @@ export function lowerTemplate(
       return refuse(
         opening,
         "Bind a self-closing cf-input to a text argument of an exported form verb",
+      );
+    }
+    if (
+      tag === "cf-checkbox" &&
+      (!action || action.local || attrs.checked === undefined)
+    ) {
+      return refuse(
+        opening,
+        "Bind cf-checkbox to checked state and an exported change verb",
       );
     }
     if (tag === "form") {

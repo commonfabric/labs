@@ -77,7 +77,11 @@ impl ViewInputs {
                 }
             }
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
+            #[cfg(feature = "flat-map")]
+            Expr::FlatMap(flat) => self.relation(tables, &flat.table),
             Expr::Count(value) | Expr::Trim(value) | Expr::Not(value) => self.visit(tables, value),
+            #[cfg(feature = "flat-map")]
+            Expr::CallbackTrim(value) => self.visit(tables, value),
             Expr::Aggregate { source, .. } | Expr::Sort { source, .. } => {
                 self.visit(tables, source)
             }

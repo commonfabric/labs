@@ -50,6 +50,14 @@ Open **Implementation status** in the workspace sidebar for the fork's milestone
 tracker. The `/implementation` page reads the maintained HTML on each request,
 so refreshing it shows the latest user stories, evidence and outstanding gates.
 
+For shared views that read verified actor-keyed rows, a new turn changing only
+the writer's actor-keyed view rows advances that writer's visible revision. Peer
+snapshots, keyed collection reads, and the next peer delta's revision do not
+reveal that turn. The SQLite history, space revision, and previously stored
+exact retry responses retain their original positions. Shared watch wakeups
+still coalesce at the room level. Plans with prediction, timed views, or a
+separate specialized revision domain keep their existing position rules.
+
 ## Package and run a release
 
 From the build checkout, make a new release directory. The launcher builds the
@@ -684,6 +692,39 @@ python3 runtime/core/server/install-pattern.py --operator-dir ./operator \
   --id checklist --title 'Shared checklist' \
   row-patterns/samples/checklist.tsx row-patterns/samples/checklist.lock.json
 ```
+
+An installed pattern can cut over online over the same private operator socket.
+Pass the new source and lock with `--expected-digest` and
+`--expected-lock-revision` for the current installed version. A rename can leave
+the executable digest unchanged while advancing the lock revision. For a
+compatible field addition, pass `--defaults` with a JSON object keyed by the
+added field identifiers. The online path requires an unchanged browser
+descriptor and exported contracts. It refuses additions over 512 stored rows, 4
+MiB of existing encoded rows, or 16 added fields. The target's events queue
+behind the cutover and neighboring spaces stay available.
+
+For a local public typed Integer field, `POST /spaces/{space}/migrate/{name}` on
+the private operator socket accepts the same expected digest, lock revision, and
+compatible artifact, plus `relation`, locked `fieldId`, and a nonzero safe
+Integer `offset`. `?turns=N` pauses after at most that many backfill turns.
+Resubmit the same request to resume. Reads use the current table until the final
+turn commits the new plan and swapped table together. A result outside the safe
+Integer range refuses that turn and preserves the current table. Correct the
+input under the current plan before resuming. Only one transformation per space
+can be staged at once. The former table is retained in SQLite.
+
+At startup with the private operator listener enabled, unfinished jobs whose
+requests ran to completion resume in the background. Jobs explicitly paused with
+`?turns=N` wait for a resume request. Discovery uses short read-only opens and
+does not open a writer for dormant spaces without recoverable work.
+
+`POST /spaces/{space}/reclaim-layout/{name}` with `{"lockRevision": revision}`
+removes up to 64 retired rows per call and drops the table when empty. It
+requires a durable history floor reconciled with the retained batch log,
+strictly past the cutover boundary, and no subscription lease on the workload.
+Neither route sets the history floor. The retired table stays available until
+the retention policy records a qualifying floor. Migration and reclamation audit
+records are retained.
 
 Open **Installed patterns** in the browser, or open
 [Shared checklist](http://127.0.0.1:17363/#checklist). The form uses the

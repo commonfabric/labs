@@ -92,6 +92,8 @@ enum ViewStart<T, F> {
     Cold(ViewQuery, Option<String>, F),
 }
 
+static WAL_WORKERS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+
 pub(crate) struct Space {
     path: PathBuf,
     programs: Arc<BTreeMap<String, Program>>,
@@ -101,6 +103,7 @@ pub(crate) struct Space {
     changes: Mutex<BTreeMap<String, tokio::sync::broadcast::Sender<()>>>,
     slot: Mutex<Slot>,
     writer_open: AtomicBool,
+    wal_pressure: AtomicBool,
     image_demand: Arc<tokio::sync::Mutex<()>>,
     wal_readers: Arc<RwLock<()>>,
 }
@@ -127,6 +130,7 @@ impl Space {
             public_changes: tokio::sync::broadcast::channel(64).0,
             changes: Mutex::new(BTreeMap::new()),
             writer_open: AtomicBool::new(false),
+            wal_pressure: AtomicBool::new(false),
             image_demand: Arc::new(tokio::sync::Mutex::new(())),
             wal_readers: Arc::new(RwLock::new(())),
             slot: Mutex::new(Slot {
@@ -175,12 +179,65 @@ impl Space {
             let mut store = Store::open(&self.path, (*self.programs).clone())?;
             store.configure_effects(self.effect_fixture.clone());
             store.configure_rules(self.rules.clone());
+            self.observe_wal_pressure(&store);
             slot.open = Some(store);
             self.writer_open.store(true, Ordering::Release);
         }
         let result = with_open_store(slot.open.as_mut().expect("opened the space"), run);
         slot.touched = Instant::now();
         result
+    }
+
+    pub(crate) fn observe_wal_pressure(&self, store: &Store) {
+        match store.wal_pressure() {
+            Ok(pressured) => self.wal_pressure.store(pressured, Ordering::Release),
+            Err(error) => {
+                self.wal_pressure.store(true, Ordering::Release);
+                eprintln!("Unable to sample the compiled row WAL: {}", error.message);
+            }
+        }
+    }
+
+    pub(crate) async fn prepare_wal_turn(
+        self: &Arc<Self>,
+    ) -> Result<Option<tokio::sync::OwnedRwLockWriteGuard<()>>> {
+        if !self.wal_pressure.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let backpressure = || {
+            Failure::new(
+                503,
+                "The write log is busy. Retry after the current snapshot ends",
+            )
+        };
+        // Wait before taking a shared writer worker. Keep new snapshots out until
+        // the first resumed writer has had a chance to reuse the backfilled file.
+        let gate = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.wal_readers.clone().write_owned(),
+        )
+        .await
+        .map_err(|_| backpressure())?;
+        let worker = WAL_WORKERS
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(Failure::internal)?;
+        let space = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _worker = worker;
+            let _writer = space
+                .slot
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let path = space.path.canonicalize().map_err(Failure::internal)?;
+            if !wal::passive(&path)?.complete() {
+                return Err(backpressure());
+            }
+            Ok(Some(gate))
+        })
+        .await
+        .map_err(Failure::internal)?
     }
 
     #[cfg(test)]
@@ -259,6 +316,10 @@ impl Space {
         .map_err(Failure::internal)?
     }
 
+    pub(crate) async fn wal_snapshot(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.wal_readers.clone().read_owned().await
+    }
+
     async fn snapshot_permits(
         &self,
         readers: Arc<Semaphore>,
@@ -267,7 +328,7 @@ impl Space {
         tokio::sync::OwnedSemaphorePermit,
     )> {
         // Wait for this space's WAL without occupying a shared reader slot.
-        let snapshot = self.wal_readers.clone().read_owned().await;
+        let snapshot = self.wal_snapshot().await;
         let permit = readers.acquire_owned().await.map_err(Failure::internal)?;
         Ok((snapshot, permit))
     }
@@ -336,7 +397,7 @@ impl Space {
 
 pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Option<Duration>) {
     let spaces = Arc::new(spaces);
-    let workers = Arc::new(Semaphore::new(2));
+    let workers = WAL_WORKERS.clone();
     let mut active = JoinSet::<Result<bool>>::new();
     let mut indexes = HashMap::<tokio::task::Id, usize>::new();
     let mut in_flight = vec![false; spaces.len()];

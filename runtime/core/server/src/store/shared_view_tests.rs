@@ -202,7 +202,19 @@ fn public_image_advances_without_a_rescan_and_marks_are_viewer_specific() {
 #[test]
 fn private_reads_do_not_reuse_or_replace_the_shared_snapshot() {
     let directory = TempDirectory::new();
-    let mut store = open(&directory.0.join("private.sqlite"));
+    // This fixture checks that private rooms can never reuse the all-public
+    // General preparation. The retained room predates per-actor checkboxes.
+    let mut plans = programs();
+    let retained: Value = serde_json::from_str(include_str!(
+        "../../../../../row-patterns/playable/history/fabrichat-v7.json"
+    ))
+    .unwrap();
+    plans.insert(
+        CHAT.to_owned(),
+        Program::load(retained["plan"].clone(), false, false).unwrap(),
+    );
+    let mut store = Store::open(&directory.0.join("private.sqlite"), plans).unwrap();
+    store.db.trace(Some(count_snapshot_load));
     let [ada, bea] = std::array::from_fn(|_| Viewer::register(&store));
     for (actor, name) in [(&ada, "Ada"), (&bea, "Bea")] {
         actor.event(

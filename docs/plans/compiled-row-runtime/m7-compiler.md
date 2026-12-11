@@ -117,6 +117,37 @@ upgrading the owner relation or collection remain outside this slice.
   element.
 - **Tests.** T-SEARCH-17 and T-LANG-18.
 
+The local compiler recognizes a row-local flatMap over one relation ordered
+by its stored key and followed by a literal `.slice(0, count)`. The callback
+can use checked scalar expressions, immutable locals and returning branches.
+It emits at most eight rows per source row with explicit distinct
+`subRowKey(row, literal)` keys. The window holds at most 256 emitted rows.
+Two equal values can remain different occurrences. Formatting, edits to a
+source value, and conditional removal and return keep the logical key.
+
+A public kept view and a separate issuer-only relation may share a pattern.
+The kept view revision advances only on changes to its source relation, using a
+public audience slot or an issuer slot according to that source's read policy.
+Writes to issuer-only drafts leave the public response and its revision unchanged.
+The installed mixed-audience fixture exercises this through reopen and checks
+that 128 issuer-only drafts add no work to the public SQLite window.
+
+For a single exported value declared `Kept<T>`, the local host updates
+each changed source owner's emissions in the same transaction as the event
+and receipt. Reads use the ordered SQLite projection. An issuer-scoped
+source uses an issuer-specific lookup and position. The
+[installed acceptance](../../../runtime/core/tests/composition/kept_flat_map.py)
+compares the kept and unkept expressions with plain JavaScript and the same
+native and optional Wasm evaluator, including replay, reopen, a forced
+transaction failure, and an unchanged indexed lookup with unrelated rows.
+
+The optional evaluation profile is built with `--features kept-flat-map`.
+Default browser routes and installed kept reads use their usual assets.
+This slice leaves general calculated subkeys, joins, multiple kept outputs,
+coalescing repeated writes to one source row across events, CFC label
+derivations, and an upgrade that needs a populated derived relation rebuilt
+open. An offline upgrade that changes the executable kept query is refused.
+
 ### M7.4 Handlers
 
 - [ ] **Goal.** Handlers lower to functions with declared reads, writes,

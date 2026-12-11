@@ -1,18 +1,20 @@
 //! Bounded admission of socket events to the SQLite writer.
 
+use serde_json::Value;
 use std::{
     collections::VecDeque,
+    future::Future,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::{
     Event, Failure, Result, Subscribers,
     directory::Space,
-    store::{Store, Turn},
+    store::{Change, Store, Turn, transform::Transform, upgrade::OnlineUpgrade},
 };
 
 // Ordinary requests carry at most 32 KiB each. Composed sends can also hold
@@ -29,9 +31,29 @@ pub(crate) struct Admission {
     pub(crate) reply: oneshot::Sender<Result<Turn>>,
 }
 
+enum Entry {
+    Event(Admission),
+    Upgrade(Cutover),
+}
+
+struct Cutover {
+    workload: String,
+    action: CutoverAction,
+    reply: oneshot::Sender<Result<Value>>,
+    _admission: Arc<OwnedSemaphorePermit>,
+}
+
+enum CutoverAction {
+    Compatible(OnlineUpgrade),
+    Begin(Transform, bool),
+    Advance { automatic: bool },
+    Reclaim(u64),
+}
+
 #[derive(Clone)]
 pub(crate) struct Sequencer {
-    sender: mpsc::Sender<Admission>,
+    sender: mpsc::Sender<Entry>,
+    upgrades: Arc<Semaphore>,
     active: Arc<AtomicUsize>,
 }
 
@@ -43,27 +65,33 @@ impl Sequencer {
     ) -> Self {
         let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let active = Arc::new(AtomicUsize::new(0));
+        let pressure = db.clone();
         tokio::spawn(run_turns(
             receiver,
             workers,
             active.clone(),
+            move || {
+                let pressure = pressure.clone();
+                async move { pressure.prepare_wal_turn().await }
+            },
+            |entry, error| match entry {
+                Entry::Event(entry) => {
+                    let _ = entry.reply.send(Err(error));
+                }
+                Entry::Upgrade(entry) => {
+                    let _ = entry.reply.send(Err(error));
+                }
+            },
             move |mut arrivals| {
-                finish_turn(&mut arrivals, &subscribers, |batch, count| {
-                    let outcome = db.with(|store| submit_prefix(store, batch, count));
-                    if let Ok(turns) = &outcome {
-                        for change in turns
-                            .iter()
-                            .filter_map(|turn| turn.as_ref().ok()?.change.as_ref())
-                        {
-                            db.publish_durable_change(change);
-                        }
-                    }
-                    outcome
-                });
+                finish_entry(&mut arrivals, &db, &subscribers);
                 arrivals
             },
         ));
-        Self { sender, active }
+        Self {
+            sender,
+            active,
+            upgrades: Arc::new(Semaphore::new(1)),
+        }
     }
 
     pub(crate) fn gauges(&self) -> (usize, usize) {
@@ -71,6 +99,97 @@ impl Sequencer {
             self.sender.max_capacity() - self.sender.capacity(),
             self.active.load(Ordering::Relaxed),
         )
+    }
+
+    fn admit_upgrade(&self) -> Result<Arc<OwnedSemaphorePermit>> {
+        self.upgrades
+            .clone()
+            .try_acquire_owned()
+            .map(Arc::new)
+            .map_err(|_| Failure::new(503, "An upgrade is already queued for this space"))
+    }
+
+    pub(crate) async fn upgrade(&self, workload: String, request: OnlineUpgrade) -> Result<Value> {
+        let permit = self.admit_upgrade()?;
+        self.cutover_turn(workload, CutoverAction::Compatible(request), permit)
+            .await
+    }
+
+    pub(crate) async fn transform(
+        &self,
+        workload: String,
+        request: Transform,
+        turns: Option<usize>,
+    ) -> Result<Value> {
+        let permit = self.admit_upgrade()?;
+        self.cutover_turn(
+            workload.clone(),
+            CutoverAction::Begin(request, turns.is_none()),
+            permit.clone(),
+        )
+        .await?;
+        self.drain_transform(workload, turns, false, permit).await
+    }
+
+    pub(crate) async fn resume_transform(&self, workload: String) -> Result<Value> {
+        let permit = self.admit_upgrade()?;
+        self.drain_transform(workload, None, true, permit).await
+    }
+
+    pub(crate) async fn reclaim_transform(&self, workload: String, version: u64) -> Result<Value> {
+        let permit = self.admit_upgrade()?;
+        self.cutover_turn(workload, CutoverAction::Reclaim(version), permit)
+            .await
+    }
+
+    async fn drain_transform(
+        &self,
+        workload: String,
+        turns: Option<usize>,
+        automatic: bool,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> Result<Value> {
+        let mut retries = 0;
+        let mut processed = 0;
+        while processed < turns.unwrap_or(usize::MAX) {
+            let response = self
+                .cutover_turn(
+                    workload.clone(),
+                    CutoverAction::Advance { automatic },
+                    permit.clone(),
+                )
+                .await;
+            match response {
+                Err(error) if automatic && error.status.as_u16() == 503 && retries < 5 => {
+                    retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * retries)).await;
+                }
+                Ok(state) if state["transferring"] == true => {
+                    retries = 0;
+                    processed += 1;
+                }
+                other => return other,
+            }
+        }
+        Ok(serde_json::json!({"ok":true,"transferring":true}))
+    }
+
+    async fn cutover_turn(
+        &self,
+        workload: String,
+        action: CutoverAction,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) -> Result<Value> {
+        let (reply, receive) = oneshot::channel();
+        self.sender
+            .try_send(Entry::Upgrade(Cutover {
+                workload,
+                action,
+                reply,
+                _admission: permit,
+            }))
+            .map_err(|_| Failure::new(503, "The upgrade queue is unavailable"))?;
+        receive.await.map_err(Failure::internal)?
     }
 
     pub(crate) async fn submit(&self, token: Option<String>, event: Event) -> Result<Turn> {
@@ -114,14 +233,14 @@ impl Sequencer {
     ) -> Result<Turn> {
         let (reply, receive) = oneshot::channel();
         self.sender
-            .try_send(Admission {
+            .try_send(Entry::Event(Admission {
                 token,
                 event,
                 fence,
                 incoming,
                 attachments,
                 reply,
-            })
+            }))
             .map_err(|_| {
                 Failure::new(
                     503,
@@ -132,12 +251,18 @@ impl Sequencer {
     }
 }
 
-async fn run_turns(
-    mut receiver: mpsc::Receiver<Admission>,
+async fn run_turns<T, Preparation, Guard>(
+    mut receiver: mpsc::Receiver<T>,
     workers: Arc<Semaphore>,
     active: Arc<AtomicUsize>,
-    turn: impl Fn(VecDeque<Admission>) -> VecDeque<Admission> + Clone + Send + 'static,
-) {
+    prepare: impl Fn() -> Preparation,
+    reject: impl Fn(T, Failure),
+    turn: impl Fn(VecDeque<T>) -> VecDeque<T> + Clone + Send + 'static,
+) where
+    T: Send + 'static,
+    Preparation: Future<Output = Result<Guard>>,
+    Guard: Send + 'static,
+{
     let mut arrivals = VecDeque::new();
     loop {
         let refill = arrivals.is_empty();
@@ -149,6 +274,17 @@ async fn run_turns(
             arrivals.push_back(first);
             active.store(1, Ordering::Relaxed);
         }
+        let gate = match prepare().await {
+            Ok(gate) => gate,
+            Err(error) => {
+                for entry in arrivals.drain(..) {
+                    reject(entry, error.clone());
+                }
+                active.store(0, Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+        };
         // One waiter per space. A space with prefetched work joins the back
         // of the shared FIFO after each transaction, including fenced turns.
         let Ok(permit) = workers.clone().acquire_owned().await else {
@@ -164,6 +300,7 @@ async fn run_turns(
         let turn = turn.clone();
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _gate = gate;
             turn(arrivals)
         })
         .await;
@@ -177,6 +314,81 @@ async fn run_turns(
         active.store(arrivals.len(), Ordering::Relaxed);
     }
     active.store(0, Ordering::Relaxed);
+}
+
+fn finish_entry(arrivals: &mut VecDeque<Entry>, db: &Space, subscribers: &Subscribers) {
+    let first = match arrivals.pop_front().expect("a queued turn") {
+        Entry::Event(first) => first,
+        Entry::Upgrade(upgrade) => {
+            let Cutover {
+                workload,
+                action,
+                reply,
+                _admission,
+            } = upgrade;
+            let outcome = db.with(|store| {
+                let outcome = match action {
+                    CutoverAction::Compatible(request) => store.upgrade_online(&workload, request),
+                    CutoverAction::Begin(request, auto_resume) => {
+                        store.begin_transform(&workload, request, auto_resume)
+                    }
+                    CutoverAction::Advance { automatic } => {
+                        store.advance_transform(&workload, automatic)
+                    }
+                    CutoverAction::Reclaim(version) => store.reclaim_transform(
+                        &workload,
+                        version,
+                        subscribers.watches.has_workload(&workload),
+                    ),
+                };
+                db.observe_wal_pressure(store);
+                outcome
+            });
+            if outcome
+                .as_ref()
+                .is_ok_and(|result| result["to"].is_string())
+            {
+                let change = Change {
+                    workload,
+                    scope: String::new(),
+                };
+                db.publish_durable_change(&change);
+                subscribers.publish(change);
+            }
+            let _ = reply.send(outcome);
+            return;
+        }
+    };
+    let mut batch = vec![first];
+    let outcome = db.with(|store| {
+        if batch[0].fence.is_none() {
+            while let Some(Entry::Event(next)) = arrivals.front() {
+                if !same_batch(store, &batch[0], next) {
+                    break;
+                }
+                let Some(Entry::Event(next)) = arrivals.pop_front() else {
+                    unreachable!("checked event prefix");
+                };
+                batch.push(next);
+            }
+        }
+        let outcome = store.submit(&batch);
+        db.observe_wal_pressure(store);
+        outcome
+    });
+    if let Ok(turns) = &outcome {
+        for change in turns
+            .iter()
+            .filter_map(|turn| turn.as_ref().ok()?.change.as_ref())
+        {
+            db.publish_durable_change(change);
+        }
+    }
+    complete(batch, outcome, subscribers);
+}
+
+fn same_batch(store: &Store, first: &Admission, next: &Admission) -> bool {
+    next.fence.is_none() && store.same_space(first, next)
 }
 
 #[cfg(test)]
@@ -201,6 +413,7 @@ pub(crate) fn run(
     }
 }
 
+#[cfg(test)]
 fn submit_prefix(
     store: &mut Store,
     batch: &[Admission],
@@ -209,12 +422,13 @@ fn submit_prefix(
     if batch[0].fence.is_none() {
         *count += batch[1..]
             .iter()
-            .take_while(|next| next.fence.is_none() && store.same_space(&batch[0], next))
+            .take_while(|next| same_batch(store, &batch[0], next))
             .count();
     }
     store.submit(&batch[..*count])
 }
 
+#[cfg(test)]
 fn finish_turn(
     arrivals: &mut VecDeque<Admission>,
     subscribers: &Subscribers,
@@ -222,6 +436,14 @@ fn finish_turn(
 ) {
     let mut count = 1;
     let result = submit(arrivals.make_contiguous(), &mut count);
+    complete(arrivals.drain(..count), result, subscribers);
+}
+
+fn complete(
+    admissions: impl IntoIterator<Item = Admission>,
+    result: Result<Vec<Result<Turn>>>,
+    subscribers: &Subscribers,
+) {
     match result {
         Ok(outcomes) => {
             if let Some(change) = outcomes
@@ -231,12 +453,12 @@ fn finish_turn(
             {
                 subscribers.publish(change.clone());
             }
-            for (admission, outcome) in arrivals.drain(..count).zip(outcomes) {
+            for (admission, outcome) in admissions.into_iter().zip(outcomes) {
                 let _ = admission.reply.send(outcome);
             }
         }
         Err(error) => {
-            for admission in arrivals.drain(..count) {
+            for admission in admissions {
                 let _ = admission.reply.send(Err(error.clone()));
             }
         }
@@ -328,6 +550,8 @@ mod tests {
             hot_queue,
             workers.clone(),
             Arc::new(AtomicUsize::new(0)),
+            || std::future::ready(Ok(())),
+            |_, _| unreachable!("the fixture never refuses a turn"),
             execute.clone(),
         ));
         let observed = tokio::time::timeout(Duration::from_secs(5), order.recv())
@@ -341,6 +565,8 @@ mod tests {
             quiet_queue,
             workers,
             quiet_pending.clone(),
+            || std::future::ready(Ok(())),
+            |_, _| unreachable!("the fixture never refuses a turn"),
             execute,
         ));
         // This test's async tasks share one runtime thread. Before we resume here,

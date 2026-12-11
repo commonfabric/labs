@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{
     Change, Program, Store, instance_scope, open_space,
-    upgrade::{FABRICHAT_V5, FABRICHAT_V6},
+    upgrade::{FABRICHAT_V5, FABRICHAT_V6, FABRICHAT_V8},
 };
 use crate::{Failure, InstanceId, Result, session_role::Session};
 
@@ -32,17 +32,22 @@ pub(super) fn install(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn supported(name: &str, program: &Program) -> bool {
-    name == "fabrichat" && matches!(program.digest.as_str(), FABRICHAT_V5 | FABRICHAT_V6)
+    name == "fabrichat"
+        && matches!(
+            program.digest.as_str(),
+            FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8
+        )
 }
 
 pub(super) fn composing_supported(name: &str, program: &Program) -> bool {
-    name == "fabrichat" && program.digest == FABRICHAT_V6
+    name == "fabrichat" && matches!(program.digest.as_str(), FABRICHAT_V6 | FABRICHAT_V8)
 }
 
 pub(crate) fn composed_action(name: &str) -> Option<&'static str> {
     match name {
         "send" => Some("sendAttached"),
         "reply" => Some("replyAttached"),
+        "postReply" => Some("postReplyAttached"),
         _ => None,
     }
 }
@@ -113,11 +118,25 @@ impl Bundle {
     ) -> Result<()> {
         let message = patches
             .as_array()
-            .and_then(|rows| match rows.as_slice() {
-                [row] if row["table"] == "messages" && row["row"]["issuer"] == actor.id => {
-                    row["key"].as_str()
+            .and_then(|rows| {
+                let (row, marker) = match rows.as_slice() {
+                    [message] => (message, None),
+                    [message, marker] if message["table"] == "messages" => (message, Some(marker)),
+                    [marker, message] => (message, Some(marker)),
+                    _ => return None,
+                };
+                if row["table"] != "messages"
+                    || row["row"]["issuer"] != actor.id
+                    || marker.is_some_and(|mark| {
+                        mark["table"] != "mainReplies"
+                            || mark["key"] != row["key"]
+                            || mark["row"]["issuer"] != actor.id
+                            || mark["row"]["rootId"] != row["row"]["replyTo"]
+                    })
+                {
+                    return None;
                 }
-                _ => None,
+                row["key"].as_str()
             })
             .ok_or_else(|| Failure::new(500, "Expected one message for this attachment bundle"))?;
         for file in &self.files {

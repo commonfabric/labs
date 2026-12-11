@@ -28,6 +28,8 @@ pub(super) enum Expr {
         query: Query,
     },
     Nearest(Box<crate::Nearest>),
+    #[cfg(feature = "flat-map")]
+    FlatMap(Box<crate::flat_map::FlatMap>),
     Count(Box<Self>),
     Aggregate {
         source: Box<Self>,
@@ -45,6 +47,8 @@ pub(super) enum Expr {
     },
     Key(Vec<Self>),
     Trim(Box<Self>),
+    #[cfg(feature = "flat-map")]
+    CallbackTrim(Box<Self>),
     Not(Box<Self>),
     If {
         test: Box<Self>,
@@ -136,7 +140,7 @@ fn record(value: &Value) -> Result<&Row> {
         .ok_or_else(|| invalid("Expected a plan object"))
 }
 
-fn verify_keys(object: &Row, keys: &[&str]) -> Result<()> {
+pub(super) fn verify_keys(object: &Row, keys: &[&str]) -> Result<()> {
     if let Some(name) = object.keys().find(|key| !keys.contains(&key.as_str())) {
         return Err(invalid(format!("Unknown expression field `{name}`")));
     }
@@ -163,10 +167,22 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
             Expr::Nearest(Box::new(crate::Nearest::compile(tables, source)?)),
         )]));
     }
+    #[cfg(feature = "flat-map")]
+    if let Some(fields) = expression.as_object()
+        && fields.len() == 1
+        && let Some((name, Value::Object(source))) = fields.iter().next()
+        && name != "$"
+        && operator(source)? == Some("flatMapRows")
+    {
+        return Ok(Expr::Object(vec![(
+            name.clone(),
+            Expr::FlatMap(Box::new(crate::flat_map::FlatMap::compile(tables, source)?)),
+        )]));
+    }
     compile(tables, expression)
 }
 
-fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
+pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> {
     let lower = |expression| self::lower(tables, expression, item_scope);
     let object = match expression {
         Value::Object(object) => object,
@@ -477,6 +493,8 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             }
         }
         Expr::Nearest(query) => query.read(context),
+        #[cfg(feature = "flat-map")]
+        Expr::FlatMap(flat) => flat.evaluate(context),
         Expr::Rows { table, query } => rows(context, table, query),
         Expr::Item(field) => context
             .item
@@ -558,6 +576,15 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
         Expr::Trim(value) => evaluate(value)?
             .as_str()
             .map(|value| json!(value.trim()))
+            .ok_or_else(|| failure("invalid_value", "Expected a string")),
+        #[cfg(feature = "flat-map")]
+        Expr::CallbackTrim(value) => evaluate(value)?
+            .as_str()
+            .map(|value| {
+                json!(value.trim_matches(|ch: char| {
+                    commonfabric_core_oplib::text::is_whitespace(u32::from(ch))
+                }))
+            })
             .ok_or_else(|| failure("invalid_value", "Expected a string")),
         Expr::Not(value) => Ok(json!(
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?,)

@@ -21,6 +21,7 @@ fn main() {
         "base/component-host/src",
         "base/component-host/deno.jsonc",
         "runtime/row-client/src/bindings/cf-input-entry.ts",
+        "runtime/row-client/src/bindings/cf-checkbox-entry.ts",
         "runtime/row-client/src/address-entry.ts",
         "runtime/navigation/src/view.ts",
         "runtime/navigation/deno.jsonc",
@@ -31,6 +32,7 @@ fn main() {
         "runtime/ui/src/v2/styles",
         "runtime/ui/src/v2/components/cf-input",
         "runtime/ui/src/v2/components/cf-button",
+        "runtime/ui/src/v2/components/cf-checkbox",
         "runtime/ui/src/v2/components/form/form-context.ts",
         "runtime/ui/src/v2/components/theme-context.ts",
         "runtime/ui/deno.jsonc",
@@ -62,6 +64,12 @@ fn main() {
         &out_dir,
         "row-address",
         "runtime/row-client/src/address-entry.ts",
+    );
+    browser_bundle(
+        &repository,
+        &out_dir,
+        "row-cf-checkbox",
+        "runtime/row-client/src/bindings/cf-checkbox-entry.ts",
     );
     let catalog_path = repository.join("row-patterns/playable/catalog.json");
     println!("cargo:rerun-if-changed={}", catalog_path.display());
@@ -197,7 +205,7 @@ fn browser_bundle(
     )
     .expect("Parse bundle map");
     let sources = map["sources"].as_array().expect("Read bundle source list");
-    if matches!(name, "row-cf-input" | "row-cf-button") {
+    if matches!(name, "row-cf-input" | "row-cf-button" | "row-cf-checkbox") {
         assert!(
             sources.iter().any(|source| source
                 .as_str()

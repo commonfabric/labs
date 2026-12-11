@@ -51,6 +51,67 @@ async function run(origin) {
     await owner.getByRole("button", { name: /Reply/ }).first().click();
     await owner.getByText("I can write here", { exact: true }).waitFor();
 
+    const checkbox = (page) =>
+      page.getByRole("checkbox", { name: "Also send to the conversation" });
+    assert.equal(
+      await owner.locator(".chat-message").getByText("I can write here", {
+        exact: true,
+      }).count(),
+      0,
+    );
+    const prefWrites = [];
+    member.on("request", (req) => {
+      if (
+        req.url().endsWith("/api/event") &&
+        req.postDataJSON()?.action === "setReplyPlacement"
+      ) prefWrites.push(req);
+    });
+    const memberBox = checkbox(member);
+    await memberBox.waitFor();
+    await memberBox.evaluate((box) =>
+      box.shadowRoot.querySelector(".checkbox").dispatchEvent(
+        new CustomEvent("cf-change", {
+          bubbles: true,
+          composed: true,
+          detail: { checked: true },
+        }),
+      )
+    );
+    const pref = member.waitForResponse((r) =>
+      r.url().endsWith("/api/event") &&
+      r.request().postDataJSON().action === "setReplyPlacement"
+    );
+    await checkbox(member).press("Space");
+    assert.equal((await pref).status(), 200);
+    assert.equal(prefWrites.length, 1);
+    await member.locator('cf-checkbox[aria-checked="true"]').waitFor();
+    assert.equal(await checkbox(owner).getAttribute("aria-checked"), "false");
+    await reply.fill("Visible in both places");
+    await reply.press("Enter");
+    for (const page of [owner, member]) {
+      const main = page.locator(".chat-message").filter({
+        hasText: "Visible in both places",
+      });
+      const thread = page.locator(".chat-reply").filter({
+        hasText: "Visible in both places",
+      });
+      await Promise.all([main.waitFor(), thread.waitFor()]);
+      assert.equal(
+        await main.locator("[data-message]").getAttribute("data-message"),
+        await thread.getAttribute("data-message"),
+      );
+    }
+    await member.reload();
+    await member.getByRole("button", { name: "Open thread", exact: true })
+      .click();
+    await member.locator('cf-checkbox[aria-checked="true"]').waitFor();
+    await member.locator(".chat-reply").getByText("Visible in both places", {
+      exact: true,
+    }).waitFor();
+    console.log(
+      "Thread placement is private, survives reload, and shares a single reply across both room views",
+    );
+
     const roomFiles = (page) => page.locator("[data-chat-file-directory]");
     const directories = [];
     for (const page of [owner, member]) {
@@ -131,7 +192,7 @@ async function run(origin) {
       .waitFor();
     assert.equal(
       await member.getByRole("link", { name: "thread-file.txt" }).count(),
-      1,
+      2,
     );
     const download = await ownerDirectory.getByRole("link", {
       name: "thread-file.txt",

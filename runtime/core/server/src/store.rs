@@ -1,5 +1,6 @@
 //! SQLite-backed turns. The evaluator alone constructs row patches and views.
 
+mod actor_positions;
 mod batch_log;
 mod child_viewers;
 mod view_cache;
@@ -18,6 +19,7 @@ mod image;
 pub(crate) use image::Candidate as ImageCandidate;
 mod ingress;
 mod installed;
+mod kept_rows;
 pub(crate) mod lifecycle;
 mod locked_primitive;
 mod locked_text;
@@ -31,6 +33,7 @@ mod source_debug;
 mod topics_activity;
 mod topics_mentions;
 mod topics_search;
+pub(crate) mod transform;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
 pub(crate) mod wal;
@@ -84,7 +87,7 @@ pub(crate) struct Program {
 
 impl Program {
     pub(crate) fn prediction_safe(&self) -> bool {
-        !self.predict || self.compiled.all_rows_visible()
+        !self.predict || self.compiled.all_rows_visible() && self.compiled.kept_flat_map().is_none()
     }
 
     pub(crate) fn export_schema(&self, field: &str) -> Option<BTreeMap<String, &'static str>> {
@@ -105,7 +108,10 @@ impl Program {
                 .is_some_and(|view| view.len() > 1)
             && !matches!(
                 self.digest.as_str(),
-                upgrade::FABRICHAT_V4 | upgrade::FABRICHAT_V5 | upgrade::FABRICHAT_V6
+                upgrade::FABRICHAT_V4
+                    | upgrade::FABRICHAT_V5
+                    | upgrade::FABRICHAT_V6
+                    | upgrade::FABRICHAT_V8
             )
         {
             return Err("This host layout requires a single collection view".into());
@@ -279,6 +285,10 @@ impl Store {
         self.shared_views.expire();
     }
 
+    pub(crate) fn wal_pressure(&self) -> Result<bool> {
+        wal::under_pressure(&self.path)
+    }
+
     pub(crate) fn has_shared_view_consumers(&self) -> bool {
         self.shared_views.has_consumers()
     }
@@ -319,6 +329,7 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let revision = open_space(&tx, workload, "", program)?;
+        let revision = actor_positions::revision(&tx, program, workload, "", "", revision)?;
         let generation = tx.query_row(
             "SELECT generation FROM writer_meta WHERE singleton=1",
             [],
@@ -372,7 +383,7 @@ impl Store {
         let (revision, time, _) = read_time(&tx, name, scope, program, revision)?;
         let mut inputs = collection_layout::load_thread(&tx, name, scope, relation, root)?;
         if fabrichat_reactions::supported(name, program) {
-            fabrichat_reactions::attach(&tx, scope, program, &mut inputs, true)?;
+            fabrichat_reactions::attach(&tx, scope, program, &actor.id, &mut inputs, true)?;
         }
         let mut result = program.compiled.evaluate(json!({
             "op":"read","actor":{"id":actor.id,"role":actor.role.wire()},"snapshot":inputs,"time":time
@@ -382,6 +393,7 @@ impl Store {
         if chat_files::supported(name, program) {
             chat_files::project(&tx, scope, &mut view)?;
         }
+        let revision = actor_positions::revision(&tx, program, name, scope, &actor.id, revision)?;
         tx.commit()?;
         Ok(json!({"revision":revision,"view":view}))
     }
@@ -559,9 +571,12 @@ impl Store {
         fabrichat_reactions::install(&db)?;
         chat_files::install(&db)?;
         upgrade::install(&db)?;
+        transform::install(&db)?;
         peer_generation::install(&db)?;
         public_rules::install(&db)?;
         row_storage::install(&db)?;
+        kept_rows::install(&db)?;
+        actor_positions::install(&db)?;
         child_viewers::install(&db)?;
         source_debug::install(&db)?;
         view_positions::install(&db)?;
@@ -646,6 +661,7 @@ impl Store {
             .get(name)
             .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
         if program.compiled.direct_nearest().is_some()
+            || program.compiled.kept_flat_map().is_some()
             || !program.layouts.is_empty()
             || program.windows.is_some()
             || instance.is_some()
@@ -942,6 +958,21 @@ fn read_view(
             },
         ));
     }
+    if let Some(map) = program.compiled.kept_flat_map() {
+        let view = kept_rows::read(tx, &map, name, scope, &actor.id)?;
+        let revision = kept_rows::revision(tx, &map, name, scope, &actor.id)?;
+        return Ok((
+            Change {
+                workload: name.into(),
+                scope: scope.into(),
+            },
+            Turn {
+                status: 200,
+                change: None,
+                reply: json!({"ok":true,"revision":revision,"view":view,"actor":context}),
+            },
+        ));
+    }
     let predict = program.predict && actor.role == Role::Writer;
     let (prepared, image, prefetched) = match cache {
         Some((prepared, image, prefetched)) => (Some(prepared), Some(image), prefetched),
@@ -952,7 +983,7 @@ fn read_view(
         if !program.layouts.is_empty() {
             let mut selected = collection_layout::load(tx, name, scope, &program.layouts)?;
             if fabrichat_reactions::supported(name, program) {
-                fabrichat_reactions::attach(tx, scope, program, &mut selected, false)?;
+                fabrichat_reactions::attach(tx, scope, program, &actor.id, &mut selected, false)?;
             }
             return Ok(selected);
         }
@@ -1005,6 +1036,7 @@ fn read_view(
         topics_search::reference_titles(tx, &mut view)?;
     }
     let revision = child_viewers::revision(tx, program, name, scope, actor, revision)?;
+    let revision = actor_positions::revision(tx, program, name, scope, &actor.id, revision)?;
     let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
     if predict {
         reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
@@ -1285,8 +1317,11 @@ fn apply_event(
     let event = &admission.event;
     let name = event.workload.as_str();
     let attachments = admission.attachments.as_ref();
-    let composing =
-        name == "fabrichat" && matches!(event.action.as_str(), "sendAttached" | "replyAttached");
+    let composing = name == "fabrichat"
+        && matches!(
+            event.action.as_str(),
+            "sendAttached" | "replyAttached" | "postReplyAttached"
+        );
     if composing != attachments.is_some()
         || composing && !chat_files::composing_supported(name, program)
     {
@@ -1414,6 +1449,9 @@ fn apply_event(
         retire_children(tx, name, scope, program, &mut output["patches"])?;
         nearest::apply(tx, name, scope, program, &output["patches"])?;
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
+        if changed {
+            kept_rows::apply(tx, program, name, scope, &output["patches"])?;
+        }
         if let Some(bundle) = attachments {
             bundle.insert(tx, scope, actor, &output["patches"])?;
         }
@@ -1431,7 +1469,9 @@ fn apply_event(
         crash_tests::point("patched");
         if changed {
             revision += 1;
+            kept_rows::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
             child_viewers::advance(tx, program, name, scope, actor, &event.action)?;
+            actor_positions::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
             view_positions::advance(tx, program, name, scope, revision, &output["patches"])?;
             log.image.get_mut().revision = revision;
             tx.execute(
@@ -1463,6 +1503,9 @@ fn apply_event(
             admission.incoming.as_ref().map_or(0, |event| event.hops),
         )?;
     }
+    reply["revision"] = json!(actor_positions::revision(
+        tx, program, name, scope, &actor.id, revision
+    )?);
     if program.compiled.direct_nearest().is_some() {
         reply["revision"] = json!(nearest::visible_revision(
             tx, name, scope, program, &actor.id, revision
@@ -1472,6 +1515,9 @@ fn apply_event(
         reply["revision"] = json!(child_viewers::revision(
             tx, program, name, scope, actor, revision
         )?);
+    }
+    if let Some(map) = program.compiled.kept_flat_map() {
+        reply["revision"] = json!(kept_rows::revision(tx, &map, name, scope, &actor.id)?);
     }
     if let Some(effect_id) = effect_id {
         reply["effectId"] = json!(effect_id);
@@ -1504,7 +1550,7 @@ fn apply_event(
     }
     #[cfg(test)]
     crash_tests::point("receipt");
-    log.admit(name, scope, ingress)?;
+    log.admit(name, scope, program, ingress)?;
     Ok(Turn {
         reply,
         status,
@@ -1611,6 +1657,7 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
     )?;
     nearest::apply(tx, name, scope, program, &result["patches"])?;
     apply(tx, name, scope, &result["patches"], None)?;
+    kept_rows::apply(tx, program, name, scope, &result["patches"])?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
         topics_search::apply(tx, &result["patches"])?;
     }
@@ -1661,7 +1708,7 @@ fn apply(
 #[test]
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
-        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V6, false),
+        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
         (crate::HOME_PLAN, upgrade::HOME_V4, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
         (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V6, false),

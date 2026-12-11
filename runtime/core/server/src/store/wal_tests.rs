@@ -119,7 +119,11 @@ fn one_commit(space: &Space, token: &str, n: u64) {
         reply,
     };
     let result = space
-        .with(|store| store.submit(&[admission]))
+        .with(|store| {
+            let outcome = store.submit(&[admission]);
+            space.observe_wal_pressure(store);
+            outcome
+        })
         .unwrap()
         .pop()
         .unwrap()
@@ -148,6 +152,23 @@ fn reservations(database: &Path) -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "local durability qualification: 100,000 FULL single-event commits"]
 async fn bounds_main_wal_across_one_hundred_thousand_durable_commits() {
+    qualify_wal(COMMITS, true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "local saturated WAL qualification with managed native readers"]
+async fn pressure_handoff_bounds_sustained_native_traffic() {
+    qualify_wal(10_000, false, false).await;
+    qualify_wal(10_000, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "local durability qualification: 100,000 unpaced FULL single-event commits"]
+async fn bounds_main_wal_across_one_hundred_thousand_unpaced_durable_commits() {
+    qualify_wal(COMMITS, false, true).await;
+}
+
+async fn qualify_wal(commits_goal: u64, paced: bool, pressured: bool) {
     let temporary = TempDirectory::new();
     let path = temporary.0.join("wal-load.sqlite");
     let plan = Program::load(
@@ -196,22 +217,31 @@ async fn bounds_main_wal_across_one_hundred_thousand_durable_commits() {
     let start = Instant::now();
     let writing = space.clone();
     let file = path.clone();
-    let (highest, mut acknowledgements) = tokio::task::spawn_blocking(move || {
+    let runtime = tokio::runtime::Handle::current();
+    let (highest, mut acknowledgements, resumptions) = tokio::task::spawn_blocking(move || {
         let mut highest = 0;
-        let mut acknowledgements = Vec::with_capacity(COMMITS as usize);
-        for n in 1..=COMMITS {
+        let mut resumptions = 0;
+        let mut acknowledgements = Vec::with_capacity(commits_goal as usize);
+        for n in 1..=commits_goal {
             let before = Instant::now();
+            let handoff = if pressured {
+                runtime.block_on(writing.prepare_wal_turn()).unwrap()
+            } else {
+                None
+            };
             one_commit(&writing, &token, n);
+            resumptions += usize::from(handoff.is_some());
+            drop(handoff);
             acknowledgements.push(before.elapsed());
             highest = highest.max(wal_size(&file));
             if n.is_multiple_of(10_000) {
                 eprintln!("WAL qualification: {n} committed events, high water {highest} bytes");
             }
-            if n.is_multiple_of(WRITE_BURST) {
+            if paced && n.is_multiple_of(WRITE_BURST) {
                 thread::sleep(BETWEEN_BURSTS);
             }
         }
-        (highest, acknowledgements)
+        (highest, acknowledgements, resumptions)
     })
     .await
     .unwrap();
@@ -256,7 +286,8 @@ async fn bounds_main_wal_across_one_hundred_thousand_durable_commits() {
     println!(
         "{}",
         json!({
-            "commits":COMMITS, "peakWalBytes":highest, "testedBoundBytes":TEST_BOUND,
+            "commits":commits_goal, "peakWalBytes":highest, "pressured":pressured,
+            "paced":paced, "resumedPressureTurns":resumptions,
             "durableReceipts":receipts, "eventBatches":batches,
             "writerTransactions":writer_transactions, "reservationTransactions":reserve_transactions,
             "requests":requests, "maxSnapshotMillis":max_held.as_secs_f64()*1000.0,
@@ -270,12 +301,116 @@ async fn bounds_main_wal_across_one_hundred_thousand_durable_commits() {
         })
     );
     assert!(sample.complete());
-    assert_eq!((receipts, batches), (COMMITS, COMMITS));
-    assert_eq!(writer_transactions, COMMITS + reserve_transactions);
-    assert!(highest <= TEST_BOUND, "peak WAL was {highest} bytes");
+    assert_eq!((receipts, batches), (commits_goal, commits_goal));
+    assert_eq!(writer_transactions, commits_goal + reserve_transactions);
+    if paced {
+        assert!(highest <= TEST_BOUND, "peak WAL was {highest} bytes");
+    }
+    if pressured {
+        assert!(resumptions > 0, "the pressure gate was never exercised");
+        assert!(highest <= 16 * 1024 * 1024, "peak WAL was {highest} bytes");
+    }
     assert!(
         max_held <= MAX_REQUEST,
         "longest held snapshot was {max_held:?}"
     );
     assert!(requests > 2, "reader requests did not cycle");
+}
+
+#[tokio::test]
+async fn pressured_writer_yields_to_a_neighbor_and_resumes_with_the_same_event_id() {
+    use crate::{Subscribers, sequencer::Sequencer};
+    use tokio::sync::Semaphore;
+
+    let directory = TempDirectory::new();
+    let hot_path = directory.0.join("hot.sqlite");
+    let program = Program::load(
+        serde_json::from_str(crate::TOPICS_PLAN).unwrap(),
+        false,
+        false,
+    )
+    .unwrap();
+    let programs = Arc::new(BTreeMap::from([("topics".into(), program)]));
+    let hot = Arc::new(Space::parked(hot_path.clone(), programs.clone()));
+    let quiet = Arc::new(Space::parked(directory.0.join("quiet.sqlite"), programs));
+    let (_, hot_token) = hot.with(|db| db.register()).unwrap();
+    let (_, quiet_token) = quiet.with(|db| db.register()).unwrap();
+    hot.with(|store| {
+        store
+            .db
+            .execute_batch("CREATE TABLE pressure_fixture(content BLOB)")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let mut unmanaged =
+        Connection::open_with_flags(&hot_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    unmanaged.busy_timeout(Duration::from_secs(5)).unwrap();
+    let older = unmanaged.transaction().unwrap();
+    older
+        .query_row("SELECT count(*) FROM pressure_fixture", [], |_| Ok(()))
+        .unwrap();
+    hot.with(|store| {
+        store.db.execute(
+            "INSERT INTO pressure_fixture VALUES (zeroblob(9437184))",
+            [],
+        )?;
+        hot.observe_wal_pressure(store);
+        assert!(store.wal_pressure()?);
+        Ok(())
+    })
+    .unwrap();
+    let before = wal_size(&hot_path);
+
+    let workers = Arc::new(Semaphore::new(1));
+    let hot_writer = Sequencer::start(
+        hot.clone(),
+        Arc::new(Subscribers::default()),
+        workers.clone(),
+    );
+    let quiet_writer = Sequencer::start(quiet, Arc::new(Subscribers::default()), workers);
+    let event = |id| Event {
+        id: Uuid::from_u128(id),
+        workload: "topics".into(),
+        action: "file".into(),
+        args: json!({"title":"Synthetic WAL probe","body":""}),
+        instance: None,
+    };
+    assert!(matches!(
+        hot_writer.submit(Some(hot_token.clone()), event(1)).await,
+        Err(error) if error.status.as_u16() == 503
+    ));
+    assert_eq!(wal_size(&hot_path), before);
+    older.commit().unwrap();
+    drop(unmanaged);
+
+    let internal_snapshot = hot.wal_snapshot().await;
+    let waiting = hot_writer.submit(Some(hot_token.clone()), event(1));
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut waiting)
+            .await
+            .is_err()
+    );
+    let independent = tokio::time::timeout(
+        Duration::from_secs(3),
+        quiet_writer.submit(Some(quiet_token), event(2)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(independent.reply["revision"], 1);
+    drop(internal_snapshot);
+
+    let receipt = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.reply["revision"], 1);
+    let after = wal_size(&hot_path);
+    assert!(after < before, "before {before}, after {after}");
+    let replay = hot_writer.submit(Some(hot_token), event(1)).await.unwrap();
+    assert_eq!(replay.reply, receipt.reply);
+    assert!(replay.change.is_none());
+    eprintln!("WAL after resumed event: {after} bytes, from {before}");
 }

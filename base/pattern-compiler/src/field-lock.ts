@@ -603,6 +603,14 @@ function rewriteExpression(
   ) {
     record.field = storedField(aliases, expression.table, expression.field);
   } else if (
+    expression.$ === "flatMapRows" && typeof expression.table === "string"
+  ) {
+    record.callback = rewriteExpression(
+      expression.callback,
+      aliases,
+      expression.table,
+    );
+  } else if (
     expression.$ === "item" && typeof expression.field === "string" && itemTable
   ) {
     record.field = storedField(aliases, itemTable, expression.field);
@@ -624,6 +632,32 @@ function rewriteExpression(
       );
       if (expression.$ === "map") {
         record.value = rewriteExpression(expression.value, aliases, table);
+        // A source alias can disappear once the stable storage names are
+        // applied. Keep that projection in its original physical normal form.
+        const source = expression.value;
+        const physical = record.value;
+        const columns = object(record.rows).project;
+        if (
+          source && typeof source === "object" && !Array.isArray(source) &&
+          physical && typeof physical === "object" &&
+          !Array.isArray(physical) &&
+          Array.isArray(columns)
+        ) {
+          const entries = Object.entries(physical);
+          if (
+            entries.length === columns.length &&
+            entries.every(([name, value], index) =>
+              name === columns[index] && value && typeof value === "object" &&
+              !Array.isArray(value) && value.$ === "item" &&
+              value.field === name
+            ) &&
+            entries.some(([name]) =>
+              JSON.stringify(source[name]) !== JSON.stringify(physical[name])
+            )
+          ) {
+            return record.rows;
+          }
+        }
       } else if (typeof expression.field === "string") {
         record.field = storedField(aliases, table, expression.field);
       }

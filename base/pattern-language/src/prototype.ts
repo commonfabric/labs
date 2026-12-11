@@ -8,6 +8,9 @@ export type Integer = number;
 /** Reads the existing opaque wire key of a local relation row. */
 export declare function rowKey(row: object): string;
 
+/** Names one emitted element under its source row and a stable subkey. */
+export declare function subRowKey(row: object, subkey: string): string;
+
 /** Compares the keys of two local relation rows in the prototype's stable row order. */
 export declare function compareRowKeys(
   left: object,
@@ -80,6 +83,8 @@ interface MessageView {
   reactions: ReactionControl[];
 }
 interface ThreadView extends MessageView {
+  rootKey: string;
+  alsoToMain: boolean;
   opened: boolean;
   replyLabel: string;
   threadPreview: string;

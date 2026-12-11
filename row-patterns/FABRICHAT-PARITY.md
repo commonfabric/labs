@@ -175,9 +175,21 @@ reader access, anonymous and outsider denial, isolated rooms, the 256-file
 bound, and restart. Production file-store entries, owner management,
 rename/removal, and root-space identity are separate original contracts.
 
-The source lock can adopt display revision 7 through the stopped
+The source lock can adopt lock revision 7 through the stopped
 `--upgrade-workload DATABASE fabrichat` command. This presentation update keeps
 the executable digest and needs no row migration.
+
+## Thread placement
+
+A member can check **Also send to the conversation** in an open thread. The
+preference belongs to that actor and room, defaults to off, and survives reload.
+Each subsequent send explicitly selects its destination. A reply in both views
+has one message key, author and set of attachments. Its main-row link opens the
+original thread. The browser acceptance exercises an independent member with a
+different preference, keyboard toggling, text and attachment-only sends, reload,
+revocation, and return to the thread. The executable upgrade retains the
+original reply verbs and receipts. Quote-to-message composition, thread retitles
+and the complete profile identity model remain open.
 
 ## Reactions
 

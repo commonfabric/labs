@@ -105,7 +105,9 @@ jobs:
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/search
           cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --no-default-features --target-dir target/text --features text,callback
           node check-wasm-abi.mjs target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/debug/commonfabric-core-abi target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release --features kept-flat-map --target-dir target/flat-map
           bash check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/search/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm target/text/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          printf "Optional flatMap evaluation profile is %s compressed bytes\n" "$(gzip -n -9 -c target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm | wc -c)"
 
       - name: 🧪 Check the playable row sources
         run: deno task check-row-patterns
@@ -149,6 +151,9 @@ jobs:
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
           python3 -B server/tests/template_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/online_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/online_transform.py target/debug/commonfabric-row-server
+          python3 -B server/tests/transform_recovery.py target/debug/commonfabric-row-server
           python3 -B server/tests/tool_adapters.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_generated.py target/debug/commonfabric-row-server
           python3 -B server/tests/across_spaces.py target/debug/commonfabric-row-server
@@ -161,7 +166,9 @@ jobs:
           python3 -B server/tests/label_backup_restore.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_subscription.py target/debug/commonfabric-row-server
+          python3 -B server/tests/actor_private_revision.py target/debug/commonfabric-row-server
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/kept_flat_map.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server

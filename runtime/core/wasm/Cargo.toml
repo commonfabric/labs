@@ -12,8 +12,9 @@ default = ["engine"]
 callback = ["commonfabric-core-abi/callback"]
 text = ["commonfabric-core-abi/text"]
 engine = ["dep:commonfabric-core-engine", "dep:serde_json"]
+kept-flat-map = ["engine", "commonfabric-core-engine/flat-map"]
 
 [dependencies]
 commonfabric-core-abi = { path = "../abi", default-features = false }
-commonfabric-core-engine = { path = "../engine", optional = true }
+commonfabric-core-engine = { path = "../engine", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }

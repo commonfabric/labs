@@ -216,3 +216,18 @@ change, separate text and callback assets measured 130,454 and 84,773 bytes,
 respectively, yielding 568,840 bytes in total. The default module remains
 subject to the 250,000-byte guard. These measurements exclude JavaScript and
 headers.
+
+## Kept row-local flatMap
+
+The compiled local host materializes supported row-local flatMap projections
+when the author marks the result `Kept`. Changes to a source row replace that
+row's emissions with the same stable subkeys in the event transaction. The host
+reads the bounded output from SQLite and filters issuer-owned rows before
+returning them. A local source that uses this projection is
+[`notice-items.ts`](../../row-patterns/samples/notice-items.ts).
+
+The portable differential builds the same evaluator with the Wasm feature
+`kept-flat-map` in a separate target directory. This artifact is for evaluating
+these plans off-host. Installed kept views use the authoritative SQLite read and
+transfer no additional Wasm to the browser. The default, search, and text
+release modules keep their normal feature sets.

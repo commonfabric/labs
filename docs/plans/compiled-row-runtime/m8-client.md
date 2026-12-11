@@ -148,16 +148,19 @@ delivery. The existing renderer gives the registered CFInput its cell-backed
 controller at registration. Its strict form commits and admission stay in that
 controller. The compiled host registers the same component with the draft value
 handle and consumes its submit gesture through the shared event interface.
-The browser builds of CFInput and CFButton require this interface in their
-source maps and fail if a replaced runtime package enters either bundle.
+CFCheckbox uses a host value and change event in a compiled FabriChat thread.
+Its existing renderer supplies the cell controller, including delayed reads,
+strict form commits and buffered validation. The three component bundles
+require the shared interface and reject replaced runtime packages in their
+source maps.
 The refusal message is shared by the renderer, shell and components.
 
 Remaining runtime dependencies include cell resolution and guarded watches in
-CFCheckbox and other kept input adapters, piece routes and address resolution
+other kept input adapters, piece routes and address resolution
 in the shell, renderer-owned cell and piece navigation in CFCellLink and
 CFPieceMenu, and HTML rendering and boundary subscriptions in CFRender. The
 shell debugger also calls renderer instrumentation through
-`shell/src/lib/debug-utils.ts`. The build check covers the two portable entries.
+`runtime/shell/src/lib/debug-utils.ts`. The build check covers these three entries.
 A replacement path for those services and the package-wide import gate remain
 open.
 

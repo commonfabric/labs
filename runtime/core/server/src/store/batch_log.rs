@@ -10,10 +10,17 @@ use crate::{Failure, Result};
 #[derive(Default)]
 pub(super) struct BatchLog {
     pub(super) image: std::cell::RefCell<super::image::PartitionImage>,
-    space: Option<(String, String)>,
+    target: Option<BatchTarget>,
     events: Vec<String>,
     rule_receipt: bool,
     prior_rows: BTreeMap<String, BTreeMap<String, Option<Value>>>,
+}
+
+struct BatchTarget {
+    workload: String,
+    scope: String,
+    digest: String,
+    lock_revision: Option<u64>,
 }
 
 impl BatchLog {
@@ -24,12 +31,32 @@ impl BatchLog {
         }
     }
 
-    pub(super) fn admit(&mut self, workload: &str, scope: &str, ingress: u64) -> Result<()> {
-        let (name, partition) = self
-            .space
-            .get_or_insert_with(|| (workload.into(), scope.into()));
-        if name != workload || partition != scope {
-            return Err(Failure::new(500, "A batch must target one space"));
+    pub(super) fn admit(
+        &mut self,
+        workload: &str,
+        scope: &str,
+        program: &super::Program,
+        ingress: u64,
+    ) -> Result<()> {
+        let revision = program
+            .field_lock
+            .as_ref()
+            .and_then(|lock| lock["revision"].as_u64());
+        let target = self.target.get_or_insert_with(|| BatchTarget {
+            workload: workload.into(),
+            scope: scope.into(),
+            digest: program.digest.clone(),
+            lock_revision: revision,
+        });
+        if target.workload != workload
+            || target.scope != scope
+            || target.digest != program.digest
+            || target.lock_revision != revision
+        {
+            return Err(Failure::new(
+                500,
+                "A batch must target one space and plan version",
+            ));
         }
         self.events.push(ingress.to_string());
         Ok(())
@@ -61,15 +88,21 @@ impl BatchLog {
     }
 
     pub(super) fn commit(self, tx: Transaction<'_>) -> Result<super::image::PartitionImage> {
-        if let Some((name, scope)) = self.space {
-            tx.execute(
-                "INSERT INTO event_batches(workload,scope,events,prior_rows) VALUES (?,?,?,?)",
+        if let Some(target) = self.target {
+            let sequence: i64 = tx.query_row(
+                "INSERT INTO event_batches(workload,scope,events,prior_rows) VALUES (?,?,?,?)
+                 RETURNING sequence",
                 params![
-                    name,
-                    scope,
+                    target.workload,
+                    target.scope,
                     serde_json::to_string(&self.events)?,
                     serde_json::to_string(&self.prior_rows)?
                 ],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO crr_batch_plan(sequence,digest,lock_revision) VALUES (?1,?2,?3)",
+                params![sequence, target.digest, target.lock_revision],
             )?;
             #[cfg(test)]
             super::crash_tests::point("batch-log");

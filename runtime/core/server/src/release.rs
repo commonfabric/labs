@@ -43,6 +43,10 @@ const GENERATED: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-button.js")),
     ),
     (
+        "src/bindings/cf-checkbox.js",
+        include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-checkbox.js")),
+    ),
+    (
         "src/bindings/cf-input.js",
         include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-input.js")),
     ),

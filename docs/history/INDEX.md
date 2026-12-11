@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Showing one FabriChat reply in two places](development/2026-12-10-compiled-row-thread-placement-and-upgrades.md) — 2026-12-10, component authority, kept projections, online layout migration and checkpoint pressure.
+
 - [Opening a parked FabriChat room](development/performance/2026-12-10-compiled-row-room-open.md) — 2026-12-10, browser request timing, file-directory parity, child identities, view demand and fair writer turns.
 
 - [Predicting Checklist edits and serving neighboring spaces](development/2026-12-10-compiled-row-checklist-and-fairness.md) — 2026-12-10, installed-plan predictions, reusable component bindings, refusal attribution and local scheduling measurements.

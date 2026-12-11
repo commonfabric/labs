@@ -26,7 +26,7 @@ P The results script and performance records cover a subset of the target table.
     "m1": """
 P The IR crate provides a checked subset for portable functions and plans.
 D Typed causes, keyed minting and text identities run against shared vectors.
-P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. Other callback forms still require the detached evaluator.
+P All 787 checked-in operation vectors pass in both builds. An installed pattern can sum an ordered Integer column. One installed row-local flatMap also has native, Wasm, JavaScript and SQLite agreement. General callbacks remain open.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
 D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
@@ -38,7 +38,7 @@ D CI builds both engines and compares their serialized results on the ABI corpus
 P Ballots, reactions and newly installed public relations with locked integer, Boolean or string fields use typed SQLite columns. Existing JSON and protected relations keep their storage.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
-P Bounded reads load images off the writer thread. A paced 100,000-commit test retained at most 16.8 MB of WAL. Saturated writers can exceed 64 MiB.
+P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. Stable media and the full saturated 100,000-commit run remain open.
 D A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.
 P Named spaces park and wake. Bounded cold reads cover selected workloads.
 P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
@@ -88,7 +88,7 @@ P Matched storage trials exist; Gate A still needs the complete figures.
     "m7": """
 D The compiler harness compares trusted TypeScript fixtures with native and Wasm.
 P A child application has a permanent lock identity. An explicit rename preserves installed handles and sparse state across restart. Ambiguous sites are refused.
-P The compiler lowers supported expressions and derived values.
+P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
 P Compiled parents can bind a row to an imported module or a pinned installed child fragment. General query and reference inputs remain open.
@@ -99,12 +99,12 @@ P Four workloads compile from source; full census and target qualification remai
     "m8": """
 D Chromium exercises the four workloads, independent users and browser recovery.
 D The template renderer mounts keyed controls and updates them from authorized views.
-P Lunch Poll uses cf-button for votes. Checklist and Topics Rename use cf-input. The Topics field loads when its editor opens.
+P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 O General trusted gesture evidence and guest-frame policy remain open.
 P Cold room trials measure real composer input over a 50 ms relay after SQLite parks. All four screens have byte measurements. Reference hardware and full original content remain open.
-P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input and cf-button. Package-wide dependency removal remains open.
+P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input, cf-button and cf-checkbox. Package-wide dependency removal remains open.
 """,
     "m9": """
 P A controlled sink exercises dispatch, cancellation and recovery.
@@ -126,7 +126,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
 """,
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
-P Compatible offline upgrades preserve rows and receipts; online migration remains open.
+P An online Integer migration transformed 100,000 rows while same-space writes continued. Exact retry and restart passed. General transforms, undo and retention decisions remain open.
 P An operator can checkpoint a public Checklist, run an independent fork and compare both histories. General undo, labeled branches and merge remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.

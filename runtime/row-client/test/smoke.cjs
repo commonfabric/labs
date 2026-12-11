@@ -789,7 +789,7 @@ async function verifyOfflineRoleChange(browser) {
     );
     await reply.dispatchEvent("compositionend");
     const submitted = c.waitForRequest((request) =>
-      eventMatches(request, "reply")
+      eventMatches(request, currentFabriChat ? "postReply" : "reply")
     );
     await btn(c, "Send reply").press("Space");
     assert.equal(

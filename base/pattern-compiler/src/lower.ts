@@ -436,6 +436,23 @@ export class Lowering {
         projectedTypes.set(name, this.#checker.getTypeAtLocation(value));
       }
     }
+    const containsFlatMap = (value: Expr): boolean => {
+      if (Array.isArray(value)) return value.some(containsFlatMap);
+      return !!value && typeof value === "object" &&
+        (value.$ === "flatMapRows" ||
+          Object.values(value).some(containsFlatMap));
+    };
+    const direct = view[0]?.[1];
+    if (
+      view.some(([, value]) => containsFlatMap(value)) &&
+      !(view.length === 1 && direct && typeof direct === "object" &&
+        !Array.isArray(direct) && direct.$ === "flatMapRows")
+    ) {
+      refuse(
+        source,
+        "Export the bounded flatMap directly as the only value projection",
+      );
+    }
     if (
       view.length !== 1 &&
       view.some(([, value]) =>
@@ -791,13 +808,34 @@ export class Lowering {
         if (!declaration.initializer || !ts.isIdentifier(declaration.name)) {
           refuse(declaration, "Initialize a named immutable binding");
         }
-        this.#expr(declaration.initializer, bindings, undefined, {
+        const value = this.#expr(declaration.initializer, bindings, undefined, {
           allowRows: true,
         });
-        bindings.set(this.#symbol(declaration.name), {
-          kind: "expression",
-          node: declaration.initializer,
-        });
+        const type = declaration.type;
+        if (
+          type && ts.isTypeReferenceNode(type) &&
+          ts.isIdentifier(type.typeName) &&
+          this.#intrinsic(type.typeName, "Kept", authoring)
+        ) {
+          if (
+            !value || typeof value !== "object" || Array.isArray(value) ||
+            value.$ !== "flatMapRows"
+          ) {
+            return refuse(
+              declaration,
+              "Kept requires a supported incremental row collection",
+            );
+          }
+          bindings.set(this.#symbol(declaration.name), {
+            kind: "lowered",
+            value: { ...value, kept: true },
+          });
+        } else {
+          bindings.set(this.#symbol(declaration.name), {
+            kind: "expression",
+            node: declaration.initializer,
+          });
+        }
       }
     }
     return last.expression;
@@ -1073,6 +1111,250 @@ export class Lowering {
         node.expression.expression,
       ),
       field: right.name.text,
+    };
+  }
+
+  #flatMapProjection(
+    node: ts.CallExpression,
+    bindings: Bindings,
+  ): Expr | undefined {
+    if (
+      !this.#libraryMethod(node, "slice") ||
+      !ts.isPropertyAccessExpression(node.expression)
+    ) {
+      return undefined;
+    }
+    const flat = node.expression.expression;
+    if (
+      !ts.isCallExpression(flat) || !this.#libraryMethod(flat, "flatMap") ||
+      !ts.isPropertyAccessExpression(flat.expression)
+    ) return undefined;
+    const [start, end] = node.arguments;
+    if (
+      node.arguments.length !== 2 || !ts.isNumericLiteral(start) ||
+      Number(start.text) !== 0 ||
+      !ts.isNumericLiteral(end) || !Number.isInteger(Number(end.text)) ||
+      Number(end.text) < 1 || Number(end.text) > 256
+    ) {
+      return refuse(
+        node,
+        "Bound the flatMap output with .slice(0, count) between 1 and 256",
+      );
+    }
+    const sorted = flat.expression.expression;
+    if (
+      !ts.isCallExpression(sorted) ||
+      !this.#libraryMethod(sorted, "toSorted") ||
+      !ts.isPropertyAccessExpression(sorted.expression) ||
+      !ts.isIdentifier(sorted.expression.expression) ||
+      sorted.arguments.length !== 1 || !ts.isIdentifier(sorted.arguments[0]) ||
+      !this.#intrinsic(sorted.arguments[0], "compareRowKeys", prototype)
+    ) {
+      return refuse(
+        flat,
+        "Order a source relation with toSorted(compareRowKeys) before flatMap",
+      );
+    }
+    const relation = this.#binding(sorted.expression.expression, bindings);
+    if (
+      relation?.kind !== "table" || this.#tables[relation.name].read === "self"
+    ) {
+      return refuse(
+        sorted,
+        "Expand one public or issuer-scoped source relation",
+      );
+    }
+    if (flat.arguments.length !== 1) {
+      return refuse(flat, "Supply one inline flatMap callback");
+    }
+    const mapper = callback(flat.arguments[0]);
+    const parameter = mapper.parameters[0]?.name;
+    if (
+      !parameter || !ts.isIdentifier(parameter) ||
+      mapper.parameters.length !== 1
+    ) {
+      return refuse(mapper, "Name only the current source row in the callback");
+    }
+    const row = this.#symbol(parameter);
+    const rowScope: Bindings = new Map([[row, {
+      kind: "item",
+      table: relation.name,
+    }]]);
+    const scalarType = (value: Expr | undefined): string | undefined => {
+      if (typeof value === "string") {
+        return new TextEncoder().encode(value).length <= 4096
+          ? "string"
+          : undefined;
+      }
+      if (typeof value === "boolean") return "boolean";
+      if (typeof value === "number" && Number.isSafeInteger(value)) {
+        return "integer";
+      }
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return undefined;
+      }
+      switch (value.$) {
+        case "item": {
+          const name = value.field;
+          if (name === "$key") return "string";
+          if (typeof name !== "string") return undefined;
+          const kind = this.#tables[relation.name].fields[name];
+          return kind;
+        }
+        case "trim":
+          return scalarType(value.value) === "string" ? "string" : undefined;
+        case "not":
+          return scalarType(value.value) === "boolean" ? "boolean" : undefined;
+        case "eq": {
+          const left = scalarType(value.left);
+          return left && left === scalarType(value.right)
+            ? "boolean"
+            : undefined;
+        }
+        case "if": {
+          const kind = scalarType(value.then);
+          return kind && kind === scalarType(value.else) &&
+              scalarType(value.test) === "boolean"
+            ? kind
+            : undefined;
+        }
+      }
+      return undefined;
+    };
+    const scalar = (node: ts.Expression, scope: Bindings, boolean = false) => {
+      const value = this.#expr(node, scope);
+      const kind = scalarType(value);
+      if (!kind || boolean && kind !== "boolean") {
+        return refuse(
+          node,
+          "FlatMap callbacks use only checked row-local scalar expressions",
+        );
+      }
+      return value;
+    };
+    const branch = (node: ts.Expression, scope: Bindings): Expr => {
+      if (ts.isParenthesizedExpression(node)) {
+        return branch(node.expression, scope);
+      }
+      if (ts.isConditionalExpression(node)) {
+        return {
+          $: "if",
+          test: scalar(node.condition, scope, true),
+          then: branch(node.whenTrue, scope),
+          else: branch(node.whenFalse, scope),
+        };
+      }
+      if (!ts.isArrayLiteralExpression(node) || node.elements.length > 8) {
+        return refuse(
+          node,
+          "Return up to eight row literals from each flatMap branch",
+        );
+      }
+      const subkeys = new Set<string>();
+      return node.elements.map((element) => {
+        const record = object(element);
+        if (record.properties.length > 16) {
+          return refuse(record, "Project up to sixteen fields");
+        }
+        const output = Object.create(null) as Record<string, Expr>;
+        for (const property of record.properties) {
+          if (!ts.isPropertyAssignment(property)) {
+            return refuse(property, "Name each flatMap field");
+          }
+          const name = propertyName(property.name);
+          if (
+            Object.hasOwn(output, name) ||
+            name !== "$key" && name.startsWith("$")
+          ) {
+            return refuse(property, "Use unique, nonreserved flatMap fields");
+          }
+          if (name !== "$key") {
+            output[name] = scalar(property.initializer, scope);
+            continue;
+          }
+          const key = property.initializer;
+          if (
+            !this.#isCall(key, "subRowKey", prototype, 2) ||
+            !ts.isIdentifier(key.arguments[0]) ||
+            this.#symbol(key.arguments[0]) !== row ||
+            !ts.isStringLiteral(key.arguments[1])
+          ) {
+            return refuse(
+              key,
+              "Use subRowKey(row, literal) for the emitted key",
+            );
+          }
+          const suffix = key.arguments[1].text;
+          if (
+            !suffix || new TextEncoder().encode(suffix).length > 128 ||
+            subkeys.has(suffix)
+          ) {
+            return refuse(
+              key,
+              "Use distinct nonempty emitted subkeys of at most 128 bytes",
+            );
+          }
+          subkeys.add(suffix);
+          output.$key = {
+            $: "key",
+            parts: [{ $: "item", field: "$key" }, suffix],
+          };
+        }
+        if (!Object.hasOwn(output, "$key")) {
+          return refuse(record, "Name the emitted row with $key");
+        }
+        return output;
+      });
+    };
+    const block = (steps: readonly ts.Statement[], scope: Bindings): Expr => {
+      const [head, ...tail] = steps;
+      if (!head) {
+        return refuse(mapper, "Return emitted rows on every callback path");
+      }
+      if (ts.isReturnStatement(head) && head.expression && !tail.length) {
+        return branch(head.expression, scope);
+      }
+      if (
+        ts.isIfStatement(head) &&
+        Boolean(head.elseStatement) !== Boolean(tail.length)
+      ) {
+        const body = (step: ts.Statement) =>
+          ts.isBlock(step) ? step.statements : [step];
+        return {
+          $: "if",
+          test: scalar(head.expression, scope, true),
+          then: block(body(head.thenStatement), new Map(scope)),
+          else: block(
+            head.elseStatement ? body(head.elseStatement) : tail,
+            new Map(scope),
+          ),
+        };
+      }
+      if (
+        ts.isVariableStatement(head) &&
+        head.declarationList.flags & ts.NodeFlags.Const
+      ) {
+        const next = new Map(scope);
+        for (const decl of head.declarationList.declarations) {
+          if (!decl.initializer || !ts.isIdentifier(decl.name)) {
+            return refuse(decl, "Initialize an immutable callback local");
+          }
+          next.set(this.#symbol(decl.name), {
+            kind: "lowered",
+            value: scalar(decl.initializer, next),
+          });
+        }
+        return block(tail, next);
+      }
+      return refuse(head, "Use const, if and return in a flatMap callback");
+    };
+    return {
+      $: "flatMapRows",
+      table: relation.name,
+      limit: Number(end.text),
+      callback: ts.isBlock(mapper.body)
+        ? block(mapper.body.statements, rowScope)
+        : branch(mapper.body, rowScope),
     };
   }
 
@@ -1456,6 +1738,8 @@ export class Lowering {
     if (!event && ts.isCallExpression(node)) {
       const nearest = this.#nearest(node, bindings);
       if (nearest) return nearest;
+      const flat = this.#flatMapProjection(node, bindings);
+      if (flat) return flat;
       const fold = this.#numberFold(node, bindings);
       if (fold) return fold;
     }

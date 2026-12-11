@@ -173,7 +173,8 @@ entries. Installed templates can bind their verified projections and verbs. The
 adapter verifier bounds template nesting. A large open FabriChat thread still
 shows its full authorized reply list. Checklist binds the original `cf-input`
 for an exported form argument. Lunch Poll also binds its three vote colors to
-the registered cf-button. Other component bindings remain open.
+the registered cf-button. FabriChat opens a thread with a lazily registered
+cf-checkbox and persists the placement setting for its sender.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can
 view chat threads and navigate rooms available to the session. Topics search is
@@ -262,19 +263,20 @@ inventories. Counts refer to tag names, not rendered instances.
 | Topics                     |            20 | `cf-alert`, `cf-avatar`, `cf-badge`, `cf-button`, `cf-card`, `cf-cell-link`, `cf-code-editor`, `cf-empty-state`, `cf-field`, `cf-heading`, `cf-hstack`, `cf-input`, `cf-markdown`, `cf-profile-badge`, `cf-screen`, `cf-select`, `cf-submit-input`, `cf-text`, `cf-theme`, `cf-vstack`                                             |
 
 All four originals use cf-button, cf-input and cf-screen. The compiled Checklist
-binds cf-input on demand. Its host handle supports draft writes, reset, IME
-composition and one submit per gesture. Its authored accessible name belongs on
-the registered element. The three Lunch Poll vote colors bind the original
-`cf-button` to an exported cast verb. The browser first mounts a native button,
-then transfers the current row and keyboard focus when the component loads. A
-failed component download leaves the native action usable. Each button posts one
-vote for a click, Space or Enter. The packaged browser probe measures its
-decoded and gzip sizes at first layout. Matching the original card layout can
-proceed independently of components that need host services, such as profile
-badges, cell links, space creation and authorship displays. Their binding needs
-the corresponding host identity, navigation or authorization contract. The
-complete Kept collection contract and trusted gesture evidence for arbitrary
-verbs also remain open.
+binds cf-input on demand. FabriChat loads CFCheckbox for its per-actor thread
+preference, with one message key shared by both placements. Its host handle
+supports draft writes, reset, IME composition and one submit per gesture. Its
+authored accessible name belongs on the registered element. The three Lunch Poll
+vote colors bind the original `cf-button` to an exported cast verb. The browser
+first mounts a native button, then transfers the current row and keyboard focus
+when the component loads. A failed component download leaves the native action
+usable. Each button posts one vote for a click, Space or Enter. The packaged
+browser probe measures its decoded and gzip sizes at first layout. Matching the
+original card layout can proceed independently of components that need host
+services, such as profile badges, cell links, space creation and authorship
+displays. Their binding needs the corresponding host identity, navigation or
+authorization contract. The complete Kept collection contract and trusted
+gesture evidence for arbitrary verbs also remain open.
 
 ### Opening a screen by its address
 

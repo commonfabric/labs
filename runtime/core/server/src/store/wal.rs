@@ -13,6 +13,7 @@ use crate::Result;
 
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 pub(crate) const CHECK_BYTES: u64 = 4 * 1024 * 1024;
+const PRESSURE_BYTES: u64 = 8 * 1024 * 1024;
 const RETAIN_BYTES: u64 = 2 * 1024 * 1024;
 const REUSE_WINDOW: Duration = Duration::from_millis(24);
 
@@ -83,8 +84,16 @@ pub(crate) fn backfill_for_reuse(database: &Path) -> Result<()> {
 }
 
 pub(crate) fn above_threshold(database: &Path) -> Result<bool> {
+    above(database, CHECK_BYTES)
+}
+
+pub(super) fn under_pressure(database: &Path) -> Result<bool> {
+    above(database, PRESSURE_BYTES)
+}
+
+fn above(database: &Path, bytes: u64) -> Result<bool> {
     match fs::metadata(path(database)) {
-        Ok(metadata) => Ok(metadata.len() >= CHECK_BYTES),
+        Ok(metadata) => Ok(metadata.len() >= bytes),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(crate::Failure::internal(error)),
     }

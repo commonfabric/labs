@@ -83,15 +83,28 @@ def link_child(consumer, provider, provider_name, site):
 
 
 def install(operator_dir, space, name, artifact):
+    return submit(operator_dir, space, name, "install", artifact)
+
+
+def upgrade(operator_dir, space, name, artifact, expected_digest, expected_lock_revision, defaults=None):
+    request = {
+        "expectedDigest": expected_digest, "expectedLockRevision": expected_lock_revision,
+        "artifact": json.loads(artifact), "defaults": {} if defaults is None else defaults,
+    }
+    return submit(operator_dir, space, name, "upgrade", json.dumps(request))
+
+
+def submit(operator_dir, space, name, operation, payload):
     if not all(re.fullmatch("[a-z0-9-]{1,64}", slug) for slug in (name, space)):
         raise ValueError("Use a lowercase space and pattern ID")
     with closing(OperatorConnection(operator_dir)) as connection:
-        connection.request("POST", f"/spaces/{space}/install/{name}", body=artifact,
+        connection.request("POST", f"/spaces/{space}/{operation}/{name}", body=payload,
                            headers={"Content-Type": "application/json"})
         with connection.getresponse() as response:
             value = json.loads(response.read())
             if response.status != 200:
-                raise ValueError(f"Installation returned HTTP {response.status}: {value}")
+                label = "Installation" if operation == "install" else "Upgrade"
+                raise ValueError(f"{label} returned HTTP {response.status}: {value}")
             return value
 
 
@@ -102,6 +115,9 @@ if __name__ == "__main__":
     parser.add_argument("--id", required=True)
     parser.add_argument("--title", required=True)
     parser.add_argument("--source-debug", action="store_true")
+    parser.add_argument("--expected-digest")
+    parser.add_argument("--expected-lock-revision", type=int)
+    parser.add_argument("--defaults", type=Path)
     parser.add_argument("--child-provider")
     parser.add_argument("--child-artifact", type=Path)
     parser.add_argument("--child-site")
@@ -114,4 +130,14 @@ if __name__ == "__main__":
             parser.error("Provide all of --child-provider, --child-artifact, and --child-site")
         artifact = link_child(artifact, args.child_artifact.read_bytes(),
                               args.child_provider, args.child_site)
-    print(json.dumps(install(args.operator_dir, args.space, args.id, artifact)))
+    online = args.expected_digest is not None or args.expected_lock_revision is not None
+    if online:
+        if args.expected_digest is None or args.expected_lock_revision is None:
+            parser.error("Supply both --expected-digest and --expected-lock-revision")
+        defaults = json.loads(args.defaults.read_text()) if args.defaults else None
+        print(json.dumps(upgrade(args.operator_dir, args.space, args.id, artifact,
+                                 args.expected_digest, args.expected_lock_revision, defaults)))
+    elif args.defaults is not None:
+        parser.error("--defaults is available for online upgrades")
+    else:
+        print(json.dumps(install(args.operator_dir, args.space, args.id, artifact)))

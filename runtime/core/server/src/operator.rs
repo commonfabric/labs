@@ -8,10 +8,13 @@ use std::{
     sync::Arc,
 };
 
-use crate::{App, Failure, Result, store::upgrade::Artifact};
+use crate::{
+    App, Failure, Result,
+    store::upgrade::{Artifact, OnlineUpgrade},
+};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path as Params, State},
+    extract::{DefaultBodyLimit, Path as Params, Query, State},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -31,6 +34,87 @@ async fn install(
         .with_store(move |db| db.install_pattern(&name, artifact))
         .await?;
     Ok(Json(receipt))
+}
+
+async fn upgrade(
+    State(spaces): State<Spaces>,
+    Params((space, name)): Params<(String, String)>,
+    Json(request): Json<OnlineUpgrade>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&space)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    app.sequencer.upgrade(name, request).await.map(Json)
+}
+
+#[derive(serde::Deserialize)]
+struct MigrationQuery {
+    turns: Option<usize>,
+}
+
+async fn migrate(
+    State(spaces): State<Spaces>,
+    Params((space, name)): Params<(String, String)>,
+    Query(query): Query<MigrationQuery>,
+    Json(request): Json<crate::store::transform::Transform>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&space)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    app.sequencer
+        .transform(name, request, query.turns)
+        .await
+        .map(Json)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReclaimRequest {
+    lock_revision: u64,
+}
+
+async fn reclaim(
+    State(spaces): State<Spaces>,
+    Params((space, name)): Params<(String, String)>,
+    Json(request): Json<ReclaimRequest>,
+) -> Result<Json<Value>> {
+    let app = spaces
+        .get(&space)
+        .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
+    app.sequencer
+        .reclaim_transform(name, request.lock_revision)
+        .await
+        .map(Json)
+}
+
+async fn recover_transforms(spaces: Spaces) {
+    for app in spaces.values() {
+        let path = app.db.path().to_owned();
+        let discovered =
+            tokio::task::spawn_blocking(move || crate::store::transform::recoverable(&path))
+                .await
+                .map_err(Failure::internal)
+                .and_then(|result| result);
+        match discovered {
+            Ok(Some(workload)) => {
+                let sequencer = app.sequencer.clone();
+                let name = app.space_name.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = sequencer.resume_transform(workload).await {
+                        eprintln!(
+                            "Automatic transform recovery in {name} stopped: {}",
+                            error.message
+                        );
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "Unable to discover staged transforms in {}: {}",
+                app.space_name, error.message
+            ),
+        }
+    }
 }
 
 async fn request_refusal_site(
@@ -133,15 +217,20 @@ pub(crate) fn bind_private(
 
 pub(crate) fn start(dir: &Path, spaces: BTreeMap<String, App>) -> io::Result<()> {
     let (listener, lock) = bind_private(dir, "install.sock", "host.lock")?;
+    let spaces = Arc::new(spaces);
+    tokio::spawn(recover_transforms(spaces.clone()));
     let router = Router::new()
         .route("/spaces/{space}/install/{name}", post(install))
+        .route("/spaces/{space}/upgrade/{name}", post(upgrade))
+        .route("/spaces/{space}/migrate/{name}", post(migrate))
+        .route("/spaces/{space}/reclaim-layout/{name}", post(reclaim))
         .route("/spaces/{space}/metrics", get(metrics))
         .route(
             "/spaces/{space}/source-debug/{name}/{generation}/{actor}/{verb}/{event}",
             get(request_refusal_site),
         )
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-        .with_state(Arc::new(spaces));
+        .with_state(spaces);
     tokio::spawn(async move {
         let _lock = lock;
         if let Err(error) = axum::serve(listener, router).await {

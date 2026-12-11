@@ -57,6 +57,14 @@ impl Watches {
         })
     }
 
+    pub(crate) fn has_workload(&self, workload: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .any(|(scope, watch)| scope.workload == workload && watch.sender.receiver_count() > 0)
+    }
+
     pub(crate) fn clock_scopes(&self) -> Vec<Change> {
         self.0
             .lock()

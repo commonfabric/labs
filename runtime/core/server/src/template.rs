@@ -10,6 +10,7 @@ const TAGS: &[&str] = &[
     "article",
     "button",
     "cf-button",
+    "cf-checkbox",
     "cf-input",
     "details",
     "div",
@@ -98,6 +99,8 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "ownMessage",
             "text",
             "replyLabel",
+            "alsoToMain",
+            "rootKey",
             "opened",
             "replies",
             "threadPreview",
@@ -727,7 +730,10 @@ impl<'a> Validator<'a> {
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
             });
-            if !ATTRS.contains(&name.as_str()) && !custom {
+            if !(ATTRS.contains(&name.as_str())
+                || custom
+                || tag == "cf-checkbox" && name == "checked")
+            {
                 return Err(invalid());
             }
             self.value(value, depth, row, false)?;
@@ -743,6 +749,13 @@ impl<'a> Validator<'a> {
                 || ["data-external-link", "target", "rel"]
                     .iter()
                     .any(|attribute| attrs.contains_key(*attribute)))
+        {
+            return Err(invalid());
+        }
+        if tag == "cf-checkbox"
+            && (!attrs.contains_key("checked")
+                || !node["action"].is_object()
+                || node["action"].get("local").is_some())
         {
             return Err(invalid());
         }
@@ -794,7 +807,7 @@ impl<'a> Validator<'a> {
                 .as_str()
                 .filter(|verb| safe_name(verb))
                 .ok_or_else(invalid)?;
-            if !matches!(tag, "button" | "cf-button" | "form")
+            if !matches!(tag, "button" | "cf-button" | "cf-checkbox" | "form")
                 || (tag == "button" && node["attrs"]["type"] != "button")
                 || !only(spec, &["verb", "args", "local"])
             {

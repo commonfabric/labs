@@ -124,6 +124,13 @@ impl Field {
 }
 
 impl Layout {
+    pub(super) fn integer_storage(&self, identity: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|field| field.id == identity && field.kind == Kind::Integer)
+            .map(|field| field.storage.as_str())
+    }
+
     fn validate(&self) -> Result<()> {
         let stable_id = |id: &str| {
             id.len() == 64
@@ -182,7 +189,12 @@ impl Layout {
             .map(Field::column)
     }
 
-    fn create_table(&self, tx: &Transaction<'_>, workload: &str, table: &str) -> Result<()> {
+    pub(super) fn create_table(
+        &self,
+        tx: &Transaction<'_>,
+        workload: &str,
+        table: &str,
+    ) -> Result<()> {
         self.validate()?;
         let name = literal(workload);
         let fields = self
@@ -238,7 +250,7 @@ impl Layout {
         self.write_table(tx, &self.table(workload), scope, key, row)
     }
 
-    fn write_table(
+    pub(super) fn write_table(
         &self,
         tx: &Transaction<'_>,
         table: &str,

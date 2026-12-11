@@ -52,7 +52,7 @@ export function bindComponentEvent<T>(
   handle: EventHandle<T>,
 ): () => void {
   const listener = (event: Event) => {
-    if (event.target === target && event instanceof CustomEvent) {
+    if (event.composedPath()[0] === target && event instanceof CustomEvent) {
       handle.send(event.detail);
     }
   };

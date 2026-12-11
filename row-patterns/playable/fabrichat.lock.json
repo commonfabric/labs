@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/fabrichat",
-  "revision": 7,
+  "revision": 9,
   "relations": [
     {
       "id": "f722aea28771651ec499c476095a033b205b7f875d0553605af91548c2e3b219",
@@ -84,6 +84,40 @@
           "name": "messageId",
           "storage": "messageId",
           "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "5d8acff6c437d9dfc29b6a13f322b8ce61a3681648f1b8bf5836a7f5b850b3d2",
+      "name": "mainReplies",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "43456e65ce4be10ed01bc82300a30a5c3901b16f718bfab0b79d8a2d60328656",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "1ad8c2a9df0795b018dbdafaffc97f84b4387046d0f3c3ad8abff00bc1329269",
+          "name": "rootId",
+          "storage": "rootId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d44b0ba15ba33fd622b1c4bc1857a0b4d178c39184065ac99214cc1e8c4dc7aa",
+      "name": "replyPlacement",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "71ab16253789fb111488a3664619dfde13c413c5faedb07e22174080356f474c",
+          "name": "alsoToMain",
+          "storage": "alsoToMain",
+          "type": "boolean"
         }
       ]
     }
@@ -206,6 +240,81 @@
         "write",
         "sendAttached",
         "messages"
+      ]
+    },
+    {
+      "id": "9781027b37b9cb5cd7eec2fbd07f2cba6bef6ea04e1f84f6a6d96e3e6a838f0f",
+      "path": [
+        "output",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "dc9157d6652e9550974290d8c72fa9fd116fb507d8dac1b7d123934d77e8b309",
+      "path": [
+        "output",
+        "replyPlacement"
+      ]
+    },
+    {
+      "id": "8160949e4e1cd06b416c3025146aaaad83a5827c22f18e8373ff62b7d4be4ca9",
+      "path": [
+        "verb",
+        "postReply"
+      ]
+    },
+    {
+      "id": "6fd5e99db38346fa347c55dbe975ce66d2deb336e4c7450710ee6c15ff1504a7",
+      "path": [
+        "verb",
+        "postReplyAttached"
+      ]
+    },
+    {
+      "id": "8629adbf0a16d456f584cbb984857c7a298d1cec1bd6fee7dcb83612ca2e401f",
+      "path": [
+        "verb",
+        "setReplyPlacement"
+      ]
+    },
+    {
+      "id": "18777812a999a03de87fdebfba68b225b3a54adacdd3475aea6fb3dc5099fc34",
+      "path": [
+        "write",
+        "postReply",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "2403a1b07f3877be2a4636befe59babc3a32d6e3296127561c3f15e7bdb06d4b",
+      "path": [
+        "write",
+        "postReply",
+        "messages"
+      ]
+    },
+    {
+      "id": "03e0109d0cccb8af6c8a8a0f14eefbc63ade4aea98efe5c0890bf1e83ad7c12e",
+      "path": [
+        "write",
+        "postReplyAttached",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "96c774c8d749a575df86704a26b00b011b12fd0372f0045bb16a940cf1dc34e8",
+      "path": [
+        "write",
+        "postReplyAttached",
+        "messages"
+      ]
+    },
+    {
+      "id": "5bad9e4d703e11bfb70808d70d40698fc54450f8a93ead349d137e2d7cf9b1c8",
+      "path": [
+        "write",
+        "setReplyPlacement",
+        "replyPlacement"
       ]
     }
   ]
