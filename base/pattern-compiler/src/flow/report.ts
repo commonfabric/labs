@@ -343,6 +343,7 @@ export function flowReport(
         case "sort":
         case "stringLength":
         case "stringMatch":
+        case "arrayIncludes":
         case "stringSlice":
         case "stringSubstring":
         case "textJoin":

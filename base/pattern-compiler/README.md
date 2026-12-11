@@ -53,12 +53,27 @@ sorts, limits, and projects the results. The verified row query reads the
 provider relation under the current viewer’s authority, so two viewers can
 select the same route and see different reminders.
 
-The compiler accepts a statically resolved provider relation and one declared
-scalar equality in these bindings. Consumers call them inside an explicit sorted
-window of at most 4096 rows. The installed host recognizes views composed of
-these windows when they sort by ascending row key and obtain the equality value
-from an authorized point read. The host seeks the parameter and reads only each
-authorized window through SQLite indexes.
+The compiler accepts a statically resolved provider relation and one or two
+declared scalar equalities in these bindings. Consumers call them inside an
+explicit sorted window of at most 4096 rows. The installed host recognizes views
+composed of these windows when they sort by ascending row key and obtain the
+equality value from an authorized point read. The host seeks the parameter and
+reads only each authorized window through SQLite indexes.
+
+[A route board with a default](../../row-patterns/samples/route-board-captured.ts)
+binds named query closures and forwards them through another read pattern. A
+closure can capture an immutable scalar as the fallback in
+`row.field === (parameter ?? fallback)`. A missing parameter selects the
+fallback. A present value, including an empty string, keeps its ordinary
+meaning. For a verified authorized point read and matching literal fallback,
+SQLite uses the same bounded equality seek. This form adds no operator binding.
+
+[Services by route](../../row-patterns/samples/route-board-composite.ts)
+combines two declared fields through ordinary `&&`. The host reads both
+parameters from one authorized snapshot and uses a composite index with the
+caller’s issuer scope where required. The same pattern’s handler sees its staged
+write through the ordinary relation overlay before a compound precondition can
+commit or roll back. Only the prepared view uses the composite seek.
 
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
@@ -112,6 +127,9 @@ End each nonfinal body with an unlabeled break or a throw, and place a default
 last when one is present. A case can check, write or remove a row. The field
 lock identifies case writes by their sorted labels, so reordering cases or the
 labels within a group preserves their write identities.
+
+A top-level handler guard can use `if (condition) return;` to finish the event.
+Writes staged before this guard commit. The condition must be a Boolean.
 
 ## Refusing an event
 
@@ -210,6 +228,13 @@ schema before installation. The event still validates the resolved payload
 before writing. See the
 [Tool Cabinet](../../row-patterns/samples/tool-cabinet.tsx) for tagged movements
 and a multi-row delivery.
+
+Handlers can use `.includes(needle)` on a required event array of scalar values,
+including nullable elements. The array is searched in input order with
+JavaScript's SameValueZero comparison. A missing optional input is distinct from
+a null member. Event admission bounds the dense array before any row write. The
+[dispatch fixture](test/fixtures/dispatch-membership.ts) compares the current
+visible row state to such a list.
 
 ## Handler iteration
 
@@ -352,10 +377,15 @@ relations.
 Use `--lock-declarations SOURCE.ts LOCK` to add or update export and write-site
 entries. Existing locks without these entries remain valid. The compiler matches
 a write by bound verb and relation. Multiple writes to one relation within a
-verb are ambiguous and require a language form with explicit site identity.
-Removing an export or write retires its entry. Adding the same declaration again
-allocates a fresh ID. The local evaluator still uses the executable plan's
-existing event identity scheme.
+verb can use separate request roles or stable literal addresses for identity.
+Give indistinguishable keyed writes distinct TypeScript statement labels. When
+extending an existing unlabelled site, keep it unlabelled and label the new
+sites so the lock preserves the original identity. The stock receipts fixture
+writes the receipt before testing for an early exit and posts it after the stock
+update when execution continues. Its `posted:` label separates the later write
+from the original receipt write. Removing an export or write retires its entry.
+Adding the same declaration again allocates a fresh ID. The local evaluator
+still uses the executable plan's existing event identity scheme.
 
 Use `--artifact SOURCE.ts LOCK "Display title"` to produce an installable
 artifact. It carries the exact checked source and a display signature derived
@@ -374,9 +404,11 @@ digest stay the same when a change only edits the template.
 The local subset covers allowlisted native tags and attributes, scalar slots,
 conditional regions, and lists keyed by their projected `$key`. A button can
 call one exported verb with typed literal or projection arguments. A form can
-bind an exported verb's named string arguments with `submit`. Dynamic text and
-attributes stay within the current row, root projection, or one `some` callback;
-they do not run an authored JavaScript callback in the browser.
+bind an exported verb’s named string arguments with `submit`. Native number and
+date controls bind integer arguments. A number is submitted as a safe integer
+and a date as its UTC day number. Dynamic text and attributes stay within the
+current row, root projection, or one `some` callback; they do not run an
+authored JavaScript callback in the browser.
 
 [Shared checklist](../../row-patterns/samples/checklist.tsx) uses a generated
 text form and item actions.

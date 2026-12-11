@@ -13,6 +13,8 @@ import {
   publicActivityWindow,
   publicItemRoute,
   publicRecordLookup,
+  publicSearchLookup,
+  require,
   rowKey,
   template,
 } from "@commonfabric/pattern-language/prototype";
@@ -21,10 +23,16 @@ interface Asset extends Statement {
   label: string;
   serial: Integer;
   serviced: Integer;
+  note: string;
+}
+
+interface ServiceClock {
+  recent: Integer;
 }
 
 interface Workshop {
   equipment: PerSpace<LocalRelation<Asset, "issuer">>;
+  ledger: PerSpace<LocalRelation<ServiceClock, "writer">>;
 }
 
 interface Service {
@@ -39,24 +47,37 @@ interface Visible {
     title: string;
     serial: Integer;
     serviced: Integer;
+    note: string;
   }[];
   service: Verb<Service>;
   remove: Verb<{ key: string }>;
+  logInspection: Verb<{ key: string }>;
 }
 
 const service = handler<Service, Workshop>(
-  (event, { equipment }, { time }) => {
+  (event, { equipment, ledger }, { time }) => {
     equipment.putKey(event.key, {
       label: event.label,
       serial: event.serial,
       serviced: time,
+      note: "Equipment maintenance",
     });
+    ledger.putKey(event.key, { recent: time });
   },
 );
 
 const remove = handler<{ key: string }, Workshop>(
-  (event, { equipment }) => {
+  (event, { equipment, ledger }) => {
     equipment.deleteKey(event.key);
+    ledger.deleteKey(event.key);
+  },
+);
+
+const logInspection = handler<{ key: string }, Workshop>(
+  (event, { equipment, ledger }, { time }) => {
+    require(equipment.hasKey(event.key));
+    const old = ledger.field(event.key, "recent")!;
+    ledger.putKey(event.key, { recent: old > time ? old : time });
   },
 );
 
@@ -64,17 +85,24 @@ export const activity = publicActivityWindow(
   "cabinet",
   "serial",
   "maintenance",
-  "serviced",
+  "recent",
+  "ledger",
 );
 export const record = publicRecordLookup("cabinet", [
   "title",
   "serial",
   "serviced",
 ]);
+export const findEquipment = publicSearchLookup(
+  "cabinet",
+  "serial",
+  "title",
+  "note",
+);
 export const address = publicItemRoute("key");
 
 export default pattern<Workshop, Visible & { [UI]: unknown }>((
-  { equipment },
+  { equipment, ledger },
 ) => ({
   cabinet: equipment.toSorted((left, right) =>
     right.serial - left.serial || compareRowKeys(left, right)
@@ -83,9 +111,11 @@ export default pattern<Workshop, Visible & { [UI]: unknown }>((
     title: row.label,
     serial: row.serial,
     serviced: row.serviced,
+    note: row.note,
   })),
-  service: service({ equipment }),
-  remove: remove({ equipment }),
+  service: service({ equipment, ledger }),
+  remove: remove({ equipment, ledger }),
+  logInspection: logInspection({ equipment, ledger }),
   [UI]: template(
     (
       view: Pick<Visible, "cabinet">,

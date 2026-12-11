@@ -2783,13 +2783,14 @@ export function lowerTemplate(
             child.tag === "select" || child.tag === "cf-input"
           ) {
             const field = child.attrs.name;
-            const date = child.tag === "input" && child.attrs.type === "date";
+            const integer = child.tag === "input" &&
+              (child.attrs.type === "date" || child.attrs.type === "number");
 
             if (
               typeof field !== "string" || found.has(field) ||
               !Object.hasOwn(inputs, field) ||
-              inputs[field].type !== (date ? "integer" : "string") ||
-              (!date && child.attrs.type && child.attrs.type !== "text" &&
+              inputs[field].type !== (integer ? "integer" : "string") ||
+              (!integer && child.attrs.type && child.attrs.type !== "text" &&
                 !(child.tag === "input" && child.attrs.type === "url"))
             ) {
               return refuse(

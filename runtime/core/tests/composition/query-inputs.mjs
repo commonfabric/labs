@@ -5,7 +5,9 @@ import { parity } from "./parity.mjs";
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const { plan } = JSON.parse(Buffer.concat(chunks).toString());
-const { exact, close } = await parity(...process.argv.slice(2));
+const [native, wasm, mode] = process.argv.slice(2);
+const { exact, close } = await parity(native, wasm);
+const captured = mode === "captured";
 
 function median(samples) {
   return [...samples].sort((left, right) => left - right)[
@@ -20,6 +22,7 @@ try {
       departures: {},
       reminders: {},
     };
+    if (captured) delete snapshot.preferences.ada;
     for (let index = 0; index < history; index++) {
       snapshot.departures[`history-${index}`] = {
         route: "Other line",
@@ -55,7 +58,8 @@ try {
     for (let index = 0; index < 9; index++) {
       const actor = { id: index % 2 ? "bo" : "ada", role: "reader" };
       const expected = {};
-      const { route } = snapshot.preferences[actor.id];
+      const route = snapshot.preferences[actor.id]?.route ??
+        (captured ? "A" : null);
       for (
         const [name, column] of [
           ["departures", "route"],

@@ -2051,7 +2051,7 @@ impl<'a> Validator<'a> {
             return Err(invalid());
         }
         if tag == "input"
-            && node["attrs"]["type"] == "date"
+            && matches!(node["attrs"]["type"].as_str(), Some("date" | "number"))
             && !node["field"].as_str().is_some_and(|field| {
                 self.text_form.is_some_and(|verb| {
                     self.display["verbs"][verb]["args"][field]["type"] == "integer"
@@ -2522,16 +2522,22 @@ mod tests {
     }
 
     #[test]
-    fn native_date_field_is_bound_to_an_integer_argument() {
-        let form = json!({"tag":"form","attrs":{},"action":{"verb":"log","args":{}},
-                          "children":[{"tag":"input","attrs":{"type":"date","name":"day"},
-                                       "field":"day","children":[]}]});
+    fn native_integer_controls_bind_the_named_integer_argument() {
         let plan = json!({"events":{"log":[]}});
-        let display =
-            |kind| json!({"verbs":{"log":{"args":{"day":{"type":kind}}}},"template":[form]});
-        assert!(check_display(&display("integer"), &plan, None).is_ok());
-        assert!(check_display(&display("string"), &plan, None).is_err());
-        assert!(check_display(&json!({"template":[form["children"][0]]}), &plan, None).is_err());
+        for input_type in ["number", "date"] {
+            let field = json!({"tag":"input","attrs":{"type":input_type,"name":"value"},
+                               "field":"value","children":[]});
+            let display = |kind: &str, field: &serde_json::Value| {
+                json!({"verbs":{"log":{"args":{"value":{"type":kind}}}},"template":[
+                    {"tag":"form","attrs":{},"action":{"verb":"log","args":{}},"children":[field]}]})
+            };
+            assert!(check_display(&display("integer", &field), &plan, None).is_ok());
+            assert!(check_display(&display("string", &field), &plan, None).is_err());
+            assert!(check_display(&json!({"template":[field]}), &plan, None).is_err());
+            let mut renamed = field;
+            renamed["attrs"]["name"] = json!("other");
+            assert!(check_display(&display("integer", &renamed), &plan, None).is_err());
+        }
     }
 
     #[test]

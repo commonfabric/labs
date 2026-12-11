@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "test/service-manual",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "605770f213c0da2ef310d61d9a484599abb3822c08cdfb620f6854c3a9890cde",

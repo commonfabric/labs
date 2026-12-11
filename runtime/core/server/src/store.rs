@@ -853,7 +853,9 @@ impl Store {
             .ok_or_else(public_search::unknown)?;
         self.writer.check_epoch(&self.db)?;
         let mut reply = window.update(&mut self.db, workload, program)?;
-        if workload == "topics" && topics_search::supported(program) {
+        if let (Some(rank), Some(search)) = (&program.activity_window, &program.public_search) {
+            rank.project_search(&self.db, workload, search, &mut reply)?;
+        } else if workload == "topics" && topics_search::supported(program) {
             topics_search::enrich_search(&self.db, program, &mut reply)?;
         }
         item_archive::project_search(&self.db, workload, program, &mut reply)?;
@@ -907,7 +909,9 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let mut output = public_search::read(&tx, workload, program, input, prefix)?;
-        if workload == "topics" && topics_search::supported(program) {
+        if let (Some(rank), Some(search)) = (&program.activity_window, &program.public_search) {
+            rank.project_search(&tx, workload, search, &mut output)?;
+        } else if workload == "topics" && topics_search::supported(program) {
             topics_search::enrich_search(&tx, program, &mut output)?;
         }
         item_archive::project_search(&tx, workload, program, &mut output)?;

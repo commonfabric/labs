@@ -190,11 +190,16 @@ fn text(value: &Data) -> Result<&[u16]> {
     }
 }
 
+/// Compares two JavaScript numbers with optional SameValueZero NaN equality.
+pub fn number_equal(a: f64, b: f64, nan: bool) -> bool {
+    a == b || nan && a.is_nan() && b.is_nan()
+}
+
 fn scalar_equal(a: &Data, b: &Data, nan: bool) -> bool {
     match (a, b) {
         (Data::Scalar(ScalarValue::Number(a)), Data::Scalar(ScalarValue::Number(b))) => {
             let (a, b) = (f64::from_bits(*a), f64::from_bits(*b));
-            a == b || nan && a.is_nan() && b.is_nan()
+            number_equal(a, b, nan)
         }
         (Data::Scalar(_), Data::Scalar(_)) | (Data::Null, Data::Null) => a == b,
         _ => false,

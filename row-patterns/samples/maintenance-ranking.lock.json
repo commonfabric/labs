@@ -22,6 +22,12 @@
           "type": "string"
         },
         {
+          "id": "16a3294a1dfca0163b2081d156eb768cea225e6c85e174325becf953010009a3",
+          "name": "note",
+          "storage": "note",
+          "type": "string"
+        },
+        {
           "id": "bbe790c2cbc68dd05b9a0cdc6d6cf8f766f9f29cddec91af46f0a1f993cc3827",
           "name": "serial",
           "storage": "serial",
@@ -34,6 +40,20 @@
           "type": "integer"
         }
       ]
+    },
+    {
+      "id": "11922e0cd82566ccf03547c31e36229706db7579d86c06803749861ffa2f2594",
+      "name": "ledger",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "767a88dfcff878916ce6fd0df739a9d9a82d09e49cf30d32ea7dac2ed34f02e4",
+          "name": "recent",
+          "storage": "recent",
+          "type": "integer"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -42,6 +62,13 @@
       "path": [
         "output",
         "cabinet"
+      ]
+    },
+    {
+      "id": "526ac1a5d6645fc5d7af07ed76ecbdb818ee6b76b479a63d5e8a37ff63c9e40d",
+      "path": [
+        "verb",
+        "logInspection"
       ]
     },
     {
@@ -59,11 +86,27 @@
       ]
     },
     {
+      "id": "5b004dc3ef4049a6f158f98c675f0415b9ee36ec65ae2bf285b975aa83bbde12",
+      "path": [
+        "write",
+        "logInspection",
+        "ledger"
+      ]
+    },
+    {
       "id": "c801d3c20a7672197574b7ed4568e84b799b11560b90d04779b30e7314b634d2",
       "path": [
         "write",
         "service",
         "equipment"
+      ]
+    },
+    {
+      "id": "2fac990838d07453b1253def79b2e22d58a7a6d43b207306d1b08a9f8da282af",
+      "path": [
+        "write",
+        "service",
+        "ledger"
       ]
     }
   ]

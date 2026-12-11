@@ -19,6 +19,7 @@ import {
   selectedItemPreviewRows,
   selectedItemState,
   selectedItemValue,
+  submit,
   template,
 } from "@commonfabric/pattern-language/prototype";
 
@@ -81,7 +82,7 @@ export default pattern<Register, View>(({ chapters }) => ({
     instructions: row.instructions,
   })),
   write: write({ chapters }),
-  [UI]: template((view: Visible, _verbs: Verbs) => (
+  [UI]: template((view: Visible, verbs: Verbs) => (
     <div>
       {selectedItemState("active")
         ? (
@@ -136,6 +137,18 @@ export default pattern<Register, View>(({ chapters }) => ({
         )
         : (
           <section data-item-list="" aria-label="Service manual">
+            <form onSubmit={submit(verbs.write)}>
+              <label>
+                Chapter number<input name="number" type="number" required />
+              </label>
+              <label>
+                Title<input name="heading" required />
+              </label>
+              <label>
+                Instructions<textarea name="instructions" required />
+              </label>
+              <button type="submit">Save chapter</button>
+            </form>
             {view.entries.map((row) => (
               <p key={row.$key}>
                 <a href="#" data-item-key={row.number}>{row.heading}</a>

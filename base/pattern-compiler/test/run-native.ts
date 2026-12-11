@@ -127,6 +127,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     position: string;
     output: string;
     clock?: string;
+    clockRelation?: string;
   } | undefined;
   let proseReferences: Lowering["publicItemProseReferences"];
   let childWindow: Lowering["publicItemChildWindow"];
@@ -226,6 +227,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
       position: string,
       output: string,
       clock?: string,
+      clockRelation?: string,
     ) => {
       assert(activityWindow === undefined);
       activityWindow = {
@@ -233,6 +235,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         position,
         output,
         ...(clock === undefined ? {} : { clock }),
+        ...(clockRelation === undefined ? {} : { clockRelation }),
       };
     },
     publicItemProseReferences: (
@@ -697,6 +700,66 @@ const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/dispatch-membership.ts", import.meta.url),
+    tables: { parcels: "public" },
+    events: [
+      ["ada", "queue", {
+        key: "p1",
+        filter: { states: ["queued"] },
+      }],
+      ["bea", "queue", {
+        key: "p1",
+        filter: { states: ["queued", "ready"] },
+      }],
+      ["ada", "report", { key: "missing", filter: { states: [null] } }],
+      ["bea", "report", {
+        key: "present",
+        filter: { states: [null], expected: null },
+      }],
+      ["ada", "report", {
+        key: "empty",
+        filter: { states: [], expected: "ready" },
+      }],
+    ],
+  },
+  {
+    source: new URL("./fixtures/keyed-write-pair.ts", import.meta.url),
+    tables: { rows: "public" },
+    events: [
+      ["ada", "record", {
+        leftKey: "port",
+        rightKey: "starboard",
+        text: "Two distinct rows",
+      }],
+      ["bea", "record", {
+        leftKey: "port",
+        rightKey: "port",
+        text: "One addressed row",
+      }],
+    ],
+  },
+  {
+    source: new URL("./fixtures/stock-receipts.ts", import.meta.url),
+    tables: { stock: "public", filings: "public" },
+    events: [
+      ["ada", "open", { sku: "pump", units: 4 }],
+      ["ada", "receive", { id: "a", sku: "pump", units: -1, tentative: true }],
+      ["ada", "receive", {
+        id: "b",
+        sku: "missing",
+        units: 5,
+        tentative: false,
+      }],
+      ["bea", "receive", { id: "c", sku: "pump", units: 2, tentative: false }],
+      ["ada", "receive", {
+        id: "bad",
+        sku: "pump",
+        units: -1,
+        tentative: false,
+      }],
+    ],
+  },
+  {
     source: new URL("./fixtures/label-ranges.ts", import.meta.url),
     tables: { entries: "public" },
     events: [
@@ -1093,6 +1156,75 @@ const fixtures: Fixture[] = [
       ["bea", "cast", { optionId: "salad", color: "yellow" }, undefined, 1],
       ["bea", "removeVisit", { visitId: "noodle-visit" }, undefined, 1],
       ["ada", "removeVisit", { visitId: "noodle-visit" }, undefined, 1],
+    ],
+  },
+  {
+    source: new URL(
+      "../../../row-patterns/samples/route-board-captured.ts",
+      import.meta.url,
+    ),
+    tables: {
+      departures: "public",
+      reminders: "own-statement",
+      preferences: "self-relation",
+    },
+    events: [
+      ["ada", "addDeparture", { route: "A", caption: "Default route" }],
+      ["bea", "addDeparture", { route: "B", caption: "Alternate route" }],
+      ["ada", "addReminder", { line: "A", caption: "Ada's default reminder" }],
+      ["bea", "addReminder", { line: "A", caption: "Bea's default reminder" }],
+      ["ada", "addReminder", {
+        line: "B",
+        caption: "Ada's alternate reminder",
+      }],
+      ["ada", "selectRoute", { route: "B" }],
+      ["bea", "selectRoute", { route: "" }],
+    ],
+  },
+  {
+    source: new URL(
+      "../../../row-patterns/samples/route-board-composite.ts",
+      import.meta.url,
+    ),
+    tables: {
+      departures: "public",
+      reminders: "own-statement",
+      preferences: "self-relation",
+    },
+    events: [
+      ["ada", "addDeparture", {
+        route: "A",
+        service: 1,
+        caption: "First train",
+        expected: 1,
+      }],
+      ["ada", "addDeparture", {
+        route: "A",
+        service: 2,
+        caption: "Different service",
+        expected: 1,
+      }],
+      ["ada", "addDeparture", {
+        route: "A",
+        service: 1,
+        caption: "Refused after staging",
+        expected: 1,
+      }],
+      ["bea", "addDeparture", {
+        route: "B",
+        service: 2,
+        caption: "Harbor",
+        expected: 1,
+      }],
+      ["ada", "addReminder", { line: "A", service: 1, caption: "Ada's note" }],
+      ["bea", "addReminder", { line: "A", service: 1, caption: "Bea's note" }],
+      ["bea", "addReminder", {
+        line: "B",
+        service: 2,
+        caption: "Bea at the harbor",
+      }],
+      ["bea", "selectRoute", { route: "B", service: 2 }],
+      ["ada", "selectRoute", { route: "A", service: 0 }],
     ],
   },
 ];

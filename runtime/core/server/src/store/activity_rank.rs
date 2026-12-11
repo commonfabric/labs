@@ -1,6 +1,6 @@
 //! A checked, maintained order for the first rows of one public collection.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
@@ -13,12 +13,13 @@ use super::{
 use crate::{Failure, Result};
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Declaration {
     window: String,
     position: String,
     output: String,
     clock: Option<String>,
+    clock_relation: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
@@ -29,6 +30,8 @@ pub(super) struct Window {
     columns: BTreeMap<String, String>,
     position: String,
     clock: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clock_relation: Option<String>,
     limit: i64,
 }
 
@@ -85,7 +88,22 @@ impl Window {
                 .cloned()
         };
         let position = integer(&spec.position)?;
-        let clock = spec.clock.as_deref().map(integer).transpose()?;
+        let clock = if let Some(relation) = &spec.clock_relation {
+            let field = spec.clock.as_ref().ok_or_else(invalid)?;
+            let table = &program.plan["tables"][relation];
+            if !program.compiled.all_rows_visible()
+                || relation == &window.table
+                || field == "issuer"
+                || table["read"] != "all"
+                || table["write"] != "writer"
+                || table["fields"][field] != "integer"
+            {
+                return Err(invalid());
+            }
+            Some(field.clone())
+        } else {
+            spec.clock.as_deref().map(integer).transpose()?
+        };
         if clock.is_none()
             && !(trusted == Some("topics")
                 && super::topics_activity::supported(program)
@@ -104,6 +122,7 @@ impl Window {
             columns: columns.clone(),
             position,
             clock,
+            clock_relation: spec.clock_relation,
             limit,
         })
     }
@@ -130,6 +149,45 @@ impl Window {
             by_workload: true,
             select,
         }
+    }
+
+    pub(super) fn project_search(
+        &self,
+        db: &Connection,
+        workload: &str,
+        search: &super::public_search::Binding,
+        reply: &mut Value,
+    ) -> Result<()> {
+        if self.relation != search.relation()
+            || matches!(
+                self.output.as_str(),
+                "body" | "title" | "number" | "position" | "score" | "spans" | "archive"
+            )
+            || super::has_cfc_metadata(db)?
+        {
+            return Ok(());
+        }
+        let mut rank = db.prepare_cached(
+            "SELECT stamp,metadata FROM row_activity_rank WHERE workload=?1 AND row_key=?2",
+        )?;
+        let hits = reply["hits"]
+            .as_array_mut()
+            .ok_or_else(|| Failure::internal("Missing public search hits"))?;
+        for hit in hits {
+            let key = hit["key"]
+                .as_str()
+                .ok_or_else(|| Failure::internal("Missing public search key"))?;
+            let clock: Option<(i64, Option<String>)> = rank
+                .query_row(params![workload, key], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            if let Some((stamp, metadata)) = clock {
+                hit[&self.output] = match metadata {
+                    Some(metadata) => serde_json::from_str(&metadata)?,
+                    None => json!({"lastActivityAt":stamp}),
+                };
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn paging_field(&self) -> &'static str {
@@ -234,10 +292,13 @@ impl Window {
         let Some(clock) = &self.clock else {
             return Ok(());
         };
-        for patch in patches
+        let patches = patches
             .as_array()
-            .ok_or_else(|| Failure::internal("Missing activity window patches"))?
-        {
+            .ok_or_else(|| Failure::internal("Missing activity window patches"))?;
+        if let Some(clock_relation) = &self.clock_relation {
+            return self.apply_companion(tx, workload, patches, clock_relation, clock);
+        }
+        for patch in patches {
             if patch["table"] != self.relation {
                 continue;
             }
@@ -256,6 +317,39 @@ impl Window {
         Ok(())
     }
 
+    fn apply_companion(
+        &self,
+        tx: &Transaction<'_>,
+        workload: &str,
+        patches: &[Value],
+        clock_relation: &str,
+        clock: &str,
+    ) -> Result<()> {
+        let mut touched = BTreeSet::new();
+        for patch in patches {
+            if patch["table"] == self.relation || patch["table"] == clock_relation {
+                touched.insert(
+                    patch["key"]
+                        .as_str()
+                        .ok_or_else(|| Failure::internal("Missing activity row key"))?,
+                );
+            }
+        }
+        for key in touched {
+            let source = row_storage::seek(tx, workload, "", &self.relation, key)?;
+            if let Some(source) = source {
+                let stamp = companion_stamp(tx, workload, key, clock_relation, clock)?;
+                self.put_stamp(tx, workload, key, &Value::Object(source), stamp)?;
+            } else {
+                tx.execute(
+                    "DELETE FROM row_activity_rank WHERE workload=?1 AND row_key=?2",
+                    params![workload, key],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn put(
         &self,
         tx: &Transaction<'_>,
@@ -264,19 +358,53 @@ impl Window {
         clock: &str,
         row: &Value,
     ) -> Result<()> {
-        let position = row[&self.position]
-            .as_i64()
-            .ok_or_else(|| Failure::internal("Missing activity position"))?;
         let stamp = row[clock]
             .as_i64()
             .ok_or_else(|| Failure::internal("Missing activity clock"))?;
+        self.put_stamp(tx, workload, key, row, Some(stamp))
+    }
+
+    fn put_stamp(
+        &self,
+        tx: &Transaction<'_>,
+        workload: &str,
+        key: &str,
+        row: &Value,
+        stamp: Option<i64>,
+    ) -> Result<()> {
+        let position = row[&self.position]
+            .as_i64()
+            .ok_or_else(|| Failure::internal("Missing activity position"))?;
         tx.execute(
-            "INSERT INTO row_activity_rank(workload,row_key,position,stamp) VALUES (?1,?2,?3,?4)
-             ON CONFLICT(workload,row_key) DO UPDATE SET position=excluded.position,stamp=excluded.stamp",
-            params![workload,key,position,stamp],
+            "INSERT INTO row_activity_rank(workload,row_key,position,stamp,metadata)
+             VALUES (?1,?2,?3,?4,?5) ON CONFLICT(workload,row_key) DO UPDATE SET
+             position=excluded.position,stamp=excluded.stamp,metadata=excluded.metadata",
+            params![
+                workload,
+                key,
+                position,
+                stamp.unwrap_or(i64::MIN),
+                stamp.is_none().then_some("{}")
+            ],
         )?;
         Ok(())
     }
+}
+
+fn companion_stamp(
+    tx: &Transaction<'_>,
+    workload: &str,
+    key: &str,
+    relation: &str,
+    clock: &str,
+) -> Result<Option<i64>> {
+    let Some(companion) = row_storage::seek(tx, workload, "", relation, key)? else {
+        return Ok(None);
+    };
+    companion[clock]
+        .as_i64()
+        .map(Some)
+        .ok_or_else(|| Failure::internal("Missing activity clock"))
 }
 
 pub(super) fn install(db: &Connection) -> Result<()> {
@@ -321,11 +449,8 @@ pub(super) fn bind(tx: &Transaction<'_>, workload: &str, program: &Program) -> R
         }
         return Ok(());
     }
-    if let Some(clock) = &window.clock {
-        row_storage::visit(tx, workload, "", Some(&window.relation), |_, key, row| {
-            window.put(tx, workload, key, clock, &Value::Object(row.decode()?))?;
-            Ok(true)
-        })?;
+    if window.clock.is_some() {
+        rebuild(tx, workload, program)?;
     } else {
         super::topics_activity::bind_rank(tx)?;
     }
@@ -333,5 +458,29 @@ pub(super) fn bind(tx: &Transaction<'_>, workload: &str, program: &Program) -> R
         "INSERT INTO row_activity_bindings VALUES (?1,?2)",
         params![workload, descriptor],
     )?;
+    Ok(())
+}
+
+pub(super) fn rebuild(tx: &Transaction<'_>, workload: &str, program: &Program) -> Result<()> {
+    let Some(window) = &program.activity_window else {
+        return Ok(());
+    };
+    let Some(clock) = &window.clock else {
+        return Ok(());
+    };
+    tx.execute(
+        "DELETE FROM row_activity_rank WHERE workload=?1",
+        [workload],
+    )?;
+    row_storage::visit(tx, workload, "", Some(&window.relation), |_, key, row| {
+        let source = Value::Object(row.decode()?);
+        if let Some(relation) = &window.clock_relation {
+            let stamp = companion_stamp(tx, workload, key, relation, clock)?;
+            window.put_stamp(tx, workload, key, &source, stamp)?;
+        } else {
+            window.put(tx, workload, key, clock, &source)?;
+        }
+        Ok(true)
+    })?;
     Ok(())
 }

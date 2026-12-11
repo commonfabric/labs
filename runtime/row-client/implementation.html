@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 48 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 49 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 48. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
+          class="section-note">Serving Build 49. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -570,20 +570,26 @@
           <div><dt>Topics discussion · 50 of 10,000 comments</dt><dd>1.65 <small>ms</small></dd><span>First HTTP page, 16.8 KB · full discussion 51.25 ms and 3.30 MB</span></div>
           <div><dt>Unique order check · 10,000 rows</dt><dd>4.98 <small>ms</small></dd><span>Matched handler request, down from 9.42 ms</span></div>
           <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
-          <div><dt>Route Board · 10,000 unrelated rows per provider</dt><dd>2.47 <small>ms</small></dd><span>Warm HTTP read for two matches, down from 54.27 ms</span></div>
+          <div><dt>Route Board · match route and service</dt><dd>1.43 <small>ms</small></dd><span>Warm HTTP read with 10,000 unrelated rows per provider · 1.21 ms at 100</span></div>
         </dl>
         <a href="#language-progress">Feature details and other timings</a>
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>Build 48 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <p>Build 49 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 48</h3>
+        <h3>New in Build 49</h3>
+        <ul>
+          <li><strong>File a chapter by number.</strong> Writers can enter a chapter number, title and instructions, save and follow its links. The browser catches unsafe integers before sending. <a href="/default/service-manual">Open Service Manual</a> · <a href="/source/service-manual">Read its source</a>.</li>
+          <li><strong>Look up departures by route and service.</strong> A child pattern can accept a query with two parameters. An indexed page with one public match took 28 SQLite VM steps at both 100 and 10,000 unrelated rows. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/row-patterns/samples/route-board-composite.ts">Read Route Board</a>.</li>
+          <li><strong>Post or hold a stock receipt.</strong> A handler can write a filing, return early for a tentative receipt, or read its staged status and write it again. Another fixture accepts a list of allowed parcel states. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-query-providers-and-keyed-writes.md">See the decisions, limits and timings</a>.</li>
+        </ul>
+        <h3>Build 48</h3>
         <ul>
           <li><strong>Follow a reference and see what links back.</strong> Topics and Service Manual now resolve bracketed references from their declared number, title and body fields. With 10,000 reverse candidates, selecting the first 51 used 839 SQLite VM steps, the same as at 100. <a href="/default/service-manual">Open Service Manual</a> · <a href="/source/service-manual">Read its source</a>.</li>
           <li><strong>Cut a label or find its last separator.</strong> Handlers and projections accept JavaScript <code>slice</code>, <code>substring</code> and <code>lastIndexOf</code> with UTF-16 offsets. The installed store refuses a write that would split a surrogate pair. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/base/pattern-compiler/test/fixtures/label-ranges.ts">Read Label Ranges</a>.</li>
@@ -934,7 +940,7 @@
             <li><span class="package-id">L.6</span><span class="package-copy"><b>Vectors for the standard library</b> Operation vectors are checked in; implementation coverage is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.7</span><span class="package-copy"><b>Plain evaluation of the workloads</b> Trusted JavaScript runs the workload fixtures beside native and Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">L.8</span><span class="package-copy"><b>The static flow check for handler writes</b> A fixture checks declared handler writes through the portable flow checker. Protected execution and dynamic writes remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">L.9</span><span class="package-copy"><b>The static flow check for queries, and the site of a refusal</b> In the supported subset, an author can locate the predicate, order key or count that reveals a confidential value. Protected joins and explaining a refusal to an authorized caller at run time remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.9</span><span class="package-copy"><b>The static flow check for queries, and the site of a refusal</b> The portable checker explains private query membership, order and counts at source. Protected joins and general refusal-site diagnostics remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
           </ol>
           <!-- end assessment -->
         </details>

@@ -2438,6 +2438,9 @@ impl Store {
             }
         }
         super::activity_rank::bind(&tx, workload, &next)?;
+        if updated > 0 || transformed.is_some() {
+            super::activity_rank::rebuild(&tx, workload, &next)?;
+        }
         let rebuilt = rebuild
             .then(|| super::kept_rows::rebuild(&tx, workload, &next))
             .transpose()?;

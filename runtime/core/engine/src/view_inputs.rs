@@ -100,6 +100,10 @@ impl ViewInputs {
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
             #[cfg(feature = "flat-map")]
             Expr::FlatMap(flat) => self.relation(tables, &flat.table),
+            Expr::ArrayIncludes { needle, .. } => {
+                self.request = true;
+                self.visit(tables, needle);
+            }
             Expr::Count(value) | Expr::Not(value) => self.visit(tables, value),
             Expr::Text(value, operation) => {
                 self.visit(tables, value);

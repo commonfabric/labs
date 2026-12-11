@@ -239,6 +239,14 @@ impl Access {
         variant: Option<&Variant<'_>>,
     ) -> Result<Self> {
         verify_keys(object, &["$", "arg", "path"])?;
+        let access = Self::path(object)?;
+        if access.shape(fields, item, variant).is_none() {
+            return Err(invalid("Unknown event field path or iteration item"));
+        }
+        Ok(access)
+    }
+
+    pub(super) fn path(object: &Row) -> Result<Self> {
         let argument = object
             .get("arg")
             .map(|_| string(object, "arg").map(str::to_owned))
@@ -256,11 +264,7 @@ impl Access {
                     .ok_or_else(|| invalid("Invalid event field path"))
             })
             .collect::<Result<_>>()?;
-        let access = Self { argument, path };
-        if access.shape(fields, item, variant).is_none() {
-            return Err(invalid("Unknown event field path or iteration item"));
-        }
-        Ok(access)
+        Ok(Self { argument, path })
     }
 
     pub(super) fn shape<'a>(

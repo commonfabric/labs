@@ -185,10 +185,15 @@ impl EqualityRead {
         window: EqualityWindow,
         typed: Option<&Layout>,
     ) -> Option<Self> {
-        let range = RangeRead::compile(
+        let fields: Vec<_> = window
+            .filters
+            .iter()
+            .map(|(field, _)| field.as_str())
+            .collect();
+        let range = RangeRead::compile_fields(
             workload,
             &window.table,
-            &window.field,
+            &fields,
             window.audience.clone(),
             window.limit,
             typed,
@@ -210,7 +215,7 @@ pub(super) struct RangeRead {
     count: String,
     bounded: String,
     typed: Option<Layout>,
-    bind_blob: bool,
+    bind_blob: Vec<bool>,
 }
 
 impl RangeRead {
@@ -218,6 +223,17 @@ impl RangeRead {
         workload: &str,
         relation: &str,
         field: &str,
+        audience: ReadClass,
+        limit: u32,
+        typed: Option<&Layout>,
+    ) -> Option<Self> {
+        Self::compile_fields(workload, relation, &[field], audience, limit, typed)
+    }
+
+    fn compile_fields(
+        workload: &str,
+        relation: &str,
+        fields: &[&str],
         audience: ReadClass,
         limit: u32,
         typed: Option<&Layout>,
@@ -232,32 +248,47 @@ impl RangeRead {
             index_keys,
             index_filter,
         } = WindowSource::new(workload, relation, typed);
-        let equality = column(typed, field)?;
-        let mut order = format!("{index_keys},{equality}");
+        let equalities = fields
+            .iter()
+            .map(|field| column(typed, field))
+            .collect::<Option<Vec<_>>>()?;
+        let mut order = format!("{index_keys},{}", equalities.join(","));
+        let actor_parameter = equalities.len() + 2;
         let admission = match audience {
             ReadClass::Public => String::new(),
-            ReadClass::ActorKey => " AND row_key=?3".into(),
+            ReadClass::ActorKey => format!(" AND row_key=?{actor_parameter}"),
             ReadClass::Issuer => {
                 let issuer = column(typed, "issuer")?;
-                // The equality field can itself be issuer. Avoid indexing it twice.
-                if equality != issuer {
+                if !equalities.contains(&issuer) {
                     order.push_str(&format!(",{issuer}"));
                 }
-                format!(" AND {issuer}=?3")
+                format!(" AND {issuer}=?{actor_parameter}")
             }
         };
         order.push_str(",row_key");
         let index = hash(format!("{table} {predicate} {order}").as_bytes());
-        let bind_blob = typed.is_some_and(|layout| {
-            layout.fields.iter().any(|column| {
-                column.storage == field && column.kind == super::locked_primitive::Kind::String
+        let bind_blob = fields
+            .iter()
+            .map(|field| {
+                typed.is_some_and(|layout| {
+                    layout.fields.iter().any(|column| {
+                        column.storage == *field
+                            && column.kind == super::locked_primitive::Kind::String
+                    })
+                })
             })
-        });
-        let condition = format!("{predicate} AND scope=?1 AND {equality}=?2{admission}");
+            .collect();
+        let mut condition = format!("{predicate} AND scope=?1");
+        for (index, column) in equalities.iter().enumerate() {
+            use std::fmt::Write as _;
+            write!(&mut condition, " AND {column}=?{}", index + 2).ok()?;
+        }
+        condition.push_str(&admission);
         let from = format!("{table} INDEXED BY equality_{index} WHERE {condition}");
         let select = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT {limit}");
         let count = format!("SELECT count(*) FROM {from}");
-        let bounded = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT ?3");
+        let bounded =
+            format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT ?{actor_parameter}");
         Some(Self {
             audience,
             index: format!(
@@ -289,8 +320,15 @@ impl RangeRead {
     }
 
     fn bind(&self, value: &Value) -> Option<SqlValue> {
+        let [blob] = self.bind_blob.as_slice() else {
+            return None;
+        };
+        Self::bind_value(value, *blob)
+    }
+
+    fn bind_value(value: &Value, blob: bool) -> Option<SqlValue> {
         Some(match value {
-            Value::String(value) if self.bind_blob => SqlValue::Blob(value.as_bytes().to_vec()),
+            Value::String(value) if blob => SqlValue::Blob(value.as_bytes().to_vec()),
             Value::String(value) => SqlValue::Text(value.clone()),
             Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
             Value::Number(value) => SqlValue::Integer(value.as_i64()?),
@@ -352,18 +390,35 @@ impl RangeRead {
         value: &Value,
         output: &mut Map<String, Value>,
     ) -> Result<usize> {
-        let Some(value) = self.bind(value) else {
-            return Ok(0);
-        };
-        let mut rows = match self.audience {
-            ReadClass::Public => statement.query(params![scope, value])?,
+        self.read_bound_rows(statement, scope, actor, std::slice::from_ref(value), output)
+    }
+
+    fn read_bound_rows(
+        &self,
+        statement: &mut Statement<'_>,
+        scope: &str,
+        actor: &str,
+        values: &[Value],
+        output: &mut Map<String, Value>,
+    ) -> Result<usize> {
+        let mut bound = Vec::with_capacity(values.len() + 2);
+        bound.push(SqlValue::Text(scope.to_owned()));
+        for (value, blob) in values.iter().zip(&self.bind_blob) {
+            let Some(value) = Self::bind_value(value, *blob) else {
+                return Ok(0);
+            };
+            bound.push(value);
+        }
+        match self.audience {
+            ReadClass::Public => {}
             ReadClass::Issuer if self.typed.is_some() => {
-                statement.query(params![scope, value, actor.as_bytes()])?
+                bound.push(SqlValue::Blob(actor.as_bytes().to_vec()));
             }
             ReadClass::ActorKey | ReadClass::Issuer => {
-                statement.query(params![scope, value, actor])?
+                bound.push(SqlValue::Text(actor.to_owned()));
             }
-        };
+        }
+        let mut rows = statement.query(rusqlite::params_from_iter(bound.iter()))?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
             output.insert(row.get(0)?, decode(&self.typed, row)?);
@@ -382,32 +437,37 @@ pub(super) fn load_equalities(
 ) -> Result<Value> {
     let mut tables = BTreeMap::<&str, Map<String, Value>>::new();
     let mut parameters = BTreeMap::new();
-    for read in windows {
-        let parameter = &read.window.parameter;
-        let key = parameter.key.as_deref().unwrap_or(actor);
-        let locator = (parameter.table.as_str(), key);
-        if let std::collections::btree_map::Entry::Vacant(slot) = parameters.entry(locator) {
-            let row = row_storage::seek(tx, workload, scope, &parameter.table, key)?;
-            if let Some(row) = &row {
-                tables
-                    .entry(&parameter.table)
-                    .or_default()
-                    .insert(key.to_owned(), Value::Object(row.clone()));
+    'windows: for read in windows {
+        let mut values = Vec::with_capacity(read.window.filters.len());
+        for (_, parameter) in &read.window.filters {
+            let key = parameter.key.as_deref().unwrap_or(actor);
+            let locator = (parameter.table.as_str(), key);
+            if let std::collections::btree_map::Entry::Vacant(slot) = parameters.entry(locator) {
+                let row = row_storage::seek(tx, workload, scope, &parameter.table, key)?;
+                if let Some(row) = &row {
+                    tables
+                        .entry(&parameter.table)
+                        .or_default()
+                        .insert(key.to_owned(), Value::Object(row.clone()));
+                }
+                slot.insert(row);
             }
-            slot.insert(row);
+            let Some(value) = parameters[&locator]
+                .as_ref()
+                .and_then(|row| row.get(&parameter.field))
+                .filter(|value| !value.is_null())
+                .or(parameter.fallback.as_ref())
+            else {
+                continue 'windows;
+            };
+            values.push(value.clone());
         }
-        let Some(value) = parameters[&locator]
-            .as_ref()
-            .and_then(|row| row.get(&parameter.field))
-        else {
-            continue;
-        };
         let mut stmt = tx.prepare_cached(&read.range.select)?;
-        read.range.read_rows(
+        read.range.read_bound_rows(
             &mut stmt,
             scope,
             actor,
-            value,
+            &values,
             tables.entry(&read.window.table).or_default(),
         )?;
     }
@@ -471,15 +531,31 @@ mod tests {
 
     #[test]
     fn bounded_equality_windows_seek_only_authorized_rows() {
+        for (fallback, composite) in [(false, false), (true, false), (true, true)] {
+            bounded_equality_cost(fallback, composite);
+        }
+    }
+
+    fn bounded_equality_cost(fallback: bool, composite: bool) {
+        let parameter = |field, default: Value| {
+            let point = json!({"$":"get","table":"choices","key":{"$":"actor"},"field":field});
+            if fallback {
+                json!({"$":"if","test":{"$":"eq","left":point,"right":null},"then":default,"else":point})
+            } else {
+                point
+            }
+        };
+        let mut constraints = json!({"route":parameter("route", json!("A"))});
+        if composite {
+            constraints["service"] = parameter("service", json!(1));
+        }
         let filter = |table: &str| {
             json!({
-                "$":"rows","table":table,"where":{"route":{
-                    "$":"get","table":"choices","key":{"$":"actor"},"field":"route"
-                }},
+                "$":"rows","table":table,"where":constraints,
                 "sort":[{"field":"$key"}],"limit":2,"project":["$key","route"],
             })
         };
-        let plan = json!({
+        let mut plan = json!({
             "tables":{
                 "choices":{"fields":{"route":"string"},"write":"self","read":"self"},
                 "board":{"fields":{"route":"string"},"write":"writer"},
@@ -488,6 +564,21 @@ mod tests {
             "events":{},
             "view":{"board":{"rows":filter("board")},"notes":{"rows":filter("notes")}}
         });
+        if composite {
+            for relation in ["choices", "board", "notes"] {
+                plan["tables"][relation]["fields"]["service"] = json!("integer");
+            }
+        }
+        let body = |route, service, issuer| {
+            let mut body = json!({"route":route});
+            if composite {
+                body["service"] = json!(service);
+            }
+            if let Some(issuer) = issuer {
+                body["issuer"] = json!(issuer);
+            }
+            body.to_string()
+        };
         let mut costs = Vec::new();
         for size in [100, 1_000, 10_000] {
             let temp = TempDirectory::new();
@@ -519,38 +610,45 @@ mod tests {
                     .prepare("INSERT INTO rows VALUES ('routes','',?,?,?)")
                     .unwrap();
                 for (actor, route) in [("ada", "A"), ("bo", "Empty")] {
+                    if fallback && actor == "ada" {
+                        continue;
+                    }
                     insert
-                        .execute(params![
-                            "choices",
-                            actor,
-                            json!({"route":route}).to_string()
-                        ])
+                        .execute(params!["choices", actor, body(route, 1, None)])
                         .unwrap();
                 }
                 for n in 0..size {
+                    let (route, service) = if composite && n % 2 == 0 {
+                        ("A", 2)
+                    } else {
+                        ("Other", 1)
+                    };
+                    let id = format!("history-{n:05}");
                     insert
-                        .execute(params![
-                            "board",
-                            format!("history-{n:05}"),
-                            r#"{"route":"Other"}"#
-                        ])
+                        .execute(params!["board", id, body(route, service, None)])
                         .unwrap();
-                    let key = json!(["bo", format!("history-{n:05}")]).to_string();
+                    let key = json!(["bo", id]).to_string();
                     insert
-                        .execute(params!["notes", key, r#"{"route":"A","issuer":"bo"}"#])
+                        .execute(params!["notes", key, body("A", 1, Some("bo"))])
                         .unwrap();
+                    if composite {
+                        let owned = json!(["ada", id]).to_string();
+                        insert
+                            .execute(params!["notes", owned, body(route, service, Some("ada"))])
+                            .unwrap();
+                    }
                 }
                 for n in 0..3 {
                     insert
                         .execute(params![
                             "board",
                             format!("selected-{n}"),
-                            r#"{"route":"A"}"#
+                            body("A", 1, None)
                         ])
                         .unwrap();
                     let key = json!(["ada", format!("selected-{n}")]).to_string();
                     insert
-                        .execute(params!["notes", key, r#"{"route":"A","issuer":"ada"}"#])
+                        .execute(params!["notes", key, body("A", 1, Some("ada"))])
                         .unwrap();
                 }
             }
@@ -558,7 +656,11 @@ mod tests {
             let bounded = load_equalities(&tx, "routes", "", "ada", windows).unwrap();
             assert_eq!(bounded["board"].as_object().unwrap().len(), 2);
             assert_eq!(bounded["notes"].as_object().unwrap().len(), 2);
-            assert_eq!(bounded["choices"].as_object().unwrap().len(), 1);
+            if fallback {
+                assert!(bounded.get("choices").is_none());
+            } else {
+                assert_eq!(bounded["choices"].as_object().unwrap().len(), 1);
+            }
             let output = |snapshot: Value, actor: &str| {
                 store.programs["routes"].compiled.evaluate(
                     json!({"op":"read","snapshot":snapshot,"actor":{"id":actor,"role":"writer"}}),
@@ -579,12 +681,15 @@ mod tests {
                 let mut explain = tx
                     .prepare(&format!("EXPLAIN QUERY PLAN {}", window.range.select))
                     .unwrap();
-                let bind: &[&str] = match window.range.audience {
-                    ReadClass::Public => &["", "A"],
-                    _ => &["", "A", "ada"],
-                };
+                let mut bind = vec![SqlValue::Text(String::new()), SqlValue::Text("A".into())];
+                if composite {
+                    bind.push(SqlValue::Integer(1));
+                }
+                if window.range.audience != ReadClass::Public {
+                    bind.push(SqlValue::Text("ada".into()));
+                }
                 let plan = explain
-                    .query_map(rusqlite::params_from_iter(bind), |row| {
+                    .query_map(rusqlite::params_from_iter(&bind), |row| {
                         row.get::<_, String>(3)
                     })
                     .unwrap()
@@ -605,10 +710,14 @@ mod tests {
                         stmt.reset_status(status);
                     }
                     let mut result = Map::new();
+                    let mut values = vec![json!(selector)];
+                    if composite {
+                        values.push(json!(1));
+                    }
                     assert_eq!(
                         window
                             .range
-                            .read_rows(&mut stmt, "", actor, &json!(selector), &mut result)
+                            .read_bound_rows(&mut stmt, "", actor, &values, &mut result)
                             .unwrap(),
                         expected
                     );
@@ -618,7 +727,7 @@ mod tests {
                 }
             }
             eprintln!(
-                "{size} rows per source, public and issuer VM steps [selective, empty]: {measurement:?}"
+                "{size} base history rows (default {fallback}, composite {composite}), public and issuer steps [hit, miss]: {measurement:?}"
             );
             costs.push(measurement);
             tx.commit().unwrap();

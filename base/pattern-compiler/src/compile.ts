@@ -113,6 +113,21 @@ export function compilePattern(
   return checkPattern(path, lock, draft, undefined, debug);
 }
 
+/** Lowers new declarations while retaining the existing sites as identity evidence. */
+export function compileForDeclarationLock(
+  path: string,
+  lock: FieldLock,
+): CompileResult {
+  return checkPattern(
+    path,
+    { ...lock, declarations: undefined },
+    true,
+    undefined,
+    false,
+    lock.declarations,
+  );
+}
+
 type FlowResult =
   | ({ ok: true } & ReturnType<typeof flowReport>)
   | { ok: false; diagnostics: Diagnostic[] };
@@ -131,6 +146,7 @@ function checkPattern(
   draft: boolean,
   flow?: undefined,
   debug?: boolean,
+  prior?: FieldLock["declarations"],
 ): CompileResult;
 function checkPattern(
   path: string,
@@ -144,6 +160,7 @@ function checkPattern(
   draft: boolean,
   flow?: CheckFlows,
   debug = false,
+  prior = lock?.declarations,
 ): CompileResult | FlowResult {
   const options: ts.CompilerOptions = {
     strict: true,
@@ -263,6 +280,7 @@ function checkPattern(
     const compiler = new Lowering(program, flow !== undefined, debug);
     const raw = compiler.module(source);
     if (flow) return { ok: true, ...flowReport(raw, compiler, source, flow) };
+    compiler.identifyKeyedWrites(raw.events, prior ?? []);
     const plan = bindEffectSites(
       lock ? bindFieldLock(raw, lock) : raw,
       lock,

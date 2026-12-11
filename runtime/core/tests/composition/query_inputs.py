@@ -17,16 +17,17 @@ from http_acceptance import Actor
 from installed_pattern import ROOT, host, loader
 
 
-def check(binary, native, wasm, compare):
-    name = "route-board"
+def check(binary, native, wasm, compare, captured=False):
+    name = "route-board-captured" if captured else "route-board"
     source = ROOT / f"row-patterns/samples/{name}.ts"
+    lock = ROOT / "row-patterns/samples/route-board.lock.json"
     compiler = [
         "deno", "run", "--frozen", "--allow-read", "--allow-env",
         "base/pattern-compiler/src/cli.ts",
     ]
     artifact = subprocess.check_output([
-        *compiler, "--artifact-view-inputs", source,
-        source.with_suffix(".lock.json"), "Route board",
+        *compiler, "--artifact" if captured else "--artifact-view-inputs",
+        source, lock, "Route board",
     ], cwd=ROOT)
     with tempfile.TemporaryDirectory(prefix="row-query-inputs-", dir="/tmp") as scratch:
         root = Path(scratch)
@@ -38,6 +39,15 @@ def check(binary, native, wasm, compare):
         )
         assert refused.returncode != 0
         assert "Project the query in an explicit sorted window" in refused.stderr, refused.stderr
+
+        if captured:
+            mutable = root / "mutable.ts"
+            mutable.write_text(source.read_text().replace("const defaultRoute", "let defaultRoute"))
+            refused = subprocess.run(
+                [*compiler, mutable], cwd=ROOT, text=True,
+                check=False, capture_output=True,
+            )
+            assert refused.returncode != 0 and "Use immutable local bindings" in refused.stderr
 
         operator = root / "operator"
         database = root / "routes.sqlite"
@@ -55,7 +65,11 @@ def check(binary, native, wasm, compare):
             ada.event(name, "addReminder", {"line": "B", "caption": "Take umbrella"})
             bo.event(name, "addReminder", {"line": "A", "caption": "Bring book"})
 
-            assert read(ada) == read(bo) == {"departures": [], "reminders": []}
+            if captured:
+                assert read(ada) == {"departures": ["Main Street"], "reminders": ["Bring ticket"]}
+                assert read(bo) == {"departures": ["Main Street"], "reminders": ["Bring book"]}
+            else:
+                assert read(ada) == read(bo) == {"departures": [], "reminders": []}
             ada.event(name, "selectRoute", {"route": "A"})
             bo.event(name, "selectRoute", {"route": "A"})
             assert read(ada) == {"departures": ["Main Street"], "reminders": ["Bring ticket"]}
@@ -63,15 +77,19 @@ def check(binary, native, wasm, compare):
             ada.event(name, "selectRoute", {"route": "B"})
             assert read(ada) == {"departures": ["Harbor"], "reminders": ["Take umbrella"]}
             assert read(bo) == {"departures": ["Main Street"], "reminders": ["Bring book"]}
+            if captured:
+                bo.event(name, "selectRoute", {"route": ""})
+                assert read(bo) == {"departures": [], "reminders": []}
 
     subprocess.run([
         "node", "runtime/core/tests/composition/query-inputs.mjs", native, wasm,
+        *(["captured"] if captured else []),
     ], cwd=ROOT, check=True, input=artifact)
-    print("Installed one read pattern with two providers and actor-owned route changes")
+    print(f"{name}: installed two providers with actor-owned route changes")
     if compare:
         for size in (100, 1000, 10000):
             for kind, server in (("baseline", compare), ("indexed", binary)):
-                measure(server, artifact, name, size, kind)
+                measure(server, artifact, name, size, kind, captured)
 
 
 def populate(database, workload, size, other):
@@ -112,7 +130,7 @@ def populate(database, workload, size, other):
     return layouts
 
 
-def measure(binary, artifact, name, size, kind):
+def measure(binary, artifact, name, size, kind, captured):
     with tempfile.TemporaryDirectory(prefix="row-query-scale-", dir="/tmp") as scratch:
         root = Path(scratch)
         database = root / "routes.sqlite"
@@ -120,7 +138,8 @@ def measure(binary, artifact, name, size, kind):
         with host(binary, database, operator, 0) as (_, port):
             loader.install(operator, "default", name, artifact)
             selected, empty, other = Actor(port), Actor(port), Actor(port)
-            selected.event(name, "selectRoute", {"route": "A"})
+            if not captured:
+                selected.event(name, "selectRoute", {"route": "A"})
             empty.event(name, "selectRoute", {"route": "Empty"})
             for index in range(2):
                 selected.event(name, "addDeparture", {"route": "A", "caption": f"Stop {index}"})
@@ -140,6 +159,7 @@ def measure(binary, artifact, name, size, kind):
                         times.append(elapsed)
         print(json.dumps({
             "host": kind,
+            "pattern": name,
             "unrelatedRowsPerProvider": size,
             "layouts": layouts,
             "httpMedianMs": {case: round(median(times), 2) for case, times in samples.items()},
@@ -153,4 +173,6 @@ if __name__ == "__main__":
     parser.add_argument("wasm", type=Path)
     parser.add_argument("--compare", type=lambda path: Path(path).resolve())
     args = parser.parse_args()
-    check(*(path.resolve() for path in (args.binary, args.native, args.wasm)), args.compare)
+    paths = [path.resolve() for path in (args.binary, args.native, args.wasm)]
+    check(*paths, None)
+    check(*paths, args.compare, captured=True)

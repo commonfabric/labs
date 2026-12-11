@@ -8,7 +8,7 @@ import {
 import { describe, it } from "@commonfabric/test-support/test";
 import { fromFileUrl } from "@std/path";
 import type { Plan } from "../src/lower.ts";
-import { compilePattern } from "../src/compile.ts";
+import { compileForDeclarationLock, compilePattern } from "../src/compile.ts";
 import {
   addRelationLock,
   bindFieldLock,
@@ -37,6 +37,88 @@ function messageFields(lock: FieldLock) {
 }
 
 describe("field lock", () => {
+  it("keeps inferred keyed write roles through reordering and sibling retirement", async () => {
+    const original = new URL("./fixtures/keyed-write-pair.ts", import.meta.url);
+    const source = await Deno.readTextFile(original);
+    const left = "rows.putKey(event.leftKey, { text: event.text });";
+    const right = "rows.putKey(event.rightKey, { text: event.text });";
+    const fresh = compilePattern(fromFileUrl(original));
+    assert(fresh.ok, JSON.stringify(fresh));
+    const lock = await createFieldLock(fresh.plan, "keyed-pair");
+    const [first, second] = fresh.plan.events.record;
+    assert(first.op === "put" && second.op === "put");
+    assert(first.caseSite && second.caseSite);
+    assertNotEquals(first.caseSite, second.caseSite);
+    const file = await Deno.makeTempFile({ suffix: ".ts" });
+    try {
+      await Deno.writeTextFile(
+        file,
+        source.replace(left + "\n  " + right, right + "\n  " + left),
+      );
+      const reordered = compilePattern(file, lock);
+      assert(reordered.ok, JSON.stringify(reordered));
+      assertEquals(reordered.plan.events.record, [second, first]);
+
+      await Deno.writeTextFile(file, source.replace(right, ""));
+      const retired = compileForDeclarationLock(file, lock);
+      assert(retired.ok, JSON.stringify(retired));
+      const trimmed = await lockDeclarations(retired.plan, lock);
+      assertEquals(retired.plan.events.record, [first]);
+      const active = trimmed.declarations?.find(({ path, retired }) =>
+        path[0] === "write" && !retired
+      );
+      assertEquals(
+        active,
+        lock.declarations?.find(({ path }) => path[3] === first.caseSite),
+      );
+      const recompiled = compilePattern(file, trimmed);
+      assert(recompiled.ok, JSON.stringify(recompiled));
+      assertEquals(recompiled.plan.events.record, [first]);
+
+      const legacyPlan = compilePattern(file);
+      assert(legacyPlan.ok, JSON.stringify(legacyPlan));
+      const legacy = await createFieldLock(
+        legacyPlan.plan,
+        "existing-keyed-site",
+      );
+      await Deno.writeTextFile(file, source);
+      const ambiguous = compileForDeclarationLock(file, legacy);
+      assert(!ambiguous.ok);
+      assert(
+        ambiguous.diagnostics[0].message.includes(
+          "Keep the existing rows write unlabelled",
+        ),
+      );
+
+      await Deno.writeTextFile(file, source.replace(right, "second: " + right));
+      const extended = compileForDeclarationLock(file, legacy);
+      assert(extended.ok, JSON.stringify(extended));
+      const next = await lockDeclarations(extended.plan, legacy);
+      assert(
+        legacy.declarations?.every((site) =>
+          next.declarations?.some((entry) =>
+            entry.id === site.id && !entry.retired
+          )
+        ),
+      );
+      assertEquals(
+        extended.plan.events.record[0],
+        legacyPlan.plan.events.record[0],
+      );
+
+      await Deno.writeTextFile(file, source.replace(right, left));
+      const indistinguishable = compilePattern(file);
+      assert(!indistinguishable.ok);
+      assert(
+        indistinguishable.diagnostics[0].message.includes(
+          "Label indistinguishable",
+        ),
+      );
+    } finally {
+      await Deno.remove(file);
+    }
+  });
+
   it("adds physical relation identities without changing declaration identities", async () => {
     const initial: Plan = {
       initial: {},

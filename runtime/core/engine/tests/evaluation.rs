@@ -1044,3 +1044,56 @@ fn utf16_ranges_keep_boundaries_and_backward_search_keeps_the_start_inclusive() 
     source["view"]["emptyInsidePair"]["position"] = json!(1);
     assert_eq!(read(source)["error"]["code"], "invalid_plan");
 }
+
+#[test]
+fn array_membership_distinguishes_missing_null_and_signed_zero() {
+    let candidate = json!({"$":"input","arg":"candidate","path":[]});
+    let plan = json!({
+        "tables":{"result":{"fields":{"matched":"boolean"},"write":"writer"}},
+        "view":{},
+        "events":{"test":[{"op":"put","table":"result","key":"result","fields":{
+            "matched":{"$":"arrayIncludes","arg":"values","path":[],"needle":candidate}
+        }}]},
+        "eventInputs":{"test":{
+            "values":{"required":true,"shape":{"type":"array","items":{"type":"integer","nullable":true}}},
+            "candidate":{"required":false,"shape":{"type":"integer","nullable":true}}
+        }}
+    });
+    let check = |plan, args, matched| {
+        let mut event = request("event", plan, json!({}), "ada", "writer");
+        event["event"] = json!("test");
+        event["id"] = json!("array");
+        event["args"] = args;
+        let result = evaluate(event);
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(result["patches"][0]["row"]["matched"], matched);
+    };
+    check(plan.clone(), json!({"values":[null]}), false);
+    check(
+        plan.clone(),
+        json!({"values":[null],"candidate":null}),
+        true,
+    );
+    check(plan.clone(), json!({"values":[],"candidate":null}), false);
+
+    let mut numeric = plan.clone();
+    numeric["events"]["test"][0]["fields"]["matched"]["needle"] = json!(-0.0);
+    check(numeric, json!({"values":[0]}), true);
+
+    let mut oversized = request("event", plan.clone(), json!({}), "ada", "writer");
+    oversized["event"] = json!("test");
+    oversized["id"] = json!("array");
+    oversized["args"] = json!({"values": vec![0; 129]});
+    assert_eq!(evaluate(oversized.clone())["error"]["code"], "invalid_args");
+    oversized["plan"]["eventInputs"]["test"]["values"]["shape"]["items"]["type"] = json!("string");
+    oversized["args"] = json!({"values":["x".repeat(256 * 1024)]});
+    assert_eq!(evaluate(oversized)["error"]["code"], "invalid_args");
+
+    let mut nullable_source = plan.clone();
+    nullable_source["eventInputs"]["test"]["values"]["required"] = json!(false);
+    assert!(CompiledPlan::compile(nullable_source).is_err());
+    let mut record_items = plan;
+    record_items["eventInputs"]["test"]["values"]["shape"]["items"] =
+        json!({"type":"record","fields":{}});
+    assert!(CompiledPlan::compile(record_items).is_err());
+}

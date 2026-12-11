@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "lineage": "dispatch-membership",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "91ad9a0ec828c374a08062e582fbf244236866e79763300ba90980e8c223ecb2",
+      "name": "parcels",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "12de194f19dd9286f0cab04acb2a7861bd23a0b0ac053b81f46957b18d3b6c71",
+          "name": "selected",
+          "storage": "selected",
+          "type": "boolean"
+        },
+        {
+          "id": "fc9d2a49727de140f1dcaf7644d6ba1d2c07459db36df0150b3fbc7dc6e1e5c3",
+          "name": "state",
+          "storage": "state",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "309afaa5659b2652d12a92ad7bac501ee35cb260263559420395162113365080",
+      "path": [
+        "output",
+        "parcels"
+      ]
+    },
+    {
+      "id": "f7efdca215e471d5ba8209b5ab064b798a4522fd6a4388a34e8903cc5b9c1e2b",
+      "path": [
+        "verb",
+        "queue"
+      ]
+    },
+    {
+      "id": "f074be8cb6fa193c1866d01f2bfa96b97b6c516e9bcc6eb3e511b4fea29e82b5",
+      "path": [
+        "verb",
+        "report"
+      ]
+    },
+    {
+      "id": "391ce74f20ca3d5e1cb4561c98b47b947b07fb38f2ae374f78f032040e75bfb5",
+      "path": [
+        "write",
+        "queue",
+        "parcels"
+      ]
+    },
+    {
+      "id": "c36a3fdae86f778921bcc350a43ff87f0038d09e81ad9050b0caf8a82ec5c80c",
+      "path": [
+        "write",
+        "report",
+        "parcels"
+      ]
+    }
+  ]
+}

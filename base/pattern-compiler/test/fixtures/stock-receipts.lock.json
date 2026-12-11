@@ -1,0 +1,98 @@
+{
+  "format": 1,
+  "lineage": "stock-receipts",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "6c8ca77626488bc79535ce2491eadc7c5d1b5ca292208ef6a6af039fd33893c7",
+      "name": "filings",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "38b0e250fe06e192b91bff2d3ba01e3cf88aaefb61f755822cfa62f0c17d6105",
+          "name": "status",
+          "storage": "status",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "2c2416c55ee4c0428546a217cf5b91ad8ab917fbb1b4eba059ac376aece826d9",
+      "name": "stock",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "af2f8409bedfba4a2ed6a895fc7cb3993e5a126cce307e8717868a3c566d43e5",
+          "name": "units",
+          "storage": "units",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1365396cbb76dc58952d6672cacc9b540fa59611fc014f05a8e11b6db92dc47d",
+      "path": [
+        "output",
+        "filings"
+      ]
+    },
+    {
+      "id": "4bc6ee67caa4d68e9c486385db9a711b5ca7904e58c834c072c92ba3b4e9561f",
+      "path": [
+        "output",
+        "stock"
+      ]
+    },
+    {
+      "id": "2e151551d192abd18bb1060ed3e9f97edff197ec4e62da5e0c736d84d9bc77c5",
+      "path": [
+        "verb",
+        "open"
+      ]
+    },
+    {
+      "id": "1a55930295153653bd6707024767e8129ed28d755f8f18415b12293096d8c569",
+      "path": [
+        "verb",
+        "receive"
+      ]
+    },
+    {
+      "id": "72332dd77b16fd51193a62734530e4d6cdf197f8a39646017f8cbc9d465f1263",
+      "path": [
+        "write",
+        "open",
+        "stock"
+      ]
+    },
+    {
+      "id": "ccb207fddd79dd71d349be0611ed1d8b23bba19a799d32e150d6c466d6b3901c",
+      "path": [
+        "write",
+        "receive",
+        "filings"
+      ]
+    },
+    {
+      "id": "d5ddbbeb58a1372df0cd67e177d2cdc450fabd133910a9055bd854f7f3f871a5",
+      "path": [
+        "write",
+        "receive",
+        "stock"
+      ]
+    },
+    {
+      "id": "61fc90090fe67113f1709fc87756d237512d293ae8958210077ec9af68bfd7cd",
+      "path": [
+        "write",
+        "receive",
+        "filings",
+        "[\"keyed\",null,[\"label\",\"posted\"]]"
+      ]
+    }
+  ]
+}

@@ -600,14 +600,29 @@ function compileElement(template) {
         if (tag === "form") {
           Object.assign(args, Object.fromEntries(new FormData(element)));
           for (
-            const date of element.querySelectorAll('input[type="date"][name]')
+            const input of element.querySelectorAll(
+              'input[type="date"][name], input[type="number"][name]',
+            )
           ) {
-            const day = date.valueAsNumber / 86_400_000;
-            if (!Number.isSafeInteger(day)) {
-              host.reportUnavailable?.("Choose a valid calendar date.");
+            if (!Object.hasOwn(args, input.name)) continue;
+            if (
+              input.type === "number" && !input.required && input.value === ""
+            ) {
+              delete args[input.name];
+              continue;
+            }
+            const value = input.type === "date"
+              ? input.valueAsNumber / 86_400_000
+              : input.valueAsNumber;
+            if (!Number.isSafeInteger(value)) {
+              host.reportUnavailable?.(
+                input.type === "date"
+                  ? "Choose a valid calendar date."
+                  : "Enter a safe integer.",
+              );
               return;
             }
-            args[date.name] = day;
+            args[input.name] = value;
           }
         }
         const afterEdit = editorSave

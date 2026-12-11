@@ -45,6 +45,10 @@ pub(super) enum Expr {
     #[cfg(feature = "flat-map")]
     FlatMap(Box<crate::flat_map::FlatMap>),
     Count(Box<Self>),
+    ArrayIncludes {
+        source: crate::event_inputs::Access,
+        needle: Box<Self>,
+    },
     Quantify {
         table: String,
         field: String,
@@ -746,6 +750,20 @@ fn lower_scoped(
                 Expr::TextJoin(parts)
             }
         }
+        "arrayIncludes" => {
+            use crate::event_inputs::Shape;
+            verify_keys(object, &["$", "arg", "path", "needle"])?;
+            let source = crate::event_inputs::Access::path(object)?;
+            if !matches!(source.shape(inputs.fields, inputs.item, inputs.variant),
+                Some((Shape::Array(item), true)) if matches!(item.as_ref(), Shape::Scalar { .. }))
+            {
+                return Err(invalid("Search a required scalar event array"));
+            }
+            Expr::ArrayIncludes {
+                source,
+                needle: member("needle")?,
+            }
+        }
         "stringSlice" | "stringSubstring" => {
             verify_keys(object, &["$", "value", "start", "end"])?;
             Expr::Text(
@@ -854,21 +872,63 @@ fn string_position(value: Value) -> Result<f64> {
         .ok_or_else(|| failure("invalid_value", "Expected a numeric string position"))
 }
 
+#[inline(never)]
+fn array_includes(
+    context: &Context,
+    source: &crate::event_inputs::Access,
+    needle: &Expr,
+) -> Result<Value> {
+    let values = source
+        .read(context.args, context.item)
+        .and_then(Value::as_array)
+        .ok_or_else(|| failure("invalid_value", "Expected an event array"))?;
+    let owned;
+    let needle = if let Expr::Input {
+        access,
+        presence: false,
+    } = needle
+    {
+        access.read(context.args, context.item)
+    } else {
+        owned = eval(context, needle)?;
+        Some(&owned)
+    };
+    let Some(needle) = needle else {
+        return Ok(Value::Bool(false));
+    };
+    if needle.is_object() || needle.is_array() {
+        return Err(failure("invalid_value", "Expected a scalar array needle"));
+    }
+    let matched = values.iter().any(|member| {
+        if let (Some(a), Some(b)) = (member.as_f64(), needle.as_f64()) {
+            commonfabric_core_oplib::collections::number_equal(a, b, true)
+        } else {
+            member == needle
+        }
+    });
+    Ok(Value::Bool(matched))
+}
+
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
     let evaluate = |expression| eval(context, expression);
     match expression {
         Expr::Join(join) => join.evaluate(context),
         Expr::Grouped(grouped) => grouped.evaluate(context),
         Expr::Literal(value) => Ok(value.clone()),
-        Expr::Array(items) => Ok(Value::Array(
-            items.iter().map(evaluate).collect::<Result<_>>()?,
-        )),
-        Expr::Object(fields) => Ok(Value::Object(
-            fields
-                .iter()
-                .map(|(name, value)| Ok((name.clone(), evaluate(value)?)))
-                .collect::<Result<_>>()?,
-        )),
+        Expr::Array(items) => {
+            let mut values = Vec::new();
+            for item in items {
+                values.push(evaluate(item)?);
+            }
+            Ok(Value::Array(values))
+        }
+        Expr::Object(fields) => {
+            let mut value = Row::new();
+            for (name, field) in fields {
+                value.insert(name.clone(), evaluate(field)?);
+            }
+            Ok(Value::Object(value))
+        }
         Expr::Actor => Ok(Value::String(context.actor.id.clone())),
         Expr::Time => Ok(Value::from(trusted_time(context)?)),
         Expr::UtcDay => Ok(Value::from(trusted_time(context)? / 86_400_000)),
@@ -1150,6 +1210,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
+        Expr::ArrayIncludes { source, needle } => array_includes(context, source, needle),
         Expr::Eq(left, right) => Ok(Value::Bool(evaluate(left)? == evaluate(right)?)),
         Expr::Less(left, right) => Ok(Value::Bool(
             integer(&evaluate(left)?)? < integer(&evaluate(right)?)?,
@@ -1538,16 +1599,55 @@ pub struct WindowParameter {
     /// None selects the caller's row key.
     pub key: Option<String>,
     pub field: String,
+    /// Used only when this authorized point read evaluates to null.
+    pub fallback: Option<Value>,
 }
 
 /// A bounded equality selection over authorized source rows.
 #[derive(Clone)]
 pub struct EqualityWindow {
     pub table: String,
-    pub field: String,
-    pub parameter: WindowParameter,
+    pub filters: Vec<(String, WindowParameter)>,
     pub audience: super::ReadClass,
     pub limit: u32,
+}
+
+fn point_parameter(expr: &Expr) -> Option<(&str, Option<&str>, &str)> {
+    let Expr::Get {
+        table,
+        key,
+        field: Some(field),
+    } = expr
+    else {
+        return None;
+    };
+    let row = match key.as_ref() {
+        Expr::Actor => None,
+        Expr::Literal(Value::String(value)) => Some(value.as_str()),
+        _ => return None,
+    };
+    Some((table, row, field))
+}
+
+fn equality_parameter(expr: &Expr) -> Option<(&str, Option<&str>, &str, Option<&Value>)> {
+    if let Expr::If { test, yes, no } = expr {
+        let Expr::Eq(probe, missing) = test.as_ref() else {
+            return None;
+        };
+        let Expr::Literal(Value::Null) = missing.as_ref() else {
+            return None;
+        };
+        let Expr::Literal(fallback) = yes.as_ref() else {
+            return None;
+        };
+        let parameter = point_parameter(no)?;
+        if point_parameter(probe)? != parameter {
+            return None;
+        }
+        return Some((parameter.0, parameter.1, parameter.2, Some(fallback)));
+    }
+    let (table, row, field) = point_parameter(expr)?;
+    Some((table, row, field, None))
 }
 
 impl super::CompiledPlan {
@@ -1587,39 +1687,47 @@ impl super::CompiledPlan {
         let Expr::Rows { table, query } = source else {
             return None;
         };
-        let [(field, filter)] = query.filters.as_slice() else {
+        if !(1..=2).contains(&query.filters.len()) {
             return None;
-        };
-        let Expr::Get {
-            table: parameter_table,
-            key,
-            field: Some(parameter_field),
-        } = filter
-        else {
-            return None;
-        };
-        let key = match key.as_ref() {
-            Expr::Actor => None,
-            Expr::Literal(Value::String(key)) => Some(key.clone()),
-            _ => return None,
-        };
-        let parameter_schema = &self.tables[parameter_table];
-        match parameter_schema.read {
-            super::Read::All => {}
-            super::Read::SelfOnly if key.is_none() => {}
-            _ => return None,
         }
         let schema = &self.tables[table];
-        let kind = schema.fields.get(field)?;
-        let parameter_kind = parameter_schema.fields.get(parameter_field)?;
-        if !matches!(
-            (kind, parameter_kind),
-            (FieldType::String, FieldType::String)
-                | (FieldType::Integer, FieldType::Integer)
-                | (FieldType::Boolean, FieldType::Boolean)
-        ) {
-            return None;
-        }
+        let filters = query
+            .filters
+            .iter()
+            .map(|(field, filter)| {
+                let (parameter_table, key, parameter_field, fallback) = equality_parameter(filter)?;
+                let parameter_schema = &self.tables[parameter_table];
+                match parameter_schema.read {
+                    super::Read::All => {}
+                    super::Read::SelfOnly if key.is_none() => {}
+                    _ => return None,
+                }
+                let kind = schema.fields.get(field)?;
+                let parameter_kind = parameter_schema.fields.get(parameter_field)?;
+                if !matches!(
+                    (kind, parameter_kind),
+                    (FieldType::String, FieldType::String)
+                        | (FieldType::Integer, FieldType::Integer)
+                        | (FieldType::Boolean, FieldType::Boolean)
+                ) || fallback.is_some_and(|value| match kind {
+                    FieldType::String => !value.is_string(),
+                    FieldType::Integer => safe_integer(value).is_none(),
+                    FieldType::Boolean => !value.is_boolean(),
+                    FieldType::Json => true,
+                }) {
+                    return None;
+                }
+                Some((
+                    field.clone(),
+                    WindowParameter {
+                        table: parameter_table.to_owned(),
+                        key: key.map(str::to_owned),
+                        field: parameter_field.to_owned(),
+                        fallback: fallback.cloned(),
+                    },
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
         let [order] = query.columns.as_slice() else {
             return None;
         };
@@ -1642,12 +1750,7 @@ impl super::CompiledPlan {
         };
         windows.push(EqualityWindow {
             table: table.clone(),
-            field: field.clone(),
-            parameter: WindowParameter {
-                table: parameter_table.clone(),
-                key,
-                field: parameter_field.clone(),
-            },
+            filters,
             audience,
             limit: query.limit as u32,
         });

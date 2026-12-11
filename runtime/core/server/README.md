@@ -158,6 +158,14 @@ overlays pause in stores with label metadata. Topics uses the same ranking read
 with retained filing, archive and discussion timestamps maintained by its
 existing discussion index.
 
+Supply a fifth argument, `clockRelation`, to use the Integer field on a
+different public writer relation keyed by the same identity. A handler can
+update this clock under its own declared rules without permission to rewrite the
+ranked row. Changes to either relation update the affected rank in the same
+transaction. Rows without a companion sort behind rows with a clock and have no
+activity timestamp. Matching checked public search results include the same
+activity metadata over their admitted hits.
+
 A template backed by a declared activity window can mark buttons with
 `data-activity-page="more"` or `data-activity-page="fewer"`. The host saves the
 size per authenticated viewer and per installed workload. Browsers can advance a

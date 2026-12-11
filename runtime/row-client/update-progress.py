@@ -150,7 +150,7 @@ P The language is specified with open constructs and authority decisions.
 P Operation vectors are checked in; implementation coverage is incomplete.
 D Trusted JavaScript runs the workload fixtures beside native and Wasm.
 P A fixture checks declared handler writes through the portable flow checker. Protected execution and dynamic writes remain open.
-O General static flow checks for queries and refusal sites remain open.
+P The portable checker explains private query membership, order and counts at source. Protected joins and general refusal-site diagnostics remain open.
 """,
 }
 

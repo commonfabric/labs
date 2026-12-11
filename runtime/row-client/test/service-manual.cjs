@@ -22,6 +22,31 @@ async function check(origin) {
     await chapter.getByRole("link", { name: "soon" }).click();
     await chapter.getByRole("heading", { name: "Inspection checklist" })
       .waitFor();
+    const writer = await browser.newPage();
+    const events = [];
+    writer.on("request", (request) => {
+      if (
+        new URL(request.url()).pathname === "/api/event" &&
+        request.method() === "POST"
+      ) {
+        events.push(request.postDataJSON());
+      }
+    });
+    await writer.goto(origin + "?role=writer#service-manual");
+    const number = writer.getByRole("spinbutton", { name: "Chapter number" });
+    await number.fill("9007199254740992");
+    await writer.getByLabel("Title", { exact: true }).fill("Test bed");
+    await writer.getByLabel("Instructions", { exact: true }).fill(
+      "Record the measurement.",
+    );
+    const save = writer.getByRole("button", { name: "Save chapter" });
+    await save.click();
+    await writer.getByText("Enter a safe integer.", { exact: true }).waitFor();
+    await number.fill("104");
+    await save.click();
+    await writer.getByRole("link", { name: "Test bed" }).click();
+    await writer.getByRole("heading", { name: "Test bed" }).waitFor();
+    assert.deepEqual(events.map((event) => event.args.number), [104]);
   } finally {
     await browser.close();
   }

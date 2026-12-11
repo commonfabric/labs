@@ -144,6 +144,32 @@ function includesType(type: ts.Type, flags: ts.TypeFlags): boolean {
     : (type.flags & flags) !== 0;
 }
 
+// Request paths survive aliases and reordering. Literal payload text is not
+// an identity, but a literal row address identifies a different destination.
+function writeRoles(write: Put): (string | string[])[] {
+  const roles = new Set<string>();
+  const read = (expr: Expr, part: string) => {
+    if (!expr || typeof expr !== "object") return;
+    if (!Array.isArray(expr)) {
+      if (expr.$ === "arg" && typeof expr.name === "string") {
+        roles.add(JSON.stringify([part, expr.name]));
+        return;
+      }
+      if (expr.$ === "input" && Array.isArray(expr.path)) {
+        roles.add(JSON.stringify([part, expr.arg ?? null, expr.path]));
+        return;
+      }
+    }
+    for (const value of Object.values(expr)) read(value, part);
+  };
+  read(write.key, "key");
+  for (const value of Object.values(write.fields)) read(value, "value");
+  return [
+    typeof write.key === "string" ? write.key : [],
+    [...roles].sort(),
+  ];
+}
+
 export class Refusal extends Error {
   constructor(readonly node: ts.Node, code: string, message: string) {
     super(message);
@@ -198,7 +224,8 @@ function usesInput(node: unknown): boolean {
   if (!node || typeof node !== "object") return false;
   const object = node as Record<string, unknown>;
   return object.$ === "input" || object.$ === "inputPresent" ||
-    object.op === "eachInput" || Object.values(object).some(usesInput);
+    object.$ === "arrayIncludes" || object.op === "eachInput" ||
+    Object.values(object).some(usesInput);
 }
 
 interface ChildField {
@@ -247,6 +274,17 @@ function object(node: ts.Expression): ts.ObjectLiteralExpression {
   return ts.isParenthesizedExpression(node)
     ? object(node.expression)
     : refuse(node, "Use an object literal for this row, binding, or view");
+}
+
+function isScalarDefault(value: unknown): value is string | number | boolean {
+  return typeof value === "string" || typeof value === "number" ||
+    typeof value === "boolean";
+}
+
+function stripParens(node: ts.Expression): ts.Expression {
+  return ts.isParenthesizedExpression(node)
+    ? stripParens(node.expression)
+    : node;
 }
 
 function callback(node: ts.Expression): ts.ArrowFunction {
@@ -328,6 +366,7 @@ export class Lowering {
     position: string;
     output: string;
     clock?: string;
+    clockRelation?: string;
   };
   publicItemArchive?: {
     output: string;
@@ -355,6 +394,8 @@ export class Lowering {
   #usedHelpers = new Set<ts.Symbol>();
   #capturesNaturalRows = false;
   #pushSites = new Map<Instruction, { node: ts.Node; label?: string }>();
+  #writeNodes = new Map<Put, ts.Node>();
+  #writeLabels = new Map<Put, string>();
 
   readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
   readonly flowSites = new Map<Instruction, ts.Node>();
@@ -766,9 +807,14 @@ export class Lowering {
               "publicActivityWindow",
               prototype,
               4,
+            ) || this.#isCall(
+              declaration.initializer,
+              "publicActivityWindow",
+              prototype,
+              5,
             )
           ) {
-            const [window, position, output, clock] =
+            const [window, position, output, clock, clockRelation] =
               declaration.initializer.arguments;
             if (this.publicActivityWindow) {
               refuse(declaration, "Declare one public activity window");
@@ -778,6 +824,9 @@ export class Lowering {
               position: this.#referenceName(position),
               output: this.#referenceName(output),
               ...(clock && { clock: this.#referenceName(clock) }),
+              ...(clockRelation && {
+                clockRelation: this.#referenceName(clockRelation),
+              }),
             };
             continue;
           }
@@ -1483,6 +1532,75 @@ export class Lowering {
     };
   }
 
+  /** Resolves permanent keyed write identities after switch and append lowering. */
+  identifyKeyedWrites(
+    events: Record<string, Instruction[]>,
+    prior: readonly { path: string[]; retired?: true }[],
+  ) {
+    const priorSites = new Map<string, (string | undefined)[]>();
+    for (const { path: [kind, verb, relation, site], retired } of prior) {
+      if (kind !== "write" || retired) continue;
+      const target = JSON.stringify([verb, relation]);
+      const names = priorSites.get(target) ?? [];
+      names.push(site);
+      priorSites.set(target, names);
+    }
+    const walk = (steps: Instruction[], collect: (step: Put) => void) => {
+      for (const step of steps) {
+        if (step.op === "if") {
+          walk(step.then, collect);
+          walk(step.else, collect);
+        } else if (step.op === "each" || step.op === "eachInput") {
+          walk(step.steps, collect);
+        } else if (step.op === "put" && step.allocationSite === undefined) {
+          collect(step);
+        }
+      }
+    };
+    for (const [verb, steps] of Object.entries(events)) {
+      const groups = new Map<string, Put[]>();
+      walk(steps, (step) => {
+        const target = JSON.stringify([step.table, step.caseSite ?? null]);
+        const group = groups.get(target) ?? [];
+        group.push(step);
+        groups.set(target, group);
+      });
+      for (const writes of groups.values()) {
+        const { table, caseSite } = writes[0];
+        const priorNames = priorSites.get(JSON.stringify([verb, table])) ?? [];
+        const prefix = `["keyed",${JSON.stringify(caseSite ?? null)},["roles",`;
+        const bare = writes.filter((write) => !this.#writeLabels.has(write));
+        if (bare.length > 1 && priorNames.includes(caseSite)) {
+          return refuse(
+            this.#writeNodes.get(bare[1])!,
+            `Keep the existing ${table} write unlabelled and label the new sites`,
+          );
+        }
+        const infer = bare.length > 1 ||
+          priorNames.some((site) => site?.startsWith(prefix));
+        const seen = new Set<string>();
+        for (const write of writes) {
+          const label = this.#writeLabels.get(write);
+          if (!label && !infer) continue;
+          const role = label ? ["label", label] : ["roles", writeRoles(write)];
+          const site = JSON.stringify(["keyed", caseSite ?? null, role]);
+          const node = this.#writeNodes.get(write)!;
+          if (seen.has(site)) {
+            return refuse(
+              node,
+              "Label indistinguishable keyed writes with distinct names",
+            );
+          }
+          if (new TextEncoder().encode(site).length > 1024) {
+            return refuse(node, "Use a shorter keyed write site label");
+          }
+          seen.add(site);
+          write.caseSite = site;
+        }
+      }
+    }
+  }
+
   #prepareAppends(
     events: [string, Instruction[]][],
     initial: Record<string, unknown>,
@@ -1980,6 +2098,12 @@ export class Lowering {
         if (!declaration.initializer || !ts.isIdentifier(declaration.name)) {
           refuse(declaration, "Initialize a named immutable binding");
         }
+        const initializer = declaration.initializer;
+        const query = this.#queryArgument(initializer, bindings);
+        if (query) {
+          bindings.set(this.#symbol(declaration.name), query);
+          continue;
+        }
         const value = this.#expr(declaration.initializer, bindings, undefined, {
           allowRows: true,
         });
@@ -2023,6 +2147,24 @@ export class Lowering {
   #readAt<T extends Expr>(expression: T, node: ts.Node): T {
     if (this.reportFlows) this.flowReads.set(expression, node);
     return expression;
+  }
+
+  #queryArgument(
+    value: ts.Expression,
+    bindings: Bindings,
+  ): QueryBinding | undefined {
+    if (ts.isArrowFunction(value)) {
+      return {
+        kind: "query",
+        closure: callback(value),
+        scope: new Map(bindings),
+      };
+    }
+    if (ts.isIdentifier(value)) {
+      const existing = this.#binding(value, bindings);
+      if (existing?.kind === "query") return existing;
+    }
+    return undefined;
   }
 
   #applyReadPattern(
@@ -2075,12 +2217,9 @@ export class Lowering {
       if (!value) return refuse(node, `Bind read pattern input ${name}`);
       values.delete(name);
       const key = this.#symbol(input.name);
-      if (ts.isArrowFunction(value)) {
-        scope.set(key, {
-          kind: "query",
-          closure: callback(value),
-          scope: bindings,
-        });
+      const query = this.#queryArgument(value, bindings);
+      if (query) {
+        scope.set(key, query);
       } else {
         const scalar = this.#expr(value, bindings);
         if (
@@ -2115,8 +2254,12 @@ export class Lowering {
     bindings: Bindings,
     limit: number | undefined,
   ): RowQuery {
-    if (call.arguments.length !== 1) {
-      return refuse(call, "Pass one scalar argument to the query");
+    const { closure, scope } = binding;
+    if (
+      call.arguments.length !== closure.parameters.length ||
+      call.arguments.length < 1 || call.arguments.length > 2
+    ) {
+      return refuse(call, "Pass one or two scalar arguments to the query");
     }
     if (limit === undefined || limit > 4096) {
       return refuse(
@@ -2124,12 +2267,17 @@ export class Lowering {
         "Project the query in an explicit sorted window of at most 4096 rows",
       );
     }
-    const { closure, scope } = binding;
-    const parameter = closure.parameters[0]?.name;
+    const parameters = closure.parameters.map((parameter) => {
+      if (
+        !ts.isIdentifier(parameter.name) || parameter.dotDotDotToken ||
+        parameter.initializer
+      ) {
+        return refuse(parameter, "Declare a named required query parameter");
+      }
+      return this.#symbol(parameter.name);
+    });
     const filter = closure.body;
     if (
-      closure.parameters.length !== 1 || !parameter ||
-      !ts.isIdentifier(parameter) ||
       !ts.isCallExpression(filter) ||
       !ts.isPropertyAccessExpression(filter.expression) ||
       !ts.isIdentifier(filter.expression.expression) ||
@@ -2137,31 +2285,62 @@ export class Lowering {
     ) {
       return refuse(
         closure,
-        "Bind a query of the form (key) => relation.filter(row => row.field === key)",
+        "Bind a query over a declared relation with filter",
       );
     }
     const provider = this.#binding(filter.expression.expression, scope);
-    const predicate = callback(filter.arguments[0]);
-    const term = predicate.body;
-    if (
-      provider?.kind !== "table" || this.fieldPolicies.has(provider.name) ||
-      !ts.isBinaryExpression(term) || !ts.isIdentifier(term.right) ||
-      this.#symbol(term.right) !== this.#symbol(parameter) ||
-      !ts.isPropertyAccessExpression(term.left) ||
-      !["string", "integer", "boolean"].includes(
-        this.#tables[provider.name].fields[term.left.name.text],
-      )
-    ) {
+    if (provider?.kind !== "table" || this.fieldPolicies.has(provider.name)) {
       return refuse(
         closure,
-        "Bind a declared scalar equality query over a visible relation",
+        "Bind a query over an unannotated visible relation",
       );
     }
+    const predicate = callback(filter.arguments[0]);
+    const terms = ts.isBlock(predicate.body) ? [] : splitBinary(
+      predicate.body,
+      ts.SyntaxKind.AmpersandAmpersandToken,
+    );
+    if (terms.length < 1 || terms.length > 2) {
+      return refuse(predicate, "Use one or two scalar equalities in a query");
+    }
+    const used = new Set<ts.Symbol>();
+    for (const term of terms) {
+      const right = ts.isBinaryExpression(term)
+        ? stripParens(term.right)
+        : undefined;
+      const argument = right && ts.isBinaryExpression(right) &&
+          right.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
+        ? stripParens(right.left)
+        : right;
+      if (
+        !ts.isBinaryExpression(term) || !argument ||
+        !ts.isIdentifier(argument) ||
+        !ts.isPropertyAccessExpression(term.left) ||
+        !["string", "integer", "boolean"].includes(
+          this.#tables[provider.name].fields[term.left.name.text],
+        )
+      ) {
+        return refuse(
+          term,
+          "Compare a visible scalar field with a query parameter or its captured default",
+        );
+      }
+      const symbol = this.#symbol(argument);
+      if (!parameters.includes(symbol)) {
+        return refuse(argument, "Select a declared query parameter");
+      }
+      used.add(symbol);
+    }
+    if (used.size !== parameters.length) {
+      return refuse(closure, "Use each declared query parameter");
+    }
     const local = new Map(scope);
-    local.set(this.#symbol(parameter), {
-      kind: "lowered",
-      value: this.#expr(call.arguments[0], bindings),
-    });
+    for (const [index, parameter] of parameters.entries()) {
+      local.set(parameter, {
+        kind: "lowered",
+        value: this.#expr(call.arguments[index], bindings),
+      });
+    }
     return this.#rows(filter, local) ??
       refuse(closure, "Bind a supported relation query");
   }
@@ -3702,6 +3881,7 @@ export class Lowering {
   }
 
   #located(instruction: Instruction, node: ts.Node): Instruction {
+    if (instruction.op === "put") this.#writeNodes.set(instruction, node);
     if (this.reportFlows || this.debug) this.flowSites.set(instruction, node);
     return instruction;
   }
@@ -3885,6 +4065,30 @@ export class Lowering {
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
     ) {
+      const left = stripParens(node.left);
+      if (ts.isIdentifier(left)) {
+        const bound = this.#binding(left, bindings);
+        const value = bound?.kind === "lowered" ? bound.value : undefined;
+        if (
+          value === null || isScalarDefault(value) ||
+          (value && typeof value === "object" && !Array.isArray(value) &&
+            value.$ === "get")
+        ) {
+          const fallback = this.#expr(node.right, bindings, event);
+          if (!isScalarDefault(fallback)) {
+            return refuse(
+              node.right,
+              "Capture an immutable scalar as the query default",
+            );
+          }
+          return {
+            $: "if",
+            test: { $: "eq", left: value, right: null },
+            then: fallback,
+            else: value,
+          };
+        }
+      }
       const input = this.#inputPath(node.left, bindings, event);
       if (input) {
         const nullable = includesType(
@@ -4140,6 +4344,37 @@ export class Lowering {
       if (ts.isPropertyAccessExpression(node.expression)) {
         const receiver = node.expression.expression;
         const method = node.expression.name.text;
+        const receiverType = this.#checker.getTypeAtLocation(receiver);
+        if (
+          method === "includes" && this.#libraryMethod(node, method) &&
+          (this.#checker.isArrayType(receiverType) ||
+            this.#checker.isTupleType(receiverType))
+        ) {
+          const [needle, position] = node.arguments;
+          if (
+            node.questionDotToken || node.expression.questionDotToken ||
+            !needle || node.arguments.length > 2 ||
+            !isHandlerScalar(this.#checker.getTypeAtLocation(needle)) ||
+            position &&
+              !(ts.isIdentifier(position) && position.text === "undefined" &&
+                !this.#symbol(position).declarations?.length)
+          ) {
+            return refuse(
+              node,
+              "Search the whole event array using one scalar needle",
+            );
+          }
+          const source = this.#inputPath(receiver, bindings, event);
+          if (!source) {
+            return refuse(receiver, "Search a declared scalar event array");
+          }
+          return {
+            ...source,
+            $: "arrayIncludes",
+            needle: this.#inputPath(needle, bindings, event) ??
+              this.#expr(needle, bindings, event),
+          };
+        }
         const range = method === "slice" || method === "substring";
         if (
           (range || stringMatchMethods.has(method)) &&
@@ -5041,6 +5276,7 @@ export class Lowering {
     event: ts.Symbol,
     nextSlot?: number,
     loop?: ts.ForOfStatement,
+    start = 0,
   ): Instruction[] {
     const clause = ts.isCaseClause(step) || ts.isDefaultClause(step);
     if (ts.isBlock(step) || clause) {
@@ -5050,8 +5286,31 @@ export class Lowering {
         : step.statements.length;
       const block = new Map(state);
       const output: Instruction[] = [];
-      for (let i = 0; i < count; ++i) {
+      for (let i = start; i < count; ++i) {
         const statement = step.statements[i];
+        if (
+          ts.isIfStatement(statement) && !statement.elseStatement &&
+          ts.isBlock(step) && ts.isArrowFunction(step.parent) &&
+          !loop && bareReturn(statement.thenStatement) && i + 1 < count
+        ) {
+          if (
+            !(this.#checker.getTypeAtLocation(statement.expression).flags &
+              ts.TypeFlags.BooleanLike)
+          ) {
+            return refuse(
+              statement.expression,
+              "Give the condition a Boolean value",
+            );
+          }
+          // A successful return preserves earlier writes and skips the remaining statements.
+          output.push({
+            op: "if",
+            test: this.#expr(statement.expression, block, event),
+            then: [],
+            else: this.#steps(step, block, event, nextSlot, loop, i + 1),
+          });
+          return output;
+        }
         const call = ts.isExpressionStatement(statement) &&
             ts.isCallExpression(statement.expression)
           ? statement.expression
@@ -5084,6 +5343,15 @@ export class Lowering {
               return refuse(local, "Initialize a named immutable binding");
             }
             const symbol = this.#symbol(local.name);
+            const input = this.#inputPath(local.initializer, block, event);
+            if (
+              input && this.#checker.isArrayType(
+                this.#checker.getTypeAtLocation(local.initializer),
+              )
+            ) {
+              block.set(symbol, { kind: "inputPath", value: input });
+              continue;
+            }
             const row = this.#find(local.initializer, block, event);
             if (nextSlot === undefined) {
               if (!row) this.#expr(local.initializer, block, event);
@@ -5161,13 +5429,16 @@ export class Lowering {
             test: this.#expr(statement.expression.arguments[0], block, event),
           }, statement));
         } else {
+          const call = ts.isLabeledStatement(statement)
+            ? statement.statement
+            : statement;
           if (
             i !== count - 1 && statement !== loop &&
             !this.#appendCall(statement) &&
-            (!ts.isExpressionStatement(statement) ||
-              !ts.isCallExpression(statement.expression) ||
+            (!ts.isExpressionStatement(call) ||
+              !ts.isCallExpression(call.expression) ||
               !["putKey", "deleteKey"].includes(
-                this.#relationMethod(statement.expression, block)?.method ?? "",
+                this.#relationMethod(call.expression, block)?.method ?? "",
               ))
           ) {
             return refuse(
@@ -5189,6 +5460,23 @@ export class Lowering {
         }
       }
       return output;
+    }
+    if (ts.isLabeledStatement(step) && !this.#appendCall(step)) {
+      const call = step.statement;
+      if (
+        !ts.isExpressionStatement(call) ||
+        !ts.isCallExpression(call.expression) ||
+        this.#relationMethod(call.expression, state)?.method !== "putKey"
+      ) {
+        return refuse(step, "Label a collection.push or putKey statement");
+      }
+      const writes = this.#steps(call, state, event, nextSlot);
+      const write = writes[0];
+      if (writes.length !== 1 || write.op !== "put") {
+        return refuse(step, "Label one keyed write");
+      }
+      this.#writeLabels.set(write, step.label.text);
+      return writes;
     }
     if (ts.isSwitchStatement(step)) {
       return this.#handlerSwitch(step, state, event, nextSlot ?? 0);
@@ -5586,6 +5874,13 @@ function splitBinary(
     ];
   }
   return [node];
+}
+
+function bareReturn(statement: ts.Statement): boolean {
+  const body = ts.isBlock(statement) && statement.statements.length === 1
+    ? statement.statements[0]
+    : statement;
+  return ts.isReturnStatement(body) && !body.expression;
 }
 
 function unconditionalThrow(

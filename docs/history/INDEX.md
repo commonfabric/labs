@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Captured queries, repeated keyed writes and typed forms](development/2026-12-11-compiled-row-query-providers-and-keyed-writes.md)
+
 - [String ranges, Boolean row predicates and prose references](development/2026-12-11-compiled-row-text-and-prose-references.md)
 - [Source diagnostics for query observations](development/2026-12-11-compiled-row-query-observations.md) — 2026-12-11, portable-checker coverage of count, membership, and order and the remaining runtime attribution work.
 

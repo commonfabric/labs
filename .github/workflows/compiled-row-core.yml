@@ -201,6 +201,7 @@ jobs:
           python3 -B tests/composition/handler_switch.py target/debug/commonfabric-row-server
           python3 -B tests/composition/warehouse_iteration.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_inputs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/composite_query.py target/debug/commonfabric-row-server
           python3 -B tests/composition/query_bindings.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/natural_reference.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/indexed_handlers.py target/debug/commonfabric-row-server
@@ -209,7 +210,9 @@ jobs:
           python3 -B tests/composition/structured_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/nullable_events.py target/debug/commonfabric-row-server
           python3 -B tests/composition/tagged_events.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/early_returns.py target/debug/commonfabric-row-server
           python3 -B tests/composition/string_ranges.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/array_membership.py target/debug/commonfabric-row-server
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server

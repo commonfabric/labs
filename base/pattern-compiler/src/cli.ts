@@ -6,7 +6,11 @@ import {
   renameChildSite,
 } from "./child-sites.ts";
 import { viewInputs } from "./view-inputs.ts";
-import { compilePattern, type CompileResult } from "./compile.ts";
+import {
+  compileForDeclarationLock,
+  compilePattern,
+  type CompileResult,
+} from "./compile.ts";
 import {
   addRelationLock,
   createFieldLock,
@@ -142,7 +146,7 @@ if (source === "--array-kernel" && option && value === undefined) {
 ) {
   const lock = await readLock(value);
   const { plan } = checked(
-    compilePattern(option, { ...lock, declarations: undefined }, true),
+    compileForDeclarationLock(option, lock),
   );
   emit(await lockDeclarations(plan, lock));
 } else if (
