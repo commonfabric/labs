@@ -23,10 +23,10 @@ compiler exists.
 
 ## Work packages
 
-L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1,
-L.4, and L.10. L.6 starts with L.2 and generates its search vectors when L.2's reference
-implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1 and, for each
-workload, the hand-written plan of the milestone that builds it:
+L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1, L.4,
+and L.10. L.6 starts with L.2 and generates its search vectors when L.2's
+reference implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1
+and, for each workload, the hand-written plan of the milestone that builds it:
 [M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the board,
 and [M5](m5-rows-and-composition.md) for the room and the Home. L.8 needs L.3,
 and L.9 needs L.8.
