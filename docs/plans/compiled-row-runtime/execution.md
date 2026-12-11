@@ -107,6 +107,9 @@ itself.
    `cargo fmt --check`, `cargo clippy` with warnings as errors, and
    `cargo test` for both builds.
 8. Live documents the change touches are updated in the same pull request.
+9. The marker script of [M0.8](m0-controls-and-floors.md) passes: every
+   site built on an unruled row is marked, and no marker names a
+   requirement that no unruled row cites.
 
 A subagent's statement that something works is not one of these.
 
@@ -241,8 +244,8 @@ Stop, report, and wait when any of these happens. Do not choose and go on.
 When a gate holds or fails, the coordinator writes a record under
 `docs/history/` that states: what was built, by work package; which tests
 exist; the figures, by reference to the performance record; every choice made
-without the specification and where it was written into it; and what is not
-done. It then checks off the milestone in [the plan](README.md) and each work
+without the specification and where it was written into it; the marker
+script's list of sites built on unruled rows; and what is not done. It then checks off the milestone in [the plan](README.md) and each work
 package in the milestone file.
 
 A failed gate is recorded the same way. The owner decides what follows.

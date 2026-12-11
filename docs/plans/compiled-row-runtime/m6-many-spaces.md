@@ -150,9 +150,21 @@ time. M6.6 needs all of them.
 ## Gate A
 
 - Every test of M3.1, M4.1, M5.1, and M6.1 passes in both builds.
-- Every target holds on hand-written plans, apart from the targets across
-  servers, or the record says which do not and by how much.
-- No count grows with unrelated history.
+- The recomputing evaluator and the incremental one agree on every
+  workload, the paired-worlds test finds no observation that differs, and
+  a batch agrees with its events committed one at a time.
+- Every target holds at median and at the 95th percentile on hand-written
+  plans, apart from the targets across servers, which
+  [M10](m10-two-servers.md) decides. A target that does not hold is a
+  missed gate: the record says which and by how much, and the owner
+  decides what follows.
+- For every read target, the read after a write and another viewer's
+  first read hold it as the repeated read does.
+- Each target holds as unrelated history grows by a factor of ten and of
+  one hundred with the visible window fixed, and no count grows with
+  unrelated history (TGT-21).
+- The workload patterns are written in the language by
+  [L.1](language-lane.md) with nothing encoded around it.
 - The owner reads the record and decides whether the work continues,
   whether a target changes, or whether a part of the design changes. The
   decision is written into the record.

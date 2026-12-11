@@ -55,8 +55,8 @@ M10.6 last.
   - A lease that expires without renewal removes the mirror's rows, and the
     reader sees the source as unavailable and not stale rows. With the
     reading server's clock set behind the source's by the whole skew
-    allowance, no read succeeds after the source's clock passes the
-    lease's expiry (XSPACE-21).
+    allowance, no read succeeds once the source's clock reaches the
+    lease's expiry, a read at that instant included (XSPACE-21).
   - A source that refuses reaches the reader as a refusal. A missing
     binding, a space that does not exist, a lapsed lease, and an
     unreachable server each reach the reader as unavailable. Neither result

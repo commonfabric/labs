@@ -24,11 +24,12 @@ compiler exists.
 ## Work packages
 
 L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
-L.4. L.6 can start with L.2. L.7 needs L.1 and, for
-each workload, the hand-written plan of the milestone that builds it:
-[M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the
-board, and [M5](m5-rows-and-composition.md) for the room and the Home. L.8
-needs L.3, and L.9 needs L.8.
+L.4. L.6 starts with L.2 and generates its search vectors when L.2's reference
+implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1 and, for each
+workload, the hand-written plan of the milestone that builds it:
+[M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the board,
+and [M5](m5-rows-and-composition.md) for the room and the Home. L.8 needs L.3,
+and L.9 needs L.8.
 
 ### L.1 Four patterns written in the language
 
@@ -83,12 +84,15 @@ needs L.3, and L.9 needs L.8.
       ([SEARCH-5](../../specs/compiled-row-runtime/15-search.md#what-an-author-writes)).
 - **Read first.** Pattern language: declarations by type, policy in types.
   [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#policy-representation).
-- **Files owned.** `base/pattern-language/`.
+- **Files owned.** `base/pattern-language/`, apart from
+  `base/pattern-language/survey/`, which L.1 and L.10 own.
 - **Tests.** Type-level tests: "either of two tasters, until Friday" is
   expressible as one clause with two alternatives and a separate expiry;
   authorship, represented principal, and authorized writer are three
   distinct types; an integrity requirement carries typed parameters. The
-  search functions pass the tokenizer and distance vectors of L.6.
+  search functions have tests of their own, written by hand from the cases
+  T-SEARCH-2 lists. L.6 generates its search vectors from these functions
+  afterward, so this package does not wait for L.6.
 - **Done when.** The package is a workspace member, and L.1's sources import
   only from it.
 
@@ -165,7 +169,8 @@ needs L.3, and L.9 needs L.8.
   with characters outside the basic plane, unpaired surrogates, numbers at
   the edges of exact integers, negative zero, and not-a-number. The search
   tokenizer's and the distance arithmetic's vectors are generated from the
-  reference implementations of L.2, and cover what T-SEARCH-2 lists.
+  reference implementations of L.2, which are therefore merged first, and
+  cover what T-SEARCH-2 lists.
 - **Done when.** The operation library of
   [M1](m1-core-foundations.md) can be tested against them in both builds.
 

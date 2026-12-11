@@ -87,10 +87,17 @@ counts a compiled plan has to match.
   symbol. Anything not recognized is correct as a recomputed function, and
   the compiler reports a recompute whose input it cannot bound.
   `searchText` and `nearest` lower to `TextSearch` and `Nearest` over an
-  index the plan declares, and a `slice` of either to a window. Over a map,
-  a filter by equality, or a union, the index is that of the collection
-  they start from, with the map composed into the fields or the key and
-  the filter's comparisons as parts (SEARCH-38, SEARCH-39, SEARCH-42).
+  index the plan declares, and a `slice` of either to a window. Three computed
+  collections read an index, each only in the shape its requirement
+  states. A map whose function reads only the row it is given is composed
+  into the fields or the key (SEARCH-38). A filter whose predicate is a
+  conjunction of terms computed from the row alone and of `===`
+  comparisons of such a value with a parameter gives the index its parts
+  (SEARCH-39). A union reads each input's index when every input's search
+  would read one (SEARCH-42). A map that reads another row, a reference,
+  the viewer, or the context, a filter of any other form, and a union
+  with an input that is not searchable by an index are not lowered this
+  way.
   Over any other computed collection that is not kept, they run on the
   recomputing evaluator, and the compiler reports the call site with the
   reason and whether `Kept` would be accepted (SEARCH-40). The plan's

@@ -41,9 +41,10 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
     dispatcher's second check (EFFECT-11, step 2) stops it, and the sink's
     record is empty.
   - A crash at each step between writing the outbox row and recording the
-    response sends the request at most once to a sink that deduplicates by
-    key, with the same idempotency key each time, and the response is
-    recorded once.
+    response has one effect at a sink that deduplicates by key. The
+    dispatcher may send the request again after a restart (EFFECT-12),
+    always with the same idempotency key, the sink's record shows one
+    request carried out, and the response is recorded once.
   - The same crashes against a sink that does not honor idempotency keys.
     A restart that finds an attempt reserved and no egress record fences
     the request, sends nothing again, shows it to the space's owner, and
@@ -168,4 +169,7 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - M9.1 passes, including after a restart at each step.
 - No request reaches a sink whose ceiling its label does not flow to, in
   any test.
-- M9.4 to M9.6 and M9.8 are merged.
+- M9.3 to M9.6 and M9.8 are merged, and the product's connectors pass
+  the tests of M9.1 that apply to a connector.
+- M9.7 is merged: the two rewritten patterns pass their originals' tests,
+  and their figures are in the record.

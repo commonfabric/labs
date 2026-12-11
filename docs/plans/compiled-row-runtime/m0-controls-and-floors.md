@@ -19,7 +19,9 @@ not all end where the targets end.
 ## Work packages
 
 Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
-0.5 needs 0.1, 0.2, and 0.3. 0.7 needs 0.6. 0.8 needs all of them.
+0.5 needs 0.1, 0.2, 0.3, and 0.6, because the controls are taken on the
+reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
+0.6. 0.8 needs all of them.
 
 ### M0.1 The harness runs under the target conditions
 
@@ -102,14 +104,15 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - [ ] **Goal.** Today's runtime's figure for every end-to-end target and
       every server operation with a counterpart is taken at one commit,
       with median, 95th percentile, and sample counts, by benchmarks that
-      the results script of M0.8 runs.
+      run from one command. M0.8's results script, which is written
+      after this package, calls that command.
 - **Read first.** TGT-1, TGT-6, TGT-8, TGT-11, TGT-12, TGT-37.
 - **Role.** Measurer.
 - **Rules.** This package writes no record of its own. A figure is held in
   one record (TGT-37), and for the controls that record is M0.8's.
 - **Done when.** Every control runs from one command under the stated
   conditions, and the measurer has written, for each figure, what it
-  exercises and what it leaves out, in the form M0.8's record takes.
+  exercises and what it leaves out, in the form TGT-37 gives a record.
 
 ### M0.6 The reference machine
 
@@ -118,6 +121,18 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
   machine and gives the procedure, and the test.
+- **Tests.** T-TGT-5, as two checks. The device-level check traces the
+  storage device while the store's sync call runs, and passes when each
+  call sends the device a command to flush its write cache: `F_FULLFSYNC`
+  on macOS, and a flush or a forced-unit-access write seen in the block
+  layer's trace on Linux. The power-loss check runs a writer that appends
+  numbered records, syncs after each, and reports each number to a second
+  machine only after the sync returns. Power to the machine is cut at a
+  random moment by a switched outlet, 20 times. After each restart every
+  number the second machine received is in the file. Where power cannot
+  be cut, as on a hosted machine, the document says so, the device-level
+  check stands alone, and the record states that the power-loss check was
+  not run.
 - **Rules.** The machine is the host the controls of this milestone run
   on. The document records its processor, memory, storage, operating
   system, and the measured time of its sync call.
@@ -199,6 +214,19 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   | A nearest window over 50,000 vectors in memory | F19 |
   | The same through the vector index | F20, or F23 where the vectors are an ordinary table (M4.10) |
   | One event that writes a searched field and its vector | F5 + F21 |
+  | Cold open of a list of 1,000 messages of 10 plans | F16 + F9 + F1 in SQLite + F17 |
+  | The same when the 50 messages are of 50 plans and the client holds none of them | F16 + F9 + F1 in SQLite + F17. The plans come in the same response, so no round trip is added. |
+  | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan | F1 in memory |
+  | Wake that board from parked on disk, and return its first window | F9 for one file + F1 in SQLite |
+  | One event that changes a topic's title, through the durable commit, with the board's order updated | F5 + F6 |
+  | Adding a topic of a plan the space does not hold | F5 + F6. The shape check is a comparison of two stored shapes and has no floor of its own; its time is reported apart. |
+  | Shared edit of a topic of a plan the second viewer's client does not hold | F16 + F5 + F6 + F15 |
+  | A person's own keystroke shown in their editor | F5 in the WebAssembly build + F15 |
+  | An edit, durable on the server, with the anchors after it moved | F5 + F6 |
+  | One person's edit shown in another person's editor | F16 + F5 + F6 + F15 |
+  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F15 |
+  | Cold open of the note to an editor that accepts typing | F16 + F9 + F1 in SQLite + F17 |
+  | A caret shown in another person's editor | F16. Nothing is stored, so no commit is in the floor. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their

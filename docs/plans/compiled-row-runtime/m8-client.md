@@ -117,7 +117,8 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
 ### M8.8 The UI package and the shell without the replaced packages
 
 - [ ] **Goal.** `runtime/ui` and the shell's views build with no import of
-      `runtime-client`, `runner`, or `html`.
+      `runtime-client`, `runner`, or `html`, apart from the components
+      listed for removal.
 - **Read first.** The overview's table of what is replaced and what is
   kept. Client and rendering: CLIENT-9 to CLIENT-12.
 - **Files owned.** A new interface package in `base/` that names a handle
@@ -127,10 +128,15 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
 - **Rules.** Today's renderer provides the interface from cells, and the
   new client provides it from the core, so a component has one source and
   both runtimes use it until M12. A component that exists only to show a
-  cell or a piece is listed for removal and is not moved. Nothing here
+  cell or a piece is not moved. It is named in a removal list kept beside
+  the check, keeps its imports while today's runtime uses it, and is
+  deleted with that runtime in [M12](m12-cutover.md). The list only
+  shrinks: the check fails when a file is added to it after this package
+  merges. Nothing here
   changes what a component does under today's runtime.
 - **Done when.** A check fails on an import of a replaced package from
-  either tree, and every component's existing tests pass under today's
+  either tree by a file that is not on the removal list, and every
+  component's existing tests pass under today's
   renderer through the interface.
 
 ### M8.9 The shared editor and presence
