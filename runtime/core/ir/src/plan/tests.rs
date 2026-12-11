@@ -532,7 +532,7 @@ fn generated_plan(seed: u32) -> Plan {
                 events: BTreeMap::from([(
                     "click".into(),
                     EventBinding {
-                        handler: HANDLER,
+                        target: EventBindingTarget::Handler { handler: HANDLER },
                         argument_row_type: ROW,
                         arguments: BTreeMap::from([(
                             FIELD,
@@ -670,6 +670,142 @@ fn generated_plans_round_trip_each_section() {
         let executable = encode_executable(&plan.executable).unwrap();
         assert!(bytes.starts_with(&executable));
         assert_eq!(decode_executable(&executable).unwrap(), plan.executable);
+    }
+}
+
+#[test]
+fn derived_operators_and_output_traces_encode_permanent_sites() {
+    let site = SiteId(std::array::from_fn(|i| 0xa0 + i as u8));
+    let key = FunctionId(1);
+    for (operator, identity, operator_prefix, trace_prefix) in [
+        (
+            Operator::Join {
+                left: edge(0),
+                right: edge(1),
+                on: vec![],
+                kind: JoinKind::Inner,
+                site,
+            },
+            ElementIdentity::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                site,
+            },
+            &[5, 0, 7, 1, 7, 0, 0][..],
+            &[2, 0, 1][..],
+        ),
+        (
+            Operator::Group {
+                from: edge(1),
+                key,
+                aggregates: BTreeMap::new(),
+                site,
+            },
+            ElementIdentity::Group { key, site },
+            &[6, 1, 7, 1, 0],
+            &[3, 1],
+        ),
+        (
+            Operator::Distinct {
+                from: edge(1),
+                key,
+                site,
+            },
+            ElementIdentity::Distinct { key, site },
+            &[13, 1, 7, 1],
+            &[4, 1],
+        ),
+        (
+            Operator::Map {
+                from: edge(1),
+                function: FunctionId(0),
+                sub_key: Some(SubKey { key, site }),
+            },
+            ElementIdentity::SubKey {
+                from: NodeId(1),
+                key,
+                site,
+            },
+            &[4, 1, 7, 0, 1, 1],
+            &[5, 1, 1],
+        ),
+    ] {
+        let mut plan = generated_plan(1);
+        let query = plan.executable.queries.get_mut(&QUERY).unwrap();
+        query.nodes[2].operator = operator;
+        query.identity = identity;
+
+        let bytes = encode_plan(&plan).unwrap();
+        for prefix in [operator_prefix, trace_prefix] {
+            let expected = [prefix, site.0.as_slice()].concat();
+            assert!(
+                bytes
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+            );
+        }
+        assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    }
+}
+
+#[test]
+fn template_events_encode_local_handlers_and_passed_references() {
+    let verb = InputId(130);
+    let writable_column = FieldId(3);
+    let mut plan = generated_plan(1);
+    let verb_type = TypeId(plan.executable.types.len() as u32);
+    plan.executable.types.push(TypeDef::Reference {
+        kind: RefKind::Verb {
+            signature: TypeId(8),
+        },
+    });
+    plan.executable.inputs.insert(
+        verb,
+        InputDef {
+            ty: verb_type,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let TypeDef::Row { fields } = &mut plan.executable.types[ROW.0 as usize] else {
+        panic!("expected a row");
+    };
+    fields.insert(writable_column, typed(9));
+
+    for (target, prefix) in [
+        (
+            EventBindingTarget::Handler { handler: HANDLER },
+            &[0, 0][..],
+        ),
+        (
+            EventBindingTarget::VerbRef {
+                reference: Binding::Input { input: verb },
+            },
+            &[1, 0, 130, 1],
+        ),
+        (
+            EventBindingTarget::FieldRef {
+                reference: Binding::Column {
+                    field: writable_column,
+                },
+            },
+            &[2, 4, 3],
+        ),
+    ] {
+        let template = plan.executable.templates.get_mut(&TemplateId(0)).unwrap();
+        let TemplateNode::Element { events, .. } = &mut template.root else {
+            panic!("expected an element");
+        };
+        events.values_mut().next().unwrap().target = target;
+        let bytes = encode_plan(&plan).unwrap();
+        let expected = [b"\x05click".as_slice(), prefix, &[ROW.0 as u8]].concat();
+        assert!(
+            bytes
+                .windows(expected.len())
+                .any(|window| window == expected)
+        );
+        assert_eq!(decode_plan(&bytes).unwrap(), plan);
     }
 }
 
@@ -830,6 +966,131 @@ fn literal_plan(ty: TypeDef, value: Literal) -> Plan {
         value,
     });
     plan
+}
+
+#[test]
+fn null_and_undefined_field_defaults_have_distinct_canonical_bytes() {
+    let mut plan = empty_plan();
+    plan.executable.types = vec![
+        TypeDef::Null,
+        TypeDef::Optional { value: TypeId(0) },
+        TypeDef::Row {
+            fields: BTreeMap::from([(FIELD, typed(1))]),
+        },
+    ];
+    plan.executable.relations.insert(
+        RELATION,
+        RelationDef {
+            row_type: TypeId(2),
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: BTreeMap::from([(
+                FIELD,
+                FieldDef {
+                    ty: typed(1),
+                    nested_path: None,
+                    storage: StorageClass::Packed,
+                    default: Some(ConstantId(0)),
+                    floor: None,
+                    write_ceiling: None,
+                },
+            )]),
+            owner_column: None,
+            policies: RelationPolicies::default(),
+            allow_skip: false,
+            indexes: BTreeMap::new(),
+            source: RelationSource::Stored,
+        },
+    );
+    let empty = encode_plan(&empty_plan()).unwrap();
+    let mut prefix = empty[..71].to_vec();
+    prefix.extend([
+        3, 24, 15, 0, 16, 1, 1, 1, 0, 0, // Types
+        1, 1, 2, 0, 0, 1, // Relation up to its one field
+        1, 1, 0, 0, 0, 0, 1, 0, 0, 0, // Field with default constant 0
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Remaining relation properties
+        0, 0, 0, // Inputs, queries, views
+        1, 0, 1, // One value constant of the optional type
+    ]);
+
+    let mut hashes = Vec::new();
+    for (value, literal) in [
+        (Literal::None, &[15][..]),
+        (
+            Literal::Some {
+                value: Box::new(Literal::Null),
+            },
+            &[16, 18],
+        ),
+    ] {
+        plan.executable.constants = vec![Constant::Value {
+            ty: TypeId(1),
+            value,
+        }];
+        let mut expected = prefix.clone();
+        expected.extend(literal);
+        expected.extend(&empty[77..]); // Functions through the debug flag.
+        assert_eq!(encode_plan(&plan).unwrap(), expected);
+        assert_eq!(decode_plan(&expected).unwrap(), plan);
+        hashes.push(plan_hash(&plan).unwrap());
+    }
+    assert_ne!(hashes[0], hashes[1]);
+
+    let mut missing_payload = prefix.clone();
+    missing_payload.push(16);
+    assert_eq!(
+        decode_plan(&missing_payload),
+        Err(CodecError::UnexpectedEnd)
+    );
+
+    let mut unknown_payload = prefix;
+    unknown_payload.extend([16, 19]);
+    assert_eq!(
+        decode_plan(&unknown_payload),
+        Err(CodecError::UnknownTag(19))
+    );
+}
+
+#[test]
+fn record_literals_preserve_field_order_and_reject_duplicate_ids() {
+    let record = |last_field| {
+        literal_plan(
+            TypeDef::Record {
+                fields: BTreeMap::from([(1, typed(1)), (2, typed(1)), (3, typed(1))]),
+            },
+            Literal::Record {
+                fields: vec![
+                    LiteralField {
+                        field: 2,
+                        value: Literal::Bool { value: true },
+                    },
+                    LiteralField {
+                        field: 1,
+                        value: Literal::Bool { value: false },
+                    },
+                    LiteralField {
+                        field: last_field,
+                        value: Literal::Bool { value: false },
+                    },
+                ],
+            },
+        )
+    };
+    let mut plan = record(3);
+    plan.executable.types.push(TypeDef::Bool);
+    let mut bytes = encode_plan(&plan).unwrap();
+    let record_bytes = [12, 3, 2, 1, 1, 1, 1, 0, 3, 1, 0];
+    let start = bytes
+        .windows(record_bytes.len())
+        .position(|window| window == record_bytes)
+        .unwrap();
+    assert_eq!(decode_plan(&bytes).unwrap(), plan);
+
+    let mut duplicate = record(2);
+    duplicate.executable.types.push(TypeDef::Bool);
+    assert_eq!(encode_plan(&duplicate), Err(CodecError::DuplicateField(2)));
+    bytes[start + 8] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::DuplicateField(2)));
 }
 
 #[test]

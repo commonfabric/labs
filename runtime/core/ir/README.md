@@ -85,7 +85,8 @@ encoded key, including tags and length prefixes. A repeated key or an inversion
 is an error. The encoder orders set and map entries by their bytes. This can
 differ from the iteration order of a Rust tree. Sequences preserve their
 specified order, including operator dependency order, function indices, call
-arguments, window keys, and template children.
+arguments, window keys, and template children. A record literal preserves field
+enumeration order. Both encoding and decoding reject repeated field IDs.
 
 Extended UTF-8 encodes a UTF-16 surrogate pair as the standard four-byte UTF-8
 sequence for its scalar. An unpaired surrogate is encoded in the three-byte form
@@ -126,11 +127,27 @@ former names participate in interface matching as in DATA-34. Source names used
 in diagnostics go in the debug attachment.
 
 An availability type wraps a value type. An optional type represents an absent
-value. Query guards identify which consumer may inspect an unavailable input and
-its reason. An interface relation stores fields that the compiler selects for
-shared reads, with the declared availability types for those fields. The view
-and store rules govern when each member's row is retained and which unavailable
-reasons are durable.
+value (`undefined`) as `Literal::None` (tag 15). A field can hold an explicit
+`null` of type `TypeDef::Null` (tag 24), encoded as `Literal::Null` (tag 18). A
+union with a `Null` case represents a nullable value. An optional value can
+contain null as `Some`, followed by the encoding for the contained value. A
+field default names a typed constant, which preserves these distinctions. A
+field with no default uses the absent `FieldDef::default` entry.
+
+Query guards identify which consumer may inspect an unavailable input and its
+reason. An interface relation stores fields that the compiler selects for shared
+reads, with the declared availability types for those fields. The view and store
+rules govern when each member's row is retained and which unavailable reasons
+are durable.
+
+Template event bindings carry a target and typed arguments. A `Handler` target
+names a local handler. `VerbRef` and `FieldRef` resolve a binding in the
+template's context, such as an input, a row column, or a computed reference.
+Plan verification requires the binding to yield a verb or writable field
+reference respectively, with arguments that match the target. A verb target
+sends the event to the resolved verb. A writable field target directs the write
+to the resolved field. These are the reference destinations in LANG-56 and
+DATA-79.
 
 ## Row identities
 
@@ -138,3 +155,10 @@ The [identity codec and test vectors](vectors/identity/README.md) describe the
 `cfrow1:` format and its one HMAC-SHA-256 minting entry point. The plan hash
 identifies executable plan content. A minted row identity identifies a cause
 within one space.
+
+Joins, groups, distincts, and maps with a sub-key carry a compiler-assigned
+permanent `SiteId` on the operator and in any corresponding query or list
+identity trace. Those copies identify the same site. When minting a
+`Cause::Derived` under DATA-17, the core uses that site and the input identities
+or evaluated key. Node and function indices locate operands in the current plan.
+A trace that forwards an input identity keeps the input's identity.

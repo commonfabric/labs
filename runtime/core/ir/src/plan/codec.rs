@@ -8,6 +8,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+use crate::integer;
+
 use super::{DebugInfo, ExecutablePlan, Plan, PlanHash, Text};
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -28,6 +30,7 @@ pub enum CodecError {
     InvalidFloat,
     InvalidText,
     UnorderedKey,
+    DuplicateField(u32),
     LimitExceeded,
     TrailingBytes,
     InvalidDebugHash,
@@ -193,12 +196,8 @@ impl Writer {
         self.bytes(&[tag])
     }
 
-    fn unsigned(&mut self, mut value: u64) -> Result<()> {
-        while value >= 128 {
-            self.tag((value as u8 & 127) | 128)?;
-            value >>= 7;
-        }
-        self.tag(value as u8)
+    fn unsigned(&mut self, value: u64) -> Result<()> {
+        integer::write_unsigned(value, |byte| self.tag(byte))
     }
 
     fn blob(&mut self, bytes: &[u8]) -> Result<()> {
@@ -269,22 +268,7 @@ impl<'a> Reader<'a> {
     }
 
     fn unsigned(&mut self) -> Result<u64> {
-        let mut value = 0;
-        for shift in (0..64).step_by(7) {
-            let byte = self.tag()?;
-            if shift == 63 && byte > 1 {
-                return Err(CodecError::InvalidInteger);
-            }
-            value |= u64::from(byte & 127) << shift;
-            if byte < 128 {
-                return if shift > 0 && byte == 0 {
-                    Err(CodecError::InvalidInteger)
-                } else {
-                    Ok(value)
-                };
-            }
-        }
-        Err(CodecError::InvalidInteger)
+        integer::read_unsigned(|| self.tag(), CodecError::InvalidInteger)
     }
 
     fn size(&mut self, max: usize) -> Result<usize> {
@@ -367,13 +351,11 @@ impl Wire for u32 {
 
 impl Wire for i64 {
     fn write(&self, writer: &mut Writer) -> Result<()> {
-        let zigzag = ((*self as u64) << 1) ^ ((*self >> 63) as u64);
-        zigzag.write(writer)
+        integer::zigzag_encode(*self).write(writer)
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        let bits = u64::read(reader)?;
-        Ok((bits >> 1) as Self ^ -(bits as Self & 1))
+        Ok(integer::zigzag_decode(u64::read(reader)?))
     }
 }
 

@@ -3,6 +3,8 @@
 use commonfabric_core_oplib::text::Text;
 use sha2::{Digest, Sha256};
 
+use crate::integer;
+
 use super::{
     Arithmetic, Arm, Block, Comparison, Exit, Function, FunctionId, Instruction, Operation,
     Program, Type, Value, ValueId,
@@ -65,12 +67,8 @@ impl Writer {
         self.bytes(&[byte])
     }
 
-    fn unsigned(&mut self, mut number: u64) -> Result<()> {
-        while number >= 128 {
-            self.byte((number as u8 & 127) | 128)?;
-            number >>= 7;
-        }
-        self.byte(number as u8)
+    fn unsigned(&mut self, number: u64) -> Result<()> {
+        integer::write_unsigned(number, |byte| self.byte(byte))
     }
 
     fn list<T>(
@@ -106,7 +104,7 @@ impl Writer {
         self.ty(&value.ty())?;
         match value {
             Value::Bool(value) => self.byte(u8::from(*value)),
-            Value::Int(value) => self.unsigned(((*value as u64) << 1) ^ ((*value >> 63) as u64)),
+            Value::Int(value) => self.unsigned(integer::zigzag_encode(*value)),
             Value::Number(bits) => self.bytes(&number(*bits)?.to_be_bytes()),
             Value::String(units) => {
                 if units.len() > MAX_STRING {
@@ -234,23 +232,7 @@ impl<'a> Reader<'a> {
     }
 
     fn unsigned(&mut self) -> Result<u64> {
-        let mut value = 0_u64;
-        for shift in (0..=63).step_by(7) {
-            let byte = self.byte()?;
-            let part = u64::from(byte & 127);
-            if shift == 63 && part > 1 {
-                return Err(Error::Encoding);
-            }
-            value |= part << shift;
-            if byte < 128 {
-                return if shift != 0 && part == 0 {
-                    Err(Error::Encoding)
-                } else {
-                    Ok(value)
-                };
-            }
-        }
-        Err(Error::Encoding)
+        integer::read_unsigned(|| self.byte(), Error::Encoding)
     }
 
     fn list<T>(&mut self, mut read: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
@@ -287,10 +269,7 @@ impl<'a> Reader<'a> {
                 1 => true,
                 _ => return Err(Error::Encoding),
             }),
-            Type::Int => {
-                let value = self.unsigned()?;
-                Value::Int(((value >> 1) as i64) ^ -((value & 1) as i64))
-            }
+            Type::Int => Value::Int(integer::zigzag_decode(self.unsigned()?)),
             Type::Number => Value::Number(number(u64::from_be_bytes(
                 self.bytes(8)?.try_into().map_err(|_| Error::Encoding)?,
             ))?),
@@ -529,6 +508,36 @@ mod tests {
         ] {
             let encoded = encode(&constant(value)).unwrap();
             assert_eq!(encode(&decode(&encoded).unwrap()).unwrap(), encoded);
+        }
+    }
+
+    #[test]
+    fn scalar_integers_keep_their_minimal_bootstrap_encoding() {
+        let prefix = b"CRSF\x01\x01\x00\x01\x00\x01\x01\x00\x01";
+        let suffix = [3, 0];
+        for (value, payload) in [
+            (-1, &[1][..]),
+            (64, &[128, 1]),
+            (i64::MAX, &[254, 255, 255, 255, 255, 255, 255, 255, 255, 1]),
+            (i64::MIN, &[255, 255, 255, 255, 255, 255, 255, 255, 255, 1]),
+        ] {
+            let expected = [prefix.as_slice(), payload, &suffix].concat();
+            assert_eq!(encode(&constant(Value::Int(value))).unwrap(), expected);
+            let program = decode(&expected).unwrap();
+            let Operation::Constant(Value::Int(decoded)) =
+                program.functions[0].body.instructions[0].operation
+            else {
+                panic!("expected a signed integer constant");
+            };
+            assert_eq!(decoded, value);
+        }
+        for payload in [
+            &[128, 0][..],
+            &[255, 255, 255, 255, 255, 255, 255, 255, 255, 2],
+            &[128; 10],
+        ] {
+            let invalid = [prefix.as_slice(), payload, &suffix].concat();
+            assert_eq!(decode(&invalid).unwrap_err(), Error::Encoding);
         }
     }
 

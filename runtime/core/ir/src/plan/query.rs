@@ -69,21 +69,31 @@ tagged! {
         1 => Input { input: InputId, arguments: BTreeMap<ParameterId, QueryArgument> },
         2 => Lookup { from: QueryEdge, field: FieldId },
         3 => Filter { from: QueryEdge, predicate: FunctionId },
-        4 => Map { from: QueryEdge, function: FunctionId, sub_key: Option<FunctionId> },
-        5 => Join { left: QueryEdge, right: QueryEdge, on: Vec<JoinKey>, kind: JoinKind },
-        6 => Group { from: QueryEdge, key: FunctionId, aggregates: BTreeMap<FieldId, Aggregate> },
+        4 => Map { from: QueryEdge, function: FunctionId, sub_key: Option<SubKey> },
+        5 => Join { left: QueryEdge, right: QueryEdge, on: Vec<JoinKey>, kind: JoinKind,
+                    site: SiteId },
+        6 => Group { from: QueryEdge, key: FunctionId, aggregates: BTreeMap<FieldId, Aggregate>,
+                     site: SiteId },
         7 => Window { from: QueryEdge, spec: Window },
         8 => Union { sources: Vec<QueryEdge> },
         9 => PerRow { from: QueryEdge, sub_plan: SubPlanUseId },
         10 => PerRowRef { from: QueryEdge, pattern: FieldId, sub_plan: SubPlanUseId },
         11 => Members { from: QueryEdge, interface: InterfaceId },
         12 => Apply { sources: Vec<QueryEdge>, function: FunctionId },
-        13 => Distinct { from: QueryEdge, key: FunctionId },
+        13 => Distinct { from: QueryEdge, key: FunctionId, site: SiteId },
         14 => TextSearch { from: QueryEdge, index: SearchIndexId, text: QueryArgument,
                            mode: TextMatch, prefix: bool },
         15 => Nearest { from: QueryEdge, index: SearchIndexId, target: QueryArgument },
         16 => PointRead { relation: RelationId, reference: QueryArgument },
         17 => CollectionPointRead { collection: CollectionSource, reference: QueryArgument },
+    }
+}
+
+record! {
+    /// The key function and permanent identity site for a one-to-many projection.
+    SubKey {
+        key: FunctionId,
+        site: SiteId,
     }
 }
 
@@ -188,13 +198,14 @@ tagged! {
 }
 
 tagged! {
+    /// How an output element obtains its identity. Derived traces carry the operator's site.
     ElementIdentity {
         0 => Untraced,
         1 => Input { from: NodeId },
-        2 => Join { left: NodeId, right: NodeId },
-        3 => Group { key: FunctionId },
-        4 => Distinct { key: FunctionId },
-        5 => SubKey { from: NodeId, key: FunctionId },
+        2 => Join { left: NodeId, right: NodeId, site: SiteId },
+        3 => Group { key: FunctionId, site: SiteId },
+        4 => Distinct { key: FunctionId, site: SiteId },
+        5 => SubKey { from: NodeId, key: FunctionId, site: SiteId },
     }
 }
 

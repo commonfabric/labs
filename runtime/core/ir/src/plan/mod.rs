@@ -38,26 +38,33 @@ macro_rules! record {
 macro_rules! tagged {
     ($(#[$meta:meta])* $name:ident {
         $($tag:literal => $variant:ident $({ $($field:ident: $ty:ty),+ $(,)? })?),* $(,)?
-    }) => {
+    } $(validate $validate:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Debug, Eq, PartialEq)]
         pub enum $name { $($variant $({ $($field: $ty),+ })?),* }
 
         impl Wire for $name {
             fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
-                writer.nested(|writer| match self {
-                    $(Self::$variant $({ $($field),+ })? => {
-                        writer.tag($tag)?;
-                        $($($field.write(writer)?;)+)?
-                        Ok(())
-                    }),*
+                writer.nested(|writer| {
+                    match self {
+                        $(Self::$variant $({ $($field),+ })? => {
+                            writer.tag($tag)?;
+                            $($($field.write(writer)?;)+)?
+                        }),*
+                    }
+                    $(self.$validate()?;)?
+                    Ok(())
                 })
             }
 
             fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
-                reader.nested(|reader| match reader.tag()? {
-                    $($tag => Ok(Self::$variant $({ $($field: <$ty>::read(reader)?),+ })?)),*,
-                    tag => Err(CodecError::UnknownTag(tag)),
+                reader.nested(|reader| {
+                    let value = match reader.tag()? {
+                        $($tag => Self::$variant $({ $($field: <$ty>::read(reader)?),+ })?),*,
+                        tag => return Err(CodecError::UnknownTag(tag)),
+                    };
+                    $(value.$validate()?;)?
+                    Ok(value)
                 })
             }
         }
@@ -178,6 +185,7 @@ tagged! {
         21 => Available { value: TypeId },
         22 => UnavailableReason,
         23 => Vector { source: VectorSource },
+        24 => Null,
     }
 }
 
@@ -373,6 +381,21 @@ tagged! {
         15 => None,
         16 => Some { value: Box<Literal> },
         17 => Vector { origin: VectorOrigin, components: Vec<Component> },
+        18 => Null,
+    } validate validate_record_fields
+}
+
+impl Literal {
+    fn validate_record_fields(&self) -> Result<(), CodecError> {
+        if let Self::Record { fields } = self {
+            let mut seen = BTreeSet::new();
+            for field in fields {
+                if !seen.insert(field.field) {
+                    return Err(CodecError::DuplicateField(field.field));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -79,6 +79,7 @@ pub enum Partition<'a> {
 /// The comparable scalar and tuple keys supported by this identity codec.
 pub enum IdentityKey<'a> {
     Absent,
+    Null,
     Boolean(bool),
     Integer(i64),
     Number(f64),
@@ -263,6 +264,7 @@ fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
 fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
     match key {
         IdentityKey::Absent => out(&[0]),
+        IdentityKey::Null => out(&[12]),
         IdentityKey::Boolean(b) => out(&[1, u8::from(*b)]),
         IdentityKey::Integer(i) => {
             out(&[2]);

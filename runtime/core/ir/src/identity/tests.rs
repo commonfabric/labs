@@ -152,6 +152,20 @@ fn matches_independent_canonical_cause_and_digest_vectors() {
             },
         ),
         (
+            "derived-null",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Null),
+            },
+        ),
+        (
+            "derived-null-other-site",
+            Cause::Derived {
+                site: SiteId([0xa1; 32]),
+                from: Derivation::Group(IdentityKey::Null),
+            },
+        ),
+        (
             "derived-group",
             Cause::Derived {
                 site,

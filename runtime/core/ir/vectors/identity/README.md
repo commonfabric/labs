@@ -38,7 +38,9 @@ unsigned 32-bit scale, both big-endian. Trailing decimal zeros are removed while
 the scale is positive. Zero has scale zero. Tag 8 is a principal in the
 partition-key encoding. Tag 9 is bytes, with a 64-bit big-endian byte count
 followed by the bytes. Tags 10 and 11 are time and date respectively, each a
-signed 64-bit big-endian integer.
+signed 64-bit big-endian integer. Tag 12 encodes an explicit null. Absence
+(tag 0) and null (tag 12) each have an empty payload and yield different
+identities at the same derivation site.
 
 Applications use the Created cause with their own permanent site. Per-row and
 nested state use the State cause with the opaque identity of the owner. Tuple

@@ -57,12 +57,21 @@ tagged! {
 
 record! {
     EventBinding {
-        handler: HandlerId,
+        target: EventBindingTarget,
         argument_row_type: TypeId,
         arguments: BTreeMap<FieldId, EventArgument>,
         lookups: Vec<EventLookup>,
         session_reads: BTreeSet<FieldUse>,
         prediction: Prediction,
+    }
+}
+
+tagged! {
+    /// The destination of a gesture. Reference bindings are resolved in the template's context.
+    EventBindingTarget {
+        0 => Handler { handler: HandlerId },
+        1 => VerbRef { reference: Binding },
+        2 => FieldRef { reference: Binding },
     }
 }
 
