@@ -124,6 +124,7 @@ If the server accepts the protocol, it returns:
     "patternLifecycle": true,
     "patternLifecycleOrigins": true,
     "patternLifecycleScopes": true,
+    "patternLifecycleRevisions": true,
     "servedRequests": true,
     "spaceInvites": true,
     "spaceInvitesRevision": true,
@@ -467,6 +468,13 @@ held at a user or session scope (section 4.3.10). It is build-inherent. It
 defaults to `false` when absent, from an older server that ignores `scope` and
 changes the piece's space instance; a client then sends no scoped request. Only
 the server advertises it, and a client's `hello` leaves it out.
+
+`patternLifecycleRevisions` advertises that `setsrc` takes `expectedRevision`,
+the revision the piece's source log must still end at, and `revisionId`, the id
+the revision it appends gets (section 4.3.10). It is build-inherent. It defaults
+to `false` when absent, from an older server that drops both, so it would hold
+the update to neither and record an id of its own; a client then sends neither.
+Only the server advertises it, and a client's `hello` leaves it out.
 
 `servedRequests` advertises that the server takes `served` requests (section
 4.3.12), the crossings another process of its deployment sends it as the owner
@@ -943,6 +951,7 @@ interface HelloMessage {
     patternLifecycle?: boolean;
     patternLifecycleOrigins?: boolean;
     patternLifecycleScopes?: boolean;
+    patternLifecycleRevisions?: boolean;
     servedRequests?: boolean;
     spaceInvites?: boolean;
     spaceInvitesRevision?: boolean;

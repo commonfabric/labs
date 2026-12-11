@@ -1828,6 +1828,42 @@ before it checks the pin, and an update refused inside its window has compiled
 and stored it. That changes nothing the piece runs. `--check` takes the pin too,
 and refuses a piece off it with exit status 3.
 
+`--expect-revision <revision>` pins the update to the revision the piece's
+source log ends at, as `cf piece getsrc --json` and
+`cf piece inspect --pattern-identity --json` report it (`revisionId`), or to an
+empty log with `none` (a piece whose `getsrc --json` prints no `revisionId`).
+Every write to a piece's source appends a revision with an id of its own, so
+this pin catches what the pattern pin cannot: a piece another writer moved off
+the pattern and back since the caller read it, or wrote again on the same
+pattern before the update read it. It is compared when the update reads the
+piece, and the commit then refuses any write to the source after that read, as
+for `--expect`; a refusal is the same line on stderr with exit status 3, naming
+where the log ends when the read finds it moved. It says nothing about who wrote
+a revision, and nothing about a write that changes a piece's pattern without
+appending a revision, which is why a caller that pins the revision also pins the
+pattern. It may be given with `--expect` or alone, and `--check` takes it too.
+
+`--revision-id <id>` records the update as the revision with that id in place of
+a fresh random one: 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting
+with a letter or a digit, and not `none`. Any other id is a usage error, and
+nothing is sent. A piece whose source log already holds the id is refused with
+exit status 3, leaving the piece's source as it was, checked when the update
+reads the piece and again in the commit. A caller that chose the id before
+writing knows, after losing the answer, whether the write landed: the id is in
+the log (`cf piece restore --json`) if and only if it did, unless another writer
+chose the same id, and it is the log's end (`getsrc --json`'s `revisionId`) if
+nothing wrote after it. Retrying the same write pinned with `--expect-revision`
+on the revision first read is refused, since the log no longer ends there;
+retrying it unpinned is refused because the id is held. The id is the caller's
+word, not a proof of who wrote: another writer may choose any id the log does
+not hold yet. `--check` refuses an id the log holds.
+
+On a serving deployment both flags travel with the `setsrc` verb, and the
+serving runtime checks them as this process does. A deployment whose memory
+server does not advertise `patternLifecycleRevisions` would drop both, so the
+command sends nothing to it, refuses as `revision-unsupported`, and ends with
+exit status 1.
+
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,
 `origin` when the update records one, and `refresh`, which is
