@@ -3509,6 +3509,7 @@ export class WaveAccumulator
     // A refused batch carrying several units' writes is isolated as a home
     // rejection naming no operation is (below): the later half withdraws,
     // and the batches not yet landed are built again from what survives.
+    // A refused batch carrying one unit's writes withdraws that unit alone.
     const foreignSeqs = new Map<string, number>();
     let foreignRebuild = true;
     while (foreignRebuild) {
@@ -3547,13 +3548,38 @@ export class WaveAccumulator
           }
           logger.warn("wave-foreign-commit-failed", () => [
             `foreign provisioning commit to ${batch.space} failed; ` +
-            "home commit withheld (protocol.md §2b)",
+            "home commit withheld from the runs it carries (protocol.md §2b)",
             result.error,
           ]);
-          this.#abortAfterForeignFailure(outcome);
-          this.#noteIsolatedRejection(outcome, units[0]);
-          outcome.aborted = "foreign-commit-failed";
-          return outcome;
+          if (units.length === 0) {
+            this.#abortAfterForeignFailure(outcome);
+            outcome.aborted = "foreign-commit-failed";
+            return outcome;
+          }
+          // The one unit the batch carries withdraws whole, its home writes
+          // included, and the rest of the wave goes on without it. A
+          // deterministic refusal naming an operation ends its event, as at
+          // home; any other is held to the failed-state budget.
+          for (const contribution of units[0]) withdrawWhole(contribution);
+          const epoch = TERMINAL_REJECTION_EPOCHS[result.error.name];
+          const served = this.#servedEventOfUnit(units[0]);
+          if (
+            epoch !== undefined &&
+            Number.isInteger(result.error.failedOperation) &&
+            served !== undefined
+          ) {
+            outcome.provenNoCommitDeliveryFailures.push({
+              ...served,
+              failureClass: "protocol",
+              recoveryEpoch: epoch,
+              permanentEvidence: true,
+            });
+          } else {
+            this.#noteIsolatedRejection(outcome, units[0]);
+          }
+          await resolveConflicts();
+          foreignRebuild = true;
+          break;
         }
         foreignSeqs.set(key, result.ok.seq);
         // The warm request's payload (serving-loop.md §1; RULED
@@ -4257,10 +4283,7 @@ export class WaveAccumulator
    */
   #servedEventOf(
     contribution: WaveContribution | undefined,
-  ): {
-    eventId: string;
-    streamEntry: { sidecarId: string; index: number; seq: number };
-  } | undefined {
+  ): WaveCommitOutcome["isolatedRejections"][number] | undefined {
     const context = contribution?.context;
     const eventId = context?.eventId;
     if (context?.kind !== "event-handler" || eventId === undefined) {
@@ -4274,23 +4297,29 @@ export class WaveAccumulator
     return streamEntry === undefined ? undefined : { eventId, streamEntry };
   }
 
+  /** The served event of the first contribution of `unit` that delivers
+   * one, as `#servedEventOf()` gives it. */
+  #servedEventOfUnit(
+    unit: readonly WaveContribution[] | undefined,
+  ): WaveCommitOutcome["isolatedRejections"][number] | undefined {
+    for (const contribution of unit ?? []) {
+      const served = this.#servedEventOf(contribution);
+      if (served !== undefined) return served;
+    }
+    return undefined;
+  }
+
   /**
-   * Records in `outcome` the served event of `unit`, the one unit left in a
-   * wave whose commit was rejected without naming an operation, for the
-   * serving loop to hold to the failed-state budget. A unit with no served
-   * event records nothing.
+   * Records in `outcome` the served event of `unit`, a unit the sink refused
+   * on its own without naming an operation, for the serving loop to hold to
+   * the failed-state budget. A unit with no served event records nothing.
    */
   #noteIsolatedRejection(
     outcome: WaveCommitOutcome,
     unit: readonly WaveContribution[] | undefined,
   ): void {
-    for (const contribution of unit ?? []) {
-      const served = this.#servedEventOf(contribution);
-      if (served !== undefined) {
-        outcome.isolatedRejections.push(served);
-        return;
-      }
-    }
+    const served = this.#servedEventOfUnit(unit);
+    if (served !== undefined) outcome.isolatedRejections.push(served);
   }
 
   /**

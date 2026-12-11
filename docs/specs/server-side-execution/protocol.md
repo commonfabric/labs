@@ -699,12 +699,13 @@ relocated into the wave's commit step:
   which commits it as the host's own sink would have, under this row's
   delegated admission, and reports it to its own server, where the
   warm notice activates the target; the host reports nothing for it.
-- Failure: foreign fails ⇒ home never commits ⇒ the event stays
-  unconsequenced and replays. A refused batch carrying several events'
-  writes is first isolated to the one whose writes the owner refuses
-  (serving-loop.md §3d), so the others commit or replay, and that event
-  is held to the failed-state budget of events.md §5 until a retry
-  commits it or it is covered for attention. Through the route, the
+- Failure: foreign fails ⇒ that event's home writes never commit ⇒ the
+  event stays unconsequenced and replays. A refused batch carrying
+  several events' writes is first isolated to the one whose writes the
+  owner refuses (serving-loop.md §3d), and the rest of the wave commits.
+  That event is held to the failed-state budget of events.md §5 until a
+  retry commits it or it is covered for attention, or ends at once for a
+  deterministic refusal naming its operation. Through the route, the
   owner's `refused` answer, `unavailable`, `internal` and a transport
   failure are each this failure. A reply lost after the owner applied
   the batch leaves the state a crash between the halves leaves, and the

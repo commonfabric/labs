@@ -2651,7 +2651,11 @@ the failed-state budget of events.md §5 as a `commit-finalization`
 failure of class `unknown` rather than replaying it in every wave. A
 foreign provisioning batch the sink refuses is isolated the same way
 among the units whose writes it carries, and a batch that has landed is
-not sent again.
+not sent again. Once the refused batch carries one unit's writes, that
+unit withdraws whole, its home writes included, and the rest of the wave
+goes on to the home commit: its served event is held to the failed-state
+budget the same way, or ends at once when the refusal is a deterministic
+one naming its operation, as a home refusal does.
 
 A home wave commit writes at most one physical SQLite database. After
 conflict resolution, the databases the surviving contributions write take
@@ -2884,9 +2888,9 @@ refuses a commit carrying such an operation (protocol.md §2), and the
 sink refuses a foreign batch carrying one, each naming the operation.
 The wave attributes a named refusal of its home batch to the one event
 that wrote it, as it does a row-label refusal; a foreign batch's
-refusal is isolated to the event whose crossing it refuses, and that
-event takes the ordinary foreign-failure path (home withheld, every
-event requeued, the isolated one held to its failed-state budget). A served `.inSpace()` target's genesis is untouched by
+refusal is isolated to the event whose crossing it refuses, which
+withdraws whole and ends as the home refusal's event does, while the
+rest of the wave commits. A served `.inSpace()` target's genesis is untouched by
 all of this: `Runtime.createSpace` signs it as the new space's own key
 over an ordinary session of its own, which reaches the space's owner
 where the host has a route (protocol.md §2b), never through a wave.
