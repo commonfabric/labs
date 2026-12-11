@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Build 57 handover](development/2026-12-11-compiled-row-build-57-handover.md) — the serving revision, cutover evidence, reproducible sample install and unmerged work for the next implementer.
 - [Replayable draws, mutable handler locals and UTF-16 labels](development/2026-12-11-compiled-row-handler-sampling-and-local-values.md)
 - [Moving the shared demo to the authored FabriChat composer](development/2026-12-11-compiled-row-fabrichat-cutover.md)
 - [Sending FabriChat drafts and preparing route labels](development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md)

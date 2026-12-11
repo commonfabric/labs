@@ -8,6 +8,10 @@ uses the numbered headings from each plan. Update the evidence notes in
 `runtime/row-client/update-progress.py` and run that script to refresh the
 standalone HTML. Its `--check` option verifies the saved chart.
 
+The [Build 57 handover](../../history/development/2026-12-11-compiled-row-build-57-handover.md)
+records the deployed revision, recovery location and candidate patches for the
+next language and performance work.
+
 The fork prioritizes author-visible language capabilities and measured performance.
 Implement and measure the ordinary path first. Record additional access-change
 and update combinations as follow-up work. Replace workload-specific behavior
