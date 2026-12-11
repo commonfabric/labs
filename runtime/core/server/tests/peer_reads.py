@@ -163,11 +163,16 @@ def measure_pushdown(relay, consumer, key, source_http, prefix, owner, host, mea
         assert reply["rows"] == [{"12": 2}, {"12": 1}], reply
         assert reply["position"] == 2
         last_measure = [line for line in measured.read_text().splitlines() if line.startswith("row-peer-export ")][-1]
-        assert "examined=50" in last_measure and "fullscan=0" in last_measure, last_measure
-        counts.append((last_measure, len(reply["rows"]), relay.bytes_forwarded - offset))
+        metrics = {name: int(value) for name, value in
+                   (item.split("=") for item in last_measure.split()[1:])}
+        assert metrics["examined"] == 50 and metrics["fullscan"] == metrics["sorts"] == 0, metrics
+        # A taller B-tree can add a page lookup for the same indexed window.
+        assert metrics["page-hits"] + metrics["page-misses"] <= metrics["examined"], metrics
+        counts.append((metrics["steps"], len(reply["rows"]), relay.bytes_forwarded - offset))
+        print(f"{source_size} source rows: {metrics}")
     assert relay.opens == connections, "Expected one warmed mTLS connection"
     assert counts[0] == counts[1], counts
-    print(f"100 vs 10000 source rows: {counts[0]} (source metrics, records, encrypted bytes)")
+    print(f"100 vs 10000 source rows: {counts[0]} (VM steps, records, encrypted bytes)")
 
 
 

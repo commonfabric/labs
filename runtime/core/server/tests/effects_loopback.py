@@ -381,7 +381,7 @@ def scheduled(binary, root, idempotent):
             assert action(port, "/api/event", cookie, send) == receipt
             assert server.calls.empty()
             with connect(database, "ro") as db:
-                assert db.execute("SELECT COUNT(*) FROM rows WHERE workload='loopback-effect'").fetchone() == (1,)
+                assert db.execute("SELECT COUNT(*) FROM row_values WHERE workload='loopback-effect'").fetchone() == (1,)
                 assert db.execute("SELECT id,done FROM crr_scheduled_effect").fetchone() == (effect_id, 0)
                 assert db.execute("SELECT COUNT(*) FROM crr_effect_attempt").fetchone() == (0,)
             process.kill()

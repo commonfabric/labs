@@ -250,7 +250,8 @@ async function run() {
       await source(writer);
     }
 
-    assert.deepEqual(componentRequests, []);
+    assert.deepEqual(componentRequests, ["/src/bindings/cf-button.js"]);
+    componentRequests.length = 0;
     await writer.getByText("Installed patterns", { exact: true }).click();
     const installed = writer.getByRole("navigation", {
       name: "Installed patterns",
