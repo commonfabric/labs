@@ -305,9 +305,18 @@ export interface ManagerStreamEvent {
   container?: Cell<ChatContainer>;
 
   /**
+   * Whether a `joinRoom` only brings a room this user's chats list up to
+   * date, and leaves any other room, unlisted or forgotten, as it is, as the
+   * join a write in the room sends does. Such a join that names a request
+   * records it refused for a room the chats don't list.
+   */
+  ifListed?: boolean;
+
+  /**
    * Whether a `joinRoom` comes from a message or a reaction the user sent in
    * the room, which leaves the title the catalog lists an already listed room
-   * under as it is.
+   * under as it is. Such a join is marked `ifListed` as well, whether the
+   * event says so or not.
    */
   messageAct?: boolean;
 
@@ -1667,15 +1676,26 @@ const performManagerAct = (
   // records nothing either: a caller may send one each time the person
   // enters the room. A room the catalog lists with no membership, as one
   // listed before memberships were recorded is, gets its membership from the
-  // first such join that no message or reaction sent, as a visit sends; a
-  // message or a reaction leaves it as it is.
+  // first such join not marked `ifListed`, as a visit sends; one marked so
+  // leaves it as it is. A join marked `ifListed`, as a write in the room
+  // sends, or `messageAct`, makes no other room one of this user's chats: an
+  // unlisted room stays unlisted, and a forgotten one stays forgotten.
   const joinedSpace = spaceOf(room);
-  if (
-    act === "joinRoom" && event?.requestId === undefined &&
-    (membership?.state === "saved" ||
-      (membership === undefined && event?.messageAct === true &&
-        listsRoomIn(catalog.get(), joinedSpace)))
-  ) {
+  const ifListed = act === "joinRoom" &&
+    (event?.ifListed === true || event?.messageAct === true);
+  const listed = membership?.state === "saved" ||
+    (membership === undefined && ifListed &&
+      listsRoomIn(catalog.get(), joinedSpace));
+  if (ifListed && !listed) {
+    if (event?.requestId !== undefined) {
+      recordOutcome(state, requestId, {
+        status: "refused",
+        reason: "The room isn't among this user's chats.",
+      });
+    }
+    return;
+  }
+  if (act === "joinRoom" && event?.requestId === undefined && listed) {
     // Every message and reaction in the room sends one of these, and none of
     // them changes the room's title, so those leave the room unread: a
     // message's carries where the conversation stands, which the membership
@@ -2264,10 +2284,11 @@ export interface FabriChatManagerOutput {
 
   /**
    * Makes a room this user has entered one of their chats: lists it, or
-   * lists it again once forgotten, and adds them to its participants. A room
-   * their chats list already keeps its membership as it is; a join that no
-   * message or reaction sent brings its catalog title up to date with the
-   * room's.
+   * lists it again once forgotten. A room their chats list already keeps its
+   * membership as it is; a join that no message or reaction sent brings its
+   * catalog title up to date with the room's. A join marked `ifListed`, as a
+   * write in the room sends, only brings a listed room up to date, and lists
+   * no other.
    */
   joinRoom: Stream<ManagerStreamEvent>;
 

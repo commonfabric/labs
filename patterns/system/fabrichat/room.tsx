@@ -343,7 +343,7 @@ export interface OfferRoomRequest {
 
 /**
  * The part of the viewer's manager a room reaches: what it tells a member it
- * admits through, and what it tells of the viewer joining it.
+ * admits through, and what it tells of the viewer writing in it.
  */
 export interface RoomManager extends JoiningManager {
   /** Offers the room to a member, and records how it told them. */
