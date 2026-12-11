@@ -59,6 +59,7 @@ const DIRS = [
   "base/logger",
   "runtime/memory",
   "runtime/navigation",
+  "base/pattern-compiler",
   "base/pattern-contract",
   "base/pattern-language",
   "patterns/apps/annotation",

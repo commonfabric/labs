@@ -1,45 +1,89 @@
 # Compiled row authoring types
 
-Import declarations from `@commonfabric/pattern-language`. The TypeScript
-compiler checks the shapes in the source. The language checker and runtime
-handle symbol resolution, reference provenance, default and scope semantics, and
-policy enforcement. The package uses the policy definitions in
-`@commonfabric/api/cfc-authoring`.
+Import declarations from `@commonfabric/pattern-language`. TypeScript checks
+assignability and the data types visible at these declarations. The planned
+[L.3 strict checker](../../docs/plans/compiled-row-runtime/language-lane.md#l3-the-strict-checker)
+checks the source against the compiled-row language rules, including
+restrictions on stored values, symbol resolution, and reference provenance.
+Those rules disallow `any` and reserve `unknown` for opaque values. The package
+uses the policy definitions in `@commonfabric/api/cfc-authoring`.
 
-The compiled-row specification uses `undefined` for an empty field (LANG-17) and
-leaves `null` open. The declarations preserve nullable types while the L.3
-checker owns which resolved field types and field-reference wrappers are
-admitted. The TypeScript creation input can omit a defaulted field whose type
-has a non-null member.
+The authoring declarations use `undefined` as the empty stored value. They
+reject nullable data types where TypeScript can see them, including in rows,
+inputs, outputs, event payloads, and query parameters. `null` remains a distinct
+JavaScript value inside functions and in decoded external data. Map it to
+`undefined` or another permitted value before passing it into stored state.
+Creation inputs may omit fields whose types include `undefined` or declare a
+`Default<T, Value>`.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an
-annotated body. The `pattern<Input>(body)` spelling can type-check a standalone
-body. TypeScript uses the default output type when the caller supplies only the
-first type argument.
+annotated input parameter. With inference, the check walks the body's full
+inferred return type. When `Output` declares fields, TypeScript checks each
+union branch against its declared types. Fields declared as `object`, `unknown`,
+or `any` get a recursive stored-value context, including in nested records and
+arrays. Fields can use interfaces, including nested interfaces and arrays of
+interfaces. A body can omit optional fields and include `[UI]` alongside its
+declared fields. TypeScript compares an unannotated callback's return type
+structurally, so extra fields can pass when the declared fields match. Use an
+explicit return annotation or `satisfies` on the returned record literal to
+check for excess properties.
 
-TSX sources use the package's declaration-only JSX entry with `@jsxImportSource`
-and `@jsxImportSourceTypes` pragmas. It recognizes the existing intrinsic
-components and accepts a typed pattern in a JSX tag. A future plain-evaluation
-harness supplies the runtime bindings for patterns, handlers, field references,
-JSX, and embedding requests.
+With `pattern<Input>(body)`, the exposed output type is `object`. A body whose
+output type declares no keys can return arbitrary stored fields alongside
+`[UI]`. The contextual return type checks those fields recursively.
+
+A handler body finishes synchronously and returns `void` or `undefined`.
+`Verb<Event>` is callable only when the event type passes the stored data check.
+
+TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
+package's JSX declarations. Put an instance from `Members<Interface>` in JSX as
+`{member}`. Use a `PatternRef<Input, Output>` in a field or input to hold a
+pattern by its remaining inputs and minimum outputs. Call
+`kind.bind({ field: value })` to bind an input and remove it from the remaining
+inputs. A pattern call returns an `InstanceRef<Output>`. In JSX, a reference
+taken from a row may appear as `<row.kind ... />`; `PerRowRef<Input, Output>`
+names the same type at such a site.
+
+When binding a union, every branch must supply the same keys so the remaining
+inputs are known at the next call.
+
+Read a point by its row reference. For example, a collection lookup may use
+`rows.find((row) => row === selected)`. Nested records, arrays of values, and
+tagged unions are ordinary TypeScript field types. A policy type can wrap a
+nested field independently of its parent.
+
+`InterfaceRow<Interface>` represents independently available fields from an
+interface relation. An `Available<T>` field holds `T` or an unavailable reason,
+including when `T` legitimately includes `undefined`. Use `isPending`,
+`isSyncing`, `isRefused`, `hasError`, or `isObsolete` to inspect a reason. Error
+and obsolete reasons are the ones that can expose a message. The
+plain-evaluation harness shares these guards.
 
 ## Search reference
 
 `searchText` and `nearest` consume the rows supplied by the caller. `toVector`
 constructs the finite, single-precision numeric vectors accepted by `nearest`.
-The plain-evaluation harness supplies rows readable by its viewer. Search
-operates on that input, and the verifier and storage paths decide its labels and
-refusals.
+Give the reference functions the rows readable by the fixture's viewer.
+Embedding requests need supplied responses. In a test, use
+`createEmbedForTestingOnly` from the package's `/for-testing-only` entry to
+create an `embed` function for fixture responses. The same sink can have vectors
+from more than one model, so `nearest` compares the target's model and dimension
+before measuring distance.
 
 The tokenizer uses Unicode 17.0.0 data from the
 [versioned character database](https://www.unicode.org/Public/17.0.0/ucd/). The
 generated JSON contains category bounds, script bounds, canonical
 decompositions, and full case-fold mappings. The Unicode license accompanies the
 tables. Run `python3 scripts/generate-unicode.py` from this package to rebuild
-them. Token ranges include an adjacent combining mark in its preceding token so
-a highlight covers the original accented character. A repeated final query term
-still gets prefix matching when prefix mode is on.
+the JSON. The tokenizer source also holds the nonzero canonical combining
+classes and the script ranges intersected with the letter or number categories.
+Those come from the same version of
+[`UnicodeData.txt`](https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt)
+and [`Scripts.txt`](https://www.unicode.org/Public/17.0.0/ucd/Scripts.txt).
+Token ranges include adjacent combining marks, so highlights cover the original
+text. Prefix mode gives the final token its own match and score contribution,
+even when an earlier term has the same spelling.
 
 The BM25 logarithm uses the software algorithm from
 [fdlibm e_log.c](https://netlib.org/fdlibm/e_log.c). The shared language-lane

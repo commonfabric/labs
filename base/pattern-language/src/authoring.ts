@@ -1,10 +1,17 @@
-/** TypeScript declarations for compiled-row pattern authors. */
+/** TypeScript authoring declarations and availability guards for compiled rows. */
+
+import type { JSXElement } from "@commonfabric/api";
+import type { Integrity } from "@commonfabric/api/cfc-authoring";
+
+import { checkPlainEvalIntegrity } from "./plain-eval.ts";
 
 declare const principal: unique symbol;
 declare const scope: unique symbol;
 declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
 declare const field: unique symbol;
+declare const verb: unique symbol;
+declare const instance: unique symbol;
 
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
@@ -12,27 +19,27 @@ export type Principal = { readonly [principal]: true };
 /** The slot for a pattern's view in its result. */
 export declare const UI: unique symbol;
 
-type Scope<T, Kind> =
-  & T
-  & (
-    { readonly [scope]?: Kind } | Extract<T, null | undefined>
-  );
+type NonNullValue = NonNullable<unknown> | undefined;
+
+type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
 
 /** A field with one value for the space. */
-export type PerSpace<T> = Scope<T, "space">;
+export type PerSpace<T extends NonNullValue> = Scope<T, "space">;
 
 /** A field whose value follows a principal across sessions. */
-export type PerUser<T> = Scope<T, "user">;
+export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
-export type PerSession<T> = Scope<T, "session">;
+export type PerSession<T extends NonNullValue> = Scope<T, "session">;
 
 /** A field whose value starts at `Value`. */
-export type Default<T, Value extends T> =
+export type Default<
+  T extends NonNullValue,
+  Value extends T & StoredTypeCheck<T>,
+> =
   & T
-  & (
-    { readonly [defaultValue]?: Value } | Extract<T, null | undefined>
-  );
+  & StoredTypeCheck<Value>
+  & ({ readonly [defaultValue]?: Value } | undefined);
 
 /** The compiler's request to keep a derived collection. */
 export type Kept<T> = T;
@@ -47,13 +54,42 @@ export interface Statement {
 export interface Writable<T> {
   readonly [field]: true;
   get(): T;
-  set(value: T): void;
+  readonly set: (value: T) => void;
 }
+
+/** A non-callable marker for a verb whose event contains `null`. */
+interface InvalidVerb {
+  /** Distinguishes the marker from a bound handler. */
+  readonly [verb]: false;
+}
+
+/** Finds explicit nulls in data, including writable fields and verb events. */
+type ContainsNull<T, Seen = never> = unknown extends T ? false
+  : T extends null | InvalidVerb ? true
+  : T extends Seen ? false
+  : T extends { readonly [field]: true; get(): infer Value }
+    ? ContainsNull<Value, Seen | T>
+  : T extends (...args: never[]) => unknown
+    ? T extends { readonly [verb]: unknown }
+      ? ContainsNull<Parameters<T>[0], Seen | T>
+    : false
+  : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
+  : T extends object ? {
+      [Key in keyof T]-?: Key extends typeof UI | "__ct_cfc__" ? false
+        : ContainsNull<T[Key], Seen | T>;
+    }[keyof T]
+  : false;
+
+/** Whether a data type can be stored without admitting `null`. */
+type IsStoredType<T> = true extends ContainsNull<T> ? false : true;
+
+/** Makes a declaration with a nullable data type uncallable. */
+type StoredTypeCheck<T> = IsStoredType<T> extends true ? unknown : never;
 
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
-    : [NonNullable<Row[Key]>] extends [never] ? never
-    : typeof defaultValue extends keyof NonNullable<Row[Key]> ? Key
+    : [Row[Key]] extends [never] ? never
+    : typeof defaultValue extends keyof Row[Key] ? Key
     : never;
 }[keyof Row];
 
@@ -62,17 +98,35 @@ type NewRow<Row> = Row extends Statement
   : PatternInput<Row>;
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
-export type Collection<Row extends object> = Array<Row> & {
-  push(...rows: (Row | NewRow<Row>)[]): number;
-  remove(row: Row): void;
-  insertBefore(row: Row | NewRow<Row>, anchor: Row): void;
-  insertAfter(row: Row | NewRow<Row>, anchor: Row): void;
-  moveBefore(row: Row, anchor: Row): void;
-  moveAfter(row: Row, anchor: Row): void;
+export type Collection<Row extends object> =
+  & StoredTypeCheck<Row>
+  & Array<Row>
+  & {
+    push(...rows: (Row | NewRow<Row>)[]): number;
+    remove(row: Row): void;
+    insertBefore(row: Row | NewRow<Row>, anchor: Row): void;
+    insertAfter(row: Row | NewRow<Row>, anchor: Row): void;
+    moveBefore(row: Row, anchor: Row): void;
+    moveAfter(row: Row, anchor: Row): void;
+  };
+
+/** An instance reference exposing the fields and verbs of an interface. */
+export type InstanceRef<Interface extends object> = Interface & {
+  readonly [instance]: true;
+};
+
+/** A collection of instance references read through a common interface. */
+export type Members<Interface extends object> = Collection<
+  InstanceRef<Interface>
+>;
+
+/** A row of a member's interface, with availability tracked independently per field. */
+export type InterfaceRow<Interface> = {
+  [Key in keyof Interface]: Available<Interface[Key]>;
 };
 
 type StateField<T> = T extends (infer Row)[]
-  ? [Row] extends [object] ? T & Collection<Row> : T
+  ? [Row] extends [object] ? Collection<Row> & T : T
   : T;
 
 /** The fields available while a pattern or handler is running. */
@@ -97,28 +151,223 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = (event: Event) => void;
+export type Verb<Event> = IsStoredType<Event> extends true
+  ? ((event: Event) => void) & { readonly [verb]: true }
+  : InvalidVerb;
 
-/** Declares a handler with a caller-supplied event and runtime-supplied context. */
+type IntegrityEvidence<Requirement extends readonly unknown[]> = {
+  readonly __ct_cfc__?: Pick<
+    NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,
+    "meta"
+  >;
+};
+
+// Ruling needed (LABEL-92): An integrity a reader requires.
+/** Tests whether the read value carries the requested integrity. */
+export function hasIntegrity<Requirement extends readonly unknown[]>(
+  value: unknown,
+): value is IntegrityEvidence<Requirement> {
+  return checkPlainEvalIntegrity(value);
+}
+
+/**
+ * Declares a synchronous handler with a caller-supplied event and runtime-supplied
+ * context. The return type union also accepts callbacks explicitly typed as void.
+ */
 export declare function handler<Event, State extends object>(
-  body: (
-    event: Event,
-    state: PatternState<State>,
-    context: HandlerContext,
-  ) => void,
+  body:
+    & ((
+      event: Event,
+      state: PatternState<State>,
+      context: HandlerContext,
+    ) => void | undefined)
+    & StoredTypeCheck<NoInfer<Event>>
+    & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
 
 type PatternInput<Input> =
+  & StoredTypeCheck<Input>
   & Omit<Input, OptionalCreationFields<Input>>
   & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
-/** A composition from inputs to exported values, verbs, and a view. */
-export type Pattern<Input, Output> = (input: PatternInput<Input>) => Output;
+/** All keys that may be supplied when binding inputs. */
+type BoundKeys<Bound> = Bound extends unknown ? keyof Bound : never;
 
-/** Declares a pattern whose body can be evaluated for a viewer. */
+type BoundInputs<Input, Bound> = {
+  // A union can bind inputs only if every branch supplies the same keys.
+  [Key in BoundKeys<Bound>]-?: Key extends keyof Input ? Input[Key]
+    : never;
+};
+
+/** A callable reference to a pattern with its remaining inputs and minimum exports. */
+export interface PatternRef<Input, Output extends object> {
+  (input: PatternInput<Input>): InstanceRef<Output>;
+  bind<const Bound extends object>(
+    inputs: Bound & BoundInputs<Input, Bound> & StoredTypeCheck<NoInfer<Bound>>,
+  ): PatternRef<Omit<Input, keyof Bound>, Output>;
+}
+
+/** A pattern reference that can be applied as a JSX element for its owning row. */
+export type PerRowRef<Input, Output extends object> = PatternRef<Input, Output>;
+
+/** A declared pattern is itself a reference to that pattern. */
+export type Pattern<Input, Output extends object> = PatternRef<Input, Output>;
+
+type StoredOutputValue =
+  | string
+  | number
+  | boolean
+  | bigint
+  | symbol
+  | undefined
+  | (((...args: never[]) => unknown) & { readonly [verb]?: true })
+  | { readonly [field]: true; get(): StoredOutputValue }
+  | readonly StoredOutputValue[]
+  | StoredOutput;
+
+/** Recursive context for a result without declared output fields. */
+type StoredOutput = {
+  readonly [Key in string | symbol]:
+    | StoredOutputValue
+    | (Key extends symbol ? JSXElement : never);
+};
+
+/** Gives broad output fields a stored shape and preserves callable fields. */
+type StoredOutputField<Value> = unknown extends Value ? StoredOutputValue
+  : Value extends (...args: never[]) => unknown ? Value
+  : Value extends object
+    ? [keyof Value] extends [never] ? Value & StoredOutputValue
+    : StoredOutputFields<Value>
+  : Value;
+
+/** Checks only declared fields, preserving optional fields and tuple positions. */
+type StoredOutputFields<Value> = {
+  [Key in keyof Value]: Key extends typeof UI | "__ct_cfc__" ? Value[Key]
+    : StoredOutputField<Value[Key]>;
+};
+
+/** Context for each branch of the body's result, including view and metadata. */
+type PatternOutput<Output> = Output extends unknown ?
+    & Output
+    & ([keyof Output] extends [never] ? StoredOutput
+      : StoredOutputFields<Output> & {
+        readonly [UI]?: JSXElement;
+        readonly __ct_cfc__?: unknown;
+      })
+  : never;
+
+/**
+ * Declares a pattern whose body can be evaluated for a viewer.
+ * Inference checks the body's full return type. Explicit output declarations
+ * check their declared fields. Broadly typed fields and keyless results give
+ * the return value a recursive context for stored data.
+ */
+export declare function pattern<
+  Input extends object,
+  Output extends object,
+  Body extends (input: PatternState<Input>, context: PatternContext) => Output,
+>(
+  body:
+    & ((input: PatternState<Input>, context: PatternContext) => Output)
+    & Body
+    & StoredTypeCheck<NoInfer<Input>>
+    & StoredTypeCheck<NoInfer<Output>>
+    & StoredTypeCheck<NoInfer<ReturnType<Body>>>,
+): Pattern<Input, Output>;
 export declare function pattern<
   Input extends object,
   Output extends object = object,
 >(
-  body: (input: PatternState<Input>, context: PatternContext) => Output,
+  body:
+    & ((
+      input: PatternState<Input>,
+      context: PatternContext,
+    ) => NoInfer<PatternOutput<Output>>)
+    & StoredTypeCheck<NoInfer<Input>>
+    & StoredTypeCheck<NoInfer<Output>>,
 ): Pattern<Input, Output>;
+
+const unavailableValue: unique symbol = Symbol();
+
+/** A viewer-visible reason for an unavailable input. */
+export type UnavailableReason =
+  | { readonly reason: "pending" }
+  | { readonly reason: "syncing" }
+  | { readonly reason: "refused" }
+  | {
+    readonly reason: "error";
+    readonly kind: string;
+    readonly message: string;
+  }
+  | { readonly reason: "obsolete"; readonly message?: string };
+
+/** A fixture's representation of a reason that a value cannot be read. */
+export type Unavailable<
+  Reason extends UnavailableReason["reason"] = UnavailableReason["reason"],
+> = Extract<UnavailableReason, { reason: Reason }> & {
+  readonly [unavailableValue]: true;
+};
+
+/** An input or interface field that can report unavailability. */
+export type Available<T> = T | Unavailable;
+
+/** Represents a viewer-visible reason in a plain evaluation fixture. */
+export function unavailable<const Detail extends UnavailableReason>(
+  detail: Detail,
+): Unavailable<Detail["reason"]>;
+export function unavailable(detail: UnavailableReason): Unavailable {
+  const reason = detail.reason;
+  const mark = { [unavailableValue]: true } as const;
+  switch (reason) {
+    case "error":
+      return Object.freeze({
+        ...mark,
+        reason,
+        kind: detail.kind,
+        message: detail.message,
+      });
+    case "obsolete":
+      return Object.freeze(
+        detail.message === undefined
+          ? { ...mark, reason }
+          : { ...mark, reason, message: detail.message },
+      );
+    case "pending":
+    case "syncing":
+    case "refused":
+      return Object.freeze({ ...mark, reason });
+    default:
+      throw new TypeError("Unsupported unavailable reason");
+  }
+}
+
+/** Tests whether a fixture input wraps an unavailable reason. */
+export function isUnavailable(value: unknown): value is Unavailable {
+  return typeof value === "object" && value !== null &&
+    unavailableValue in value && value[unavailableValue] === true;
+}
+
+/** Tests whether a request has yet to settle. */
+export function isPending(value: unknown): value is Unavailable<"pending"> {
+  return isUnavailable(value) && value.reason === "pending";
+}
+
+/** Tests whether a source is loading or unreachable. */
+export function isSyncing(value: unknown): value is Unavailable<"syncing"> {
+  return isUnavailable(value) && value.reason === "syncing";
+}
+
+/** Tests whether a read was refused. */
+export function isRefused(value: unknown): value is Unavailable<"refused"> {
+  return isUnavailable(value) && value.reason === "refused";
+}
+
+/** Tests whether a computation failed and exposes its viewer-visible details. */
+export function hasError(value: unknown): value is Unavailable<"error"> {
+  return isUnavailable(value) && value.reason === "error";
+}
+
+/** Tests whether the source was retired and exposes any replacement guidance. */
+export function isObsolete(value: unknown): value is Unavailable<"obsolete"> {
+  return isUnavailable(value) && value.reason === "obsolete";
+}

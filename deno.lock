@@ -3104,6 +3104,11 @@
           "npm:typescript@6.0.3"
         ]
       },
+      "base/pattern-compiler": {
+        "dependencies": [
+          "npm:typescript@6.0.3"
+        ]
+      },
       "base/schema-generator": {
         "dependencies": [
           "npm:typescript@6.0.3"

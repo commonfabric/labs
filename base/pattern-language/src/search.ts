@@ -34,10 +34,13 @@ export function searchText<Row>(
   const queryTerms = tokenize(query).map(({ term }) => term);
   if (queryTerms.length === 0 || rows.length === 0) return [];
 
-  const terms = [...new Set(queryTerms)];
-  const prefix = options.prefix ? queryTerms.at(-1) : undefined;
-  const matches = (token: SearchToken, term: string) =>
-    term === prefix ? token.term.startsWith(term) : token.term === term;
+  const exactTerms = options.prefix ? queryTerms.slice(0, -1) : queryTerms;
+  const terms = [...new Set(exactTerms)];
+  const prefixIndex = terms.length;
+  if (options.prefix) terms.push(queryTerms[queryTerms.length - 1]);
+
+  const matches = (token: SearchToken, term: string, index: number) =>
+    index === prefixIndex ? token.term.startsWith(term) : token.term === term;
   const tokenized = rows.map((row) => options.fields(row).map(tokenize));
   const fieldCount = tokenized[0].length;
   if (tokenized.some((fields) => fields.length !== fieldCount)) {
@@ -61,7 +64,7 @@ export function searchText<Row>(
       for (const token of tokens) {
         let matched = false;
         for (const [index, term] of terms.entries()) {
-          if (!matches(token, term)) continue;
+          if (!matches(token, term, index)) continue;
           rowCounts[index][field]++;
           matched = true;
         }
@@ -108,27 +111,34 @@ export function searchText<Row>(
 
 const vectorSource: unique symbol = Symbol();
 const components: unique symbol = Symbol();
+const model: unique symbol = Symbol();
 
 /** An opaque vector carrying the identity of its source. */
 export interface Vector<Source extends string> {
   readonly [vectorSource]: Source;
+  readonly [components]: Float32Array;
+  readonly [model]: string | undefined;
 }
 
-type VectorValue<Source extends string> = Vector<Source> & {
-  readonly [components]: Float32Array;
-};
-
-/** Construct a vector of single-precision, finite components. */
-export function toVector(numbers: readonly number[]): Vector<"numbers"> {
+function makeVector<Source extends string>(
+  source: Source,
+  numbers: readonly number[],
+  modelDigest?: string,
+): Vector<Source> {
   const values = Float32Array.from(numbers);
   if (values.some((component) => !Number.isFinite(component))) {
     throw new RangeError("A vector component must be finite in 32 bits");
   }
-  const vector: VectorValue<"numbers"> = {
-    [vectorSource]: "numbers",
+  return {
+    [vectorSource]: source,
     [components]: values,
+    [model]: modelDigest,
   };
-  return vector;
+}
+
+/** Construct a vector of single-precision, finite components. */
+export function toVector(numbers: readonly number[]): Vector<"numbers"> {
+  return makeVector("numbers", numbers);
 }
 
 /** The distance metric for nearest-neighbor search. */
@@ -160,7 +170,7 @@ export function nearest<Row, Source extends string>(
   options: NearestOptions = {},
 ): NearestResult<Row>[] {
   if (target === undefined) return [];
-  const expected = (target as VectorValue<Source>)[components];
+  const expected = target[components];
   const euclidean = options.metric === "euclidean";
   const targetNorm = euclidean ? 0 : sumTerms(
     expected.length,
@@ -170,8 +180,11 @@ export function nearest<Row, Source extends string>(
 
   const results: NearestResult<Row>[] = [];
   for (const row of rows) {
-    const vector = key(row) as VectorValue<Source> | undefined;
-    if (!vector || vector[vectorSource] !== target[vectorSource]) continue;
+    const vector = key(row);
+    if (
+      vector === undefined || vector[vectorSource] !== target[vectorSource] ||
+      vector[model] !== target[model]
+    ) continue;
     const values = vector[components];
     if (values.length !== expected.length) continue;
     let distance: number;
@@ -197,11 +210,59 @@ export function nearest<Row, Source extends string>(
   return results.sort((left, right) => left.distance - right.distance);
 }
 
-/** A derived embedding request can be pending, complete, or refused. */
-export declare function embed<const Sink extends string>(
-  request: { readonly sink: Sink; readonly text: string },
-): {
+/** A request for an embedding from a repeatable sink. */
+export interface EmbeddingRequest<Sink extends string> {
+  readonly sink: Sink;
+  readonly text: string;
+}
+
+/** The pending, ready, or failed result of an embedding request. */
+export interface EmbeddingResult<Sink extends string> {
   readonly pending: boolean;
   readonly result: Vector<Sink> | undefined;
   readonly error: string | undefined;
-};
+}
+
+/** Declares a derived request whose response is supplied at the effect boundary. */
+export function embed<const Sink extends string>(
+  _request: EmbeddingRequest<Sink>,
+): EmbeddingResult<Sink> {
+  throw new Error("Embedding requires a supplied response");
+}
+
+type EmbeddingFixture =
+  | { readonly status: "pending" }
+  | { readonly status: "error"; readonly message: string }
+  | {
+    readonly status: "ready";
+    readonly modelDigest: string;
+    readonly values: readonly number[];
+  };
+
+/** Resolves the source-level request against supplied embedding responses. */
+export function createEmbedReference(
+  lookup: (request: EmbeddingRequest<string>) => EmbeddingFixture | undefined,
+): typeof embed {
+  return (request) => {
+    const response = lookup(request);
+    if (response === undefined) throw new Error("Missing embedding fixture");
+    switch (response.status) {
+      case "pending":
+        return { pending: true, result: undefined, error: undefined };
+      case "error":
+        return { pending: false, result: undefined, error: response.message };
+      case "ready":
+        return {
+          pending: false,
+          result: makeVector(
+            request.sink,
+            response.values,
+            response.modelDigest,
+          ),
+          error: undefined,
+        };
+      default:
+        throw new TypeError("Unsupported embedding fixture status");
+    }
+  };
+}
