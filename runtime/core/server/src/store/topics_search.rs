@@ -204,8 +204,24 @@ pub(super) fn detail(
         window.attach(connection, "topics", key, actor.role, &mut topic)?;
     }
     enrich_detail(connection, program, key, actor, &row, &mut topic, None)?;
+    if let Some(window) = &program.public_edited_window {
+        window.attach(connection, "topics", key, None, &mut topic)?;
+        if window.supplies("discussion", "comments") {
+            bridge_edited_count(&mut topic)?;
+        }
+    }
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
+}
+
+pub(super) fn bridge_edited_count(item: &mut Value) -> Result<()> {
+    let detail = item["discussion"]
+        .as_object_mut()
+        .ok_or_else(|| Failure::internal("Missing indexed discussion"))?;
+    if let Some(count) = detail.remove("count") {
+        detail.insert("commentCount".into(), count);
+    }
+    Ok(())
 }
 
 pub(super) fn enrich_detail(
@@ -228,8 +244,16 @@ pub(super) fn enrich_detail(
         topic["canEdit"] = json!(own && actor.role == crate::session_role::Role::Writer);
     }
     if topics_activity::supported(program) {
-        topic["discussion"] =
-            topics_activity::discussion(connection, program, key, discussion_slice)?;
+        topic["discussion"] = if program
+            .public_edited_window
+            .as_ref()
+            .is_some_and(|window| window.supplies("discussion", "comments"))
+        {
+            topics_activity::summary(connection, key)?
+                .ok_or_else(|| Failure::new(404, "Unknown topic"))?
+        } else {
+            topics_activity::discussion(connection, program, key, discussion_slice)?
+        };
     }
     topics_mentions::detail(connection, topic)?;
     if super::topics_links::supported(program)

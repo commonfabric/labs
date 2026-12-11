@@ -246,7 +246,7 @@ jobs:
           python3 -B server/tests/atomic_attachment.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/row_files.py target/debug/commonfabric-row-server
-          python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server
+          python3 -B server/tests/named_room_admission.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser

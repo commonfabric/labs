@@ -318,6 +318,7 @@ export function lowerTemplate(
   itemWindow:
     | { output: string; collection: string; fields: string[] }
     | undefined,
+  editedWindow: { output: string; collection: string } | undefined,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -1723,6 +1724,9 @@ export function lowerTemplate(
         );
       }
       itemSourceModes.set(identity, op);
+      const editedDiscussion = op === "itemChildren" && key.text === "id" &&
+        editedWindow?.output === projection.text &&
+        editedWindow.collection === collection.text;
       const retainedDiscussion = op === "itemChildren" &&
         (presentation === "topics" || !presentation) &&
         identity === "discussion.comments" && key.text === "id";
@@ -1737,7 +1741,8 @@ export function lowerTemplate(
         itemWindow?.output === projection.text &&
         itemWindow.collection === collection.text && key.text === "id";
       if (
-        !retainedDiscussion && !retainedDetail && !retainedLinks &&
+        !retainedDiscussion && !editedDiscussion && !retainedDetail &&
+        !retainedLinks &&
         !declaredWindow &&
         !(itemArchive?.output === projection.text &&
           itemArchive.fields.includes(collection.text))
@@ -1760,7 +1765,7 @@ export function lowerTemplate(
           return invalid();
         }
         if (
-          retainedDiscussion
+          retainedDiscussion || editedDiscussion
             ? !(
               (field.text === "id" || field.text === "body") &&
                 kind.text === "text" ||

@@ -257,12 +257,21 @@ async fn session(
     session_response(&app, json!({"actor":actor}), cookie)
 }
 
-async fn shared_chat_rooms(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+#[derive(Deserialize)]
+struct ChatRoomQuery {
+    workload: Option<String>,
+}
+
+async fn shared_chat_rooms(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<ChatRoomQuery>,
+) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let rooms = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            db.chat_rooms(&actor)
+            db.chat_rooms(&actor, query.workload.as_deref())
         })
         .await?;
     session_response(&app, rooms, None)
@@ -271,14 +280,15 @@ async fn shared_chat_rooms(State(app): State<App>, headers: HeaderMap) -> Result
 async fn change_shared_chat_room(
     State(app): State<App>,
     headers: HeaderMap,
+    Query(query): Query<ChatRoomQuery>,
     Json(command): Json<store::room_access::Command>,
 ) -> Result<Response> {
     let token = cookie(&headers, &app.cookie_name);
     let (rooms, changes) = app
         .with_store(move |db| {
             let actor = authenticated(db, token.as_deref())?;
-            let change = db.change_chat_room(&actor, command)?;
-            Ok((db.chat_rooms(&actor), change))
+            let change = db.change_chat_room(&actor, command, query.workload.as_deref())?;
+            Ok((db.chat_rooms(&actor, query.workload.as_deref()), change))
         })
         .await?;
     for change in changes {
@@ -519,6 +529,9 @@ fn first_reply(
     }
     let program = &db.programs[workload];
     reply["descriptor"] = source::describe(workload, program)?;
+    if db.supports_room_directory(workload)? {
+        reply["roomDirectory"] = json!(true);
+    }
     if general && actor.role == session_role::Role::Writer && program.current_stale_view {
         reply["retainStale"] = json!(true);
     }

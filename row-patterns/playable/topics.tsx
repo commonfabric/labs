@@ -15,6 +15,7 @@ import {
   publicActivityWindow,
   publicItemArchive,
   publicItemChildWindow,
+  publicItemEditedWindow,
   publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
@@ -322,6 +323,25 @@ export const selectedTopicLinks = publicItemChildWindow(
   ["topicId", "issuer", "kind", "url", "label", "addedAt", "removedAt"],
   50,
 );
+
+export const selectedTopicDiscussion = publicItemEditedWindow({
+  entries: {
+    relation: "comments",
+    parent: "topicId",
+    order: "postedAt",
+    text: "body",
+  },
+  changes: {
+    relation: "commentChanges",
+    target: "commentId",
+    parent: "topicId",
+    retired: "retracted",
+    text: "body",
+    edited: "editedAt",
+  },
+  output: "discussion",
+  collection: "comments",
+});
 
 export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",

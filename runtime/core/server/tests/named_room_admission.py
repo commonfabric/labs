@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import sqlite3
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 from attachment_view import SOURCE
 from http_acceptance import Actor, call
-from installed_pattern import SERVER, host, loader
+from installed_pattern import ROOT, SERVER, host, loader
 from shared_chat import backup, restore, rooms
 from view_subscription import route, subscribe
 
@@ -46,7 +47,11 @@ def install(operator):
     assert installed["installed"]
 
 
-def check(binary):
+def scoped_rooms(actor, workload=WORKLOAD, command=None, status=200):
+    return call(actor.port, f"/api/chat-rooms?workload={workload}", actor.cookie, command, status=status)[0]
+
+
+def check(binary, browser):
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-room-admit-") as folder:
         folder = Path(folder)
         db, operator = folder / "rows.sqlite", folder / "op"
@@ -63,7 +68,14 @@ def check(binary):
             assert owner.view(WORKLOAD, instance=instance, status=404) is None
             bind(outsider, key, status=404)
             bind(owner, key, UNDECLARED, status=404)
+            assert scoped_rooms(owner)["rooms"] == []
+            assert any(room["id"] == key for room in scoped_rooms(owner)["bindable"])
+            scoped_rooms(owner, UNDECLARED, status=404)
+            scoped_rooms(owner, command={"action": "bindWorkload", "room": key, "workload": "fabrichat"}, status=404)
+            scoped_rooms(owner, command={"action": "grant", "room": key, "member": member.id}, status=404)
             grant_command = grant(owner, key, member.id)
+            assert scoped_rooms(member)["bindable"] == scoped_rooms(member)["rooms"] == []
+
             grant(owner, key, reader_id)
             grant(owner, quiet_key, member.id)
             bind(member, key, status=404)
@@ -73,6 +85,12 @@ def check(binary):
             assert member.view(WORKLOAD, instance=instance, status=404) is None
             assert bind(owner, key) == bind(owner, key)
             bind(owner, quiet_key)
+            assert {room["id"] for room in scoped_rooms(member)["rooms"]} == {key, quiet_key}
+            assert scoped_rooms(outsider)["rooms"] == []
+            assert scoped_rooms(owner)["bindable"] == []
+            assert call(port, f"/api/first?workload={WORKLOAD}", member.cookie)[0]["roomDirectory"]
+            assert "roomDirectory" not in call(port, f"/api/first?workload={UNDECLARED}", member.cookie)[0]
+
             assert owner.view(WORKLOAD, instance=instance)["entries"] == []
             assert owner.view(WORKLOAD)["entries"][0]["label"] == "Public partition"
             assert outsider.view(WORKLOAD, instance=instance, status=404) is None
@@ -125,10 +143,27 @@ def check(binary):
             assert member.event(WORKLOAD, "record", second, instance=quiet, event_id=event) == other_receipt
             assert len(member.view(WORKLOAD, instance=instance)["entries"]) == 1
             assert len(member.view(WORKLOAD, instance=quiet)["entries"]) == 1
+        with sqlite3.connect(db) as store:
+            store.execute("INSERT INTO crr_label_position VALUES('protected-fixture',1,0)")
+        with host(binary, db, operator, port):
+            scoped_rooms(owner, status=404)
+            scoped_rooms(owner, command={"action": "revoke", "room": key, "member": member.id}, status=404)
+            assert "roomDirectory" not in call(port, f"/api/first?workload={WORKLOAD}", owner.cookie)[0]
+            assert scoped_rooms(member, "fabrichat")["rooms"]
+            assert rooms(member)["rooms"]
+        if browser:
+            with host(binary, folder / "browser.sqlite", operator, 0) as (_, port):
+                install(operator)
+                subprocess.run(
+                    ["node", "runtime/row-client/test/shared-room-workloads.cjs", f"http://127.0.0.1:{port}/"],
+                    cwd=ROOT, check=True, timeout=60,
+                )
     print("Room owner binding, two scoped receipts, two revoke notices and restoration fence passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path)
-    check(parser.parse_args().server.resolve())
+    parser.add_argument("--browser", action="store_true")
+    args = parser.parse_args()
+    check(args.server.resolve(), args.browser)

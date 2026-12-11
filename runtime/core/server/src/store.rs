@@ -38,6 +38,7 @@ mod mixed_rows;
 mod nearest;
 mod peer_generation;
 mod period_carry;
+mod public_edited_window;
 mod public_item_window;
 mod public_record;
 mod public_rules;
@@ -113,6 +114,7 @@ pub(crate) struct Program {
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     public_item_window: Option<Box<public_item_window::Window>>,
+    public_edited_window: Option<Box<public_edited_window::Window>>,
     pub(crate) item_key: Option<ItemKey>,
     pub(crate) related_collection: Option<String>,
     item_archive: Option<item_archive::Projection>,
@@ -303,6 +305,7 @@ impl Program {
             reference_lookup: None,
             public_record: None,
             public_item_window: None,
+            public_edited_window: None,
             item_key: None,
             related_collection: None,
             item_archive: None,
@@ -429,6 +432,7 @@ impl Store {
             locked_text::install_program(&tx, name, program)?;
             public_search::install(&tx, name, program)?;
             public_item_window::install(&tx, name, program)?;
+            public_edited_window::install(&tx, name, program)?;
             activity_rank::bind(&tx, name, program)?;
             if name == "topics" {
                 topics_search::retire_legacy_index(&tx, program)?;
@@ -795,6 +799,18 @@ impl Store {
                 &mut item,
                 page.as_ref().and_then(|page| page.discussion),
             )?;
+        }
+        if let Some(window) = &program.public_edited_window {
+            window.attach(
+                &tx,
+                workload,
+                key,
+                page.as_ref().and_then(|page| page.edited),
+                &mut item,
+            )?;
+            if program.topics_item_discussion && window.supplies("discussion", "comments") {
+                topics_search::bridge_edited_count(&mut item)?;
+            }
         }
         tx.commit()?;
         if let Some(page) = page {
@@ -2105,6 +2121,17 @@ fn apply_event(
     {
         output["error"]["message"] = json!("Event precondition failed");
     }
+    if output["ok"] == true
+        && scope.is_empty()
+        && let Some(window) = &program.public_edited_window
+        && let Err(error) = window.validate(tx, name, &output["patches"])
+    {
+        if error.status.as_u16() != 422 {
+            return Err(error);
+        }
+        output =
+            json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}});
+    }
     if let Some(intent) = output
         .as_object_mut()
         .and_then(|reply| reply.remove("scheduledEffect"))
@@ -2204,6 +2231,11 @@ fn apply_event(
             revision += 1;
             if scope.is_empty()
                 && let Some(window) = &program.public_item_window
+            {
+                window.advance(tx, name, &output["patches"], revision)?;
+            }
+            if scope.is_empty()
+                && let Some(window) = &program.public_edited_window
             {
                 window.advance(tx, name, &output["patches"], revision)?;
             }
@@ -2411,6 +2443,11 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
     kept_rows::apply(tx, program, name, scope, &result["patches"])?;
     if scope.is_empty()
         && let Some(window) = &program.public_item_window
+    {
+        window.advance(tx, name, &result["patches"], 0)?;
+    }
+    if scope.is_empty()
+        && let Some(window) = &program.public_edited_window
     {
         window.advance(tx, name, &result["patches"], 0)?;
     }

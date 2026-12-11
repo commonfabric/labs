@@ -297,6 +297,12 @@ export class Lowering {
     }
     | { kind: "referenceConsumer"; relation: string; key: string };
   publicReferenceLookup?: PublicReferenceLookup;
+  publicItemEditedWindow?: {
+    entries: Record<string, string>;
+    changes: Record<string, string>;
+    output: string;
+    collection: string;
+  };
   publicItemChildWindow?: {
     relation: string;
     parent: string;
@@ -837,6 +843,76 @@ export class Lowering {
           if (
             this.#isCall(
               declaration.initializer,
+              "publicItemEditedWindow",
+              prototype,
+              1,
+            )
+          ) {
+            if (this.publicItemEditedWindow) {
+              refuse(declaration, "Declare one edited item child window");
+            }
+            const parse = (node: ts.Expression, keys: string[]) => {
+              if (
+                !ts.isObjectLiteralExpression(node) ||
+                node.properties.length !== keys.length
+              ) {
+                return refuse(
+                  node,
+                  "Supply the complete literal item overlay binding",
+                );
+              }
+              const result: Record<string, ts.Expression> = Object.create(null);
+              for (const property of node.properties) {
+                if (
+                  !ts.isPropertyAssignment(property) ||
+                  !ts.isIdentifier(property.name) ||
+                  !keys.includes(property.name.text) ||
+                  Object.hasOwn(result, property.name.text)
+                ) {
+                  return refuse(
+                    property,
+                    "Choose one of the declared item overlay fields",
+                  );
+                }
+                result[property.name.text] = property.initializer;
+              }
+              return result;
+            };
+            const value = parse(declaration.initializer.arguments[0], [
+              "entries",
+              "changes",
+              "output",
+              "collection",
+            ]);
+            const strings = (node: ts.Expression, keys: string[]) =>
+              Object.fromEntries(
+                Object.entries(parse(node, keys)).map((
+                  [name, value],
+                ) => [name, this.#referenceName(value)]),
+              );
+            this.publicItemEditedWindow = {
+              entries: strings(value.entries, [
+                "relation",
+                "parent",
+                "order",
+                "text",
+              ]),
+              changes: strings(value.changes, [
+                "relation",
+                "target",
+                "parent",
+                "retired",
+                "text",
+                "edited",
+              ]),
+              output: this.#referenceName(value.output),
+              collection: this.#referenceName(value.collection),
+            };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
               "publicItemChildWindow",
               prototype,
               8,
@@ -1333,6 +1409,7 @@ export class Lowering {
           return true;
         },
         this.publicItemChildWindow,
+        this.publicItemEditedWindow,
       );
     }
     if (mountedReferences.size !== fieldReferences.size) {

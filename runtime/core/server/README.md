@@ -298,6 +298,15 @@ window. The window adds no event permission. Stores with contextual-flow
 metadata refuse this read. A stored index with an older public revision is
 rebuilt on reopen before it can serve the window.
 
+Use `publicItemEditedWindow` for a public, oldest-first discussion over
+append-only entries and their separate issuer-owned edit rows. Each edit retains
+the original entry key, parent, and issuer. A tombstone removes the entry from
+the visible count and ordered page. The host maintains the visible count and
+ordered index in the writer transaction, and resolves the selected page against
+canonical rows. The binding adds no event permission. A conflicting overlay is
+refused before writes and recorded as a normal refusal receipt. These windows
+are available only to unlabeled stores.
+
 A selected item can display fixed companion collections with
 `selectedItemPreviewRows(sources, limit)`. Use
 `selectedItemLocalRows(sources, pageSize, emptyMessage)` to page independently
@@ -618,11 +627,19 @@ old receipts, and that member's live subscriptions close in every workload bound
 to the room. After backup restore the existing roster generation fence still
 requires a fresh grant.
 
-Existing shared rooms keep their original default workload when the server opens
-a legacy database. Room creation, the Home personal-room directory, and the
-existing client room picker retain their compatibility behavior. This slice adds
-shared roster admission for an installed local workload and uses the existing
-room provisioning endpoint.
+The authenticated first-screen response advertises the room directory after
+admitting the workload and its requested instance. The browser's **Shared
+rooms** panel uses the workload-scoped form of `/api/chat-rooms?workload=...`.
+It lists bound rooms the caller can open and gives writers who own an unbound
+room an explicit way to use it in this workload. Creating a room from the panel
+binds it to the current workload. Member grants and revocations apply to the
+room's shared roster across all of its bindings. The owner may also bind a room
+with the existing unscoped command shown above.
+
+The unscoped endpoint keeps its original room listing and command behavior.
+Existing shared rooms keep their default workload when opening a legacy
+database. A labeled store refuses the directory for an independently installed
+roster workload under the same rule as its shared-instance reads.
 
 ## View subscriptions
 

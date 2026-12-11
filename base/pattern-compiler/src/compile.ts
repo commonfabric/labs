@@ -68,6 +68,7 @@ export type CompileResult =
     publicItemRoute?: Lowering["publicItemRoute"];
     publicActivityWindow?: Lowering["publicActivityWindow"];
     publicItemArchive?: Lowering["publicItemArchive"];
+    publicItemEditedWindow?: Lowering["publicItemEditedWindow"];
     publicItemChildWindow?: Lowering["publicItemChildWindow"];
     publicRecordLookup?: Lowering["publicRecordLookup"];
     publicSearchLookup?: Lowering["publicSearchLookup"];
@@ -292,6 +293,9 @@ function checkPattern(
       ...(template ? { template } : {}),
       ...(compiler.mixedIssuerStorage
         ? { mixedIssuerStorage: compiler.mixedIssuerStorage }
+        : {}),
+      ...(compiler.publicItemEditedWindow
+        ? { publicItemEditedWindow: compiler.publicItemEditedWindow }
         : {}),
       ...(compiler.publicItemChildWindow
         ? { publicItemChildWindow: compiler.publicItemChildWindow }

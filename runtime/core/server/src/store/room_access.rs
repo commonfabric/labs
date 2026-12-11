@@ -169,6 +169,11 @@ pub(super) fn listed_for(
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn supports_directory(db: &Connection, program: &Program) -> Result<bool> {
+    Ok(program.room_admission.is_some()
+        && (program.legacy_room_authority || !super::has_cfc_metadata(db)?))
+}
+
 pub(super) fn admitted(
     tx: &Transaction<'_>,
     workload: &str,
@@ -176,10 +181,7 @@ pub(super) fn admitted(
     actor: &Session,
     room: Uuid,
 ) -> Result<(String, String)> {
-    if program.room_admission.is_none()
-        || !program.legacy_room_authority && super::has_cfc_metadata(tx)?
-        || !bound(tx, room, workload)?
-    {
+    if !supports_directory(tx, program)? || !bound(tx, room, workload)? {
         return Err(unknown());
     }
     let title = admitted_title(tx, actor, room)?.ok_or_else(unknown)?;
@@ -196,22 +198,28 @@ pub(crate) enum Command {
     BindWorkload { room: Uuid, workload: String },
 }
 
-fn listed(db: &Connection, actor: &Session) -> Result<Vec<(String, String, bool)>> {
+fn listed(
+    db: &Connection,
+    actor: &Session,
+    workload: Option<&str>,
+) -> Result<Vec<(String, String, bool)>> {
     let mut listing = db.prepare(
-            "SELECT id,title,owner=?1 FROM shared_chat_rooms WHERE owner=?1
-             UNION ALL
-             SELECT r.id,r.title,0 FROM shared_chat_members AS m
-             JOIN shared_chat_rooms AS r ON r.id=m.room
-             WHERE m.actor=?1 AND m.generation=(SELECT generation FROM writer_meta WHERE singleton=1)
-             ORDER BY title,id",
-        )?;
+        "WITH visible(id,title,owner) AS (
+            SELECT id,title,1 FROM shared_chat_rooms WHERE owner=?1
+            UNION ALL
+            SELECT r.id,r.title,0 FROM shared_chat_members AS m
+            JOIN shared_chat_rooms AS r ON r.id=m.room
+            WHERE m.actor=?1 AND m.generation=(SELECT generation FROM writer_meta WHERE singleton=1)
+         )
+         SELECT id,title,owner FROM visible
+         WHERE ?2 IS NULL OR EXISTS (
+           SELECT 1 FROM shared_room_workloads WHERE room=visible.id AND workload=?2
+         )
+         ORDER BY title,id",
+    )?;
     let rooms = listing
-        .query_map([&actor.id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, bool>(2)?,
-            ))
+        .query_map(params![actor.id, workload], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rooms)
@@ -238,8 +246,20 @@ fn notify_directories(
 }
 
 impl Store {
-    pub(crate) fn chat_rooms(&self, actor: &Session) -> Result<Value> {
-        let rooms = listed(&self.db, actor)?;
+    pub(crate) fn supports_room_directory(&self, workload: &str) -> Result<bool> {
+        match self.programs.get(workload) {
+            Some(program) => supports_directory(&self.db, program),
+            None => Ok(false),
+        }
+    }
+
+    pub(crate) fn chat_rooms(&self, actor: &Session, workload: Option<&str>) -> Result<Value> {
+        if let Some(workload) = workload
+            && !self.supports_room_directory(workload)?
+        {
+            return Err(unknown());
+        }
+        let rooms = listed(&self.db, actor, workload)?;
         let mut roster = self.db.prepare(
             "SELECT actor FROM shared_chat_members WHERE room=?1
              AND generation=(SELECT generation FROM writer_meta WHERE singleton=1) ORDER BY actor",
@@ -255,25 +275,67 @@ impl Store {
             }
             result.push(room);
         }
-        Ok(
-            json!({"ok":true,"actor":actor.id,"canWrite":actor.role.wire()=="writer","rooms":result}),
-        )
+        let can_write = actor.role.wire() == "writer";
+        let mut response = json!({"ok":true,"actor":actor.id,"canWrite":can_write,"rooms":result});
+        if let Some(workload) = workload {
+            let mut bindable = Vec::new();
+            if can_write {
+                let mut statement = self.db.prepare_cached(
+                    "SELECT id,title FROM shared_chat_rooms
+                     WHERE owner=?1 AND NOT EXISTS (
+                       SELECT 1 FROM shared_room_workloads WHERE room=shared_chat_rooms.id AND workload=?2
+                     )
+                     ORDER BY title,id",
+                )?;
+                bindable = statement
+                    .query_map(params![actor.id, workload], |row| {
+                        Ok(json!({"id":row.get::<_, String>(0)?,"title":row.get::<_, String>(1)?}))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            response["bindable"] = json!(bindable);
+        }
+        Ok(response)
     }
 
     pub(crate) fn change_chat_room(
         &mut self,
         actor: &Session,
         command: Command,
+        workload: Option<&str>,
     ) -> Result<Vec<Change>> {
         actor.require_writer()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
+        if let Some(workload) = workload {
+            let program = self.programs.get(workload).ok_or_else(unknown)?;
+            if !supports_directory(&tx, program)? {
+                return Err(unknown());
+            }
+            match &command {
+                Command::Grant { room, .. }
+                | Command::Revoke { room, .. }
+                | Command::Leave { room } => {
+                    if !bound(&tx, *room, workload)? {
+                        return Err(unknown());
+                    }
+                }
+                Command::BindWorkload {
+                    workload: target, ..
+                } if target != workload => {
+                    return Err(unknown());
+                }
+                _ => {}
+            }
+        }
         let mut changes = Vec::new();
         match command {
             Command::Create { room, title } => {
-                let workload = legacy_workload(&self.programs).ok_or_else(unknown)?;
+                let destination = workload
+                    .or_else(|| legacy_workload(&self.programs))
+                    .ok_or_else(unknown)?;
                 let title = title.trim();
                 if title.is_empty() || title.chars().count() > 120 {
                     return Err(Failure::new(422, "Use a room title of 1 to 120 characters"));
@@ -288,18 +350,17 @@ impl Store {
                         "SELECT EXISTS(SELECT 1 FROM shared_chat_rooms WHERE id=?1 AND title=?2 AND owner=?3)",
                         params![id,title,actor.id], |row| row.get::<_, bool>(0),
                     )?;
-                    if !matches {
+                    if !matches || workload.is_some() && !bound(&tx, room, destination)? {
                         return Err(Failure::new(409, "Room ID is already in use"));
                     }
-                } else {
-                    bind_workload(&tx, room, workload)?;
+                } else if bind_workload(&tx, room, destination)? {
                     notify_directories(
                         &tx,
                         &self.programs,
                         &actor.id,
                         room,
                         false,
-                        Some(workload),
+                        Some(destination),
                         &mut changes,
                     )?;
                 }
@@ -346,9 +407,7 @@ impl Store {
                     return Err(unknown());
                 }
                 let program = self.programs.get(&workload).ok_or_else(unknown)?;
-                if program.room_admission.is_none()
-                    || !program.legacy_room_authority && super::has_cfc_metadata(&tx)?
-                {
+                if !supports_directory(&tx, program)? {
                     return Err(unknown());
                 }
                 if bind_workload(&tx, room, &workload)? {

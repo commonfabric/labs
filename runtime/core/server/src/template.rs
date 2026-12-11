@@ -1066,6 +1066,11 @@ impl<'a> Validator<'a> {
             {
                 return Err(invalid());
             }
+            let declared_discussion = &self.display["publicItemEditedWindow"];
+            let edited = spec["op"] == "itemChildren"
+                && key == "id"
+                && declared_discussion["output"] == projection
+                && declared_discussion["collection"] == collection;
             let discussion = spec["op"] == "itemChildren"
                 && self.trusted_item_context
                 && projection == "discussion"
@@ -1094,6 +1099,7 @@ impl<'a> Validator<'a> {
                 || !used.insert((projection, collection))
                 || !(1..=8).contains(&fields.len())
                 || !(discussion
+                    || edited
                     || retained_detail
                     || retained_links
                     || declared
@@ -1110,7 +1116,7 @@ impl<'a> Validator<'a> {
                 };
                 if !child_field_name(name)
                     || identifier(field).is_none()
-                    || !if discussion {
+                    || !if discussion || edited {
                         matches!(
                             (field.as_str(), kind.as_str()),
                             (Some("id" | "body"), Some("text"))

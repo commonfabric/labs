@@ -4,6 +4,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Reading edited discussion pages and opening admitted rooms](development/2026-12-11-compiled-row-discussion-and-room-directory.md)
 - [Writable child fields, structured button arguments and ordered appends](development/2026-12-11-compiled-row-writable-children-and-ordered-push.md)
 - [Four authored screens and a smaller default engine](development/2026-12-11-compiled-row-four-authored-screens.md) — 2026-12-11, Build 45 presentation retirement, numerical equivalence, remaining host services and release proof.
 

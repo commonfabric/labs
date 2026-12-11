@@ -1,4 +1,4 @@
-import { sharedChatPanel } from "./src/shared-chat.js";
+import { sharedRoomPanel } from "./src/shared-chat.js";
 import { shellRouteKey, showShellTabs } from "./src/render/template.js";
 
 // Selected records belong to one active route, session and verified descriptor.
@@ -332,9 +332,14 @@ async function request(path, init) {
   return result;
 }
 
-const showSharedChat = sharedChatPanel(
+const roomDirectory = sharedRoomPanel(
   document.querySelector("#shared-chat"),
   request,
+  (name, instance) =>
+    addressSpace && addressModule
+      ? addressModule.roomPath(addressSpace, name, instance)
+      : `#${name}?${new URLSearchParams({ instance })}`,
+  followPath,
 );
 
 function scope(name, room) {
@@ -434,9 +439,7 @@ function scopedError(name, room, error) {
   const state = record(name, room);
   state.fresh = false;
   if (error.refused) {
-    if (name === "fabrichat" && room?.startsWith("shared:")) {
-      showSharedChat(true);
-    }
+    if (room?.startsWith("shared:")) void roomDirectory.refresh();
     clearView(state);
     clearItems();
     clearTemplate();
@@ -1562,7 +1565,7 @@ function route() {
     clearItems();
     subscription?.events?.close();
     subscription = undefined;
-    showSharedChat(false);
+    roomDirectory.set(undefined);
     clearTemplate();
     content.replaceChildren();
     content.removeAttribute("aria-busy");
@@ -1625,7 +1628,7 @@ function changeRoute() {
   if (workload) clearView(record(workload, instance));
   delete document.body.dataset.presentationStyle;
   workload = next;
-  showSharedChat(workload === "fabrichat");
+  roomDirectory.set(undefined);
   if (!workload) {
     clearTemplate();
     closePublicSearch();
@@ -1820,6 +1823,7 @@ async function boot(name, room, generation) {
       replyRoot = undefined;
     }
     actor = initial.actor;
+    roomDirectory.set(initial.roomDirectory === true ? name : undefined);
     startItems(name, room, initial.actor, firstItem, initial.itemDetail);
     record(name, room).retainStale = initial.retainStale === true && !room &&
         actor.role === "writer"
@@ -1888,6 +1892,7 @@ addEventListener("offline", () => {
   clearItems();
   subscription?.events?.close();
   subscription = undefined;
+  roomDirectory.set(undefined);
   disconnected(workload, instance, "Offline");
 });
 addEventListener("online", () => {

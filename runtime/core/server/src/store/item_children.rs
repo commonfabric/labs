@@ -40,7 +40,14 @@ pub(super) struct ArchiveSlice {
 pub(super) struct Page {
     pub(super) archives: Vec<ArchiveSlice>,
     pub(super) discussion: Option<Slice>,
+    pub(super) edited: Option<Slice>,
     pub(super) metadata: Value,
+}
+
+enum ChildSource {
+    Archive,
+    Edited,
+    RetainedDiscussion,
 }
 
 impl Plan {
@@ -65,13 +72,20 @@ impl Plan {
             {
                 (
                     archive.child_count(db, workload, key, &source.collection)?,
-                    false,
+                    ChildSource::Archive,
                 )
+            } else if let Some(window) = &program.public_edited_window
+                && window.supplies(&source.projection, &source.collection)
+            {
+                (window.count(db, workload, key)?, ChildSource::Edited)
             } else if program.topics_item_discussion
                 && source.projection == "discussion"
                 && source.collection == "comments"
             {
-                (topics_activity::comment_count(db, key)?, true)
+                (
+                    topics_activity::comment_count(db, key)?,
+                    ChildSource::RetainedDiscussion,
+                )
             } else {
                 return Err(Failure::new(404, "Unknown item collection"));
             };
@@ -88,28 +102,31 @@ impl Plan {
         let mut page = Page {
             archives: Vec::new(),
             discussion: None,
+            edited: None,
             metadata: json!({"index":index,"pageSize":self.page_size,"total":total}),
         };
         let mut skip = index * self.page_size;
         let mut remaining = self.page_size;
-        for (source, (count, discussion)) in self.sources.into_iter().zip(counts) {
+        for (source, (count, kind)) in self.sources.into_iter().zip(counts) {
             let offset = skip.min(count);
             let limit = remaining.min(count - offset);
             let slice = Slice { offset, limit };
-            if discussion {
-                page.discussion = Some(slice);
-            } else {
-                let selected = source
-                    .fields
-                    .into_values()
-                    .map(|(field, _)| field)
-                    .chain(std::iter::once(source.key))
-                    .collect();
-                page.archives.push(ArchiveSlice {
-                    collection: source.collection,
-                    selected,
-                    range: slice,
-                });
+            match kind {
+                ChildSource::RetainedDiscussion => page.discussion = Some(slice),
+                ChildSource::Edited => page.edited = Some(slice),
+                ChildSource::Archive => {
+                    let selected = source
+                        .fields
+                        .into_values()
+                        .map(|(field, _)| field)
+                        .chain(std::iter::once(source.key))
+                        .collect();
+                    page.archives.push(ArchiveSlice {
+                        collection: source.collection,
+                        selected,
+                        range: slice,
+                    });
+                }
             }
             skip -= offset;
             remaining -= limit;

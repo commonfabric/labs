@@ -219,6 +219,21 @@ export declare function publicItemChildWindow(
   limit: number,
 ): void;
 
+/** Declares append-only public entries with issuer-owned edits and tombstones. */
+export declare function publicItemEditedWindow(binding: {
+  entries: { relation: string; parent: string; order: string; text: string };
+  changes: {
+    relation: string;
+    target: string;
+    parent: string;
+    retired: string;
+    text: string;
+    edited: string;
+  };
+  output: string;
+  collection: string;
+}): void;
+
 /** Searches two text fields in a bounded public row view. */
 export declare function publicSearchLookup(
   window: string,

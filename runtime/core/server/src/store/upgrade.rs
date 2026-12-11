@@ -1171,6 +1171,11 @@ impl Artifact {
                     super::public_item_window::Window::verify(window, &program)?,
                 ));
             }
+            if let Some(window) = display.get("publicItemEditedWindow") {
+                program.public_edited_window = Some(Box::new(
+                    super::public_edited_window::Window::verify(window, &program)?,
+                ));
+            }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
                     Some(super::reference_lookup::Lookup::verify(lookup, &program)?);
@@ -1797,6 +1802,13 @@ pub(super) fn restore_programs(
                             .public_item_window
                             .clone_from(&program.public_item_window);
                     }
+                    if updated.public_edited_window.is_none()
+                        && old_lock["revision"].as_u64() < release_lock["revision"].as_u64()
+                    {
+                        updated
+                            .public_edited_window
+                            .clone_from(&program.public_edited_window);
+                    }
                     updated.topics_item_discussion = program.topics_item_discussion
                         && updated.item_archive == program.item_archive;
                 }
@@ -2383,8 +2395,10 @@ impl Store {
         primitive.finish(&tx, workload)?;
         super::public_search::install(&tx, workload, &next)?;
         super::public_item_window::install(&tx, workload, &next)?;
+        super::public_edited_window::install(&tx, workload, &next)?;
         if updated > 0 || transformed.is_some() {
             super::public_item_window::rebuild(&tx, workload, &next)?;
+            super::public_edited_window::rebuild(&tx, workload, &next)?;
         }
         if workload == "topics" {
             super::topics_search::retire_legacy_index(&tx, &next)?;

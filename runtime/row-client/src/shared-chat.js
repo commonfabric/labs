@@ -1,10 +1,14 @@
 import { activationRequired, hasBrowserActivation } from "./render/template.js";
 
-/** Mounts the local shared-room directory beside the authored conversation. */
-export function sharedChatPanel(panel, request) {
+/** Mounts the local room directory for an admitted workload. */
+export function sharedRoomPanel(panel, request, roomHref, followPath) {
   const status = panel.querySelector("#shared-chat-status");
   const directory = panel.querySelector("#shared-chat-rooms");
-  const endpoint = "api/chat-rooms";
+  let workload;
+
+  function endpoint() {
+    return "api/chat-rooms?" + new URLSearchParams({ workload });
+  }
   let requestNumber = 0;
 
   function element(tag, text) {
@@ -47,7 +51,7 @@ export function sharedChatPanel(panel, request) {
     return button;
   }
 
-  function show({ actor, canWrite, rooms }) {
+  function show({ actor, canWrite, rooms, bindable }) {
     const address = element("input");
     address.value = actor;
     address.readOnly = true;
@@ -71,8 +75,11 @@ export function sharedChatPanel(panel, request) {
       const section = element("section");
       section.className = "shared-chat-room";
       const link = element("a", room.title);
-      link.href = "#fabrichat?" +
-        new URLSearchParams({ instance: "shared:" + room.id });
+      const destination = roomHref(workload, "shared:" + room.id);
+      link.href = destination;
+      if (!destination.startsWith("#")) {
+        link.addEventListener("click", followPath);
+      }
       section.append(link);
       if (room.owner && canWrite) {
         section.append(form("Member address", "Add member", (member) => ({
@@ -99,15 +106,29 @@ export function sharedChatPanel(panel, request) {
       }
       sections.push(section);
     }
+    if (canWrite && bindable.length) {
+      const choices = element("section");
+      choices.append(element("h2", "Use an existing room"));
+      for (const { id, title } of bindable) {
+        const button = element("button", `Use ${title}`);
+        button.type = "button";
+        button.addEventListener("click", () => {
+          void change({ action: "bindWorkload", room: id, workload }, button);
+        });
+        choices.append(button);
+      }
+      sections.push(choices);
+    }
     directory.replaceChildren(...sections);
     status.textContent = rooms.length ? "" : "No shared rooms.";
   }
 
   async function change(command, button) {
+    if (!workload) return;
     const number = ++requestNumber;
     button.disabled = true;
     try {
-      const result = await request(endpoint, {
+      const result = await request(endpoint(), {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(command),
@@ -121,21 +142,37 @@ export function sharedChatPanel(panel, request) {
   }
 
   async function refresh() {
+    if (!workload || !panel.open) return;
     const number = ++requestNumber;
     status.textContent = "Loading shared rooms…";
     try {
-      const result = await request(endpoint);
+      const result = await request(endpoint());
       if (number === requestNumber) show(result);
     } catch (error) {
-      if (number === requestNumber) status.textContent = error.message;
+      if (number === requestNumber) {
+        directory.replaceChildren();
+        status.textContent = error.message;
+      }
     }
   }
 
   panel.addEventListener("toggle", () => {
-    if (panel.open && !panel.hidden) void refresh();
+    if (panel.open) void refresh();
+    else {
+      requestNumber++;
+      directory.replaceChildren();
+      status.textContent = "";
+    }
   });
-  return (visible) => {
-    panel.hidden = !visible;
-    if (visible && panel.open) void refresh();
+  return {
+    refresh,
+    set(next) {
+      requestNumber++;
+      workload = next;
+      directory.replaceChildren();
+      status.textContent = "";
+      panel.hidden = !workload;
+      void refresh();
+    },
   };
 }
