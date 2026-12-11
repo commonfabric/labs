@@ -1,0 +1,28 @@
+/** The generic browser renderer for decoded compiled-row templates. */
+export type {
+  Change,
+  InstanceId,
+  InstanceRef,
+  ListKey,
+  ListRef,
+  MountParent,
+  RenderEvent,
+  RenderIssue,
+} from "./change.ts";
+export type { DomContainer, DomElement, DomHost, DomNode } from "./dom.ts";
+export type {
+  Attribute,
+  EventArgument,
+  EventBinding,
+  EventBindingTarget,
+  EventLookup,
+  Hole,
+  HoleId,
+  Prediction,
+  SinkClass,
+  TemplateDef,
+  TemplateKey,
+  TemplateNode,
+} from "./ir.ts";
+export { Renderer, type RendererOptions } from "./renderer.ts";
+export { type ComponentBindingRegistry, TrustedValue } from "./sinks.ts";

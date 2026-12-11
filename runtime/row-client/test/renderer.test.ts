@@ -1,0 +1,408 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import type {
+  Change,
+  DomContainer,
+  DomHost,
+  InstanceRef,
+  ListRef,
+  RenderEvent,
+} from "../src/mod.ts";
+import {
+  binding,
+  element,
+  fixture,
+  insert,
+  key,
+  listNode,
+  mount,
+  setHole,
+  template,
+} from "./fixtures.ts";
+
+const list: ListRef = { instance: 1, list: 0 };
+
+describe("Renderer", () => {
+  describe("template mounts", () => {
+    it("clones one blueprint across 100 mounts and applies five independent view columns", () => {
+      const { document, root, renderer } = fixture();
+      const values = ["one", "two", "", "\ud800", "é\udc00😀"];
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element(
+            "div",
+            values.map((_, hole) => element("span", [{ kind: "Hole", hole }])),
+          ),
+          values.map(() => ({ kind: "Text" })),
+        ),
+      );
+      const changes = Array.from(
+        { length: 100 },
+        (_, instance) => mount(instance, 1),
+      );
+      expect(renderer.apply(changes)).toEqual([]);
+      expect(document.operations.elements).toEqual([
+        "main",
+        "template",
+        "div",
+        ...Array(5).fill("span"),
+      ]);
+      expect(root.elements("div").length).toBe(100);
+
+      expect(
+        renderer.apply(values.map((value, hole) => setHole(0, hole, value))),
+      ).toEqual([]);
+      expect(root.elements("div")[0].elements().map((node) => node.textContent))
+        .toEqual(values);
+      expect(root.elements("div")[1].textContent).toBe("");
+    });
+
+    it("shares template numbers across plans with distinct blueprints", () => {
+      const { root, renderer } = fixture(undefined, true, false);
+      renderer.registerTemplate(key(1), template(element("p")));
+      renderer.registerTemplate(key(1, "other"), template(element("aside")));
+      expect(renderer.apply([
+        mount(1, 1),
+        {
+          kind: "Mount",
+          instance: 2,
+          templateKey: key(1, "other"),
+          parent: { kind: "root" },
+        },
+      ])).toEqual([]);
+      expect(root.elements().map((node) => node.localName)).toEqual([
+        "p",
+        "aside",
+      ]);
+    });
+
+    it("writes exactly the addressed text node in a 50-item list", () => {
+      const { document, root, renderer } = fixture();
+      renderer.registerTemplate(key(1), template(listNode));
+      renderer.registerTemplate(
+        key(2),
+        template(element("span", [{ kind: "Hole", hole: 0 }]), [
+          { kind: "Text" },
+        ]),
+      );
+      expect(renderer.apply([
+        mount(1, 1),
+        ...Array.from(
+          { length: 50 },
+          (_, index) => insert(list, index + 2, String(index)),
+        ).flat(),
+      ])).toEqual([]);
+      const items = root.elements("span");
+      document.reset();
+
+      expect(renderer.apply([setHole(24, 0, "changed")])).toEqual([]);
+      expect(document.operations.writes.length).toBe(1);
+      expect(document.operations.writes[0]).toBe(items[22].childNodes[0]);
+      expect(items.map((item) => item.textContent).filter(Boolean)).toEqual([
+        "changed",
+      ]);
+      expect(document.operations.clones).toBe(0);
+      expect(document.operations.elements).toEqual([]);
+    });
+  });
+
+  describe("keyed lists", () => {
+    for (const atomic of [true, false]) {
+      it(`preserves the edited fragment and nested application with ${atomic ? "atomic" : "ordinary"} DOM moves`, () => {
+        const { document, root, renderer } = fixture(undefined, atomic);
+        renderer.registerTemplate(key(1), template(listNode));
+        renderer.registerTemplate(
+          key(2),
+          template({
+            kind: "Fragment",
+            children: [
+              element("input"),
+              { kind: "Application", sub_plan: 1, bindings: new Map() },
+              element("span", [{ kind: "Hole", hole: 0 }]),
+            ],
+          }, [{ kind: "Text" }]),
+        );
+        renderer.registerTemplate(
+          key(3),
+          template(
+            element("b", [{ kind: "Hole", hole: 0 }]),
+            [{ kind: "Text" }],
+          ),
+        );
+        expect(renderer.apply([
+          mount(1, 1),
+          ...insert(list, 2, "first"),
+          ...insert(list, 3, "provisional", "first"),
+          setHole(2, 0, "first"),
+          setHole(3, 0, "second"),
+          mount(4, 3, { kind: "slot", instance: 3, slot: 0 }),
+          setHole(4, 0, "nested"),
+        ])).toEqual([]);
+        const [input, other] = root.elements("input");
+        const [nested] = root.elements("b");
+        const [label] = root.elements("span");
+        input.focus();
+        input.value = "composing";
+        input.selectionStart = 2;
+        input.selectionEnd = 5;
+        input.scrollTop = 17;
+        input.dispatch(new Event("compositionstart", { bubbles: true }));
+        document.reset();
+
+        expect(renderer.apply([{ kind: "ListMove", list, key: "provisional" }]))
+          .toEqual([]);
+        expect(root.elements().map((node) => node.textContent)).toEqual([
+          "",
+          "first",
+          "",
+          "nested",
+          "second",
+        ]);
+        expect(root.elements("input")[0]).toBe(other);
+        expect(root.elements("input")[1]).toBe(input);
+        expect(root.elements("span")[1]).toBe(label);
+        expect(root.elements("b")[0]).toBe(nested);
+        expect(document.activeElement).toBe(input);
+        expect([
+          input.value,
+          input.selectionStart,
+          input.selectionEnd,
+          input.scrollTop,
+        ]).toEqual([
+          "composing",
+          2,
+          5,
+          17,
+        ]);
+        expect(document.operations.elements).toEqual([]);
+        expect(document.operations.clones).toBe(0);
+        expect(document.operations.removes).toBe(0);
+
+        expect(
+          renderer.apply([{
+            kind: "ListMove",
+            list,
+            key: "provisional",
+            before: "first",
+          }]),
+        ).toEqual([]);
+        expect(root.elements("input")[0]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        document.reset();
+
+        expect(
+          renderer.apply([{
+            kind: "Rekey",
+            list,
+            from: "provisional",
+            to: "confirmed",
+          }]),
+        ).toEqual([]);
+        expect(root.elements("input")[0]).toBe(input);
+        expect(document.activeElement).toBe(input);
+        expect(document.operations).toEqual({
+          elements: [],
+          clones: 0,
+          inserts: 0,
+          moves: 0,
+          removes: 0,
+          writes: [],
+        });
+        expect(
+          renderer.apply([{ kind: "ListRemove", list, key: "provisional" }]),
+        ).toEqual([
+          { kind: "unknown-target", changeIndex: 0 },
+        ]);
+        expect(renderer.apply([{ kind: "ListRemove", list, key: "confirmed" }]))
+          .toEqual([]);
+        expect(root.elements().map((node) => node.textContent)).toEqual([
+          "",
+          "first",
+        ]);
+        expect(renderer.apply([setHole(4, 0, "removed")])).toEqual([
+          { kind: "unknown-target", changeIndex: 0 },
+        ]);
+      });
+    }
+
+    it("keeps existing items when a rekey collides or a move has an unknown destination", () => {
+      const { document, root, renderer } = fixture();
+      renderer.registerTemplate(key(1), template(listNode));
+      renderer.registerTemplate(key(2), template(element("span")));
+      expect(
+        renderer.apply([
+          mount(1, 1),
+          ...insert(list, 2, "a"),
+          ...insert(list, 3, "b"),
+        ]),
+      ).toEqual([]);
+      const [first, second] = root.elements();
+      document.reset();
+      expect(renderer.apply([
+        { kind: "Rekey", list, from: "a", to: "b" },
+        { kind: "ListMove", list, key: "b", before: "missing" },
+        { kind: "ListMove", list, key: "a", before: "a" },
+        { kind: "ListMove", list, key: "a", before: "b" },
+      ])).toEqual([
+        { kind: "invalid-change", changeIndex: 0 },
+        { kind: "unknown-target", changeIndex: 1 },
+      ]);
+      expect(root.elements()[0]).toBe(first);
+      expect(root.elements()[1]).toBe(second);
+      expect(document.operations.moves).toBe(0);
+    });
+  });
+
+  describe("region and slot lifecycle", () => {
+    it("keeps the same arm and recursively replaces it when the arm changes", () => {
+      const events: RenderEvent[] = [];
+      const { document, root, renderer } = fixture({
+        onEvent: (event) => events.push(event),
+      });
+      const region: InstanceRef = { instance: 1, region: 0 };
+      const nested: ListRef = { instance: region, list: 0 };
+      const setArm = (arm: number | undefined): Change => ({
+        kind: "SetRegion",
+        instance: 1,
+        region: 0,
+        arm,
+      });
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Region",
+          selector: 0,
+          arms: new Map([[0, 3]]),
+          default: 4,
+        }),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(
+          element("button", [{ kind: "Hole", hole: 0 }], [], [[
+            "click",
+            binding(),
+          ]]),
+          [{ kind: "Text" }],
+        ),
+      );
+      renderer.registerTemplate(
+        key(3),
+        template({
+          kind: "Fragment",
+          children: [
+            element("button", [{ kind: "Hole", hole: 0 }], [], [[
+              "click",
+              binding(),
+            ]]),
+            listNode,
+          ],
+        }, [{ kind: "Text" }]),
+      );
+      renderer.registerTemplate(
+        key(4),
+        template({ kind: "Text", value: "fallback" }),
+      );
+      expect(renderer.apply([
+        mount(1, 1),
+        setArm(0),
+        setHole(region, 0, "arm"),
+        ...insert(nested, 2, "nested"),
+        setHole(2, 0, "item"),
+      ])).toEqual([]);
+      const [arm, item] = root.elements("button");
+      arm.dispatch(new Event("click"));
+      item.dispatch(new Event("click"));
+      expect(events.map((event) => event.instance)).toEqual([region, 2]);
+      expect(root.textContent).toBe("armitem");
+      document.reset();
+
+      expect(renderer.apply([setArm(0)])).toEqual([]);
+      expect(root.elements("button")[0]).toBe(arm);
+      expect(document.operations.clones).toBe(0);
+      expect(document.operations.removes).toBe(0);
+      expect(renderer.apply([setArm(undefined), setHole(2, 0, "removed")]))
+        .toEqual([
+          { kind: "unknown-target", changeIndex: 1 },
+        ]);
+      expect(root.textContent).toBe("fallback");
+      expect([
+        arm.listeners.get("click")?.size,
+        item.listeners.get("click")?.size,
+      ]).toEqual([0, 0]);
+    });
+
+    it("unmounts nested lists, explicit region children, applications, member views, and staged items", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Fragment",
+          children: [
+            listNode,
+            { kind: "Region", selector: 0, arms: new Map() },
+            { kind: "Application", sub_plan: 0, bindings: new Map() },
+            { kind: "MemberView", member: 1, interface: 0, view: 0 },
+          ],
+        }),
+      );
+      renderer.registerTemplate(
+        key(2),
+        template(
+          element("button", [{ kind: "Hole", hole: 0 }], [], [[
+            "click",
+            binding(),
+          ]]),
+          [{ kind: "Text" }],
+        ),
+      );
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "kept"),
+        mount(3, 2, { kind: "region", instance: 1, region: 0 }),
+        mount(4, 2, { kind: "slot", instance: 1, slot: 0 }),
+        mount(5, 2, { kind: "slot", instance: 1, slot: 1 }),
+        mount(6, 2, { kind: "list-item", list }),
+      ])).toEqual([]);
+      const buttons = root.elements("button");
+      expect(buttons.map((node) => node.listeners.get("click")?.size)).toEqual([
+        1,
+        1,
+        1,
+        1,
+      ]);
+      expect(renderer.apply([{ kind: "Unmount", instance: 1 }])).toEqual([]);
+      expect(root.childNodes).toEqual([]);
+      expect(buttons.map((node) => node.listeners.get("click")?.size)).toEqual([
+        0,
+        0,
+        0,
+        0,
+      ]);
+      expect(
+        renderer.apply(
+          [1, 2, 3, 4, 5, 6].map((instance) => setHole(instance, 0, "gone")),
+        ),
+      )
+        .toEqual(
+          Array.from(
+            { length: 6 },
+            (_, changeIndex) => ({ kind: "unknown-target", changeIndex }),
+          ),
+        );
+      expect(renderer.apply([mount(6, 2)])).toEqual([]);
+      renderer.dispose();
+      expect(root.childNodes).toEqual([]);
+      expect(root.listeners.get("compositionstart")?.size).toBe(0);
+    });
+  });
+
+  it("accepts a native browser document through the DOM interface", () => {
+    const compatible: [Document, HTMLElement, ShadowRoot] extends
+      [DomHost, DomContainer, DomContainer] ? true : false = true;
+    expect(compatible).toBe(true);
+  });
+});
