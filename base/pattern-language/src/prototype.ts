@@ -212,6 +212,12 @@ export declare function rankedRows<Row extends { $key: string }>(
   order: readonly { $key: string }[],
 ): (Omit<Row, "rank"> & { rank: number })[];
 
+/** Supplies presentation keys for a list of public text, including duplicate text. */
+export declare function textRows<Field extends string>(
+  rows: readonly Record<Field, string>[],
+  field: Field,
+): (Record<Field, string> & { $key: string })[];
+
 /** Binds a template form's named string fields to an exported verb. */
 export declare function submit<Event>(
   verb: (event: Event) => void,

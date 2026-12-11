@@ -60,7 +60,7 @@ P Indexed reads bound the topic list and thread windows. The 50-card SQL window 
 P Topic activity and comment counts stay current once all writers run the compiled module. Same-board prose backlinks update on edits.
 P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Readers of an installed public view share one preparation. Writers have their own. When its last subscriber leaves, each class parks independently and checks its input positions on return. Rule and downstream demand remain open.
-P A parked Topics list rebuilds on return if its saved batch predates retained history. Each reader keeps their own page size. General parked-view recovery and history-size qualification remain open.
+P A parked Topics list rebuilds on return if its saved batch predates retained history. A shared indexed pager keeps independent page sizes for each viewer, scope and window. General parked-view recovery and history-size qualification remain open.
 P Topic search and activity updates have incremental paths.
 P A populated board and scale trials exercise the indexed path; the complete figures remain open.
 P FTS5, scoped results and subscribed updates run on the board.
@@ -98,7 +98,7 @@ P Four workloads compile from source; full census and target qualification remai
 """,
     "m8": """
 P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
-D The template renderer mounts keyed controls and updates them from authorized views.
+D The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens.
 P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
@@ -126,7 +126,7 @@ P A delayed four-host trial exists; the complete cross-server target table remai
 """,
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
-P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. General transforms, undo and retention decisions remain open.
+P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. Catalogs select verified intermediate upgrades by digest. General transforms, undo and retention decisions remain open.
 P An operator can checkpoint, fork and compare a public Checklist. Its current writer can undo their own retained check even when several users wrote in the same batch. A later change to that row prevents undo. The history window is 257 Checklist batches. Labeled undo, merge and general branches remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.

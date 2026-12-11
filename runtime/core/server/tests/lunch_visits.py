@@ -22,6 +22,7 @@ def check(binary, browser):
         source = ROOT / "row-patterns/playable/lunch_poll.tsx"
         artifact = json.loads((source.parent / "history/lunch_poll-v6.json").read_bytes())
         predecessor = directory / "previous.json"
+        artifact["civilCalendar"] = True
         predecessor.write_text(json.dumps([{
             "id": WORKLOAD, "private": False, "predict": True,
             "file": str(source), "artifact": artifact,

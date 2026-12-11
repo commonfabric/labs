@@ -28,9 +28,11 @@ def check(server_or_before, after, browser):
             previous = candidate = server_or_before
             retained = ROOT / "row-patterns/playable/history/lunch_poll-v7-ballot.json"
             catalog = directory / "retained-v7.json"
+            artifact = json.loads(retained.read_bytes())
+            artifact["civilCalendar"] = True
             catalog.write_text(json.dumps([{
                 "id": WORKLOAD, "private": False, "predict": True,
-                "file": str(retained), "artifact": json.loads(retained.read_bytes()),
+                "file": str(retained), "artifact": artifact,
             }]))
             predecessor_env = patch.dict(os.environ, {"CF_ROW_CATALOG": str(catalog)})
             candidate_env = nullcontext()

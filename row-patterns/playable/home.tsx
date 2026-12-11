@@ -255,11 +255,15 @@ export default pattern<Home, Output>((
   [UI]: template((view: Visible, verbs: Verbs) => (
     <div className="stack home-directory">
       <div className="home-tabs" aria-label="Home sections">
-        <a href="#home" data-home-tab="spaces">Spaces</a>
-        <a href="#home?tab=favorites" data-home-tab="favorites">Favorites</a>
-        <a href="#home?tab=profile" data-home-tab="profile">Profile</a>
+        <a data-shell-tab="spaces">Spaces</a>
+        <a data-shell-tab="favorites">Favorites</a>
+        <a data-shell-tab="profile">Profile</a>
       </div>
-      <section className="panel home-spaces" aria-label="Spaces">
+      <section
+        className="panel home-spaces"
+        data-shell-panel="spaces"
+        aria-label="Spaces"
+      >
         <h2>My Spaces</h2>
         <p className="meta">
           Open General, a shared room you can access, or a personal room.
@@ -368,7 +372,11 @@ export default pattern<Home, Output>((
           <button type="submit" className="primary">Create private room</button>
         </form>
       </section>
-      <section className="panel home-favorites" aria-label="Favorites">
+      <section
+        className="panel home-favorites"
+        data-shell-panel="favorites"
+        aria-label="Favorites"
+      >
         <h2>Favorites</h2>
         {view.favorites.length === 0 && (
           <p className="meta">No favorites yet.</p>
@@ -398,7 +406,11 @@ export default pattern<Home, Output>((
           </div>
         ))}
       </section>
-      <section className="panel home-profiles" aria-label="Profile">
+      <section
+        className="panel home-profiles"
+        data-shell-panel="profile"
+        aria-label="Profile"
+      >
         <h2>Profile</h2>
         <h3>Your profiles</h3>
         <div className="room">

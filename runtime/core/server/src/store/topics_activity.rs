@@ -4,7 +4,10 @@ use crate::{Failure, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::Program;
+use super::{
+    Program,
+    window_pager::{self, IndexedWindow, WindowViewer},
+};
 
 pub(super) const TOPICS_V2: &str =
     "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db";
@@ -49,11 +52,18 @@ fn archive_time(alias: &str) -> String {
 }
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
+    window_pager::install(tx)?;
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS row_topic_page (
            actor TEXT PRIMARY KEY, shown INTEGER NOT NULL CHECK(shown>50 AND shown%50=0)
          ) STRICT, WITHOUT ROWID;
-         CREATE TABLE IF NOT EXISTS row_topic_activity_init(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+         INSERT INTO row_window_page(workload,scope,window,actor,shown)
+           SELECT 'topics','','board',actor,shown FROM row_topic_page WHERE true
+           ON CONFLICT(workload,scope,window,actor) DO NOTHING;
+         DELETE FROM row_topic_page;",
+    )?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS row_topic_activity_init(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
          CREATE TABLE IF NOT EXISTS row_topic_activity(
            row_key TEXT PRIMARY KEY, number INTEGER NOT NULL,
            filed_at INTEGER NOT NULL DEFAULT 0, local_activity_at INTEGER NOT NULL DEFAULT 0,
@@ -264,77 +274,37 @@ pub(super) fn summary(connection: &Connection, key: &str) -> Result<Option<Value
         .optional()?)
 }
 
-const CARD_PAGE: i64 = 50;
+const BOARD: IndexedWindow = IndexedWindow {
+    name: "board",
+    page_size: 50,
+    select: "SELECT a.row_key,a.filed_at,a.activity,a.comment_count,a.comment_revision,r.body
+             FROM row_topic_activity AS a INDEXED BY row_topic_activity_order
+             JOIN rows AS r ON r.workload='topics' AND r.scope=?1 AND r.relation='topics' AND r.row_key=a.row_key
+             ORDER BY a.activity DESC,a.number DESC LIMIT ?2 OFFSET ?3",
+};
 
-fn card_limit(connection: &Connection, actor: &str) -> Result<i64> {
-    Ok(connection
-        .query_row(
-            "SELECT shown FROM row_topic_page WHERE actor=?1",
-            [actor],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(CARD_PAGE))
+fn viewer(actor: &str) -> WindowViewer<'_> {
+    WindowViewer {
+        workload: "topics",
+        scope: "",
+        actor,
+    }
 }
 
 pub(super) fn set_card_limit(tx: &Transaction<'_>, actor: &str, shown: i64) -> Result<bool> {
-    let current = card_limit(tx, actor)?;
-    if shown == current {
-        return Ok(false);
-    }
-    if shown == CARD_PAGE {
-        tx.execute("DELETE FROM row_topic_page WHERE actor=?1", [actor])?;
-    } else {
-        let next = current.checked_add(CARD_PAGE);
-        if next != Some(shown)
-            || !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM row_topic_activity LIMIT 1 OFFSET ?1)",
-                [current],
-                |row| row.get::<_, bool>(0),
-            )?
-        {
-            return Err(Failure::new(
-                422,
-                "Choose the next Topics page or reset to one page",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO row_topic_page(actor,shown) VALUES (?1,?2)
-             ON CONFLICT(actor) DO UPDATE SET shown=excluded.shown",
-            params![actor, shown],
-        )?;
-    }
-    Ok(true)
+    BOARD.set_limit(tx, &viewer(actor), shown)
 }
 
 pub(super) fn board(connection: &Connection, actor: &str) -> Result<(Vec<Value>, Value)> {
-    let shown = card_limit(connection, actor)?;
-    let mut select = connection.prepare_cached(
-        "SELECT a.row_key,a.filed_at,a.activity,a.comment_count,a.comment_revision,r.body
-         FROM row_topic_activity AS a INDEXED BY row_topic_activity_order
-         JOIN rows AS r ON r.workload='topics' AND r.scope='' AND r.relation='topics' AND r.row_key=a.row_key
-         ORDER BY a.activity DESC,a.number DESC LIMIT ?1",
-    )?;
-    let mut rows = select.query([shown.saturating_add(1)])?;
-    let mut topics = Vec::new();
-    let mut more = false;
-    while let Some(row) = rows.next()? {
-        if topics.len() as i64 == shown {
-            more = true;
-            break;
-        }
+    BOARD.read(connection, &viewer(actor), |row| {
         let key: String = row.get(0)?;
         let encoded: String = row.get(5)?;
         let data: Value = serde_json::from_str(&encoded)?;
-        topics.push(json!({
+        Ok(json!({
             "$key": key, "number": data["number"], "title": data["title"], "body": data["body"],
             "activity": activity(row, 1)?,
-        }));
-    }
-    Ok((
-        topics,
-        json!({"shown":shown,"pageSize":CARD_PAGE,"more":more,"fewer":shown>CARD_PAGE}),
-    ))
+        }))
+    })
 }
 
 pub(super) fn discussion(connection: &Connection, program: &Program, key: &str) -> Result<Value> {

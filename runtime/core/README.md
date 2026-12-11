@@ -116,6 +116,33 @@ a plan by itself to `install(ptr, len)` and then use
 `evaluate_prepared(ptr, len)` for requests that omit the plan. A failed
 installation clears the instance’s prepared plan.
 
+## Viewer paging for indexed windows
+
+Topics uses an indexed window for its public board. After scope admission, the
+host reads the board in activity order and uses the same query for the next-page
+check. A board read decodes only the requested prefix and checks one extra row.
+The actor's page size is a local preference keyed by workload, scope, window,
+and actor. It persists across reopen without changing the workload revision,
+event receipts, or executable plan. The Topics startup transaction carries
+existing preferences forward from the old Topics table.
+
+The shared pager requires a host-provided, authorized ordered query. Topics
+still supplies its archive-aware activity index and board projection. Cumulative
+pages read a larger prefix each time. Cursor paging and source-authored index
+declarations are separate work.
+
+## Tabs in an authored screen
+
+A template can pair an anchor's static `data-shell-tab` with a section's
+`data-shell-panel`. Use the same lowercase name on each. The first rendered
+section is the default. A section omitted by the template has no active tab. The
+browser writes the selection to the current screen's `tab` parameter and
+restores it on reload. Switching tabs or moving through tab history keeps the
+current subscription. Tab anchors omit `href`, `target`, and verb bindings. They
+can only change the tab parameter on the current workload and workspace address.
+Normal links retain their own destinations. The server continues to authorize
+every projected row and room request.
+
 ## Restoring an installed relation's typed layout
 
 Stop the compiled server and back up the database before converting a populated

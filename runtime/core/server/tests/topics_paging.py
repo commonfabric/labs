@@ -62,6 +62,13 @@ def check(binary, browser):
             check_page(writer, 150, 125, False)
             assert call(port, "/api/view?workload=topics", other.cookie)[0]["revision"] == revision
 
+        with sqlite3.connect(database) as connection:
+            # Re-create the predecessor's expanded preference for the cutover.
+            preference = connection.execute("SELECT actor,shown FROM row_window_page").fetchone()
+            assert preference == (writer.id, 150)
+            connection.execute("INSERT INTO row_topic_page VALUES (?,?)", preference)
+            connection.execute("DROP TABLE row_window_page")
+
         with running_server(binary, database, port):
             check_page(writer, 150, 125, False)
             check_page(other, 50, 50, True)
@@ -70,6 +77,7 @@ def check(binary, browser):
             check_page(other, 50, 50, True)
             with sqlite3.connect(database) as connection:
                 assert connection.execute("SELECT * FROM row_topic_page").fetchall() == []
+                assert connection.execute("SELECT * FROM row_window_page").fetchall() == []
 
             if browser:
                 subprocess.run([

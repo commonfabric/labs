@@ -42,12 +42,18 @@ pub(crate) async fn descriptor(
 ) -> Result<Json<Value>> {
     app.with_store(move |db| {
         let id = query.workload;
-        Ok(Json(describe(&id, active(db, &id)?)))
+        Ok(Json(describe(&id, active(db, &id)?)?))
     })
     .await
 }
 
-pub(crate) fn describe(id: &str, program: &Program) -> Value {
+pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
+    if !program.supports_display() {
+        return Err(Failure::new(
+            409,
+            "This screen requires a newer presentation. An operator must run a stopped workload upgrade with its current authored artifact.",
+        ));
+    }
     let mut verbs = Vec::new();
     // Verb names are drawn from the verified plan.
     if let Some(events) = program.plan["events"].as_object() {
@@ -64,10 +70,10 @@ pub(crate) fn describe(id: &str, program: &Program) -> Value {
             verbs.push(json!({"name":name,"args":args}));
         }
     }
-    json!({
+    Ok(json!({
         "id":id,"title":title(id,program),"digest":program.digest,
         "verbs":verbs,"template":program.display["template"]
-    })
+    }))
 }
 
 pub(crate) fn navigation(

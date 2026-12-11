@@ -119,7 +119,7 @@ def check(binary):
         with sqlite3.connect(database) as connection:
             # Place this synthetic test store on tomorrow's already-published
             # day. The actual host clock is still yesterday.
-            connection.execute("UPDATE row_lunch_clock SET day=?", (day + 1,))
+            connection.execute("UPDATE row_view_days SET day=? WHERE workload='lunch_poll'", (day + 1,))
         with running_server(binary, database, port):
             assert prediction(participant)["time"] == (day + 1) * DAY
             participant.event(WORKLOAD, "cast", {**other, "color": "red"}, event_id=cast_id, status=409)
@@ -161,7 +161,7 @@ def check(binary):
         # Expire the same carried rows by date alone, before any reset.
         restore(carry_snapshot, database, binary=binary)
         with sqlite3.connect(database) as connection:
-            connection.execute("UPDATE row_lunch_clock SET day=?", (day + 1,))
+            connection.execute("UPDATE row_view_days SET day=? WHERE workload='lunch_poll'", (day + 1,))
         with running_server(binary, database, port):
             assert participant.view(WORKLOAD)["ownVotes"] == []
             assert host.view(WORKLOAD)["ownVotes"] == []

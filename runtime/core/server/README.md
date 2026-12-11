@@ -58,6 +58,29 @@ exact retry responses retain their original positions. Shared watch wakeups
 still coalesce at the room level. Plans with prediction, timed views, or a
 separate specialized revision domain keep their existing position rules.
 
+## Upgrade a retired screen
+
+A release catalog entry can declare a `displayFloor` with the verified
+field-lock lineage and minimum revision. If the selected or restored artifact is
+below that revision, screen requests return 409 with an upgrade message. The
+source and durable data remain available to their usual callers, and the host
+can still open the artifact for an offline upgrade.
+
+On a disposable copy, stop the service and run the verified successor through
+the ordinary workload upgrade command. Use the catalog that identifies the
+active predecessor if the database has no recorded cutover and the successor has
+the same executable digest.
+
+```sh
+CF_ROW_CATALOG="$predecessor_catalog" "$candidate_binary" \
+  --upgrade-workload "$database" "$workload" "$successor_artifact"
+```
+
+Reopen with the successor release. The catalog's floor also applies to stored
+cutovers and retained predecessor plans. The successor's display is verified
+against its plan and locked lineage. The existing upgrade rules continue to
+check verbs, layout changes, and authority.
+
 ## Package and run a release
 
 From the build checkout, make a new release directory. The launcher builds the
@@ -232,17 +255,32 @@ stamp, and client arguments cannot replace it. The evaluator rejects missing or
 invalid stamps when it evaluates a time expression. A stamp of zero is the Unix
 epoch and evaluates to UTC day zero.
 
-## Lunch Poll timezone
+## Civil calendars
 
-Before the first dated observation or V5 ballot carry, configure the stopped
-database with `commonfabric-row-server --lunch-timezone DATABASE IANA_ZONE`. For
-example, `America/Los_Angeles` changes day at Pacific midnight through
-daylight-saving transitions. Each database has its own declaration. Once a
-calendar is in use, changing the zone is refused so dated ballots keep their
-meaning. The recovery journal preserves the zone through a restore and records
-the day assigned at each first admission. Existing polls without a declaration
-keep UTC. The server uses the IANA data bundled by Jiff.
-[Jiff timezone database documentation](https://docs.rs/jiff/latest/jiff/tz/struct.TimeZoneDatabase.html)
+A timed pattern's verified artifact can declare `"civilCalendar": true`. The
+plan must read the authored day and return a record with room for the host's
+`period` metadata (`date` and `timezone`). Its events can read the day but
+cannot also consume the raw admission instant. The same declaration can be
+attached by a startup catalog to a retained artifact without changing its
+executable digest. Read authorization and event admission still come from the
+verified plan and the authenticated session.
+
+Before serving a calendar-bound workload, configure the stopped database with
+`commonfabric-row-server --civil-timezone DATABASE WORKLOAD IANA_ZONE`. For
+example, use `lunch_poll America/Los_Angeles` to roll the poll at Pacific
+midnight across daylight-saving transitions. The zone is per workload and
+defaults to UTC. Each admitted partition keeps its own monotone day and view
+revision. The restore journal keeps the configured zone and admitted day so a
+retry can reuse its original input. Changing an in-use zone is refused.
+Databases created by the previous poll implementation adopt their stored zone,
+observed day and retry reservations. The previous CLI spelling is accepted for
+compatibility with stopped V5 poll migrations.
+
+The civil date is represented as midnight UTC of that date on the evaluator
+wire. It remains a day coordinate when midnight in the configured timezone falls
+at a different instant. UTC-only plans continue receiving the normal host stamp.
+Zones use the
+[IANA database bundled by Jiff](https://docs.rs/jiff/latest/jiff/tz/struct.TimeZoneDatabase.html).
 
 ## View subscriptions
 
@@ -796,3 +834,15 @@ operator and serves the ordinary API at `api.sock`. The logical HTTP origin uses
 the chosen loopback port. The TCP port is available to other processes. The
 [cutover rehearsal](../../transition/README.md) uses this form before a space is
 opened to other clients.
+
+### Packaged upgrade paths
+
+A catalog predecessor can name its next executable digest in `successor`.
+Register intermediate versions before their predecessors. Every edge must
+advance the same field-lock lineage and pass the usual interface, storage and
+authority checks. Running the packaged upgrade applies one step. A display
+update with the same executable digest uses an increased field-lock revision.
+
+For an older entry without a successor pin, the host checks a direct upgrade
+first. If that check fails, exactly one compatible registered intermediate is
+required. A missing or ambiguous route prevents the catalog from loading.

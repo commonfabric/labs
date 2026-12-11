@@ -29,6 +29,9 @@ async function check(origin, arrayKernel) {
     const wasm = page.waitForResponse((response) =>
       new URL(response.url()).pathname === "/core.wasm"
     );
+    const plan = page.waitForRequest((request) =>
+      new URL(request.url()).pathname === "/plans/lunch_poll.json"
+    );
     await page.goto(origin + "/#lunch_poll");
     await page.getByRole("heading", {
       name: /^(?:Ranked lunch options|Vote on lunch options)$/,
@@ -40,9 +43,38 @@ async function check(origin, arrayKernel) {
     assert.equal(result.headers()["content-type"], "application/wasm");
     const like = page.getByRole("button", { name: "Like Salad", exact: true });
     assert.equal(await like.evaluate((el) => el.localName), "button");
-    await like.click();
-    await page.getByText("1 liked", { exact: false }).first().waitFor();
-    await page.locator("#content[data-wasm-evaluations]").waitFor();
+    const descriptor = await page.request.get(
+      origin + "/api/descriptor?workload=lunch_poll",
+    );
+    const digest = (await descriptor.json()).digest;
+    assert.equal(
+      new URL((await plan).url()).searchParams.get("digest"),
+      digest,
+    );
+    const before = Number(
+      await page.locator("#content").getAttribute("data-wasm-evaluations"),
+    );
+    let releaseCast;
+    const castHeld = new Promise((resolve) => releaseCast = resolve);
+    const holdCast = async (route) => {
+      if (route.request().postDataJSON()?.action === "cast") await castHeld;
+      await route.continue();
+    };
+    await page.route("**/api/event", holdCast);
+    try {
+      await like.click();
+      await page.locator('#content[data-view-source="prediction"]').waitFor();
+      await page.getByText("1 liked", { exact: false }).first().waitFor();
+      assert.equal(
+        Number(
+          await page.locator("#content").getAttribute("data-wasm-evaluations"),
+        ),
+        before + 1,
+      );
+    } finally {
+      releaseCast();
+      await page.unroute("**/api/event", holdCast);
+    }
     const neutral = page.getByRole("button", {
       name: "Neutral Salad",
       exact: true,

@@ -56,11 +56,58 @@ fn artifact(old: bool) -> Artifact {
         display: None,
         observation: None,
         embedding: None,
+        civil_calendar: false,
         field_lock: json!({
             "format":1,"lineage":"test lineage","revision": if old {1} else {2},
             "relations":[{"id":identity(1),"name":"entries","write":"issuer","read":"all","fields":history}]
         }),
     }
+}
+
+#[test]
+fn declared_successor_selects_one_verified_step_by_digest() {
+    let version = |revision, verbs: &[&str]| {
+        let mut artifact = artifact(true);
+        artifact.field_lock["revision"] = json!(revision);
+        for verb in verbs {
+            artifact.plan["events"][verb] = json!([{
+                "op":"delete","table":"entries",
+                "key":{"$":"key","parts":[{"$":"actor"},{"$":"arg","name":"entry"}]}
+            }]);
+        }
+        Program::load(artifact.plan, false, false)
+            .unwrap()
+            .with_field_lock(&artifact.field_lock.to_string())
+            .unwrap()
+    };
+    let oldest = version(1, &[]);
+    let middle = version(2, &["removeEntry"]);
+    let mut current = version(3, &["removeEntry", "discardEntry"]);
+    let digest = oldest.digest.clone();
+    let next = middle.digest.clone();
+    assert!(
+        current
+            .add_predecessor(&digest, Some(next.clone()), oldest.clone())
+            .is_err()
+    );
+    current
+        .add_predecessor(&next, None, middle.clone())
+        .unwrap();
+    let mut direct = current.clone();
+    direct
+        .add_predecessor(&digest, None, oldest.clone())
+        .unwrap();
+    assert_eq!(direct.packaged_upgrade(&digest).unwrap().plan, current.plan);
+    current
+        .add_predecessor(&digest, Some(next.clone()), oldest.clone())
+        .unwrap();
+    assert_eq!(current.packaged_upgrade(&digest).unwrap().plan, middle.plan);
+    assert_eq!(current.packaged_upgrade(&next).unwrap().plan, current.plan);
+    assert!(
+        current
+            .add_predecessor(&digest, Some(digest.clone()), oldest)
+            .is_err()
+    );
 }
 
 fn builtins() -> BTreeMap<String, Program> {

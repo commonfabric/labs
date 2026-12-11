@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-use super::{Program, lunch_period, view_clock::MILLIS_PER_DAY};
+use super::{Program, view_clock::MILLIS_PER_DAY};
 use crate::Result;
 
 #[derive(PartialEq, Eq)]
@@ -72,7 +72,6 @@ pub(super) fn selective(program: &Program, scope: &str) -> bool {
         && program.compiled.all_rows_visible()
         && !program.compiled.view_inputs().request
         && !program.compiled.view_inputs().time_bucket
-        && !lunch_period::supported(program)
 }
 
 pub(super) fn current(

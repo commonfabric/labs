@@ -66,6 +66,34 @@ async function open(browser, cookie, timezoneId) {
         .waitFor();
     }
     await host.getByText("Saved", { exact: true }).waitFor();
+    const participants = watching.getByRole("list", {
+      name: "Participants",
+      exact: true,
+    });
+    const riley = participants.getByText("Riley", { exact: true });
+    const retainedName = await riley.elementHandle();
+    const duplicate = await browser.newPage();
+    await duplicate.goto(new URL("/#lunch_poll", origin).href);
+    const join = duplicate.locator(".poll-join");
+    await join.getByRole("textbox").fill("Morgan");
+    await join.getByRole("button", { name: "Join", exact: true }).click();
+    const morgan = participants.getByText("Morgan", { exact: true });
+    await morgan.nth(1).waitFor();
+    assert.equal(await morgan.count(), 2);
+    assert.equal(
+      await riley.evaluate((node, before) => node === before, retainedName),
+      true,
+    );
+    await retainedName.dispose();
+    const view = await watching.request.get(
+      new URL("/api/view?workload=lunch_poll", origin).href,
+    );
+    const published = (await view.json()).view.participants;
+    assert.deepEqual(
+      published.map((row) => Object.keys(row)),
+      [["name"], ["name"], ["name"]],
+    );
+
     assert.equal(await field.inputValue(), "");
     await host.setViewportSize({ width: 390, height: 650 });
     const ballot = host.locator(".poll-ballot");

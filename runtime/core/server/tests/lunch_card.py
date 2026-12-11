@@ -63,6 +63,7 @@ def check(binary, browser):
         db = directory / "poll.sqlite"
         catalog = directory / "before.json"
         v6 = json.loads((playable / "history/lunch_poll-v6.json").read_bytes())
+        v6["civilCalendar"] = True
         catalog.write_text(json.dumps([{
             "id": WORKLOAD, "private": False, "predict": True,
             "file": str(source), "artifact": v6,

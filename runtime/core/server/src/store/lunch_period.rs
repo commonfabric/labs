@@ -1,20 +1,10 @@
-//! Durable calendar for the verified Lunch Poll plan.
+//! Compatibility for the retained undated Lunch Poll migration.
 
 use crate::{Failure, Result};
-use jiff::{Timestamp, tz::TimeZone};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde_json::{Value, json};
 
-use super::Program;
-
 use super::view_clock::{MILLIS_PER_DAY, host_millis};
-
-pub(super) fn supported(program: &Program) -> bool {
-    matches!(
-        program.digest.as_str(),
-        super::upgrade::LUNCH_V6 | super::upgrade::LUNCH_V7 | super::upgrade::LUNCH_V8
-    )
-}
 
 pub(super) fn install(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -33,122 +23,15 @@ pub(super) fn install(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(super) struct Clock {
-    name: String,
-    zone: TimeZone,
-    pub(super) day_start: i64,
-}
-
-impl Clock {
-    pub(super) fn load(db: &Connection) -> Result<Self> {
-        let name: String = db
-            .query_row(
-                "SELECT timezone FROM row_lunch_configuration WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| "UTC".to_owned());
-        let zone = TimeZone::get(&name).map_err(Failure::internal)?;
-        Ok(Self {
-            name,
-            zone,
-            day_start: 0,
-        })
-    }
-
-    pub(super) fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub(super) fn date_at(&self, millis: i64) -> Result<i64> {
-        // UTC is an encoding of the civil date only. It is not the instant at
-        // which midnight occurs in the configured timezone.
-        let day = Timestamp::from_millisecond(millis)
-            .map_err(Failure::internal)?
-            .to_zoned(self.zone.clone())
-            .date();
-        Ok(day
-            .at(0, 0, 0, 0)
-            .to_zoned(TimeZone::UTC)
-            .map_err(Failure::internal)?
-            .timestamp()
-            .as_millisecond())
-    }
-
-    pub(super) fn admission_day(&self, millis: i64) -> Result<i64> {
-        Ok(self.date_at(millis)?.max(self.day_start))
-    }
-
-    pub(super) fn metadata(&self) -> Result<Value> {
-        let day = Timestamp::from_millisecond(self.day_start)
-            .map_err(Failure::internal)?
-            .to_zoned(TimeZone::UTC)
-            .date();
-        Ok(json!({"date":day.to_string(),"timezone":self.name}))
-    }
-}
-
-pub(crate) fn validate_timezone(name: &str) -> Result<()> {
-    TimeZone::get(name)
-        .map(|_| ())
-        .map_err(|_| Failure::new(422, "Use a known IANA timezone"))
-}
-
-pub(super) fn configure(tx: &Transaction<'_>, name: &str) -> Result<()> {
-    validate_timezone(name)?;
-    let previous = Clock::load(tx)?;
-    let started = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM row_lunch_clock WHERE singleton=1)",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if started && name != previous.name {
-        return Err(Failure::new(
-            409,
-            "The Lunch Poll calendar is already in use",
-        ));
-    }
-    tx.execute(
-        "INSERT INTO row_lunch_configuration VALUES(1,?1)
-         ON CONFLICT(singleton) DO UPDATE SET timezone=excluded.timezone",
-        [name],
+pub(super) fn adopt(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO civil_calendars(workload,timezone)
+           SELECT 'lunch_poll',timezone FROM row_lunch_configuration;
+         INSERT OR IGNORE INTO row_view_days(workload,scope,day)
+           SELECT 'lunch_poll','',day FROM row_lunch_clock
+           WHERE EXISTS(SELECT 1 FROM spaces WHERE workload='lunch_poll' AND scope='');",
     )?;
     Ok(())
-}
-// The stored day keeps reads monotone if wall time is corrected backwards.
-// Advancing it changes projection inputs and therefore the board revision.
-pub(super) fn observe(tx: &Transaction<'_>, clock_ms: i64, revision: i64) -> Result<(i64, Clock)> {
-    let mut clock = Clock::load(tx)?;
-    let day = clock.date_at(clock_ms)? / MILLIS_PER_DAY;
-    if day <= 0 {
-        return Err(Failure::new(503, "The poll clock is unavailable"));
-    }
-    let saved = tx
-        .query_row(
-            "SELECT day FROM row_lunch_clock WHERE singleton=1",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .optional()?;
-    let (revision, day) = match saved {
-        Some(previous) if day > previous => {
-            tx.execute("UPDATE row_lunch_clock SET day=?1 WHERE singleton=1", [day])?;
-            let next = tx.query_row(
-                "UPDATE spaces SET revision=revision+1 WHERE workload='lunch_poll' AND scope='' RETURNING revision",
-                [],
-                |r| r.get(0),
-            )?;
-            (next, day)
-        }
-        Some(previous) => (revision, previous),
-        None => {
-            tx.execute("INSERT INTO row_lunch_clock VALUES (1,?1)", [day])?;
-            (revision, day)
-        }
-    };
-    clock.day_start = day * MILLIS_PER_DAY;
-    Ok((revision, clock))
 }
 
 /// Copies the V5 visible ballots into round zero without changing any old vote,
@@ -159,7 +42,8 @@ pub(super) fn carry_undated(tx: &Transaction<'_>) -> Result<Value> {
         [],
         |row| row.get(0),
     )?;
-    let (_, clock) = observe(tx, host_millis()?, revision)?;
+    let (_, clock) =
+        super::civil_calendar::observe(tx, "lunch_poll", "", host_millis()?, revision)?;
     let day = clock.day_start / MILLIS_PER_DAY;
     let mut carried = 0;
     let malformed = || Failure::new(409, "Cannot carry a malformed legacy Lunch Poll vote");
@@ -221,109 +105,4 @@ pub(super) fn mark_superseded(tx: &Transaction<'_>, patches: &Value) -> Result<(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn independent_poll_calendars_cross_midnight_and_dst_at_their_own_instants() {
-        let make_poll = |zone| {
-            let mut db = Connection::open_in_memory().unwrap();
-            install(&db).unwrap();
-            db.execute_batch(
-                "CREATE TABLE spaces(workload TEXT, scope TEXT, revision INTEGER);
-                 INSERT INTO spaces VALUES ('lunch_poll','',0);",
-            )
-            .unwrap();
-            {
-                let tx = db.transaction().unwrap();
-                configure(&tx, zone).unwrap();
-                tx.commit().unwrap();
-            }
-            db
-        };
-        let millis = |instant: &str| instant.parse::<Timestamp>().unwrap().as_millisecond();
-        let read_at = |db: &mut Connection, instant| {
-            let tx = db.transaction().unwrap();
-            let (revision, clock) = observe(&tx, millis(instant), 0).unwrap();
-            tx.commit().unwrap();
-            (revision, clock.metadata().unwrap())
-        };
-        let mut pacific = make_poll("America/Los_Angeles");
-        let mut tokyo = make_poll("Asia/Tokyo");
-        assert_eq!(
-            read_at(&mut pacific, "2026-03-08T07:59:59Z").1["date"],
-            "2026-03-07"
-        );
-        assert_eq!(
-            read_at(&mut tokyo, "2026-03-08T07:59:59Z").1["date"],
-            "2026-03-08"
-        );
-        assert_eq!(read_at(&mut pacific, "2026-03-08T08:00:00Z").0, 1);
-        assert_eq!(
-            read_at(&mut pacific, "2026-03-08T10:00:00Z").1["date"],
-            "2026-03-08"
-        );
-        assert_eq!(
-            read_at(&mut pacific, "2026-03-09T06:59:59Z").1["date"],
-            "2026-03-08"
-        );
-        assert_eq!(
-            read_at(&mut pacific, "2026-03-09T07:00:00Z").1["date"],
-            "2026-03-09"
-        );
-        assert_eq!(
-            read_at(&mut tokyo, "2026-03-09T15:00:00Z").1["date"],
-            "2026-03-10"
-        );
-
-        // The repeated local hour on the fall boundary is one voting date.
-        assert_eq!(
-            read_at(&mut pacific, "2026-11-01T08:30:00Z").1["date"],
-            "2026-11-01"
-        );
-        assert_eq!(
-            read_at(&mut pacific, "2026-11-01T09:30:00Z").1["date"],
-            "2026-11-01"
-        );
-        assert_eq!(
-            read_at(&mut pacific, "2026-11-02T07:59:59Z").1["date"],
-            "2026-11-01"
-        );
-        assert_eq!(
-            read_at(&mut pacific, "2026-11-02T08:00:00Z").1["date"],
-            "2026-11-02"
-        );
-    }
-
-    #[test]
-    fn midnight_bumps_revision_once_and_a_backwards_clock_cannot_reopen_old_days() {
-        let mut db = Connection::open_in_memory().unwrap();
-        install(&db).unwrap();
-        db.execute_batch(
-            "CREATE TABLE spaces(workload TEXT, scope TEXT, revision INTEGER);
-             INSERT INTO spaces VALUES ('lunch_poll','',7);",
-        )
-        .unwrap();
-        let tx = db.transaction().unwrap();
-        let observe =
-            |tx, now, rev| super::observe(tx, now, rev).map(|(rev, clock)| (rev, clock.day_start));
-        let start = 20_000 * MILLIS_PER_DAY;
-        assert_eq!(
-            observe(&tx, start + MILLIS_PER_DAY - 1, 7).unwrap(),
-            (7, start)
-        );
-        assert_eq!(
-            observe(&tx, start + MILLIS_PER_DAY, 7).unwrap(),
-            (8, start + MILLIS_PER_DAY)
-        );
-        assert_eq!(
-            observe(&tx, start + MILLIS_PER_DAY + 1, 8).unwrap(),
-            (8, start + MILLIS_PER_DAY)
-        );
-        assert_eq!(observe(&tx, start, 8).unwrap(), (8, start + MILLIS_PER_DAY));
-        tx.commit().unwrap();
-    }
 }

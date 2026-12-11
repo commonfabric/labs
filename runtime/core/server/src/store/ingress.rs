@@ -77,6 +77,12 @@ impl Writer {
             CREATE TABLE IF NOT EXISTS lunch_calendars(
                 store_id TEXT PRIMARY KEY, timezone TEXT NOT NULL
             ) STRICT, WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS civil_calendars(
+                store_id TEXT NOT NULL, workload TEXT NOT NULL, timezone TEXT NOT NULL,
+                PRIMARY KEY(store_id,workload)
+            ) STRICT, WITHOUT ROWID;
+            INSERT OR IGNORE INTO civil_calendars(store_id,workload,timezone)
+                SELECT store_id,'lunch_poll',timezone FROM lunch_calendars;
             CREATE TABLE IF NOT EXISTS admitted_times(
                 store_id TEXT NOT NULL, event_key TEXT NOT NULL, request TEXT NOT NULL,
                 time_millis INTEGER NOT NULL CHECK(time_millis>=0),
@@ -206,36 +212,36 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) fn lunch_timezone(&self) -> Result<Option<String>> {
-        Ok(self
+    pub(super) fn calendar_timezones(&self) -> Result<Vec<(String, String)>> {
+        let mut query = self
             .journal
-            .query_row(
-                "SELECT timezone FROM lunch_calendars WHERE store_id=?1",
-                [&self.id],
-                |row| row.get(0),
-            )
-            .optional()?)
+            .prepare("SELECT workload,timezone FROM civil_calendars WHERE store_id=?1")?;
+        Ok(query
+            .query_map([&self.id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(super) fn remember_lunch_timezone(&mut self, zone: &str) -> Result<()> {
+    pub(super) fn remember_calendar_timezone(&mut self, workload: &str, zone: &str) -> Result<()> {
         let tx = self
             .journal
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        remember_timezone(&tx, &self.id, zone)?;
+        remember_timezone(&tx, &self.id, workload, zone)?;
         tx.commit()?;
         Ok(())
     }
+
     pub(super) fn admission_time(
         &mut self,
         key: &str,
         fingerprint: &str,
-        poll: Option<&super::lunch_period::Clock>,
+        workload: &str,
+        calendar: Option<&super::civil_calendar::Clock>,
     ) -> Result<i64> {
         let tx = self
             .journal
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(clock) = poll {
-            remember_timezone(&tx, &self.id, clock.name())?;
+        if let Some(clock) = calendar {
+            remember_timezone(&tx, &self.id, workload, clock.name())?;
         }
         let previous: Option<(String, i64, Option<i64>)> = tx
             .query_row(
@@ -251,11 +257,11 @@ impl Writer {
                     "Event ID was already used with different input",
                 ));
             }
-            let admitted = match (poll, day) {
+            let admitted = match (calendar, day) {
                 (Some(_), Some(day)) => day,
                 (Some(clock), None) => {
                     // Legacy reservations kept the instant. Resolve it once using
-                    // the poll calendar, even if the board has advanced since.
+                    // its configured calendar, even if the view has advanced since.
                     let day = clock.date_at(time)?;
                     tx.execute(
                         "UPDATE admitted_times SET poll_day=?3 WHERE store_id=?1 AND event_key=?2",
@@ -269,7 +275,7 @@ impl Writer {
             return Ok(admitted);
         }
         let now = super::view_clock::host_millis()?;
-        let day = poll.map(|poll| poll.admission_day(now)).transpose()?;
+        let day = calendar.map(|clock| clock.admission_day(now)).transpose()?;
         tx.execute(
             "INSERT INTO admitted_times(store_id,event_key,request,time_millis,poll_day) VALUES (?1,?2,?3,?4,?5)",
             params![self.id, key, fingerprint, now, day],
@@ -286,24 +292,24 @@ impl Writer {
     }
 }
 
-fn remember_timezone(journal: &Connection, id: &str, zone: &str) -> Result<()> {
+fn remember_timezone(journal: &Connection, id: &str, workload: &str, zone: &str) -> Result<()> {
     let previous: Option<String> = journal
         .query_row(
-            "SELECT timezone FROM lunch_calendars WHERE store_id=?1",
-            [id],
+            "SELECT timezone FROM civil_calendars WHERE store_id=?1 AND workload=?2",
+            params![id, workload],
             |row| row.get(0),
         )
         .optional()?;
     match previous {
         Some(previous) if previous != zone => Err(Failure::new(
             409,
-            "The recovery journal records a different Lunch Poll timezone",
+            "The recovery journal records a different civil timezone",
         )),
         Some(_) => Ok(()),
         None => {
             journal.execute(
-                "INSERT INTO lunch_calendars VALUES(?1,?2)",
-                params![id, zone],
+                "INSERT INTO civil_calendars VALUES(?1,?2,?3)",
+                params![id, workload, zone],
             )?;
             Ok(())
         }
@@ -314,7 +320,7 @@ fn remember_timezone(journal: &Connection, id: &str, zone: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::store::{
-        Store, batch_tests::TempDirectory, lunch_period, view_clock::MILLIS_PER_DAY,
+        Store, batch_tests::TempDirectory, civil_calendar, view_clock::MILLIS_PER_DAY,
     };
 
     #[test]
@@ -323,9 +329,9 @@ mod tests {
         let path = dir.0.join("legacy.sqlite");
         let mut store = Store::open(&path, Default::default()).unwrap();
         let tx = store.db.transaction().unwrap();
-        lunch_period::configure(&tx, "America/Los_Angeles").unwrap();
+        civil_calendar::configure(&tx, "lunch_poll", "America/Los_Angeles").unwrap();
         tx.commit().unwrap();
-        let mut clock = lunch_period::Clock::load(&store.db).unwrap();
+        let mut clock = civil_calendar::Clock::load(&store.db, "lunch_poll").unwrap();
         let midnight_utc = 20_000 * MILLIS_PER_DAY;
         clock.day_start = midnight_utc + MILLIS_PER_DAY;
         let writer = &mut store.writer;
@@ -338,22 +344,22 @@ mod tests {
             .unwrap();
         assert!(
             writer
-                .admission_time("vote", "different", Some(&clock))
+                .admission_time("vote", "different", "lunch_poll", Some(&clock))
                 .is_err()
         );
-        assert_eq!(writer.lunch_timezone().unwrap(), None);
+        assert!(writer.calendar_timezones().unwrap().is_empty());
         let expected = midnight_utc - MILLIS_PER_DAY;
         assert_eq!(
             writer
-                .admission_time("vote", "original", Some(&clock))
+                .admission_time("vote", "original", "lunch_poll", Some(&clock))
                 .unwrap(),
             expected
         );
         drop(store);
         let mut reopened = Store::open(&path, Default::default()).unwrap();
         assert_eq!(
-            reopened.writer.lunch_timezone().unwrap().as_deref(),
-            Some("America/Los_Angeles")
+            reopened.writer.calendar_timezones().unwrap(),
+            vec![("lunch_poll".to_owned(), "America/Los_Angeles".to_owned())]
         );
         let saved: i64 = reopened
             .writer
@@ -368,7 +374,7 @@ mod tests {
         assert!(
             reopened
                 .writer
-                .remember_lunch_timezone("Asia/Tokyo")
+                .remember_calendar_timezone("lunch_poll", "Asia/Tokyo")
                 .is_err()
         );
     }

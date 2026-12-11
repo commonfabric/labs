@@ -21,6 +21,7 @@ import {
   seedRows,
   submit,
   template,
+  textRows,
 } from "@commonfabric/pattern-language/prototype";
 
 import { PollOptionCard } from "./lunch-poll-option-card.child.tsx";
@@ -525,9 +526,11 @@ export default pattern<Poll, Output>((
           </p>
           <ol
             className="poll-participants"
-            data-poll-participants=""
             aria-label="Participants"
           >
+            {textRows(view.participants, "name").map((row) => (
+              <li key={row.$key}>{row.name}</li>
+            ))}
           </ol>
         </section>
         {view.joined

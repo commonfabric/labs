@@ -123,7 +123,7 @@ fn main() {
             "Workload changed during compilation"
         );
 
-        let artifact: serde_json::Value =
+        let mut artifact: serde_json::Value =
             serde_json::from_slice(&output.stdout).expect("Parse the checked workload artifact");
         assert_eq!(
             artifact["source"]
@@ -151,7 +151,7 @@ fn main() {
                 let path =
                     repository.join(predecessor["path"].as_str().expect("Read predecessor path"));
                 println!("cargo:rerun-if-changed={}", path.display());
-                let artifact: serde_json::Value =
+                let mut artifact: serde_json::Value =
                     serde_json::from_slice(&fs::read(&path).expect("Read retained predecessor"))
                         .expect("Parse retained predecessor");
                 let plan = artifact.get("plan").expect("Read retained plan");
@@ -162,10 +162,16 @@ fn main() {
                     "Predecessor digest does not match its retained plan at {}",
                     path.display()
                 );
+                if let Some(calendar) = predecessor.get("civilCalendar") {
+                    artifact["civilCalendar"] = calendar.clone();
+                }
                 predecessor["artifact"] = artifact;
             }
         }
         entry["file"] = source.into();
+        if let Some(calendar) = entry.get("civilCalendar") {
+            artifact["civilCalendar"] = calendar.clone();
+        }
         entry["artifact"] = artifact;
     }
     fs::write(

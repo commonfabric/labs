@@ -137,6 +137,7 @@ jobs:
           python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_remove.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_period.py target/debug/commonfabric-row-server
+          python3 -B server/tests/civil_calendar.py target/debug/commonfabric-row-server
           python3 -B server/tests/trusted_day.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_parking.py target/debug/commonfabric-row-server
           python3 -B server/tests/view_demand.py target/debug/commonfabric-row-server
@@ -188,6 +189,7 @@ jobs:
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
           python3 -B server/tests/home_favorites.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/presentation_cutover.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_visits.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_card.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/lunch_history.py target/debug/commonfabric-row-server --browser

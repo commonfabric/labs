@@ -1,5 +1,9 @@
 import { sharedChatPanel } from "./src/shared-chat.js";
-import { mountTemplate } from "./src/render/template.js";
+import {
+  mountTemplate,
+  shellRouteKey,
+  showShellTabs,
+} from "./src/render/template.js";
 
 const pages = {
   lunch_poll: [
@@ -28,8 +32,8 @@ const addressSpace = document.querySelector("base[data-row-space]")?.dataset
 const records = new Map();
 const drafts = new Map();
 let workload;
+let shellPath;
 let instance;
-let predictions = 0;
 let actor;
 let replyRoot;
 let replyOpener;
@@ -117,6 +121,7 @@ function clearTemplate() {
   mounted?.dispose();
   mounted = undefined;
   rendered = undefined;
+  delete content.dataset.wasmEvaluations;
 }
 
 function showNotice(message, failure = false, retry) {
@@ -164,6 +169,34 @@ function scope(name, room) {
   return params;
 }
 
+function predictionBinding(offer) {
+  if (
+    !offer || offer.actor?.role !== "writer" ||
+    typeof offer.actor.id !== "string"
+  ) return;
+  const held = offer.held;
+  const snapshot = offer.snapshot;
+  const digest = held?.digest ?? offer.digest;
+  if (
+    typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest) ||
+    Boolean(held) === Boolean(snapshot)
+  ) return;
+  return {
+    digest,
+    identity: JSON.stringify([
+      offer.actor.id,
+      digest,
+      held ?? null,
+      offer.time ?? null,
+    ]),
+  };
+}
+
+function matchesPredictionDescriptor(name, digest) {
+  const descriptor = installed?.descriptor;
+  return descriptor?.id === name && descriptor.digest === digest;
+}
+
 function acceptView(name, room, revision, { view, prediction }, fresh = false) {
   const state = record(name, room);
   if (revision >= state.revision) {
@@ -174,8 +207,8 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
       state.pending &&
       (
         state.pending.revision !== revision ||
-        state.prediction?.actor?.id !== prediction?.actor?.id ||
-        state.prediction?.held?.digest !== prediction?.held?.digest
+        predictionBinding(state.prediction)?.identity !==
+          predictionBinding(prediction)?.identity
       )
     ) {
       state.pending.view = undefined;
@@ -451,10 +484,14 @@ function subscribe(name, room, recovered = false) {
 
 function predict(name, room, id, action, args, state) {
   const offer = state.prediction;
+  const binding = predictionBinding(offer);
   if (
-    !offer || !globalThis.Worker || offer.actor?.role !== "writer" ||
-    offer.actor.id !== actor?.id
+    !binding || !globalThis.Worker || actor?.role !== "writer" ||
+    offer.actor.id !== actor.id ||
+    !matchesPredictionDescriptor(name, binding.digest) ||
+    !installed.descriptor.verbs.some((verb) => verb.name === action)
   ) return;
+
   const held = offer.held;
   let snapshot = offer.snapshot;
   if (held) {
@@ -469,7 +506,9 @@ function predict(name, room, id, action, args, state) {
     const relation = Object.fromEntries(entries);
     if (Object.keys(relation).length !== rows.length) return;
     snapshot = { [held.relation]: relation };
-  } else if (name !== "lunch_poll") return;
+  }
+
+  state.pending.prediction = binding.identity;
   const sent = worker ??= new Worker("./wasm-worker.js", { type: "module" });
   sent.onerror = () => {
     if (worker !== sent) return;
@@ -477,25 +516,28 @@ function predict(name, room, id, action, args, state) {
     worker = undefined;
   };
   sent.onmessage = ({ data }) => {
-    if (worker !== sent) return;
+    if (worker !== sent || data.kind !== "prediction") return;
     const { name, room } = data;
-    if (data.view && name === "lunch_poll") {
-      content.dataset.wasmEvaluations = ++predictions;
-    }
     const selected = record(name, room);
+    const current = predictionBinding(selected.prediction);
     if (
       !data.view || !selected.fresh || !isCurrent(name, room) ||
       selected.pending?.id !== data.id || selected.pending.predictionStopped ||
       selected.pending.revision !== selected.revision ||
-      data.actorId !== actor?.id ||
+      data.revision !== selected.revision ||
+      actor?.role !== "writer" ||
+      data.actorId !== actor.id ||
       data.actorId !== selected.prediction?.actor?.id ||
-      data.digest !== selected.prediction?.held?.digest
+      data.digest !== current?.digest ||
+      selected.pending.prediction !== current?.identity ||
+      !matchesPredictionDescriptor(name, data.digest)
     ) return;
     selected.pending.view = data.view;
-    if (name !== "lunch_poll") content.dataset.wasmEvaluations = ++predictions;
+    selected.wasmEvaluations = (selected.wasmEvaluations ?? 0) + 1;
     render();
   };
   sent.postMessage({
+    kind: "prediction",
     id,
     name,
     room,
@@ -504,7 +546,8 @@ function predict(name, room, id, action, args, state) {
     actor: offer.actor,
     snapshot,
     time: offer.time,
-    digest: held?.digest,
+    digest: binding.digest,
+    revision: state.revision,
   });
 }
 
@@ -1002,14 +1045,6 @@ function linkCanonicalDestinations() {
     return;
   }
   if (workload !== "home") return;
-  for (const tab of content.querySelectorAll("a[data-home-tab]")) {
-    const url = new URL(location.href);
-    url.hash = "";
-    if (tab.dataset.homeTab === "spaces") url.searchParams.delete("tab");
-    else url.searchParams.set("tab", tab.dataset.homeTab);
-    tab.href = url.href;
-    tab.onclick = followPath;
-  }
   for (
     const link of content.querySelectorAll(
       'a[href="#fabrichat"], a[href^="#fabrichat?instance="]',
@@ -1054,7 +1089,7 @@ function showPollPeriod(period) {
   }
 }
 
-function showPollParticipation(view) {
+function showPollVoteCount(view) {
   const count = content.querySelector("[data-poll-vote-count]");
   if (count && Array.isArray(view.ranking)) {
     const total = view.ranking.reduce(
@@ -1066,20 +1101,26 @@ function showPollParticipation(view) {
       count.textContent = text;
     }
   }
-  const strip = content.querySelector("[data-poll-participants]");
-  if (strip && Array.isArray(view.participants)) {
-    const names = view.participants.map(({ name }) => name);
-    if (
-      strip.children.length !== names.length ||
-      names.some((name, index) => strip.children[index]?.textContent !== name)
-    ) {
-      strip.replaceChildren(...names.map((name) => {
-        const entry = document.createElement("li");
-        entry.textContent = name;
-        return entry;
-      }));
+}
+
+// Retained ballot descriptors predate the authored text list.
+function archivedPollParticipants(nodes) {
+  return nodes.map((node) => {
+    if (node?.tag === "ol" && node.attrs?.["data-poll-participants"] === "") {
+      return {
+        ...node,
+        children: [{
+          rows: { slot: "participants" },
+          textKey: "name",
+          key: "$key",
+          item: { tag: "li", attrs: {}, children: [{ slot: "name" }] },
+        }],
+      };
     }
-  }
+    return Array.isArray(node?.children)
+      ? { ...node, children: archivedPollParticipants(node.children) }
+      : node;
+  });
 }
 
 function render() {
@@ -1108,6 +1149,9 @@ function render() {
     view !== state.view,
   ];
   content.dataset.revision = state.revision;
+  if (state.wasmEvaluations) {
+    content.dataset.wasmEvaluations = state.wasmEvaluations;
+  } else delete content.dataset.wasmEvaluations;
   retryButton.disabled = !state.fresh;
   if (rendered?.every((part, index) => part === signature[index])) return;
   rendered = signature;
@@ -1206,9 +1250,9 @@ function render() {
   } else mounted.update(legacyTemplates.models[workload](view, context));
   if (workload === "lunch_poll") {
     showPollPeriod(state.view.period);
-    showPollParticipation(view);
+    showPollVoteCount(view);
   }
-  if (workload === "home") showHomeTab();
+  showShellTabs(content, new URL(location.href), addressSpace, followPath);
   if (content.contains(focused) && document.activeElement !== focused) {
     focused.focus({ preventScroll: true });
   }
@@ -1248,20 +1292,6 @@ async function openInstalled(generation) {
     content.replaceChildren(text, refresh);
   } catch (error) {
     if (generation === routeGeneration) showNotice(error.message, true);
-  }
-}
-
-function showHomeTab() {
-  const query = addressSpace ? location.search : location.hash.split("?", 2)[1];
-  const requested = new URLSearchParams(query).get("tab");
-  const tab = requested === "profile" ||
-      requested === "favorites" && content.querySelector(".home-favorites")
-    ? requested
-    : "spaces";
-  content.dataset.homeTab = tab;
-  for (const link of content.querySelectorAll("[data-home-tab]")) {
-    if (link.dataset.homeTab === tab) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
   }
 }
 
@@ -1320,10 +1350,14 @@ function changeRoute() {
     ? "lunch_poll"
     : startupPatterns.keys().next().value;
   const next = validPatternId(requested) ? requested : preferred;
-  if (next === "home") {
-    showHomeTab();
-    if (workload === "home" && record("home").fresh) return;
-  } else delete content.dataset.homeTab;
+  const locationUrl = new URL(location.href);
+  const shellKey = shellRouteKey(locationUrl, addressSpace);
+  if (
+    next && next === workload && shellKey === shellPath &&
+    record(workload, instance).fresh &&
+    showShellTabs(content, locationUrl, addressSpace, followPath)
+  ) return;
+  shellPath = shellKey;
   if (next === "topics" && workload === "topics" && record("topics").fresh) {
     const topic = linkedTopic();
     if (topic !== selectedTopic) {
@@ -1447,6 +1481,9 @@ async function prepareRenderer(name, descriptor, current) {
     installed = {
       descriptor: presentation
         ? { ...display, template: wrapper.children }
+        : name === "lunch_poll" && Array.isArray(display.template) &&
+            rendererKey.includes('"data-poll-participants"')
+        ? { ...display, template: archivedPollParticipants(display.template) }
         : display,
       mount: mountInstalled,
       key: rendererKey,
@@ -1606,7 +1643,7 @@ function reroute() {
 }
 
 addEventListener("hashchange", reroute);
-if (addressSpace) addEventListener("popstate", reroute);
+addEventListener("popstate", reroute);
 addEventListener("pagehide", discardFirstPreload);
 addEventListener("offline", () => {
   discardFirstPreload();

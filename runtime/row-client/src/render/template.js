@@ -576,6 +576,19 @@ function compileList(template) {
     const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
       let rows = read(template.rows, scope) ?? [];
+      if (template.textKey) {
+        const occurrences = new Map();
+        rows = (Array.isArray(rows) ? rows : []).flatMap((row) => {
+          const text = own(row, template.textKey);
+          if (typeof text !== "string") return [];
+          const occurrence = occurrences.get(text) ?? 0;
+          occurrences.set(text, occurrence + 1);
+          return [{
+            [template.textKey]: text,
+            $key: JSON.stringify([text, occurrence]),
+          }];
+        });
+      }
       if (template.order) {
         if (!Array.isArray(rows)) rows = [];
         const ranks = new Map(rows.map((row, index) => [
@@ -784,4 +797,59 @@ export function mountTemplate(parent, template, scope, host) {
       for (const mounted of mounts) mounted.dispose();
     },
   };
+}
+
+// Same-view tabs select rendered sections. They do not change admission or
+// the subscription address.
+
+function shellAddress(url, canonical) {
+  if (canonical || !url.hash) return url.searchParams;
+  return new URLSearchParams(url.hash.split("?", 2)[1]);
+}
+
+function withTab(url, canonical, tab) {
+  const next = new URL(url);
+  const query = shellAddress(next, canonical);
+  if (tab === undefined) query.delete("tab");
+  else query.set("tab", tab);
+  if (!canonical && next.hash) {
+    const hash = next.hash.split("?", 1)[0];
+    next.hash = query.size ? hash + "?" + query : hash;
+  }
+  return next;
+}
+
+export function shellRouteKey(url, canonical) {
+  return withTab(url, canonical, undefined).href;
+}
+
+export function showShellTabs(root, url, canonical, follow) {
+  const panels = [...root.querySelectorAll("section[data-shell-panel]")];
+  if (!panels.length) return false;
+  const initial = panels[0].dataset.shellPanel;
+  const requested = shellAddress(url, canonical).get("tab");
+  const selected =
+    panels.some((panel) => panel.dataset.shellPanel === requested)
+      ? requested
+      : initial;
+
+  for (const panel of panels) {
+    panel.hidden = panel.dataset.shellPanel !== selected;
+  }
+  for (const link of root.querySelectorAll("a[data-shell-tab]")) {
+    const tab = link.dataset.shellTab;
+    if (!panels.some((panel) => panel.dataset.shellPanel === tab)) {
+      link.hidden = true;
+      link.removeAttribute("aria-current");
+      link.removeAttribute("href");
+      link.onclick = null;
+      continue;
+    }
+    link.hidden = false;
+    link.href = withTab(url, canonical, tab === initial ? undefined : tab).href;
+    link.onclick = follow;
+    if (tab === selected) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  return true;
 }

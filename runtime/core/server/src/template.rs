@@ -829,13 +829,29 @@ impl<'a> Validator<'a> {
         }
         if let Some(rows) = object.get("rows") {
             if row_depth >= if self.presentation.is_some() { 3 } else { 1 }
-                || !only(object, &["rows", "order", "key", "item"])
+                || !only(object, &["rows", "order", "textKey", "key", "item"])
                 || node["key"] != "$key"
                 || slot(rows).is_none()
             {
                 return Err(invalid());
             }
             self.value(rows, depth, row, false)?;
+            if let Some(text) = object.get("textKey") {
+                let field = text
+                    .as_str()
+                    .filter(|value| safe_name(value))
+                    .ok_or_else(invalid)?;
+                if row
+                    || self.presentation.is_some()
+                    || object.contains_key("order")
+                    || node["item"]
+                        != serde_json::json!({"tag":"li","attrs":{},"children":[{"slot":field}]})
+                {
+                    return Err(invalid());
+                }
+                return self.node(&node["item"], depth + 1, row_depth + 1);
+            }
+
             if let Some(order) = object.get("order") {
                 let source = slot(rows).ok_or_else(invalid)?;
                 let ordering = slot(order).ok_or_else(invalid)?;
@@ -919,6 +935,23 @@ impl<'a> Validator<'a> {
                 return Err(invalid());
             }
             self.value(value, depth, row, false)?;
+        }
+        for (marker, element) in [("data-shell-tab", "a"), ("data-shell-panel", "section")] {
+            if let Some(tab) = attrs.get(marker)
+                && (tag != element
+                    || !tab.as_str().is_some_and(|token| {
+                        token.len() <= 32
+                            && token.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                            && token
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    })
+                    || attrs.contains_key("href")
+                    || attrs.contains_key("target")
+                    || object.contains_key("action"))
+            {
+                return Err(invalid());
+            }
         }
         let external = self.presentation == Some("topics")
             && tag == "a"
@@ -1169,6 +1202,25 @@ mod tests {
     }
 
     #[test]
+    fn projected_text_keys_cannot_bind_actions_or_expose_generated_ids() {
+        let plan = json!({"view":{"names":{"$":"rows","table":"roster","project":["name"]}}});
+        let text = json!({"rows":{"slot":"names"},"key":"$key","textKey":"name",
+                          "item":{"tag":"li","attrs":{},"children":[{"slot":"name"}]}});
+        let valid = |node| check_display(&json!({"template":[node]}), &plan, None).is_ok();
+        assert!(valid(text.clone()));
+        for change in [
+            json!({"tag":"li","attrs":{"data-token":{"slot":"$key"}},"children":[{"slot":"name"}]}),
+            json!({"tag":"li","attrs":{},"children":[{"slot":"$key"}]}),
+            json!({"tag":"button","attrs":{"type":"button"},"children":[{"slot":"name"}],
+                   "action":{"verb":"run","args":{}}}),
+        ] {
+            let mut invalid = text.clone();
+            invalid["item"] = change;
+            assert!(!valid(invalid));
+        }
+    }
+
+    #[test]
     fn browser_activation_requires_native_action_metadata() {
         let plan = json!({"events":{"run":[]}});
         let base = json!({"tag":"button","attrs":{"type":"button"},"children":[],
@@ -1260,6 +1312,27 @@ mod tests {
         assert!(check_display(&display(true, data_bound.clone(), "string"), &plan, None).is_err());
         data_bound["attrs"]["value"] = json!({"op":"add","args":[{"slot":"text"},"!"]});
         assert!(check_display(&display(true, data_bound, "string"), &plan, None).is_err());
+    }
+
+    #[test]
+    fn shell_tabs_cannot_bind_an_action_or_destination() {
+        let plan = json!({"view":{},"events":{}});
+        let tab = json!({"tag":"a","attrs":{"data-shell-tab":"summary"},"children":["Summary"]});
+        let check = |tab| check_display(&json!({"template":[tab]}), &plan, None).is_ok();
+        assert!(check(tab.clone()));
+        for (key, value) in [
+            ("href", json!("#home")),
+            ("target", json!("_blank")),
+            ("data-shell-tab", json!({"slot":"value"})),
+            ("data-shell-tab", json!("summary&instance=hidden")),
+        ] {
+            let mut invalid = tab.clone();
+            invalid["attrs"][key] = value;
+            assert!(!check(invalid));
+        }
+        let mut wrong_tag = tab;
+        wrong_tag["tag"] = json!("button");
+        assert!(!check(wrong_tag));
     }
 
     #[test]

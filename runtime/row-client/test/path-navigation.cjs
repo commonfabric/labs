@@ -61,6 +61,7 @@ async function checkTopics(page, origin, space) {
 
 async function run(origin, mode) {
   const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH,
     args: ["--use-mock-keychain", "--password-store=basic"],
   });
   try {
@@ -89,12 +90,30 @@ async function run(origin, mode) {
     await page.goto(`${origin}/${name}/route-checklist`);
     await authority(page);
     await headline(page, "Routed checklist").waitFor();
+    const summary = page.getByRole("link", { name: "Summary", exact: true });
+    assert.equal(await summary.count(), 0);
     await page.locator("cf-input[name=title]").locator("input").fill(
       "Path checklist item",
     );
     await page.getByRole("button", { name: "Add", exact: true }).click();
     await page.getByText("Path checklist item", { exact: true }).waitFor();
+    await summary.click();
+    await headline(page, "Checklist summary").waitFor();
+    assert.equal(new URL(page.url()).search, "?tab=summary");
+    assert.equal(await summary.getAttribute("aria-current"), "page");
+    await page.goBack();
+    await headline(page, "Shared checklist").waitFor();
+    await page.goForward();
+    await headline(page, "Checklist summary").waitFor();
     await page.reload();
+    await headline(page, "Checklist summary").waitFor();
+    await page.goto(origin + base + "#route-checklist?tab=summary");
+    await headline(page, "Checklist summary").waitFor();
+    await page.getByRole("link", { name: "Items", exact: true }).click();
+    await page.getByText("Path checklist item", { exact: true }).waitFor();
+    await page.goBack();
+    await headline(page, "Checklist summary").waitFor();
+    await page.goForward();
     await page.getByText("Path checklist item", { exact: true }).waitFor();
 
     await page.goto(`${origin}/${name}/home`);
@@ -135,6 +154,12 @@ async function run(origin, mode) {
     const privatePath =
       new URL(await roomLink.getAttribute("href"), origin).pathname;
     assert.ok(privatePath.startsWith("/" + name + "/fabrichat/cfrow1-"));
+    await room.getByRole("button", { name: "Add Path owner room to favorites" })
+      .click();
+    await favorites.click();
+    await page.getByRole("region", { name: "Favorites" })
+      .getByRole("heading", { name: "Path owner room" }).waitFor();
+    await page.goBack();
     await roomLink.click();
     await page.getByLabel("Message Path owner room").fill("Owner-only address");
     await page.getByRole("button", { name: "Send message" }).click();
@@ -146,6 +171,31 @@ async function run(origin, mode) {
     outsider.setDefaultTimeout(8000);
     await outsider.goto(origin + base + "#home");
     await authority(outsider);
+    await outsider.getByRole("link", { name: "Favorites", exact: true })
+      .click();
+    const deniedFavorites = outsider.getByRole("region", { name: "Favorites" });
+    await deniedFavorites.getByText("No favorites yet.").waitFor();
+    assert.equal(
+      await deniedFavorites.getByRole("link", { name: "Open room" }).count(),
+      0,
+    );
+    assert.equal(
+      await outsider.getByRole("region", { name: "Spaces" }).count(),
+      0,
+    );
+    const deniedFavorite = await outsider.request.post(
+      origin + base + "api/event",
+      {
+        data: {
+          workload: "home",
+          id: crypto.randomUUID(),
+          action: "addFavorite",
+          args: { roomId: privatePath.split("/").at(-1) },
+        },
+      },
+    );
+    assert.equal(deniedFavorite.status(), 422);
+    await deniedFavorites.getByText("No favorites yet.").waitFor();
     await outsider.goto(origin + privatePath);
     await notice(outsider, "Unknown instance").waitFor();
     assert.equal(
@@ -180,7 +230,7 @@ async function run(origin, mode) {
       );
     }
     assert.equal(
-      (await page.goto(origin + "/unknown-space/top/1")).status(),
+      (await page.request.get(origin + "/unknown-space/top/1")).status(),
       404,
     );
     console.log(

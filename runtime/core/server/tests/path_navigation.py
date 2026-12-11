@@ -21,6 +21,32 @@ def seed(port, api, space):
         })
 
 
+
+def tabbed_checklist(directory):
+    source = ROOT / "row-patterns/samples/checklist.tsx"
+    tabbed = directory / "tabbed-checklist.tsx"
+    text = source.read_text().replace(
+        '<section aria-label="Shared checklist">',
+        """<div>
+          <div aria-label="Checklist sections">
+            <a data-shell-tab="items">Items</a>
+            <a data-shell-tab="summary">Summary</a>
+          </div>
+          <section data-shell-panel="items" aria-label="Shared checklist">""",
+    ).replace(
+        "</section>",
+        """</section>
+          {view.items.length && (
+            <section data-shell-panel="summary" aria-label="Summary">
+              <h2>Checklist summary</h2>
+              <p>This checklist has items.</p>
+            </section>
+          )}
+        </div>""",
+    )
+    tabbed.write_text(text)
+    return loader.compile_source(tabbed, source.with_suffix(".lock.json"), "Routed checklist")
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-path-") as folder, \
          tempfile.TemporaryDirectory(prefix="row-path-op-", dir="/tmp") as operator:
@@ -29,8 +55,7 @@ def check(binary):
         named_operator = Path(operator) / "named"
         single_operator.mkdir(mode=0o700)
         named_operator.mkdir(mode=0o700)
-        source = ROOT / "row-patterns/samples/checklist.tsx"
-        artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Routed checklist")
+        artifact = tabbed_checklist(directory)
         with host(binary, directory / "single.sqlite", single_operator, 0) as (_, port):
             loader.install(single_operator, "default", "route-checklist", artifact)
             seed(port, "/api", "default")

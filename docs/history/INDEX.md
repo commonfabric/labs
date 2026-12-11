@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Replacing workload-specific host code](development/2026-12-10-compiled-row-host-dependencies.md) — 2026-12-10, shared calendar, prediction, paging and catalog upgrade paths.
+
 - [Keeping a ballot steady during a vote](development/2026-12-10-compiled-row-vote-feedback-and-history.md) — 2026-12-10, visible save feedback, compiled historical rankings, index reuse and connector authority.
 
 - [Editing a notice from either occurrence](development/2026-12-10-compiled-row-kept-items-and-undo.md) — 2026-12-10, stopped projection rebuilds, shared-batch undo, waking Topics and stopping a dialog request.

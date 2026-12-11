@@ -795,6 +795,19 @@ export function lowerTemplate(
     return args;
   }
 
+  function displayTextItem(item: TemplateNode, field: string): boolean {
+    if (
+      !item || typeof item !== "object" || !("tag" in item) ||
+      item.tag !== "li" || item.action || item.field ||
+      Object.keys(item.attrs).length !== 0 || item.children.length !== 1
+    ) {
+      return false;
+    }
+    const [child] = item.children;
+    return child !== null && typeof child === "object" && "slot" in child &&
+      child.slot === field;
+  }
+
   function node(
     expression: ts.Expression,
     scope: Scope,
@@ -966,6 +979,25 @@ export function lowerTemplate(
         );
       }
       action.activation = "browser";
+    }
+    for (
+      const [marker, element] of [
+        ["data-shell-tab", "a"],
+        ["data-shell-panel", "section"],
+      ]
+    ) {
+      if (!Object.hasOwn(attrs, marker)) continue;
+      const tab = attrs[marker];
+      if (
+        tag !== element || typeof tab !== "string" ||
+        !/^[a-z][a-z0-9-]{0,31}$/.test(tab) ||
+        attrs.href !== undefined || attrs.target !== undefined || action
+      ) {
+        return refuse(
+          opening,
+          "Shell tabs and panels require a static tab name and no destination or action",
+        );
+      }
     }
     const external = attrs.href && typeof attrs.href === "object" &&
       "slot" in attrs.href && attrs.href.slot === "safeUrl" &&
@@ -1231,7 +1263,18 @@ export function lowerTemplate(
           if (ranked && list.arguments.length !== 2) {
             return refuse(list, "Supply ranked and display-order collections");
           }
-          const rows = scalar(ranked ? list.arguments[0] : list, scope);
+          const text = !scope.child && scope.current === model &&
+            !adapter && ts.isCallExpression(list) &&
+            ts.isIdentifier(list.expression) &&
+            intrinsic(list.expression, "textRows");
+          const textField = text ? list.arguments[1] : undefined;
+          if (
+            text && (list.arguments.length !== 2 ||
+              !textField || !ts.isStringLiteral(textField))
+          ) {
+            return refuse(list, "Bind rows and a literal public text field");
+          }
+          const rows = scalar(ranked || text ? list.arguments[0] : list, scope);
           const order = ranked ? scalar(list.arguments[1], scope) : undefined;
           if (
             ranked &&
@@ -1257,23 +1300,36 @@ export function lowerTemplate(
               "Map a projected collection with one keyed JSX row callback",
             );
           }
+          const item = node(
+            mapper.body,
+            {
+              current: symbol(mapper.parameters[0].name),
+              ...(mapper.parameters[1]
+                ? { index: symbol(mapper.parameters[1].name) }
+                : {}),
+            },
+            true,
+            rows.slot,
+          );
+          if (
+            text && textField && ts.isStringLiteral(textField) &&
+            !displayTextItem(item, textField.text)
+          ) {
+            return refuse(
+              mapper.body,
+              "Render only the keyed public text in a list item",
+            );
+          }
           children.push({
             rows,
+            ...(textField && ts.isStringLiteral(textField)
+              ? { textKey: textField.text }
+              : {}),
             ...(order && typeof order === "object" && "slot" in order
               ? { order }
               : {}),
             key: "$key",
-            item: node(
-              mapper.body,
-              {
-                current: symbol(mapper.parameters[0].name),
-                ...(mapper.parameters[1]
-                  ? { index: symbol(mapper.parameters[1].name) }
-                  : {}),
-              },
-              true,
-              rows.slot,
-            ),
+            item,
           });
         } else {
           children.push(scalar(hole, scope));

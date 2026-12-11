@@ -70,17 +70,14 @@ async function loadCore(url) {
 async function prediction(core, request) {
   const { name, digest } = request;
   if (
-    typeof name !== "string" || !/^[a-z][a-z0-9_-]*$/.test(name) ||
-    (digest === undefined
-      ? name !== "lunch_poll"
-      : typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest))
+    typeof name !== "string" || !/^[a-z0-9_-]{1,64}$/.test(name) ||
+    typeof digest !== "string" || !/^[0-9a-f]{64}$/.test(digest)
   ) {
     throw new Error("Invalid local prediction identity");
   }
   const identity = JSON.stringify([name, digest]);
   if (identity !== installed.get(core)) {
-    const version = digest ? `?digest=${digest}` : "";
-    const plan = await fetchAsset(`./plans/${name}.json${version}`)
+    const plan = await fetchAsset(`./plans/${name}.json?digest=${digest}`)
       .then((response) => response.text());
     const checked = invoke(core, core.install, plan);
     installed.delete(core);
@@ -149,16 +146,19 @@ self.onmessage = async ({ data }) => {
     }
     return;
   }
-  const { id, name, room, digest, actor } = data;
+  if (data.kind !== "prediction") return;
+  const { id, name, room, digest, actor, revision } = data;
   try {
     const core = await (engine ??= loadCore("./core.wasm"));
     const result = await prediction(core, data);
     if (result.ok) {
       self.postMessage({
+        kind: "prediction",
         id,
         name,
         room,
         digest,
+        revision,
         actorId: actor.id,
         view: result.view,
       });

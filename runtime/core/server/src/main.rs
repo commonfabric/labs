@@ -461,7 +461,7 @@ fn first_reply(
     }
     let program = &db.programs[workload];
     if program.display["template"].is_array() {
-        reply["descriptor"] = source::describe(workload, program);
+        reply["descriptor"] = source::describe(workload, program)?;
     }
     Ok(reply)
 }
@@ -793,10 +793,19 @@ fn load_workloads(
         artifact: store::upgrade::Artifact,
         #[serde(default)]
         predecessors: Vec<Predecessor>,
+        #[serde(rename = "displayFloor")]
+        display_floor: Option<DisplayFloor>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DisplayFloor {
+        lineage: String,
+        revision: std::num::NonZeroU64,
     }
     #[derive(Deserialize)]
     struct Predecessor {
         digest: String,
+        successor: Option<String>,
         artifact: store::upgrade::Artifact,
     }
     let catalog: Vec<Demo> = serde_json::from_slice(&inputs.catalog()?)?;
@@ -818,14 +827,24 @@ fn load_workloads(
         if !program.prediction_safe() {
             return Err("Prediction requires a fully visible row snapshot".into());
         }
+        if let Some(floor) = &entry.display_floor {
+            program
+                .bind_display_floor(&floor.lineage, floor.revision)
+                .map_err(|failure| failure.message)?;
+        }
         for predecessor in entry.predecessors {
             let mut historical = predecessor
                 .artifact
                 .verified_presentation(entry.private, entry.predict, Some(&entry.id))
                 .map_err(|failure| failure.message)?;
+            if let Some(floor) = &entry.display_floor {
+                historical
+                    .bind_display_floor(&floor.lineage, floor.revision)
+                    .map_err(|failure| failure.message)?;
+            }
             historical.source_file = Some(entry.file.clone());
             program
-                .add_predecessor(&predecessor.digest, historical)
+                .add_predecessor(&predecessor.digest, predecessor.successor, historical)
                 .map_err(|failure| failure.message)?;
         }
         program.source_file = Some(entry.file);
@@ -917,22 +936,29 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    if env::args().nth(1).as_deref() == Some("--lunch-timezone") {
+    if let Some(command @ ("--civil-timezone" | "--lunch-timezone")) = env::args().nth(1).as_deref()
+    {
+        const USAGE: &str =
+            "Usage: commonfabric-row-server --civil-timezone DATABASE WORKLOAD IANA_ZONE";
         args.next();
-        let database = PathBuf::from(args.next().ok_or("Pass a poll database file")?);
-        let timezone = args.next().ok_or("Pass an IANA timezone")?;
+        let database = PathBuf::from(args.next().ok_or(USAGE)?);
+        let legacy = command == "--lunch-timezone";
+        let workload = if legacy {
+            "lunch_poll".into()
+        } else {
+            args.next().ok_or(USAGE)?
+        };
+        let timezone = args.next().ok_or(USAGE)?;
         if args.next().is_some() || database.is_dir() {
-            return Err(
-                "Usage: commonfabric-row-server --lunch-timezone DATABASE IANA_ZONE".into(),
-            );
+            return Err(USAGE.into());
         }
-        store::lunch_period::validate_timezone(&timezone).map_err(|failure| failure.message)?;
+        store::civil_calendar::validate_timezone(&timezone).map_err(|failure| failure.message)?;
         let mut store =
             Store::open(&database, load_workloads(&inputs)?).map_err(|failure| failure.message)?;
         store
-            .configure_lunch_timezone(&timezone)
+            .configure_calendar(&workload, &timezone, legacy)
             .map_err(|failure| failure.message)?;
-        println!("Lunch Poll timezone: {timezone}");
+        println!("{workload} timezone: {timezone}");
         return Ok(());
     }
 

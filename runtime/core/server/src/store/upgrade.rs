@@ -9,7 +9,6 @@ use serde_json::{Map, Value, json};
 use super::{Program, Store};
 use crate::{Failure, Result};
 
-const LUNCH_V2: &str = "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d";
 const LUNCH_V3: &str = "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0";
 const LUNCH_V4: &str = "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34";
 const LUNCH_V5: &str = "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9";
@@ -108,6 +107,8 @@ pub(crate) struct Artifact {
     pub(super) observation: Option<super::scalar_observation::Declaration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) embedding: Option<super::embedding::Declaration>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) civil_calendar: bool,
 }
 
 struct Change {
@@ -321,6 +322,38 @@ impl Program {
         check_lock(&value, &self)?;
         self.field_lock = Some(value);
         Ok(self)
+    }
+
+    pub(crate) fn bind_display_floor(
+        &mut self,
+        lineage: &str,
+        revision: std::num::NonZeroU64,
+    ) -> Result<()> {
+        let source = self
+            .field_lock
+            .as_ref()
+            .ok_or_else(|| refused("A presentation floor requires a verified field lock"))?;
+        if source["lineage"] != lineage {
+            return Err(refused(
+                "The presentation floor names a different field-lock lineage",
+            ));
+        }
+        if i64::try_from(revision.get()).is_err() {
+            return Err(refused(
+                "The presentation floor exceeds the field-lock revision range",
+            ));
+        }
+        self.minimum_display_revision = Some(revision);
+        Ok(())
+    }
+
+    pub(crate) fn supports_display(&self) -> bool {
+        self.minimum_display_revision.is_none_or(|floor| {
+            self.field_lock
+                .as_ref()
+                .and_then(|lock| lock["revision"].as_u64())
+                .is_some_and(|revision| revision >= floor.get())
+        })
     }
 
     pub(super) fn checked_primitive_layouts(
@@ -924,6 +957,9 @@ impl Artifact {
             .as_ref()
             .map(|declaration| declaration.verify(&program).map(std::sync::Arc::new))
             .transpose()?;
+        if self.civil_calendar {
+            program.bind_civil_calendar()?;
+        }
         if let Some(binding) = &self.embedding {
             if program.observation.is_some() {
                 return Err(refused("An embedding needs a public event-owned plan"));
@@ -947,11 +983,17 @@ impl Artifact {
                 "Scalar observation bindings require a separate installation",
             ));
         }
-        let candidate = self.verified_presentation(
+        let mut candidate = self.verified_presentation(
             installed.private_space,
             installed.predict,
             installed.display["template"][0]["presentation"].as_str(),
         )?;
+        if !candidate.civil_calendar
+            && (installed.retains_civil_calendar(&candidate.digest)
+                || installed.civil_calendar && candidate.compiled.view_inputs().time_bucket)
+        {
+            candidate.bind_civil_calendar()?;
+        }
         if candidate.child_bindings.len() != installed.child_bindings.len()
             || candidate.child_bindings.iter().any(|(verb, binding)| {
                 installed
@@ -962,83 +1004,131 @@ impl Artifact {
         {
             return Err(refused("The upgrade changes a child owner binding"));
         }
+        candidate.minimum_display_revision = installed.minimum_display_revision;
         Ok(candidate)
     }
 }
 
 impl Program {
-    fn retained_successor(&self, from: &str) -> Result<&Self> {
-        let intermediate = match (from, self.digest.as_str()) {
-            (LUNCH_V2, LUNCH_V4 | LUNCH_V5 | LUNCH_V6 | LUNCH_V7 | LUNCH_V8) => LUNCH_V3,
-            (LUNCH_V3, LUNCH_V5 | LUNCH_V6 | LUNCH_V7 | LUNCH_V8) => LUNCH_V4,
-            (LUNCH_V4, LUNCH_V6 | LUNCH_V7 | LUNCH_V8) => LUNCH_V5,
-            (LUNCH_V5, LUNCH_V7 | LUNCH_V8) => LUNCH_V6,
-            (LUNCH_V6, LUNCH_V8) => LUNCH_V7,
-            (HOME_V2, HOME_V4 | HOME_V5) => HOME_V3,
-            (HOME_V3, HOME_V5) => HOME_V4,
-            (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => {
-                FABRICHAT_V3
-            }
-            (FABRICHAT_V3, FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => FABRICHAT_V4,
-            (FABRICHAT_V4, FABRICHAT_V6 | FABRICHAT_V8) => FABRICHAT_V5,
-            (FABRICHAT_V5, FABRICHAT_V8) => FABRICHAT_V6,
-            (
-                super::topics_activity::TOPICS_V2,
-                super::topics_activity::TOPICS_V4
-                | super::topics_activity::TOPICS_V5
-                | super::topics_activity::TOPICS_V6,
-            ) => super::topics_activity::TOPICS_V3,
-            (
-                super::topics_activity::TOPICS_V3,
-                super::topics_activity::TOPICS_V5 | super::topics_activity::TOPICS_V6,
-            ) => super::topics_activity::TOPICS_V4,
-            (super::topics_activity::TOPICS_V4, super::topics_activity::TOPICS_V6) => {
-                super::topics_activity::TOPICS_V5
-            }
-            _ => return Ok(self),
-        };
-        self.predecessors
-            .get(intermediate)
-            .ok_or_else(|| refused("Register the retained intermediate plan first"))
+    fn bind_civil_calendar(&mut self) -> Result<()> {
+        if !self.compiled.view_inputs().time_bucket
+            || self.plan["view"]
+                .as_object()
+                .is_none_or(|view| view.contains_key("period"))
+            || self.compiled.kept_flat_map().is_some()
+            || self.compiled.direct_nearest().is_some()
+            || self.observation.is_some()
+            || super::civil_calendar::uses_instant(&self.plan["events"])
+        {
+            return Err(refused(
+                "A civil calendar needs an authored day projection and an available period field",
+            ));
+        }
+        self.civil_calendar = true;
+        Ok(())
+    }
+
+    fn retains_civil_calendar(&self, digest: &str) -> bool {
+        self.digest == digest && self.civil_calendar
+            || self
+                .predecessors
+                .get(digest)
+                .is_some_and(|prior| prior.program.civil_calendar)
     }
 
     pub(crate) fn packaged_upgrade(&self, from: &str) -> Result<Artifact> {
-        let next = self.retained_successor(from)?;
-        Ok(serde_json::from_str(&serialized(next)?)?)
+        let next = self
+            .predecessors
+            .get(from)
+            .and_then(|prior| prior.successor.as_ref());
+        let target = match next {
+            Some(digest) => {
+                &self
+                    .predecessors
+                    .get(digest)
+                    .ok_or_else(|| refused("Missing retained successor"))?
+                    .program
+            }
+            None => self,
+        };
+        Ok(serde_json::from_str(&serialized(target)?)?)
     }
 
-    pub(crate) fn add_predecessor(&mut self, digest: &str, prior: Program) -> Result<()> {
+    pub(crate) fn add_predecessor(
+        &mut self,
+        digest: &str,
+        successor: Option<String>,
+        prior: Program,
+    ) -> Result<()> {
         if digest != prior.digest || prior.digest == self.digest {
             return Err(refused(
                 "A retained plan does not match its predecessor digest",
             ));
         }
-        let old = check_lock(
-            prior
-                .field_lock
-                .as_ref()
-                .ok_or_else(|| refused("The predecessor has no field lock"))?,
-            &prior,
-        )?;
-        // Retained plans advance one approved version at a time.
-        let successor = self.retained_successor(&prior.digest)?;
-        let new = check_lock(
-            successor
-                .field_lock
-                .as_ref()
-                .ok_or_else(|| refused("The current plan has no field lock"))?,
-            successor,
-        )?;
-        classify_upgrade(&prior, successor, &old, &new)?;
-        if self
-            .predecessors
-            .insert(prior.digest.clone(), prior)
-            .is_some()
-        {
+        if self.predecessors.contains_key(digest) {
             return Err(refused("Duplicate retained predecessor digest"));
         }
+        let lock = |program: &Program| {
+            check_lock(
+                program
+                    .field_lock
+                    .as_ref()
+                    .ok_or_else(|| refused("A retained version has no field lock"))?,
+                program,
+            )
+        };
+        let old = lock(&prior)?;
+        let check =
+            |target: &Program| classify_upgrade(&prior, target, &old, &lock(target)?).map(|_| ());
+        let successor = match successor {
+            Some(next) if next != self.digest => {
+                let target = self
+                    .predecessors
+                    .get(&next)
+                    .ok_or_else(|| refused("Register the retained intermediate plan first"))?;
+                check(&target.program)?;
+                Some(next)
+            }
+            Some(_) => {
+                check(self)?;
+                None
+            }
+            None => match check(self) {
+                Ok(()) => None,
+                // Older catalogs recorded both direct and multi-step upgrades
+                // without successor pins. Preserve a unique validated path.
+                Err(direct) => {
+                    let mut candidates = self
+                        .predecessors
+                        .iter()
+                        .filter(|(_, target)| check(&target.program).is_ok());
+                    let Some((next, _)) = candidates.next() else {
+                        return Err(direct);
+                    };
+                    if candidates.next().is_some() {
+                        return Err(refused(
+                            "Declare the successor for an ambiguous retained upgrade",
+                        ));
+                    }
+                    Some(next.clone())
+                }
+            },
+        };
+        self.predecessors.insert(
+            digest.to_owned(),
+            RetainedProgram {
+                program: prior,
+                successor,
+            },
+        );
         Ok(())
     }
+}
+
+#[derive(Clone)]
+pub(super) struct RetainedProgram {
+    program: Program,
+    successor: Option<String>,
 }
 
 fn classify_upgrade(
@@ -1231,6 +1321,7 @@ fn serialized(program: &Program) -> Result<String> {
         "fieldLock": program.field_lock.as_ref().ok_or_else(|| refused("The installed plan has no field lock"))?,
         "source": program.source.as_deref(),
         "display": program.display.as_ref(),
+        "civilCalendar": program.civil_calendar,
     }).to_string())
 }
 
@@ -1278,7 +1369,7 @@ pub(super) fn restore_programs(
                     let prior = program.predecessors.get(digest).ok_or_else(|| {
                         refused("The database requires an unavailable predecessor plan")
                     })?;
-                    *program = prior.clone();
+                    *program = prior.program.clone();
                 }
                 _ => return Err(refused("A workload has conflicting installed plan digests")),
             }
@@ -1621,6 +1712,10 @@ impl Store {
             ));
         }
         let carries_lunch = old.digest == LUNCH_V5 && next.digest == LUNCH_V6;
+        if old.civil_calendar != next.civil_calendar && !carries_lunch {
+            return Err(refused("The upgrade changes the declared civil calendar"));
+        }
+        artifact.civil_calendar = next.civil_calendar;
         if carries_lunch && (workload != "lunch_poll" || !defaults.is_empty()) {
             return Err(refused(
                 "The period transition applies to Lunch Poll without migration defaults",

@@ -31,14 +31,17 @@ it to the authorized projection and dispatches its declared actions through the
 same session as the generated forms. Authored actions can carry the row key
 directly from the rendered item.
 
-The browser evaluates Lunch Poll events in the Rust Wasm worker when the server
-supplies prediction input. The current view marks its source with
-`#content[data-view-source]` and counts successful Wasm evaluations in
-`data-wasm-evaluations`. Scoped server subscriptions send the current view on
-connect and ordered deltas afterward. The browser applies each delta to an
-authoritative subscription state and reconciles local predictions with server
-updates. After an interrupted write, Retry sends the original event ID and
-payload.
+The Wasm worker installs the exact plan digest named by an authenticated
+writer's prediction offer and the active descriptor. A complete snapshot offer
+or a verified held-row offer can support a local result. The packaged Lunch Poll
+currently supplies complete snapshots. Eligible installed public plans such as
+Checklist use already projected rows.
+
+The current view marks its source with `#content[data-view-source]` and
+increments `data-wasm-evaluations` only for a prediction it accepts. Scoped
+subscriptions send an initial view and ordered deltas. The browser tracks the
+authoritative view and discards stale local results. Retry after an interrupted
+write sends the original event ID and payload.
 
 ## Browser smoke
 

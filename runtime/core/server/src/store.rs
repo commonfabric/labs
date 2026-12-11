@@ -20,6 +20,7 @@ mod fabrichat_reactions;
 mod image;
 pub(crate) use image::Candidate as ImageCandidate;
 pub(crate) mod checklist_undo;
+pub(crate) mod civil_calendar;
 mod ingress;
 mod installed;
 mod kept_rows;
@@ -44,6 +45,7 @@ pub(crate) mod upgrade;
 pub(crate) mod wal;
 #[cfg(test)]
 mod wal_tests;
+mod window_pager;
 mod windows;
 use commonfabric_core_ir::identity::{Cause, Derivation, Id, IdentityKey, SiteId, SpaceIdentity};
 use ingress::Writer;
@@ -93,6 +95,7 @@ pub(crate) struct Program {
     pub(crate) source_file: Option<String>,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
+    pub(crate) minimum_display_revision: Option<std::num::NonZeroU64>,
     pub(crate) dialogs: BTreeMap<String, dialog::Binding>,
     child_bindings: BTreeMap<String, crate::template::ChildBinding>,
     private_space: bool,
@@ -101,9 +104,10 @@ pub(crate) struct Program {
     layouts: BTreeMap<String, collection_layout::Layout>,
     layout_source: Value,
     field_lock: Option<Value>,
-    predecessors: BTreeMap<String, Program>,
+    predecessors: BTreeMap<String, upgrade::RetainedProgram>,
     observation: Option<Arc<scalar_observation::Observation>>,
     embedding: Option<embedding::Declaration>,
+    civil_calendar: bool,
 }
 
 impl Program {
@@ -179,9 +183,11 @@ impl Program {
             predecessors: BTreeMap::new(),
             observation: None,
             embedding: None,
+            civil_calendar: false,
             source_file: None,
             source: None,
             display: Arc::default(),
+            minimum_display_revision: None,
             dialogs: BTreeMap::new(),
             child_bindings: BTreeMap::new(),
         })
@@ -245,9 +251,12 @@ impl Store {
         let lock = Writer::lock(&path)?;
         let mut db = Self::connection(&path)?;
         let writer = Writer::open(lock, &path, &mut db)?;
-        if let Some(zone) = writer.lunch_timezone()? {
+        {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            lunch_period::configure(&tx, &zone)?;
+            lunch_period::adopt(&tx)?;
+            for (workload, zone) in writer.calendar_timezones()? {
+                civil_calendar::configure(&tx, &workload, &zone)?;
+            }
             tx.commit()?;
         }
         installed::check_catalog(&db, &programs)?;
@@ -430,21 +439,36 @@ impl Store {
         Ok(json!({"revision":revision,"view":view}))
     }
 
-    pub(crate) fn configure_lunch_timezone(&mut self, zone: &str) -> Result<()> {
+    pub(crate) fn configure_calendar(
+        &mut self,
+        workload: &str,
+        zone: &str,
+        legacy: bool,
+    ) -> Result<()> {
+        if !self
+            .programs
+            .get(workload)
+            .is_some_and(|program| legacy || program.civil_calendar)
+        {
+            return Err(Failure::new(
+                404,
+                "No declared civil calendar for this workload",
+            ));
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         self.writer.check_epoch(&tx)?;
-        lunch_period::configure(&tx, zone)?;
-        self.writer.remember_lunch_timezone(zone)?;
+        civil_calendar::configure(&tx, workload, zone)?;
+        self.writer.remember_calendar_timezone(workload, zone)?;
         tx.commit()?;
         Ok(())
     }
 
     pub(crate) fn uses_day_clock(&self, workload: &str) -> bool {
-        self.programs.get(workload).is_some_and(|program| {
-            program.compiled.view_inputs().time_bucket || lunch_period::supported(program)
-        })
+        self.programs
+            .get(workload)
+            .is_some_and(|program| program.compiled.view_inputs().time_bucket)
     }
 
     pub(crate) fn clock_days(&self, scopes: Vec<Change>) -> Result<Vec<(Change, i64)>> {
@@ -454,8 +478,14 @@ impl Store {
             .filter(|scope| self.uses_day_clock(&scope.workload))
             .map(|scope| {
                 let program = &self.programs[&scope.workload];
-                let day = if lunch_period::supported(program) {
-                    lunch_period::Clock::load(&self.db)?.date_at(now)?
+                let day = if program.civil_calendar {
+                    let clock = civil_calendar::Clock::load(&self.db, &scope.workload)?;
+                    view_clock::day_start(
+                        &self.db,
+                        &scope.workload,
+                        &scope.scope,
+                        clock.date_at(now)?,
+                    )?
                 } else {
                     view_clock::day_start(&self.db, &scope.workload, &scope.scope, now)?
                 };
@@ -602,6 +632,7 @@ impl Store {
         }
         session_role::install(&db)?;
         lunch_period::install(&db)?;
+        civil_calendar::install(&db)?;
         view_clock::install(&db)?;
         room_access::install(&db)?;
         fabrichat_reactions::install(&db)?;
@@ -977,9 +1008,10 @@ fn read_time(
     scope: &str,
     program: &Program,
     revision: i64,
-) -> Result<(i64, Option<i64>, Option<lunch_period::Clock>)> {
-    if lunch_period::supported(program) {
-        let (revision, clock) = lunch_period::observe(tx, view_clock::host_millis()?, revision)?;
+) -> Result<(i64, Option<i64>, Option<civil_calendar::Clock>)> {
+    if program.civil_calendar {
+        let (revision, clock) =
+            civil_calendar::observe(tx, workload, scope, view_clock::host_millis()?, revision)?;
         Ok((revision, Some(clock.day_start), Some(clock)))
     } else if program.compiled.view_inputs().time_bucket {
         let (revision, time) =
@@ -1118,7 +1150,9 @@ fn read_view(
     let revision = actor_positions::revision(tx, program, name, scope, &actor.id, revision)?;
     let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
     if predict {
-        reply["prediction"] = json!({"actor":context,"snapshot":output["snapshot"].take()});
+        reply["prediction"] = json!({
+            "actor":context,"digest":program.digest,"snapshot":output["snapshot"].take()
+        });
         if let Some(time) = time {
             reply["prediction"]["time"] = json!(time);
         }
@@ -1499,9 +1533,9 @@ fn apply_event(
     if let Some(bundle) = attachments {
         bundle.check_room(tx, scope)?;
     }
-    let lunch_clock = if lunch_period::supported(program) {
+    let civil_clock = if program.civil_calendar {
         let (current_revision, clock) =
-            lunch_period::observe(tx, view_clock::host_millis()?, revision)?;
+            civil_calendar::observe(tx, name, scope, view_clock::host_millis()?, revision)?;
         revision = current_revision;
         Some(clock)
     } else {
@@ -1549,7 +1583,8 @@ fn apply_event(
         Some(writer.admission_time(
             &json!([name, scope, actor.id, event.action, event.id]).to_string(),
             &hash(request.as_bytes()),
-            lunch_clock.as_ref(),
+            name,
+            civil_clock.as_ref(),
         )?)
     } else {
         None
@@ -1654,7 +1689,7 @@ fn apply_event(
         if let Some(bundle) = attachments {
             bundle.insert(tx, scope, actor, &output["patches"])?;
         }
-        if lunch_clock.is_some() {
+        if name == "lunch_poll" && scope.is_empty() && civil_clock.is_some() {
             lunch_period::mark_superseded(tx, &output["patches"])?;
         }
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
@@ -1864,6 +1899,11 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         .time_bucket
         .then(view_clock::host_millis)
         .transpose()?;
+    let time = if let Some(time) = time.filter(|_| program.civil_calendar) {
+        Some(civil_calendar::Clock::load(tx, name)?.date_at(time)?)
+    } else {
+        time
+    };
     let result = program.compiled.evaluate(
         json!({"op":"initialize","snapshot":{},"actor":{"id":"fixture-owner","role":"owner"},"time":time}),
     );

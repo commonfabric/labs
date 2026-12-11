@@ -410,9 +410,8 @@ cf-button.vote.red[aria-pressed="true"]::part(button) {
   border-bottom: 2px solid var(--forest);
   font-weight: 650;
 }
-#content:not([data-home-tab="spaces"]) .home-spaces,
-#content:not([data-home-tab="profile"]) .home-profiles,
-#content:not([data-home-tab="favorites"]) .home-favorites {
+[data-shell-panel][hidden],
+[data-shell-tab][hidden] {
   display: none;
 }
 .topics {
