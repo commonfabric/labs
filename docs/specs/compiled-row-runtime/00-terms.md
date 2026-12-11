@@ -148,6 +148,9 @@ defined once, here or in the module that owns it, and the module is named.
 - **Part.** The rows of a search index in one contribution class, and with
   one set of values where the search is over a filter. A search reads only
   the parts its viewer may read ([15](15-search.md)).
+- **Pattern reference.** A value that names a pattern, with some of its
+  inputs bound. A host that does not name the pattern can store it, pass
+  it on, and make instances from it ([05](05-data-model.md)).
 - **Interface relation.** One row per member of a collection of instances,
   holding the interface fields its reader lists, orders, filters, or
   searches by, so that a listing reads no member's plan

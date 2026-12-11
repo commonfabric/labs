@@ -53,6 +53,7 @@ labels, and an existence label.
 | Distinct | One row per distinct value |
 | Sort and window | The input in a stated order, restricted to a window |
 | Union | The rows of both inputs |
+| Per row, by reference | For each input row, the columns of the plan the row's pattern reference names, joined to the row, with the rows grouped by plan (DATA-77) |
 | Members | For each instance a collection of instances refers to, the fields of the reader's interface from the member's own plan, with each distinct plan evaluated once over its members (DATA-44) |
 | Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
 | Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |

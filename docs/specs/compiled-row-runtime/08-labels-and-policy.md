@@ -44,6 +44,13 @@ across viewers is in
   join of the labels of the fields it returns. An array of values has one
   label, the join of its elements'. Elements that need separate labels are
   rows of a collection (LANG-11).
+- **LABEL-92.** A test of the integrity a value carries (LANG-91) is the
+  kernel's comparison of the value's integrity with a requirement, the
+  same function that decides a write (LABEL-47), over the label the value
+  has at the read. Its result carries the confidentiality of the value it
+  tested, and where it decides which rows appear it goes to their
+  existence (LABEL-36). It adds no integrity to anything. This requirement
+  is proposed, and is a row of [Rulings needed](#rulings-needed).
 - **LABEL-4.** An expiry time is kept beside the label and not inside it, so
   a sliding expiry creates no new identifier.
 - **LABEL-5.** Joins and checks are memoized by identifier. A memo entry is
@@ -642,6 +649,13 @@ requirements are changed to say so when this engine implements D13.
   gesture evidence built by the client is refused, or the field is ignored
   and the decision is the session's. Evidence under a keyed hash that the
   verifier itself could have produced is not accepted as a signature.
+- **T-LABEL-29. A test of integrity.** Over rows whose field carries the
+  integrity a requirement names and rows whose field does not, a filter by
+  `hasIntegrity` returns the first set, in the engine and in plain
+  evaluation. A write that requires the integrity is admitted for a row
+  the filter kept and is refused for one it did not, with no test before
+  it. The filter's result carries the tested field's confidentiality in
+  each row's existence, and the paired-worlds test holds over it.
 - **T-LABEL-28. The site of a refusal.** In two states that differ only in
   a confidential row, a handler's write is refused in one and not reached
   in the other. A viewer who may not read the row receives the same uniform
@@ -729,6 +743,8 @@ None of these is assumed by any milestone before its ruling.
 | What each row mode reveals | §8.17 has to state, for each mode, what a less-cleared viewer learns and who may declare the mode on which data |
 | An atom the engine classifies differently from the registry | Today's runtime treats an ingest atom as provenance where the specification binds it to the admitted bytes. This engine follows the registry under LABEL-15, and the difference between the two runtimes is a finding under LABEL-18. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
+| A predicate over the integrity a value carries | LANG-91 and LABEL-92 let a query keep the rows whose value meets an integrity requirement. Today integrity only admits or refuses a write. The specification has to say whether integrity may be read as a condition, and what the result's label is. |
+| A pattern chosen by a labeled value | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. Whether that is the whole of the flow has to be confirmed. |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 
 ## Open questions

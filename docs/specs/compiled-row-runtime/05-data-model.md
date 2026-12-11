@@ -92,7 +92,7 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
 
 ### References
 
-A _reference_ is a value that names something. There are five kinds:
+A _reference_ is a value that names something. There are six kinds:
 
 | Kind | Names | Written by an author as |
 | --- | --- | --- |
@@ -101,6 +101,7 @@ A _reference_ is a value that names something. There are five kinds:
 | Collection | One stored or derived collection | An array of rows passed as an input |
 | Output | One exported output of one instance | The result of applying a pattern |
 | Query | An exported view that takes parameters, with the values it captured | A function from parameters to rows, passed as an input |
+| Pattern | A pattern, with the inputs bound so far | A pattern's name, or the result of `bind` |
 
 - **DATA-8.** A reference cannot be made from a string, a number, or a hash.
   The function representation has no operation that produces one from data,
@@ -253,7 +254,7 @@ that holds its plan's hash and its owner.
 - **DATA-32.** Creating an instance writes its row, its bindings, and the
   rows of state its inputs supply. It compiles nothing and evaluates nothing.
 - **DATA-33.** Each input of an instance has one _binding_: a stored value,
-  or a reference of one of the five kinds. A binding is a row, and changing
+  or a reference of one of the six kinds. A binding is a row, and changing
   it is an event that is admitted like any other write.
 - **DATA-34.** When a binding is made or changed, the core checks the
   source's exported shape against the shape the reader's plan states. A
@@ -341,6 +342,54 @@ pieces.
   unavailable, and no other member is refused for it. An aggregate or an
   order over a field of the members reads every member, and is a row-set
   read of them.
+
+A pattern reference lets a host make instances of a pattern it does not
+name.
+
+- **DATA-72.** A pattern reference is a row of a relation the system keeps
+  in each space. It holds the pattern it names, the hash of the plan it
+  was made from, a map from each bound input to its value or reference,
+  and, for each bound reference, who bound it. The row is interned by its
+  content, so two references that name one pattern with equal bindings are
+  one row and are equal (DATA-14). A field holds the row's identifier. The
+  space holds the plan of every pattern reference stored in it: storing
+  one installs its verified plan if the space lacks it, in the same
+  transaction, and a plan stays while a row names it.
+- **DATA-73.** Binding gives the row for the old bindings and the new ones
+  together. An input that is bound is refused a second binding, and an
+  input the plan does not have is refused. Each bound value or reference
+  is checked against the plan's input as DATA-34 checks a binding. Binding
+  writes at most the interned row, makes no instance, and evaluates
+  nothing.
+- **DATA-74.** Making an instance from a pattern reference is DATA-32 with
+  the bound inputs and the supplied ones as its bindings. It is refused
+  when an input the plan requires is in neither. The first time a site
+  applies a plan, the core checks the plan's inputs and exports against
+  the interface the site states (PLAN-88), as DATA-34 checks a binding,
+  and keeps the field map for that site and plan. Each instance has a new
+  identifier, minted at the site that made it (DATA-17).
+- **DATA-75.** A pattern reference grants nothing (D6). Making an instance
+  is a write, admitted by the integrity of whoever acts against the
+  requirements of the collection or the field that will hold it, like any
+  create. A reference bound into a pattern reference carries no right
+  either: a write through it by an instance made later is decided at that
+  commit, with the integrity of whoever bound it counted as the supplier's
+  (LABEL-46 to LABEL-48).
+- **DATA-76.** A pattern reference carries the label of where it was
+  obtained (DATA-12), joined with the labels of what is bound in it. Which
+  plan an instance runs was chosen by that value, so the instance's
+  existence carries the reference's label.
+- **DATA-77.** A sub-pattern applied per row from a pattern reference
+  (LANG-89) is DATA-36 with the plan taken from the row. Its state rows
+  name the owning row, the site, and the pattern, so a row whose reference
+  changes to another pattern starts that pattern's state from its defaults
+  and finds its earlier state again if the reference changes back. The
+  rows are evaluated grouped by plan, each plan once (DATA-44).
+- **DATA-78.** All instances of a pattern in a space run one version of its
+  plan (D20), and a pattern reference names the pattern, so after an
+  upgrade it makes instances of the new version. An upgrade that removes or
+  changes the type of an input some stored pattern reference binds is
+  refused, as LIFE-12 refuses any upgrade that would break stored state.
 
 ### Where a value comes from
 
@@ -509,6 +558,19 @@ pattern that owns it, or kept somewhere else and referred to.
   read their reference as absent. A new option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
+- **T-DATA-22. Pattern references.** A host whose plan names no card
+  pattern is given a reference with one input bound. It stores it, a
+  second instance reads it and stores it again, and each makes an instance
+  from it: the two references are equal, the two instances are not, and
+  each instance has its own state. Storing the reference in a space that
+  lacks the plan installs it. Binding a bound input, an input the plan
+  lacks, and a value of the wrong shape are each refused, and so is making
+  an instance with a required input missing. A principal who may read the
+  reference and may not write the host's collection cannot make an
+  instance. A write by an instance through a bound field reference is
+  refused where the binder's integrity does not meet the field's
+  requirement. A row's reference applied per row keeps state per row and
+  per pattern, and 1,000 rows of 10 patterns are evaluated in 10 groups.
 - **T-DATA-21. Scope and label.** A handler copies a public per-user
   preference into a space-scope field and is admitted, and a draft read
   from a session-scope field is written to a space-scope field with the
@@ -534,6 +596,15 @@ pattern that owns it, or kept somewhere else and referred to.
 
 ## Open questions
 
+- **A pattern reference in another space.** Passing one to another space
+  installs its plan there, after the receiving space verifies it. What
+  that costs for a large plan, and whether the receiver may refuse a
+  pattern it has not approved, is for
+  [Across spaces and servers](12-across-spaces-and-servers.md).
+- **Bound references that go stale.** A pattern reference can hold a
+  reference to a row that is later removed. Making an instance from it
+  gives an instance whose input reads as absent (DATA-15). Whether making
+  it should be refused is not decided.
 - **An interface field stored twice.** A member that stores a field of the
   interface holds it in its own relation, and the interface relation holds
   a copy (VIEW-77). Whether such a field can live only in the interface

@@ -37,14 +37,15 @@ the same number of rows to open as a room with 120.
 1. M5.1 writes the tests.
 2. M5.2 to M5.5 run at the same time.
 3. M5.6 runs with them. Its ruling is in.
-4. M5.9 needs M5.4 and M5.5.
+4. M5.9 needs M5.4 and M5.5. M5.11 needs M5.2 to M5.4 and M5.6. M5.12
+   needs M5.6.
 5. M5.7, M5.8, and M5.10 take the figures.
 
 ## Work packages
 
 ### M5.1 Tests for composition
 
-- [ ] **Goal.** T-DATA-4 to T-DATA-21 exist. Those a package below names
+- [ ] **Goal.** T-DATA-4 to T-DATA-22 exist. Those a package below names
       fail against M4's engine. The others (T-DATA-4, T-DATA-5, T-DATA-13,
       T-DATA-16, and T-DATA-19 to T-DATA-21) are written here too, and each
       either fails or is recorded as already passing.
@@ -208,6 +209,34 @@ the same number of rows to open as a room with 120.
   loaded, and rows read. The three end-to-end rows of the mixed-kind
   targets need the client and are taken in [M8](m8-client.md).
 - **Role.** One implementer and the measurer.
+
+### M5.11 Pattern references
+
+- [ ] **Goal.** A pattern reference is an interned row that names a
+      pattern and its bound inputs. Binding, storing with the plan
+      installed, making an instance at a site that names no plan, and a
+      sub-pattern per row taken from a row's reference all work, with the
+      checks made by the core.
+- **Needs.** M5.2 to M5.4, and M5.6 for writes through bound references.
+- **Read first.** Data model: DATA-72 to DATA-78. Compiler and plan:
+  PLAN-88. Pattern language: LANG-86 to LANG-90.
+- **Files owned.** `runtime/core/exec/src/pattern_refs/`, the
+  `pattern_refs` table, and the `PerRowRef` operator in
+  `runtime/core/exec/`.
+- **Rules.** A pattern reference grants nothing. An input is bound once.
+  The plans are written by hand here, and M7 lowers the source forms.
+- **Tests.** T-DATA-22. M4.1's harness runs for every view that applies a
+  row's reference (T-VIEW-1).
+
+### M5.12 A test of integrity
+
+- [ ] **Goal.** `label.meets` in the function instruction set, by the
+      kernel's own comparison, usable as a filter's predicate.
+- **Needs.** M5.6, and the ruling on a predicate over integrity. Without
+  the ruling this package stays open and no later milestone assumes it.
+- **Read first.** Labels and policy: LABEL-92. Pattern language: LANG-91.
+- **Files owned.** `runtime/core/exec/src/label_test/`.
+- **Tests.** T-LABEL-29.
 
 ### M5.7 The room's plan and figures
 

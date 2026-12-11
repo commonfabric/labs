@@ -149,7 +149,7 @@ State is declared by TypeScript types, and by nothing else.
 - **LANG-9.** A field's type is one of: `boolean`, `number`, `bigint`,
   `string`, a decimal, bytes, `Principal`, a `Vector` (SEARCH-6), a
   reference to an instance typed by an interface it exports (LANG-62), a
-  literal union, a record of
+  pattern reference (LANG-86), a literal union, a record of
   fields, an array
   of values, a tagged union of records, another row type, an array of a row
   type, or one of these wrapped in a scope, a default, or a policy type. A
@@ -398,8 +398,9 @@ ends.
   with its own state and its own handlers, and its state follows the row
   through a reorder
   ([Data model](05-data-model.md#state-owned-by-a-row)).
-- **LANG-55.** An element name that resolves to neither a known component
-  nor a pattern is a compile error.
+- **LANG-55.** An element name that resolves to none of a known component,
+  a pattern, a pattern reference (LANG-89), and a member of a collection
+  of instances (LANG-84) is a compile error.
 - **LANG-56.** An event attribute is bound to a verb, to a handler applied
   to its state, or to a field reference. The arguments are expressions over
   the row and the view's values. An event attribute the compiler cannot
@@ -447,6 +448,70 @@ ends.
   send against the interface's field and verb, as it declares a write
   through an input (LABEL-45), and the write is admitted or refused at
   commit like any write through a reference (D6).
+A pattern is also a value. A host that is handed a kind after it was
+compiled can store it, pass it on, and make instances of it:
+
+```tsx
+// Shown for illustration only.
+interface CardInput { flavor: Flavor; table: Table }
+type CardKind = PatternRef<{ flavor: Flavor }, Card>;
+
+interface Input {
+  kinds: PerSpace<CardKind[]>;
+  cards: PerSpace<Card[]>;
+}
+
+// Whoever offers a kind binds what it knows and leaves the rest open.
+const offer = handler<{ table: Table }, { kinds: CardKind[] }>(
+  ({ table }, { kinds }) => {
+    kinds.push(TastingCard.bind({ table }));
+  },
+);
+
+// The host supplies the rest. It never names `TastingCard`.
+const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
+  ({ kind, flavor }, { cards }) => {
+    cards.push(kind({ flavor }));
+  },
+);
+```
+
+- **LANG-86.** An expression that names a pattern is a _pattern
+  reference_, typed `PatternRef<Input, Output>`: a pattern that still
+  needs `Input` and exports at least `Output`. It can be a field, an
+  element of a collection, an input, an event argument, and an operand of
+  `===`. A pattern whose inputs and exports fit is accepted where the type
+  is asked for, whichever pattern it is, so the holder need not name it.
+- **LANG-87.** `kind.bind(inputs)` gives a pattern reference with those
+  inputs bound and with them removed from its `Input` type. A bound input
+  is a value or a reference, as an input of any instance is (DATA-33). An
+  input that is bound cannot be bound again: the type no longer has it, so
+  the call does not compile, and the core refuses it wherever a plan asks
+  (DATA-73). Binding makes no instance and runs nothing.
+- **LANG-88.** A handler makes an instance by calling a pattern reference
+  with its remaining inputs, as it calls a pattern it names (LANG-41,
+  LANG-58). Each call makes a new instance. The result is a reference to
+  the instance, typed by `Output`, and it is a member like any other of a
+  collection typed by that interface (LANG-62).
+- **LANG-89.** In a view, a pattern reference read from a row is applied
+  as an element, as `rows.map((row) => <row.kind flavor={row.flavor} />)`.
+  It is a sub-pattern applied per row (LANG-54): no instance is made, and
+  its state belongs to the row, kept apart for each plan the row has
+  named.
+- **LANG-90.** The spellings `PatternRef` and `bind` are placeholders that
+  [the language survey](#the-language-survey) settles. A handler applied
+  to its state, as `rate({ ratings })`, stays the form for a handler, and
+  a pattern needs another, because calling a pattern makes an instance.
+- **LANG-91.** `hasIntegrity<R>(value)` is true when the value carries the
+  integrity that the requirement `R` names, by the comparison that decides
+  a write (LABEL-47). It is a type guard: where it is true the value's
+  type is `Integrity<T, R>`, so a write that requires `R` is accepted by
+  the static check. It reads what the value carries and endorses nothing.
+  In a `filter` it keeps the rows whose value meets the requirement and
+  passes over the others, as `kinds.filter((k) =>
+  hasIntegrity<Reviewed>(k.summary))` does. Its result is labeled as
+  LABEL-92 says. This requirement is proposed, and is a row of
+  [Rulings needed](08-labels-and-policy.md#rulings-needed).
 - **LANG-64.** A pattern that returns a record built from its inputs, its
   stored fields, and its derived values exports each as an output. A reader
   of an output does not declare whether the field behind it is stored,
@@ -491,7 +556,11 @@ ends.
   compile time to a method of the standard library table, to a function of
   the authoring types, or to a function in the pattern's own modules. A
   function value is passed only to a standard method that takes a callback,
-  as a sub-pattern's input of a function type, or as a query input.
+  as a sub-pattern's input of a function type, or as a query input. The
+  one call that does not resolve at compile time is a call of a pattern
+  reference (LANG-88, LANG-89): its target is the plan the reference
+  names, and the core checks that plan against the site's interface when
+  the call is made (DATA-74).
 - **LANG-71.** A closure captures values that do not change after capture.
   Capturing a variable that is assigned after the closure is created is a
   compile error.
@@ -548,7 +617,7 @@ Each exclusion has a replacement in the language or outside it.
 | `async`, `await`, promises, timers | A function has run completely when its event ends, and a derived value has no time | An effect request and its response as a later event; a rule; a time bucket from the context |
 | `Date.now()`, `Math.random()` | A function's result follows from its inputs | The context's coarse event time and seeded random source in a handler; the context's date or time bucket in a derived value |
 | `try`, `catch`, `finally` | A refusal ends its event | `throw` to refuse; an explicit test before the operation that could fail |
-| `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance |
+| `eval`, `Function`, dynamic `import()`, `Proxy`, `Reflect`, prototype changes | The call graph is closed | A sub-pattern chosen through a tagged union; a pattern installed as an instance; a pattern reference (LANG-86) |
 | Classes with fields, inheritance, getters, setters, `this` | State is rows, and every value has a layout | Interfaces, records, and functions |
 | Module-level variables that change | A function has no state outside its arguments | A field with a scope type |
 | A property name computed from a value | Fields are known when the pattern is compiled | A collection of rows with a field to look up by; a local `Map` |
@@ -710,6 +779,13 @@ implementation plan sets out.
   string, and `JSON.stringify` of a value that holds one or holds a
   reference are each compile errors. In the bakery example, a vote that
   changes the ranking moves an entry of the ranked list and moves no card.
+- **T-LANG-19. Pattern references.** A host that names no card pattern
+  stores a bound reference, passes it through a second pattern, and makes
+  two instances from it, and plain evaluation gives the same rows. Binding
+  a bound input, calling a reference with an input missing, and passing a
+  pattern whose exports lack a field of `Output` each fail to compile, with
+  the input or the field named. A row's reference applied as an element
+  has state per row.
 - **T-LANG-18. Kept collections.** `Kept` on a `flatMap` and on a join
   compiles, and plain evaluation gives the same values with the type and
   without it. `Kept` on a value that is not a collection, on a stored
@@ -741,18 +817,9 @@ implementation plan sets out.
 
 ## Open questions
 
-- **A pattern as a value.** A pattern is applied only where a plan names it
-  by hash (PLAN-19, LANG-70). No value names a pattern, no field stores
-  one, and nothing binds some of a pattern's inputs and leaves the rest. A
-  host that is handed a kind after it was compiled can hold instances of
-  that kind (LANG-62) and cannot make one. A reference kind that names a
-  plan by hash with a map of bound inputs, which a handler instantiates
-  with the rest, is not designed.
-- **Selecting by integrity.** No expression reads the integrity a value
-  carries, so a query cannot keep the members whose value meets a
-  requirement and pass over the others. A requirement only refuses
-  (LABEL-47). Whether a predicate over integrity exists, and what label its
-  result carries, is a CFC question.
+- **Binding by position.** JavaScript's own `bind` binds leading
+  arguments, and a pattern takes one record. Whether the survey keeps the
+  name or picks one with no existing meaning is open.
 - **A value that is passed and not read.** A pattern that routes or lays
   out values it has no need to read still holds them as readable values or
   as references it can compare. A wrapper type, `Opaque<T>`, would let it
