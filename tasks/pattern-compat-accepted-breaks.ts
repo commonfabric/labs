@@ -1122,10 +1122,14 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.setPresentation.focusedPanel",
       "result.setPresentation.stagedPanels[]",
       "result.viewerState.selectedPanel",
+      // The root's participants, optional, a link to its roster, which
+      // `fabrichat-room-participants-link-break.md` records.
+      "result.participants",
     ],
     reason:
       "a Loom panel's addedBy becomes the runtime-attested adder, written only by admitPanel, which reads as a narrowed union branch in the panels and in addPanel's event" +
-      "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md",
+      "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
+      "; and the root's `participants` is optional, a link to its roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/loom-panel-attested-adder-break.md",
   },
   {
@@ -1159,10 +1163,14 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.setPresentation.focusedPanel",
       "result.setPresentation.stagedPanels[]",
       "result.viewerState.selectedPanel",
+      // The root's participants, optional, a link to its roster, which
+      // `fabrichat-room-participants-link-break.md` records.
+      "result.participants",
     ],
     reason:
       "a Loom panel's addedBy becomes the runtime-attested adder, written only by admitPanel, and an admission event no longer names one" +
-      "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md",
+      "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
+      "; and the root's `participants` is optional, a link to its roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/loom-panel-attested-adder-break.md",
   },
   {
@@ -1873,13 +1881,18 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // `fabrichat-room-viewer-per-session-reland.md` records.
       "result.$VIEWS.room.canSend",
       "result.canSend",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its activity log is gone; rooms holding the keyed records are left behind" +
       "; the further paths it names are recorded in docs/history/pattern-compat-every-issue-paths.md" +
       "; the reply split's paths are recorded in docs/history/fabrichat-reply-split-break.md" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
-      "; the session's windows, which the room offers again, name messages in the shape the break gives every message",
+      "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2030,6 +2043,10 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its activity log is gone; rooms holding the keyed records are left behind" +
@@ -2037,7 +2054,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; the reply split's paths are recorded in docs/history/fabrichat-reply-split-break.md" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2173,6 +2191,10 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its per-user act outcomes are gone; rooms holding the keyed records are left behind" +
@@ -2180,7 +2202,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; the reply split's paths are recorded in docs/history/fabrichat-reply-split-break.md" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2346,6 +2369,10 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a room's messages are objects pushed onto the list under a policy naming the new handlers, and its message windows are gone; rooms holding the keyed records are left behind" +
@@ -2353,7 +2380,8 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "; the reply split's paths are recorded in docs/history/fabrichat-reply-split-break.md" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; the session's windows, which the room offers again, name messages in the shape the break gives every message" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-pushed-messages-break.md",
   },
   {
@@ -2442,11 +2470,16 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2508,12 +2541,17 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.room.participantPrincipals",
       "result.participantEntries",
       "result.participantPrincipals",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2542,11 +2580,16 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       // which `fabrichat-room-roster-stored-break.md` records.
       "result.$VIEWS.room.roster",
       "result.roster",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a message's reply names its thread and its quote apart, in place of the one message a reply named; stored replies are left as they are, counted and shown as replying to nothing" +
       "; and the room's answers about its reader are per session again (docs/history/fabrichat-room-viewer-per-session-reland.md)" +
-      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)",
+      "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-reply-split-break.md",
   },
   {
@@ -2651,11 +2694,16 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.room.participantPrincipals",
       "result.participantEntries",
       "result.participantPrincipals",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "a room's answers about its reader, `canSend`, `canAdd`, `viewer` and `messageRights`, are per session, as its `#profile` wish is, so one session's answer is not another's" +
       "; and the room's `roster` is optional, a link to the stored participant list (docs/history/fabrichat-room-roster-stored-break.md)" +
-      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-room-viewer-per-session-reland.md",
   },
   {
@@ -3289,10 +3337,15 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.room.participantPrincipals",
       "result.participantEntries",
       "result.participantPrincipals",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
       "the room's `roster` is optional, a link to the stored participant list, so a handler reading it reads the list as stored rather than as some runtime last derived it" +
-      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)",
+      "; and the room offers its members only as `members`, without `participantEntries` and `participantPrincipals` (docs/history/fabrichat-room-participant-outputs-break.md)" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-room-roster-stored-break.md",
   },
   {
@@ -3310,10 +3363,66 @@ export const ACCEPTED_CONTRACT_BREAKS: readonly AcceptedContractBreak[] = [
       "result.$VIEWS.room.participantPrincipals",
       "result.participantEntries",
       "result.participantPrincipals",
+      // The room's participants, optional, a link to its space's roster,
+      // which `fabrichat-room-participants-link-break.md` records.
+      "result.$VIEWS.room.participants",
+      "result.participants",
     ],
     reason:
-      "a room offers its members only as `members`, so `participantEntries` and `participantPrincipals`, derived from it in other shapes, are gone",
+      "a room offers its members only as `members`, so `participantEntries` and `participantPrincipals`, derived from it in other shapes, are gone" +
+      "; and the room's `participants` is optional, a link to its space's roster (docs/history/fabrichat-room-participants-link-break.md)",
     record: "docs/history/fabrichat-room-participant-outputs-break.md",
+  },
+  {
+    // A room offers its space's participants as a link to the roster its
+    // space's root stores, absent until someone joins, where it offered a
+    // computed list; the proof reads that as a result field that is no longer
+    // required. These are the baselines no other entry names.
+    pattern: "system/fabrichat/room.tsx",
+    baselines: [
+      "20261201T231013Z-wzlQFJdH_PNEFXcP",
+      "20261203T202124Z-tnUCWfd9rx--X2OK",
+      "20261210T212710Z-4u3ryqBKGesNrw_D",
+      "20261210T230436Z--qjGEpq1FYaDByFV",
+    ],
+    paths: ["result.$VIEWS.room.participants", "result.participants"],
+    reason:
+      "a room's `participants` is optional, a link to the roster its space's root stores, so a handler reading it reads the list as stored rather than as some runtime last derived it",
+    record: "docs/history/fabrichat-room-participants-link-break.md",
+  },
+  {
+    // The Loom root offers its participants as a link to the roster it
+    // stores, absent until someone joins, where it offered a computed list.
+    // These are the baselines no other entry names.
+    pattern: "system/loom/main.tsx",
+    baselines: [
+      "20260922T052256Z--2Q9ESzxSenSTer9",
+      "20261003T180028Z-8mZ-ZyHevfZ361X1",
+      "20261003T230306Z-zdUWv02S8Qqdn5Ex",
+      "20261008T004024Z-qEzBKPZ-6wnYizfP",
+      "20261008T162846Z-7NKqUisqGimaAQ53",
+      "20261009T015006Z-Ee9PcnJTksighwYc",
+      "20261009T200220Z-f5RWcRyd-I5mkJ8Y",
+      "20261009T222008Z-XZhhshz8oxwjERJZ",
+      "20261009T232213Z-hcK7FMgxTQ4fBqHo",
+      "20261011T182304Z-qsqQOWTGzU00g8hJ",
+      "20261015T024748Z-Wv2NgpsgKwajo8Tp",
+      "20261015T224714Z-i22mD5BCkOw0zpUT",
+      "20261022T220214Z-vPj2T942VW_Ib3_8",
+      "20261024T010031Z-4kXC9PQumrzaJqLb",
+      "20261025T104620Z-KjfV62hcq9cpMcCo",
+      "20261026T191703Z-f7pBlqfcfKl0kSj1",
+      "20261027T085407Z-MQ78uYfnS8B6VXYr",
+      "20261102T000626Z-NdYJT-LHUOgaHalC",
+      "20261118T211921Z-MzoEb8cM_T71ACyy",
+      "20261120T161202Z-2mbncJ7E69-z8P9n",
+      "20261124T032844Z-_zeUpGAZ_vwBrLnb",
+      "20261203T202124Z-Lb4NIuGnwrvukVk8",
+    ],
+    paths: ["result.participants"],
+    reason:
+      "the Loom root's `participants` is optional, a link to the roster it stores, as a FabriChat room's is",
+    record: "docs/history/fabrichat-room-participants-link-break.md",
   },
   {
     // The per-category totals are a list of `{ category, spent }` entries,
