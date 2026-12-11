@@ -26,6 +26,7 @@ import {
   handler,
   NAME,
   pattern,
+  type PerSession,
   type PerUser,
   type Stream,
   UI,
@@ -42,6 +43,7 @@ import {
   type ChatIndexEntry,
   type ChatManagerNotice,
   type ChatRequestOutcome,
+  type ChatStartOutcome,
   type ManagerProfileCell,
 } from "../../../system/fabrichat/schemas.tsx";
 import {
@@ -236,6 +238,9 @@ export interface MainOutput {
   /** The outcome of each of the manager's requests. */
   requests: Record<string, ChatRequestOutcome>;
 
+  /** The outcomes of the session's latest starts. */
+  startOutcomes: PerSession<ChatStartOutcome[]>;
+
   /** The notices the manager holds for a client to deliver. */
   outgoingNotices: PerUser<ChatManagerNotice[]>;
 
@@ -316,6 +321,7 @@ export default pattern<MainInput, MainOutput>((
     offerRoom: chats.offerRoom,
     joinRoom: chats.joinRoom,
     requests: chats.requests,
+    startOutcomes: chats.startOutcomes,
     outgoingNotices: chats.outgoingNotices,
     rooms: chats.rooms,
     sharedSpaceCatalog: chats.sharedSpaceCatalog,
