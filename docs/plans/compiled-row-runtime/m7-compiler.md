@@ -103,12 +103,9 @@ counts a compiled plan has to match.
   `pattern.bind`, a call of a pattern reference in a handler to
   `instance.create_ref`, and one applied as an element to `PerRowRef`
   (LANG-86 to LANG-89). The guards of LANG-92 lower to guarded inputs
-  (VIEW-81). Lowering a read that requires integrity, and
-  `hasIntegrity`, to `label.meets` (LANG-91) waits for the ruling on an
-  integrity a reader requires, as
-  [M5.12](m5-rows-and-composition.md) does: until it is in, the compiler
-  refuses both with a diagnostic, and nothing in this milestone's gate
-  depends on them.
+  (VIEW-81). A read that requires integrity, and `hasIntegrity`,
+  lower to `label.meets` (LANG-91), built as proposed and marked as
+  [M5.12](m5-rows-and-composition.md) is.
 - **Tests.** T-SEARCH-17, T-LANG-18, and T-LANG-19.
 
 ### M7.4 Handlers

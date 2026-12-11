@@ -13,8 +13,9 @@ Needs: [M7](m7-compiler.md) and [M8](m8-client.md). M11.7 also needs
 or runs an agent. Before M11.4 and M11.7 start, the owner gives the carry
 list and the list of patterns to rewrite
 ([LIFE-29](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#the-transition)).
-Undo, recovery, and branch-local policy need their rows of
-[Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+Undo, recovery, and branch-local policy are built as their rows of
+[Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+propose, and marked.
 
 ## Why the rewrite is held to the originals' tests
 
@@ -107,7 +108,8 @@ M11.1's parity harness and M11.6's skill exist.
 
 - [ ] **Goal.** Undo, branches, merge, and recovery do what LIFE-18 to
       LIFE-25 say.
-- **Needs.** The rulings.
+- **Needs.** Nothing more. Its rows have no ruling and are built as
+  proposed.
 - **Read first.** Lifecycle and migration: "Undo and branches". Labels and
   policy: LABEL-51 to LABEL-53.
 - **Files owned.** `runtime/core/store/src/history/`.

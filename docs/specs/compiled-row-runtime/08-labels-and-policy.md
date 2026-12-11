@@ -11,8 +11,9 @@ specification in `commonfabric/specs`.
 The CFC specification decides what is allowed. This module decides where the
 engine does that work and how much of it there is. It states no rule about
 what CFC decides on its own authority: such a rule is cited from the
-specification, or it is a row in [Rulings needed](#rulings-needed), and code
-that depends on a ruling waits for it.
+specification, or it is a row in [Rulings needed](#rulings-needed). Code
+that depends on a row with no ruling is built as this module proposes, and
+the row is decided after the build.
 
 How labels are stored in a row is in
 [Store and commit](06-store-and-commit.md). How an author declares policy is
@@ -722,6 +723,15 @@ Under
 most of this design is host arrangement or conforming implementation. The
 items below are, or may be, semantic gaps. Each is in one of three states.
 
+No row holds up the build. This runtime is written new, and some of these
+can only be decided well once it runs and there are measurements and
+patterns written against it. A row with no ruling is built as the
+requirement it names proposes. Each site built on such a row carries a
+marker that names the row, so the sites can be listed. After the build the
+owner goes through every parked and open row with what was learned, rules
+on it, and the ruling is filed with the CFC specification. A ruling that
+differs from what was built changes the code at the marked sites.
+
 ### Ruled by the owner
 
 The owner has ruled on these, and a milestone may build on each as it is
@@ -754,10 +764,10 @@ correspondence procedure, which is where its text and its proof belong.
 
 ### Parked
 
-These are not ruled and are not needed before the milestone named. No work
-package before it assumes one.
+These are not ruled. Each is first needed by the milestone named, which
+builds it as proposed.
 
-| Item | Why it needs a ruling | Waits for |
+| Item | Why it needs a ruling | First needed by |
 | --- | --- | --- |
 | A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. | M10 |
 | A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. | M10 |
@@ -770,7 +780,8 @@ package before it assumes one.
 
 ### Open
 
-None of these is assumed by any milestone before its ruling.
+These are not ruled. The work packages that need them build them as
+proposed.
 
 | Item | Why it needs a ruling |
 | --- | --- |

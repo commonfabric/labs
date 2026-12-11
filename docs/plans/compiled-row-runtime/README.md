@@ -92,6 +92,12 @@ do the cases where access changes while work is in flight. The rulings
 those need are parked
 ([Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)).
 
+No ruling holds up a milestone. A row with no ruling is built as the
+specification proposes and marked. When the workloads hold their targets,
+and again after M12, the owner goes through every row that has no ruling,
+with the measurements, the survey's findings, and the list of marked
+sites, and rules on each. Code that a ruling contradicts is changed then.
+
 ## Rules that hold for every milestone
 
 These come from
@@ -115,8 +121,11 @@ These come from
    thing it leaves behind. None substitutes a default.
 6. **Nothing is keyed on a name.** No behavior depends on how an author
    spelled an identifier, named a relation, or ordered declarations.
-7. **A CFC decision goes through the specification first.** Work that needs
-   a ruling stops at the ruling.
+7. **A CFC decision without a ruling is built as proposed and marked.**
+   Work does not stop for a ruling. A site built on a row of "Rulings
+   needed" that has no ruling carries a marker naming the row, and the
+   owner rules on every such row after the build, with the measurements
+   and the patterns written by then.
 8. **A subagent's report is not evidence.** The coordinator runs the tests
    and reads the diff before a work package is marked done.
 9. **The specification changes in the same pull request** as the code that

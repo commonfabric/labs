@@ -142,7 +142,9 @@ open to review.
 - **CFC.** No module states a rule about what CFC decides on its own
   authority. Such a rule is cited from the specification by section, or it is
   a row in [Rulings needed](08-labels-and-policy.md#rulings-needed), which
-  also records what the owner has ruled.
+  also records what the owner has ruled. A row with no ruling does not
+  hold up the build: it is built as proposed, marked, and decided after
+  the build with what was learned.
 - **Examples** are invented, as
   [the documentation rules](../../README.md#examples-in-documentation)
   require: a bakery, its orders, flavors, and tasters. An existing pattern is

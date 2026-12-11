@@ -14,8 +14,9 @@ each.
 Specification:
 [Across spaces and servers](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md).
 
-Needs: Gate A. Mirrors need the ruling on that row of
-[Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+Needs: Gate A. Mirrors are built as their row of
+[Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
+proposes, and marked.
 
 ## Why this is tested between processes
 
@@ -98,14 +99,15 @@ M10.6 last.
 - [ ] **Goal.** A reader that subscribes to a remote view holds a mirror of
       its rows under a lease, kept current by pushed deltas, for as long as
       it has a consumer.
-- **Needs.** The ruling on mirrors.
+- **Needs.** Nothing more. The row on mirrors has no ruling and is built
+  as proposed.
 - **Read first.** Across spaces and servers: "Mirrors and leases",
   "Revocation".
 - **Files owned.** `runtime/core/exec/src/mirror/`.
 - **Rules.** A lease is issued to the grant's grantee for the grant's
   resource, with the ceiling the source decides. A read for display may
   rely on a mirror within its lease. What a commit has to verify again is
-  what the ruling says.
+  what the specification proposes, marked for the ruling.
 
 ### M10.5 The freshness fence
 
