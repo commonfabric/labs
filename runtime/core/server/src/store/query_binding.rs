@@ -33,6 +33,15 @@ enum Declaration {
         parameter_relation: String,
         parameter_field: String,
     },
+    ReferenceProvider {
+        relation: String,
+        key: String,
+        fields: Vec<String>,
+    },
+    ReferenceConsumer {
+        relation: String,
+        key: String,
+    },
 }
 
 #[derive(Clone)]
@@ -47,6 +56,7 @@ pub(super) struct Provider {
     key: Column,
     fields: Vec<Column>,
     limit: u32,
+    reference: bool,
 }
 
 #[derive(Clone)]
@@ -54,8 +64,13 @@ pub(super) struct Consumer {
     relation: String,
     key_id: String,
     fields: Vec<Column>,
-    parameter_relation: String,
-    parameter_field: String,
+    parameter: Option<Parameter>,
+}
+
+#[derive(Clone)]
+struct Parameter {
+    relation: String,
+    field: String,
 }
 
 #[derive(Clone)]
@@ -85,6 +100,10 @@ pub(super) fn install(db: &Connection) -> Result<()> {
            consumer_digest TEXT NOT NULL,
            source_digest TEXT NOT NULL,
            matches TEXT NOT NULL CHECK(json_valid(matches))
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS crr_reference_targets(
+           consumer TEXT PRIMARY KEY REFERENCES crr_query_bindings(consumer),
+           row_key TEXT NOT NULL
          ) STRICT, WITHOUT ROWID;",
     )?;
     Ok(())
@@ -107,42 +126,19 @@ pub(super) fn verify(program: &Program, value: &Value) -> Result<Definition> {
             key,
             fields,
             limit,
+        } => verify_provider(program, relation, key, fields, limit, false),
+        Declaration::ReferenceProvider {
+            relation,
+            key,
+            fields,
         } => {
-            if program.plan["tables"][&relation]["read"] != "all"
-                || !matches!(limit, 1..=128)
-                || !matches!(fields.len(), 1..=64)
-            {
-                return Err(invalid());
+            if !stable_reference_allocations(program, &relation) {
+                return Err(Failure::new(
+                    409,
+                    "Reference rows must use fresh native allocation identities",
+                ));
             }
-            let columns = program.query_columns(&relation)?;
-            let key = columns
-                .iter()
-                .find(|column| column.name == key && column.kind == "string")
-                .ok_or_else(invalid)?
-                .clone();
-            let mut seen = BTreeSet::new();
-            let fields = fields
-                .into_iter()
-                .map(|field| {
-                    if !seen.insert(field.clone()) {
-                        return Err(invalid());
-                    }
-                    columns
-                        .iter()
-                        .find(|column| column.name == field)
-                        .cloned()
-                        .ok_or_else(invalid)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if !fields.iter().any(|column| column.id == key.id) {
-                return Err(invalid());
-            }
-            Ok(Definition::Provider(Provider {
-                relation,
-                key,
-                fields,
-                limit,
-            }))
+            verify_provider(program, relation, key, fields, 2, true)
         }
         Declaration::Consumer {
             relation,
@@ -150,39 +146,147 @@ pub(super) fn verify(program: &Program, value: &Value) -> Result<Definition> {
             parameter_relation,
             parameter_field,
         } => {
-            let read = &program.plan["tables"][&relation];
             let source = &program.plan["tables"][&parameter_relation];
-            if read["read"] != "all"
-                || read["write"] != "owner"
-                || source["read"] != "self"
-                || source["write"] != "self"
-                || program.plan["initial"].get(&relation).is_some()
-                || mentions_relation(&program.plan["events"], &relation)
-                || !mentions_relation(&program.plan["view"], &relation)
-            {
+            if source["read"] != "self" || source["write"] != "self" {
                 return Err(invalid());
             }
-            let fields = program.query_columns(&relation)?;
-            let key_id = fields
-                .iter()
-                .find(|column| column.name == key && column.kind == "string")
-                .ok_or_else(invalid)?
-                .id
-                .clone();
             let parameter = program
                 .query_columns(&parameter_relation)?
                 .into_iter()
                 .find(|column| column.name == parameter_field && column.kind == "string")
                 .ok_or_else(invalid)?;
-            Ok(Definition::Consumer(Consumer {
+            verify_consumer(
+                program,
                 relation,
-                key_id,
-                fields,
-                parameter_relation,
-                parameter_field: parameter.storage,
-            }))
+                key,
+                Some(Parameter {
+                    relation: parameter_relation,
+                    field: parameter.storage,
+                }),
+            )
+        }
+        Declaration::ReferenceConsumer { relation, key } => {
+            verify_consumer(program, relation, key, None)
         }
     }
+}
+
+fn lookup_kind(kind: &str, reference: bool) -> bool {
+    kind == "string" || (reference && kind == "integer")
+}
+
+fn verify_provider(
+    program: &Program,
+    relation: String,
+    key: String,
+    fields: Vec<String>,
+    limit: u32,
+    reference: bool,
+) -> Result<Definition> {
+    if program.plan["tables"][&relation]["read"] != "all"
+        || !matches!(limit, 1..=128)
+        || !matches!(fields.len(), 1..=64)
+    {
+        return Err(invalid());
+    }
+    let columns = program.query_columns(&relation)?;
+    let key = columns
+        .iter()
+        .find(|column| column.name == key && lookup_kind(&column.kind, reference))
+        .ok_or_else(invalid)?
+        .clone();
+    let mut seen = BTreeSet::new();
+    let fields = fields
+        .into_iter()
+        .map(|field| {
+            if !seen.insert(field.clone()) {
+                return Err(invalid());
+            }
+            columns
+                .iter()
+                .find(|column| column.name == field)
+                .cloned()
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if !fields.iter().any(|column| column.id == key.id) {
+        return Err(invalid());
+    }
+    Ok(Definition::Provider(Provider {
+        relation,
+        key,
+        fields,
+        limit,
+        reference,
+    }))
+}
+
+fn verify_consumer(
+    program: &Program,
+    relation: String,
+    key: String,
+    parameter: Option<Parameter>,
+) -> Result<Definition> {
+    let read = &program.plan["tables"][&relation];
+    if read["read"] != "all"
+        || read["write"] != "owner"
+        || program.plan["initial"].get(&relation).is_some()
+        || mentions_relation(&program.plan["events"], &relation)
+        || !mentions_relation(&program.plan["view"], &relation)
+    {
+        return Err(invalid());
+    }
+    let fields = program.query_columns(&relation)?;
+    let key_id = fields
+        .iter()
+        .find(|column| column.name == key && lookup_kind(&column.kind, parameter.is_none()))
+        .ok_or_else(invalid)?
+        .id
+        .clone();
+    Ok(Definition::Consumer(Consumer {
+        relation,
+        key_id,
+        fields,
+        parameter,
+    }))
+}
+
+/// Only host allocations create referenceable rows. Any explicit-key update
+/// must prove the row already exists in the same event before writing.
+fn stable_reference_allocations(program: &Program, relation: &str) -> bool {
+    if program.plan["initial"].get(relation).is_some() {
+        return false;
+    }
+    let Some(events) = program.plan["events"].as_object() else {
+        return false;
+    };
+    events.values().all(|event| {
+        event.as_array().is_some_and(|steps| {
+            steps.iter().enumerate().all(|(index, step)| {
+                if step["table"] != relation {
+                    // Nested writes are outside this allocation proof.
+                    return ["steps", "then", "else"].iter().all(|branch| {
+                        step.get(branch)
+                            .is_none_or(|steps| !mentions_relation(steps, relation))
+                    });
+                }
+                match step["op"].as_str() {
+                    Some("delete") => true,
+                    Some("put") if step["key"] == json!({"$":"eventId"}) => true,
+                    Some("put") if index > 0 && step["key"]["$"] == "arg" => {
+                        let guard = &steps[index - 1];
+                        guard["op"] == "require"
+                            && guard.get("when").is_none()
+                            && guard["test"]
+                                == json!({
+                                    "$":"exists","table":relation,"key":step["key"]
+                                })
+                    }
+                    _ => false,
+                }
+            })
+        })
+    })
 }
 
 fn mentions_relation(value: &Value, relation: &str) -> bool {
@@ -255,12 +359,15 @@ pub(super) fn install_index(db: &Connection, name: &str, program: &Program) -> R
 
 impl Program {
     pub(super) fn has_query_input(&self) -> bool {
-        self.query_parameter_relation().is_some()
+        matches!(self.query_binding.as_deref(), Some(Definition::Consumer(_)))
     }
 
     pub(super) fn query_parameter_relation(&self) -> Option<&str> {
         match self.query_binding.as_deref() {
-            Some(Definition::Consumer(input)) => Some(&input.parameter_relation),
+            Some(Definition::Consumer(input)) => input
+                .parameter
+                .as_ref()
+                .map(|parameter| parameter.relation.as_str()),
             _ => None,
         }
     }
@@ -290,7 +397,12 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn bind_query(&mut self, name: &str, source: &str) -> Result<Value> {
+    pub(crate) fn bind_query(
+        &mut self,
+        name: &str,
+        source: &str,
+        natural_key: Option<Value>,
+    ) -> Result<Value> {
         let refused = || Failure::new(409, "Choose a local installed query consumer and provider");
         let consumer = self.programs.get(name).ok_or_else(refused)?;
         let provider = self.programs.get(source).ok_or_else(refused)?;
@@ -300,6 +412,14 @@ impl Store {
         ) else {
             return Err(refused());
         };
+        if input.parameter.is_none() != output.reference
+            || output.reference != natural_key.is_some()
+        {
+            return Err(Failure::new(
+                409,
+                "Choose a matching input and source; a reference needs one natural key",
+            ));
+        }
         let matches = match_fields(input, output)?;
         let tx = self
             .db
@@ -320,6 +440,28 @@ impl Store {
         if installed != 2 {
             return Err(refused());
         }
+        let target = natural_key
+            .map(|key| {
+                let valid = match output.key.kind.as_str() {
+                    "string" => key.as_str().is_some_and(|key| key.len() <= 1024),
+                    "integer" => key
+                        .as_i64()
+                        .is_some_and(|key| key.unsigned_abs() < (1_u64 << 53)),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Failure::new(400, "Invalid natural reference key"));
+                }
+                let rows = output.range(&tx, source)?.load(&tx, "", &key)?;
+                if rows.len() != 1 {
+                    return Err(Failure::new(
+                        409,
+                        "The natural key must identify exactly one source row",
+                    ));
+                }
+                Ok(rows.into_iter().next().expect("exactly one row").0)
+            })
+            .transpose()?;
         tx.execute(
             "INSERT INTO crr_query_bindings VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(consumer) DO UPDATE SET source=excluded.source,
@@ -333,6 +475,13 @@ impl Store {
                 serde_json::to_string(&matches)?
             ],
         )?;
+        if let Some(target) = target {
+            tx.execute(
+                "INSERT INTO crr_reference_targets VALUES(?1,?2)
+                 ON CONFLICT(consumer) DO UPDATE SET row_key=excluded.row_key",
+                params![name, target],
+            )?;
+        }
         tx.commit()?;
         Ok(json!({"consumer":name,"source":source,"fields":matches}))
     }
@@ -385,23 +534,41 @@ pub(super) fn attach(
             .ok_or_else(unavailable)?;
         projection.push((&field.storage, &origin.storage));
     }
-    let selector = row_storage::seek(tx, name, scope, &input.parameter_relation, actor)?;
-    let mut rows = Map::new();
-    if let Some(value) = selector
-        .as_ref()
-        .and_then(|row| row.get(&input.parameter_field))
-    {
-        let selected = output.range(tx, &source)?.load(tx, actor, value)?;
-        for (key, row) in selected {
-            let projected = projection
-                .iter()
-                .map(|(consumer, source)| {
-                    let value = row.get(*source).ok_or_else(unavailable)?;
-                    Ok(((*consumer).clone(), value.clone()))
-                })
-                .collect::<Result<Map<_, _>>>()?;
-            rows.insert(key, Value::Object(projected));
+    let selected = match &input.parameter {
+        Some(parameter) if !output.reference => {
+            let selector = row_storage::seek(tx, name, scope, &parameter.relation, actor)?;
+            if let Some(value) = selector.as_ref().and_then(|row| row.get(&parameter.field)) {
+                output.range(tx, &source)?.load(tx, actor, value)?
+            } else {
+                Map::new()
+            }
         }
+        None if output.reference => {
+            let key: String = tx
+                .query_row(
+                    "SELECT row_key FROM crr_reference_targets WHERE consumer=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(unavailable)?;
+            row_storage::seek(tx, &source, scope, &output.relation, &key)?
+                .map(|row| (key, Value::Object(row)))
+                .into_iter()
+                .collect()
+        }
+        _ => return Err(unavailable()),
+    };
+    let mut rows = Map::new();
+    for (key, row) in selected {
+        let projected = projection
+            .iter()
+            .map(|(consumer, source)| {
+                let value = row.get(*source).ok_or_else(unavailable)?;
+                Ok(((*consumer).clone(), value.clone()))
+            })
+            .collect::<Result<Map<_, _>>>()?;
+        rows.insert(key, Value::Object(projected));
     }
     inputs[&input.relation] = Value::Object(rows);
     Ok(())

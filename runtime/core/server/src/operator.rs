@@ -50,6 +50,7 @@ async fn install(
 #[serde(deny_unknown_fields)]
 struct QueryBinding {
     source: String,
+    key: Option<Value>,
 }
 
 async fn bind_query(
@@ -62,7 +63,7 @@ async fn bind_query(
         .ok_or_else(|| Failure::new(404, "Unknown operator target"))?;
     let workload = consumer.clone();
     let receipt = app
-        .with_store(move |db| db.bind_query(&consumer, &binding.source))
+        .with_store(move |db| db.bind_query(&consumer, &binding.source, binding.key))
         .await?;
     app.changes.publish(crate::store::Change {
         workload,

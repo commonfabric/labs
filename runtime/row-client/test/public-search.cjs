@@ -43,6 +43,12 @@ async function check(origin) {
       await reader.goto(new URL(path, origin).href);
       await reader.locator('#content[data-view-source="authoritative"]')
         .waitFor();
+      const catalog = reader.getByRole("region", { name: "Handbook catalog" });
+      await catalog.getByRole("heading", {
+        name: workload === primary
+          ? "Amber hexagonal jig"
+          : "Blue hexagonal gauge",
+      }).waitFor();
       await reader.getByRole("textbox", { name: "Search the handbook" })
         .fill("hexagonal");
       const scope = reader.waitForResponse((response) => {
@@ -85,6 +91,21 @@ async function check(origin) {
       false,
     );
     const handbook = reader.getByRole("region", { name: "Handbook entry" });
+    assert.equal(
+      await handbook.getByRole("link", { name: "Edition source" }).getAttribute(
+        "href",
+      ),
+      "https://example.test/catalog",
+    );
+    await handbook.getByText("Unsafe edition: 8", { exact: true }).waitFor();
+    assert.equal(
+      await handbook.getByRole("link", { name: "Unsafe edition source" })
+        .count(),
+      0,
+    );
+    await handbook.getByText("Catalog: Paper catalog", { exact: true })
+      .waitFor();
+    assert.equal(await handbook.getByText("Discarded edition: 9").count(), 0);
     await handbook.getByText("Note 1", { exact: true }).waitFor();
     await handbook.getByText("Note 2", { exact: true }).waitFor();
     assert.equal(
@@ -105,6 +126,7 @@ async function check(origin) {
     assert.equal((await nextPage).status(), 200);
     assert.equal((await pageStream).status(), 200);
     await handbook.getByText("Note 3", { exact: true }).waitFor();
+    await handbook.getByRole("link", { name: "Edition source" }).waitFor();
     await mutate(primary, "put", {
       position: 431,
       headline: "Amber hexagonal jig",

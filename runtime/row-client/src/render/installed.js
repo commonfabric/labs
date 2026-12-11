@@ -5,21 +5,39 @@ import {
   templateItem,
   templateSearch,
   templateViewer,
+  templateWindow,
   textExcerpt,
 } from "./template.js";
 
+function httpUrl(value) {
+  if (typeof value !== "string" || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  return ["http:", "https:"].includes(url.protocol) &&
+      !url.username && !url.password
+    ? url.href
+    : null;
+}
+
 function searchMetadata(value, kind) {
   if (kind === "text") return typeof value === "string" ? value : null;
-  if (kind === "count") {
-    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (kind === "integer" || kind === "count") {
+    return Number.isSafeInteger(value) && (kind === "integer" || value >= 0)
+      ? value
+      : null;
   }
   return kind === "dateTime" ? formatTimestamp(value) || null : null;
+}
+
+function projectionAllowsWrite(item, projection, field) {
+  return Object.hasOwn(item, projection) && item[projection]?.[field] === true;
 }
 
 function itemChildPage(state, spec, requested) {
   const item = state.fresh ? state.item?.item : undefined;
   const collections = spec.sources.map((source) => {
-    const projection = item && Object.hasOwn(item, source.projection)
+    const projection = source.projection === "$item"
+      ? item
+      : item && Object.hasOwn(item, source.projection)
       ? item[source.projection]
       : undefined;
     const data = projection && Object.hasOwn(projection, source.collection)
@@ -27,7 +45,7 @@ function itemChildPage(state, spec, requested) {
       : undefined;
     return Array.isArray(data) ? data : [];
   });
-  const wire = item && state.item.childPage;
+  const wire = spec.op === "itemChildren" && item && state.item.childPage;
   const total = wire?.total ??
     collections.reduce((count, rows) => count + rows.length, 0);
   const last = Math.max(0, Math.ceil(total / spec.pageSize) - 1);
@@ -66,9 +84,15 @@ function itemChildPage(state, spec, requested) {
         if (kind === "self" || kind === "manage") {
           const own = typeof value === "string" && value === state.viewer;
           row[alias] = kind === "self" ? own : own && state.canWrite &&
-            item.discussion?.canManageComments === true;
+            projectionAllowsWrite(
+              item,
+              source.projection,
+              source.permission ?? "canManageComments",
+            );
         } else {
-          row[alias] = searchMetadata(value, kind);
+          row[alias] = kind === "httpUrl"
+            ? httpUrl(value)
+            : searchMetadata(value, kind);
         }
       }
       rows.push(row);
@@ -285,22 +309,37 @@ function mountAuthored(
     };
   }
   let searchSource;
+  let windowSource;
   const selections = new Map();
+  const windowSelections = new Map();
   const host = {
     itemChildren: (spec, page) => itemChildPage(state, spec, page),
     changeItemChildPage: descriptor.itemChildPaging
       ? (page) => state.changeChildPage?.(page)
       : undefined,
-    searchHits(fields) {
+    searchHits(fields, windowRows) {
       const hits = state.search?.hits;
-      if (hits !== searchSource) {
+      const window = state.publicWindow;
+      if (hits !== searchSource || window !== windowSource) {
         searchSource = hits;
+        windowSource = window;
         selections.clear();
+        windowSelections.clear();
       }
-      if (!selections.has(fields)) {
+      const cache = windowRows ? windowSelections : selections;
+      if (!cache.has(fields)) {
         const selected = Object.entries(fields ?? {});
-        const rows = (hits ?? []).map((hit) => {
-          const { key, title, body, number, score } = hit;
+        const binding = descriptor.publicWindow;
+        const from = windowRows ? window : hits;
+        const rows = (Array.isArray(from) ? from : []).map((hit) => {
+          const { key, title, body, number, score } = windowRows
+            ? {
+              key: hit.$key,
+              title: hit[binding.title],
+              body: hit[binding.body],
+              number: hit[binding.position],
+            }
+            : hit;
           const excerpt = textExcerpt(body, 180);
           const itemKey = descriptor.itemRoute === "number"
             ? key.match(/^\[([1-9]\d*)\]$/)?.[1] ?? ""
@@ -325,9 +364,9 @@ function mountAuthored(
           }
           return row;
         });
-        selections.set(fields, rows);
+        cache.set(fields, rows);
       }
-      return selections.get(fields);
+      return cache.get(fields);
     },
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
     toggleEditor(key, control) {
@@ -547,6 +586,11 @@ function mountAuthored(
       visible.dataset.canWrite = String(next.canWrite);
       const model = {
         ...next.view,
+        [templateWindow]: {
+          hasRows: Boolean(next.publicWindow?.length),
+          more: next.activityPaging?.more === true,
+          fewer: next.activityPaging?.fewer === true,
+        },
         [templateViewer]: {
           id: next.viewer,
           canWrite: next.fresh && next.canWrite,

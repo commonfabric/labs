@@ -518,7 +518,17 @@ fn compile_steps(
                     }
                 }
                 "put" => {
-                    verify_keys(object, &["op", "table", "key", "fields", "when"])?;
+                    verify_keys(
+                        object,
+                        &["op", "table", "key", "fields", "when", "caseSite"],
+                    )?;
+                    if let Some(site) = object.get("caseSite")
+                        && !site
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+                    {
+                        return Err(invalid("Invalid switch write site"));
+                    }
                     let name = string(object, "table")?;
                     let schema = table(tables, name)?;
                     let fields = record(field(object, "fields")?)?

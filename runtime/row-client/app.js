@@ -1360,6 +1360,11 @@ function render() {
       ? undefined
       : state.search,
     authoredItemView,
+    authoredArchiveChildren:
+      installed?.descriptor.authoredArchiveChildren === true,
+    authoredPublicWindow: installed?.descriptor.authoredPublicWindow === true,
+    authoredItemContext: installed?.descriptor.authoredItemContext === true,
+    authoredItemPreview: installed?.descriptor.authoredItemPreview === true,
     authoredItemChildren: installed?.descriptor.authoredItemChildren === true,
     topicDetail: items.detail && {
       ...items.detail,
@@ -1415,6 +1420,9 @@ function render() {
   );
   mounted.update({
     view: installed.presentation ? installed.presentation(view, context) : view,
+    publicWindow: installed.descriptor.publicWindow
+      ? view[installed.descriptor.publicWindow.window]
+      : undefined,
     allowAttachments: state.fresh && context.canWrite &&
       view.composeFiles === true,
     canWrite: context.canWrite,

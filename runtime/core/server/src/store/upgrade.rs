@@ -198,13 +198,13 @@ fn declared_paths(
             let target = target
                 .as_str()
                 .ok_or_else(|| refused("A site has no target"))?;
-            if paths
-                .insert(
-                    vec![kind.to_owned(), verb.to_owned(), target.to_owned()],
-                    id,
-                )
-                .is_some()
+            let mut path = vec![kind.to_owned(), verb.to_owned(), target.to_owned()];
+            if kind == "write"
+                && let Some(site) = action["caseSite"].as_str()
             {
+                path.push(site.to_owned());
+            }
+            if paths.insert(path, id).is_some() {
                 return Err(refused("An event has indistinguishable sites"));
             }
         }
@@ -327,6 +327,7 @@ fn check_lock(source: &Value, plan: &Program) -> Result<Lock> {
                 || !path.iter().all(|part| valid_name(part))
                 || !matches!(path, [kind, _] if kind == "output" || kind == "verb")
                     && !matches!(path, [kind, _, _] if kind == "write" || kind == "effect")
+                    && !matches!(path, [kind, _, _, _] if kind == "write")
                 || !item.retired && active.insert(item.path.clone(), item.id.as_str()).is_some()
             {
                 return Err(refused("An export or write-site lock identity is invalid"));

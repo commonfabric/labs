@@ -20,16 +20,21 @@ import {
   publicSearchHits,
   publicSearchLookup,
   publicSearchState,
+  publicWindowRows,
+  publicWindowState,
   requestId,
   require,
   rowKey,
   seedRows,
+  selectedItemLocalRows,
+  selectedItemPreviewRows,
   selectedItemRows,
   selectedItemState,
   selectedItemValue,
   submit,
   template,
   type TopicsPresentation,
+  viewerCanWrite,
 } from "@commonfabric/pattern-language/prototype";
 
 interface NumberSlot {
@@ -393,7 +398,8 @@ export default pattern<Board, Output>((
                       {selectedItemValue("title", "text")}
                     </h2>
                   </div>
-                  {topic.canEdit && (
+                  {viewerCanWrite() &&
+                    selectedItemValue("canEdit", "boolean", "$item") && (
                     <details>
                       <summary>Rename</summary>
                       <form
@@ -421,9 +427,52 @@ export default pattern<Board, Output>((
                       </form>
                     </details>
                   )}
-                  {topic.byline && (
-                    <p className="topic-caption topic-byline">{topic.byline}</p>
-                  )}
+                  {(selectedItemValue("authorName", "text", "archive") ??
+                    selectedItemValue("authorship", "text", "$item") ??
+                    selectedItemValue("createdAt", "dateTime", "archive") ??
+                    selectedItemValue("createdAt", "dateTime", "discussion")) &&
+                    (
+                      <p className="topic-caption topic-byline">
+                        {(selectedItemValue("authorName", "text", "archive") ??
+                          selectedItemValue("authorship", "text", "$item")) && (
+                          <span>
+                            {"Started by " +
+                              (selectedItemValue(
+                                "authorName",
+                                "text",
+                                "archive",
+                              ) ??
+                                selectedItemValue(
+                                  "authorship",
+                                  "text",
+                                  "$item",
+                                ))}
+                            {(selectedItemValue(
+                                "createdAt",
+                                "dateTime",
+                                "archive",
+                              ) ??
+                                selectedItemValue(
+                                  "createdAt",
+                                  "dateTime",
+                                  "discussion",
+                                ))
+                              ? " · "
+                              : ""}
+                          </span>
+                        )}
+                        {selectedItemValue(
+                          "createdAt",
+                          "dateTime",
+                          "archive",
+                        ) ??
+                          selectedItemValue(
+                            "createdAt",
+                            "dateTime",
+                            "discussion",
+                          )}
+                      </p>
+                    )}
                   <section className="topic-section">
                     <h3>Body</h3>
                     {selectedItemValue("body", "text")
@@ -432,13 +481,21 @@ export default pattern<Board, Output>((
                           {topic.hasBodyParts
                             ? (
                               <span>
-                                {topic.bodyParts.map((part) => (
+                                {selectedItemPreviewRows([{
+                                  projection: "$item",
+                                  collection: "bodyParts",
+                                  key: "key",
+                                  fields: {
+                                    text: ["text", "text"],
+                                    number: ["number", "integer"],
+                                  },
+                                }], 201).map((part) => (
                                   <span key={part.$key}>
-                                    {part.link
+                                    {part.number
                                       ? (
                                         <a
                                           href="#topics"
-                                          data-item-key={part.routeNumber}
+                                          data-item-key={part.number}
                                         >
                                           {part.text}
                                         </a>
@@ -452,7 +509,8 @@ export default pattern<Board, Output>((
                         </p>
                       )
                       : <p className="empty">No body yet.</p>}
-                    {topic.canEdit && (
+                    {viewerCanWrite() &&
+                      selectedItemValue("canEdit", "boolean", "$item") && (
                       <details>
                         <summary>Edit body</summary>
                         <form
@@ -484,45 +542,105 @@ export default pattern<Board, Output>((
                   </section>
                   <section className="topic-section">
                     <h3>Links</h3>
-                    {topic.moreMentions && (
+                    {selectedItemValue("moreMentions", "boolean", "$item") && (
                       <p className="meta">
                         Showing the first 50 prose targets.
                       </p>
                     )}
-                    {topic.archiveLinks.map((link) => (
+                    <section aria-label="Archived links">
+                      {selectedItemLocalRows(
+                        [{
+                          projection: "archive",
+                          collection: "links",
+                          key: "id",
+                          fields: {
+                            label: ["label", "text"],
+                            kind: ["kind", "text"],
+                            raw: ["url", "text"],
+                            url: ["url", "httpUrl"],
+                            author: ["addedByName", "text"],
+                            time: ["addedAt", "dateTime"],
+                          },
+                        }],
+                        50,
+                        "",
+                      ).map((link) => (
+                        <div key={link.$key} className="topic-detail-link">
+                          {link.kind && (
+                            <span className="topic-badge topic-link-badge">
+                              {link.kind}
+                            </span>
+                          )}
+                          {link.url
+                            ? (
+                              <a
+                                href={link.url}
+                                data-external-link=""
+                                target="_blank"
+                                rel="noopener noreferrer"
+                              >
+                                {link.label ? link.label : link.raw}
+                              </a>
+                            )
+                            : <span>{link.label ? link.label : link.raw}</span>}
+                          {(link.author ? true : link.time) && (
+                            <span className="topic-caption">
+                              {link.author ?? ""}
+                              {link.author && link.time ? " · " : ""}
+                              {link.time}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </section>
+                    {selectedItemPreviewRows([{
+                      projection: "webLinks",
+                      collection: "links",
+                      key: "id",
+                      fields: {
+                        linkId: ["id", "text"],
+                        kind: ["kind", "text"],
+                        label: ["label", "text"],
+                        raw: ["url", "text"],
+                        url: ["url", "httpUrl"],
+                        time: ["addedAt", "dateTime"],
+                        mine: ["issuer", "self"],
+                        canRetract: ["issuer", "manage"],
+                      },
+                    }], 50).map((link) => (
                       <div key={link.$key} className="topic-detail-link">
                         {link.kind && (
                           <span className="topic-badge topic-link-badge">
                             {link.kind}
                           </span>
                         )}
-                        {link.hasWebUrl
+                        {link.url
                           ? (
                             <a
-                              href={link.safeUrl}
+                              href={link.url}
                               data-external-link=""
                               target="_blank"
                               rel="noopener noreferrer"
                             >
-                              {link.linkLabel}
+                              {link.label ? link.label : link.raw}
                             </a>
                           )
-                          : <span>{link.linkLabel}</span>}
-                        {link.linkByline && (
-                          <span className="topic-caption">
-                            {link.linkByline}
-                          </span>
-                        )}
-                        {link.canRetractLink && (
+                          : <span>{link.label ? link.label : link.raw}</span>}
+                        <span className="topic-caption">
+                          {(link.mine ? "You" : "Local member") +
+                            (link.time ? " · " + link.time : "")}
+                        </span>
+                        {link.canRetract && (
                           <button
                             type="button"
                             className="text-button"
-                            aria-label={"Retract " + link.linkLabel}
+                            aria-label={"Retract " +
+                              (link.label ? link.label : link.raw)}
                             data-browser-activation=""
                             onClick={() =>
                               verbs.retractLink({
-                                topicId: link.linkTopicId,
-                                linkId: link.linkId,
+                                topicId: selectedItemState("key"),
+                                linkId: link.linkId ?? "",
                               })}
                           >
                             Retract
@@ -530,10 +648,11 @@ export default pattern<Board, Output>((
                         )}
                       </div>
                     ))}
-                    {topic.moreWebLinks && (
+                    {selectedItemValue("more", "boolean", "webLinks") && (
                       <p className="meta">Showing the newest 50 added links.</p>
                     )}
-                    {topic.canAddLink && (
+                    {viewerCanWrite() &&
+                      selectedItemValue("canAdd", "boolean", "webLinks") && (
                       <form
                         className="form topic-link-composer"
                         aria-label="Add a link"
@@ -604,7 +723,9 @@ export default pattern<Board, Output>((
                       </form>
                     )}
                   </section>
-                  {topic.hasDiscussion && (
+                  {(selectedItemValue("$projection", "present", "discussion")
+                    ? true
+                    : selectedItemValue("comments", "present", "archive")) && (
                     <section className="topic-section">
                       <h3>Thread</h3>
                       <div className="topic-comments">
@@ -702,7 +823,12 @@ export default pattern<Board, Output>((
                           </article>
                         ))}
                       </div>
-                      {topic.canComment && (
+                      {viewerCanWrite() &&
+                        selectedItemValue(
+                          "$projection",
+                          "present",
+                          "discussion",
+                        ) && (
                         <form
                           className="form"
                           onSubmit={submit(verbs.addComment, {
@@ -722,18 +848,25 @@ export default pattern<Board, Output>((
                   {topic.hasBacklinks && (
                     <section className="topic-section">
                       <h3>Referenced by</h3>
-                      {topic.moreBacklinks && (
-                        <p className="meta">Showing the first 50 backlinks.</p>
-                      )}
+                      {selectedItemValue("moreBacklinks", "boolean", "$item") &&
+                        <p className="meta">Showing the first 50 backlinks.</p>}
                       <div className="topic-references">
-                        {topic.backlinks.map((backlink) => (
+                        {selectedItemPreviewRows([{
+                          projection: "$item",
+                          collection: "backlinks",
+                          key: "key",
+                          fields: {
+                            title: ["title", "text"],
+                            number: ["number", "integer"],
+                          },
+                        }], 50).map((backlink) => (
                           <a
                             key={backlink.$key}
                             className="text-button"
                             href="#topics"
-                            data-item-key={backlink.routeNumber}
+                            data-item-key={backlink.number}
                           >
-                            {backlink.label}
+                            {"#" + backlink.number + " " + backlink.title}
                           </a>
                         ))}
                       </div>
@@ -834,25 +967,60 @@ export default pattern<Board, Output>((
                   ))}
                 </div>
               )}
-              {!publicSearchState("active") && view.hasTopics && (
+              {!publicSearchState("active") && publicWindowState("hasRows") && (
                 <div className="topic-cards">
-                  {view.rows.map((topic) => (
-                    <article key={topic.$key} className="topic-card">
-                      <span className="topic-badge">{topic.badge}</span>
+                  {publicWindowRows({
+                    archiveAuthor: ["archive", "authorName", "text"],
+                    archiveComments: ["archive", "commentCount", "count"],
+                    archiveDate: ["archive", "lastActivityAt", "dateTime"],
+                    liveComments: ["activity", "commentCount", "count"],
+                    liveDate: ["activity", "lastActivityAt", "dateTime"],
+                  }).map((hit) => (
+                    <article key={hit.$key} className="topic-card">
+                      <span className="topic-badge">
+                        {"#" + hit.position}
+                      </span>
                       <div className="topic-card-copy">
-                        <h3>{topic.cardTitle}</h3>
-                        {topic.snippet && (
-                          <p className="topic-snippet">{topic.snippet}</p>
+                        <h3>{hit.title}</h3>
+                        {hit.excerpt && (
+                          <p className="topic-snippet">{hit.excerpt}</p>
                         )}
-                        {topic.cardMeta && (
-                          <p className="topic-caption">{topic.cardMeta}</p>
-                        )}
+                        <p className="topic-caption">
+                          {hit.archiveComments === null &&
+                              hit.liveComments === null
+                            ? ""
+                            : ((hit.archiveComments ?? 0) +
+                              (hit.liveComments ?? 0)) +
+                              (((hit.archiveComments ?? 0) +
+                                  (hit.liveComments ?? 0)) === 1
+                                ? " comment"
+                                : " comments")}
+                          {hit.archiveAuthor && (
+                            <span>
+                              {hit.archiveComments === null &&
+                                  hit.liveComments === null
+                                ? ""
+                                : " · "}
+                              {"by " + hit.archiveAuthor}
+                            </span>
+                          )}
+                          {(hit.liveDate ?? hit.archiveDate) && (
+                            <span>
+                              {hit.archiveComments === null &&
+                                  hit.liveComments === null &&
+                                  !hit.archiveAuthor
+                                ? ""
+                                : " · "}
+                              {hit.liveDate ?? hit.archiveDate}
+                            </span>
+                          )}
+                        </p>
                       </div>
                       <a
-                        href="#topics"
-                        data-item-key={topic.routeNumber}
+                        href="#"
+                        data-item-key={hit.itemKey}
                         className="topic-link"
-                        aria-label={topic.label}
+                        aria-label={"#" + hit.position + " " + hit.title}
                       >
                         Open
                       </a>
@@ -862,30 +1030,32 @@ export default pattern<Board, Output>((
               )}
               {publicSearchState("ready") && !publicSearchState("hasMatches") &&
                 <p className="empty">No matching topics.</p>}
-              {!publicSearchState("active") && !view.hasTopics && (
-                <p className="empty">No topics have been filed.</p>
-              )}
+              {!publicSearchState("active") && !publicWindowState("hasRows") &&
+                <p className="empty">No topics have been filed.</p>}
               {!publicSearchState("active") &&
-                (view.moreCards ? true : view.fewerCards) && (
-                <div className="actions">
-                  {view.moreCards && (
-                    <button
-                      type="button"
-                      data-activity-page="more"
-                    >
-                      Show more…
-                    </button>
-                  )}
-                  {view.fewerCards && (
-                    <button
-                      type="button"
-                      data-activity-page="fewer"
-                    >
-                      Show fewer
-                    </button>
-                  )}
-                </div>
-              )}
+                (publicWindowState("more")
+                  ? true
+                  : publicWindowState("fewer")) &&
+                (
+                  <div className="actions">
+                    {publicWindowState("more") && (
+                      <button
+                        type="button"
+                        data-activity-page="more"
+                      >
+                        Show more…
+                      </button>
+                    )}
+                    {publicWindowState("fewer") && (
+                      <button
+                        type="button"
+                        data-activity-page="fewer"
+                      >
+                        Show fewer
+                      </button>
+                    )}
+                  </div>
+                )}
               <section className="topic-filing" data-writer-only="">
                 <h3>File a topic</h3>
                 <form

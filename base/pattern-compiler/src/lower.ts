@@ -31,6 +31,7 @@ export type Table = {
 };
 type Put = {
   op: "put";
+  caseSite?: string;
   table: string;
   key: Expr;
   fields: Record<string, Expr>;
@@ -117,10 +118,41 @@ const compoundAssignments = new Map<ts.SyntaxKind, string>([
   [ts.SyntaxKind.PercentEqualsToken, "rem"],
 ]);
 
+function isHandlerScalar(type: ts.Type): boolean {
+  return type.isUnion()
+    ? type.types.every(isHandlerScalar)
+    : !!(type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+      ts.TypeFlags.BooleanLike | ts.TypeFlags.Null));
+}
+
 export class Refusal extends Error {
   constructor(readonly node: ts.Node, code: string, message: string) {
     super(message);
     this.name = code;
+  }
+}
+
+// Case labels give a write its durable declaration identity across source reordering.
+function nameCaseWrites(
+  steps: Instruction[],
+  labels: Scalar[] | null,
+  clause: ts.CaseOrDefaultClause,
+) {
+  for (const action of steps) {
+    if (action.op === "put") {
+      const nested: (Scalar[] | null)[] = action.caseSite
+        ? JSON.parse(action.caseSite)
+        : [];
+      action.caseSite = JSON.stringify([labels, ...nested]);
+      if (new TextEncoder().encode(action.caseSite).length > 1024) {
+        refuse(clause, "Use shorter switch case labels for this write site");
+      }
+    } else if (action.op === "if") {
+      nameCaseWrites(action.then, labels, clause);
+      nameCaseWrites(action.else, labels, clause);
+    } else if (action.op === "each") {
+      nameCaseWrites(action.steps, labels, clause);
+    }
   }
 }
 
@@ -209,7 +241,14 @@ export class Lowering {
       key: string;
       parameterRelation: string;
       parameterField: string;
-    };
+    }
+    | {
+      kind: "referenceProvider";
+      relation: string;
+      key: string;
+      fields: string[];
+    }
+    | { kind: "referenceConsumer"; relation: string; key: string };
   publicReferenceLookup?: PublicReferenceLookup;
   publicItemRoute?: "key" | "number";
   publicActivityWindow?: {
@@ -240,6 +279,7 @@ export class Lowering {
     body: ts.ConciseBody;
   }>();
   #activeHelpers = new Set<ts.Symbol>();
+  #remainingWriteCalls = 0;
   #usedHelpers = new Set<ts.Symbol>();
 
   readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
@@ -473,6 +513,57 @@ export class Lowering {
                 key: key.text,
                 parameterRelation: third.text,
                 parameterField: fourth.text,
+              };
+            }
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
+              "exportReference",
+              prototype,
+              3,
+            ) ||
+            this.#isCall(
+              declaration.initializer,
+              "inputReference",
+              prototype,
+              2,
+            )
+          ) {
+            const [relation, key, fields] = declaration.initializer.arguments;
+            if (
+              this.queryBinding || !ts.isStringLiteral(relation) ||
+              !ts.isStringLiteral(key)
+            ) {
+              refuse(
+                declaration,
+                "Declare one binding with literal relation and key names",
+              );
+            }
+            if (fields) {
+              if (!ts.isArrayLiteralExpression(fields)) {
+                refuse(
+                  fields,
+                  "Declare the exported reference fields as an array",
+                );
+              }
+              this.queryBinding = {
+                kind: "referenceProvider",
+                relation: relation.text,
+                key: key.text,
+                fields: fields.elements.map((field) => {
+                  if (!ts.isStringLiteral(field)) {
+                    return refuse(field, "Name an exported field");
+                  }
+                  return field.text;
+                }),
+              };
+            } else {
+              this.queryBinding = {
+                kind: "referenceConsumer",
+                relation: relation.text,
+                key: key.text,
               };
             }
             continue;
@@ -3277,6 +3368,12 @@ export class Lowering {
       }
       const helper = this.#helpers.get(symbol);
       if (helper) {
+        if (this.#writeHelper(node)) {
+          return refuse(
+            node,
+            "Call a checking or writing helper only as a handler statement",
+          );
+        }
         if (this.#activeHelpers.has(symbol)) {
           return refuse(node, "Use a non-recursive helper");
         }
@@ -3582,6 +3679,100 @@ export class Lowering {
     );
   }
 
+  #caseKey(
+    literal: ts.Expression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+    seen: Set<Scalar>,
+  ): Scalar {
+    if (
+      !ts.isStringLiteral(literal) && !ts.isNumericLiteral(literal) &&
+      literal.kind !== ts.SyntaxKind.TrueKeyword &&
+      literal.kind !== ts.SyntaxKind.FalseKeyword
+    ) {
+      return refuse(literal, "Use literal scalar case labels");
+    }
+    const key = this.#expr(literal, bindings, event);
+    if (typeof key === "object" || seen.has(key)) {
+      return refuse(literal, "Use distinct scalar case labels");
+    }
+    seen.add(key);
+    return key;
+  }
+
+  #handlerSwitch(
+    step: ts.SwitchStatement,
+    bindings: Bindings,
+    event: ts.Symbol,
+    slot: number,
+  ): Instruction[] {
+    if (slot >= 32) {
+      return refuse(step, "Use at most 32 in-scope handler locals");
+    }
+    if (!isHandlerScalar(this.#checker.getTypeAtLocation(step.expression))) {
+      return refuse(step.expression, "Switch on a scalar handler value");
+    }
+    const seen = new Set<Scalar>();
+    const groups: { keys: Scalar[]; body: Instruction[] }[] = [];
+    let keys: Scalar[] = [];
+    let tail: Instruction[] = [];
+    for (const clause of step.caseBlock.clauses) {
+      const lastClause = clause === step.caseBlock.clauses.at(-1);
+      if (ts.isCaseClause(clause)) {
+        keys.push(this.#caseKey(clause.expression, bindings, event, seen));
+        if (!clause.statements.length && !lastClause) continue;
+      } else if (!lastClause) {
+        return refuse(clause, "Put the default handler branch last");
+      }
+      const last = clause.statements.at(-1);
+      if (
+        last && !lastClause && !ts.isBreakStatement(last) &&
+        !ts.isThrowStatement(last)
+      ) {
+        return refuse(
+          last,
+          "Finish a nonempty handler case with break or throw",
+        );
+      }
+      const body = this.#steps(clause, bindings, event, slot + 1);
+      const labels = ts.isDefaultClause(clause)
+        ? null
+        : keys.toSorted((a, b) => {
+          const left = JSON.stringify(a);
+          const right = JSON.stringify(b);
+          return left < right ? -1 : left > right ? 1 : 0;
+        });
+      nameCaseWrites(body, labels, clause);
+      if (ts.isDefaultClause(clause)) {
+        tail = body;
+        // Empty labels immediately before default select the same body.
+        break;
+      }
+      groups.push({ keys, body });
+      keys = [];
+    }
+    const capture = this.#located({
+      op: "capture",
+      value: this.#expr(step.expression, bindings, event),
+    }, step.expression);
+    for (const { keys, body } of groups.reverse()) {
+      const matches = keys.map((key) => ({
+        $: "eq",
+        left: { $: "local", slot },
+        right: key,
+      }));
+      const test = matches.reduce<Expr>(
+        (previous, match) =>
+          previous === false
+            ? match
+            : { $: "if", test: previous, then: true, else: match },
+        false,
+      );
+      tail = [{ op: "if", test, then: body, else: tail }];
+    }
+    return [capture, ...tail];
+  }
+
   #helperBranch(
     statements: readonly ts.Statement[],
     bindings: Bindings,
@@ -3630,19 +3821,7 @@ export class Lowering {
         if (!ts.isCaseClause(clause)) {
           return refuse(clause, "Put the default return last");
         }
-        const literal = clause.expression;
-        if (
-          !ts.isStringLiteral(literal) && !ts.isNumericLiteral(literal) &&
-          literal.kind !== ts.SyntaxKind.TrueKeyword &&
-          literal.kind !== ts.SyntaxKind.FalseKeyword
-        ) {
-          return refuse(literal, "Use literal scalar case labels");
-        }
-        const key = this.#expr(literal, bindings, event);
-        if (typeof key === "object" || seen.has(key)) {
-          return refuse(literal, "Use distinct scalar case labels");
-        }
-        seen.add(key);
+        const key = this.#caseKey(clause.expression, bindings, event, seen);
         if (clause.statements.length) {
           arm = this.#helperBranch(clause.statements, bindings, event, clause);
         }
@@ -3681,6 +3860,108 @@ export class Lowering {
         ? branch(statement.elseStatement)
         : this.#helperBranch(statements, bindings, event, owner, index + 1),
     };
+  }
+
+  #writeHelper(call: ts.CallExpression) {
+    if (call.questionDotToken || !ts.isIdentifier(call.expression)) return;
+    const symbol = this.#symbol(call.expression);
+    const helper = this.#helpers.get(symbol);
+    if (
+      helper && ts.isBlock(helper.body) &&
+      this.#checker.getTypeAtLocation(call).flags & ts.TypeFlags.Void
+    ) {
+      return { symbol, parameters: helper.parameters, body: helper.body };
+    }
+  }
+
+  #usesWriteHelper(node: ts.Node): boolean {
+    return (ts.isExpressionStatement(node) &&
+      ts.isCallExpression(node.expression) &&
+      !!this.#writeHelper(node.expression)) ||
+      ts.forEachChild(
+          node,
+          (child) => this.#usesWriteHelper(child) || undefined,
+        ) === true;
+  }
+
+  #callWriteHelper(
+    call: ts.CallExpression,
+    helper: {
+      symbol: ts.Symbol;
+      parameters: readonly ts.ParameterDeclaration[];
+      body: ts.Block;
+    },
+    state: Bindings,
+    event: ts.Symbol,
+    nextSlot: number,
+  ): Instruction[] {
+    if (this.#activeHelpers.has(helper.symbol)) {
+      return refuse(call, "Use a non-recursive helper");
+    }
+    if (this.#remainingWriteCalls === 0) {
+      return refuse(
+        call,
+        "Use at most 128 checking or writing helper calls per handler",
+      );
+    }
+    this.#remainingWriteCalls--;
+    if (helper.parameters.length !== call.arguments.length) {
+      return refuse(call, "Supply every named helper argument");
+    }
+    const scope: Bindings = new Map();
+    const setup: Instruction[] = [];
+    for (const [index, parameter] of helper.parameters.entries()) {
+      const argument = call.arguments[index];
+      const symbol = this.#symbol(parameter.name);
+      const target = ts.isIdentifier(argument)
+        ? this.#binding(argument, state)
+        : undefined;
+      if (target?.kind === "table" || target?.kind === "actor") {
+        scope.set(symbol, target);
+        continue;
+      }
+      if (!isHandlerScalar(this.#checker.getTypeAtLocation(argument))) {
+        return refuse(
+          argument,
+          "Pass a bound relation or a scalar value to this helper",
+        );
+      }
+      if (nextSlot >= 32) {
+        return refuse(argument, "Use at most 32 in-scope handler locals");
+      }
+      setup.push(this.#located({
+        op: "capture",
+        value: this.#expr(argument, state, event),
+      }, argument));
+      scope.set(symbol, {
+        kind: "lowered",
+        value: { $: "local", slot: nextSlot++ },
+      });
+    }
+    for (const statement of helper.body.statements) {
+      if (
+        !ts.isVariableStatement(statement) &&
+        !ts.isExpressionStatement(statement) &&
+        !(ts.isReturnStatement(statement) && !statement.expression &&
+          statement === helper.body.statements.at(-1))
+      ) {
+        return refuse(
+          statement,
+          "Use straight-line checks, writes, or helper calls in this helper",
+        );
+      }
+    }
+    this.#activeHelpers.add(helper.symbol);
+    this.#usedHelpers.add(helper.symbol);
+    try {
+      const steps = this.#steps(helper.body, scope, event, nextSlot);
+      if (steps.some(({ op }) => op === "schedule")) {
+        return refuse(call, "Schedule effects explicitly in the handler");
+      }
+      return [...setup, ...steps];
+    } finally {
+      this.#activeHelpers.delete(helper.symbol);
+    }
   }
 
   #handler(
@@ -3779,6 +4060,7 @@ export class Lowering {
         }
       }
     }
+    this.#remainingWriteCalls = 128;
     const loops = body.body.statements.filter(ts.isForOfStatement);
     if (loops.length) {
       if (
@@ -3795,6 +4077,9 @@ export class Lowering {
         );
       }
       return this.#steps(body.body, state, eventSymbol, 0, loops[0]);
+    }
+    if (this.#usesWriteHelper(body.body)) {
+      return this.#steps(body.body, state, eventSymbol, 0);
     }
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
@@ -3956,17 +4241,42 @@ export class Lowering {
   }
 
   #steps(
-    step: ts.Statement,
+    step: ts.Statement | ts.CaseOrDefaultClause,
     state: Bindings,
     event: ts.Symbol,
     nextSlot?: number,
     loop?: ts.ForOfStatement,
   ): Instruction[] {
-    if (ts.isBlock(step)) {
+    const clause = ts.isCaseClause(step) || ts.isDefaultClause(step);
+    if (ts.isBlock(step) || clause) {
+      const last = step.statements.at(-1);
+      const count = clause && last && ts.isBreakStatement(last) && !last.label
+        ? step.statements.length - 1
+        : step.statements.length;
       const block = new Map(state);
       const output: Instruction[] = [];
-      for (let i = 0; i < step.statements.length; ++i) {
+      for (let i = 0; i < count; ++i) {
         const statement = step.statements[i];
+        const call = ts.isExpressionStatement(statement) &&
+            ts.isCallExpression(statement.expression)
+          ? statement.expression
+          : undefined;
+        const helper = call && this.#writeHelper(call);
+        if (call && helper) {
+          const expanded = this.#callWriteHelper(
+            call,
+            helper,
+            block,
+            event,
+            nextSlot ?? 0,
+          );
+          nextSlot ??= 0;
+          for (const step of expanded) {
+            output.push(step);
+            if (step.op === "capture") nextSlot++;
+          }
+          continue;
+        }
         const thrown = ts.isIfStatement(statement) && !statement.elseStatement
           ? unconditionalThrow(statement.thenStatement)
           : undefined;
@@ -3987,14 +4297,11 @@ export class Lowering {
                 node: local.initializer,
               });
             } else {
-              const type = this.#checker.getTypeAtLocation(local.initializer);
-              const scalar = (part: ts.Type) =>
-                !!(part.flags & (ts.TypeFlags.StringLike |
-                  ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike |
-                  ts.TypeFlags.Null));
               if (
                 row ||
-                !(type.isUnion() ? type.types.every(scalar) : scalar(type))
+                !isHandlerScalar(
+                  this.#checker.getTypeAtLocation(local.initializer),
+                )
               ) {
                 return refuse(
                   local,
@@ -4044,7 +4351,7 @@ export class Lowering {
           }, statement));
         } else {
           if (
-            i !== step.statements.length - 1 && statement !== loop &&
+            i !== count - 1 && statement !== loop &&
             (!ts.isExpressionStatement(statement) ||
               !ts.isCallExpression(statement.expression) ||
               this.#relationMethod(statement.expression, block)?.method !==
@@ -4069,6 +4376,9 @@ export class Lowering {
         }
       }
       return output;
+    }
+    if (ts.isSwitchStatement(step)) {
+      return this.#handlerSwitch(step, state, event, nextSlot ?? 0);
     }
     if (ts.isForOfStatement(step)) {
       const { initializer, expression } = step;
@@ -4126,6 +4436,20 @@ export class Lowering {
           ? this.#steps(step.elseStatement, state, event, nextSlot)
           : [],
       }];
+    }
+    if (
+      ts.isExpressionStatement(step) && ts.isCallExpression(step.expression)
+    ) {
+      const helper = this.#writeHelper(step.expression);
+      if (helper) {
+        return this.#callWriteHelper(
+          step.expression,
+          helper,
+          state,
+          event,
+          nextSlot ?? 0,
+        );
+      }
     }
     if (ts.isThrowStatement(step)) {
       return [

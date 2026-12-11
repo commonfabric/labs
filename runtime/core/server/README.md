@@ -1246,6 +1246,28 @@ returns a refusal. An available source can return an empty result. A changed
 plan digest requires an explicit rebind. Changing the declared query contract
 requires a new installation.
 
+### Bind a row reference by its natural key
+
+Install the [order source](../../../row-patterns/samples/order-source.ts) and
+[order reader](../../../row-patterns/samples/order-reader.ts), for example as
+`order-register` and `order-reference`. The source file handler assigns unique
+order numbers. After filing an order, bind it with its number.
+
+```sh
+curl --fail-with-body --unix-socket ./operator/install.sock \
+  --json '{"source":"order-register","key":701}' \
+  http://localhost/spaces/default/query-binding/order-reference
+```
+
+The source uses a String or safe Integer natural-key lookup and requires one
+match. The stored reference holds the row identity. Renumbering that row
+preserves the input. Removing it makes the input absent, even if someone files a
+different row with the original number. To follow that replacement, bind it
+explicitly. The installer only accepts reference providers that allocate fresh
+row identities and check existence before updating by a supplied identifier.
+Reference inputs use the local public read boundary and the same live update
+path as query inputs.
+
 ### Operator work counts
 
 `GET /spaces/{space}/metrics` on the private operator socket returns the waiting

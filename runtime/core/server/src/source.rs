@@ -89,9 +89,22 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     if program.supports_public_search() {
         descriptor["publicSearch"] = json!(true);
+        if crate::template::uses_operation(&descriptor["template"], &["windowState"]) {
+            descriptor["authoredPublicWindow"] = json!(true);
+        }
+        descriptor["publicWindow"] = program.display["publicSearchLookup"].clone();
         if crate::template::uses_operation(&descriptor["template"], &["searchState"]) {
             descriptor["authoredSearchState"] = json!(true);
         }
+    }
+    if crate::template::uses_item_projection(&descriptor["template"], "discussion", "$projection") {
+        descriptor["authoredItemContext"] = json!(true);
+    }
+    if crate::template::uses_operation(&descriptor["template"], &["itemLocal"]) {
+        descriptor["authoredArchiveChildren"] = json!(true);
+    }
+    if crate::template::uses_operation(&descriptor["template"], &["itemPreview"]) {
+        descriptor["authoredItemPreview"] = json!(true);
     }
     if crate::template::uses_operation(&descriptor["template"], &["itemChildren"]) {
         descriptor["authoredItemChildren"] = json!(true);

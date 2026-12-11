@@ -1,0 +1,111 @@
+{
+  "format": 1,
+  "lineage": "inventory-helpers",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "502aa70a8e489b1fb2e3ec0c8c67dd8c86ed6c5c81d217466170f60d9b69d826",
+      "name": "history",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "4afa8a3dbf2c433928b8230cdaa32c7f2b184d2511fea1b9056112d5280fd98c",
+          "name": "after",
+          "storage": "after",
+          "type": "integer"
+        },
+        {
+          "id": "3efdb94deaf8bef05b81b38fec7de08523d4f387dc5e5032653386ad270c645d",
+          "name": "before",
+          "storage": "before",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "942a641d20998c7536a49cc14ac0d6fa629ed7dfd0a4a6dc200ed2e2259f4ee3",
+      "name": "stock",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "c33b049077a85206161838ca97c3c75d64e2e76742dee3b4e788711c3df5d9d1",
+          "name": "units",
+          "storage": "units",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "b33441f56924464ee88dd525b28d126199f5ef2a11b6472e7dc3ff60de5ad7ea",
+      "path": [
+        "output",
+        "movements"
+      ]
+    },
+    {
+      "id": "5f4b3ca77647064375ff0e98e3843c4bc2c185c5f9cc5c56f10ece9f19cb43ee",
+      "path": [
+        "verb",
+        "restock"
+      ]
+    },
+    {
+      "id": "33e178936ceb0f7df726bcd8d1a5e1727deb324dbea5a177b4dc0327d0505da3",
+      "path": [
+        "verb",
+        "seed"
+      ]
+    },
+    {
+      "id": "3823588d222719f7e89919b2da6c54f99040a5c11ba03c8729708ca0ebf309d2",
+      "path": [
+        "verb",
+        "ship"
+      ]
+    },
+    {
+      "id": "79ffafb8009eac550b6f3c2d49e3ffd11b10e201e5120e510cd1506a9c81fe8e",
+      "path": [
+        "write",
+        "restock",
+        "history"
+      ]
+    },
+    {
+      "id": "a83e059c60f09464928e72d22ac113307d955c091234193a0e29de5be8af3429",
+      "path": [
+        "write",
+        "restock",
+        "stock"
+      ]
+    },
+    {
+      "id": "0df300d80a0a66d4a69d03c421e2ed13470f77deb3791ea296b6d9cade83457c",
+      "path": [
+        "write",
+        "seed",
+        "stock"
+      ]
+    },
+    {
+      "id": "9033b0d85f376d1bf8f4f14e1a0a27a43b610b133a354c5fc5e19d64e3c99c8b",
+      "path": [
+        "write",
+        "ship",
+        "history"
+      ]
+    },
+    {
+      "id": "8f760f6154309c69ffd1b2b1a567f076e7388ec712055f51a1578155d95f6cba",
+      "path": [
+        "write",
+        "ship",
+        "stock"
+      ]
+    }
+  ]
+}

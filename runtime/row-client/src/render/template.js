@@ -66,6 +66,7 @@ const childInputContext = Symbol("template child inputs");
 export const editingRow = Symbol("template active editor");
 export const templateViewer = Symbol("template viewer");
 export const templateSearch = Symbol("template search");
+export const templateWindow = Symbol("public record window");
 export const templateItem = Symbol("template item");
 const isBinding = (value) =>
   value && typeof value === "object" &&
@@ -240,7 +241,17 @@ function read(value, scope, candidate) {
     }
     case "itemValue": {
       const item = (scope?.[rowContext]?.root ?? scope)?.[templateItem]?.detail;
-      const field = own(item?.item ?? item?.link, value.field);
+      const detail = item?.item;
+      const source = !value.projection
+        ? detail ?? item?.link
+        : value.projection === "$item"
+        ? detail
+        : own(detail, value.projection);
+      const field = own(source, value.field);
+      if (value.type === "present") {
+        return value.field === "$projection" ? source != null : field != null;
+      }
+      if (value.type === "dateTime") return formatTimestamp(field) || null;
       if (value.type === "integer") {
         return Number.isSafeInteger(field) ? field : null;
       }
@@ -251,6 +262,10 @@ function read(value, scope, candidate) {
         return typeof field === "boolean" ? field : null;
       }
       return null;
+    }
+    case "windowState": {
+      const window = (scope?.[rowContext]?.root ?? scope)?.[templateWindow];
+      return window?.[value.field] === true;
     }
     case "searchState": {
       const search = (scope?.[rowContext]?.root ?? scope)?.[templateSearch];
@@ -902,19 +917,23 @@ function compileList(template) {
     const items = new Map();
     const editorGroup = {};
     const identity = (row) => row[template.key ?? "key"];
-    const spec = template.rows.op === "itemChildren"
-      ? template.rows
-      : undefined;
+    const spec =
+      ["itemChildren", "itemPreview", "itemLocal"].includes(template.rows.op)
+        ? template.rows
+        : undefined;
     let page = 0;
     let latest = initial;
     let selected;
-    const controls = spec && itemChildrenControls(parent, end, spec, (step) => {
-      if (host.changeItemChildPage) host.changeItemChildPage(page + step);
-      else {
-        page += step;
-        update(latest);
-      }
-    });
+    const controls = spec && spec.op !== "itemPreview"
+      ? itemChildrenControls(parent, end, spec, (step) => {
+        if (spec.op === "itemChildren" && host.changeItemChildPage) {
+          host.changeItemChildPage(page + step);
+        } else {
+          page += step;
+          update(latest);
+        }
+      })
+      : undefined;
     function update(scope) {
       latest = scope;
       let rows;
@@ -925,10 +944,15 @@ function compileList(template) {
         selected = item;
         const view = host.itemChildren(spec, page);
         page = view.page;
-        controls.update(page, view.last, view.total, view.waiting);
+        if (controls) {
+          controls.update(page, view.last, view.total, view.waiting);
+        }
         rows = view.rows;
-      } else {rows = template.rows.searchHits === true
-          ? host.searchHits?.(template.searchFields) ?? []
+      } else {rows = (template.rows.searchHits || template.rows.windowRows)
+          ? host.searchHits?.(
+            template.searchFields,
+            template.rows.windowRows,
+          ) ?? []
           : read(template.rows, scope) ?? [];}
       if (template.parentField) {
         if (!Array.isArray(rows)) rows = [];

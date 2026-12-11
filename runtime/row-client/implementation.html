@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><span>Build 41 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 42 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 41. <strong>All four apps have some custom code</strong> when older-store compatibility is included. Two use a named presentation adapter on the current screen.</p>
+          class="section-note">Serving Build 42. <strong>All four apps have some custom code</strong> when older-store compatibility is included. Two use a named presentation adapter on the current screen.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -542,7 +542,7 @@
             </tr>
             <tr>
               <th scope="row">Topics</th>
-              <td><strong>Named adapter.</strong> Link presentation, thread context and permissions. The pattern renders search, selected fields and both archived and live comment rows, including edit controls.</td>
+              <td><strong>Named adapter.</strong> Related-topic choices and selected-detail presence. The pattern renders board cards, search, bylines, comment and edit controls, backlinks, and current and archived external links.</td>
               <td>Snapshot import, discussion and search enrichment, mentions, backlinks and web links. Activity rank and numeric item lookup use declarations.</td>
             </tr>
             <tr>
@@ -575,14 +575,21 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>Build 41 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <p>Build 42 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 41</h3>
+        <h3>New in Build 42</h3>
+        <ul>
+          <li><strong>Follow one order after its number changes.</strong> An operator can bind an installed Order Reader to a public order by number. The reader follows its original row through a renumbering. Deleting the order leaves the reference empty even if another order gets that number.</li>
+          <li><strong>Share a check and a write between verbs.</strong> Inventory Helpers uses one typed function for stock movements. Its arguments preserve the previous count, and a refused movement rolls back the event.</li>
+          <li><strong>Apply a shipment scan.</strong> The installed Shipment Status handler groups “loaded” and “sorted” in one switch arm. Another arm marks delivery, and unknown scans leave the shipment untouched.</li>
+          <li><strong>Page through archived links.</strong> Topics authors its board cards, bylines, edit controls and external links. A browser opened the 51st link and went back without losing the visible comment. <a href="/default/topics">Try the Topics Board</a>.</li>
+        </ul>
+        <h3>Build 41</h3>
         <ul>
           <li><strong>Use one pattern as another pattern’s data source.</strong> Add a route and departure in the feed, then choose the same route in the reader. Each viewer keeps their own selection, and new matching departures appear live. The operator can switch providers without recompiling the reader. <a href="/default/departure-source">Open the feed</a> · <a href="/default/departure-reader">Open the reader</a>.</li>
           <li><strong>Change fields on a row you found.</strong> Parcel Queue checks that a keyed parcel exists, increments its attempt count, and applies a typed object patch when rerouting it. A writer can update an authorized row while other fields keep their values.</li>
@@ -610,7 +617,7 @@
           <li><strong>Destructure a verb input.</strong> Lunch Poll’s cast handler now names its option and color directly in the parameter and uses shorthand fields when it writes. Its compiled event instructions match the serving version exactly.</li>
           <li><strong>Render search hits.</strong> An installed Workshop template iterates over authorized typed hits, shows selected fields and opens a result by its declared item key. The browser test opened a result and navigated back. Topics now renders result cards in its pattern, retaining archived bylines, comment counts and dates.</li>
         </ul>
-        <p>Current work includes referencing a separately installed row by natural key, sharing checks and writes in a helper, and moving Topics links into its pattern. Both named UI adapters still have retirement work.</p>
+        <p>Current work includes structured event inputs, indexed uniqueness checks during writes, and moving related-topic choices into the pattern. Both named UI adapters still have retirement work.</p>
       </section>
       <section id="try">
         <h2>Try it now</h2>
@@ -1031,6 +1038,8 @@
       <section id="decisions">
         <h2>Decisions &amp; substantial skips</h2>
         <ul>
+          <li><strong>Gave switch writes stable identities.</strong> The field lock originally rejected two arms that wrote the same relation. It now identifies case writes by the sorted literal labels. Reordering arms preserves their IDs. Implicit fallthrough between nonempty bodies remains open.</li>
+          <li><strong>Bound a natural key once.</strong> Order Reader keeps the allocated row identity. The operator seeks through a typed SQLite index. The initial implementation still scans for duplicates during ordinary writes. Protected and cross-space reference grants remain open.</li>
           <li><strong>Continued past Gate A.</strong> The local measurements exposed a durable-write target miss. The compiler and client work proceeded in parallel so users could try the system. Qualifying hardware, stable media and owner review are still required.</li>
           <li><strong>Built narrow workload slices.</strong> Lunch uses local session identities. Chat covers public, personal and locally shared rooms. Topics covers public references and search. Home covers profile and room actions. Each original has additional behavior and authority rules.</li>
           <li><strong>Audited FabriChat’s trusted UI.</strong> CFC §3.8 defines trusted UI, and module 09 specifies the reviewed-action protocol. The original binds nine actions to eight reviewed surfaces, with sending and replying sharing the composer. The demo still admits those sends and replies as ordinary events. Its browser checks native activation on Remove member. The assurance of shell session-key signatures, client-side label checks and guest-frame semantics require separate rulings. Server-reviewed admission and verified message authorship remain open.</li>

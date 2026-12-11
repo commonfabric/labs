@@ -161,7 +161,8 @@ export function parseFieldLock(value: unknown): FieldLock {
       const path = list(item.path).map(name);
       if (
         !((["output", "verb"].includes(path[0]) && path.length === 2) ||
-          (["write", "effect"].includes(path[0]) && path.length === 3)) ||
+          (["write", "effect"].includes(path[0]) && path.length === 3) ||
+          (path[0] === "write" && path.length === 4)) ||
         (item.retired !== undefined && item.retired !== true)
       ) {
         reject("Invalid locked export or write site");
@@ -259,7 +260,7 @@ function declarationPaths(plan: Plan): string[][] {
   const paths = Object.keys(plan.view).map((name) => ["output", name]);
   for (const [verb, instructions] of Object.entries(plan.events)) {
     paths.push(["verb", verb]);
-    const tables = new Set<string>();
+    const writes = new Set<string>();
     const sinks = new Set<string>();
     const walk = (steps: Instruction[]) => {
       for (const step of steps) {
@@ -269,10 +270,14 @@ function declarationPaths(plan: Plan): string[][] {
           walk(step.then);
           walk(step.else);
         } else if (step.op === "put") {
-          if (tables.has(step.table)) {
+          const path = ["write", verb, step.table];
+          if (step.caseSite !== undefined) path.push(step.caseSite);
+          const key = JSON.stringify(path);
+          if (writes.has(key)) {
             reject(`Ambiguous write sites in ${verb} for ${step.table}`);
           }
-          tables.add(step.table);
+          writes.add(key);
+          paths.push(path);
         } else if (step.op === "schedule") {
           if (sinks.has(step.sink)) {
             reject(`Ambiguous effect sites in ${verb} for ${step.sink}`);
@@ -282,7 +287,6 @@ function declarationPaths(plan: Plan): string[][] {
       }
     };
     walk(instructions);
-    for (const table of tables) paths.push(["write", verb, table]);
     for (const sink of sinks) paths.push(["effect", verb, sink]);
   }
   return paths.sort((left, right) => {

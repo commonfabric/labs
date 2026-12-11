@@ -21,9 +21,14 @@ interface Update {
   cancelled: boolean;
   delivered: boolean;
 }
+interface Scan {
+  tracking: string;
+  marker: string;
+}
 interface View {
   shipments: { tracking: string; label: string }[];
   update: Verb<Update>;
+  scan: Verb<Scan>;
 }
 
 const shipmentStatus = (cancelled: boolean, delivered: boolean): string => {
@@ -52,10 +57,28 @@ const update = handler<Update, State>(
   },
 );
 
+const scan = handler<Scan, State>(({ tracking, marker }, { shipments }) => {
+  switch (marker.trim()) {
+    case "loaded":
+    case "sorted":
+      shipments.putKey(tracking, { status: "in-transit" });
+      break;
+    case "delivered":
+      shipments.putKey(tracking, { status: "delivered" });
+      break;
+    case "remove":
+      shipments.deleteKey(tracking);
+      break;
+    default:
+      throw new Error("Unrecognized scan");
+  }
+});
+
 export default pattern<State, View>(({ shipments }) => ({
   shipments: shipments.toSorted(compareRowKeys).map((shipment) => ({
     tracking: rowKey(shipment),
     label: shipmentLabel(shipment.status),
   })),
   update: update({ shipments }),
+  scan: scan({ shipments }),
 }));

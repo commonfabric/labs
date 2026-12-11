@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "shipment-status",
-  "revision": 1,
+  "revision": 2,
   "relations": [
     {
       "id": "dafe73d2bfa72715baf1e6564a736bee6392f5db4f9a40433d51986132ac9ce5",
@@ -39,6 +39,31 @@
         "write",
         "update",
         "shipments"
+      ]
+    },
+    {
+      "id": "3a5669d236892594fe4bb492ab22550ea79d7a2f30f82ce75150f9e12aa85edc",
+      "path": [
+        "verb",
+        "scan"
+      ]
+    },
+    {
+      "id": "851d8914086b4668a8c0c6819f1d15cf10b0dc1e726885e1033835fd3b7aa5d8",
+      "path": [
+        "write",
+        "scan",
+        "shipments",
+        "[[\"delivered\"]]"
+      ]
+    },
+    {
+      "id": "acfec3d1fa27f868a0ca5859eb03dde01ccd4314d45bfac7a719b97ad79cf8c8",
+      "path": [
+        "write",
+        "scan",
+        "shipments",
+        "[[\"loaded\",\"sorted\"]]"
       ]
     }
   ]

@@ -39,6 +39,10 @@ def check(binary):
                     "id": "link-two", "kind": "note", "url": "javascript:alert(1)",
                     "label": "Untrusted link",
                 },
+            ] + [
+                {"id": f"link-{index}", "kind": "agenda", "url": "https://example.test/agenda",
+                 "label": f"Archived source {index}"}
+                for index in range(3, 52)
             ],
             "mentions": [],
             "backlinks": [{"key": "[2]", "number": 2, "title": "Follow-up"}],

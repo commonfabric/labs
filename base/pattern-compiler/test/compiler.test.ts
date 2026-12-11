@@ -708,6 +708,27 @@ describe("compilePattern", () => {
     );
   });
 
+  it("refuses implicit case fallthrough in a writing handler", async () => {
+    const source = new URL("./fixtures/shipment-status.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace(
+          '      break;\n    case "delivered":',
+          '    case "delivered":',
+        ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          result.diagnostics.some(({ message }) =>
+            message.includes("break or throw")
+          ),
+        );
+      },
+      source,
+    );
+  });
+
   it("refuses to interpolate a whole row into a label", async () => {
     const source = new URL("./fixtures/catalog-labels.ts", import.meta.url);
     await withSource(
@@ -953,6 +974,120 @@ describe("compilePattern", () => {
         assert(
           JSON.stringify(invalid).includes(
             "Find this row by a literal or event key",
+          ),
+        );
+      },
+      source,
+    );
+  });
+
+  it("inlines keyed checks and writes in each calling handler's flow", () => {
+    const source = fromFileUrl(
+      new URL("./fixtures/inventory-helpers.ts", import.meta.url),
+    );
+    const result = compilePattern(source);
+    assert(result.ok, JSON.stringify(result));
+    const get = {
+      $: "get",
+      table: "stock",
+      key: { $: "arg", name: "key" },
+      field: "units",
+    };
+    assertEquals(result.plan.events.restock[2], { op: "capture", value: get });
+    for (const event of ["restock", "ship"]) {
+      const steps = result.plan.events[event];
+      const firstWrite = steps.findIndex(({ op }) => op === "put");
+      assert(
+        firstWrite > 0 &&
+          steps.slice(0, firstWrite).some(({ op }) => op === "require"),
+      );
+      assertEquals(
+        steps.flatMap((step) => step.op === "put" ? [step.table] : []),
+        ["stock", "history"],
+      );
+    }
+
+    const report = analyzePatternFlows(source, (bytes) => {
+      const { pairs } = JSON.parse(new TextDecoder().decode(bytes));
+      return new TextEncoder().encode(JSON.stringify({
+        ok: true,
+        verdicts: pairs.map(() => "allowed"),
+      }));
+    });
+    assert(report.ok, JSON.stringify(report));
+    for (const event of ["restock", "ship"]) {
+      const site = report.sites.find((entry) =>
+        entry.event === event && entry.target === "history.before"
+      );
+      assert(site);
+      assert(
+        site.influences.some((read) =>
+          read.kind === "control" && read.read === "stock"
+        ),
+      );
+      assert(
+        site.influences.some((read) =>
+          read.kind === "value" && read.read === "stock.units"
+        ),
+      );
+    }
+  });
+
+  it("refuses recursive and reactive writing helpers", async () => {
+    const source = new URL("./fixtures/inventory-helpers.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace("  require(bins.hasKey(key));", "  checkBin(bins, key);"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(JSON.stringify(result).includes("Use a non-recursive helper"));
+      },
+      source,
+    );
+    await withSource(
+      (text) =>
+        text.replace(
+          "export default pattern<Warehouse, View>(({ stock, history }) => ({",
+          'export default pattern<Warehouse, View>(({ stock, history }) => { const attempt = checkBin(stock, "notebook"); return ({',
+        ).replace(/\}\)\);\s*$/, "}); });"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(JSON.stringify(result).includes("only as a handler statement"));
+      },
+      source,
+    );
+  });
+
+  it("bounds expansion of an acyclic writing-helper call graph", async () => {
+    const source = new URL("./fixtures/inventory-helpers.ts", import.meta.url);
+    const declarations = [
+      "function proof0(_bins: Shelves): void { require(true); }",
+      ...Array.from(
+        { length: 8 },
+        (_, index) =>
+          `function proof${
+            index + 1
+          }(bins: Shelves): void { proof${index}(bins); proof${index}(bins); }`,
+      ),
+    ];
+    await withSource(
+      (text) =>
+        text.replace(
+          "function checkBin",
+          `${declarations.join("\n")}\nfunction checkBin`,
+        )
+          .replace(
+            "  require(bins.hasKey(key));",
+            "  proof8(bins); require(bins.hasKey(key));",
+          ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          JSON.stringify(result).includes(
+            "at most 128 checking or writing helper calls",
           ),
         );
       },

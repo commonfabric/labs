@@ -141,6 +141,10 @@ export function topicModel(
     fresh,
     authoredItemView,
     authoredItemChildren,
+    authoredItemPreview,
+    authoredItemContext,
+    authoredPublicWindow,
+    authoredArchiveChildren,
   },
 ) {
   const all = view.topics;
@@ -207,7 +211,7 @@ export function topicModel(
     canWrite,
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
-    rows: displayed.map((topic) => {
+    rows: authoredPublicWindow ? [] : displayed.map((topic) => {
       const archived = topic.archive?.commentCount;
       const local = topic.activity?.commentCount;
       const count = archived === undefined && local === undefined
@@ -251,8 +255,10 @@ export function topicModel(
       linked.add(mention.key);
       references.push(item({ ...mention, $key: mention.key }));
     }
-    const backlinks = (current.backlinks ?? current.archive?.backlinks ?? [])
-      .map((backlink) => item({ ...backlink, $key: backlink.key }));
+    const incoming = current.backlinks ?? current.archive?.backlinks ?? [];
+    const backlinks = authoredItemPreview
+      ? undefined
+      : incoming.map((backlink) => item({ ...backlink, $key: backlink.key }));
     const choices = all.filter(({ $key }) => $key !== key && !linked.has($key))
       .map(item);
     model.detail.push({
@@ -263,26 +269,35 @@ export function topicModel(
         heading: current.title,
         badge: `#${current.number}`,
       }),
-      bodyParts: (current.bodyParts ?? []).map((part) => ({
-        $key: part.key,
-        text: part.text,
-        link: Number.isSafeInteger(part.number) && part.number > 0,
-        routeNumber: String(part.number ?? ""),
-      })),
-      byline: [
-        current.archive?.authorName
-          ? "Started by " + current.archive.authorName
-          : current.authorship
-          ? "Started by " + current.authorship
-          : "",
-        formatTimestamp(
-          current.archive?.createdAt ?? current.discussion?.createdAt,
-        ),
-      ].filter(Boolean).join(" · "),
-      canEdit: canWrite && current.canEdit === true,
-      hasDiscussion: Boolean(current.discussion) ||
-        Array.isArray(current.archive?.comments),
-      canComment: canWrite && Boolean(current.discussion),
+      ...(!authoredItemPreview && {
+        bodyParts: (current.bodyParts ?? []).map((part) => ({
+          $key: part.key,
+          text: part.text,
+          link: Number.isSafeInteger(part.number) && part.number > 0,
+          routeNumber: String(part.number ?? ""),
+        })),
+      }),
+      hasBodyParts: Boolean(current.bodyParts?.length),
+      ...(!authoredItemContext && {
+        byline: [
+          current.archive?.authorName
+            ? "Started by " + current.archive.authorName
+            : current.authorship
+            ? "Started by " + current.authorship
+            : "",
+          formatTimestamp(
+            current.archive?.createdAt ?? current.discussion?.createdAt,
+          ),
+        ].filter(Boolean).join(" · "),
+        canEdit: canWrite && current.canEdit === true,
+        hasDiscussion: Boolean(current.discussion) ||
+          Array.isArray(current.archive?.comments),
+        canComment: canWrite && Boolean(current.discussion),
+        canAddLink: !preview && canWrite && current.webLinks?.canAdd === true,
+        moreWebLinks: current.webLinks?.more === true,
+        moreBacklinks: current.moreBacklinks === true,
+        moreMentions: current.moreMentions === true,
+      }),
       ...(!authoredItemChildren && {
         comments: [
           ...(current.archive?.comments ?? []).map((comment) => ({
@@ -310,8 +325,12 @@ export function topicModel(
         ],
       }),
       archiveLinks: [
-        ...(current.archive?.links ?? []).map(archivalLink),
-        ...(current.webLinks?.links ?? []).map((link) => ({
+        ...(!authoredArchiveChildren ? current.archive?.links ?? [] : []).map(
+          archivalLink,
+        ),
+        ...(!authoredItemContext ? current.webLinks?.links ?? [] : []).map((
+          link,
+        ) => ({
           ...archivalLink({
             ...link,
             addedByName: link.issuer === actor ? "You" : "Local member",
@@ -322,12 +341,8 @@ export function topicModel(
           linkTopicId: key,
         })),
       ],
-      canAddLink: !preview && canWrite && current.webLinks?.canAdd === true,
-      moreWebLinks: current.webLinks?.more === true,
       backlinks,
-      hasBacklinks: backlinks.length > 0,
-      moreBacklinks: current.moreBacklinks === true,
-      moreMentions: current.moreMentions === true,
+      hasBacklinks: incoming.length > 0,
       references,
       hasReferences: references.length > 0,
       canReference: !preview && canWrite && choices.length > 0,
@@ -399,7 +414,7 @@ export const authoredModels = {
       title: row.title,
       body: row.body,
       bodyParts: row.bodyParts,
-      hasBodyParts: row.bodyParts.length > 0,
+      hasBodyParts: row.hasBodyParts,
       heading: row.heading,
       badge: row.badge,
       byline: row.byline,
@@ -410,7 +425,7 @@ export const authoredModels = {
       archiveLinks: row.archiveLinks,
       canAddLink: row.canAddLink,
       moreWebLinks: row.moreWebLinks,
-      backlinks: row.backlinks.map(projected),
+      backlinks: row.backlinks?.map(projected),
       hasBacklinks: row.hasBacklinks,
       moreBacklinks: row.moreBacklinks,
       moreMentions: row.moreMentions,

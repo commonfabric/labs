@@ -641,6 +641,18 @@ const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/inventory-helpers.ts", import.meta.url),
+    tables: { stock: "public", history: "public" },
+    events: [
+      ["ada", "seed", { key: "notebook", units: 4 }],
+      ["bea", "restock", { key: "missing", movement: "absent", units: 10 }],
+      ["ada", "ship", { key: "missing", movement: "absent-ship", units: 1 }],
+      ["bea", "restock", { key: "notebook", movement: "add", units: 10 }],
+      ["ada", "ship", { key: "notebook", movement: "refused", units: 11 }],
+      ["ada", "ship", { key: "notebook", movement: "send", units: 3 }],
+    ],
+  },
+  {
     source: new URL("./fixtures/parcel-queue.ts", import.meta.url),
     tables: { parcels: "public" },
     events: [
@@ -690,6 +702,11 @@ const fixtures: Fixture[] = [
     source: new URL("./fixtures/shipment-status.ts", import.meta.url),
     tables: { shipments: "public" },
     events: [
+      ["ada", "scan", { tracking: "package-d", marker: "loaded" }],
+      ["bea", "scan", { tracking: "package-e", marker: " sorted " }],
+      ["ada", "scan", { tracking: "package-d", marker: "delivered" }],
+      ["bea", "scan", { tracking: "package-e", marker: "invalid" }],
+      ["bea", "scan", { tracking: "package-e", marker: "remove" }],
       ["ada", "update", {
         tracking: "package-a",
         cancelled: false,

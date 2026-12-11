@@ -67,7 +67,13 @@ identifies a read-only input relation and a self-keyed parameter field. The
 consumer projects input rows as an ordinary relation in its view. See the
 [operator binding instructions](../../runtime/core/server/README.md#bind-a-local-query-input)
 for the independent source and reader. Cross-space query inputs and
-protected-field policies remain outside this subset.
+protected-field policies remain outside this subset. Use `exportReference` and
+`inputReference` for a read-only input representing one previously selected
+provider row. An operator supplies its String or Integer natural key at binding
+time. The host follows the source's opaque row identity afterward. The
+consumer's input relation has one row or is empty when that row is removed. The
+provider must use fresh engine allocations for inserts and check existence
+before updating a row by a supplied identifier.
 
 ## Scalar helpers
 
@@ -83,6 +89,15 @@ event fields, rename them locally, and use shorthand fields in row writes. A
 switch in a scalar helper accepts a scalar argument or row field. Mutable locals
 and recursion remain outside this subset.
 
+## Switching on a handler value
+
+A handler can end with a switch on a scalar expression. The handler evaluates
+the expression once. String, number and Boolean case labels can share a body.
+End each nonfinal body with an unlabeled break or a throw, and place a default
+last when one is present. A case can check, write or remove a row. The field
+lock identifies case writes by their sorted labels, so reordering cases or the
+labels within a group preserves their write identities.
+
 ## Refusing an event
 
 A handler can throw the built-in `Error` with a literal reason of up to 512
@@ -93,6 +108,21 @@ leading to it use only the caller's request scalars. A refusal reached after a
 stored read, a staged write or within a nested conditional returns the uniform
 precondition message. The host also keeps the uniform message on a bound,
 protected or internally generated event.
+
+## Checking and writing helpers
+
+Call a module-local `void` helper as a handler statement. Pass named relation
+bindings and scalar arguments. Each scalar argument is evaluated once, in call
+order, before the body reads or writes. The helper's checks and writes run in
+the caller's transaction under the supplied relations' policies. A failed check
+refuses the caller's event.
+
+The compiler follows calls by their TypeScript symbols and includes each
+helper's reads and checks in the caller's flow report. This subset accepts
+straight-line checks, writes, immutable locals, and calls to other helpers. A
+handler can expand up to 128 helper calls within the usual local-slot budget.
+Reactive code cannot call these helpers. Declare scheduled effects in the
+handler itself.
 
 ## Handler captures
 

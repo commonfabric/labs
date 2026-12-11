@@ -62,6 +62,16 @@ export declare function inputQuery(
   parameterField: string,
 ): void;
 
+/** Offers a public row reference resolved through a natural key. */
+export declare function exportReference(
+  relation: string,
+  key: string,
+  fields: readonly string[],
+): void;
+
+/** Declares a read-only reference input containing zero or one row. */
+export declare function inputReference(relation: string, key: string): void;
+
 /** Finds compact public labels for links from the current collection window. */
 export declare function publicReferenceLookup(
   window: string,
@@ -160,6 +170,19 @@ export declare function publicSearchHits<
   }
 )[];
 
+/** Iterates the checked public record window using the search declaration's columns. */
+export declare function publicWindowRows<
+  const Fields extends Readonly<Record<string, PublicSearchField>>,
+>(fields?: Fields): readonly Omit<
+  ReturnType<typeof publicSearchHits<Fields>>[number],
+  "score"
+>[];
+
+/** Reads the admitted board window and its current paging controls. */
+export declare function publicWindowState(
+  field: "hasRows" | "more" | "fewer",
+): boolean;
+
 /** Reads local state from the current authorized public search view. */
 export declare function publicSearchState(field: "query"): string;
 export declare function publicSearchState(
@@ -175,18 +198,27 @@ export declare function selectedItemState(
 /** Reads one declared field of the current public record. */
 export declare function selectedItemValue(
   field: string,
-  type: "text",
+  type: "text" | "dateTime",
+  projection?: string,
 ): string | null;
 export declare function selectedItemValue(
   field: string,
   type: "integer",
+  projection?: string,
 ): number | null;
 export declare function selectedItemValue(
   field: string,
-  type: "boolean",
+  type: "boolean" | "present",
+  projection?: string,
 ): boolean | null;
 
-type ItemChildKind = "text" | "dateTime" | "self" | "manage";
+type ItemChildKind =
+  | "text"
+  | "dateTime"
+  | "self"
+  | "manage"
+  | "integer"
+  | "httpUrl";
 type ItemChildSource = {
   projection: string;
   collection: string;
@@ -212,9 +244,28 @@ export declare function selectedItemRows<
     [Name in ItemChildFieldName<Sources[number]["fields"]>]:
       ItemChildFieldKind<Sources[number]["fields"], Name> extends
         "self" | "manage" ? boolean | null
+        : ItemChildFieldKind<Sources[number]["fields"], Name> extends "integer"
+          ? number | null
         : string | null;
   }
 )[];
+
+/** Renders a fixed preview over checked collections of the selected item. */
+export declare function selectedItemPreviewRows<
+  const Sources extends readonly ItemChildSource[],
+>(
+  sources: Sources,
+  limit: number,
+): ReturnType<typeof selectedItemRows<Sources>>;
+
+/** Pages independently over a declared archive collection already in the item response. */
+export declare function selectedItemLocalRows<
+  const Sources extends readonly ItemChildSource[],
+>(
+  sources: Sources,
+  pageSize: number,
+  empty: string,
+): ReturnType<typeof selectedItemRows<Sources>>;
 
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(

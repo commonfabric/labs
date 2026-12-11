@@ -35,7 +35,13 @@ type Value =
   | { op: "some"; array: Value; test: Value }
   | { op: "sumRows"; array: Value; fields: string[] }
   | { op: "itemState"; field: "active" | "loading" | "ready" | "error" | "key" }
-  | { op: "itemValue"; field: string; type: "text" | "integer" | "boolean" }
+  | {
+    op: "itemValue";
+    field: string;
+    type: "text" | "integer" | "boolean" | "dateTime" | "present";
+    projection?: string;
+  }
+  | { op: "windowState"; field: "hasRows" | "more" | "fewer" }
   | { op: "searchState"; field: "query" | "active" | "ready" | "hasMatches" }
   | { op: "calendarField"; field: "date" | "timezone" }
   | { op: "civilDate"; value: Value; style: "full" | "medium" };
@@ -59,6 +65,7 @@ export type TemplateNode =
       | { slot: string }
       | { root: string }
       | { searchHits: true }
+      | { windowRows: true }
       | ItemChildren;
     searchFields?: Record<string, SearchField>;
     parentField?: string;
@@ -102,15 +109,22 @@ function localLink(value: Value): boolean {
 }
 
 type Input = { type: string; required: boolean };
-type ItemChildKind = "text" | "dateTime" | "self" | "manage";
+type ItemChildKind =
+  | "text"
+  | "dateTime"
+  | "self"
+  | "manage"
+  | "integer"
+  | "httpUrl";
 type ItemChildSource = {
   projection: string;
   collection: string;
   key: string;
+  permission?: string;
   fields: Record<string, readonly [string, ItemChildKind]>;
 };
 type ItemChildren = {
-  op: "itemChildren";
+  op: "itemChildren" | "itemPreview" | "itemLocal";
   sources: ItemChildSource[];
   pageSize: number;
   empty: string;
@@ -278,6 +292,7 @@ export function lowerTemplate(
   const actions = { ...verbs, ...local };
   const streamBindings = new Set<string>();
   let itemChildrenBound = false;
+  const itemSourceModes = new Map<string, ItemChildren["op"]>();
   const callback = input.arguments.at(-1)!;
   if (
     !ts.isArrowFunction(callback) || ts.isBlock(callback.body) ||
@@ -363,6 +378,7 @@ export function lowerTemplate(
     collection?: string;
     searchHit?: Readonly<Record<string, SearchField>>;
     itemChildren?: ReadonlySet<string>;
+    itemChildUrls?: ReadonlySet<string>;
     child?: {
       verbs: ts.Symbol;
       methods: Map<string, string>;
@@ -549,18 +565,75 @@ export function lowerTemplate(
         return { op: "itemState", field: first.text };
       }
       if (intrinsic(expression.expression, "selectedItemValue")) {
+        const projection = args[2];
         if (
-          args.length !== 2 || !ts.isStringLiteral(first) ||
-          !itemFields?.includes(first.text) || !ts.isStringLiteral(second) ||
-          (second.text !== "text" && second.text !== "integer" &&
-            second.text !== "boolean")
+          !itemFields || args.length < 2 || args.length > 3 ||
+          !ts.isStringLiteral(first) || !ts.isStringLiteral(second) ||
+          (projection && !ts.isStringLiteral(projection)) ||
+          !["text", "integer", "boolean", "dateTime", "present"].includes(
+            second.text,
+          )
         ) {
           return refuse(
             expression,
-            "Read a declared scalar field of the selected public record",
+            "Read a declared scalar of the selected public item",
           );
         }
-        return { op: "itemValue", field: first.text, type: second.text };
+        const field = first.text;
+        const type = second.text as
+          | "text"
+          | "integer"
+          | "boolean"
+          | "dateTime"
+          | "present";
+        const source = projection?.text;
+        const retained = presentation === "topics" && (
+          source === "$item" &&
+            (field === "authorship" && type === "text" ||
+              (field === "canEdit" || field === "moreMentions" ||
+                  field === "moreBacklinks") && type === "boolean") ||
+          source === "discussion" &&
+            (field === "createdAt" && type === "dateTime" ||
+              field === "$projection" && type === "present") ||
+          source === "webLinks" &&
+            (field === "canAdd" || field === "more") && type === "boolean"
+        );
+        const archived = source !== undefined && (
+          type === "present"
+            ? itemArchive?.output === source &&
+              itemArchive.fields.includes(field)
+            : searchArchive?.output === source &&
+              searchArchive.fields.includes(field)
+        );
+        if (
+          !retained && !archived &&
+          (source !== undefined || type === "dateTime" || type === "present" ||
+            !itemFields.includes(field))
+        ) {
+          return refuse(
+            expression,
+            "Read a declared scalar of the selected public item",
+          );
+        }
+        return {
+          op: "itemValue",
+          field,
+          type,
+          ...(source && { projection: source }),
+        };
+      }
+      if (intrinsic(expression.expression, "publicWindowState")) {
+        if (
+          !publicSearch || args.length !== 1 || !ts.isStringLiteral(first) ||
+          (first.text !== "hasRows" && first.text !== "more" &&
+            first.text !== "fewer")
+        ) {
+          return refuse(
+            expression,
+            "Read a boolean from the checked public record window",
+          );
+        }
+        return { op: "windowState", field: first.text };
       }
       if (intrinsic(expression.expression, "publicSearchState")) {
         if (
@@ -1282,7 +1355,11 @@ export function lowerTemplate(
     return fields;
   }
 
-  function itemChildren(call: ts.CallExpression): ItemChildren {
+  function itemChildren(
+    call: ts.CallExpression,
+    op: ItemChildren["op"],
+  ): ItemChildren {
+    const preview = op === "itemPreview";
     const [sources, size, empty] = call.arguments;
     const invalid = () =>
       refuse(
@@ -1290,12 +1367,12 @@ export function lowerTemplate(
         "Bind one or two admitted item child collections and a page size from 1 to 100",
       );
     if (
-      !itemFields || call.arguments.length !== 3 ||
+      !itemFields || call.arguments.length !== (preview ? 2 : 3) ||
       !ts.isArrayLiteralExpression(sources) || sources.elements.length < 1 ||
       sources.elements.length > 2 ||
       !ts.isNumericLiteral(size) || !Number.isInteger(Number(size.text)) ||
-      Number(size.text) < 1 || Number(size.text) > 100 ||
-      !ts.isStringLiteral(empty) || empty.text.length > 120
+      Number(size.text) < 1 || Number(size.text) > (preview ? 256 : 100) ||
+      !preview && (!ts.isStringLiteral(empty) || empty.text.length > 120)
     ) return invalid();
     const name = (node: ts.PropertyName) =>
       ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : "";
@@ -1303,7 +1380,7 @@ export function lowerTemplate(
       /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(identifier) &&
       identifier !== "constructor" && identifier !== "prototype";
     const used = new Set<string>();
-    const aliasTypes = new Map<string, boolean>();
+    const aliasTypes = new Map<string, string>();
     const selected = sources.elements.map((source): ItemChildSource => {
       if (
         !ts.isObjectLiteralExpression(source) || source.properties.length !== 4
@@ -1320,7 +1397,7 @@ export function lowerTemplate(
       const { projection, collection, key, fields } = config;
       if (
         !projection || !ts.isStringLiteral(projection) ||
-        !safe(projection.text) ||
+        !(safe(projection.text) || preview && projection.text === "$item") ||
         !collection || !ts.isStringLiteral(collection) ||
         !safe(collection.text) ||
         !key || !ts.isStringLiteral(key) || !safe(key.text) ||
@@ -1330,10 +1407,27 @@ export function lowerTemplate(
       const identity = projection.text + "." + collection.text;
       if (used.has(identity)) return invalid();
       used.add(identity);
-      const retainedDiscussion = presentation === "topics" &&
-        identity === "discussion.comments" && key.text === "id";
+      const previousMode = itemSourceModes.get(identity);
       if (
-        !retainedDiscussion &&
+        previousMode && previousMode !== op &&
+        (previousMode === "itemChildren" || op === "itemChildren")
+      ) {
+        return refuse(
+          call,
+          "A server-paged child source cannot also supply a local pane",
+        );
+      }
+      itemSourceModes.set(identity, op);
+      const retainedDiscussion = op === "itemChildren" &&
+        presentation === "topics" &&
+        identity === "discussion.comments" && key.text === "id";
+      const retainedDetail = preview && presentation === "topics" &&
+        projection.text === "$item" && key.text === "key" &&
+        ["bodyParts", "backlinks"].includes(collection.text);
+      const retainedLinks = preview && presentation === "topics" &&
+        identity === "webLinks.links" && key.text === "id";
+      if (
+        !retainedDiscussion && !retainedDetail && !retainedLinks &&
         !(itemArchive?.output === projection.text &&
           itemArchive.fields.includes(collection.text))
       ) {
@@ -1364,28 +1458,48 @@ export function lowerTemplate(
               field.text === "issuer" &&
                 (kind.text === "self" || kind.text === "manage")
             )
-            : kind.text !== "text" && kind.text !== "dateTime"
+            : retainedDetail
+            ? !(
+              kind.text === "text" &&
+                field.text ===
+                  (collection.text === "bodyParts" ? "text" : "title") ||
+              kind.text === "integer" && field.text === "number"
+            )
+            : retainedLinks
+            ? !(
+              kind.text === "text" &&
+                ["id", "kind", "label", "url"].includes(field.text) ||
+              kind.text === "httpUrl" && field.text === "url" ||
+              kind.text === "dateTime" && field.text === "addedAt" ||
+              ["self", "manage"].includes(kind.text) && field.text === "issuer"
+            )
+            : !["text", "dateTime", "integer", "httpUrl"].includes(kind.text)
         ) return invalid();
         const alias = name(property.name);
-        const boolean = kind.text === "self" || kind.text === "manage";
-        if (aliasTypes.has(alias) && aliasTypes.get(alias) !== boolean) {
+        const category = kind.text === "self" || kind.text === "manage"
+          ? "boolean"
+          : kind.text === "integer" || kind.text === "httpUrl"
+          ? kind.text
+          : "text";
+        if (aliasTypes.has(alias) && aliasTypes.get(alias) !== category) {
           return invalid();
         }
-        aliasTypes.set(alias, boolean);
+        aliasTypes.set(alias, category);
         aliases[alias] = [field.text, kind.text as ItemChildKind];
       }
       return {
         projection: projection.text,
         collection: collection.text,
         key: key.text,
+        ...(retainedLinks && { permission: "canAdd" }),
         fields: aliases,
       };
     });
     return {
-      op: "itemChildren",
+      op,
       sources: selected,
       pageSize: Number(size.text),
-      empty: empty.text,
+      empty: preview ? "" : (empty as ts.StringLiteral).text,
     };
   }
 
@@ -1689,8 +1803,11 @@ export function lowerTemplate(
       }
     }
     const external = attrs.href && typeof attrs.href === "object" &&
-      "slot" in attrs.href && attrs.href.slot === "safeUrl" &&
-      presentation === "topics" && tag === "a" &&
+      "slot" in attrs.href && (
+        scope.itemChildUrls?.has(attrs.href.slot) ||
+        !scope.itemChildren && attrs.href.slot === "safeUrl" &&
+          presentation === "topics"
+      ) && tag === "a" &&
       attrs["data-external-link"] === "" && attrs.target === "_blank" &&
       attrs.rel === "noopener noreferrer";
     if (
@@ -1961,8 +2078,17 @@ export function lowerTemplate(
           const list = hole.expression.expression;
           const childrenWindow =
             ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
-              intrinsic(list.expression, "selectedItemRows")
-              ? itemChildren(list)
+              (intrinsic(list.expression, "selectedItemRows") ||
+                intrinsic(list.expression, "selectedItemPreviewRows") ||
+                intrinsic(list.expression, "selectedItemLocalRows"))
+              ? itemChildren(
+                list,
+                intrinsic(list.expression, "selectedItemLocalRows")
+                  ? "itemLocal"
+                  : intrinsic(list.expression, "selectedItemPreviewRows")
+                  ? "itemPreview"
+                  : "itemChildren",
+              )
               : undefined;
           if (
             childrenWindow &&
@@ -1974,15 +2100,18 @@ export function lowerTemplate(
               "Place selected children in the authored item screen",
             );
           }
-          if (childrenWindow) {
+          if (childrenWindow?.op === "itemChildren") {
             if (itemChildrenBound) {
               return refuse(list, "Declare one selected item child window");
             }
             itemChildrenBound = true;
           }
-          const searchHits = ts.isCallExpression(list) &&
+          const windowRows = ts.isCallExpression(list) &&
             ts.isIdentifier(list.expression) &&
-            intrinsic(list.expression, "publicSearchHits");
+            intrinsic(list.expression, "publicWindowRows");
+          const searchHits = windowRows || ts.isCallExpression(list) &&
+              ts.isIdentifier(list.expression) &&
+              intrinsic(list.expression, "publicSearchHits");
           if (
             searchHits && (!publicSearch || list.arguments.length > 1 ||
               scope.current !== model || scope.record || scope.child)
@@ -2105,6 +2234,13 @@ export function lowerTemplate(
               ...(nested ? { parent: scope.current } : {}),
               ...(childrenWindow
                 ? {
+                  itemChildUrls: new Set(
+                    childrenWindow.sources.flatMap(({ fields }) =>
+                      Object.entries(fields).filter(([, [, kind]]) =>
+                        kind === "httpUrl"
+                      ).map(([alias]) => alias)
+                    ),
+                  ),
                   itemChildren: new Set(
                     childrenWindow.sources.flatMap(({ fields }) =>
                       Object.keys(fields)
@@ -2144,7 +2280,7 @@ export function lowerTemplate(
           children.push({
             rows: childrenWindow ??
               (searchHits
-                ? { searchHits: true }
+                ? windowRows ? { windowRows: true } : { searchHits: true }
                 : nested
                 ? { root: collection }
                 : { slot: collection }),

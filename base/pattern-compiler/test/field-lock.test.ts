@@ -149,6 +149,46 @@ describe("field lock", () => {
     assert(newReply.id !== oldReply.id);
   });
 
+  it("keeps handler write identities when switch arms and grouped labels move", async () => {
+    const fixture = new URL("./fixtures/shipment-status.ts", import.meta.url);
+    const lock = parseFieldLock(
+      JSON.parse(
+        await Deno.readTextFile(
+          new URL("./fixtures/shipment-status.lock.json", import.meta.url),
+        ),
+      ),
+    );
+    const original = await Deno.readTextFile(fixture);
+    const grouped = original.indexOf('    case "loaded":');
+    const delivered = original.indexOf('    case "delivered":', grouped);
+    const remove = original.indexOf('    case "remove":', delivered);
+    assert(grouped >= 0 && grouped < delivered && delivered < remove);
+    const reordered = original.slice(0, grouped) +
+      original.slice(delivered, remove) +
+      original.slice(grouped, delivered).replace(
+        'case "loaded":\n    case "sorted":',
+        'case "sorted":\n    case "loaded":',
+      ) +
+      original.slice(remove);
+    const file = await Deno.makeTempFile({ suffix: ".ts" });
+    try {
+      await Deno.writeTextFile(file, reordered);
+      const moved = compilePattern(file, lock);
+      assert(moved.ok, JSON.stringify(moved));
+      assertEquals(await lockDeclarations(moved.plan, lock), lock);
+      const writes = lock.declarations?.filter(({ path }) =>
+        path[0] === "write"
+      );
+      assertEquals(writes?.map(({ path }) => path), [
+        ["write", "update", "shipments"],
+        ["write", "scan", "shipments", '[["delivered"]]'],
+        ["write", "scan", "shipments", '[["loaded","sorted"]]'],
+      ]);
+    } finally {
+      await Deno.remove(file);
+    }
+  });
+
   it("requires an explicit rename and preserves a populated column's physical name", async () => {
     const lock = parseFieldLock(JSON.parse(await Deno.readTextFile(lockFile)));
     const baseline = compilePattern(fromFileUrl(chat), lock);

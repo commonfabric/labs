@@ -102,6 +102,19 @@ async function run(origin) {
       await page.getByRole("link", { name: "Untrusted link" }).count(),
       0,
     );
+    const archivedLinks = page.getByRole("region", { name: "Archived links" });
+    assert.equal(
+      await archivedLinks.getByRole("link", { name: "Archived source 51" })
+        .count(),
+      0,
+    );
+    await archivedLinks.getByRole("button", { name: "Next records" }).click();
+    await archivedLinks.getByRole("link", { name: "Archived source 51" })
+      .waitFor();
+    await page.getByText("Please include a ramp.", { exact: true }).waitFor();
+    await archivedLinks.getByRole("button", { name: "Previous records" })
+      .click();
+    await archivedLinks.getByRole("link", { name: "Agenda" }).waitFor();
     const backwards = page.getByRole("link", { name: "#2 Follow-up" });
     await page.getByRole("heading", { name: "Referenced by" }).waitFor();
     await backwards.click();

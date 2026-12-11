@@ -41,8 +41,8 @@ def read_frame(response):
 
 def artifact(directory, page_size=2):
     source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  selectedItemRows,\n  selectedItemState,\n  selectedItemValue,\n  template,")
-    source = source.replace('["edition", "notes"],', '["edition", "notes", "annotations"],', 1)
+    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  publicSearchState,\n  publicWindowRows,\n  publicWindowState,\n  selectedItemRows,\n  selectedItemPreviewRows,\n  selectedItemState,\n  selectedItemValue,\n  template,")
+    source = source.replace('["edition", "notes"],', '["edition", "notes", "annotations", "edits"],', 1)
     source = source.replace("pattern<Ledger, Visible>", "pattern<Ledger, Visible & { [UI]: unknown }>")
     display = """
     [UI]: template(
@@ -58,6 +58,18 @@ def artifact(directory, page_size=2):
             {selectedItemState("loading") && !selectedItemValue("title", "text") && <p role="status">Opening entry…</p>}
             {selectedItemValue("title", "text") && <h2>{selectedItemValue("title", "text")}</h2>}
             {selectedItemValue("content", "text") && <p>{selectedItemValue("content", "text")}</p>}
+            {selectedItemValue("edition", "text", "provenance") && <p>{"Catalog: " + selectedItemValue("edition", "text", "provenance")}</p>}
+            {selectedItemPreviewRows([{
+              projection: "provenance",
+              collection: "edits",
+              key: "identifier",
+              fields: { title: ["title", "text"], edition: ["edition", "integer"], url: ["url", "httpUrl"] },
+            }], 2).map((record) => (
+              <p key={record.$key}>
+                {record.title + ": " + record.edition}
+                {record.url && <a href={record.url} data-external-link="" target="_blank" rel="noopener noreferrer">{record.title + " source"}</a>}
+              </p>
+            ))}
             {selectedItemRows([{
               projection: "provenance",
               collection: "annotations",
@@ -70,6 +82,15 @@ def artifact(directory, page_size=2):
         ) : (
         <section aria-label="Workshop handbook" data-item-list="">
           <h2>Workshop handbook</h2>
+          {!publicSearchState("active") && publicWindowState("hasRows") && <section aria-label="Handbook catalog">
+            {publicWindowRows({edition: ["provenance", "edition", "text"]}).map((entry) => (
+              <article key={entry.$key}>
+                <h3>{entry.title}</h3>
+                <p>{entry.edition}</p>
+                <a href="#" data-item-key={entry.itemKey}>Open catalog entry</a>
+              </article>
+            ))}
+          </section>}
           <form data-public-search="form">
             <label>
               Search the handbook<input name="query" value={publicSearchState("query")} maxLength={500} required />
@@ -140,7 +161,7 @@ def browser(binary, directory, compiled):
         with closing(sqlite3.connect(directory / "browser.sqlite")) as db, db:
             db.execute("INSERT INTO row_item_archive VALUES(?,?,?,?)", (
                 NAMES[0], "customer-tool", json.dumps({"edition": "Paper catalog"}),
-                json.dumps({"edition": "Paper catalog", "notes": "Detail only", "annotations": [
+                json.dumps({"edition": "Paper catalog", "notes": "Detail only", "edits": [{"identifier": "one", "title": "Edition", "edition": 7, "url": "https://example.test/catalog"}, {"identifier": "two", "title": "Unsafe edition", "edition": 8, "url": "javascript:alert(1)"}, {"identifier": "three", "title": "Discarded edition", "edition": 9}], "annotations": [
                     {"identifier": number, "content": f"Note {number}", "unused": "Raw archive only"}
                     for number in range(1, 4)
                 ]}),
@@ -165,15 +186,16 @@ def exercise(binary, directory, compiled):
             assert "template" in str(error)
         else:
             raise AssertionError("Unbound template search controls were accepted")
-        unsafe_metadata = json.loads(compiled)
-        [mapped] = binding_nodes(unsafe_metadata["display"]["template"], lambda node: "searchFields" in node)
-        mapped["searchFields"]["edition"] = ["provenance", "notes", "text"]
-        try:
-            loader.install(operator, "default", "undeclared-hit-fields", json.dumps(unsafe_metadata))
-        except ValueError as error:
-            assert "template" in str(error)
-        else:
-            raise AssertionError("A detail-only archive field appeared in search")
+        for row_mode in ["searchHits", "windowRows"]:
+            unsafe_metadata = json.loads(compiled)
+            [mapped] = binding_nodes(unsafe_metadata["display"]["template"], lambda node: node.get("rows") == {row_mode: True})
+            mapped["searchFields"]["edition"] = ["provenance", "notes", "text"]
+            try:
+                loader.install(operator, "default", "undeclared-window-fields", json.dumps(unsafe_metadata))
+            except ValueError as error:
+                assert "template" in str(error)
+            else:
+                raise AssertionError(f"A detail-only archive field appeared in {row_mode}")
         invalid_children = json.loads(compiled)
         [children] = binding_nodes(invalid_children["display"]["template"], lambda node: node.get("op") == "itemChildren")
         children["sources"][0]["fields"]["annotation"] = ["identifier", "manage"]
@@ -192,8 +214,17 @@ def exercise(binary, directory, compiled):
             assert "template" in str(error)
         else:
             raise AssertionError("An unprojected field appeared on an item screen")
+        foreign_preview = json.loads(compiled)
+        preview = next(binding_nodes(foreign_preview["display"]["template"], lambda node: node.get("op") == "itemPreview"))
+        preview["sources"][0].update(projection="$item", collection="backlinks", key="key")
+        try:
+            loader.install(operator, "default", "foreign-item-preview", json.dumps(foreign_preview))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("An installed artifact acquired a retained Topics projection")
         wrong_link = json.loads(compiled)
-        [link] = item_links(wrong_link["display"]["template"])
+        link = next(item_links(wrong_link["display"]["template"]))
         link["data-item-key"] = {"slot": "body"}
         try:
             loader.install(operator, "default", "unchecked-hit-link", json.dumps(wrong_link))

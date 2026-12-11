@@ -220,8 +220,9 @@ struct Validator<'a> {
     children: BTreeMap<String, ChildBinding>,
     root_collection: Option<&'a str>,
     search_hit: bool,
-    item_child_fields: Option<BTreeSet<&'a str>>,
+    item_child_fields: Option<BTreeMap<&'a str, &'static str>>,
     item_children_seen: bool,
+    item_source_modes: BTreeMap<(&'a str, &'a str), bool>,
     search_fields: Option<&'a Map<String, Value>>,
     child_inputs: Option<&'a Map<String, Value>>,
 }
@@ -830,16 +831,68 @@ impl<'a> Validator<'a> {
             .map(Vec::as_slice)
     }
 
-    fn checked_item_children(&self, spec: &'a Value) -> Result<BTreeSet<&'a str>> {
+    fn item_scalar(&self, value: &Value, object: &Map<String, Value>) -> bool {
+        let Some(fields) = self.item_fields() else {
+            return false;
+        };
+        let Some(field) = value["field"].as_str() else {
+            return false;
+        };
+        let Some(kind) = value["type"].as_str() else {
+            return false;
+        };
+        if !only(object, &["op", "field", "type", "projection"]) {
+            return false;
+        }
+        let Some(projection) = object.get("projection") else {
+            return matches!(kind, "text" | "integer" | "boolean")
+                && fields.contains(&value["field"]);
+        };
+        let archived = &self.display["publicItemArchive"];
+        if projection.as_str().is_some()
+            && projection == &archived["output"]
+            && if kind == "present" {
+                archived["fields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.contains(&value["field"]))
+            } else {
+                matches!(kind, "text" | "integer" | "boolean" | "dateTime")
+                    && archived["summary"]["fields"]
+                        .as_array()
+                        .is_some_and(|fields| fields.contains(&value["field"]))
+            }
+        {
+            return true;
+        }
+        self.presentation == Some("topics")
+            && matches!(
+                (projection.as_str(), field, kind),
+                (Some("$item"), "authorship", "text")
+                    | (
+                        Some("$item"),
+                        "canEdit" | "moreMentions" | "moreBacklinks",
+                        "boolean"
+                    )
+                    | (Some("discussion"), "createdAt", "dateTime")
+                    | (Some("discussion"), "$projection", "present")
+                    | (Some("webLinks"), "canAdd" | "more", "boolean")
+            )
+    }
+
+    fn checked_item_children(
+        &mut self,
+        spec: &'a Value,
+    ) -> Result<BTreeMap<&'a str, &'static str>> {
         let archive = &self.display["publicItemArchive"];
         let object = spec.as_object().ok_or_else(invalid)?;
         let sources = spec["sources"].as_array().ok_or_else(invalid)?;
+        let preview = spec["op"] == "itemPreview";
         if self.item_fields().is_none()
             || !only(object, &["op", "sources", "pageSize", "empty"])
             || !(1..=2).contains(&sources.len())
             || !spec["pageSize"]
                 .as_u64()
-                .is_some_and(|size| (1..=100).contains(&size))
+                .is_some_and(|size| (1..=if preview { 256 } else { 100 }).contains(&size))
             || spec["empty"].as_str().is_none_or(|text| text.len() > 480)
         {
             return Err(invalid());
@@ -849,18 +902,47 @@ impl<'a> Validator<'a> {
         let mut aliases = BTreeMap::new();
         for source in sources {
             let shape = source.as_object().ok_or_else(invalid)?;
-            let projection = identifier(&source["projection"]).ok_or_else(invalid)?;
+            let projection = if preview && source["projection"] == "$item" {
+                "$item"
+            } else {
+                identifier(&source["projection"]).ok_or_else(invalid)?
+            };
             let collection = identifier(&source["collection"]).ok_or_else(invalid)?;
             let key = identifier(&source["key"]).ok_or_else(invalid)?;
             let fields = source["fields"].as_object().ok_or_else(invalid)?;
-            let discussion = self.presentation == Some("topics")
+            let paged = spec["op"] == "itemChildren";
+            if self
+                .item_source_modes
+                .insert((projection, collection), paged)
+                .is_some_and(|previous| previous != paged)
+            {
+                return Err(invalid());
+            }
+            let discussion = spec["op"] == "itemChildren"
+                && self.presentation == Some("topics")
                 && projection == "discussion"
                 && collection == "comments"
                 && key == "id";
-            if !only(shape, &["projection", "collection", "key", "fields"])
+            let retained_detail = preview
+                && self.presentation == Some("topics")
+                && projection == "$item"
+                && key == "key"
+                && matches!(collection, "bodyParts" | "backlinks");
+            let retained_links = preview
+                && self.presentation == Some("topics")
+                && projection == "webLinks"
+                && collection == "links"
+                && key == "id";
+            if !only(
+                shape,
+                &["projection", "collection", "key", "fields", "permission"],
+            ) || (retained_links && source["permission"] != "canAdd")
+                || (!retained_links && shape.contains_key("permission"))
                 || !used.insert((projection, collection))
                 || !(1..=8).contains(&fields.len())
                 || !(discussion
+                    || retained_detail
+                    || retained_links
                     || archive["output"] == projection
                         && archive["fields"]
                             .as_array()
@@ -881,27 +963,54 @@ impl<'a> Validator<'a> {
                                 | (Some("createdAt" | "editedAt"), Some("dateTime"))
                                 | (Some("issuer"), Some("self" | "manage"))
                         )
+                    } else if retained_detail {
+                        matches!(
+                            (field.as_str(), kind.as_str()),
+                            (Some("number"), Some("integer"))
+                        ) || kind == "text"
+                            && field
+                                == if collection == "bodyParts" {
+                                    "text"
+                                } else {
+                                    "title"
+                                }
+                    } else if retained_links {
+                        matches!(
+                            (field.as_str(), kind.as_str()),
+                            (Some("id" | "kind" | "label" | "url"), Some("text"))
+                                | (Some("url"), Some("httpUrl"))
+                                | (Some("addedAt"), Some("dateTime"))
+                                | (Some("issuer"), Some("self" | "manage"))
+                        )
                     } else {
-                        matches!(kind.as_str(), Some("text" | "dateTime"))
+                        matches!(
+                            kind.as_str(),
+                            Some("text" | "dateTime" | "integer" | "httpUrl")
+                        )
                     }
                 {
                     return Err(invalid());
                 }
-                let boolean = matches!(kind.as_str(), Some("self" | "manage"));
+                let category = match kind.as_str() {
+                    Some("self" | "manage") => "boolean",
+                    Some("integer") => "integer",
+                    Some("httpUrl") => "httpUrl",
+                    _ => "text",
+                };
                 if aliases
-                    .insert(name.as_str(), boolean)
-                    .is_some_and(|prior| prior != boolean)
+                    .insert(name.as_str(), category)
+                    .is_some_and(|prior| prior != category)
                 {
                     return Err(invalid());
                 }
             }
         }
-        Ok(aliases.into_keys().collect())
+        Ok(aliases)
     }
 
     fn projected(&self, field: &str, row: bool) -> bool {
         if row && let Some(fields) = &self.item_child_fields {
-            return field == "$key" || fields.contains(field);
+            return field == "$key" || fields.contains_key(field);
         }
         if self.search_hit && row {
             return base_search_field(field)
@@ -1019,16 +1128,16 @@ impl<'a> Validator<'a> {
                     {
                         return Ok(());
                     }
-                    "itemValue"
-                        if only(object, &["op", "field", "type"])
+                    "itemValue" if self.item_scalar(value, object) => {
+                        return Ok(());
+                    }
+                    "windowState"
+                        if self.display.get("publicSearchLookup").is_some()
+                            && only(object, &["op", "field"])
                             && matches!(
-                                value["type"].as_str(),
-                                Some("text" | "integer" | "boolean")
-                            )
-                            && value["field"].as_str().is_some()
-                            && self
-                                .item_fields()
-                                .is_some_and(|fields| fields.contains(&value["field"])) =>
+                                value["field"].as_str(),
+                                Some("hasRows" | "more" | "fewer")
+                            ) =>
                     {
                         return Ok(());
                     }
@@ -1274,8 +1383,12 @@ impl<'a> Validator<'a> {
             if self.item_child_fields.is_some() {
                 return Err(invalid());
             }
-            if rows["op"] == "itemChildren" {
-                if self.item_children_seen
+            if matches!(
+                rows["op"].as_str(),
+                Some("itemChildren" | "itemPreview" | "itemLocal")
+            ) {
+                let paged = rows["op"] == "itemChildren";
+                if (paged && self.item_children_seen)
                     || self.search_hit
                     || self.record.is_some()
                     || row_depth > 1
@@ -1285,13 +1398,15 @@ impl<'a> Validator<'a> {
                 {
                     return Err(invalid());
                 }
-                self.item_children_seen = true;
+                self.item_children_seen |= paged;
                 self.item_child_fields = Some(self.checked_item_children(rows)?);
                 let result = self.node(&node["item"], depth + 1, row_depth + 1);
                 self.item_child_fields = None;
                 return result;
             }
-            if rows == &serde_json::json!({"searchHits":true}) {
+            if rows == &serde_json::json!({"searchHits":true})
+                || rows == &serde_json::json!({"windowRows":true})
+            {
                 if row
                     || self.record.is_some()
                     || self.display.get("publicSearchLookup").is_none()
@@ -1514,9 +1629,13 @@ impl<'a> Validator<'a> {
         {
             return Err(invalid());
         }
-        let external = self.presentation == Some("topics")
-            && tag == "a"
-            && attrs.get("href").and_then(slot) == Some("safeUrl")
+        let external = tag == "a"
+            && attrs.get("href").and_then(slot).is_some_and(|field| {
+                self.item_child_fields.as_ref().map_or_else(
+                    || self.presentation == Some("topics") && field == "safeUrl",
+                    |fields| fields.get(field) == Some(&"httpUrl"),
+                )
+            })
             && node["attrs"]["data-external-link"] == ""
             && node["attrs"]["target"] == "_blank"
             && node["attrs"]["rel"] == "noopener noreferrer";
@@ -1821,6 +1940,23 @@ pub(crate) fn item_children_spec(node: &Value) -> Option<&Value> {
     }
 }
 
+pub(crate) fn uses_item_projection(node: &Value, projection: &str, field: &str) -> bool {
+    match node {
+        Value::Array(nodes) => nodes
+            .iter()
+            .any(|node| uses_item_projection(node, projection, field)),
+        Value::Object(node) => {
+            (node.get("op").and_then(Value::as_str) == Some("itemValue")
+                && node.get("projection").and_then(Value::as_str) == Some(projection)
+                && node.get("field").and_then(Value::as_str) == Some(field))
+                || node
+                    .values()
+                    .any(|node| uses_item_projection(node, projection, field))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn uses_operation(node: &Value, names: &[&str]) -> bool {
     match node {
         Value::Array(nodes) => nodes.iter().any(|node| uses_operation(node, names)),
@@ -1891,6 +2027,7 @@ pub(crate) fn check_display(
         search_hit: false,
         item_child_fields: None,
         item_children_seen: false,
+        item_source_modes: BTreeMap::new(),
         search_fields: None,
         child_inputs: None,
     };
