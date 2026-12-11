@@ -630,16 +630,31 @@ export class LocalJobLane {
   #hosts = new Map<string, LocalJobBrowserHost>();
   #stopping = false;
 
+  /** Whether `start` is at work, which no job may run beside. */
+  #starting = false;
+
   /** Constructs an instance; `start` begins its work. */
   constructor(options: LocalJobLaneOptions) {
     this.#options = options;
   }
 
   /**
-   * Ends every job a stop or a crash cut off as `interrupted`, then starts
-   * the queued jobs it has room for.
+   * Ends every job a stop or a crash cut off as `interrupted`, removes the
+   * outboxes they left, then starts the queued jobs it has room for. A
+   * {@link kick} while it works starts nothing: it kicks once it is done.
    */
   async start(): Promise<void> {
+    this.#starting = true;
+    try {
+      await this.#recover();
+    } finally {
+      this.#starting = false;
+    }
+    this.kick();
+  }
+
+  /** Helper for `start`, which does its work up to the kick. */
+  async #recover(): Promise<void> {
     const continuable = new Set<string>();
     for (const { id, runRoot } of this.#options.store.runningRuns()) {
       if (runRoot !== undefined && await canContinueRecordedRun(runRoot)) {
@@ -675,13 +690,13 @@ export class LocalJobLane {
         if (JOB_FOLDER.test(name)) await this.#removeOutbox(name, folder);
       }
     }
-    this.kick();
   }
 
-  /** Starts queued jobs while the lane has room. */
+  /** Starts queued jobs while the lane has room, unless `start` is at work. */
   kick(): void {
     while (
-      !this.#stopping && this.#running.size < this.#options.maxConcurrent
+      !this.#starting && !this.#stopping &&
+      this.#running.size < this.#options.maxConcurrent
     ) {
       // One slot cannot be reserved: a single-slot lane admits background
       // jobs whenever it is free. Larger lanes hold one slot for a person.

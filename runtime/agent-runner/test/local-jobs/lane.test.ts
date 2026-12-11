@@ -2696,6 +2696,32 @@ describe("local-jobs/lane", () => {
         }
       });
 
+      it("starts no job while it starts, though the command host says it has sent what it owed then, and starts the held job once it has started", async () => {
+        const store = LocalJobStore.open(":memory:");
+        const added = store.enqueue("cfs:weaver", "ask", "a", {
+          ...DECLARED,
+          context: CONSENT,
+        });
+        if (!("job" in added)) throw new Error("the job was not added");
+        const { lane, nextRun } = laneWith({
+          profiles: BROWSING,
+          store,
+          hostSendsWants: true,
+        });
+
+        const starting = lane.start();
+        const held = store.wantsDelivered();
+        lane.kick();
+        const whileStarting = store.get(added.job.id)?.state;
+        await starting;
+        const run = await nextRun(0);
+        run.settle({ outcome: "cancelled" });
+        await lane.stop();
+
+        expect(held).toBe(true);
+        expect(whileStarting).toBe("queued");
+      });
+
       it("starts a job whose browsing scope or grant has already ended without them, and keeps no record for it", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,
