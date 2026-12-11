@@ -756,7 +756,7 @@ describe("publish()", () => {
         }).then((code) => expect(code).toBe(2)),
       "error",
     );
-    expect(said).toContain("usage: test-selection-publish");
+    expect(said).toContain("usage: publish ");
     expect(created.size).toBe(0);
   });
 

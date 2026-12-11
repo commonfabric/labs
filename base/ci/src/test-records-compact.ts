@@ -26,7 +26,7 @@
  * Reader-side validation lives here: every line of every raw object goes
  * through the schema validators, and only what validated reaches a shard.
  *
- *   test-records-compact [--days N] [--plan]
+ *   records-compact [--days N] [--plan]
  *
  * `--plan` reports from the listing alone and reads no object bodies, so it
  * says what a day would come to at any volume. What it cannot say is

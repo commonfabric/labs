@@ -285,7 +285,7 @@ const RUN_RECORDED = ["deno", "task", "run-recorded"];
 function recordedIdentities(text: string, where: string): HandRecorded[] {
   const words = commandWords(withoutContinuations(withoutComments(text)));
   const found: HandRecorded[] = [];
-  for (let at = 0; at + RUN_RECORDED.length < words.length; at++) {
+  for (let at = 0; at + RUN_RECORDED.length <= words.length; at++) {
     if (RUN_RECORDED.some((word, index) => words[at + index] !== word)) {
       continue;
     }

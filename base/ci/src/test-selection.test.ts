@@ -1150,7 +1150,7 @@ describe("main()", () => {
     for (const args of [[], ["--help"], ["-h"]]) {
       const result = await ran(args);
       expect(result.code).toBe(0);
-      expect(result.out).toContain("usage: test-selection");
+      expect(result.out).toContain("usage: explain <mode>");
     }
   });
 

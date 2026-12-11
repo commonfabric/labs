@@ -778,9 +778,10 @@ the number is short by whatever the failing test would have reached.
 
 `base/ci/src/test-selection/policy.ts` defines every one of these, with the
 unit each counts and the reason to move it, and nothing else defines any of
-them. It gives none of them a value. The machinery reads each value from the
-`dials` of the `Repository` value its entry point hands it, so every
-repository supplies its own. The **Default** column holds this repository's,
+them. It gives no chosen or derived dial a value: the machinery reads each
+from the `dials` of the `Repository` value its entry point hands it, so every
+repository supplies its own. Only a fixed dial, `FULL_RUN_LABEL`, has its
+value in `policy.ts`. The **Default** column holds this repository's,
 `LABS_DIALS` in `tasks/ci-repository.ts`, and the coverage exclusion row
 counts the members `EXCLUDED_FROM_COVERAGE_GATE` names. `dials` prints the
 same content as the table below, and `tasks/labs-dials.test.ts` holds the two
@@ -795,7 +796,9 @@ test's score and `FILL_DENSITY_SHARE` is a share of the discretionary
 target. A share of an item's runs reads the same way again. Naming the unit is what
 keeps them from being compared to each other.
 
-The **Set by** column separates two kinds. A **chosen** value is a
+The **Set by** column separates three kinds. A **fixed** value is the
+library's own and the same for every repository, so no `Repository` holds it
+and nothing a repository edits moves it. A **chosen** value is a
 decision somebody made, and editing it is how the decision changes. A
 **derived** value is computed from other dials by `deriveDials` and has
 no expression of its own to edit: each lane budget is its run's bound less

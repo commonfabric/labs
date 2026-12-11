@@ -42,8 +42,9 @@ export interface CoverageMember {
  * Which files the coverage figures count, and how their lines are charged.
  * A counted file is one under `roots` that `tracks()` accepts; the lines
  * of it that count are those `trackedSourceLineNumbers()` in
- * `./coverage-metrics` names. Paths are repository-relative and
- * slash-separated unless a member says otherwise.
+ * `./coverage-metrics` names. Every path a member takes is
+ * repository-relative and slash-separated, but for the absolute one
+ * `owes()` takes.
  */
 export interface CoverageSources {
   /** The directories every counted file lies under. */

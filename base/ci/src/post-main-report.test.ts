@@ -20,7 +20,7 @@ import type { ManifestFetch } from "./test-selection/store.ts";
 import { excusedMeasurementName } from "./lane-measurement.ts";
 import { ciSubmissionsPrefix, type RecordStore } from "./record-store.ts";
 import type { CoverageMember, Repository } from "./repository.ts";
-import { buildZip } from "@commonfabric/test-support/zip-testing";
+import { buildZipForTestingOnly } from "./for-testing-only.ts";
 import {
   GitHubRepository,
   isReportable,
@@ -161,7 +161,7 @@ function workflowRun(fields: Partial<WorkflowRun>): WorkflowRun {
 async function recordsZip(
   records: readonly TestRecord[],
 ): Promise<Uint8Array> {
-  return await buildZip(
+  return await buildZipForTestingOnly(
     "records.ndjson",
     new TextEncoder().encode(
       records.map((record) => JSON.stringify(record)).join("\n") + "\n",

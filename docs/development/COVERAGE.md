@@ -318,8 +318,10 @@ statement is charged, or not, on Deno's lines rather than a second time on its
 last line. `base/ci/src/lcov.ts` holds the rule, which makes the
 repository-wide figure, the measured-set gate, and the combined report all
 apply it. It tells the producers' records apart by their `TN:` line: Deno's
-records carry no test name, and a record carrying any test name is taken for an
-instrumenting producer's. Every record the pattern instrumentation writes
+records carry no test name, and a record whose test name the repository's
+`instrumented()` accepts is taken for an instrumenting producer's. A record
+carrying any other name throws, since which lines it means cannot be known.
+Every record the pattern instrumentation writes
 carries `pattern-runtime`, alone or followed by a hyphen and the name of the
 path that collected it, and the type of the runner's
 `patternCoverageReportToLcov()` parameter admits no other name.

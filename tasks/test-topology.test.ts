@@ -14,7 +14,7 @@ import { deriveDials } from "@commonfabric/ci/selection/policy";
 import { commandsWrittenIn } from "./check-test-shuffle.ts";
 import { collectMeasuredSetDebt } from "@commonfabric/ci/coverage-metrics";
 import { DENO_TEST_FILE } from "./test-topology/deno-task.ts";
-import { MEASURED_BATCH_SUFFIX } from "@commonfabric/ci/lane-measurement";
+import { checkSuiteIds } from "@commonfabric/ci/check-topology";
 import { serverExecutionCiLane } from "./server-execution-ci.ts";
 
 const root = path.dirname(path.dirname(path.fromFileUrl(import.meta.url)));
@@ -345,26 +345,8 @@ describe("type checking in a test run", () => {
 });
 
 describe("reading the topology as a whole", () => {
-  it("names no suite the batch measurement suffix could swallow", () => {
-    // A lane's batch measurement is named for its suite and marked with
-    // `MEASURED_BATCH_SUFFIX` when coverage was on. A suite whose id
-    // ended with that suffix would have its unmeasured name read as the
-    // measured name of a shorter suite, so the two would be fitted as
-    // one. Reserving the suffix is cheaper than escaping every id.
-    for (const suite of suites) {
-      expect([suite.id, suite.id.endsWith(MEASURED_BATCH_SUFFIX)])
-        .toEqual([suite.id, false]);
-    }
-  });
-
-  it("names no suite with a space, which a hooks measurement's name ends its suite at", () => {
-    // A lane's measurement of a unit's hooks names the suite and then the
-    // unit, and is read back by splitting at the first separator after
-    // the suite, which holds a space. A suite id holding a space could
-    // put that separator inside the suite.
-    for (const suite of suites) {
-      expect([suite.id, suite.id.includes(" ")]).toEqual([suite.id, false]);
-    }
+  it("names no suite a lane's measurement names could misread", () => {
+    expect(checkSuiteIds(suites)).toEqual([]);
   });
 
   it("gives every measured set a member with lines a report can name", async () => {

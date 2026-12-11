@@ -118,6 +118,9 @@
     "run-recorded": "./tasks/run-recorded.ts",
     "test-records-key": "./tasks/test-records-key.ts",
     "test-records-compact": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net ./tasks/ci.ts records-compact",
+    // Every mode of test selection: the `explain` tool takes the mode
+    // after it, so `deno task test-selection explain <identity>` names
+    // `explain` once as the tool and once as the mode.
     "test-selection": "deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net --allow-run=git ./tasks/ci.ts explain",
     "test-gap": "./tasks/test-gap.ts",
     // A continuous-integration tool by name, as `tasks/ci.ts` lists them.

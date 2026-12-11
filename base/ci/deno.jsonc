@@ -11,7 +11,7 @@
     "./coverage-metrics": "./src/coverage-metrics.ts",
     "./coverage-report": "./src/coverage-report.ts",
     "./explain": "./src/test-selection.ts",
-    "./for-testing-only": "./src/test-selection/testing.ts",
+    "./for-testing-only": "./src/for-testing-only.ts",
     "./github": "./src/ci-check-lib.ts",
     "./lane": "./src/ci-lane.ts",
     "./lane-measurement": "./src/lane-measurement.ts",

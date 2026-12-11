@@ -3210,7 +3210,9 @@ export async function runLane(
 /**
  * Returns what gives each failing test among the tests it is handed the
  * command `rerun` says runs it again, where there is one, and returns
- * those failing tests.
+ * those failing tests. A rerun command is a hint, so a lookup that throws
+ * costs only that test's hint, with a warning, and never the lane's
+ * results.
  */
 export function rerunCommands(
   rerun: (record: TestRecord) => Promise<string | undefined>,
@@ -3220,8 +3222,17 @@ export function rerunCommands(
       record.outcome === "fail"
     );
     for (const test of failing) {
-      const command = await rerun(test.record);
-      if (command !== undefined) test.rerun = command;
+      try {
+        const command = await rerun(test.record);
+        if (command !== undefined) test.rerun = command;
+      } catch (error) {
+        console.warn(
+          `could not look up the rerun command of ${
+            testIdentityKey(test.record.test)
+          }:`,
+          error,
+        );
+      }
     }
     return failing;
   };
@@ -3439,7 +3450,7 @@ export async function main(
   const options = parseLaneArgs(args, root);
   if (options === undefined) {
     console.error(
-      "usage: ci-lane [--lane N] [--of M] [--full] [--scale <n>] " +
+      "usage: lane [--lane N] [--of M] [--full] [--scale <n>] " +
         "[--dry-run] [--described] [--lane-count [--label <name>]...] " +
         "[--base <ref>] [--at <iso>] [--coverage-dir <dir>]",
     );

@@ -37,4 +37,7 @@ dashboard/tile-layout-fixtures.ts test
 base/ci/src/test-selection/testing.ts test
 
 # A zip builder for the tests of the code that reads zips.
-base/test-support/src/zip-testing.ts test
+base/ci/src/zip-testing.ts test
+
+# What the CI library offers only to other packages' tests.
+base/ci/src/for-testing-only.ts test

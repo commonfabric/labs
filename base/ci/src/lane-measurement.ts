@@ -84,9 +84,9 @@ export function batchMeasurementName(
  * composed, and the two would part company the first time either moved.
  *
  * A suite whose id ended with the suffix would be read as a shorter
- * suite's measured run, and the two would be fitted as one. A repository's
- * own tests of its topology hold it to naming no such suite, which is
- * cheaper than escaping every id for a collision no identifier comes near.
+ * suite's measured run, and the two would be fitted as one. The suffix
+ * holds a space, and `checkSuiteIds()` in `check-test-topology.ts` fails a
+ * topology with a suite id that holds one.
  */
 export function batchMeasurement(
   name: string,
@@ -133,8 +133,9 @@ export function hooksMeasurementName(
 
 /**
  * The suite, the coverage marker, and the unit one hooks measurement
- * names. A suite id holds no space, so the first separator is the one
- * the name was composed with, whatever the unit holds.
+ * names. A suite id holds no space, as `checkSuiteIds()` holds it to, so
+ * the first separator is the one the name was composed with, whatever the
+ * unit holds.
  */
 export function hooksMeasurement(
   name: string,

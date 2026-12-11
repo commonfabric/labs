@@ -466,6 +466,19 @@ describe("what the workflow half looks at", () => {
     }
   });
 
+  it("raises on a file ending in the wrapper with no identity after it", async () => {
+    const root = await workflows({
+      "workflows/deno.yml": "  run: deno task run-recorded",
+    });
+    try {
+      await expect(workflowRecords(root)).rejects.toThrow(
+        "ends in the middle of a recording step",
+      );
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+
   it("raises rather than reading a shorter list of definitions", async () => {
     // A directory git cannot list is not a directory that holds no steps.
     // Treating the two alike would report success over nothing at all.

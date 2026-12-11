@@ -5,7 +5,7 @@
  * Google-managed federation, and needs no credential itself — the store is
  * public.
  *
- *   test-records-report [--days N] [--gate]
+ *   records-report [--days N] [--gate]
  *
  * --gate turns the over-60-seconds report into an exit status, the ratchet
  * that docs/specs/test-records.md describes under "The sixty-second rule";

@@ -669,7 +669,7 @@ describe("test-records-relay", () => {
       }
       expect(code).toBe(2);
       expect(errors).toEqual([
-        "usage: test-records-relay --artifacts <dir> [--run-json <file>]",
+        "usage: records-relay --artifacts <dir> [--run-json <file>]",
       ]);
     });
   });

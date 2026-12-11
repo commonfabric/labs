@@ -59,9 +59,10 @@ export interface CoverageFigures {
   sets: ReadonlyMap<string, number>;
 
   /**
-   * Whether the pattern compile byte cache the run's tests opened was not
-   * restored. A cold cache reaches compile branches a warm one does not,
-   * which lowers the group figures.
+   * Whether any capability the run's tests opened marked its coverage
+   * incomparable with that of a run that found it as most runs do, such as
+   * a cache found empty, which reaches branches a warm one does not. The
+   * name is the one the records already in the store carry.
    */
   cold: boolean;
 }

@@ -1,15 +1,16 @@
 /**
  * Everything a person types about test selection goes through here, and
- * these modes are also how the system is checked by hand.
+ * these modes are also how the system is checked by hand. A repository's
+ * dispatcher runs it as its `explain` tool, with the mode after the name:
  *
- *   test-selection dials
- *   test-selection coverage
- *   test-selection explain <identity>
- *   test-selection plan --dry-run [--lane N]
- *   test-selection plan --verify
- *   test-selection health
+ *   explain dials
+ *   explain coverage
+ *   explain explain <identity>
+ *   explain plan --dry-run [--lane N]
+ *   explain plan --verify
+ *   explain health
  *
- * `explain` is the one this will be asked most often, because "why did my
+ * The `explain` mode is the one this will be asked most often, because "why did my
  * test not run?" is the question a selected run provokes and the one it
  * would otherwise answer badly.
  *
@@ -63,7 +64,7 @@ import {
   unholdableSuites,
 } from "./test-selection/plan.ts";
 
-const USAGE = `usage: test-selection <mode>
+const USAGE = `usage: explain <mode>
 
   dials                       every dial, its value, and why you would move it
   coverage                    every workspace member and its coverage gate

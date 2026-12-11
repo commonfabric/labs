@@ -9,7 +9,7 @@
  * re-ships idempotently: an object that already exists collides on create
  * and is treated as shipped.
  *
- *   test-records-relay --artifacts <dir>
+ *   records-relay --artifacts <dir>
  *
  * The directory holds one subdirectory per downloaded artifact. The run's
  * facts come from the workflow_run event payload (GITHUB_EVENT_PATH), or
@@ -324,7 +324,7 @@ export async function relayArtifacts(options: RelayOptions): Promise<string[]> {
   return failed;
 }
 
-const USAGE = "usage: test-records-relay --artifacts <dir> [--run-json <file>]";
+const USAGE = "usage: records-relay --artifacts <dir> [--run-json <file>]";
 
 /** Parses the command line; undefined means a malformed one. */
 export function parseRelayArgs(

@@ -5,6 +5,7 @@ import {
   checkCapabilities,
   type CheckDeps,
   checkStore,
+  checkSuiteIds,
   checkTree,
   checkWorkflows,
   main,
@@ -17,6 +18,7 @@ import {
 import { AliasResolver } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 import type { Capability } from "./ci-capabilities.ts";
+import { MEASURED_BATCH_SUFFIX } from "./lane-measurement.ts";
 import type { HandRecorded, Repository } from "./repository.ts";
 import { workingTreeRoot } from "./working-tree.ts";
 import { testRepository } from "./test-selection/testing.ts";
@@ -212,6 +214,35 @@ describe("the tree half of the drift guard", () => {
         "runtime/cli/integration/integration.sh is claimed by no suite",
       ]);
     });
+  });
+});
+
+describe("the suite ids the drift guard holds suites to", () => {
+  it("passes ids without a space", () => {
+    expect(
+      checkSuiteIds([suite({ id: "bake" }), suite({ id: "cool-down" })]),
+    ).toEqual([]);
+  });
+
+  it("fails each id holding a space, the coverage marker's among them", () => {
+    const findings = checkSuiteIds([
+      suite({ id: "bake" }),
+      suite({ id: `bake${MEASURED_BATCH_SUFFIX}` }),
+      suite({ id: "cool down" }),
+    ]);
+    expect(findings.map((finding) => [finding.fails, finding.message]))
+      .toEqual([
+        [
+          true,
+          "the suite id `bake with coverage` holds a space, so a lane's " +
+          "measurements of it could be read as another suite's",
+        ],
+        [
+          true,
+          "the suite id `cool down` holds a space, so a lane's " +
+          "measurements of it could be read as another suite's",
+        ],
+      ]);
   });
 });
 

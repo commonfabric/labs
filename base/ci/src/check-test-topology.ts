@@ -10,7 +10,8 @@
  * repository's registry declares. A lane opens what its batches need
  * before it runs any of them, so a suite needing a capability nobody
  * declared fails every lane it is packed into, and none of them says which
- * test it was there for.
+ * test it was there for. And no suite id may hold a space, which the names
+ * of a lane's measurements of the suite are read back at.
  *
  * The tree half needs no store and runs on every pull request. It reads
  * every file the repository holds for things that look like tests, and
@@ -74,8 +75,8 @@ import { type Suite, unavailableUnits } from "./test-topology/suite.ts";
 
 /** What the command line takes, for a command line it cannot act on. */
 export const USAGE = `usage:
-  check-test-topology                                   tree and workflows
-  check-test-topology --commit <sha> --records <path>...   and the store
+  check-topology                                      tree and workflows
+  check-topology --commit <sha> --records <path>...   and the store
 
 each <path> is a file of records or a directory of them, an artifact a run
 gathered among them`;
@@ -121,6 +122,21 @@ export function checkCapabilities(
         "declare, so every lane it is packed into fails before running it",
     }))
   );
+}
+
+/**
+ * Every suite whose id holds a space. A lane's measurements name a suite
+ * between words that hold spaces, the coverage marker among them, so such
+ * an id could be read back as another suite's, or as another suite's run
+ * with coverage on; holding every id to no space is cheaper than escaping
+ * each one.
+ */
+export function checkSuiteIds(suites: readonly Suite[]): Finding[] {
+  return suites.filter((suite) => suite.id.includes(" ")).map((suite) => ({
+    fails: true,
+    message: `the suite id \`${suite.id}\` holds a space, so a lane's ` +
+      "measurements of it could be read as another suite's",
+  }));
 }
 
 /**
@@ -634,8 +650,8 @@ export interface CheckDeps {
 
 /**
  * Runs whichever halves the options ask for, over the repository's suites,
- * surfaces, and registry. The capability, tree, and workflow halves always
- * run, because they need nothing but the checkout; the store half runs when
+ * surfaces, and registry. The suite id, capability, tree, and workflow
+ * checks always run, because they need nothing but the checkout; the store half runs when
  * a run's records and their commit are named.
  */
 export async function check(
@@ -646,6 +662,7 @@ export async function check(
   const root = deps.root ?? workingTreeRoot();
   const suites = await repository.topology(root);
   const findings = [
+    ...checkSuiteIds(suites),
     ...checkCapabilities(suites, repository.capabilities),
     ...checkTree(
       suites,

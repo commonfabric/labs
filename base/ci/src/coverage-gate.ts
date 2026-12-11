@@ -27,6 +27,9 @@
  * with, which the Pull Request Comments workflow posts: a fork's pull
  * request gets a read-only token here, and cannot be commented on.
  *
+ * A repository's dispatcher runs it as its `coverage-gate` tool, with the
+ * arguments after the name, as in:
+ *
  *   coverage-gate --base origin/main --scale 1 --of 5 --reports artifacts \
  *     [--comment coverage-comment.json --pr 123]
  *   coverage-gate --full --default-branch --of 30 --reports artifacts

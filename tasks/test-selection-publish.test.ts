@@ -28,7 +28,7 @@ describe("test-selection-publish", () => {
       expect(code).toBe(2);
       expect(new TextDecoder().decode(stdout)).toBe("");
       expect(new TextDecoder().decode(stderr)).toContain(
-        "usage: test-selection-publish",
+        "usage: publish ",
       );
     });
   });

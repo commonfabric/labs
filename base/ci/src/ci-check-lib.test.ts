@@ -20,7 +20,7 @@ import {
   isNotFound,
 } from "./ci-check-lib.ts";
 import { dirname, join } from "@std/path";
-import { buildZip } from "@commonfabric/test-support/zip-testing";
+import { buildZipForTestingOnly } from "./for-testing-only.ts";
 import { test } from "@commonfabric/test-support/test";
 
 /** The repository every request in these cases is about. */
@@ -771,7 +771,7 @@ async function withArtifactZip<T>(
 }
 
 test("downloadAndExtractArtifact unpacks the artifact it downloads", async () => {
-  const zip = await buildZip(
+  const zip = await buildZipForTestingOnly(
     "records.json",
     new TextEncoder().encode('{"ok":true}'),
     0,
@@ -1023,7 +1023,11 @@ test("downloadAndExtractArtifact keeps only the directory of an artifact it unpa
   assertEquals(await artifactDirectories(prefix), []);
 
   const directory = await withArtifactZip(
-    await buildZip("records.json", new TextEncoder().encode("{}"), 0),
+    await buildZipForTestingOnly(
+      "records.json",
+      new TextEncoder().encode("{}"),
+      0,
+    ),
     () => downloadAndExtractArtifact(BAKERY, 9, prefix),
   );
   assertExists(directory);

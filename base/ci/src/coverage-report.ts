@@ -252,8 +252,6 @@ export async function report(
   const figures: CoverageFigures = {
     groups: await repositoryFigures(options, reports, sources),
     sets: await measuredSetFigures(options, repository),
-    // The figures name the incomparable mark `cold`, as the records already
-    // in the store do, so that those records read the same as these.
     cold: reports.incomparable,
   };
   // A mark with no figure beside it qualifies nothing.

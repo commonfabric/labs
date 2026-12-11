@@ -359,9 +359,9 @@ describe("reading the lane's command line", () => {
     expect(result.code).toBe(2);
     const stderr = new TextDecoder().decode(result.stderr);
     expect(stderr).toContain(shuffleNotice(7));
-    expect(stderr).toContain("usage: ci-lane");
+    expect(stderr).toContain("usage: lane ");
     expect(stderr.indexOf(shuffleNotice(7))).toBeLessThan(
-      stderr.indexOf("usage: ci-lane"),
+      stderr.indexOf("usage: lane "),
     );
   });
 
@@ -8367,6 +8367,36 @@ describe("the summary a lane ends with", () => {
     ]);
     expect(passing.rerun).toBeUndefined();
     expect(asked).toEqual(["local", "remote"]);
+  });
+
+  it("returns every failing test without a command, and warns, when the lookup throws", async () => {
+    const lookup = () => Promise.reject(new Error("no workspace"));
+    const first = { record: record("unit", "runner", "first", "fail") };
+    const second = { record: record("pattern", "runner", "second", "fail") };
+    const passing: TestResult = {
+      record: record("unit", "runner", "passed", "pass"),
+    };
+    const warnings: unknown[][] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    let failing: TestResult[];
+    try {
+      failing = await rerunCommands(lookup)([first, passing, second]);
+    } finally {
+      console.warn = warn;
+    }
+
+    expect(failing).toEqual([
+      { record: first.record },
+      { record: second.record },
+    ]);
+    expect(passing).toEqual({
+      record: record("unit", "runner", "passed", "pass"),
+    });
+    expect(warnings).toHaveLength(2);
+    expect(String(warnings[0]![0])).toContain(
+      testIdentityKey(first.record.test),
+    );
   });
 
   it("keeps a failure the lane fails for over any other outcome of its test", () => {

@@ -15,8 +15,7 @@
     "./remove-directory": "./src/remove-directory.ts",
     "./shuffle": "./src/shuffle.ts",
     "./stuck-net": "./test/stuck-net.ts",
-    "./test": "./src/testing.ts",
-    "./zip-testing": "./src/zip-testing.ts"
+    "./test": "./src/testing.ts"
   },
   "tasks": {
     "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",

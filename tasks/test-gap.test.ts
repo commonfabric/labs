@@ -22,7 +22,10 @@ import type {
   ManifestEntry,
 } from "@commonfabric/ci/selection/manifest";
 import type { Plan } from "@commonfabric/ci/selection/plan";
-import { sampleEntry, sampleManifest } from "@commonfabric/ci/for-testing-only";
+import {
+  sampleEntryForTestingOnly,
+  sampleManifestForTestingOnly,
+} from "@commonfabric/ci/for-testing-only";
 import { testTitle } from "@commonfabric/ci/test-summary";
 import type { Suite } from "@commonfabric/ci/suite";
 import {
@@ -60,7 +63,11 @@ function entry(
   unit: string,
   fields: Partial<ManifestEntry> = {},
 ): ManifestEntry {
-  return sampleEntry(test(name), { suite: "bakery", unit, ...fields });
+  return sampleEntryForTestingOnly(test(name), {
+    suite: "bakery",
+    unit,
+    ...fields,
+  });
 }
 
 /** A pull request's plan running exactly `entries`, in one lane. */
@@ -352,14 +359,14 @@ describe("test-gap", () => {
   describe("setupCosts()", () => {
     it("returns what opening a capability costs, and what building its binary costs where it builds one", () => {
       const costs = setupCosts(
-        sampleManifest({
+        sampleManifestForTestingOnly({
           entries: [
-            sampleEntry(test("build-binary toolshed"), {
+            sampleEntryForTestingOnly(test("build-binary toolshed"), {
               suite: "binaries-opposite",
               unit: "toolshed",
               cost: 90,
             }),
-            sampleEntry(test("build-binary cf"), {
+            sampleEntryForTestingOnly(test("build-binary cf"), {
               suite: "binaries",
               unit: "cf",
               cost: 70,
@@ -488,7 +495,7 @@ describe("test-gap", () => {
     });
     const far = entry("far > runs", "far.test.ts", { score: 0.9 });
     const unreached = entry("unreached > runs", "unreached.test.ts");
-    const manifest = sampleManifest({
+    const manifest = sampleManifestForTestingOnly({
       entries: [near, shared, sharedRun, valuable, far, unreached],
     });
     const reached = new Map([
@@ -550,7 +557,7 @@ describe("test-gap", () => {
         score: 1,
       });
       const result = gapOf({
-        manifest: sampleManifest({ entries: [costly, near] }),
+        manifest: sampleManifestForTestingOnly({ entries: [costly, near] }),
         suites: [bakery({})],
         ci: running([]),
         reached: new Map([
@@ -567,7 +574,7 @@ describe("test-gap", () => {
 
     it("sets apart a unit whose suite shares the checkout with its owner's servers", () => {
       const result = gapOf({
-        manifest: sampleManifest({ entries: [near] }),
+        manifest: sampleManifestForTestingOnly({ entries: [near] }),
         suites: [bakery({}, {}, ["local-dev-servers"])],
         ci: running([]),
         reached: new Map([["bakery\tnear.test.ts", 1]]),
@@ -589,7 +596,7 @@ describe("test-gap", () => {
         cost: 500,
       });
       const result = gapOf({
-        manifest: sampleManifest({ entries: [fusing, near] }),
+        manifest: sampleManifestForTestingOnly({ entries: [fusing, near] }),
         suites: [fused, bakery({})],
         ci: running([]),
         reached: new Map([
@@ -608,7 +615,7 @@ describe("test-gap", () => {
 
     it("charges the setup of the capabilities the run opens", () => {
       const result = gapOf({
-        manifest: sampleManifest({
+        manifest: sampleManifestForTestingOnly({
           entries: [near],
           calibration: {
             setupCost: { toolshed: 20, fuse: 1000 },
@@ -726,7 +733,7 @@ describe("test-gap", () => {
       stop = new LaneStop(),
       registry: ReadonlyMap<string, Capability> = CAPABILITIES,
     ): Promise<GapRun> {
-      const manifest = sampleManifest({
+      const manifest = sampleManifestForTestingOnly({
         entries: [passing, failing, flaky, beside],
         withheld: [{ test: flaky.test, suite: "bakery", reason: "flaky" }],
       });
@@ -918,7 +925,7 @@ describe("test-gap", () => {
         registry: ReadonlyMap<string, Capability>,
       ): Promise<GapRun> {
         const suite = bakery(units, {}, ["toolshed-baked"]);
-        const manifest = sampleManifest({ entries: [passing] });
+        const manifest = sampleManifestForTestingOnly({ entries: [passing] });
         return runGap(gapOver(manifest, ["good.test.ts"]), {
           root,
           base: "HEAD",
@@ -1280,7 +1287,9 @@ describe("test-gap", () => {
       main(args, root, {
         manifest: () =>
           Promise.resolve({
-            manifest: sampleManifest({ entries: [reachedTest, apartTest] }),
+            manifest: sampleManifestForTestingOnly({
+              entries: [reachedTest, apartTest],
+            }),
           }),
         repository: {
           ...LABS,
@@ -1360,7 +1369,7 @@ describe("test-gap", () => {
       const passed = await main(["--base", "base", "--seconds", "5000"], root, {
         manifest: () =>
           Promise.resolve({
-            manifest: sampleManifest({
+            manifest: sampleManifestForTestingOnly({
               entries: [reachedTest, apartTest],
               withheld: [{
                 test: reachedTest.test,

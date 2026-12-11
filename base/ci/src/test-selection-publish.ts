@@ -2,9 +2,9 @@
  * The publisher: reads the record store, folds what is new into a rolling
  * aggregate, scores everything, and creates one manifest object.
  *
- *   test-selection-publish [--days N] [--bootstrap] [--out <dir>]
+ *   publish [--days N] [--bootstrap] [--out <dir>]
  *     [--dry-run] [--concurrency N]
- *   test-selection-publish --create <dir>
+ *   publish --create <dir>
  *
  * `--create <dir>` creates the manifest and the aggregate a
  * `--dry-run --out <dir>` run wrote, and reads nothing else. The fold
@@ -765,7 +765,7 @@ export async function main(
   const options = parseArgs(args, dials);
   if (options === undefined) {
     console.error(
-      "usage: test-selection-publish [--days N] [--bootstrap] " +
+      "usage: publish [--days N] [--bootstrap] " +
         "[--out <dir>] [--dry-run] [--concurrency N] | --create <dir>",
     );
     return 2;
