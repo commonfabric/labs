@@ -1188,15 +1188,20 @@ export class Scheduler {
   /**
    * Waits out the throttle and debounce windows holding back runs of work an
    * effect observes. Resolves `true` once an idle episode has ended after the
-   * last of those windows closed or none of those runs is held any longer.
-   * Resolves `false` when no such run is held, or when no wake is armed to
-   * end one or the scheduler is disposed before that, so a caller that
-   * repeats it while it resolves `true` cannot spin. A window on a re-run of
-   * an already-ran computation lets `idle()` pass.
+   * last of those windows closed or none of those runs is held any longer,
+   * and at once when a window closed since the caller found the scheduler
+   * idle, so that work is runnable now. Resolves `false` when no such run is
+   * held, or when no wake is armed to end one or the scheduler is disposed
+   * before that, so a caller that repeats it while it resolves `true` cannot
+   * spin. `idle()` does not wait for a re-run of an already-ran computation
+   * that a window holds back.
    */
   async waitOutWindows(): Promise<boolean> {
     if (this.#disposed) return false;
-    const { windowHeld } = assessPullWork(this.#pullSchedulingState);
+    const { runnableNow, windowHeld } = assessPullWork(
+      this.#pullSchedulingState,
+    );
+    if (runnableNow) return true;
     if (windowHeld === undefined) return false;
     let until = -Infinity;
     for (const closesAt of windowHeld.values()) {

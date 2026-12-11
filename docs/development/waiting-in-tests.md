@@ -611,10 +611,10 @@ that demand while `runtime.settled()` waits for the work the demand set going.
 Holding it across the wait is what keeps the built-in's cascade alive long
 enough to reach the assertion. The wait also covers a re-run the demand is
 owed but a throttle or debounce window holds back, as a `wish` is held after
-its inputs change; `idle()` lets such a re-run pass. Then the assertion is
-read, once, and reported. With nothing in flight and no window open, the wait
-returns at once, so an assertion that is false on its own terms is reported as
-fast as one that never waited.
+its inputs change; `idle()` does not wait for such a re-run. Then the
+assertion is read, once, and reported. With nothing in flight and no window
+open, the wait returns at once, so an assertion that is false on its own terms
+is reported as fast as one that never waited.
 
 `Cell.pull()` is what makes a single read enough, over a scope worth stating.
 It subscribes an effect that reads the cell, awaits `scheduler.idle()`, drives

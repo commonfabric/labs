@@ -2743,7 +2743,10 @@ export class Runtime {
    * This is `settled()` narrowed to a single run. The narrowing matters where
    * `settled()` cannot be used at all: a caller that is itself running inside
    * tracked work — an LLM tool call, which runs inside its turn's promise —
-   * would wait on the promise it is inside.
+   * would wait on the promise it is inside. Unlike `settled()`, it does not
+   * wait out the throttle and debounce windows that hold back an observed
+   * re-run: it has no round bound, so a loop that keeps re-arming a window
+   * would hold it for good.
    *
    * The answer it gives is "this run is doing nothing further", which is what
    * distinguishes a run that finished having written nothing from one still
