@@ -393,7 +393,12 @@ branch label, and what the callee adds stays after it returns.
   faults, the event that caused it is refused with it and nothing of
   either is committed, and the refusal names the sent event's site
   (LABEL-88). Sent events that send again run the same way, within the
-  originating event's fuel. A sent event whose target is in another space
+  originating event's fuel. Evidence of a person's gesture that the
+  originating event carries is given to the commit check of a sent event,
+  for the value and the destination the evidence names and for nothing
+  else (LABEL-76), so a gesture on one instance's surface can release a
+  write that another instance's handler makes for it (LABEL-94). A sent
+  event whose target is in another space
   is a separate event there
   ([Across spaces and servers](12-across-spaces-and-servers.md)). This
   requirement is proposed, and is a row of
