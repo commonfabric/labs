@@ -178,7 +178,8 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F23 | The same 100,000 vectors as values in an ordinary table led by class, the viewer's 50,000 read from the file and scanned in Rust with the arithmetic of SEARCH-23 |
   | F24 | Delivering 50 plans: reading 50 verified plans of the workload's median size from SQLite by hash, sending them in one response, and decoding and checking each in a browser |
   | F25 | Comparing two stored shapes of 20 fields each, field by field, by name, type, and the two marks of DATA-34 |
-  | F26 | One edit to a text of 100,000 characters held in SQLite: writing the changed text and one record of the edit, and moving the anchors after the edit's offset among 400, found through an index on text and offset |
+  | F26 | One edit to a text of 100,000 characters held in SQLite, in a transaction of its own without a sync: writing the changed text and one record of the edit, and moving the anchors after the edit's offset among 400, found through an index on text and offset |
+  | F29 | Inserting two anchors into a table of 400 with an index on text and offset, in a transaction of its own without a sync |
   | F27 | Applying one remote change to a CodeMirror document of 100,000 characters in a browser, with 200 highlighted ranges, to the next frame |
   | F28 | Relaying one message of 100 bytes from one socket to four others in one server process, and drawing one caret in a CodeMirror document in the receiving browser |
 
@@ -227,9 +228,9 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Adding a topic of a plan the space does not hold | F5 + F6 + F25 |
   | Shared edit of a topic of a plan the second viewer's client does not hold | F16 + F5 + F6 + F15 |
   | A person's own keystroke shown in their editor | F27, for a local change |
-  | An edit, durable on the server, with the anchors after it moved | F26 with one sync |
-  | One person's edit shown in another person's editor | F16 + F26 with one sync + F27 |
-  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F27. The comment writes one row and two anchors and changes no text. |
+  | An edit, durable on the server, with the anchors after it moved | F26 + F6. F6 is the event's row, the log record, and the sync. |
+  | One person's edit shown in another person's editor | F16 + F26 + F6 + F27 |
+  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F29 + F27. The comment writes one row and two anchors and changes no text. |
   | Cold open of the note to an editor that accepts typing | F16 + F9 + F1 in SQLite + F17 |
   | A caret shown in another person's editor | F16 + F28. Nothing is stored, so no commit is in the floor. |
 
