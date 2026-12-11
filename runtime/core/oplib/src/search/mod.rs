@@ -25,6 +25,16 @@ pub struct Hit {
 
 /// Compute normalized-query IDF from viewer-readable document counts.
 pub fn inverse_frequencies(rows: usize, documents: &[usize]) -> Result<Vec<f64>, Fault> {
+    inverse_frequencies_with_fuel(rows, documents, &mut Fuel::new(u64::MAX))
+}
+
+/// Computes IDF with a budget for every document count and logarithm.
+pub fn inverse_frequencies_with_fuel(
+    rows: usize,
+    documents: &[usize],
+    fuel: &mut Fuel,
+) -> Result<Vec<f64>, Fault> {
+    fuel.charge((documents.len() as u64).max(1))?;
     documents
         .iter()
         .map(|count| {
@@ -49,6 +59,11 @@ pub fn bm25(
     fuel: &mut Fuel,
 ) -> Result<f64, Fault> {
     let fields = lengths.len();
+    fuel.charge(
+        (frequencies.len() as u64)
+            .saturating_add(fields as u64)
+            .max(1),
+    )?;
     if averages.len() != fields
         || weights.len() != fields
         || inverse.len() != frequencies.len()
@@ -93,14 +108,28 @@ pub fn search_text(
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
     }
-    let prefix = options.prefix.then(|| query.last().unwrap().term.as_str());
     let mut terms = Vec::new();
-    for token in &query {
-        if !terms.contains(&token.term.as_str()) {
-            terms.push(token.term.as_str());
+    for (index, token) in query.iter().enumerate() {
+        let term = (
+            token.term.as_str(),
+            options.prefix && index == query.len() - 1,
+        );
+        let mut seen = false;
+        for existing in &terms {
+            fuel.charge(token.term.len().max(1) as u64)?;
+            if term == *existing {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            fuel.charge(1)?;
+            terms.push(term);
         }
     }
     let fields = rows[0].len();
+    let field_work = (fields as u64).saturating_add(rows.len() as u64).max(1);
+    fuel.charge(field_work)?;
     let defaults = vec![1.0; fields];
     let weights = options.weights.as_deref().unwrap_or(&defaults);
     if weights.len() != fields
@@ -114,6 +143,13 @@ pub fn search_text(
         return Err(Fault::Range);
     }
 
+    let cells = rows
+        .len()
+        .checked_mul(fields.max(1))
+        .and_then(|size| size.checked_mul(terms.len().max(1)))
+        .filter(|&size| size <= crate::collections::MAX_VALUE_BYTES / 32)
+        .ok_or(Fault::Range)?;
+    fuel.charge((cells as u64).max(1))?;
     let mut totals = vec![0; fields];
     let mut documents = vec![0; terms.len()];
     let mut analyzed = Vec::with_capacity(rows.len());
@@ -126,14 +162,14 @@ pub fn search_text(
             let count = tokens.len();
             lengths.push(count);
             totals[field] += count;
-            fuel.charge((terms.len() as u64).saturating_mul(count as u64))?;
             for token in tokens {
                 let mut matched = false;
-                for (index, term) in terms.iter().enumerate() {
-                    let found = if Some(*term) == prefix {
+                for (index, (term, prefix)) in terms.iter().copied().enumerate() {
+                    fuel.charge((term.len() as u64).saturating_mul(2).max(1))?;
+                    let found = if prefix {
                         token.term.starts_with(term)
                     } else {
-                        token.term == *term
+                        token.term == term
                     };
                     if found {
                         counts[index][field] += 1;
@@ -141,6 +177,7 @@ pub fn search_text(
                     }
                 }
                 if matched {
+                    fuel.charge(3)?;
                     spans.push(Span {
                         field,
                         start: token.start,
@@ -162,7 +199,7 @@ pub fn search_text(
         .iter()
         .map(|total| *total as f64 / rows.len() as f64)
         .collect::<Vec<_>>();
-    let inverse = inverse_frequencies(rows.len(), &documents)?;
+    let inverse = inverse_frequencies_with_fuel(rows.len(), &documents, fuel)?;
     let mut hits = Vec::new();
     for (position, row) in analyzed.into_iter().enumerate() {
         if row.spans.is_empty()
@@ -188,6 +225,8 @@ pub fn search_text(
             spans: row.spans,
         });
     }
+    let comparisons = hits.len() as u64 * u64::from(hits.len().next_power_of_two().ilog2());
+    fuel.charge(comparisons)?;
     hits.sort_by(|left, right| {
         right
             .score

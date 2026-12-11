@@ -4,7 +4,7 @@ use crate::value::ScalarValue;
 
 use super::{Data, Error, Result, UNDEFINED, boolean};
 
-fn truthy(data: &Data) -> bool {
+pub(super) fn truthy(data: &Data) -> bool {
     match data {
         Data::Null | Data::Scalar(ScalarValue::Unit) => false,
         Data::Scalar(ScalarValue::Bool(value)) => *value,

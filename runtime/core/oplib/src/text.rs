@@ -6,6 +6,64 @@ use super::{Fault, Fuel};
 
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 
+struct ReplacementOutput {
+    units: Vec<u16>,
+    limit: usize,
+    width: usize,
+}
+
+impl ReplacementOutput {
+    fn append_slice(&mut self, units: &[u16], fuel: &mut Fuel) -> Result<(), Fault> {
+        self.append(units.len(), units.iter().copied(), fuel)
+    }
+
+    /// Checks capacity and charges fuel before consuming the code units.
+    fn append(
+        &mut self,
+        length: usize,
+        units: impl Iterator<Item = u16>,
+        fuel: &mut Fuel,
+    ) -> Result<(), Fault> {
+        if length > self.limit - self.units.len() {
+            return Err(Fault::Range);
+        }
+        fuel.charge((length * self.width) as u64)?;
+        self.units.extend(units);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_callback_result_exceeds_capacity_remaining_after_the_prefix() {
+        let mut replacement = Some(Text::from("x".repeat(MAX_OUTPUT / 3).as_str()));
+        let result = Text::from("ab").replace_with(
+            &Text::from("b"),
+            false,
+            &mut Fuel::new(MAX_OUTPUT as u64 * 2),
+            |_, _, _, _| Ok(replacement.take().unwrap()),
+        );
+        assert_eq!(result, Err(Fault::Range));
+    }
+
+    #[test]
+    fn oversized_replacement_code_units_are_never_consumed() {
+        let mut output = ReplacementOutput {
+            units: vec![u16::from(b'a')],
+            limit: 2,
+            width: 3,
+        };
+        let units = std::iter::from_fn(|| panic!("expanded an oversized replacement"));
+        assert_eq!(
+            output.append(2, units, &mut Fuel::new(10)),
+            Err(Fault::Range)
+        );
+    }
+}
+
 /// A JavaScript string, including unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Text {
@@ -247,6 +305,10 @@ impl Text {
         if self.ascii {
             return self.bytes.iter().map(|&byte| u16::from(byte)).collect();
         }
+        self.utf16_units().collect()
+    }
+
+    fn utf16_units(&self) -> impl Iterator<Item = u16> + '_ {
         self.points()
             .flat_map(|(point, _)| {
                 if point <= 0xffff {
@@ -260,7 +322,6 @@ impl Text {
                 }
             })
             .flatten()
-            .collect()
     }
 
     /// Returns the number of UTF-16 code units.
@@ -631,61 +692,112 @@ impl Text {
         self.charge(fuel)?;
         needle.charge(fuel)?;
         replacement.charge(fuel)?;
-        let source = self.to_utf16();
         let needle = needle.to_utf16();
         let substitution = replacement.to_utf16();
-        let mut output = Vec::new();
         let width = if self.ascii && replacement.ascii {
             1
         } else {
             3
         };
         let output_limit = max_units.min(MAX_OUTPUT / width);
-        let mut append = |units: &[u16], fuel: &mut Fuel| {
-            if output.len().saturating_add(units.len()) > output_limit {
-                return Err(Fault::Range);
-            }
-            fuel.charge((units.len() * width) as u64)?;
-            output.extend_from_slice(units);
-            Ok(())
-        };
-
-        let mut previous = 0;
-        nonoverlapping_matches(&source, &needle, |index| {
-            append(&source[previous..index], fuel)?;
-            let end = index + needle.len();
-            let mut rest = substitution.as_slice();
-            while let Some((unit, tail)) = rest.split_first() {
-                // Even empty substitutions consume template processing fuel.
-                fuel.charge(1)?;
-                rest = tail;
-                let resolved = if *unit == u16::from(b'$') {
-                    match tail
-                        .first()
-                        .copied()
-                        .and_then(|unit| u8::try_from(unit).ok())
-                    {
-                        Some(b'$') => Some(std::slice::from_ref(unit)),
-                        Some(b'&') => Some(&source[index..end]),
-                        Some(b'`') => Some(&source[..index]),
-                        Some(b'\'') => Some(&source[end..]),
-                        _ => None,
+        self.replacing(
+            &needle,
+            all,
+            output_limit,
+            width,
+            fuel,
+            |source, index, end, output, fuel| {
+                let mut rest = substitution.as_slice();
+                while let Some((unit, tail)) = rest.split_first() {
+                    // Even empty substitutions consume template processing fuel.
+                    fuel.charge(1)?;
+                    rest = tail;
+                    let resolved = if *unit == u16::from(b'$') {
+                        match tail
+                            .first()
+                            .copied()
+                            .and_then(|unit| u8::try_from(unit).ok())
+                        {
+                            Some(b'$') => Some(std::slice::from_ref(unit)),
+                            Some(b'&') => Some(&source[index..end]),
+                            Some(b'`') => Some(&source[..index]),
+                            Some(b'\'') => Some(&source[end..]),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(resolved) = resolved {
+                        output.append_slice(resolved, fuel)?;
+                        rest = &rest[1..];
+                    } else {
+                        output.append_slice(std::slice::from_ref(unit), fuel)?;
                     }
-                } else {
-                    None
-                };
-                if let Some(resolved) = resolved {
-                    append(resolved, fuel)?;
-                    rest = &rest[1..];
-                } else {
-                    append(std::slice::from_ref(unit), fuel)?;
                 }
-            }
+                Ok(())
+            },
+        )
+    }
+
+    /// Replaces literal matches with the result of a pure callback. The
+    /// callback receives the matched units, their UTF-16 offset, and the
+    /// source units, and uses the same fuel budget.
+    pub fn replace_with(
+        &self,
+        needle: &Self,
+        all: bool,
+        fuel: &mut Fuel,
+        mut replace: impl FnMut(&[u16], usize, &[u16], &mut Fuel) -> Result<Self, Fault>,
+    ) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        let needle = needle.to_utf16();
+        self.replacing(
+            &needle,
+            all,
+            MAX_OUTPUT / 3,
+            3,
+            fuel,
+            |source, index, end, output, fuel| {
+                fuel.charge(1)?;
+                let result = replace(&source[index..end], index, source, fuel)?;
+                let length = result.length(fuel)?;
+                output.append(length, result.utf16_units(), fuel)
+            },
+        )
+    }
+
+    fn replacing(
+        &self,
+        needle: &[u16],
+        all: bool,
+        output_limit: usize,
+        width: usize,
+        fuel: &mut Fuel,
+        mut replace: impl FnMut(
+            &[u16],
+            usize,
+            usize,
+            &mut ReplacementOutput,
+            &mut Fuel,
+        ) -> Result<(), Fault>,
+    ) -> Result<Self, Fault> {
+        let source = self.to_utf16();
+        let mut output = ReplacementOutput {
+            units: Vec::new(),
+            limit: output_limit,
+            width,
+        };
+        let mut previous = 0;
+        nonoverlapping_matches(&source, needle, |index| {
+            output.append_slice(&source[previous..index], fuel)?;
+            let end = index + needle.len();
+            replace(&source, index, end, &mut output, fuel)?;
             previous = end;
             Ok(all)
         })?;
-        append(&source[previous..], fuel)?;
-        Ok(Self::from_utf16(&output))
+        output.append_slice(&source[previous..], fuel)?;
+        Ok(Self::from_utf16(&output.units))
     }
 
     /// Applies default Unicode casing, preserving unpaired surrogates.

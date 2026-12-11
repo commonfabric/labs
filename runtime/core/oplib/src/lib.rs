@@ -10,6 +10,9 @@ pub mod tokenize;
 pub mod value;
 pub mod vector;
 
+#[cfg(feature = "text")]
+pub use collections::validate_regexp;
+
 /// An operation failed before producing a value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Fault {

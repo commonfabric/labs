@@ -97,10 +97,17 @@ add(
   () => fault(() => "a".repeat(-1), "RangeError"),
 );
 for (
-  const pair of [["\ue000", "𝄞"], ["\ud800", "\ufffd"], ["a", "a"], [
-    "ac",
-    "ab",
-  ]]
+  const pair of [
+    ["\ue000", "𝄞"],
+    ["\uffff", "𐀀"],
+    ["\udfff", "\ue000"],
+    ["\ud800", "\ufffd"],
+    ["a", "a"],
+    [
+      "ac",
+      "ab",
+    ],
+  ]
 ) {
   const [left, right] = pair;
   operators("string", pair, {
@@ -111,6 +118,19 @@ for (
   });
 }
 
+for (const form of ["NFC", "NFD", "NFKC", "NFKD"] as const) {
+  const value = "ÅA\u0315\u0300\ud800ﬃ𝄞";
+  add("string", "normalize", [value, form], () => value.normalize(form));
+}
+add(
+  "string",
+  "sort",
+  ["𝄞", "\uffff", "\ud800", "\ue000", "\udfff", "", "a", "a\u0000"],
+  () =>
+    ["𝄞", "\uffff", "\ud800", "\ue000", "\udfff", "", "a", "a\u0000"]
+      .sort(utf8Compare),
+);
+
 for (
   const [source, flags, input] of [
     ["^(?<letter>[a-z])(.?)$", "iu", "A𝄞"],
@@ -119,11 +139,24 @@ for (
     ["\\bcat\\b", "", "scatter cat"],
     ["(ab|a)b", "", "ab"],
     ["^x", "", "ax"],
+    ["[\\w\\d]{2,4}?", "giu", "K3 abcd"],
+    ["[\\S]\\s+\\x78", "", "f x"],
+    ["\\uD834\\uDD1E|\\u{1F600}", "gu", "x𝄞😀"],
+    ["[\\p{ASCII_Hex_Digit}\\P{ASCII}]+", "gu", "xAß𝄞!"],
+    ["(?:)", "gu", "𝄞"],
+    ["(?:ab){1,2}?", "g", "abab"],
+    ["((a)|(b))+", "g", "ab"],
+    ["a", "", "a\ud800bc"],
   ]
 ) {
   const expression = () => new RegExp(source, flags);
   const matches = (match: RegExpMatchArray | null) =>
-    match && { match: [...match], index: match.index, groups: match.groups };
+    match && {
+      match: [...match],
+      index: match.index,
+      input: match.input,
+      groups: match.groups,
+    };
   operators("regexp", [source, flags, input], {
     test: () => expression().test(input),
     exec: () => matches(expression().exec(input)),
@@ -155,6 +188,44 @@ for (
     );
   }
 }
+
+for (
+  const [source, input, limit] of [
+    [",", "a,b,c", 0],
+    [",", "a,b,c", 1],
+    ["(,)(b)", "a,bc", 2],
+    [",", "a,b,c", 10],
+    [",", "a,b,c", undefined],
+    [",", "a,b,c", 2.9],
+    [",", "a,b,c", 2 ** 32 + 1],
+    [",", "a,b,c", NaN],
+  ] as const
+) {
+  add(
+    "regexp",
+    "split",
+    [source, "", input, limit],
+    () => input.split(new RegExp(source), limit),
+  );
+}
+
+const callbackSource = "𝄞a";
+add(
+  "string",
+  "replace callback",
+  [callbackSource, "a"],
+  () => callbackSource.replace("a", (match, index) => `$${index}:${match}`),
+);
+add(
+  "regexp",
+  "replacement callback",
+  ["(?<digit>[0-9])", "g", "𝄞2_3"],
+  () =>
+    "𝄞2_3".replace(
+      /(?<digit>[0-9])/g,
+      (_match, digit, index) => `$${index}:${digit}`,
+    ),
+);
 
 const negativeZero = -0;
 for (
@@ -208,13 +279,29 @@ for (
     max: () => Math.max(n, -0),
   });
 }
-add("number", "toString", [127, 16], () => (127).toString(16));
+for (
+  const [value, radix] of [
+    [127, 16],
+    [1.25, 3],
+    [2 ** 60, 3],
+    [0.1, 7],
+    [0.5, 6],
+    [Number.MIN_VALUE, 3],
+    [Number.MAX_VALUE, 36],
+  ]
+) {
+  add("number", "toString", [value, radix], () => value.toString(radix));
+}
 for (
   const input of ["", " -0 ", "12.3e1tail", "0x20", "n/a", "9007199254740993"]
 ) {
   add("number", "Number(x)", [input], () => Number(input));
   add("number", "parseFloat", [input], () => Number.parseFloat(input));
   add("number", "parseInt", [input, 16], () => Number.parseInt(input, 16));
+}
+
+for (const value of [false, true, undefined, 2n ** 60n] as const) {
+  add("number", "Number(scalar)", [value], () => Number(value));
 }
 
 const zero = 0;
@@ -286,6 +373,44 @@ for (const value of ["-9223372036854775808", "9223372036854775808", "1.5"]) {
     if (value === "9223372036854775808") return fault(evaluate, "RangeError");
     return evaluate();
   });
+}
+
+for (
+  const [value, expectedFault] of [
+    [-0, false],
+    [-(2 ** 63), false],
+    [2 ** 63, true],
+    [1.5, true],
+    [NaN, true],
+  ] as const
+) {
+  add("bigint", "BigInt(number)", [value], () => {
+    if (!expectedFault) return bounded(BigInt(value));
+    return fault(() => bounded(BigInt(value)), "RangeError");
+  });
+}
+for (const [left, right] of [[2n, 62n], [-2n, 63n], [-7n, -2n]] as const) {
+  for (
+    const [op, evaluate] of [
+      ["**", () => bounded(left ** right)],
+      ["<<", () => bounded(left << right)],
+      [">>", () => bounded(left >> right)],
+    ] as const
+  ) {
+    add(
+      "bigint",
+      op,
+      [left, right],
+      () =>
+        (op === "**" && right < 0n) || (op === "<<" && right >= 62n)
+          ? fault(evaluate, "RangeError")
+          : evaluate(),
+    );
+  }
+}
+
+for (const value of [false, true, 2n ** 60n] as const) {
+  add("bigint", "BigInt(scalar)", [value], () => BigInt(value));
 }
 
 for (const left of [undefined, null, false, true, 0, "", 2, "x"]) {
@@ -392,6 +517,35 @@ add(
 add("array", "flat", [[1, [2, [3]]], 2], () => [1, [2, [3]]].flat(2));
 add("array", "join", [array, "|"], () => array.join("|"));
 
+add("array", "Array.from", ["𝄞\ud800x"], () => Array.from("𝄞\ud800x"));
+add(
+  "array",
+  "sort default",
+  [[3, 11, undefined, 2, -0]],
+  () =>
+    [3, 11, undefined, 2, -0].sort((left, right) =>
+      utf8Compare(String(left), String(right))
+    ),
+);
+add("array", "indexOf", [array, 1, -2], () => array.indexOf(1, -2));
+add(
+  "array",
+  "lastIndexOf",
+  [array, 1, undefined],
+  () => array.lastIndexOf(1, undefined),
+);
+add("array", "slice", [array, -2], () => array.slice(-2));
+add("array", "splice", [array, 2], () => {
+  const copy = [...array];
+  return { result: copy.splice(2), array: copy };
+});
+add(
+  "array",
+  "join",
+  [[undefined, -0, [1, undefined]]],
+  () => [undefined, -0, [1, undefined]].join(),
+);
+
 // Use distinct row identities and existing anchors. Durable admission and
 // duplicate-occurrence behavior are outside the plain-evaluation adapter.
 const initialRows = [{ id: "a", value: 10 }, { id: "b", value: 20 }, {
@@ -451,22 +605,25 @@ add(
 );
 
 const record = { b: 2, a: 1 };
-operators("record", [record], {
+const ordered = (fields: Record<string, unknown>) => ({
+  record: Object.entries(fields),
+});
+operators("record", [ordered(record)], {
   literal: () => ({ b: 2, a: 1 }),
-  "read a": () => record.a,
   spread: () => ({ ...record }),
-  destructure: () => {
-    const { a, ...rest } = record;
-    return { a, rest };
-  },
   "Object.keys": () => Object.keys(record),
   "Object.values": () => Object.values(record),
   "Object.entries": () => Object.entries(record),
 });
+add("record", "read", [ordered(record), "a"], () => record.a);
+add("record", "destructure", [ordered(record), "a"], () => {
+  const { a, ...rest } = record;
+  return { value: a, rest };
+});
 add(
   "record",
   "Object.assign",
-  [record, { a: 3 }],
+  [ordered(record), ordered({ a: 3 })],
   () => Object.assign({ ...record }, { a: 3 }),
 );
 
@@ -511,13 +668,36 @@ add(
   ["[1,]"],
   () => fault(() => JSON.parse("[1,]"), "SyntaxError"),
 );
-add("json", "stringify", [record], () => JSON.stringify(record));
+add("json", "stringify", [ordered(record)], () => JSON.stringify(record));
 add(
   "json",
   "stringify",
   [["\ud800", "𝄞", -0]],
   () => JSON.stringify(["\ud800", "𝄞", -0]),
 );
+
+for (
+  const [source, recordType] of [
+    ['{"n":-0,"nested":[true,null,{"s":"\\ud800"}],"n":2}', true],
+    ['["\\ud800","𝄞",-0,1e400]', false],
+    ['{"n": 1}', false],
+    ["[01]", false],
+  ] as const
+) {
+  add("json", "parse typed", [source, recordType], () => {
+    const parse = () => {
+      const value = JSON.parse(source);
+      const matches = recordType
+        ? value !== null && typeof value === "object" && !Array.isArray(value)
+        : Array.isArray(value);
+      if (!matches) throw new SyntaxError();
+      return value;
+    };
+    return source === '{"n": 1}' || source === "[01]"
+      ? fault(parse, "SyntaxError")
+      : parse();
+  });
+}
 
 for (
   const value of [
@@ -528,6 +708,7 @@ for (
     "",
     "\u0301A",
     "\u0130σΣς",
+    "й и\u0306",
   ]
 ) {
   add("search", "tokenize", [value], () => tokenizeForTestingOnly(value));

@@ -9,7 +9,11 @@ use super::{
 
 pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     let mut arguments = arguments.into_iter();
-    let Some(Data::Array(mut values)) = arguments.next() else {
+    let source = arguments.next().ok_or(Error::InvalidOperands)?;
+    if op == "Array.from" && arguments.len() == 0 {
+        return iterable(source, fuel).map(Data::Array);
+    }
+    let Data::Array(mut values) = source else {
         return Err(Error::InvalidOperands);
     };
     let rest = arguments.as_slice();
@@ -55,17 +59,36 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
                     .unwrap_or(UNDEFINED)
             }
         }
-        ("includes" | "indexOf" | "lastIndexOf", [needle]) => {
+        ("includes" | "indexOf" | "lastIndexOf", [needle, position @ ..])
+            if position.len() <= 1 =>
+        {
             if matches!(needle, Data::Array(_) | Data::Record(_)) {
                 return Err(Error::InvalidOperands);
             }
             let mut found = None;
             let needle_bytes = needle.weight()?;
-            for item in 0..length {
-                let index = if op == "lastIndexOf" {
-                    length - 1 - item
+            let position = position.first();
+            let backward = op == "lastIndexOf";
+            let start = if backward {
+                let index = position
+                    .map_or(Ok(length as f64), |value| optional_number(Some(value), 0.0))?;
+                let index = index.trunc();
+                if index < -(length as f64) || length == 0 {
+                    0
+                } else if index < 0.0 {
+                    (length as f64 + index) as usize + 1
                 } else {
-                    item
+                    (index as usize).min(length - 1) + 1
+                }
+            } else {
+                bound(optional_number(position, 0.0)?, length)
+            };
+            let count = if backward { start } else { length - start };
+            for item in 0..count {
+                let index = if backward {
+                    start - 1 - item
+                } else {
+                    start + item
                 };
                 let value = &values[index];
                 fuel.charge((value.weight()? + needle_bytes) as u64)?;
@@ -80,18 +103,8 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
                 Data::number(found.map_or(-1.0, |index| index as f64))
             }
         }
-        ("sortText", []) => {
-            let bytes = values
-                .iter()
-                .try_fold(0, |bytes, value| bytes_add(bytes, text(value)?.len() * 3))?;
-            // Charge key construction and a bounded comparison budget before sorting.
-            fuel.charge(bytes as u64 * 16 + length as u64 * 256)?;
-            let mut keys = values
-                .into_iter()
-                .map(|item| Ok((Text::from_utf16(text(&item)?), item)))
-                .collect::<Result<Vec<_>>>()?;
-            keys.sort_by(|(a, _), (b, _)| a.index_key().cmp(b.index_key()));
-            Data::Array(keys.into_iter().map(|(_, value)| value).collect())
+        ("sortText" | "sort" | "toSorted", []) => {
+            Data::Array(default_sort(values, op == "sortText", fuel)?)
         }
         ("reverse" | "toReversed", []) => {
             values.reverse();
@@ -105,14 +118,25 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             };
             array_with_part(values, result, "array")
         }
-        ("slice", [start, end]) => {
-            let start = bound(number(start)?, length);
-            let end = bound(number(end)?, length).max(start);
+        ("slice", limits) if limits.len() <= 2 => {
+            let start = bound(optional_number(limits.first(), 0.0)?, length);
+            let end = bound(optional_number(limits.get(1), length as f64)?, length).max(start);
             Data::Array(values.drain(start..end).collect())
         }
-        ("splice" | "toSpliced", [start, count, ..]) => {
-            let start = bound(number(start)?, length);
-            let count = (number(count)?.trunc().max(0.0) as usize).min(length - start);
+        ("splice" | "toSpliced", []) => {
+            if op == "splice" {
+                array_with_part(values, Data::Array(Vec::new()), "array")
+            } else {
+                Data::Array(values)
+            }
+        }
+        ("splice" | "toSpliced", [start, limits @ ..]) => {
+            let start = bound(optional_number(Some(start), 0.0)?, length);
+            let count = match limits.first() {
+                Some(count) => optional_number(Some(count), 0.0)?.trunc().max(0.0) as usize,
+                None => length - start,
+            }
+            .min(length - start);
             let inserted = arguments.skip(2);
             elements(length - count + inserted.len())?;
             let removed: Vec<_> = values.splice(start..start + count, inserted).collect();
@@ -176,8 +200,8 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             values[start..end].fill(item.clone());
             Data::Array(values)
         }
-        ("flat", [depth]) => {
-            let depth = number(depth)?.trunc().max(0.0) as usize;
+        ("flat", depth) if depth.len() <= 1 => {
+            let depth = optional_number(depth.first(), 1.0)?.trunc().max(0.0) as usize;
             if depth > MAX_DEPTH {
                 return Err(Fault::Range.into());
             }
@@ -185,18 +209,44 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             flatten(values, depth, &mut output)?;
             Data::Array(output)
         }
-        ("join", [separator]) => {
-            Data::Scalar(ScalarValue::String(join(values, text(separator)?, fuel)?))
+        ("join", separator) if separator.len() <= 1 => {
+            let separator = match separator.first() {
+                None | Some(&UNDEFINED) => &[u16::from(b',')],
+                Some(value) => text(value)?,
+            };
+            Data::Scalar(ScalarValue::String(join(values, separator, fuel)?))
         }
         (
             "literal" | "values" | "spread" | "length" | "keys" | "entries" | "destructure"
             | "index" | "at" | "includes" | "indexOf" | "lastIndexOf" | "reverse" | "toReversed"
-            | "pop" | "shift" | "slice" | "splice" | "toSpliced" | "with" | "fill" | "flat"
-            | "join",
+            | "pop" | "shift" | "slice" | "with" | "fill" | "flat" | "join",
             _,
         ) => return Err(Error::InvalidOperands),
         _ => return Err(Error::UnknownOperation),
     })
+}
+
+pub(super) fn iterable(source: Data, fuel: &mut Fuel) -> Result<Vec<Data>> {
+    match source {
+        Data::Array(items) => Ok(items),
+        Data::Scalar(ScalarValue::String(units)) => {
+            fuel.charge((units.len() as u64).max(1))?;
+            elements(char::decode_utf16(units.iter().copied()).count())?;
+            Ok(Text::from_utf16(&units)
+                .characters(fuel)?
+                .into_iter()
+                .map(|point| Data::Scalar(ScalarValue::String(point.to_utf16())))
+                .collect())
+        }
+        _ => Err(Error::InvalidOperands),
+    }
+}
+
+fn optional_number(value: Option<&Data>, default: f64) -> Result<f64> {
+    match value {
+        None | Some(&UNDEFINED) => Ok(default),
+        Some(value) => number(value),
+    }
 }
 
 fn index_in(index: f64, length: usize) -> Option<usize> {
@@ -236,6 +286,47 @@ fn flatten(input: Vec<Data>, depth: usize, output: &mut Vec<Data>) -> Result<()>
     Ok(())
 }
 
+fn default_sort(values: Vec<Data>, only_text: bool, fuel: &mut Fuel) -> Result<Vec<Data>> {
+    let mut keyed = Vec::with_capacity(values.len());
+    let mut key_bytes = 0;
+    for item in values {
+        let key = match item {
+            UNDEFINED if !only_text => None,
+            Data::Scalar(ScalarValue::String(ref units)) => {
+                key_bytes = bytes_add(key_bytes, units.len() * 3)?;
+                fuel.charge((units.len() as u64 * 3).max(1))?;
+                Some(Text::from_utf16(units))
+            }
+            _ if only_text => return Err(Error::InvalidOperands),
+            ref item => {
+                let units = if matches!(item, Data::Null) {
+                    "null".encode_utf16().collect()
+                } else {
+                    join(vec![item.clone()], &[u16::from(b',')], fuel)?
+                };
+                key_bytes = bytes_add(key_bytes, units.len() * 3)?;
+                fuel.charge((units.len() as u64 * 3).max(1))?;
+                Some(Text::from_utf16(&units))
+            }
+        };
+        keyed.push((key, Some(item)));
+    }
+    let mut indices: Vec<_> = (0..keyed.len()).collect();
+    let mut scratch = indices.clone();
+    super::callback::sort_indices(&mut indices, &mut scratch, &mut |left, right| {
+        fuel.charge(1)?;
+        match (&keyed[left].0, &keyed[right].0) {
+            (None, Some(_)) => Ok(true),
+            (Some(left), Some(right)) => Ok(left.compare(right, fuel)?.is_gt()),
+            _ => Ok(false),
+        }
+    })?;
+    Ok(indices
+        .into_iter()
+        .map(|index| keyed[index].1.take().expect("each index occurs once"))
+        .collect())
+}
+
 fn join(values: Vec<Data>, separator: &[u16], fuel: &mut Fuel) -> Result<Vec<u16>> {
     fn append(to: &mut Vec<u16>, part: &[u16], fuel: &mut Fuel) -> Result<()> {
         bytes_add(to.len() * 2, part.len() * 2)?;
@@ -261,7 +352,7 @@ fn join(values: Vec<Data>, separator: &[u16], fuel: &mut Fuel) -> Result<Vec<u16
                 .collect(),
             Data::Null | UNDEFINED => continue,
             Data::Array(items) => join(items, &[u16::from(b',')], fuel)?,
-            Data::Record(_) => return Err(Error::InvalidOperands),
+            Data::Record(_) => "[object Object]".encode_utf16().collect(),
         };
         append(&mut out, &units, fuel)?;
     }
