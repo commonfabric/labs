@@ -7,8 +7,8 @@
  * her retitle the title it is listed under, with no request recorded. Bob
  * reached the room by its link, so his chats don't list it: his message, his
  * reaction and his retitle each reach his manager and leave the room
- * unlisted. Once he opens the room and then forgets it, each of them leaves it
- * forgotten.
+ * unlisted, as does a join marked `messageAct` alone. Once he opens the room
+ * and then forgets it, each of them leaves it forgotten.
  */
 import {
   action,
@@ -116,6 +116,17 @@ const visitRoom = handler<unknown, VisitState>((_event, { joinRoom, room }) => {
   joinRoom.send({ room });
 });
 
+/**
+ * Tells the manager of a message the user sent in the room, in a join marked
+ * `messageAct` and not `ifListed`, as a client of its own might.
+ */
+const tellMessage = handler<unknown, VisitState>((
+  _event,
+  { joinRoom, room },
+) => {
+  joinRoom.send({ room, messageAct: true });
+});
+
 /** What `forgetRoom` is bound to. */
 interface ForgetState {
   /** The manager's catalog. */
@@ -191,6 +202,9 @@ interface ViewerOutput {
 
   /** Has the viewer's manager forget the room. */
   forget: Stream<unknown>;
+
+  /** Tells the viewer's manager of a message, marking it `messageAct` alone. */
+  tellMessage: Stream<unknown>;
 
   /** How many requests the viewer's manager has recorded. */
   requestCount: number;
@@ -270,6 +284,7 @@ const Viewer = pattern<ViewerInput, ViewerOutput>((input) => {
     setTitle: room.setTitle,
     visit: visitRoom({ joinRoom: manager.joinRoom, room: self }),
     forget: forgetRoom({ catalog, room: self, forget: manager.forget }),
+    tellMessage: tellMessage({ joinRoom: manager.joinRoom, room: self }),
     requestCount: computed(() => Object.keys(requests.get() ?? {}).length),
     joinCount: computed(() => joins.get()),
     entryState: computed(() => entry?.state),
@@ -358,6 +373,13 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     [TESTS]: [
       { await: "alice-wrote" },
       { assertion: assert(() => viewer.entryState === undefined) },
+      // A join marked `messageAct` alone is one a write sends too.
+      { action: viewer.tellMessage, event: {} },
+      {
+        assertion: assert(() =>
+          viewer.entryState === undefined && viewer.requestCount === 0
+        ),
+      },
       // A message, a reaction and a retitle each reach his manager, which
       // leaves the room unlisted and records no request.
       {
