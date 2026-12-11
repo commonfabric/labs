@@ -29,6 +29,7 @@ const AVAILABLE: TypeId = TypeId(30);
 const REASON: TypeId = TypeId(31);
 const TIME: TypeId = TypeId(32);
 const NULL: TypeId = TypeId(33);
+const OPTIONAL_NUMBER: TypeId = TypeId(37);
 const OCCURRENCES: RelationId = RelationId(1);
 const ORDER: FieldId = FieldId(1);
 const CONTRACT: InterfaceId = InterfaceId(0);
@@ -172,8 +173,17 @@ fn compounds(
     );
     let s = body.add(SetNew { values: vec![zero] }, Some(SET));
     let o = body.add(OptionalSome { value: integer }, Some(OPTIONAL_INT));
-    body.add(OptionalIsSome { value: o }, Some(BOOL));
-    body.add(OptionalGet { value: o }, Some(INT));
+    let present = body.add(OptionalIsSome { value: o }, Some(BOOL));
+    let mut some = Body::new(&[OPTIONAL_INT]);
+    some.add(OptionalGet { value: v(0) }, Some(INT));
+    body.add(
+        If {
+            condition: present,
+            yes: some.arm(&[o], yield_unit()),
+            no: Body::new(&[]).arm(&[], yield_unit()),
+        },
+        None,
+    );
     body.add(OptionalNone, Some(OPTIONAL_INT));
     let fields = vec![RecordEntry {
         field: FIELD.0,
@@ -209,7 +219,6 @@ fn compounds(
         },
         Some(BOOL),
     );
-    body.add(UnionGet { union: u, tag: 0 }, Some(INT));
     for (operation, ty) in [
         (ArrayLen { array: a }, INT),
         (
@@ -225,7 +234,7 @@ fn compounds(
                 array: a,
                 value: number,
             },
-            ARRAY_NUMBER,
+            INT,
         ),
         (
             ArraySet {
@@ -233,7 +242,7 @@ fn compounds(
                 index: zero,
                 value: number,
             },
-            ARRAY_NUMBER,
+            NUMBER,
         ),
         (
             ArraySlice {
@@ -244,8 +253,8 @@ fn compounds(
             ARRAY_NUMBER,
         ),
         (ArrayConcat { arrays: vec![a] }, ARRAY_NUMBER),
-        (ArrayPop { array: a }, ARRAY_NUMBER),
-        (ArrayShift { array: a }, ARRAY_NUMBER),
+        (ArrayPop { array: a }, OPTIONAL_NUMBER),
+        (ArrayShift { array: a }, OPTIONAL_NUMBER),
         (
             ArraySplice {
                 array: a,
@@ -678,6 +687,7 @@ fn inventory_types(plan: &mut ExecutablePlan) {
                 result: UNIT,
             },
         ),
+        (OPTIONAL_NUMBER, TypeDef::Optional { value: NUMBER }),
     ] {
         assert_eq!(add_type(plan, ty), id);
     }
@@ -1024,10 +1034,18 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
     for write in writes {
         body.add(write, None);
     }
+    let mut matching = Body::new(&[UNION]);
+    matching.add(
+        Operation::UnionGet {
+            union: v(0),
+            tag: 0,
+        },
+        Some(INT),
+    );
     body.add(
         Operation::Switch {
             value: union,
-            arms: BTreeMap::from([(0, *Body::new(&[]).arm(&[], yield_unit()))]),
+            arms: BTreeMap::from([(0, *matching.arm(&[union], yield_unit()))]),
             default: None,
         },
         None,

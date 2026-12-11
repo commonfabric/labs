@@ -39,11 +39,11 @@ pub struct World {
     pub integrity: BTreeMap<PolicyId, Clearance>,
 }
 
-/// The full order key of a cursor, including the row's previous input position.
+/// The full order key of a cursor, including any stored occurrence position.
 #[derive(Clone)]
 pub struct QueryCursor {
     pub fields: BTreeMap<FieldId, Datum>,
-    pub input_order: usize,
+    pub input_order: Option<u64>,
     pub id: Id,
 }
 

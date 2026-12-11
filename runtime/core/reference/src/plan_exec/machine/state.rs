@@ -96,7 +96,14 @@ impl Machine<'_, '_, '_> {
     }
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
-        Ok(self.existence(Self::row_key(link)?, link)?.is_some())
+        let key = Self::row_key(link)?;
+        let relation = self.relation_existence(key.relation)?;
+        let label = self.labels.join_ids(&relation, &link.label)?;
+        // RULING-NEEDED: LABEL-80
+        // The relation supplies the same confidentiality and integrity inputs
+        // for every answer, including when this key has no stored label.
+        self.use_read_label(&label)?;
+        Ok(self.row(key).is_some())
     }
 
     pub(super) fn read_field(&mut self, key: &RowKey, field: FieldId, link: &Datum) -> Step<Datum> {
@@ -121,19 +128,31 @@ impl Machine<'_, '_, '_> {
             .cloned()
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         self.use_read_label(&value.label)?;
-        if let Some(requirement) = definition.ty.requires_integrity {
+        self.check_field_integrity(&definition.ty, &value.label)?;
+        value.label = self.operation_label()?;
+        Ok(value)
+    }
+
+    /// Applies the field's integrity requirement to its stored evidence.
+    pub(super) fn check_field_integrity(
+        &mut self,
+        field: &FieldType,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        if let Some(requirement) = field.requires_integrity {
+            self.operand(label)?;
+            self.branch_on()?;
             let floor = self
                 .environment
                 .world
                 .integrity
                 .get(&requirement)
                 .ok_or(RunFault::PolicyUnavailable)?;
-            if !self.labels.can_access_id(floor, &value.label)? {
+            if !self.labels.can_access_id(floor, label)? {
                 return Err(RunFault::ReadRefused.into());
             }
         }
-        value.label = self.operation_label()?;
-        Ok(value)
+        Ok(())
     }
 
     pub(super) fn read(&mut self, request: Read) -> Step<Datum> {
@@ -234,6 +253,20 @@ impl Machine<'_, '_, '_> {
             entry.label = self.joined(branch.as_ref(), &entry.label)?;
             self.charge(1)?;
             self.admit(&entry.destination, &entry.label, &entry.site)?;
+            if let Change::Set(key, field, _) = &entry.change {
+                // A replacement can reveal admission to readers of the old
+                // field, even if the write ceiling accepts the new label.
+                let world = self.environment.world;
+                let declared = world
+                    .field_labels
+                    .get(&(key.relation, *field))
+                    .ok_or(RunFault::PolicyUnavailable)?;
+                let existence = self.relation_existence(key.relation)?;
+                let readable_at = self.labels.join_ids(declared, &existence)?;
+                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
+                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                }
+            }
             if let Change::Create(key, row) = &entry.change {
                 for (field, value) in &row.fields {
                     let label = self.joined(branch.as_ref(), &value.label)?;
@@ -265,7 +298,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    fn storable(&mut self, value: &Datum) -> Step<()> {
+    pub(super) fn storable(value: &Datum) -> Step<()> {
         let mut stack = vec![value];
         while let Some(value) = stack.pop() {
             match &*value.value {
@@ -290,7 +323,7 @@ impl Machine<'_, '_, '_> {
         let mut value = self.freeze(value, 0)?;
         self.inspect(&value, true)?;
         self.branch_on()?;
-        self.storable(&value)?;
+        Self::storable(&value)?;
         let mut row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
         let field_info = self
             .plan
@@ -322,7 +355,7 @@ impl Machine<'_, '_, '_> {
         let record = self.freeze(record.clone(), 0)?;
         self.inspect(&record, true)?;
         self.branch_on()?;
-        self.storable(&record)?;
+        Self::storable(&record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(RunFault::InvalidValue.into());
         };
@@ -350,7 +383,7 @@ impl Machine<'_, '_, '_> {
             if *value.value == Value::Undefined && !definition.ty.optional {
                 return Err(RunFault::InvalidValue.into());
             }
-            self.storable(&value)?;
+            Self::storable(&value)?;
             value.label = self.labels.join_ids(&existence, &value.label)?;
             values.insert(*field, value);
         }

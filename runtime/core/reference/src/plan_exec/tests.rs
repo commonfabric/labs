@@ -7,7 +7,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel, make_principal,
+    Atom, Clearance, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, MemoPosition,
+    TimedLabel, make_principal,
 };
 use commonfabric_core_oplib::{Fuel, collections::Family};
 
@@ -1294,6 +1295,15 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
         };
         body.add(edit, None);
         let entry = handler(&mut plan, body.finish(ret(result.0)), &[]);
+        let mut follow = Body::new(&[OTHER]);
+        let value = follow.add(
+            Operation::RowGet {
+                row: v(0),
+                field: FIELD,
+            },
+            Some(INT),
+        );
+        let follow = handler(&mut plan, follow.finish(ret(value.0)), &[]);
         let accepted = fixture.row.id;
         let refused = mint(
             &fixture.identity,
@@ -1323,6 +1333,28 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
                 fixture.link(),
             ]
         };
+        let mut public_reads = Vec::new();
+        for id in [accepted, refused] {
+            let run = fixture.run(&plan, entry, inputs(&fixture, id), 128);
+            assert!(matches!(
+                run.result.as_ref().unwrap_err().fault,
+                RunFault::WriteRefused(_)
+            ));
+            assert!(run.changes.is_empty());
+            let mut snapshot = fixture.world.clone();
+            run.apply_rows(&mut snapshot);
+            let later = fixture.run_in(&plan, follow, vec![fixture.link()], 96, &snapshot, false);
+            assert_eq!(*later.result.as_ref().unwrap().value, Value::Int(9));
+            assert_eq!(later.result.as_ref().unwrap().label, fixture.public);
+            assert_eq!(fixture.view(&run).outcome, Visible::Refused);
+            public_reads.push(fixture.view(&later));
+        }
+        assert_eq!(public_reads[0], public_reads[1]);
+
+        fixture
+            .world
+            .field_labels
+            .insert((RELATION, FIELD), fixture.secret.clone());
         let success = fixture.run(&plan, entry, inputs(&fixture, accepted), 128);
         let value = success.result.as_ref().unwrap();
         assert_eq!(*value.value, Value::Int(17));
@@ -1354,6 +1386,18 @@ fn secret_collection_admission_labels_success_refusal_and_the_whole_batch() {
         assert_eq!(view.outcome, Visible::Refused);
         assert!(view.changes.is_empty());
         assert_eq!(view, fixture.view(&failure));
+
+        let mut later_views = Vec::new();
+        for (run, expected) in [(success, 17), (failure, 9)] {
+            let mut snapshot = fixture.world.clone();
+            run.apply_rows(&mut snapshot);
+            let later = fixture.run_in(&plan, follow, vec![fixture.link()], 96, &snapshot, false);
+            assert_eq!(*later.result.as_ref().unwrap().value, Value::Int(expected));
+            let view = fixture.view(&later);
+            assert_eq!(view.outcome, Visible::Refused);
+            later_views.push(view);
+        }
+        assert_eq!(later_views[0], later_views[1]);
     }
 }
 
@@ -1427,7 +1471,24 @@ fn hidden_copy_size_labels_later_public_memory_exhaustion() {
 }
 
 #[test]
-fn existence_ceiling_protects_both_a_hidden_row_and_a_never_present_row() {
+fn copy_charges_a_portable_allocation_for_each_array_slot() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let array = add_type(&mut plan, TypeDef::Array { element: INT });
+    let mut body = Body::new(&[array]);
+    body.add(Operation::Copy { value: v(0) }, Some(array));
+    let handler = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+    let empty = fixture.public(Value::Array(Vec::new()));
+    let filled = fixture.public(Value::Array(vec![fixture.public(Value::Int(1)); 8]));
+    let empty_run = fixture.run(&plan, handler, vec![empty], 4096);
+    let filled_run = fixture.run(&plan, handler, vec![filled], 4096);
+    assert!(empty_run.result.is_ok());
+    assert!(filled_run.result.is_ok());
+    assert_eq!(filled_run.fuel_used - empty_run.fuel_used, 8 * 64);
+}
+
+#[test]
+fn row_exists_uses_the_same_clearance_and_label_for_presence_tombstone_and_absence() {
     let mut fixture = Fixture::new();
     let mut plan = plan();
     let mut body = Body::new(&[OTHER]);
@@ -1444,27 +1505,119 @@ fn existence_ceiling_protects_both_a_hidden_row_and_a_never_present_row() {
             },
         ),
     };
-    let link = fixture.public(Value::Reference(Reference::Row(key.clone())));
-    assert_eq!(fixture.world.existence[&RELATION], fixture.public);
-    assert_eq!(fixture.world.rows[&fixture.row].existence, fixture.public);
-    fixture
-        .world
-        .existence_ceilings
-        .insert(RELATION, fixture.secret.clone());
-    let absent = fixture.run(&plan, handler, vec![link.clone()], 96);
-    fixture.world.rows.insert(
-        key,
-        Row {
-            existence: fixture.secret.clone(),
-            fields: BTreeMap::new(),
-        },
-    );
-    let present = fixture.run(&plan, handler, vec![link], 96);
+    let owner = Atom::User("owner".into());
+    let certified = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![owner.clone()]],
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "membership".into(),
+                enforcer: None,
+            }],
+        })
+        .unwrap();
+    for required in [
+        vec![],
+        vec![IntegrityPattern::PolicyCertified {
+            policy_id: Some("membership".into()),
+            enforcer: None,
+        }],
+    ] {
+        let observed = if required.is_empty() {
+            fixture.secret.clone()
+        } else {
+            certified.clone()
+        };
+        fixture.reader = Clearance::new(
+            &make_principal(0, std::slice::from_ref(&owner)),
+            &required,
+            MemoPosition::default(),
+        );
+        fixture.viewer =
+            Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default());
+        let mut world = fixture.world.clone();
+        if !required.is_empty() {
+            world.existence.insert(RELATION, observed.clone());
+        }
+        world.existence_ceilings.insert(RELATION, observed.clone());
+        let link = Datum::new(
+            Value::Reference(Reference::Row(key.clone())),
+            if required.is_empty() {
+                fixture.public.clone()
+            } else {
+                observed.clone()
+            },
+        );
+        let absent = fixture.run_in(&plan, handler, vec![link.clone()], 96, &world, false);
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: fixture.secret.clone(),
+                fields: BTreeMap::new(),
+            },
+        );
+        let present = fixture.run_in(&plan, handler, vec![link.clone()], 96, &world, false);
+        world.rows.remove(&key);
+        world.tombstones.insert(key.clone(), fixture.secret.clone());
+        let tombstoned = fixture.run_in(&plan, handler, vec![link], 96, &world, false);
+        let view = fixture.view(&absent);
+        assert_eq!(view.outcome, Visible::Refused);
+        for (run, expected) in [(absent, false), (present, true), (tombstoned, false)] {
+            let value = run.result.as_ref().unwrap();
+            assert_eq!(*value.value, Value::Bool(expected));
+            assert_eq!(value.label, observed);
+            assert_eq!(fixture.view(&run), view);
+        }
+    }
+}
 
-    assert_eq!(*absent.result.as_ref().unwrap().value, Value::Bool(false));
-    assert_eq!(*present.result.as_ref().unwrap().value, Value::Bool(true));
-    assert_eq!(absent.result.as_ref().unwrap().label, fixture.secret);
-    let view = fixture.view(&absent);
-    assert_eq!(view.outcome, Visible::Refused);
-    assert_eq!(view, fixture.view(&present));
+#[test]
+fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
+    for insert in [false, true] {
+        let mut fixture = Fixture::new();
+        let mut plan = plan();
+        let mut body = Body::new(&[OTHER, OTHER, OTHER]);
+        let edit = if insert {
+            Operation::CollectionInsert {
+                collection: v(0),
+                value: v(1),
+                before: v(2),
+            }
+        } else {
+            Operation::CollectionAppend {
+                collection: v(0),
+                value: v(1),
+            }
+        };
+        let occurrence = body.add(edit, Some(OTHER));
+        let handler = handler(&mut plan, body.finish(ret(occurrence.0)), &[]);
+        let handle = fixture.row.id;
+        fixture.world.destinations.insert(
+            Destination::Collection(handle),
+            WritePolicy {
+                ceiling: fixture.public.clone(),
+                integrity: None,
+            },
+        );
+        let collection = fixture.public(Value::Reference(Reference::Handle(handle)));
+        for (leaf, valid) in [(Value::Int(9), true), (Value::Null, false)] {
+            let value = fixture.public(Value::Record(BTreeMap::from([(
+                0,
+                fixture.public(Value::Array(vec![fixture.public(leaf)])),
+            )])));
+            let run = fixture.run(
+                &plan,
+                handler,
+                vec![collection.clone(), value, collection.clone()],
+                256,
+            );
+            if valid {
+                assert!(run.result.is_ok());
+                assert_eq!(run.changes.len(), 1);
+            } else {
+                assert_eq!(run.result.unwrap_err().fault, RunFault::NullInStoredValue);
+                assert!(run.changes.is_empty());
+            }
+        }
+    }
 }

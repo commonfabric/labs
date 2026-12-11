@@ -53,6 +53,7 @@ impl Machine<'_, '_, '_> {
                 QueryRow {
                     id,
                     record: Datum::new(Value::Record(fields), label),
+                    occurrence: None,
                 },
             )?;
         }

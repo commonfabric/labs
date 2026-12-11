@@ -18,6 +18,7 @@ use crate::plan_exec::{QueryCursor, Row, RowKey, numeric};
 struct QueryRow {
     id: Id,
     record: Datum,
+    occurrence: Option<u64>,
 }
 
 impl QueryRow {
@@ -157,6 +158,7 @@ impl<'p> Machine<'p, '_, '_> {
                         && let Some(mut target) = self.lookup_row(&link)?
                     {
                         target.id = row.id;
+                        target.occurrence = row.occurrence;
                         self.push_query_row(&mut output, target)?;
                     }
                 }
@@ -193,10 +195,23 @@ impl<'p> Machine<'p, '_, '_> {
                                 keys::DeriveKey::SubKey(row.id),
                             )?;
                             let record = self.with_branch(record.clone())?;
-                            self.push_query_row(&mut output, QueryRow { id, record })?;
+                            self.push_query_row(
+                                &mut output,
+                                QueryRow {
+                                    id,
+                                    record,
+                                    occurrence: row.occurrence,
+                                },
+                            )?;
                         }
                     } else {
-                        self.push_query_row(&mut output, QueryRow { id: row.id, record })?;
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                record,
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
@@ -305,7 +320,9 @@ impl<'p> Machine<'p, '_, '_> {
         if rows.len() >= MAX_ELEMENTS {
             return Err(RunFault::ResourceLimit.into());
         }
-        self.reserve_query_values(1, 64)?;
+        const ROW_ACCOUNTED_BYTES: usize = 128;
+        const _: () = assert!(ROW_ACCOUNTED_BYTES >= core::mem::size_of::<QueryRow>());
+        self.reserve_query_values(1, ROW_ACCOUNTED_BYTES)?;
         rows.push(row);
         Ok(())
     }
@@ -331,8 +348,9 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(count) = self.row(key).map(|row| row.fields.len()) {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(key).expect("current snapshot row").clone();
-                self.observe_occurrence_order(key)?;
-                let row = self.materialize_row(key, &row)?;
+                let occurrence = self.observe_occurrence_order(key)?;
+                let mut row = self.materialize_row(key, &row)?;
+                row.occurrence = occurrence;
                 self.push_query_row(&mut rows, row)?;
             }
         }
@@ -352,30 +370,23 @@ impl<'p> Machine<'p, '_, '_> {
             {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(&key).expect("current overlay row").clone();
-                self.observe_occurrence_order(&key)?;
-                let row = self.materialize_row(&key, &row)?;
+                let occurrence = self.observe_occurrence_order(&key)?;
+                let mut row = self.materialize_row(&key, &row)?;
+                row.occurrence = occurrence;
                 self.push_query_row(&mut rows, row)?;
             }
         }
         self.charge_sort(rows.len())?;
-        rows.sort_unstable_by_key(|row| {
-            let order = world
-                .row_order
-                .get(&RowKey {
-                    relation,
-                    id: row.id,
-                })
-                .map(|(order, _)| *order);
-            (order.is_none(), order, row.id)
-        });
+        rows.sort_unstable_by_key(|row| (row.occurrence.is_none(), row.occurrence, row.id));
         Ok(rows)
     }
 
-    fn observe_occurrence_order(&mut self, key: &RowKey) -> Step<()> {
-        if let Some((_, label)) = self.environment.world.row_order.get(key) {
-            self.use_read_label(label)?;
-        }
-        Ok(())
+    fn observe_occurrence_order(&mut self, key: &RowKey) -> Step<Option<u64>> {
+        let Some((position, label)) = self.environment.world.row_order.get(key) else {
+            return Ok(None);
+        };
+        self.use_read_label(label)?;
+        Ok(Some(*position))
     }
 
     fn lookup_row(&mut self, reference: &Datum) -> Step<Option<QueryRow>> {
@@ -395,7 +406,7 @@ impl<'p> Machine<'p, '_, '_> {
             .ok_or(RunFault::InvalidPlan)?;
         self.reserve_query_values(definition.fields.len(), 64)?;
         let mut fields = BTreeMap::new();
-        for field in definition.fields.keys() {
+        for (field, definition) in &definition.fields {
             let declared = self
                 .environment
                 .world
@@ -407,6 +418,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .get(field)
                 .cloned()
                 .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+            self.check_field_integrity(&definition.ty, &value.label)?;
             value.label = self.labels.join_ids(declared, &value.label)?;
             fields.insert(field.0, value);
         }
@@ -414,6 +426,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(QueryRow {
             id: key.id,
             record: Datum::new(Value::Record(fields), label),
+            occurrence: None,
         })
     }
 
@@ -509,6 +522,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(QueryRow {
             id,
             record: Datum::new(Value::Record(fields), label),
+            occurrence: left.occurrence,
         })
     }
 
@@ -559,14 +573,14 @@ impl<'p> Machine<'p, '_, '_> {
         }
         self.reserve_query_values(rows.len(), 8)?;
         let mut order: Vec<usize> = (0..rows.len()).collect();
-        // Insertion sort keeps comparisons fallible and preserves input order for ties.
+        // Insertion sort keeps comparisons fallible.
         for i in 1..order.len() {
             let mut j = i;
             while j > 0
                 && self
                     .compare_query_order(
-                        OrderPosition::Row(&rows[order[j - 1]], order[j - 1]),
-                        OrderPosition::Row(&rows[order[j]], order[j]),
+                        OrderPosition::Row(&rows[order[j - 1]]),
+                        OrderPosition::Row(&rows[order[j]]),
                         &spec.order,
                     )?
                     .is_gt()
@@ -584,7 +598,7 @@ impl<'p> Machine<'p, '_, '_> {
                 let mut start = 0;
                 for &index in &order {
                     let relative = self.compare_query_order(
-                        OrderPosition::Row(&rows[index], index),
+                        OrderPosition::Row(&rows[index]),
                         OrderPosition::Cursor(cursor),
                         &spec.order,
                     )?;
@@ -643,18 +657,7 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                 }
                 OrderColumn::InputOrder => left.input_order().cmp(&right.input_order()),
-                OrderColumn::RowIdentity => {
-                    // The stable input order precedes the identity tiebreaker.
-                    let order = left.input_order().cmp(&right.input_order());
-                    return Ok(order.then_with(|| {
-                        let ids = left.id().cmp(&right.id());
-                        if key.direction == Direction::Ascending {
-                            ids
-                        } else {
-                            ids.reverse()
-                        }
-                    }));
-                }
+                OrderColumn::RowIdentity => left.id().cmp(&right.id()),
             };
             if !order.is_eq() {
                 return Ok(if key.direction == Direction::Ascending {
@@ -664,21 +667,21 @@ impl<'p> Machine<'p, '_, '_> {
                 });
             }
         }
-        Ok(Ordering::Equal)
+        Ok(left.id().cmp(&right.id()))
     }
 }
 
 /// An order key taken from the current input or an earlier cursor.
 #[derive(Clone, Copy)]
 enum OrderPosition<'a> {
-    Row(&'a QueryRow, usize),
+    Row(&'a QueryRow),
     Cursor(&'a QueryCursor),
 }
 
 impl OrderPosition<'_> {
     fn field(&self, field: FieldId) -> Step<Datum> {
         match self {
-            Self::Row(row, _) => row.field(field),
+            Self::Row(row) => row.field(field),
             Self::Cursor(cursor) => cursor
                 .fields
                 .get(&field)
@@ -687,16 +690,17 @@ impl OrderPosition<'_> {
         }
     }
 
-    fn input_order(&self) -> usize {
-        match self {
-            Self::Row(_, index) => *index,
+    fn input_order(&self) -> (bool, Option<u64>) {
+        let position = match self {
+            Self::Row(row) => row.occurrence,
             Self::Cursor(cursor) => cursor.input_order,
-        }
+        };
+        (position.is_none(), position)
     }
 
     fn id(&self) -> Id {
         match self {
-            Self::Row(row, _) => row.id,
+            Self::Row(row) => row.id,
             Self::Cursor(cursor) => cursor.id,
         }
     }

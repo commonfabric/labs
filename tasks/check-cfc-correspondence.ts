@@ -105,15 +105,13 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
 ];
 
 /**
- * The source files the CFC rule in `.claude/rules/cfc.md` governs, which is
- * where a `SPEC-PENDING` marker may sit: the runner's CFC sources and their
- * tests, the memory package's CFC sources and the store's test of them, the
- * render boundaries in `html`, the worker's host read gate, the harness's CFC
- * modules, and the harness console's display ceiling. The two lists are kept
- * in step by hand.
+ * Sources governed by the correspondence procedure, including the Rust
+ * kernel and its store and reference interpreter callers. The TypeScript
+ * paths follow the CFC rule in `.claude/rules/cfc.md`.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
   /^runtime\/core\/(?:kernel\/src|store\/src\/labels)\/.*\.rs$/,
+  /^runtime\/core\/reference\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,

@@ -391,6 +391,7 @@ impl Machine<'_, '_, '_> {
                 let collection = self.arg(frame, *collection)?;
                 let value = self.frozen_arg(frame, *value)?;
                 self.inspect(&value, true)?;
+                Self::storable(&value)?;
                 let handle = Self::handle(&collection)?;
                 let before = if let CollectionInsert { before, .. } = instruction.operation {
                     Some(self.arg(frame, before)?)

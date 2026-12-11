@@ -61,6 +61,16 @@ impl PartialEq for Datum {
 
 impl Eq for Datum {}
 
+// The allocation budget is the same on native and WASM.
+const DATUM_ACCOUNTED_BYTES: usize = 64;
+const RECORD_ENTRY_ACCOUNTED_BYTES: usize = 128;
+const VALUE_ACCOUNTED_BYTES: usize = 128;
+const _: () = assert!(DATUM_ACCOUNTED_BYTES >= core::mem::size_of::<Datum>());
+const _: () = assert!(RECORD_ENTRY_ACCOUNTED_BYTES >= core::mem::size_of::<(Text, Datum)>());
+const _: () = assert!(
+    VALUE_ACCOUNTED_BYTES >= core::mem::size_of::<Value>() + 2 * core::mem::size_of::<usize>()
+);
+
 impl Datum {
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
@@ -101,21 +111,23 @@ impl Value {
         let payload = match self {
             Self::Text(text) | Self::Principal(text) => text.index_key().len(),
             Self::Bytes(bytes) | Self::Opaque(bytes) => bytes.0.len(),
-            Self::Record(fields) => fields.len().saturating_mul(64),
+            Self::Record(fields) => fields.len().saturating_mul(RECORD_ENTRY_ACCOUNTED_BYTES),
             Self::Object(fields) => fields.iter().fold(0_usize, |bytes, (name, _)| {
                 bytes
-                    .saturating_add(64)
+                    .saturating_add(RECORD_ENTRY_ACCOUNTED_BYTES)
                     .saturating_add(name.index_key().len())
             }),
-            Self::Array(values) | Self::Set(values) => values.len().saturating_mul(32),
-            Self::Map(entries) => entries.len().saturating_mul(64),
+            Self::Array(values) | Self::Set(values) => {
+                values.len().saturating_mul(DATUM_ACCOUNTED_BYTES)
+            }
+            Self::Map(entries) => entries.len().saturating_mul(2 * DATUM_ACCOUNTED_BYTES),
             Self::Vector { components, .. } => components.len().saturating_mul(4),
             Self::Reference(Reference::Pattern { bindings, .. }) => {
-                bindings.len().saturating_mul(64)
+                bindings.len().saturating_mul(RECORD_ENTRY_ACCOUNTED_BYTES)
             }
             _ => 0,
         };
-        payload.saturating_add(32)
+        payload.saturating_add(VALUE_ACCOUNTED_BYTES)
     }
 
     /// Visits the children in the value's deterministic structural order.

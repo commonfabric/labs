@@ -49,7 +49,7 @@ impl Machine<'_, '_, '_> {
         Ok(key.with_key(&mut run))
     }
 
-    /// Selects the first witness in input order and gives it the identity of its key.
+    /// Uses the least witness identity to preserve the input row type for each key.
     pub(super) fn distinct(
         &mut self,
         rows: &[QueryRow],
@@ -57,22 +57,32 @@ impl Machine<'_, '_, '_> {
         site: SiteId,
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
-        let mut keys = BTreeMap::new();
-        let mut output = Vec::new();
+        let mut witnesses: BTreeMap<Id, &QueryRow> = BTreeMap::new();
         for row in rows {
             let key = self.query_function(function, vec![row.record.clone()], calls)?;
             let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
-            if let std::collections::btree_map::Entry::Vacant(entry) = keys.entry(id) {
-                self.reserve_query_values(1, 32)?;
-                entry.insert(());
-                self.push_query_row(
-                    &mut output,
-                    QueryRow {
-                        id,
-                        record: row.record.clone(),
-                    },
-                )?;
+            match witnesses.entry(id) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    self.reserve_query_values(1, 64)?;
+                    entry.insert(row);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    if row.id < entry.get().id {
+                        entry.insert(row);
+                    }
+                }
             }
+        }
+        let mut output = Vec::new();
+        for (id, witness) in witnesses {
+            self.push_query_row(
+                &mut output,
+                QueryRow {
+                    id,
+                    record: witness.record.clone(),
+                    occurrence: None,
+                },
+            )?;
         }
         Ok(output)
     }

@@ -449,10 +449,9 @@ fn a_query_recomputes_filter_map_join_group_window_and_distinct() {
     let window = read(&mut fixture, &plan, handlers[6]);
     assert_eq!(integers(&window, FIELD), [2]);
     assert_eq!(integers(&window, SUM), [4]);
-    assert_eq!(
-        integers(&read(&mut fixture, &plan, handlers[7]), FIELD),
-        [1, 2]
-    );
+    let mut distinct = integers(&read(&mut fixture, &plan, handlers[7]), FIELD);
+    distinct.sort_unstable();
+    assert_eq!(distinct, [1, 2]);
     assert_eq!(
         integers(&read(&mut fixture, &plan, handlers[9]), FIELD),
         [2]
@@ -489,7 +488,11 @@ fn hidden_query_contributors_protect_membership_order_and_aggregates() {
                 .fields
                 .insert(FIELD, value);
             let run = read(&mut fixture, &plan, handlers[index]);
-            assert_eq!(integers(&run, field), expected, "operator {index}");
+            let mut actual = integers(&run, field);
+            if index == 7 {
+                actual.sort_unstable();
+            }
+            assert_eq!(actual, expected, "operator {index}");
             assert_eq!(run.result.as_ref().unwrap().label, fixture.secret);
             let view = fixture.view(&run);
             assert_eq!(view.outcome, Visible::Refused);
@@ -570,30 +573,24 @@ fn an_aggregate_observes_values_from_its_contributing_rows() {
 fn a_window_seeks_from_the_full_cursor_key_after_the_anchor_row_is_removed() {
     let mut fixture = Fixture::new();
     let (mut plan, handlers) = query_fixture(&mut fixture);
-    let anchor = fixture
-        .world
-        .row_order
+    let before = fixture.world.clone();
+    let mut equal_keys: Vec<_> = before
+        .rows
         .iter()
-        .find(|(key, order)| key.relation == RELATION && order.0 == 1)
-        .unwrap()
-        .0
-        .clone();
-    fixture.world.rows.remove(&anchor);
-    fixture.world.row_order.remove(&anchor);
+        .filter_map(|(key, row)| {
+            (key.relation == RELATION && *row.fields[&FIELD].value == Value::Int(2))
+                .then_some(key.clone())
+        })
+        .collect();
+    equal_keys.sort_unstable();
     let cursor = Bytes(vec![4]);
-    fixture.world.cursors.insert(
-        cursor.clone(),
-        QueryCursor {
-            fields: BTreeMap::from([(FIELD, fixture.public(Value::Int(2)))]),
-            input_order: 1,
-            id: anchor.id,
-        },
-    );
     let opaque = add_type(&mut plan, TypeDef::Opaque);
     let constant = ConstantId(plan.constants.len() as u32);
     plan.constants.push(Constant::Value {
         ty: opaque,
-        value: Literal::Opaque { value: cursor },
+        value: Literal::Opaque {
+            value: cursor.clone(),
+        },
     });
     let Operator::Window { spec, .. } =
         &mut plan.queries.get_mut(&QueryId(9)).unwrap().nodes[9].operator
@@ -605,8 +602,184 @@ fn a_window_seeks_from_the_full_cursor_key_after_the_anchor_row_is_removed() {
     };
     spec.direction = Direction::Ascending;
     spec.offset = None;
-    let result = read(&mut fixture, &plan, handlers[9]);
-    assert_eq!(integers(&result, FIELD), [2]);
+
+    for by_occurrence in [false, true] {
+        fixture.world = before.clone();
+        let anchor = &equal_keys[usize::from(by_occurrence)];
+        let successor = &equal_keys[usize::from(!by_occurrence)];
+        for (row, position) in [(anchor, 9), (successor, 10)] {
+            fixture
+                .world
+                .row_order
+                .insert(row.clone(), (position, fixture.public.clone()));
+        }
+        fixture.world.cursors.insert(
+            cursor.clone(),
+            QueryCursor {
+                fields: BTreeMap::from([(FIELD, fixture.public(Value::Int(2)))]),
+                input_order: Some(9),
+                id: anchor.id,
+            },
+        );
+        let Operator::Window { spec, .. } =
+            &mut plan.queries.get_mut(&QueryId(9)).unwrap().nodes[9].operator
+        else {
+            unreachable!()
+        };
+        spec.order[1].column = if by_occurrence {
+            OrderColumn::InputOrder
+        } else {
+            OrderColumn::RowIdentity
+        };
+        assert_eq!(
+            integers(&read(&mut fixture, &plan, handlers[9]), FIELD),
+            [2]
+        );
+        fixture.world.rows.remove(anchor);
+        fixture.world.row_order.remove(anchor);
+        assert_eq!(
+            integers(&read(&mut fixture, &plan, handlers[9]), FIELD),
+            [2]
+        );
+    }
+}
+
+#[test]
+fn materialization_enforces_the_same_field_integrity_as_row_get() {
+    let mut fixture = Fixture::new();
+    let (mut plan, handlers) = query_fixture(&mut fixture);
+    let requirement = PolicyId(0);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .ty
+        .requires_integrity = Some(requirement);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.get_mut(&FIELD).unwrap().requires_integrity = Some(requirement);
+    let certified = fixture
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "field".into(),
+                enforcer: None,
+            }],
+            ..Label::default()
+        })
+        .unwrap();
+    let floor = Clearance::new(
+        &make_principal(0, &[]),
+        &[IntegrityPattern::PolicyCertified {
+            policy_id: Some("field".into()),
+            enforcer: None,
+        }],
+        MemoPosition::default(),
+    );
+    fixture.world.integrity.insert(requirement, floor);
+    let target = fixture
+        .world
+        .rows
+        .keys()
+        .find(|key| key.relation == RELATION)
+        .unwrap()
+        .clone();
+    for (key, row) in &mut fixture.world.rows {
+        if key.relation == RELATION {
+            row.fields.get_mut(&FIELD).unwrap().label = certified.clone();
+        }
+    }
+    let mut body = Body::new(&[OTHER]);
+    let value = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let direct = handler(&mut plan, body.finish(ret(value.0)), &[]);
+    for (label, expected) in [
+        (certified, Ok(())),
+        (fixture.public.clone(), Err(RunFault::ReadRefused)),
+    ] {
+        fixture
+            .world
+            .rows
+            .get_mut(&target)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .label = label;
+        let link = fixture.public(Value::Reference(Reference::Row(target.clone())));
+        let get = fixture.run(&plan, direct, vec![link], 4096);
+        let query = read(&mut fixture, &plan, handlers[0]);
+        for run in [get, query] {
+            assert_eq!(
+                run.result.map(|_| ()).map_err(|fault| fault.fault),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn distinct_chooses_the_same_canonical_witness_in_either_input_order() {
+    let mut fixture = Fixture::new();
+    let (mut plan, handlers) = query_fixture(&mut fixture);
+    let mut column = plan.relations[&RELATION].fields[&FIELD].clone();
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(AMOUNT, column.ty.clone());
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.fields.insert(AMOUNT, column);
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, AMOUNT), fixture.public.clone());
+    let key = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+    let query = plan.queries.get_mut(&QueryId(7)).unwrap();
+    query.nodes[7].operator = Operator::Distinct {
+        from: edge(0, ROW),
+        key,
+        site: SiteId([3; 32]),
+    };
+    for (row, stored) in &mut fixture.world.rows {
+        if row.relation == RELATION {
+            let position = fixture.world.row_order[row].0;
+            stored.fields.insert(
+                AMOUNT,
+                Datum::new(Value::Int(position as i64), fixture.public.clone()),
+            );
+        }
+    }
+    let initial = read(&mut fixture, &plan, handlers[7]);
+    let canonical = fixture
+        .world
+        .rows
+        .iter()
+        .find_map(|(key, row)| {
+            (key.relation == RELATION && *row.fields[&FIELD].value == Value::Int(2))
+                .then_some(&row.fields[&AMOUNT])
+        })
+        .unwrap();
+    let duplicate = records(&initial)
+        .into_iter()
+        .find(|row| *row[&FIELD.0].value == Value::Int(2))
+        .unwrap();
+    assert_eq!(&duplicate[&AMOUNT.0], canonical);
+    for (row, (position, _)) in &mut fixture.world.row_order {
+        if row.relation == RELATION {
+            *position = 3 - *position;
+        }
+    }
+    let reversed = read(&mut fixture, &plan, handlers[7]);
+    assert_eq!(initial.result, reversed.result);
 }
 
 #[test]
