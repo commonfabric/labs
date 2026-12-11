@@ -6,7 +6,7 @@ import { BaseElement } from "../../core/base-element.ts";
 
 import "../cf-chip/index.ts";
 
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import type { DID } from "@commonfabric/identity/did";
 import {
   navigate,

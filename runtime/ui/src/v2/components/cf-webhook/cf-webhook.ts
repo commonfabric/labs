@@ -1,4 +1,4 @@
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import {
   CellHandle,
   CellReadRefusedError,

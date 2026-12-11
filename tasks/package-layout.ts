@@ -17,6 +17,7 @@ export const TOP_LEVEL_PACKAGES = [
   "connectors",
   "dashboard",
   "patterns",
+  "row-patterns",
 ] as const;
 
 /** Every directory holding package source, repository-relative. */
@@ -85,7 +86,7 @@ export function packageDirNamed(root: string, name: string): string {
 const DEPENDENCY_ORDER: readonly (readonly string[])[] = [
   ["base"],
   ["runtime"],
-  ["connectors", "dashboard", "patterns"],
+  ["connectors", "dashboard", "patterns", "row-patterns"],
 ];
 
 /**

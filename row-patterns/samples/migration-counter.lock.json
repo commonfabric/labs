@@ -1,0 +1,52 @@
+{
+  "format": 1,
+  "lineage": "migration-counter-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "97e66d08b732dd5070f12038e1eb8f78fce421cb757728870522e3b232432a22",
+      "name": "counters",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "bbbc0ecb0e2bc8d562c6fd03982ca367d827481aeaefb69945c139c7d454848c",
+          "name": "value",
+          "storage": "value",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "a7b683908780d32099ad0116208153de73b27aebeb607448f5dd0d1461b0063b",
+      "path": [
+        "output",
+        "focus"
+      ]
+    },
+    {
+      "id": "9762d5c678e81566a0654110168de759495d49902edcef4bf5f4774cdad9e7f0",
+      "path": [
+        "verb",
+        "clear"
+      ]
+    },
+    {
+      "id": "007ccac21dfc8c1b037f58e57db923710d9ff2feb8798385997b551b156947cd",
+      "path": [
+        "verb",
+        "set"
+      ]
+    },
+    {
+      "id": "2b7f24390f8c47dd227827bef08035bee3db3790f065af2c69a10cbc0233d6a4",
+      "path": [
+        "write",
+        "set",
+        "counters"
+      ]
+    }
+  ]
+}

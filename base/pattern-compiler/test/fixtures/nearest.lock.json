@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "lineage": "direct-nearest",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "1fa0b12483e66487cfe33757bdf4c64055b2769d14d852e475fe2345127af481",
+      "name": "points",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "42a35876c4f80866806472537f0972b5b48ac916531a0c13334e17c40426b943",
+          "name": "id",
+          "storage": "id",
+          "type": "string"
+        },
+        {
+          "id": "0dc242f4a11371f0bc02671f703fb203e28d0778b99244289d495d84f197d9c3",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "0e5f2a71d77fe9bd82b979b16016e9324066ad1787342fea3c7184e77faedff5",
+          "name": "x",
+          "storage": "x",
+          "type": "integer"
+        },
+        {
+          "id": "5c614dced285c2e853dbb64dbeac8cafffe11a8c6ffcf68a7ceadeef8e6bdbc1",
+          "name": "y",
+          "storage": "y",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "32edf69315d50dea6f394b279d7947fe676bcf9cb332cc55804e9cc6afb4ce18",
+      "path": [
+        "output",
+        "hits"
+      ]
+    },
+    {
+      "id": "fb3a738c6c4a6a682c79c0dbc98619cac58e58ffaf3827e6e476b0d57f0c5076",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "9c1c17404bcd23b328c52ce3cf4197f63cf0e4739044a04e60216b987a9e8355",
+      "path": [
+        "verb",
+        "write"
+      ]
+    },
+    {
+      "id": "252161a6817b8084c46a92929879aaaf0305d47f6140107ca8876dc1d7a6f9d5",
+      "path": [
+        "write",
+        "write",
+        "points"
+      ]
+    }
+  ]
+}

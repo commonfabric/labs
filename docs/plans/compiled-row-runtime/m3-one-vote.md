@@ -66,6 +66,17 @@ screen. A defect in any layer shows here, at a size where it can be found.
 - **Done when.** Every test fails against an empty implementation for the
   reason it states.
 
+The public HTTP rehearsal forks two disposable stores from one stopped
+checkpoint with ten joined writers and one read-only observer. It fixes the
+published civil date in the poll's configured zone. A generated run compares
+each accepted ballot's snapshot, delta, and revision with the corresponding
+point in a run that interleaves exact retries. An independent recomputation
+checks the shared tally order and each viewer's marks. The read-only observer
+has no prediction input. A scoped retry keeps its recorded outcome across
+reopen and produces neither a new batch nor a new delivery revision. The
+rehearsal checks that the public envelopes carry no execution fuel field.
+Protected-input and timing comparisons require separate evidence.
+
 ### M3.2 The plan, by hand
 
 - [ ] **Goal.** Lunch Poll's relations, its vote handler, its tally, its
@@ -119,6 +130,52 @@ screen. A defect in any layer shows here, at a size where it can be found.
   T-LABEL-15.
 - **Done when.** M3.1's paired-worlds tests pass in the reference
   interpreter and in the executor.
+
+The pure scalar slice compiles verified canonical functions into a
+control-flow tape. It supports constants, typed conditional arms, yields,
+early returns, and assertion faults. It keeps the branch label across
+joins and labels fuel with every argument the run reads. Delivery takes
+an access context from a trusted host and applies the pinned
+`canAccess` decision. Inaccessible results and faults produce the same
+refusal. Inaccessible fuel is withheld.
+
+The vote gate fixture varies one owner-only eligibility input. Native
+and Wasm tests compare complete labeled results, faults, and fuel with
+the separate reference interpreter, and compare viewer-visible results
+with explicit expectations. They cover early return, a field carried
+unchanged through an untaken assignment, assertion, unequal fuel use,
+and fuel exhaustion. Removing the branch join makes the comparison fail.
+An opt-in private operator install wires the tape to a named Boolean
+field. The artifact's `observation` declaration names its relation,
+field, write verb, argument, projection, canonical scalar module bytes,
+and entry. The published plan digest covers both the relational plan and this declaration. The host verifies the exact Boolean write and safe fallback
+projection, then compiles the artifact's module. The operator supplies an
+existing writer with the `observationOwner` install option. The host
+durably declares an owner-only field policy and checks flow into it
+before admitting the writer's direct Boolean assignment. The row and
+revision use the normal private partition. The owner can read the
+evaluation of the stored field. Other viewers see the same withheld view
+and revision zero for absent, true, and false ballots.
+
+The native test installs the authored sample with its hand-authored
+`labeled-vote.observation.json` declaration, commits real casts, and
+compares complete views, first-screen reads, and both change and view
+streams. It checks label resolution and exact retry after a process kill.
+It also installs the same artifact under a different workload name with
+a different owner and a literal-false module. A stored true value then
+produces a visible false result for that owner alone. Missing owner
+bindings, invalid bytes, missing entries, mismatched field names, and
+unauthorized writes are refused.
+
+This qualification covers one Boolean field and owner per installed
+observation. General labeled row inputs, protected tallies,
+integrity-bearing writes, history and restore qualification, multi-voter
+policy, and timing noninterference remain open.
+
+The confidentiality joins and access decisions reuse the pinned
+`joinConfidentiality` and `canAccess` kernels. The tape and delivery
+adapter implement CORE-54, CORE-58, CORE-59, and LABEL-29 through
+LABEL-34 without extending the CFC policy vocabulary.
 
 ### M3.5 Subscriptions and deltas
 

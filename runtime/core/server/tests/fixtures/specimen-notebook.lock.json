@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "lineage": "specimen-notebook",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "9ca1a2fc96450057d6c46f1317d3cd54a30c3ce6b1d5dbd0cfa5262ae904ff5b",
+      "name": "specimens",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "0d30c995b38a2196a69a92d71dc8ee778a295d0ce651dae83c5f9d3a80609c1a",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "c2d785203c352a2b489158b9a689270792d022b499b5eb7cd4fd75b67edaf8c6",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "eea06b41746b7c9d84ac8e7aae42860c2c4838814e3af461547f17a428142b85",
+          "name": "ordinal",
+          "storage": "ordinal",
+          "type": "integer"
+        },
+        {
+          "id": "df797c62e35f7caa1cc6978a362b9c8214b82e1d821cb52c9bd833c00fff06e7",
+          "name": "parent",
+          "storage": "parent",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "f29a46a915fffee9b885f936c05088f66eb92dae3ddf5d861b9ccd36d8ec20c1",
+      "path": [
+        "output",
+        "entries"
+      ]
+    },
+    {
+      "id": "e2d3ba9faeb3f2cab5291a7f70983030dc171baa54d3e1aaccc6124dc4a4860a",
+      "path": [
+        "verb",
+        "record"
+      ]
+    },
+    {
+      "id": "008180704481dc1341d1ccd960efbf6ea016655614d690a42d595276e61a3896",
+      "path": [
+        "write",
+        "record",
+        "specimens"
+      ]
+    },
+    {
+      "id": "8c327b14853d856e4e43214c708864950fd806330dbc949f27b18245590a9291",
+      "path": [
+        "verb",
+        "recordPhotographed"
+      ]
+    },
+    {
+      "id": "58b7642373695fd7695f7e5bba73dccc507ab16aa1db32682753209e23a313c0",
+      "path": [
+        "write",
+        "recordPhotographed",
+        "specimens"
+      ]
+    }
+  ]
+}

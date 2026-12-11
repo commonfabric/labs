@@ -1,0 +1,128 @@
+{
+  "format": 1,
+  "lineage": "route-headline",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "519770b31a6cf029e6309d5e33890cbe0f49a3f0c81df461022d8ccaea58e0d9",
+      "name": "departures",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "cfe4be8756b858d29acf48912b5877b0d56830b051c633d3e6217876911c7aea",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "5698470e4fa6930e534b530e3a98532dd6c079a7c29ed036fcfb6217720d07e6",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d2ba70122445a9293ce06d306d27c70c625d1344690b1f49b74daadf8a6a0bc8",
+      "name": "preferences",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "c45cbfc1fecf71b075318c5177dfdfd6f2930d74f1871970141e2ee8d193c500",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d93dfdd4df1fa4f6a81d451291eda5e65eff4e111aa2b413bfac23c4a190136c",
+      "name": "reminders",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "eebe2f6f15f1bc630b4c77763329854f1bfcd7f3bdbe5d509632c610268e34f8",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "75f7abb18d09ce4ae4609a4122d75483ca441404fc518b092bb7cb541d64cd58",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "7ec9e595a3898f02535f8d47bfa4f08e1f27e9ec8d8cdf09fb3d4c630447a29c",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "6425852fd3a847af6af1aa26bba4bd4e6e650702c4f2ba17e2bdf3abe0df7407",
+      "path": [
+        "output",
+        "departure"
+      ]
+    },
+    {
+      "id": "99aabcfd77c0b6dc5c5694623c2b175567bb809f0a08d41ec2bc374faafe4373",
+      "path": [
+        "output",
+        "reminder"
+      ]
+    },
+    {
+      "id": "c63a19a871006a51b054ce6013cfb6925d5c10287131f79cfafa5df4211ead5a",
+      "path": [
+        "verb",
+        "chooseRoute"
+      ]
+    },
+    {
+      "id": "49460dc89ed7782ef0a9a08e124b8ad4cdce5273944899fe6cf445185e9a9670",
+      "path": [
+        "verb",
+        "recordDeparture"
+      ]
+    },
+    {
+      "id": "c1174a5191ae9fe299c0c2ddfec52a5f5f25e4e638d109557db3ba6e57180907",
+      "path": [
+        "verb",
+        "recordReminder"
+      ]
+    },
+    {
+      "id": "2676000ae552abfac2cfa021f791082069ede51cb946293e2a36c3f17f63f271",
+      "path": [
+        "write",
+        "chooseRoute",
+        "preferences"
+      ]
+    },
+    {
+      "id": "723cc5eb7058c33c057e3d9546554cdef55f5219256ba9202236a74c3dd69812",
+      "path": [
+        "write",
+        "recordDeparture",
+        "departures"
+      ]
+    },
+    {
+      "id": "4233c60234edb4ded4bc76788665275eec149a5245a196018f0da0fcd841709b",
+      "path": [
+        "write",
+        "recordReminder",
+        "reminders"
+      ]
+    }
+  ]
+}

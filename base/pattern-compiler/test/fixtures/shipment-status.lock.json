@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "lineage": "shipment-status",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "dafe73d2bfa72715baf1e6564a736bee6392f5db4f9a40433d51986132ac9ce5",
+      "name": "shipments",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "83d4db73c34a2df32c79ea035fab25503240135f27461e68d3a80e9cba6443ba",
+          "name": "status",
+          "storage": "status",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "5142115d41d1285b3b90a3e97764655b04cae5cdd49e4f0bcd39a12ec053242a",
+      "path": [
+        "output",
+        "shipments"
+      ]
+    },
+    {
+      "id": "bdad92aa735f4811e0e514e1e6a81590ea7b5f4b357fc4bfb54a6e0c17b1f837",
+      "path": [
+        "verb",
+        "update"
+      ]
+    },
+    {
+      "id": "97accd31bf1a9cb1a98f9d726a706ffb48443b94aa9183b5434e5b785cbc23d2",
+      "path": [
+        "write",
+        "update",
+        "shipments"
+      ]
+    },
+    {
+      "id": "3a5669d236892594fe4bb492ab22550ea79d7a2f30f82ce75150f9e12aa85edc",
+      "path": [
+        "verb",
+        "scan"
+      ]
+    },
+    {
+      "id": "851d8914086b4668a8c0c6819f1d15cf10b0dc1e726885e1033835fd3b7aa5d8",
+      "path": [
+        "write",
+        "scan",
+        "shipments",
+        "[[\"delivered\"]]"
+      ]
+    },
+    {
+      "id": "acfec3d1fa27f868a0ca5859eb03dde01ccd4314d45bfac7a719b97ad79cf8c8",
+      "path": [
+        "write",
+        "scan",
+        "shipments",
+        "[[\"loaded\",\"sorted\"]]"
+      ]
+    }
+  ]
+}

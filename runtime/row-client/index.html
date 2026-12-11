@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#152e29">
+    <title>Common Fabric</title>
+    <link rel="stylesheet" href="./style.css">
+    <link rel="modulepreload" href="./src/shared-chat.js">
+    <link rel="modulepreload" href="./src/render/template.js">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <div class="shell">
+      <aside class="sidebar">
+        <a class="brand"
+          href="./"><span class="mark" aria-hidden="true">cf</span><span>Common Fabric</span></a>
+        <nav aria-label="Workspace">
+          <!-- startup patterns -->
+        </nav>
+        <details id="installed-patterns">
+          <summary>Installed patterns</summary>
+          <nav id="pattern-catalog" aria-label="Installed patterns"></nav>
+        </details>
+        <a href="./implementation">Implementation status</a>
+        <p id="connection" class="connection" role="status">Connecting…</p>
+      </aside>
+      <main id="main">
+        <header class="page-header">
+          <h1 id="title">Workspace</h1>
+          <p id="description"></p>
+          <div class="page-tools">
+            <a id="pattern-source" hidden target="_blank"
+              rel="noopener">Pattern source</a>
+            <div class="feedback">
+              <p id="notice" role="status" aria-atomic="true"></p>
+              <button id="notice-retry" type="button" hidden>Retry</button>
+            </div>
+          </div>
+        </header>
+        <details id="shared-chat" hidden>
+          <summary>Shared rooms</summary>
+          <p id="shared-chat-status" role="status"></p>
+          <div id="shared-chat-rooms"></div>
+        </details>
+        <div id="content" aria-busy="true">
+          <p>Loading…</p>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

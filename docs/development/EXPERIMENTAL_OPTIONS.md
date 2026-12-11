@@ -3757,3 +3757,39 @@ Any replacement retirement mechanism needs a runtime-wide update state that
 survives replacement sessions, user guidance for updates and unconfirmed writes,
 and tested behavior through reconnects, repeated reads, and navigation. See
 [client attribution](../../runtime/memory/README.md#client-attribution).
+
+## Compiled row host
+
+The compiled-row fixture server accepts `measure_exports: true` in its private
+`peers.json` configuration. This logs the selected export statement's loaded
+row count, VM steps, and full-scan steps to local stderr for transport tests.
+The option defaults to false and changes neither the peer response nor export
+authorization.
+
+The single-space executable accepts `--private-http-dir DIRECTORY` to serve its
+ordinary HTTP API on a Unix socket. The directory requires owner-only access.
+The fixed port supplies the logical origin and cookie name. With
+`--operator-dir DIRECTORY`, a separate private socket accepts artifact
+installation and reports work counts. The default is a loopback HTTP listener
+with operator access disabled. These options belong to the experimental host
+in `runtime/core/server`.
+
+The compiled-row host's `CF_ROW_LOOPBACK_EFFECT_FIXTURE` setting enables a
+named test capability for one loopback endpoint and a dedicated fixture
+database. Its optional `pause_scheduled` field pauses automatic delivery
+while retaining ordinary durable admission. Restart fault tests use the field
+to verify queued work before enabling the worker. Regular fixture runs omit
+it.
+
+
+The local compiled-row host reads its startup artifacts from the catalog selected
+by `CF_ROW_CATALOG`. Its default is the catalog produced by the workspace build.
+The executable's `--catalog-path` prints the selection. On reopen, saved
+partition settings must match the catalog.
+
+`CF_ROW_RELEASE` starts the compiled-row host with the executable, catalog, and
+browser assets pinned by a packaged release. The release catalog and
+`CF_ROW_CATALOG` are mutually exclusive. `CF_ROW_IMPLEMENTATION` selects an
+absolute path for the request-time implementation tracker, which defaults to the
+tracker shipped with the release or maintained in the checkout. See
+[Package and run a release](../../runtime/core/server/README.md#package-and-run-a-release).

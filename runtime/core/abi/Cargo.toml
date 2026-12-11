@@ -1,0 +1,19 @@
+[package]
+name = "commonfabric-core-abi"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["text", "callback"]
+callback = ["dep:commonfabric-core-ir", "dep:commonfabric-core-reference", "dep:commonfabric-core-verify"]
+text = ["commonfabric-core-oplib/text"]
+
+[dependencies]
+commonfabric-core-ir = { path = "../ir", optional = true }
+commonfabric-core-reference = { path = "../reference", optional = true }
+commonfabric-core-verify = { path = "../verify", optional = true }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

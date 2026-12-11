@@ -1,0 +1,85 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/notice-items",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "368fd8dc42bd29a6b62ec84f9388bfe352abc5973fb790aa69bf63c572c64322",
+      "name": "notices",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "75f0129ed3ef43b4cdbfe13dc8b08482cc0ca300a23d09ced3a393ca3914658e",
+          "name": "expanded",
+          "storage": "expanded",
+          "type": "boolean"
+        },
+        {
+          "id": "935c3cadfe828b5a77b7077aa5f0d6ac0bca0f5c0a2fe8d52b78332ce7aeade2",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "0ac56f9518031ac652ca77ec922ae8a77020707250654852a0e203a0bf3c3815",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        },
+        {
+          "id": "dec07be6f3437beb77b978503394c5d330315960ba9451452725fd26d0d61a7b",
+          "name": "told",
+          "storage": "told",
+          "type": "boolean"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0726866509722eea1e63ae24ae2f0f3a0ef34ffdc4e90fa23102a71b03ab937a",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "436c23cf91bbd3fb2128ecdc1a729424800bd56c02fa935e9b07aa7c06d97422",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "a723f5d45014eb84f9bfe0edfba6c7c4adb8f38cea060029d0b34105e4c20ff6",
+      "path": [
+        "verb",
+        "edit"
+      ]
+    },
+    {
+      "id": "94b9824949eb712208fa7acf560fa3776c858978edb0c45012adc39afc0a6e47",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "5244a6195fdebeb9a647b0ba2756c9403d1c972b9ccb67405b8e0d059e1e6f40",
+      "path": [
+        "write",
+        "add",
+        "notices"
+      ]
+    },
+    {
+      "id": "7c8a24402ff223a49300ee46df2e6e6b6a64e6391877a4c693890ba61eb72a28",
+      "path": [
+        "write",
+        "edit",
+        "notices"
+      ]
+    }
+  ]
+}

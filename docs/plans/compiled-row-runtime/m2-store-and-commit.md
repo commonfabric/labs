@@ -47,6 +47,51 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   transactions of the length a request takes are open on other
   connections throughout.
 
+The stopped compiled host can move one populated installed public writer
+relation from JSON bodies to its checked primitive layout. The operator
+supplies the expected current executable digest. The writer fence and a
+single SQLite transaction cover validation, backfill, source deletion,
+descriptor and index installation. Reopen uses the normal typed path. The
+command refuses labeled stores and retains the existing plan, authorities,
+keys, revisions and receipts. See [operator use](../../../runtime/core/README.md).
+
+The disposable typed-board rehearsal converted 10,001 rows in 403 ms with
+the debug executable on macOS, including open and commit. A five-row priority
+window returned identical results and used 64 SQLite VM steps through the
+typed index and 43 steps through the existing JSON expression index. The fixture
+checks an invalid late row, interruption after source deletion, a second
+workload that stays JSON, and retry and authority after restart and restore.
+This case does not qualify online conversion, labeled migration, stable-media
+timing or the full page/decode counts of T-STORE-9.
+
+The local compiled host checks the main WAL passively at 4 MiB and on
+park. At the 8 MiB event-turn watermark, a space waits for its managed
+read snapshots before taking a shared writer worker. A separate
+connection backfills the WAL in passive mode. The space keeps new
+snapshots out through one resumed write so SQLite can reuse the file.
+The prior batch's durable results can be delivered while the gate runs.
+An unmanaged snapshot can prevent reuse and cause a retryable busy
+response. The watermark is checked between turns, so a single admitted
+batch can cross it.
+
+Local sustained qualification ran both postures on Apple M5 Max and
+APFS. With 2,000 HTTP writes and four cold-view clients on distinct
+private scopes, the earlier scheduler peaked at 38.57–61.12 MB across
+two trials. The gate peaked at 8.45–8.47 MB and each trial committed
+its follow-up write. Writer p95 ranged from 73.03 to 89.20 ms in the
+baseline trials and from 79.10 to 79.27 ms with the gate. The integrated
+host repeated the HTTP test at 8.45 MB and committed the follow-up.
+In the paired native fixture, 10,000 unpaced commits produced a
+359.15 MB peak in the baseline posture and 8.43 MB with the gate.
+
+The integrated native host also completed 100,000 unpaced durable
+commits with two continuously offered managed readers. The sampled
+main WAL peaked at 8,441,912 bytes under the fixture's 16 MiB bound.
+All 425 pressured turns resumed. The readers completed 350,374 requests.
+Writer acknowledgment p95 was 13.83 ms. The longest read-gate wait
+was 293.72 ms. Reference hardware and external connections remain
+unqualified by this local fixture.
+
 ### M2.2 Events
 
 - [ ] **Goal.** Admission assigns each event a durable ingress identifier
@@ -93,6 +138,27 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   position while the sequencer commits. The sequencer's commit time does
   not change with the number of readers. Bytes retained after a relation is
   dropped return to the level before it was loaded.
+
+The native packed-image test counts the requested storage of unique primitive
+chunks at 100, 1,000 and 10,000 rows. It checks sharing across two reader roots,
+one new chunk after changing a scalar, and weak-reference expiry when the last
+root drops. The sizes include fixed arrays and string buffer capacity. They
+exclude the persistent trees, `Arc` allocation headers, mixed values and the
+allocator's retained pages.
+
+The [managed reader accounting rehearsal](../../../runtime/core/server/tests/store_memory_accounting.py)
+compares matched public JSON and typed relations with bounded indexed reads
+and a filtered view requiring the full relation. Two subscribed readers
+observe the same durable edit. After they disconnect, the OS observes all space file
+descriptors closed and the writer lock available. Receipts and expected rows
+are checked after wake and process reopen. The rehearsal records external
+process RSS. On Darwin, `--darwin-heap` also reads live malloc counts and bytes
+without runtime counters. The optional `--sqlite-cli` probe reports pager calls
+on the same indexed statement using a separate cold connection. Resident
+pages track residency. Live malloc bytes track current allocations. Neither
+provides per-space allocation attribution. The full
+per-space arena, exact physical wake page counts and post-park zero-byte
+assertion still need qualification.
 
 ### M2.5 The dictionary and the policies
 

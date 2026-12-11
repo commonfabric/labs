@@ -1,0 +1,89 @@
+{
+  "format": 1,
+  "lineage": "sample:tab-send",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "c8f212fa49ad66fbd157edfb6f26205c93fa7b1d0e7a38c0c89931dd68892af9",
+      "name": "draft",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "daa1fb54be59006a38861b8796e63c6cc25f4fcae83c73262ac2d21adfbbc702",
+          "name": "value",
+          "storage": "value",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d733f6c276c5746111eac0cc2508dae101cc2919a0abe6a69e262fc661d537c7",
+      "name": "messages",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "26b4f3b052f0a15517e2f61f5e6cbcab31cd71eb77322bf5a6aede08c4ad5c66",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "dda25fe89a4b5ac7ec12c6571fdbacbc86cb11233f8ca6b5af55537aad764317",
+      "path": [
+        "output",
+        "sent"
+      ]
+    },
+    {
+      "id": "3ca627a9667d8c78a7ec78d1b8b4b16e87e6a00fbf95c8db043cf25dcba929ab",
+      "path": [
+        "output",
+        "text"
+      ]
+    },
+    {
+      "id": "b247c918709bfd82ca0b20c6e641f4ec8bed7a77af5f83d7551328b31e5edd7a",
+      "path": [
+        "verb",
+        "keepDraft"
+      ]
+    },
+    {
+      "id": "7df229d027a7f05c8ba569ceb7f89ed4fd509dbcf028de011842789bfb15e59e",
+      "path": [
+        "verb",
+        "sendDraft"
+      ]
+    },
+    {
+      "id": "841b6ae5f29221dde24db72452cce55487e39de5d753a85c2821f4db9d90a0cc",
+      "path": [
+        "write",
+        "keepDraft",
+        "draft"
+      ]
+    },
+    {
+      "id": "e6ae7526a5cb1cbafaa7d5cc36994209b61d5ddc25db7dfb95b9d3bd873a52d5",
+      "path": [
+        "write",
+        "sendDraft",
+        "draft"
+      ]
+    },
+    {
+      "id": "43c92259eee5f2939a3fababc1bd81efce70e5bff6bcba2e370cd5731fbdb03a",
+      "path": [
+        "write",
+        "sendDraft",
+        "messages"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "lineage": "utf16-labels",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "2a67aadbcc367b888c79db823e5cb0b7cf807869e0cec7529275cde9653effdb",
+      "name": "rows",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6f11a7040ccf2363e41b47ec2e0e82ab30f5d914029d0b7bbeb1701056e3e751",
+          "name": "firstCode",
+          "storage": "firstCode",
+          "type": "string"
+        },
+        {
+          "id": "b32424f508f7781ab3f5c382dc7f5c4eb12ce64d81458c73cf6314cd062ae180",
+          "name": "labels",
+          "storage": "labels",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "bf6bb9207fd6e737397a90f7eae9d3ed05178bed35b93de0ee82b70f0900d989",
+      "path": [
+        "output",
+        "routes"
+      ]
+    },
+    {
+      "id": "6e8ef3694606ccfdd48ad037289185b019618a5f28afa5b105bb4204452831ed",
+      "path": [
+        "verb",
+        "label"
+      ]
+    },
+    {
+      "id": "fcdcc38bec095a245b61251ccc34f11f9cd7351661c196168c429746c67d0525",
+      "path": [
+        "write",
+        "label",
+        "rows"
+      ]
+    }
+  ]
+}

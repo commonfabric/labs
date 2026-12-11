@@ -8,7 +8,7 @@ import {
 import { hasEntityUriScheme } from "@commonfabric/runner/entity-kind";
 import { type NameSchema, nameSchema } from "@commonfabric/runner/schemas";
 import { NAME } from "@commonfabric/runner/shared";
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import {
   type CellHandle,
   CellReadRefusedError,

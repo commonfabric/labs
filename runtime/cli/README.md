@@ -4688,3 +4688,27 @@ it that ends at a key other than the identity, one no session would present
 then, expired or not yet valid, or one the runtime refuses, fails the command
 rather than warning: the caller named the file. The delegations your own Home
 records for your profiles are held without naming anything.
+
+### Compiled-row tools
+
+For a loopback [compiled-row host](../core/server/README.md), `cf cell get` and
+`cf piece call` detect the protocol version before opening an authenticated
+session. Use `//default/workload` for a standalone database and
+`//space/workload` for a named space. Relative output paths use the same
+reference grammar as the existing cell commands. Workload IDs outside the
+reference slug grammar use `row-id-` followed by the UTF-8 bytes in hex. For
+example, `lunch_poll` is `row-id-6c756e63685f706f6c6c`.
+
+```sh
+export CF_API_URL=http://127.0.0.1:17363
+cf piece call --identity ./row-session.json //default/row-id-6c756e63685f706f6c6c join '{"name":"Ada"}'
+cf cell get --identity ./row-session.json //default/row-id-6c756e63685f706f6c6c/ranking/0/title
+```
+
+Use a new file for the compiled-row session. The first call creates an
+endpoint-bound writer session with mode 0600. A read without a file opens an
+observer session, and a read that creates a file stores an observer session in
+it. An existing session retains its role. Calls take a JSON object or `-` for
+stdin. The reply includes the invocation UUID and the committed revision. Repeat
+a call with the same file, payload, verb and `--invocation UUID` to reuse the
+receipt. Compiled-row reads accept output paths. Writes go through verbs.

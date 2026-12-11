@@ -82,6 +82,53 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   regular expression outside the supported subset is refused when the plan
   is verified, not when it runs.
 
+The portable operation entry point replays 100 additional L.6 vectors across
+the native CLI and the shipped Wasm module. The wave covers 52 dense
+collection and detached row-edit cases, 40 Boolean cases, four JSON cases,
+and four code-point text ordering cases. It shares the scalar value type
+with the verified interpreter. The tally is 707 of 787 using the scalar
+baseline's counting convention. See the operation library README for the
+remaining callback, normalization, regexp, and structured IR work.
+
+The 22 search vectors also replay through the native and shipped lazy search
+ABI, raising the tally to 729 of 787. The local search adapter reuses the
+existing tokenizer, binary32 conversion, nearest distance, and text scoring.
+The Topics browser worker loads the search module on a submitted query for
+a token-empty preview while the authenticated server subscription proceeds.
+
+Four normalization vectors pass the shared native and Wasm operation ABI,
+raising the tally to 733 of 787. The text module covers all four Unicode 17
+normalization forms, keeps lone UTF-16 surrogates intact, and bounds input,
+output, and fuel. The worker loads text tables on a text operation. Topics
+search continues to load only the tokenizer and ranking module.
+
+The text module also replays all 38 regexp vectors, raising the tally to 771
+of 787. Its bounded UTF-16 matcher shares prioritized state decisions across
+candidate starts. The verified subset covers the eight vector operations.
+Unicode properties, full Unicode-insensitive pattern literals, unsupported flags,
+and repeated nullable or capturing terms remain outside the subset. The
+installed row-plan verifier does not expose regexp opcodes.
+
+Thirteen more dense array cases replay through verified scalar callback
+functions from the native and lazy Wasm operation ABI, raising replay coverage
+to 784 of 787. A detached call verifies its canonical module once, checks the
+selected scalar signature, and meters all invocations with one fuel budget. The
+detached array-kernel compiler lowers the remaining three numeric-array
+vector programs from TypeScript into a structured artifact. It carries
+loop and callback accumulator updates as typed scalar functions and admits
+conditional numeric array results from flatMap. The scalar verifier checks
+each edge before the portable interpreter executes it. Replay reaches
+787 of 787 under the recorded counting convention. The numeric array lane
+operates on detached values. General structured IR and installed row-plan
+lowering remain open.
+
+The installed private totals sample lowers an ordered Integer field projection
+and Number addition reducer to the same typed fold runner as the detached
+array kernels. The ordinary relation read applies issuer visibility before the
+fold. The reducer refuses above 4,096 visible inputs. The source compiler,
+prepared native and Wasm reads, two issuer sessions, and SQLite reopen are
+covered. Selection and ordering still use the existing query path.
+
 ### M1.4 The reference interpreter
 
 - [ ] **Goal.** The `reference` crate runs a function of the representation
@@ -124,9 +171,14 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   effect, and read of a context value, placed in the handler's body and
   again in a helper two calls down. T-DATA-3. T-LABEL-8.
 
+The [test generator](../../../runtime/core/testgen/) exercises canonical scalar
+callbacks at installation, checks exact verifier reasons for single faults,
+and compares native and WebAssembly replies against an integer oracle. Field,
+reference and handler-effect mutations are outside this callback corpus.
+
 ### M1.6 The correspondence gate for Rust
 
-- [ ] **Goal.**
+- [x] **Goal.**
       [The correspondence procedure](../../development/cfc-spec-correspondence.md)
       and `deno task check-cfc-correspondence` cover the kernel's sources,
       before any kernel function exists.
@@ -155,6 +207,29 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   answers the pairs of T-PLAN-19's three cases as the vectors say, with no
   space and no store.
 
+The Rust kernel implements the pinned confidentiality writer fit from
+`08-12-store-label-monotonicity.md` §8.12.4, with `canWrite` in
+`Cfc/Store.lean` as the formal counterpart. The persisted label dictionary's
+write-fit check and the pure `check_flows` entry point use that decision.
+`check_flows` classifies a CORE-99 pair of resolved confidentiality-only
+declarations, including joins. It detects an unknown policy reference even in
+a dynamic expression. Argument, field, existence, context, time, and unresolved
+policy requirements produce `NotStatic`. No verdict discharges an online
+authorization or integrity obligation.
+
+The writer-fit vectors execute in native Rust, WebAssembly, and the current
+runner's ceiling check. The empty destination clause records the runner's
+documented fail-closed difference from the pinned pure subsumption relation.
+The Rust kernel retains the pinned result and the deployed runner retains its
+existing rejection.
+
+General policy-instantiation and write-side integrity requirements remain
+runtime checks. Compiler integration, acceptance of the plan verifier as a
+trusted flow-precision component, label canonicalization, full atom-registry
+coverage, and installation of a verified lattice are still open. The three
+pure static outcomes exercise the CORE-99 cases used by T-PLAN-19. The
+authored diagnostic and paired execution coverage of that test remain open.
+
 ### M1.8 The entry points, and plans written by hand
 
 - [ ] **Goal.** The `abi` crate exposes the entry points as functions over
@@ -168,6 +243,15 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   core counts entries.
 - **Tests.** A plan built by hand passes the verifier and runs in the
   reference interpreter through the entry points, in both builds.
+
+The `abi` crate exposes a versioned, bounded canonical byte entry point for
+CORE-99. The standalone native binary and the Wasm export call the same
+decoder and kernel. The ABI comparison exercises allowed, refused, and
+dynamic outcomes, unknown policy indexes, malformed inputs, byte
+canonicalization, and work limits. The existing JSON evaluator and installed
+plan handles continue to serve the playable workloads. Canonical encoding for
+the other entry points, a unified plan builder, and the full handle protocol
+remain open.
 
 ### M1.9 The two builds agree
 

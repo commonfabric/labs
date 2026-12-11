@@ -1,0 +1,72 @@
+{
+  "format": 1,
+  "lineage": "catalog-notes",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "d3d98ae6b89c651dcd32f8998a7977bf8ce15ab80bc47a9b50bd7c75094eb87f",
+      "name": "stock",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "798b9436b4222bad5ab030e6bc9ad9a90f76e7ae78b4cbf2660a2bf604d62da9",
+          "name": "checked",
+          "storage": "checked",
+          "type": "boolean"
+        },
+        {
+          "id": "943e427282ab024da0154530607c287c246ac36b7f6c590aef87bcc71ce7e837",
+          "name": "limit",
+          "storage": "limit",
+          "type": "integer"
+        },
+        {
+          "id": "88f83cd8f943e2a978d00d1f8a1ec1d2d6c1bff821516c9f31d6f978df183228",
+          "name": "memo",
+          "storage": "memo",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "3e7204abb17a6fb27816b9f4a613e4919363871fae6a24c13c6b6cb993b406f3",
+      "path": [
+        "output",
+        "stock"
+      ]
+    },
+    {
+      "id": "43de0febfd33ac6423c884abda320f94604bf0daa19aa6118cdaef9c607c97ec",
+      "path": [
+        "verb",
+        "annotate"
+      ]
+    },
+    {
+      "id": "30ff3852c135fe7304bedb94aef3dfa05ebca7bba433be3bfbc222df60912d5d",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "1ad909c1b65e6a783e93a49c376d8d829f1956c9a3fd60ea6aa42f7da3231795",
+      "path": [
+        "write",
+        "annotate",
+        "stock"
+      ]
+    },
+    {
+      "id": "d3e696cf639daac34d7283ff3adc9f9df842f644e2a977d0051a4703834127a8",
+      "path": [
+        "write",
+        "file",
+        "stock"
+      ]
+    }
+  ]
+}

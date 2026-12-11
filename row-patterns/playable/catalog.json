@@ -1,0 +1,282 @@
+[
+  {
+    "id": "lunch_poll",
+    "stylesheet": "row-patterns/playable/lunch_poll.css",
+    "displayFloor": {
+      "lineage": "compiled-row-local/lunch_poll",
+      "revision": 16
+    },
+    "staleView": {
+      "digest": "f98f9246752684fbbe99a9fae820d98a55d8feeff486b82931a853f8fd0110ba",
+      "revision": 17
+    },
+    "civilCalendar": true,
+    "title": "Lunch Poll",
+    "source": "row-patterns/playable/lunch_poll.tsx",
+    "private": false,
+    "predict": true,
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v7-ballot.json",
+        "civilCalendar": true,
+        "digest": "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
+      },
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v6.json",
+        "civilCalendar": true,
+        "digest": "c23f12e001b0b8a9743d8468eb723bdf3dc80230e21698300ca6781131e0b195",
+        "successor": "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58"
+      },
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v5.json",
+        "digest": "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9",
+        "successor": "c23f12e001b0b8a9743d8468eb723bdf3dc80230e21698300ca6781131e0b195"
+      },
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v4.json",
+        "digest": "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34",
+        "successor": "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9"
+      },
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v3.json",
+        "digest": "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0",
+        "successor": "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34"
+      },
+      {
+        "path": "row-patterns/playable/history/lunch_poll-v2.json",
+        "digest": "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d",
+        "successor": "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0"
+      }
+    ],
+    "description": "Vote for places you’d enjoy or rule out places that won’t work."
+  },
+  {
+    "id": "fabrichat",
+    "roomAdmission": "ownerSelectedRoster",
+    "attachmentView": {
+      "relation": "messages",
+      "source": "messages",
+      "output": "files",
+      "compose": {
+        "send": { "verb": "sendAttached" },
+        "sendComposer": { "verb": "sendComposerAttached" },
+        "reply": { "verb": "replyAttached" },
+        "postReply": {
+          "verb": "postReplyAttached",
+          "marker": {
+            "relation": "mainReplies",
+            "sourceField": "replyTo",
+            "markerField": "rootId"
+          }
+        }
+      }
+    },
+    "displayFloor": {
+      "lineage": "compiled-row-local/fabrichat",
+      "revision": 10
+    },
+    "collectionInputs": {
+      "reactions": {
+        "mode": "reference",
+        "field": "messageId"
+      },
+      "messageEdits": {
+        "mode": "reference",
+        "field": "messageId"
+      },
+      "mainReplies": {
+        "mode": "selectedKey"
+      },
+      "replyPlacement": {
+        "mode": "viewerKey"
+      },
+      "composerDraft": { "mode": "viewerKey" }
+    },
+    "title": "FabriChat",
+    "private": false,
+    "predict": false,
+    "source": "row-patterns/playable/fabrichat.tsx",
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/fabrichat-v18.json",
+        "digest": "945b8645da7940fcb67f628adac37cc7217316186d80cbeeecf675486ad6c47d",
+        "roomAdmission": "ownerSelectedRoster",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files",
+          "compose": {
+            "send": { "verb": "sendAttached" },
+            "reply": { "verb": "replyAttached" },
+            "postReply": {
+              "verb": "postReplyAttached",
+              "marker": {
+                "relation": "mainReplies",
+                "sourceField": "replyTo",
+                "markerField": "rootId"
+              }
+            }
+          }
+        },
+        "collectionInputs": {
+          "reactions": { "mode": "reference", "field": "messageId" },
+          "messageEdits": { "mode": "reference", "field": "messageId" },
+          "mainReplies": { "mode": "selectedKey" },
+          "replyPlacement": { "mode": "viewerKey" }
+        }
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v7.json",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files",
+          "compose": {
+            "send": { "verb": "sendAttached" },
+            "reply": { "verb": "replyAttached" }
+          }
+        },
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          },
+          "messageEdits": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
+        "digest": "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e"
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v5.json",
+        "attachmentView": {
+          "relation": "messages",
+          "source": "messages",
+          "output": "files"
+        },
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          },
+          "messageEdits": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
+        "digest": "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f",
+        "successor": "d6d4ee3aded8a950edce0a8f3a5dd1f62fc7e60977d9b7ad4a02328430b6c76e"
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v4.json",
+        "collectionInputs": {
+          "reactions": {
+            "mode": "reference",
+            "field": "messageId"
+          }
+        },
+        "digest": "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d",
+        "successor": "a6f9f04df9a9457ad9f253eca2a8dafbbb9d5a8acd58406268bf1ae57140906f"
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v3.json",
+        "digest": "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e",
+        "successor": "c6be7683b2c2fff66f1e114fb851881102ef0d33c5b74a6d2e2eaa178907308d"
+      },
+      {
+        "path": "row-patterns/playable/history/fabrichat-v2.json",
+        "digest": "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b",
+        "successor": "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e"
+      }
+    ],
+    "description": "Talk in General and keep replies with their original message."
+  },
+  {
+    "id": "topics",
+    "numericItemPath": "top",
+    "itemDetailAddon": "topics-discussion-v1",
+    "title": "Topics",
+    "private": false,
+    "predict": false,
+    "source": "row-patterns/playable/topics.tsx",
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/topics-v6.json",
+        "digest": "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
+      },
+      {
+        "path": "row-patterns/playable/history/topics-v5.json",
+        "inheritPublicSearch": true,
+        "digest": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136",
+        "successor": "257d3cb7a93939416db55bb3af628a28009bf08cf9c6776050e963206ea45725"
+      },
+      {
+        "path": "row-patterns/playable/history/topics-v4.json",
+        "inheritPublicSearch": true,
+        "digest": "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b",
+        "successor": "548ef7909e8fdb210764aef7bb62d229cd9f119e07d21853173cee1ae08e5136"
+      },
+      {
+        "path": "row-patterns/playable/history/topics-v3.json",
+        "inheritPublicSearch": true,
+        "digest": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
+        "successor": "b5a69960341bd6a030ca68b8fac2b6473b4d15fdb5c86e3b7d3fed89a348200b"
+      },
+      {
+        "path": "row-patterns/playable/history/topics-v2.json",
+        "digest": "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db",
+        "successor": "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"
+      }
+    ],
+    "description": "File an item for discussion and connect it to related topics."
+  },
+  {
+    "id": "home",
+    "personalRoomSource": {
+      "destination": "fabrichat",
+      "relation": "privateRooms",
+      "idField": "id",
+      "titleField": "title"
+    },
+    "roomDirectory": {
+      "destination": "fabrichat",
+      "relation": "rooms",
+      "rooms": "rooms",
+      "selection": "activeRoom",
+      "favorites": "favorites",
+      "selectionRelation": "activations",
+      "favoriteRelation": "favorites",
+      "referenceField": "roomId",
+      "argument": "roomId",
+      "select": "activateRoom",
+      "favorite": "addFavorite"
+    },
+    "stylesheet": "row-patterns/playable/home.css",
+    "title": "Home",
+    "source": "row-patterns/playable/home.tsx",
+    "displayFloor": {
+      "lineage": "compiled-row-local/home",
+      "revision": 10
+    },
+    "private": true,
+    "predict": false,
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/home-v4.json",
+        "digest": "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992"
+      },
+      {
+        "path": "row-patterns/playable/history/home-v3.json",
+        "digest": "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5",
+        "successor": "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992"
+      },
+      {
+        "path": "row-patterns/playable/history/home-v2.json",
+        "digest": "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286",
+        "successor": "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5"
+      }
+    ],
+    "description": "Edit your profile and open a room in this workspace."
+  }
+]

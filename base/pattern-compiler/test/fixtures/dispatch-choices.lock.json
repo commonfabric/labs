@@ -1,0 +1,92 @@
+{
+  "format": 1,
+  "lineage": "dispatch-choices",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "f87740928a185e11eadbeacff4623cccfaa79edab1f07ddbf5086f0f16f1a2c5",
+      "name": "decisions",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "2a829f3c015304c90b0ab807d5265290b66f51b16873676dca83b184f55f70df",
+          "name": "allActive",
+          "storage": "allActive",
+          "type": "boolean"
+        },
+        {
+          "id": "940286de55fc47caa01d511036cda13b7c2c10aee8a3005e9aa14293ee015e27",
+          "name": "chosen",
+          "storage": "chosen",
+          "type": "string"
+        },
+        {
+          "id": "52f3a745e113706eab0719a961c4e1458a218b8ad2e4602409edead9079c2ce6",
+          "name": "count",
+          "storage": "count",
+          "type": "integer"
+        },
+        {
+          "id": "8ccab0fa3064efd64323d862889b19dca4d70718ede838eba128516b7c3dd157",
+          "name": "listedLater",
+          "storage": "listedLater",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "id": "17458c4de113ac921648bec25d6b6d25f10f80c82eaafc7f61d5535075728a07",
+      "name": "parcels",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "664f822b97944522ff99d550a76cc002c8de759c821f20a1c7c97cb22c621562",
+          "name": "state",
+          "storage": "state",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "16496245ae75448dcdcf2b841aef89b0dd9002f76bd5a195bbb624c6bc84b889",
+      "path": [
+        "output",
+        "decisions"
+      ]
+    },
+    {
+      "id": "55a3b26330493bcccaa82610ee40a905a1f439f6aa5424bb3ed0665fc63723f1",
+      "path": [
+        "output",
+        "parcels"
+      ]
+    },
+    {
+      "id": "cfaaf7e53fc045e1924c95a4d984331f0643eb266d602b58c549c52fbc913c39",
+      "path": [
+        "verb",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "e9137232c48232dde39f53fcf0f60011dc65fb860a67f079797657580f447a94",
+      "path": [
+        "write",
+        "dispatch",
+        "decisions"
+      ]
+    },
+    {
+      "id": "e552789b7f356652ba9e05132b6e8811353a065a9085e93626f2cd5de7bc4dcf",
+      "path": [
+        "write",
+        "dispatch",
+        "parcels"
+      ]
+    }
+  ]
+}

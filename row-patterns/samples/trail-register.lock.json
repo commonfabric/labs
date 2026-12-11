@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "lineage": "trail-register",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "8be1f4210496fffb7523c4b3f0385ade0c6876546430877cf283317e3e837ca1",
+      "name": "markers",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "0319f712d897f81ef4f0a1df29a64db1309da78050f54a01345f1bdd2fd9b0d4",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "c87fd9fbda70a5ec0be716c20c22f71b4de7e322dc826df0ea4d3e45db58debc",
+          "name": "number",
+          "storage": "number",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "f18ab34de521d0dcda456aa0939595645563215b46241c8dc354fefea618b705",
+      "path": [
+        "output",
+        "signs"
+      ]
+    },
+    {
+      "id": "7114fe303a992514bf6c8a8513a28e273153605fb2682231d5465b23ce480ada",
+      "path": [
+        "verb",
+        "post"
+      ]
+    },
+    {
+      "id": "75ad61247d643f3f79f2bc9170488a5f84c217fcb1dfdc1b4368d1d04968eef3",
+      "path": [
+        "write",
+        "post",
+        "markers"
+      ]
+    }
+  ]
+}

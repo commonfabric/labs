@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "departure-source",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "c6145346cade86ccac7517267ad11642fcff8b62f5e349950dfa10859d57e26c",
+      "name": "departures",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e3dd3bceb78104ca4c7355bfab49f1ddd0ef32b0557a529ef306753b6de5f668",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "94e582e1d07426c816fd2e66f9fdb7aa1ac6020b464a0202d95bfd9379b41049",
+          "name": "operatorNote",
+          "storage": "operatorNote",
+          "type": "string"
+        },
+        {
+          "id": "4bf597adbc7d45b0593da4a2506a66f0de8407ef0875c9f828f7de8a5b2a8e22",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "12659b43655438f4b8394e48f3beb4128fea2b93730f621a5243c6e4c955034c",
+      "path": [
+        "output",
+        "published"
+      ]
+    },
+    {
+      "id": "7e4da5b12670aa0946d1ddbe3827cfae25c9201e843673fb49067bd4dbca152d",
+      "path": [
+        "verb",
+        "addDeparture"
+      ]
+    },
+    {
+      "id": "a58a035033ef482802c6c2c8d3f07f9b260e44fceb74b55ff19b4fe47d119d7e",
+      "path": [
+        "write",
+        "addDeparture",
+        "departures"
+      ]
+    }
+  ]
+}

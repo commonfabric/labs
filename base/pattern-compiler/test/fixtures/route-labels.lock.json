@@ -1,0 +1,51 @@
+{
+  "format": 1,
+  "lineage": "route-labels",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "5b3cb41c34ee0df21d826712b5732142985de5c0bfaccdd36a724f775bd40a79",
+      "name": "rows",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "dc053d682867a5fe8d09985c171ded0d82fe9351af0a54c4d4bb0f93031435ed",
+          "name": "firstCode",
+          "storage": "firstCode",
+          "type": "string"
+        },
+        {
+          "id": "87232271bacf4b591d46b59b8d9c1bc280a74dc905854f36ea6fd48d23c06712",
+          "name": "labels",
+          "storage": "labels",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "c0cb6c5dee6d0cbf3f6a2f6af41a72d33098a3a242b8e074c42f5f457924965f",
+      "path": [
+        "output",
+        "routes"
+      ]
+    },
+    {
+      "id": "d69ea9ff6d8e5fe1503419057b5ea70eb0a0d77fe59d89a5b226066ff7638f35",
+      "path": [
+        "verb",
+        "label"
+      ]
+    },
+    {
+      "id": "f65483b3a378308eb48ea604cf662dafd4f931ae2b608c280fcbf238610f29b0",
+      "path": [
+        "write",
+        "label",
+        "rows"
+      ]
+    }
+  ]
+}

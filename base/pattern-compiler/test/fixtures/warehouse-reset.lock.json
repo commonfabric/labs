@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "lineage": "warehouse-reset",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "724cef45a707ed8923a69b5e122b7f5b55b4726ae8ffec9e1018a3639798d8dd",
+      "name": "bins",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "9f794d93d64b98e7d0dd2ec4d4f79b2a44127c8807fc7e03f6496b2081e8c1c1",
+          "name": "aisle",
+          "storage": "aisle",
+          "type": "string"
+        },
+        {
+          "id": "dcb90b9d6e243535361cf02a21148a0bfa630021a01580d4fc6f4a12d070b796",
+          "name": "held",
+          "storage": "held",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "09f51e1d30bd16e1ed0d6dba732454a7987d0ec2441dd023c41e05b5b6b733a3",
+      "path": [
+        "output",
+        "bins"
+      ]
+    },
+    {
+      "id": "79fce83dbea827ff220e4c535dea586d2ec72b8386f386d724351b8e08b89fd5",
+      "path": [
+        "verb",
+        "clearHolds"
+      ]
+    },
+    {
+      "id": "2b079bc35a231e6ca3b027f51caca9af28b6faf6a755ea827242de12f551f27b",
+      "path": [
+        "verb",
+        "putBin"
+      ]
+    },
+    {
+      "id": "bced1dfcf7ee35124383c848af2c578d58a6ca2e1571c63a50b388fa4332ef44",
+      "path": [
+        "write",
+        "clearHolds",
+        "bins"
+      ]
+    },
+    {
+      "id": "fd8b990e0004c9e854fd10056eb8cdbef68e2071a1d034ef665ed97b98efce8d",
+      "path": [
+        "write",
+        "putBin",
+        "bins"
+      ]
+    }
+  ]
+}

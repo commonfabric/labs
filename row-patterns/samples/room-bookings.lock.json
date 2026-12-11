@@ -1,0 +1,86 @@
+{
+  "format": 1,
+  "lineage": "room-bookings",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "7e52a25bd088f1d46d1e6861969e65ca5fddca79e27ad9407277cc596fa09e8a",
+      "name": "reservations",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6c2eed1313c4c3a9d7ffce8c20ef34cb678ffe73b9910357c6ba4ade175b5459",
+          "name": "attendee",
+          "storage": "attendee",
+          "type": "string"
+        },
+        {
+          "id": "2969eda597746ae08ead548f1ee1120c5ab0bdfdd29154e7a9ee6a6ada3dbf33",
+          "name": "roomCode",
+          "storage": "roomCode",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "34eb875676bba6a8e998625cd7079f5ef6f18e3afea91292242ad9c3296babb3",
+      "name": "rooms",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "ad10120717e3078772a547e87e15b407ccb5afef961dbeffcce5a4407878c499",
+          "name": "code",
+          "storage": "code",
+          "type": "string"
+        },
+        {
+          "id": "3263c4d80a88c7748791c8afdfe25671fe70b634ae56b362614632db6d1d4bd3",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "11923931b804579fa53d54d2f21f9678f619eca5834ff6053c78b86eaca6bebe",
+      "path": [
+        "output",
+        "rooms"
+      ]
+    },
+    {
+      "id": "54960064933cfae46f3dd1ff484f0dd7c604f982769d628d4390d1260d33980d",
+      "path": [
+        "verb",
+        "addRoom"
+      ]
+    },
+    {
+      "id": "0b2bbb4952357b96c5726940065721057a7181cabbefe0217575a6094777e898",
+      "path": [
+        "verb",
+        "book"
+      ]
+    },
+    {
+      "id": "cb791fdac20a87379df74f4a39917af4145e9c040353fb27c366b036c1df61ca",
+      "path": [
+        "write",
+        "addRoom",
+        "rooms"
+      ]
+    },
+    {
+      "id": "d9fb85eabaaa99a98331992f1f531cedc2badb114b2a31a2379c45394d2aa3a0",
+      "path": [
+        "write",
+        "book",
+        "reservations"
+      ]
+    }
+  ]
+}

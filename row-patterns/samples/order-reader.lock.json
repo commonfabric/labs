@@ -1,0 +1,36 @@
+{
+  "format": 1,
+  "lineage": "order-reader",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "9df7ba8e08b0d94b6e66bde5c0e0d4b6f5de10d7dfbd8a3e0fc1d18abb780197",
+      "name": "order",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "446341ca645de8b05fbd5f09f19e0c4ce3cdb4ede90abdfb74ede495564dd132",
+          "name": "number",
+          "storage": "number",
+          "type": "integer"
+        },
+        {
+          "id": "16d6109447bdcf657dc2361265af86dfcb85fee4242e99ed0cb3fec93a0ee1be",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "cabd4bf64030e8c02a1419989df6080d67cdc5764055b16d5b8793390a2a86b4",
+      "path": [
+        "output",
+        "order"
+      ]
+    }
+  ]
+}

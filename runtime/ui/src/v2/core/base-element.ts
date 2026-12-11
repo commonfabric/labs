@@ -3,6 +3,7 @@
  * Provides the emit() helper for consistent custom events
  */
 
+import { emitComponentEvent } from "@commonfabric/component-host";
 import {
   css,
   CSSResult,
@@ -173,13 +174,7 @@ export abstract class BaseElement extends LitElement {
     detail?: T,
     options?: EventInit,
   ): boolean {
-    const event = new CustomEvent(eventName, {
-      detail,
-      bubbles: true,
-      composed: true,
-      ...options,
-    });
-    return this.dispatchEvent(event);
+    return emitComponentEvent(this, eventName, detail, options);
   }
 
   /**

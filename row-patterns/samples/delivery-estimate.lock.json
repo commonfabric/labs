@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "sample:delivery-estimate",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "04d9fe154c14ef4b6ba4761f3d3de6b8b474cb049dea0cdbb1a068a3b4897e2f",
+      "name": "estimates",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "bc00ec44d66716901dad3023dc16d295918215a9d5d8d0f77ff0645b2fe1e3d7",
+          "name": "first",
+          "storage": "first",
+          "type": "integer"
+        },
+        {
+          "id": "f87cde804fc2d01e333b6abe8a8d121ec82caa06ddcd8b47a5721cceaee9a463",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "aa7c3634b4ca43a0246e8ded6b08f1d9ae53a3d26b2e37b640ec4fa299e37d69",
+          "name": "second",
+          "storage": "second",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1265ab33892fecbe19179d62d30a96946668409b0e16c7bc4d2e6d9a0709d703",
+      "path": [
+        "output",
+        "estimates"
+      ]
+    },
+    {
+      "id": "fa5135e41e2cc32bf8b68c4fdae1d504b71419bc06beab6c9db4a2bf0d00a3e7",
+      "path": [
+        "verb",
+        "estimate"
+      ]
+    },
+    {
+      "id": "104ae28793540c3ab7df26c42f8d721e34a854a7977b7c6eea5824cf7fd84d9b",
+      "path": [
+        "write",
+        "estimate",
+        "estimates"
+      ]
+    }
+  ]
+}

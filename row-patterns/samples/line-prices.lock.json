@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "line-prices",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "65cd8321be0ab87abc1fce401d75710fd4af2077527b1b3806f9451a93f6054e",
+      "name": "lines",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "d314e7fb5b212076a2986d92b9c8465f1decee86f89ca5457643395c713abc08",
+          "name": "discountCents",
+          "storage": "discountCents",
+          "type": "integer"
+        },
+        {
+          "id": "8f9a832ac8f3cdc92639a998c07a0e43b1f15d6ffa07f666689fdbde67111497",
+          "name": "unitCents",
+          "storage": "unitCents",
+          "type": "integer"
+        },
+        {
+          "id": "be5b25f69799da482202575442b824a4b956a6b08243e70d7982aeaaa34755af",
+          "name": "units",
+          "storage": "units",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "916d84e16999fa6aef76df1f4d7f7ae53525a55ffd0d6a45a24afff144774424",
+      "path": [
+        "output",
+        "prices"
+      ]
+    },
+    {
+      "id": "f9f03e392a6baa23851917c6848628a868812202e5551bc81991b509e4308e1f",
+      "path": [
+        "verb",
+        "quote"
+      ]
+    },
+    {
+      "id": "47e2c92cbef2798a53e7f486c0e155860e8425cc9236e982d0ee1d6b52b09b01",
+      "path": [
+        "write",
+        "quote",
+        "lines"
+      ]
+    }
+  ]
+}

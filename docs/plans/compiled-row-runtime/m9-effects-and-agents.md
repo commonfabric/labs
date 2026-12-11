@@ -121,6 +121,23 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - **Files owned.** `runtime/core/exec/src/streams/` and
   `runtime/row-client/src/streams/`, a directory no package of M8 owns.
 
+- **Local evidence.** The opt-in loopback fixture binds a compiled
+  `effectText` slot to an exported handler. Chromium receives live chunks
+  through the host and displays markup literally. The test revokes a session
+  with a partial response visible and observes the text clear. The native
+  socket test observes 500 parts with no SQLite changes from chunk delivery.
+  A settled response is durable and may be retrieved after restart.
+  The [partial-stream recovery rehearsal](../../../runtime/core/server/tests/effect_stream_recovery.py)
+  kills the server after two delivered parts. An idempotent connector receives
+  the same request key and payload. The new attempt starts with an empty
+  chunk buffer. A dispatched non-idempotent attempt settles as unknown
+  without being sent again. Both outcomes have one durable terminal row.
+  The text ceiling accepts 32,768 decoded UTF-8 bytes and refuses the next
+  byte without storing the partial response.
+- **Open.** General demand-issued requests still depend on the M9.4 ruling.
+  This fixture has session-owner checks and connector label checks. Broader
+  label classes and shared display grants need separate evidence.
+
 ### M9.6 Dialogs, agents, and tools
 
 - [ ] **Goal.** A dialog is a relation of messages, a handler that adds
@@ -135,6 +152,51 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
   commit, as any other write. The harness's CFC enforcement is under the
   correspondence procedure.
 
+The opt-in public `scheduleLoopbackRecord` handler site has a separate
+locked sink identity from the streaming text fixture. A complete response
+must contain a record with a string `answer` and unsigned 32-bit
+`count`, with no additional fields. The host reads at most 32 KiB plus
+one byte and limits `answer` to 8 KiB. A malformed complete response
+settles to `error` with no structured value or response integrity. A
+truncated response remains a transport failure under the existing
+idempotency contract. The caller reads a settled result through the
+existing authorized effect status route.
+
+The compiled-pattern test holds the first connector attempt across a
+process kill, verifies the same external idempotency key on reopen, and
+compares the retained value after a second reopen. A wrong field type,
+an extra field, a text frame, an overflowing count, and an oversized
+frame all fail decoding under T-EFFECT-14. Dialogs, model-origin tool
+admission, derived issuance, and production connectors remain open.
+
+The local `scheduleLoopbackTool` fixture can return one data-only
+proposal. The loopback fixture's optional `tool` binding names its
+`handle`, `workload`, installed plan `digest`, `proposer` verb, and
+target `action`. The outbox retains that binding, the
+target's compiler-emitted scalar input contract, and the store
+generation. The connector receives the handle and no session credential.
+The response alone cannot run a verb. The proposal owner can confirm it
+through `POST /api/effects/{id}/confirm-tool`. The ordinary writer checks
+current session role, binding, response visibility, argument names and
+types, and the target handler's own preconditions. A distinct durable
+receipt keyed by effect ID retains the outcome for ordinal zero. Restore
+advances the store generation and fences proposals from the old
+generation.
+
+The native fixture holds an attempt across a process kill, verifies the
+same key on retry, confirms the proposal as the current writer, and
+compares receipts across reopen. It refuses a foreign caller, a demoted
+writer, an unknown handle, wrong or extra arguments, and an ordinary verb
+precondition failure. Cancelling an in-flight proposal prevents
+confirmation. The test drives one opt-in public, unlabeled tool with at
+most 16 string, Boolean, or safe Integer arguments. It exercises
+authenticated caller confirmation. Hardware-backed gestures, general
+agent/dialog state, and autonomous model-origin commits remain open.
+
+The local release build measured 249,806 compressed bytes for the cold
+Wasm module and 533,486 bytes across the cold, search, and text modules.
+The separate FlatMap profile measured 253,971 compressed bytes.
+
 ### M9.7 A workload with effects, and its figures
 
 - [ ] **Goal.** One existing pattern that uses `generateObject` and one
@@ -142,6 +204,75 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       the test sink, and report time to first chunk on screen and commits
       per response.
 - **Role.** One implementer, the measurer.
+
+The local [Product idea sample](../../../row-patterns/samples/product-idea.tsx)
+uses the assertions in the
+[original error-handling test](../../../patterns/dev/gideon-tests/test-generateobject-error-handling.test.tsx)
+as its browser oracle. The original's mock run passes 12 assertions. The
+[compiled acceptance](../../../runtime/core/server/tests/product_idea.py)
+installs from source, renders AquaPot, its description and numeric price, then
+switches to an unavailable result for the original second prompt. It also
+rejects a malformed typed reply without displaying its fields. The test checks
+the visible pending/result flags, independent actor denial, restart and exact
+replay. A separately compiled availability pattern exercises the same generic
+record path with different fields, boolean state and a fractional number. No model or cloud credentials are involved.
+
+In one local debug Chrome run, the success first displayed pending at 29.1 ms
+and the product at 95.4 ms from submit. The unavailable result first
+displayed at 87.6 ms, and the malformed reply's error displayed at 84.5 ms.
+These browser mutation timings include the test barrier that holds the local
+connector until pending is visible. They describe single synthetic trials,
+including test coordination. The main SQLite WAL counted four commits per
+turn: admission, dispatch reservation, terminal egress recording, and terminal
+publication. Each turn wrote one response row and emitted no partial object
+chunks. Restore-journal writes and physical syncs are outside this counter.
+
+The local fixture issues the request from an explicit Generate action.
+Automatic demand from the default or edited input, durable request-value
+deduplication across different actions, and reattaching the browser to a
+previous result on reload remain open. The certified provider needs its sink
+binding and label ruling.
+
+The [local Chatbot](../../../row-patterns/samples/local-chatbot.tsx) rewrites
+the explicit send and Clear interactions from the
+[original Chatbot test](../../../patterns/system/chatbot/chatbot.test.tsx).
+That original passes four assertions with its own fetch and model mocks.
+The [local Chromium test](../../../runtime/core/server/tests/local_chatbot.py)
+covers the placeholder title, submitting the same inline text, an assistant
+error turn with pending cleared, and emptying the transcript. It also covers
+a successful streamed reply, isolation from an independent caller, Clear
+during a held reply, and exact effect receipts after server restart. The
+durable cutover accepts the previous transient artifact and preserves its
+receipt without treating a locally cleared turn as visible. Two same-actor
+browser contexts see the same authorized transcript current after Clear
+and regain its later retained turn after host restart.
+The recovery rehearsal also commits Clear while the first reply is still
+partial, queues a newer turn and kills the server. The authorized dialog
+retains only the newer turn through restart and delivery. The caller can
+still retrieve the earlier terminal effect by its explicit receipt, and
+replaying Clear preserves the newer turn.
+
+In one local synthetic run of the durable slice, the first chunk appeared
+43.1 ms after submit and the error appeared at 64.6 ms. The fixture holds
+the next chunk to measure zero main WAL commits for chunk delivery and two
+commits for terminal recording and publication. The figures include test
+coordination. Clear adds one ordinary event commit. The terminal response
+remains durable even when Clear hides its turn.
+
+The authored Stop control requests cancellation of the caller's current
+turn. Chromium verifies the resulting state in both same-actor tabs and a
+stale Stop from a tab that lost the turn to Clear. The host refuses a foreign
+caller or an unrelated verb. The loopback check also stops a queued turn
+before dispatch, exercises a dispatched non-idempotent turn that settles as
+unknown, and verifies both through restart. Stop does not attest to what
+an external connector did after dispatch.
+
+The local text box sends plain text directly. It does not resolve attachment
+tokens. The model list, provider-generated title, pinning, tools, and prior
+conversation context remain open. The connector receives only the
+explicitly submitted prompt. The added transcript reads reuse caller
+identity and effect-response label checks. No policy or sink ceiling changes
+admit a private history export.
 
 ### M9.8 Embeddings for search
 
@@ -162,6 +293,39 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - **Tests.** T-SEARCH-8 and T-SEARCH-9.
 - **Done when.** The search workload runs with its vectors from the test
   connector, and its figures are taken again.
+
+A source-authored public handler can explicitly schedule a fixed local
+embedding connector for a text write. The durable request identifies the model
+and dimension. A matching finite response populates a maintained Euclidean
+index only while its input text, admitted writer, label state, writer generation,
+and latest request still match. A newer write or delete invalidates the prior
+result in the ordinary commit. Switching the configured model starts a separate
+index namespace.
+
+Explicit and scheduled dispatch use the same current binding, writer, job,
+model, dimension and restore-generation checks. A queued stale request settles
+without opening the connector and the dispatcher continues to the next request.
+Fresh installed plan identities include the verified embedding declaration, so
+query target and window limit participate in the digest. Reopening a legacy
+operator-installed pattern pins its previously retained declaration and keeps
+the old plan and vector index identity for exact replay. A legacy developer
+catalog kept only a raw plan digest, with no retained declaration to verify.
+The host refuses to adopt an unproven query for that existing catalog workload.
+
+The HTTP fixture checks restart and exact provider identity, stale completion
+after replacement and delete, invalid responses, refusal with protected policy,
+and agreement with an independent exact nearest calculation. On a disposable
+debug server with 100 records and four concurrent writers, event submission
+through complete index catch-up took 4.43 s. The first read after catch-up took
+1.52 ms and 30 warm reads had 1.15 ms p50 and 1.40 ms p95.
+
+A 1,000-record trial with four writers took 57.48 s through index catch-up.
+The first read after restarting the server took 3.29 ms, with warm p95 of
+1.35 ms over 30 reads. The operator supplied the index binding.
+
+The derived `embed` request, payer and issuance rules remain under M9.4/D14.
+The event-owned fixture does not qualify the 1,000-row derived edit in
+T-SEARCH-8 or the embedding search scale targets.
 
 ## Gate
 

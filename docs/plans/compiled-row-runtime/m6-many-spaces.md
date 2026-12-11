@@ -98,6 +98,14 @@ time. M6.6 needs all of them.
   is in. Until then a rule across spaces runs only where the trigger's
   label already flows to everything the rule writes, checked statically.
 
+Configured public rules keep source order within each destination. The
+dispatcher seeks the oldest pending ingress position across that
+destination's operation digests. An unavailable destination backs off
+independently, so another destination can commit and acknowledge its own
+events. The local fixture locks the first destination's writer, delivers two
+events to the second, then removes the blocked route and records refusals
+without touching that destination's inbox.
+
 ### M6.4 The directory, and waking
 
 - [ ] **Goal.** The server keeps a directory of its spaces with, for each
@@ -131,6 +139,42 @@ time. M6.6 needs all of them.
   [M11](m11-lifecycle-and-rewrite.md) and is run there. A count shows that
   the number of space workers does not grow with the number of open spaces.
   A fault in one space's handler leaves every other space serving.
+
+The native full-fuel rehearsal installs an ordinary authored handler in
+one of 93 disposable spaces. Its two numeric folds share the event's
+131,072-unit allowance. Each fold reads 4,096 warmed Integer rows. At
+20 fuel units per row, both folds would require 163,840 units. A smaller
+control commits the handler's marker write. The full input produces a
+durable `fuel_exhausted` outcome and leaves that marker unchanged.
+
+Six uninterrupted HTTP producers keep the overloaded space active
+during two measured phases. Four probe workers visit every neighboring
+space in a seeded random order each round. The two idle phases bracket
+the two busy phases. Each of the 92 already-warmed neighbors has its
+own p95 in each posture and a provisional 10× ratio guard. The fixture
+checks the latest receipt in every neighbor after killing the host.
+The local operator socket installs the patterned handler, and
+ordinary synthetic writer sessions send every event.
+
+In one macOS arm64 release run, all 92 neighbors completed 24 samples
+per posture and the busy space recorded 3,022 fuel faults. Each busy
+round overlapped at least 110 faults. Pooled durable-event p95 was
+93.05 ms idle and 87.91 ms busy. The largest per-neighbor p95 ratio
+was 1.42× (71.93 ms to 102.23 ms). OS threads numbered 20 with only the
+busy store open, 24 after warmup, and 25 after the measurement. The
+per-neighbor ratio is the fairness comparison. The local absolute
+figures include HTTP and SQLite synchronization.
+
+Run `python3 -B server/tests/full_fuel_fairness.py
+target/release/commonfabric-row-server` from `runtime/core` after building
+the host and release Wasm assets. The command emits both controls and
+all per-neighbor results as JSON.
+
+The older `space_fairness.py` fixture exercises ordinary write
+contention. This rehearsal exercises the numeric-fold fuel allowance
+through the real public-handler path. A shared metering budget across
+all expression families, the reference-machine figures, and device
+durability qualification remain open.
 
 ### M6.6 The figures, and Gate A's record
 

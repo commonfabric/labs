@@ -19,6 +19,7 @@ import {
   buildSpaceGraph,
   commitChurn,
   commitsPerMinute,
+  compiledRowSummary,
   contendedEntities,
   convergenceExact,
   convergenceScanExact,
@@ -45,6 +46,7 @@ import {
   type GroupedSpace,
   hotEntities,
   inspectOperationFields,
+  isCompiledRowStore,
   isCompleteScan,
   isEntityKind,
   listCommits,
@@ -712,6 +714,10 @@ export const inspect = new Command()
     "Space overview: commits, sessions, hot ops.",
   )
   .action(async (options, space) => {
+    if (!remoteBaseUrl(options) && isCompiledRowStore(space)) {
+      console.log(JSON.stringify(compiledRowSummary(space), null, 2));
+      return;
+    }
     const s = await openByToken(space, options);
     try {
       const sum = summarizeSpace(s);

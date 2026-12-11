@@ -23,6 +23,50 @@ import type {
   WritePolicyInput,
 } from "../src/cfc/types.ts";
 
+import { cfcObservationFitsCeiling } from "../src/cfc/observation.ts";
+import writerFitCases from "../../core/kernel/test-vectors/writer-fit.json" with {
+  type: "json",
+};
+
+type VectorAtom =
+  | { user: string }
+  | { displayable_to_user: string }
+  | { expires: number };
+
+function wireAtom(atom: VectorAtom): Record<string, string | number> {
+  const prefix = "https://commonfabric.org/cfc/atom/";
+  if ("user" in atom) {
+    return { type: prefix + "User", subject: atom.user };
+  }
+  if ("displayable_to_user" in atom) {
+    return {
+      type: prefix + "DisplayableToUser",
+      subject: atom.displayable_to_user,
+    };
+  }
+  if ("expires" in atom) {
+    return { type: prefix + "Expires", timestamp: atom.expires };
+  }
+  throw new Error("Unknown shared fixture atom");
+}
+
+function wireClauses(
+  clauses: readonly (readonly VectorAtom[])[],
+): CfcConfClause[] {
+  return clauses.map((clause) => ({ anyOf: clause.map(wireAtom) }));
+}
+
+describe("pinned Rust writer-fit correspondence", () => {
+  for (const vector of writerFitCases) {
+    it(vector.name, () => {
+      expect(cfcObservationFitsCeiling(
+        wireClauses(vector.source),
+        wireClauses(vector.destination),
+      )).toBe(vector.runnerFits);
+    });
+  }
+});
+
 // Epic A1 (docs/history/plans/cfc-future-work-implementation.md): the CNF clause
 // kernel. Pure helpers — no runtime behavior change; A2 wires subsumption
 // into the ceiling checks.

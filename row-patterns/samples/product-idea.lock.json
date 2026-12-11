@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "lineage": "product-idea",
+  "revision": 1,
+  "relations": [],
+  "declarations": [
+    {
+      "id": "e28819e698815cc2a3e54dd5cbd8500a1cf5aeef9955b8ab63a55014381552b1",
+      "path": [
+        "effect",
+        "generate",
+        "loopback-typed-record"
+      ]
+    },
+    {
+      "id": "e3405ce040c14b06002e404110e935f509c39aa93321a0bae7a0cdb72899f23a",
+      "path": [
+        "output",
+        "initialPrompt"
+      ]
+    },
+    {
+      "id": "8ce9c02460fa53476b0071ebab4abe683746eb4612bddb88574e3613080b8110",
+      "path": [
+        "verb",
+        "generate"
+      ]
+    }
+  ]
+}

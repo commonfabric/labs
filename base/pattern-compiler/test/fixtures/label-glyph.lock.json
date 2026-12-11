@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "label-glyph",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "91fc3d9427da5dd0f8754f410af665662f2c4dd686d4a4ea380794889b99952b",
+      "name": "entries",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "a68290b9dd3c31a809bce0c0b6ef2ac9f35471142415e77bb74a7afc914b88ea",
+          "name": "position",
+          "storage": "position",
+          "type": "integer"
+        },
+        {
+          "id": "306f8f28d5d54fcf53f4ac5f20d7d58615b2203fc3d32f2d546454939ebfecc6",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        },
+        {
+          "id": "0c0dfb2f445f6abb90cd1f1c0f36335ceecdb7d832b37db86bccaca602d67e14",
+          "name": "unit",
+          "storage": "unit",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "bf654bf27a85d4c13c08b776691f07188bbc4874d2168eca8c2f46cf3704c1f7",
+      "path": [
+        "output",
+        "entries"
+      ]
+    },
+    {
+      "id": "e679a0601d95ee0ecc6f55c42281dde9e6b121470dfa17a9f1a38183e6a96643",
+      "path": [
+        "verb",
+        "mark"
+      ]
+    },
+    {
+      "id": "f7542b309d942284e206e8e5bdc0a9568482f19e0820bf7f1c4c2eae83d3cecf",
+      "path": [
+        "write",
+        "mark",
+        "entries"
+      ]
+    }
+  ]
+}

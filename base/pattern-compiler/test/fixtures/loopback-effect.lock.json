@@ -1,0 +1,53 @@
+{
+  "format": 1,
+  "lineage": "loopback-effect",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "26601b04402f547b705b74bce41d06c36e0e8bcac9b03aba57bb9523510d7792",
+      "name": "messages",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "78893585156808a64863341885c3ab3aea953d037b96e5f406faa65bb33c1826",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "58610a997bbff10a349d5ca362a8bae8a4303804924bd0235dc64b71ee8ec02e",
+      "path": [
+        "effect",
+        "send",
+        "loopback"
+      ]
+    },
+    {
+      "id": "ef09d9aa17a2c4d84b837abf74f1f2f8e259745cbc83ad1bf3571411ac6025ff",
+      "path": [
+        "output",
+        "count"
+      ]
+    },
+    {
+      "id": "a27bf478cdd5cb7f03c65edb8954ec6a18a315b1008680b8d6b5be7c585091ba",
+      "path": [
+        "verb",
+        "send"
+      ]
+    },
+    {
+      "id": "85caedaa9f4681aed876f8cbc6f0349ce44c7a0e251f5ddb34fe28da5241d384",
+      "path": [
+        "write",
+        "send",
+        "messages"
+      ]
+    }
+  ]
+}

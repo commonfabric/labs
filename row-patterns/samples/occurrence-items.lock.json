@@ -1,0 +1,153 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/occurrence-items",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "5dafbfe14333f8f4ec081cfe15c8b2083474c9d635fcbe6167c566035ae8837e",
+      "name": "items",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "d2f6c7585d2064f14085b9d374e94e83f8c8aa756142f1f8262b2db3906aaf90",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "5c7d7654211f35756f32417be3566e380b88482008baa32e5a45727fa5cc15da",
+          "name": "position",
+          "storage": "position",
+          "type": "integer"
+        },
+        {
+          "id": "1d29aaaefc931461a57f2b9bb2ec65c9dea2475a59a4ee98b6ba73743d5a2469",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        },
+        {
+          "id": "309eeb95fcb9cacbca48cdc2aa32cefb341927a98d00d68c25cd0bad3ee29b48",
+          "name": "visible",
+          "storage": "visible",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "id": "c33939034fee26debb137bc2608c837569bbd380f8c4d14d75c3967906c1fe1d",
+      "name": "progress",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "60d369a23bd89374e53d7990cf66b0ddfa36d8b51f160f6ff50290be856a5d1b",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "4f5e32dd766a2671de6cbf7c50f5b923d58a8a0dcaa28ecff2e1b12f1aaa436e",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "315d838f471cf9b94ae45d5b19a293129e929ac795607c7e94eeffb5ad881041",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "c5698f9320f5af02789e4545d3bfce7612d3066199c75e20655ea767daae8dab",
+      "path": [
+        "output",
+        "shown"
+      ]
+    },
+    {
+      "id": "f83c511705f113cb619a0a727968900f0bfbfd696115c4aad8a79c88c158ca2b",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "5601ac4e6dd1196cff222d79fd57dbae98ef80ca80428b9e09a3bec488072bcb",
+      "path": [
+        "verb",
+        "move"
+      ]
+    },
+    {
+      "id": "b6d10923acc6a91e817653b01564ac1f950261e037cd27710df7e8e6e15477ab",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "7169c16e2ce3c9080d3a059b29a6108fe6c0dfd64dc671730b0af206e7d9b4c8",
+      "path": [
+        "verb",
+        "setDone"
+      ]
+    },
+    {
+      "id": "992737e1c0aea1c526deec4788536417754b37f44ccb96d31f872299ee35734c",
+      "path": [
+        "verb",
+        "setVisible"
+      ]
+    },
+    {
+      "id": "644aa971521f37545b113872c6f16e6ff8a9c3d42b383fec6a1726f15bd8f3f7",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "1d234eeda885e0015bfd412ff4fdc5f06316e0dc1588cdeb9dc4944b5cf389a4",
+      "path": [
+        "write",
+        "move",
+        "items"
+      ]
+    },
+    {
+      "id": "ce8f54ea132a203422a7db765cbd7234094dfc0a56eb96fb359a49362c90cfc6",
+      "path": [
+        "write",
+        "setDone",
+        "progress"
+      ]
+    },
+    {
+      "id": "e34e490f32a07dcd7cee936f40a5c76a6084b9d33ef433e4aca005b6764ffe92",
+      "path": [
+        "write",
+        "setVisible",
+        "items"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "17202eaf82871421728bb68cdf8be72bbcf6d210ac8ed6da350d902973ee27d5",
+      "path": [
+        "shown",
+        "occurrence-card.child.tsx",
+        "Card"
+      ],
+      "site": "Card"
+    }
+  ]
+}

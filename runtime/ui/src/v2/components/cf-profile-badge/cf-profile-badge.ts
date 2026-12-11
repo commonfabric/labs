@@ -1,5 +1,5 @@
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import { isWrittenProfileName } from "@commonfabric/runner/cfc/represents-principal";
 import {
   type BlobReference,

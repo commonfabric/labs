@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "lineage": "order-source",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "6dccd63f5d8f86ed4db13bb0c95b4e50787f860c02ca7c343c9bce66dce662c4",
+      "name": "orders",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "a424b4af81c263a5c27c7655a5a036f06987b0544505d45a07fcc49a6e356b3c",
+          "name": "number",
+          "storage": "number",
+          "type": "integer"
+        },
+        {
+          "id": "5db05a57c2660b904a2319dc76ddd8c42f6564e7fe90af6f6ffbc6f495e53373",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "44bbc6cbf73533fffd822fb83e9fcf4a088f8c0fe00ce4bb4e7862e77c6b3c42",
+      "path": [
+        "output",
+        "orders"
+      ]
+    },
+    {
+      "id": "e47ce01767a0aaae90ad02c703e3f4cfc40bfcebd708badeebde4c8802a9bf92",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "c685b33a52a3532b143c44d8812889d7397e734ed163bffa23c2d95d69d536f2",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "ddb3d2abb5714cafe36756a46383e46817f3511eab2e187782e0b972697a2ebd",
+      "path": [
+        "verb",
+        "renumber"
+      ]
+    },
+    {
+      "id": "6166440a9f577fbcf4cae1bbd445fe4369efa166c725ef80169b15fec188b97b",
+      "path": [
+        "write",
+        "file",
+        "orders"
+      ]
+    },
+    {
+      "id": "7143602ffa5212ce16362e2bf2ae569346d97f2002c0ed0c38bd72ccb8ea55d2",
+      "path": [
+        "write",
+        "renumber",
+        "orders"
+      ]
+    }
+  ]
+}

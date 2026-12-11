@@ -572,3 +572,16 @@ You can also run the FUSE filesystem directly without the CLI:
 deno run --unstable-ffi --allow-ffi --allow-read --allow-write --allow-env --allow-net \
   runtime/fuse/mod.ts /tmp/cf --api-url http://localhost:8000
 ```
+
+### Compiled-row mounts
+
+Point `cf fuse mount` at a loopback
+[compiled-row server](../core/server/README.md) to expose authenticated view
+snapshots as `<space>/<workload>/view.json`. A standalone database uses
+`default` as its space. Without `--identity`, the mount opens an observer
+session. To see an existing tool session's projection, pass its private
+[compiled-row session file](../cli/README.md#compiled-row-tools) for one space.
+Workload directory names are canonical reference slugs.
+
+The mount is private and read-only. It takes each view at mount time. Remount to
+read a newer snapshot, and use `cf piece call` to send an event.

@@ -1,0 +1,19 @@
+[package]
+name = "commonfabric-core-store"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonfabric-core-oplib = { path = "../oplib" }
+serde_json = "1"
+rpds = { version = "=1.2.1", default-features = false }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-ir = { path = "../ir" }
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+sha2 = "0.10"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+uuid = { version = "1", features = ["v4"] }

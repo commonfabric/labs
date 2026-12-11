@@ -22,6 +22,9 @@ export const REPO_ROOT = fromFileUrl(new URL("..", import.meta.url)).replace(
 
 export const PATTERNS_DIR = "patterns";
 
+/** Authored rewrites are compiled through the separate row-language checker. */
+export const ROW_PATTERNS_DIR = "row-patterns";
+
 /** The recorded contracts of every pattern, one directory per pattern key. */
 export const BASELINES_DIR = `${PATTERNS_DIR}/baselines`;
 

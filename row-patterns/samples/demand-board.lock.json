@@ -1,0 +1,81 @@
+{
+  "format": 1,
+  "lineage": "demand-board-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "d16f94a588d15825ca8535b24875fbe7180b4f42d2c4414bf9d53c334949bc93",
+      "name": "annotations",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "33014fdfcfe63ceb523c3e51e0a461c14d076375c8e10499aa14d3ded7a24a73",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "0b7c9a52af1d50aa8977f80d2dc969039b3de11b0c6b0c2baefbf7d246733aa6",
+      "name": "cards",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e07e0519d065e1a213f750c31e43e3bf3c97ed54a5209d033ec78e46593a546e",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "a47cd047380a2fc36271527fb27911e4f92298b075988c72224ba1564bd85dbb",
+      "path": [
+        "output",
+        "cards"
+      ]
+    },
+    {
+      "id": "5a93a22cda5d5caff13c8594d112e115337fcea61597f28031e06c3cca3df9fb",
+      "path": [
+        "output",
+        "count"
+      ]
+    },
+    {
+      "id": "c166e93eb59ce6b26807c630b96ef1127a612e4d2d9c4e8495f1c9519889f31c",
+      "path": [
+        "verb",
+        "annotate"
+      ]
+    },
+    {
+      "id": "29d2afd75c61b92ab7a1e4fa33de210e5bfefae824d12d380ebc3a9727294237",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "f8b80cfb0d658e51884a4a78d26f4f50783582ba1d17d1ed627fdbd18aafa721",
+      "path": [
+        "write",
+        "annotate",
+        "annotations"
+      ]
+    },
+    {
+      "id": "e7b6a6348a3d3619e5592191c8cc65eb87704b542491792bdc65940dd3c98b1b",
+      "path": [
+        "write",
+        "file",
+        "cards"
+      ]
+    }
+  ]
+}

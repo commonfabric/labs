@@ -1,0 +1,16 @@
+.home-columns {
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+}
+.home-tabs {
+  display: flex;
+  gap: .75rem;
+  border-bottom: 1px solid var(--line);
+}
+.home-tabs a {
+  padding: .5rem .75rem;
+  text-decoration: none;
+}
+.home-tabs a[aria-current="page"] {
+  border-bottom: 2px solid var(--forest);
+  font-weight: 650;
+}

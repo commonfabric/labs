@@ -1,5 +1,5 @@
+import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
 import {
-  CFC_POLICY_PLACEHOLDER_TEXT,
   getPieceBoundary,
   subscribePieceBoundary,
 } from "@commonfabric/html/client";

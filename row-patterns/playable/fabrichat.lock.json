@@ -1,0 +1,416 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/fabrichat",
+  "revision": 20,
+  "relations": [
+    {
+      "id": "f722aea28771651ec499c476095a033b205b7f875d0553605af91548c2e3b219",
+      "name": "messageEdits",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "84856a06112acc4e90edfa3a63846fb6c18b1b2cf02cedacf5161f3904446087",
+          "name": "editedAt",
+          "storage": "editedAt",
+          "type": "integer"
+        },
+        {
+          "id": "c7b85877e8c536e8e3aa5d650553927f116f2af4720d57c66da26fc13af6b2b4",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "73f145d2508c21c0e7e69b27e25601982d84049580077228d699d860ab76b3de",
+          "name": "messageId",
+          "storage": "messageId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "7bc161ed3b1a84915c56f70a9546b0c530e207a5f5cb4ec2c739af96c50f00fb",
+      "name": "messages",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "606c60a97db9a20174ac3dc2800288cbe676ca138936cbc56e9e03ac77cb2272",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "ed509aef8fc17be7dd3c1ef64a6cb75c30b24007dde5f926574eb43e885f0eb6",
+          "name": "replyTo",
+          "storage": "replyTo",
+          "type": "string"
+        },
+        {
+          "id": "3f7d44a14edf033849c029554e31215ea7bcf3dece823a6740acd3eebaa0dba3",
+          "name": "sequence",
+          "storage": "sequence",
+          "type": "integer"
+        },
+        {
+          "id": "4181784e7c7d764bab0ebb8fffaf75d03b8e2813b761164e2e321254b64eed7a",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "f512c5101d95c2f9d0a8c4705d0ccb400ad6e843144fbcb69a97cf10fd2557ba",
+      "name": "reactions",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6878bfd2dbe368ddeda0f90c9c1ede17951ecdc3b71ebb2c542d18f087004c8c",
+          "name": "emoji",
+          "storage": "emoji",
+          "type": "string"
+        },
+        {
+          "id": "b512aef8f3d74778e753d4adf5455d21f116846bcc58a04d5277b97a07769266",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "4b6e7e14177acdd659c753d0e43fd0e5c3cc96572cd272358ff74ec54fe404ab",
+          "name": "messageId",
+          "storage": "messageId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "5d8acff6c437d9dfc29b6a13f322b8ce61a3681648f1b8bf5836a7f5b850b3d2",
+      "name": "mainReplies",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "43456e65ce4be10ed01bc82300a30a5c3901b16f718bfab0b79d8a2d60328656",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "1ad8c2a9df0795b018dbdafaffc97f84b4387046d0f3c3ad8abff00bc1329269",
+          "name": "rootId",
+          "storage": "rootId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "d44b0ba15ba33fd622b1c4bc1857a0b4d178c39184065ac99214cc1e8c4dc7aa",
+      "name": "replyPlacement",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "71ab16253789fb111488a3664619dfde13c413c5faedb07e22174080356f474c",
+          "name": "alsoToMain",
+          "storage": "alsoToMain",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "id": "f4fadd62bab9586cc6e8b07de20af203a8cf729122701704b945a6c8c34b5cc6",
+      "name": "composerDraft",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "c1ae683d1073a632061031de37f92279c209fdc219d47318abfa1b275ce6626c",
+          "name": "revision",
+          "storage": "revision",
+          "type": "string"
+        },
+        {
+          "id": "c209d7ec3470128cd8cef583111201600df624c2d2b803a0679f7b10f2bc098e",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "6cdcb9d664d3b586fe2593896944d13d305fc38d5766ff78f1a0070a75ac2d27",
+      "path": [
+        "output",
+        "messageEdits"
+      ]
+    },
+    {
+      "id": "2fa185cf0496f1622bc69162e49e297c870eb51c598461fdf1097fcaf57a1c77",
+      "path": [
+        "output",
+        "messages"
+      ]
+    },
+    {
+      "id": "2801bbb996d60d352049a56d3e0d6ac14dc9d4e1b4cb78547697af4f271ebe4b",
+      "path": [
+        "output",
+        "reactions"
+      ]
+    },
+    {
+      "id": "2440da7efba42c9586bdfc09297014bddbcbfac7b873db48405bb55fd41c6c02",
+      "path": [
+        "verb",
+        "editMessage"
+      ]
+    },
+    {
+      "id": "611e85b9e364088da7e4039eb87561c78f116f7bd130c5c1dfbb782d5936dd55",
+      "path": [
+        "verb",
+        "reply"
+      ]
+    },
+    {
+      "id": "b19b3d028b49ed3c577dbbc741e7282b5687f69f52425f1fd46599aea7e765b6",
+      "path": [
+        "verb",
+        "send"
+      ]
+    },
+    {
+      "id": "0471b853d039c58970910024f7a9ddb6c87d073a386bc7bcda6f42053e143ca6",
+      "path": [
+        "verb",
+        "setReaction"
+      ]
+    },
+    {
+      "id": "5d0d487c5a365bf97fc229d66a549704c3b7bd55bc86dc389f003dfbdc10a6d0",
+      "path": [
+        "write",
+        "editMessage",
+        "messageEdits"
+      ]
+    },
+    {
+      "id": "e2f3e37f8db5c3bff0429d2ebf1887cc6d063ae77e5347231dd174458a125de1",
+      "path": [
+        "write",
+        "editMessage",
+        "messages"
+      ]
+    },
+    {
+      "id": "9a9528caf3b73a09532cf6113f8803e670727d23a7b75ea7c80e5314c03b658b",
+      "path": [
+        "write",
+        "reply",
+        "messages"
+      ]
+    },
+    {
+      "id": "301d55259b3a1fd73f6189274c1526597d078609d2a2543a637d50e550b8d0cf",
+      "path": [
+        "write",
+        "send",
+        "messages"
+      ]
+    },
+    {
+      "id": "c4690e9aff19b8f57ccfd00b554f7b2a423b783f32751d2461ab7622a88835f8",
+      "path": [
+        "write",
+        "setReaction",
+        "reactions"
+      ]
+    },
+    {
+      "id": "51f3d4cf3922c43bd62200744c89ff5f550ae6fb374f74f3773b9d4d563e2945",
+      "path": [
+        "verb",
+        "replyAttached"
+      ]
+    },
+    {
+      "id": "8f53bc0f14639fcc175023a30fa9faf195d17d1c9cd45b1737d8110a66843f4d",
+      "path": [
+        "verb",
+        "sendAttached"
+      ]
+    },
+    {
+      "id": "5815e51ee540a018df8ab516ad5db0c0ec2f105528ba348467c7e4a313353331",
+      "path": [
+        "write",
+        "replyAttached",
+        "messages"
+      ]
+    },
+    {
+      "id": "0efe3627264e2189ee266fce6475b78f6c71a782178f0bc4315a92a8f5869624",
+      "path": [
+        "write",
+        "sendAttached",
+        "messages"
+      ]
+    },
+    {
+      "id": "9781027b37b9cb5cd7eec2fbd07f2cba6bef6ea04e1f84f6a6d96e3e6a838f0f",
+      "path": [
+        "output",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "dc9157d6652e9550974290d8c72fa9fd116fb507d8dac1b7d123934d77e8b309",
+      "path": [
+        "output",
+        "replyPlacement"
+      ]
+    },
+    {
+      "id": "8160949e4e1cd06b416c3025146aaaad83a5827c22f18e8373ff62b7d4be4ca9",
+      "path": [
+        "verb",
+        "postReply"
+      ]
+    },
+    {
+      "id": "6fd5e99db38346fa347c55dbe975ce66d2deb336e4c7450710ee6c15ff1504a7",
+      "path": [
+        "verb",
+        "postReplyAttached"
+      ]
+    },
+    {
+      "id": "8629adbf0a16d456f584cbb984857c7a298d1cec1bd6fee7dcb83612ca2e401f",
+      "path": [
+        "verb",
+        "setReplyPlacement"
+      ]
+    },
+    {
+      "id": "18777812a999a03de87fdebfba68b225b3a54adacdd3475aea6fb3dc5099fc34",
+      "path": [
+        "write",
+        "postReply",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "2403a1b07f3877be2a4636befe59babc3a32d6e3296127561c3f15e7bdb06d4b",
+      "path": [
+        "write",
+        "postReply",
+        "messages"
+      ]
+    },
+    {
+      "id": "03e0109d0cccb8af6c8a8a0f14eefbc63ade4aea98efe5c0890bf1e83ad7c12e",
+      "path": [
+        "write",
+        "postReplyAttached",
+        "mainReplies"
+      ]
+    },
+    {
+      "id": "96c774c8d749a575df86704a26b00b011b12fd0372f0045bb16a940cf1dc34e8",
+      "path": [
+        "write",
+        "postReplyAttached",
+        "messages"
+      ]
+    },
+    {
+      "id": "5bad9e4d703e11bfb70808d70d40698fc54450f8a93ead349d137e2d7cf9b1c8",
+      "path": [
+        "write",
+        "setReplyPlacement",
+        "replyPlacement"
+      ]
+    },
+    {
+      "id": "0fb6790f4fbbd208096f4501a7a6e55a955ac2c684b8e3eb77f211ab4b009bc3",
+      "path": [
+        "output",
+        "composerRevision"
+      ]
+    },
+    {
+      "id": "ef367e3161d99476b0759a56606ac6d325006b3c61de2194be0cce099a48a148",
+      "path": [
+        "output",
+        "composerText"
+      ]
+    },
+    {
+      "id": "20f4726915a0c3cd931f069db168e31ffaca7596f39da176f3f3f3b428da8366",
+      "path": [
+        "verb",
+        "keepComposer"
+      ]
+    },
+    {
+      "id": "2dc7cc694aee85e2426ddd1fb2b889ed77694f73debb0ee91ebe55fdd21cf3ad",
+      "path": [
+        "verb",
+        "sendComposer"
+      ]
+    },
+    {
+      "id": "ccb52cf0236883030f707fbd6df71e01f8bcee77546dc747075cf27f6b9aed65",
+      "path": [
+        "verb",
+        "sendComposerAttached"
+      ]
+    },
+    {
+      "id": "a2b2cf442b3e390c75fd1ed74347d47bb2ffa82cfd0ffd5a42759535e95e96e3",
+      "path": [
+        "write",
+        "keepComposer",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "458b3e344f41ec2fe6af3eb924af96111945fbdac2b001fa49158dcfbc4524fa",
+      "path": [
+        "write",
+        "sendComposer",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "6f0d0866af5d413fd83b2abcbd63b36cf6b104c5beaf54b1bb62a9fc6364745d",
+      "path": [
+        "write",
+        "sendComposer",
+        "messages"
+      ]
+    },
+    {
+      "id": "4cb0ace3b6951315dc0dc20097a2e2219c49a9d09359dab4adad42b2df86a6e1",
+      "path": [
+        "write",
+        "sendComposerAttached",
+        "composerDraft"
+      ]
+    },
+    {
+      "id": "b63c6ad169ad7a24b17cfc4b267749a92efb1057be6f365fea9793ede45cdd7b",
+      "path": [
+        "write",
+        "sendComposerAttached",
+        "messages"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,104 @@
+{
+  "format": 1,
+  "lineage": "owned-items",
+  "revision": 3,
+  "relations": [
+    {
+      "id": "730b56e3882fdead7d79a3af2cfa5f8e9be7698615a1a465f326e8c91b93f08f",
+      "name": "items",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "4610d1e5feffbbeceb292a50701645bc6fc038e1c7dcbed888e67d326b35c071",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "e96d68dd05e28e2a0b592eed68149f859bab694f1ba785dd452823d37ae00ce5",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "5f71b080763a1addefc41c06614699f12f42aaca881bcb27323951e132d289c9",
+          "name": "position",
+          "storage": "position",
+          "type": "integer"
+        },
+        {
+          "id": "731ce626b2619184a017091ef9961883f25e1a96bb163f3427953ca845fc2d7f",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0db45a3349cbd9baf06bcfc61a85bf55988f6811e8ef728d5e9cfff7923ba311",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "ef7705a11ef0d64359a7fd662d2b172524ae2597c8f168c4136bdf631f54cb33",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "f69ef328c5ce185a61246a8071e3cf06a0c48c053097bcbae6ddead5f49a9fdb",
+      "path": [
+        "verb",
+        "move"
+      ]
+    },
+    {
+      "id": "776b8c6a5dd9e752cfd7446931a20e635097b04e37da0623e275800a996ff88e",
+      "path": [
+        "verb",
+        "setDone"
+      ]
+    },
+    {
+      "id": "0afd1c88a61db71947ef7a18dd1679ce57ec6f1a9c303c58b85139fef8b6bc66",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "959ab64cfa5c225adc4a967fa3507d4334df778bc09e8dec89d807614b6abbac",
+      "path": [
+        "write",
+        "move",
+        "items"
+      ]
+    },
+    {
+      "id": "1e2dde87c13349d7735f1eb4442d551b36c82e80e19d9620c6516e5c221387a6",
+      "path": [
+        "write",
+        "setDone",
+        "items"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "7dedaea54a4d0cd1ed2732f54618c84b0c13aa21014035d3c5bfd8e872fef6c3",
+      "path": [
+        "items",
+        "owned-item.child.tsx",
+        "Item"
+      ],
+      "site": "Item"
+    }
+  ]
+}

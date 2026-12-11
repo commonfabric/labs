@@ -1,0 +1,146 @@
+{
+  "format": 1,
+  "lineage": "route-board-composite",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "2a4e895a5299b9317f42cbba41ec76304d6cb2e8414426dd2ffbd6c2a5aa4204",
+      "name": "departures",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "20fb20fa530071a3623e78ffc7cd005354b0c1f1a1582cae9ba63aaa6640fab5",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "126acdedd16424e4ebac478a664412a3e463a50faf99ec14384260293a6ab7ac",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        },
+        {
+          "id": "538cf23b9c34e6efb45e4d2ee863a5b7c2b0c21aa60051549524920ec58cad09",
+          "name": "service",
+          "storage": "service",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "400693451e142b9252f3d60fe53c2f3dfe160952219ca38f1e931b004c2db22c",
+      "name": "preferences",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "2f74a9f44b555687d6a172871489adfd747792f94e576a3cfce235d2c885463b",
+          "name": "route",
+          "storage": "route",
+          "type": "string"
+        },
+        {
+          "id": "ae151bb2bc2c33c8d009b276839ce78cdf5e1b17ca143342951528425685017c",
+          "name": "service",
+          "storage": "service",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "1420029aa0cb551190ea7d38ef716cce0929b6db9d8b5823dfc302a5b6b4709d",
+      "name": "reminders",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "de13db4e4f3dee792761b1668acbfcb3f023ec1189c8db93422be1c6d908a668",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "4a5098a79fc4dbeb249d0754cc0b35f5c9ba44e04bafc6b5f64d92909d2752ee",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "c3e87ed544df34b17be2daff2853194d2a4892e86ecbe8eb851c9ae7d46722e7",
+          "name": "line",
+          "storage": "line",
+          "type": "string"
+        },
+        {
+          "id": "b5b30cbdae856f3fdcc77c89e30f0d14202316a54668b9b0fae9a5ab589e9299",
+          "name": "service",
+          "storage": "service",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "a7adb868d9cb86de7f0cfecd73d1f2997d2ef9e2f85bc4335577082a66196ed5",
+      "path": [
+        "output",
+        "departures"
+      ]
+    },
+    {
+      "id": "c8d51d05f0ba90fe76ac45687a1b152f4ba2c081dd9e62f53952593c9605bf5b",
+      "path": [
+        "output",
+        "reminders"
+      ]
+    },
+    {
+      "id": "84803b1da51f027843378dee7683bb6e80276122175d87ef053a0377ec6b5cf6",
+      "path": [
+        "verb",
+        "addDeparture"
+      ]
+    },
+    {
+      "id": "7a31afe6693558878174b2e511d51f522a86d78595b98aceea154c979ed9f8a2",
+      "path": [
+        "verb",
+        "addReminder"
+      ]
+    },
+    {
+      "id": "04b05ae223ebede4ecc7e2653ee5e6035d73cd921191ab3e26e74012f2ef3eeb",
+      "path": [
+        "verb",
+        "selectRoute"
+      ]
+    },
+    {
+      "id": "5382a61b452faee27cb1a0e3f380504612144c148a986c6b8b44e85475956794",
+      "path": [
+        "write",
+        "addDeparture",
+        "departures"
+      ]
+    },
+    {
+      "id": "12b665e1d0c87c8b0b695a811748ad15da54ec4315bc50bb8eb0015d9a7a70ae",
+      "path": [
+        "write",
+        "addReminder",
+        "reminders"
+      ]
+    },
+    {
+      "id": "59339fb5cf9cbc6dd2520d2ebbf6da141e34d8bbc19492d38d4c06c1b1c57f69",
+      "path": [
+        "write",
+        "selectRoute",
+        "preferences"
+      ]
+    }
+  ]
+}

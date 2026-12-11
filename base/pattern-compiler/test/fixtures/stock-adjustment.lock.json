@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "lineage": "stock-adjustment",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "c6ef5501289957b5b4d18293b21316290d42aad48df4fe34b3ee6c6483e9fd9c",
+      "name": "history",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "5ca7c1838d5399420a7c1a36fbf999c24ff01f7f2c000231f85f18f30a8ed950",
+          "name": "after",
+          "storage": "after",
+          "type": "integer"
+        },
+        {
+          "id": "3a15e2ca17718367787cd225be30c2d60a7d15f9dbd68b199c3f3864f1f89b2f",
+          "name": "before",
+          "storage": "before",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "e2327015341ec754dac55d0c25970cb3d2f591333b8f55b51fd6e20a12883867",
+      "name": "stock",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "86d72257ca80f9f19f12c7a33826c25d0367f68155e713472e9c34b6c741152a",
+          "name": "units",
+          "storage": "units",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1e1916aae9a4b52ba1021a1081ef26a5485a0ba17e5f09f14020f587eede7769",
+      "path": [
+        "output",
+        "movement"
+      ]
+    },
+    {
+      "id": "d288f336c8b5061a92362582099634b73e377ff2bf653ac06962b2e5dcc3fa3a",
+      "path": [
+        "verb",
+        "restock"
+      ]
+    },
+    {
+      "id": "da0ab0ce04f409fb57078dbfe0f5fdf59ba959d1cad58c9eb96b66d643a0c11b",
+      "path": [
+        "write",
+        "restock",
+        "history"
+      ]
+    },
+    {
+      "id": "faad46b0e4f61704e92d26365e8eda7d25aa90a8dc218b30aed29d2da34d3622",
+      "path": [
+        "write",
+        "restock",
+        "stock"
+      ]
+    }
+  ]
+}

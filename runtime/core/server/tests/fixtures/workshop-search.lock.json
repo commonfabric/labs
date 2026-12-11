@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/workshop-search",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "c26fec0d9176231e27af715c1981afb5cb1598712a6b3fb577f7ebc6cbb5a8fd",
+      "name": "entries",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "87e218c79d342f38cb53b6800679d0111fbf32c240879b18e770c040b163daab",
+          "name": "headline",
+          "storage": "headline",
+          "type": "string"
+        },
+        {
+          "id": "24bd8ffb1fef29d0ca5bf5ae75c1fbfcffd4e1fe9347985890df704af4fd27d5",
+          "name": "notes",
+          "storage": "notes",
+          "type": "string"
+        },
+        {
+          "id": "2502dc26dcaf60a73aeee2e83e4f74e0d4346c1887654bdef6d3d7ca4dc05267",
+          "name": "position",
+          "storage": "position",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "2a231cbe65b312dab8373e43c9e4065e307a1fa6e7973097cea6441272f7ae84",
+      "path": [
+        "output",
+        "entries"
+      ]
+    },
+    {
+      "id": "f7b35e8776c53cea3b9aaa9d41a6ceac46b284b465b3635cc4b81c9f98de263a",
+      "path": [
+        "verb",
+        "erase"
+      ]
+    },
+    {
+      "id": "9c44a866583e06827197b986001f486816d7af89adc5f76def7e952dc248edde",
+      "path": [
+        "verb",
+        "put"
+      ]
+    },
+    {
+      "id": "02dc29e392d3cf193e48523f4f83dab225b04ba31131d5b0382ccc1c0863877d",
+      "path": [
+        "write",
+        "put",
+        "entries"
+      ]
+    }
+  ]
+}

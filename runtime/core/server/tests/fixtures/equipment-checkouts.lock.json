@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "lineage": "equipment-checkouts",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "02e3060f44ea51c347d4dff9e7e8928464b59a65baa3c290ab06737efc27a715",
+      "name": "checkouts",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "7a7d830d6a77926e1c6cf5b7594246aa50f7b884e4734c2a1cf1663606288fd2",
+          "name": "day",
+          "storage": "day",
+          "type": "integer"
+        },
+        {
+          "id": "c3798af5c5c023c43ee5b84717066c8477782b29d586cc8466dede4ce904eb63",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "4db55dda9799f18ff1d5e8d9a76ba3df5d44723fc190d0064dedd8ec6e81c1b7",
+          "name": "tool",
+          "storage": "tool",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "95134968efce086ecaf5e8351e1baf93138a7170b27c36c90208dbd71c6de424",
+      "path": [
+        "output",
+        "day"
+      ]
+    },
+    {
+      "id": "2b25edbd211f68ea8282f5aa2e7d0eba598ed772c4d3541c90c168bdd44aa82f",
+      "path": [
+        "output",
+        "mine"
+      ]
+    },
+    {
+      "id": "736698b9792837e34bf2be93080429d338071c0b30327a86979a7b8a93537429",
+      "path": [
+        "verb",
+        "checkout"
+      ]
+    },
+    {
+      "id": "0d0a85e3b95f87c7506facb97276471d0a7c21e25ca16d84dd830b519073dd5b",
+      "path": [
+        "write",
+        "checkout",
+        "checkouts"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+{
+  "format": 1,
+  "lineage": "room-utilization",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "ace863c2b086725f6e1ca7b145b8a65852c91ea19c967fbfce3b253b2a7acaea",
+      "name": "reservations",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "8f37665f9be4d1f5d4224f78a9f430cff15fc7e259373e73e6c39170b690faf9",
+          "name": "roomCode",
+          "storage": "roomCode",
+          "type": "string"
+        },
+        {
+          "id": "1b02cf9586d58a783304b4d704bade7aba8b7adf9ad8ddf72dd64bf1687a6542",
+          "name": "seats",
+          "storage": "seats",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "d75de757e4b2e6613acb392a13ef0b7e8e1c527f5a4147649d987b7393c17329",
+      "name": "rooms",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "fe31b334752426cf8a640775f6dcb925572507802f25d65bae22d36e6420c642",
+          "name": "code",
+          "storage": "code",
+          "type": "string"
+        },
+        {
+          "id": "40f4350f523499004548623542acb13a4f36d3f663f3735a62f70a4b23dd50db",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "dc12df8e5e411f79be518aa40e4ada1326398835734fddba35a964060cc5a686",
+      "path": [
+        "output",
+        "utilization"
+      ]
+    },
+    {
+      "id": "065cd389c7eae999eea09fad0de3ea27efdf4f8e7d1d777ed96fa6badb2a4cfb",
+      "path": [
+        "verb",
+        "addRoom"
+      ]
+    },
+    {
+      "id": "418c985b29ea2ffe4cd306286685a50cd434c9ebd61194a3ffad6d1e440d65e8",
+      "path": [
+        "verb",
+        "reserve"
+      ]
+    },
+    {
+      "id": "21bf7b905b22c5a9c1e75c6282f51b7a7d70b1c66273fc3ac656868a9f6039ae",
+      "path": [
+        "write",
+        "addRoom",
+        "rooms"
+      ]
+    },
+    {
+      "id": "3616d4b608c1ab51e5d104ae93845bec00d7578020a7cdd38cdd66b7ebf2d830",
+      "path": [
+        "write",
+        "reserve",
+        "reservations"
+      ]
+    }
+  ]
+}

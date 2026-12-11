@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "lineage": "local-chatbot",
+  "revision": 3,
+  "relations": [],
+  "declarations": [
+    {
+      "id": "50d34bd375e59c876cb9b341a1d8e4d2dc3bd80b5d9904dc2b783cf830b5f3c2",
+      "path": [
+        "effect",
+        "send",
+        "loopback"
+      ]
+    },
+    {
+      "id": "d1bef901dbc58bb004fbf2f59492c02abebdc9a41c81e6fed37cb88b3d205fd4",
+      "path": [
+        "verb",
+        "send"
+      ]
+    },
+    {
+      "id": "8335da2174911ac68a98651cabf0e12d78beaba4613e1a0bad67f91bc57fd96b",
+      "path": [
+        "verb",
+        "clear"
+      ]
+    }
+  ]
+}

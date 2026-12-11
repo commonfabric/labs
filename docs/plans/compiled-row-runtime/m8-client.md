@@ -68,6 +68,17 @@ M8.7 last.
   component for the new client holds no file of `runtime-client`,
   `runner`, or `html`. The ceiling on the whole client is M8.5's test.
 
+The installed occurrence-card fixture binds the original `cf-checkbox` to
+a keyed child's stored Boolean through the existing lazy component handle.
+Its action uses the same verified owner token as the sibling button. The
+[Chromium rehearsal](../../../runtime/core/tests/composition/child_occurrences.py)
+exercises the original button, keyboard and pointer checkbox changes, stable
+element and row identity after reorder, and state after host reopen. A second
+actor and a read-only session cannot use the captured action token. The
+fixture keeps its existing executable plan and field lock. The checkbox is
+part of the newly installed display fragment. Previously installed consumers
+keep their pinned provider fragment.
+
 ### M8.4 Pending events
 
 - [ ] **Goal.** A handler whose lookups the client holds runs locally in
@@ -80,6 +91,15 @@ M8.7 last.
   server. No prediction is written by hand. A handler whose result depends
   on rows the client does not hold is not predicted, and the view shows the
   event as in flight.
+
+Installed Checklist predicts an existing-row check when the browser holds
+the complete authorized projection. The verifier checks the public
+relation, full unfiltered view, and exact key dependency of the update. The
+writer receives plan identity and binding metadata alongside the confirmed
+view, for at most 128 rows. The gesture fetches the verified plan by digest,
+and the worker runs the ordinary core. It discards stale local results and
+waits for authority on reader, partial-window, or other unsupported paths.
+General support-row selection and per-hole prediction remain open.
 
 ### M8.5 The first screen
 
@@ -114,6 +134,39 @@ M8.7 last.
   guest, a message from it to a less restricted destination is refused. A
   guest that sends events faster than the cap is held to the cap.
 
+The browser host can require activation on a native button bound to an
+exported verb. Authored `data-browser-activation=""` lowers to verified
+action metadata before the host renders it. The host checks a trusted native
+click and transient activation before reading bound arguments or sending the
+event. A native button exposes keyboard activation and its role and accessible
+name. The declaration is per button and applies to installed aliases. Lunch
+Poll uses a display-only successor that preserves the executable plan, rows
+and receipts. Server role and scope checks still apply.
+
+This check covers the normal browser dispatch path. The native store has an
+internal reviewed-snapshot binding for CLIENT-80. It stores opaque canonical
+snapshot bytes alongside the nonce, target identities, hashes and positions.
+A native test distinguishes equal snapshots on different rows and patterns.
+The storage transaction consumes a matching claim with the handler update.
+It checkpoints the tombstone in the host's external restore journal before
+returning the result. An interrupted checkpoint is recovered under the
+writer fence before serving again. Stopped restore retains journaled
+consumption and discards pending review snapshots. No served action issues
+or consumes these records. Live review still requires server materialization,
+evidence verification and row-bound argument reconstruction. Guest CSP, output handling
+and delivery pacing remain open under T-CLIENT-16.
+
+CLIENT-65–73 and CLIENT-80 specify the reviewed-action protocol, including
+the canonical labeled review snapshot under CFC §§6 and 18.4, binding the
+review to one row, reconstructing arguments on the server, and consuming a
+nonce on commit. The CFC ruling determines what assurance the shell can
+claim from a signature by the session principal's key. Browser-side label
+checks, guest frames, and the proposed alternative of recomputing the
+disclosure set have separate open rulings. FabriChat sends and replies use
+ordinary authorized actions today. See the
+[protocol](../../specs/compiled-row-runtime/09-client-and-rendering.md#trusted-actions)
+and its [open rulings](../../specs/compiled-row-runtime/09-client-and-rendering.md#rulings-needed).
+
 ### M8.8 The UI package and the shell without the replaced packages
 
 - [ ] **Goal.** `runtime/ui` and the shell's views build with no import of
@@ -133,11 +186,51 @@ M8.7 last.
   either tree, and every component's existing tests pass under today's
   renderer through the interface.
 
+The shared [component host interface](../../../base/component-host/src/index.ts)
+defines value reads, writes and resets, form value services, and DOM gesture
+delivery. The existing renderer gives the registered CFInput its cell-backed
+controller at registration. Its strict form commits and admission stay in that
+controller. The compiled host registers the same component with the draft value
+handle and consumes its submit gesture through the shared event interface.
+CFCheckbox uses a host value and change event in a compiled FabriChat thread.
+Its existing renderer supplies the cell controller, including delayed reads,
+strict form commits and buffered validation. The three component bundles
+require the shared interface and reject replaced runtime packages in their
+source maps.
+The refusal message is shared by the renderer, shell and components.
+
+Remaining runtime dependencies include cell resolution and guarded watches in
+other kept input adapters, piece routes and address resolution
+in the shell, renderer-owned cell and piece navigation in CFCellLink and
+CFPieceMenu, and HTML rendering and boundary subscriptions in CFRender. The
+shell debugger also calls renderer instrumentation through
+`runtime/shell/src/lib/debug-utils.ts`. The build check covers these three entries.
+A replacement path for those services and the package-wide import gate remain
+open.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
       through the proxy.
 - **Role.** The measurer.
+
+The compiled host can send the authorized first frame as inert JSON in the
+document for a canonical workload address, including a pattern installed after startup. The server assembles the
+authorized frame before it emits document bytes. In single-space
+mode this works with the existing session on `/default/` workload paths.
+With a directory it uses the equivalent one-segment document paths under
+`/spaces/<space>/`, where the browser already sends that space's session
+cookie. An existing host resource such as the progress page keeps its URL. The unscoped canonical named paths, topic and room deep links, and
+missing or stale sessions still use the normal first-frame request. Document
+responses carry `no-store`.
+
+The browser consumes the frame once for the matching initial route and
+opens the scoped subscription after first paint. A durable change committed
+after document delivery is picked up by that subscription. This removes
+the separate first-data request on the scoped document route. Public asset
+requests are still separate, and the experiment does not establish
+T-CLIENT-9's full previously unseen client bundle, cross-space badge
+accounting, or reference-machine time target.
 
 ## Gate
 

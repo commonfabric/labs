@@ -4,6 +4,118 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Build 57 handover](development/2026-12-11-compiled-row-build-57-handover.md) — the serving revision, cutover evidence, reproducible sample install and unmerged work for the next implementer.
+- [Replayable draws, mutable handler locals and UTF-16 labels](development/2026-12-11-compiled-row-handler-sampling-and-local-values.md)
+- [Moving the shared demo to the authored FabriChat composer](development/2026-12-11-compiled-row-fabrichat-cutover.md)
+- [Sending FabriChat drafts and preparing route labels](development/2026-12-11-compiled-row-fabrichat-drafts-and-route-labels.md)
+- [Sharing room drafts, calculating routes and checking independent patterns](development/2026-12-11-compiled-row-room-drafts-and-numeric-expressions.md)
+- [Sending drafts, transforming arrays and protecting archived records](development/2026-12-11-compiled-row-draft-sends-array-transforms-and-archives.md)
+
+- [Tab-local filters over shared records and captured arrays](development/2026-12-11-compiled-row-tab-filter-and-local-arrays.md)
+
+- [Tab-local drafts, direct item opens and compiler diagnostics](development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md)
+
+- [Default Topics, projected windows and sibling helpers](development/2026-12-11-compiled-row-default-topics-and-windows.md)
+
+- [Serving an authored clock for Topics](development/2026-12-11-compiled-row-authored-topics-clock.md)
+- [Original modules checked against the row compiler](development/2026-12-11-compiled-row-original-corpus.md)
+
+- [Captured queries, repeated keyed writes and typed forms](development/2026-12-11-compiled-row-query-providers-and-keyed-writes.md)
+
+- [String ranges, Boolean row predicates and prose references](development/2026-12-11-compiled-row-text-and-prose-references.md)
+- [Source diagnostics for query observations](development/2026-12-11-compiled-row-query-observations.md) — 2026-12-11, portable-checker coverage of count, membership, and order and the remaining runtime attribution work.
+
+- [Reading edited discussion pages and opening admitted rooms](development/2026-12-11-compiled-row-discussion-and-room-directory.md)
+- [Writable child fields, structured button arguments and ordered appends](development/2026-12-11-compiled-row-writable-children-and-ordered-push.md)
+- [Four authored screens and a smaller default engine](development/2026-12-11-compiled-row-four-authored-screens.md) — 2026-12-11, Build 45 presentation retirement, numerical equivalence, remaining host services and release proof.
+
+- [Tagged commands, row selection and statement removal](development/2026-12-11-compiled-row-tagged-commands-and-row-selection.md) — 2026-12-11, Build 44 language checks, lookup cost, FabriChat host retirement and release evidence.
+
+- [Structured handler inputs, indexed uniqueness and authored Topics](development/2026-12-11-compiled-row-structured-inputs-and-authored-topics.md) — 2026-12-11, Build 43 installed behavior, scale measurements and browser adapter retirement.
+
+- [Referencing installed rows and sharing handler writes](development/2026-12-11-compiled-row-references-and-handler-writes.md) — 2026-12-11, Build 42 row identity, switch write locks, helper scope and remaining Topics host code.
+
+- [Bound query providers, held-row writes and discussion pages](development/2026-12-11-compiled-row-bound-queries-and-child-pages.md) — 2026-12-11, Build 41 installation, authoring choices, refusal visibility and measured transport costs.
+
+- [Atomic row iteration, indexed query inputs and authored discussion](development/2026-12-11-compiled-row-iteration-and-indexed-inputs.md) — 2026-12-11, Build 40 scale measurements, storage bounds, adapter retirement and outstanding transport work.
+
+- [Capturing values and passing inputs to patterns](development/2026-12-11-compiled-row-captures-and-bindings.md) — 2026-12-11, source and runtime capabilities, Topics adapter retirement and wire-size comparisons.
+
+- [Compiling ordinary grouped reads, string expressions and authored search cards](development/2026-12-11-compiled-row-grouped-reads.md) — 2026-12-11, source recognition, checked hit fields, benchmark boundaries and size evidence.
+
+- [Joins, quantified reads and arithmetic projections](development/2026-12-11-compiled-row-language-performance.md) — 2026-12-11, authored capabilities, local performance measurements and deferred work.
+
+- [Opening keyed records and recovering consumed reviews](development/2026-12-10-compiled-row-keyed-reads-and-review-journal.md) — 2026-12-10, Build 36 candidate evidence for keyed reads, native review recovery and managed-reader regression coverage.
+- [Preserving archived items, room links and nested card state](development/2026-12-10-compiled-row-archive-room-and-nesting.md) — 2026-12-10, Build 35 decision evidence and separate Build 34 managed-reader measurements.
+
+- [Opening items and delivering independent submissions](development/2026-12-10-compiled-row-items-and-delivery.md) — 2026-12-10, verified item routes, attachment forms, private directories and independent destination progress.
+
+- [Compiled row implementation census](development/2026-12-10-compiled-row-milestone-census.md) — 2026-12-10, local work and owner decisions across M0–M12 at build 32.
+
+- [Rehearsing room admission, carried rows and search](development/2026-12-10-compiled-row-room-carry-search.md) — 2026-12-10, preserved room grants, provenance and archive search results across independent workloads.
+
+- [Declaring ballots, attachment submission and offline display](development/2026-12-10-compiled-row-ballot-storage-and-composer.md) — 2026-12-10, a populated storage cutover, atomic submission and removal of the browser fallback.
+
+- [Reading a thread and forking a workload](development/2026-12-10-compiled-row-thread-reads-and-forks.md) — 2026-12-10, scoped companion rows, typed reaction storage, catalog navigation and public workload forks.
+
+- [Declaring poll presentation, references and undo](development/2026-12-10-compiled-row-presentation-and-inverses.md) — 2026-12-10, static presentation assets, indexed public references, conditional inversion and authoring fixture coverage.
+
+- [Replacing workload-specific host code](development/2026-12-10-compiled-row-host-dependencies.md) — 2026-12-10, shared calendar, prediction, paging and catalog upgrade paths.
+
+- [Keeping a ballot steady during a vote](development/2026-12-10-compiled-row-vote-feedback-and-history.md) — 2026-12-10, visible save feedback, compiled historical rankings, index reuse and connector authority.
+
+- [Editing a notice from either occurrence](development/2026-12-10-compiled-row-kept-items-and-undo.md) — 2026-12-10, stopped projection rebuilds, shared-batch undo, waking Topics and stopping a dialog request.
+
+- [Keeping a lunch ballot in place](development/2026-12-10-compiled-row-lunch-ballot-and-storage.md) — 2026-12-10, mobile voting, a populated storage conversion, corrected local floors and caller-private dialog history.
+
+- [What a reviewed Chat send proves](development/2026-12-10-compiled-row-reviewed-chat-and-child-upgrades.md) — 2026-12-10, composer and authorship gaps, installed component upgrades and event-owned effects.
+
+- [First document, shared room favorites and protected ballots](development/2026-12-10-compiled-row-first-document-and-shared-home.md) — 2026-12-10, reviewed response ordering, membership-scoped preferences and executable identity.
+
+- [Public topic links, trusted controls and migration fairness](development/2026-12-10-compiled-row-links-activation-and-fairness.md) — 2026-12-10, link ownership, browser activation and a 500,000-row migration with 92 neighbors.
+
+- [Giving each poll option its own controls](development/2026-12-10-compiled-row-playable-child-and-confirmation.md) — 2026-12-10, a playable child component, preserved ballots and caller-confirmed tool proposals.
+
+- [Opening a reply and editing attachments](development/2026-12-10-compiled-row-chat-reply-and-attachments.md) — 2026-12-10, thread visibility, attachment editing, cold room input and typed actions.
+
+- [Keeping a room favorite and undoing a check](development/2026-12-10-compiled-row-room-favorites-and-undo.md) — 2026-12-10, stable room links, navigation previews and conditional Checklist undo.
+
+- [Recording a lunch visit and recovering peer delivery](development/2026-12-10-compiled-row-visits-and-peer-recovery.md) — 2026-12-10, vote snapshots, stalled mirrors, destination restore and saturated local writes.
+
+- [Showing one FabriChat reply in two places](development/2026-12-10-compiled-row-thread-placement-and-upgrades.md) — 2026-12-10, component authority, kept projections, online layout migration and checkpoint pressure.
+
+- [Opening a parked FabriChat room](development/performance/2026-12-10-compiled-row-room-open.md) — 2026-12-10, browser request timing, file-directory parity, child identities, view demand and fair writer turns.
+
+- [Predicting Checklist edits and serving neighboring spaces](development/2026-12-10-compiled-row-checklist-and-fairness.md) — 2026-12-10, installed-plan predictions, reusable component bindings, refusal attribution and local scheduling measurements.
+
+- [What the packaged browser received](development/2026-12-10-compiled-row-wire-and-viewer-state.md) — 2026-12-10, observed transfer sizes, array programs, viewer state and checkpoint bounds.
+- [Keeping a child’s state with its owner](development/2026-12-10-compiled-row-child-state-and-text.md) — 2026-12-10, installed child fragments, sparse state, lazy text and author diagnostics.
+- [Voting with a registered button and reading a typed relation](development/2026-12-10-compiled-row-vote-button-and-typed-windows.md) — 2026-12-10, first-click fallback, populated upgrade, SQLite pager and portable operation measurements.
+- [Sending files with a message and checking authored flows](development/2026-12-10-compiled-row-composer-and-flow-reports.md) — 2026-12-10, atomic attachment sends, a populated upgrade rehearsal and source-located flow reports.
+- [Reading a live effect and comparing two copies of a Checklist](development/2026-12-10-compiled-row-stream-and-branch.md) — 2026-12-10, authored browser streams, portable flow checks, branch comparison and replay.
+- [Numbered prose links on the local Topics board](development/2026-12-10-compiled-row-topic-mentions.md) — 2026-12-10, explicit numeric notation, keyed reverse lookup, archive rehearse and bounded browsing.
+- [Keeping the board open between topics](development/2026-12-10-compiled-row-topic-navigation.md) — 2026-12-10, browser navigation, kernel and view dependencies, streams and standalone rollback.
+- [Carrying the live poll into a dated round](development/2026-12-10-compiled-row-rounds-and-parking.md) — 2026-12-10, attributed ballot carry and a bounded public-view cache.
+- [Opening the populated board by its Fabric address](development/2026-12-10-compiled-row-addresses.md) — 2026-12-10, scoped room and topic paths, poll removal, and a populated store upgrade.
+- [Updating the populated row workloads](development/2026-12-10-compiled-row-populated-workloads.md) — 2026-12-10, interactive comments on the imported board, poll hosts, shared rooms and room renames.
+- [Lunch Poll and Home browser parity](development/performance/2026-12-10-compiled-row-lunch-home-parity.md) — 2026-12-10, original and compiled screenshot comparison and authority gaps.
+- [FabriChat and Topics authored screens](development/performance/2026-12-10-compiled-row-chat-topics-ui.md) — 2026-12-10, authored browser screens and a public search pressure run.
+- [Authored Lunch Poll and Home screens](development/performance/2026-12-10-compiled-row-authored-ui.md) — 2026-12-10, source templates, browser parity, first frames and the delayed vote run.
+- [Indexed rows and identifier-only documents on four compiled workloads](development/performance/2026-12-10-compiled-row-matched-storage.md) — 2026-12-10, paired offline storage measurements and their limits at Gate A.
+- [Cold Checklist form with the registered input](development/performance/2026-12-10-compiled-row-input-binding.md) — 2026-12-10, 32 cold contexts comparing native and bound text fields on the same plan.
+- [Loading a public Topics capture into the parity board](development/2026-12-10-compiled-row-topics-capture.md) — 2026-12-10, 4,222-topic import, visible discussion, indexed reads and limits of the rewrite.
+- [External catalogs and two installed patterns](development/2026-12-10-compiled-row-live-catalog.md) — 2026-12-10, authored screens, row-bound children and a receipt-preserving Lunch upgrade.
+- [Local cutover decisions and effect recovery](development/2026-12-10-compiled-row-recovery-and-cutover.md) — 2026-12-10, private staging, both cutover decisions, operator counts and effect restore.
+- [Installing a fifth authored pattern after startup](development/2026-12-10-compiled-row-live-install.md) — 2026-12-10, hot installation, generated forms, offline schema upgrade and native backup verification.
+- [The first screen, its source and a carry rehearsal](development/2026-12-10-compiled-row-first-screen-and-carry.md) — 2026-12-10, live compiler input, vector results and explicit public carry on copies.
+- [Four authored workloads across independently stored spaces](development/2026-12-10-compiled-row-authored-spaces.md) — 2026-12-10, compiler compatibility, contention, authenticated peer reads and the vector storage choice.
+- [Durable identities and the first indexed Topics window](development/2026-12-10-compiled-row-ingress-and-windows.md) — 2026-12-10, crash boundaries, restore reconciliation and window work at three board sizes.
+- [Sharing the Lunch Poll tally across readers](development/2026-12-10-compiled-row-shared-reads.md) — 2026-12-10, evaluator and SQLite counts, actor boundaries, and matched local browser results.
+- [Shipping scoped view changes to three browsers](development/2026-12-10-compiled-row-view-subscriptions.md) — 2026-12-10, snapshot and delta delivery, reconnect behavior, byte counts and remaining M3.5 work.
+- [Batching votes on the compiled row fork](development/2026-12-10-compiled-row-batch-trial.md) — 2026-12-10, queue ordering, rollback, vote meaning, and browser checks on the interactive service.
+- [Four playable workloads on the compiled row engine](development/2026-12-10-compiled-row-playable-workloads.md) — 2026-12-10, implementation decisions, browser and restart results, and gaps against the milestone gates.
+- [Browser controls on the compiled row runtime fork](development/2026-12-10-compiled-row-browser-controls.md) — 2026-12-10, observed endpoints and control gaps for Home, FabriChat and Topics.
+- [Starting the compiled row runtime](development/2026-12-10-compiled-row-runtime-m0-start.md) — 2026-12-10, decisions, checks, and open gates from M0 and the language survey on the fork of pull request 10481.
 - [Lessons from the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/lessons.md) — 2026-12-09; what the reviews of pull request #10472 found in a first prototype of a runtime that compiles patterns to relational plans, as 69 lessons with the ledger entries that show each and the module of the compiled row runtime specification that answers it, and what held up.
 - [Ledger A: what the compiled relational runtime prototype's own documents say](development/2026-12-09-compiled-relational-runtime-prototype/ledger-a-own-documents.md) — 2026-12-09; 463 entries from the plan, validation record, README, and description of pull request #10472 at c42dbdfdc6: its authors' lessons, mechanisms, measurements, open problems, targets, and the places its documents disagree.
 - [Ledger B: review findings on the compiled relational runtime prototype](development/2026-12-09-compiled-relational-runtime-prototype/ledger-b-reviews.md) — 2026-12-09; 174 entries covering every review and comment posted on pull request #10472 by 2026-12-09 and one comment of 2026-12-10, each with its source, location, finding, rule, and proposed fix.

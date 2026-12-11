@@ -217,7 +217,7 @@ as the canonical grammar's context rule already works:
   than trusting it to be inferred.
 
   A piece position is written by the shared renderer, `renderCellReference`
-  (`runtime/runner/src/cell-reference.ts`), against the empty context, which
+  (`base/addresses/src/cell-reference.ts`), against the empty context, which
   writes the space as `//<space>/` and the scope after the piece.
   `renderPosition` (`runtime/cli/lib/shuttle/place.ts`) is where shuttle
   hands it a position, and the one place shuttle writes a complete reference.
@@ -238,7 +238,7 @@ as the canonical grammar's context rule already works:
   a key or index inside a piece.
 
 The distinction is the parser's, not shuttle's: `parseCellReference`
-(`runtime/runner/src/cell-reference.ts`) takes the space from a context and
+(`base/addresses/src/cell-reference.ts`) takes the space from a context and
 uses it whenever the reference carries no `//did:key:…/` prefix, overriding
 it with the embedded space when one is present. A rooted reference is
 therefore exactly as space-dependent as a relative one; it is the piece and
@@ -812,7 +812,7 @@ it means to every other reader of that grammar.
 
 The canonical grammar bounds what a qualifier on a reference can say
 (`parsePieceSegment` and `parseRelativeReference` in
-`runtime/runner/src/cell-reference.ts`):
+`base/addresses/src/cell-reference.ts`):
 
 - The scope qualifier is a scope word — `@space`, `@user`, `@session`, and
   `@inherit` — with no identity component; identities are never spelled in a

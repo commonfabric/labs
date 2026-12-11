@@ -1,0 +1,115 @@
+{
+  "format": 1,
+  "lineage": "sample:room-draft",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "9739195994736700bb138e8240256c9b1d6ce91d419882900112901a18c5f6cb",
+      "name": "draft",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "6c180da3e0110904db101b43a71f3fc62d720d4f57bbd777dd5fc3674824b1d4",
+          "name": "revision",
+          "storage": "revision",
+          "type": "string"
+        },
+        {
+          "id": "d334e96129b7327e3221fbaa2994dabb8f569deed87fd15bc4b6739928e5c836",
+          "name": "value",
+          "storage": "value",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "9056c25998c4c478bad884f8c3f0f436105dfbcd50d112d1a08c2de750bb6c11",
+      "name": "notes",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "5424d3ebbed9109aa08a04284307db5e777f629314192dcf924a7cb442c5474f",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "73b08171c93badebd00cabdf9ac6f3a517725861d6d1d2ffd971fbfadc349832",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "9cbf10d9aa8d7d6143d4b18d1299aaa29a98ce3766b2c5f32a5f04c341da9982",
+      "path": [
+        "output",
+        "draftRevision"
+      ]
+    },
+    {
+      "id": "c87b70a913257ef32a7bfeebe1ba7540a303bc0d8b0b2971da50f207a1ed892e",
+      "path": [
+        "output",
+        "draftValue"
+      ]
+    },
+    {
+      "id": "9afce9f024b76e0b56bb5eacd1ef6e67be7e9213282a89fe9055cf0ac6554e34",
+      "path": [
+        "output",
+        "notes"
+      ]
+    },
+    {
+      "id": "b3daf999006672c11be1e8411c0a4056ad505d4886456a1c0adbda14ff3bf94e",
+      "path": [
+        "output",
+        "ready"
+      ]
+    },
+    {
+      "id": "6ec7da17715a4d7ba4099811409102411f56d246e72a6ccd078f78bb9654d6f4",
+      "path": [
+        "verb",
+        "keepDraft"
+      ]
+    },
+    {
+      "id": "1bd17aa8db181be85820875b443b43ef2baeec1cec13958b96562e23b51f23e9",
+      "path": [
+        "verb",
+        "sendDraft"
+      ]
+    },
+    {
+      "id": "5149b8ef4e674f5ca46706cf1497bc23d862173dddada68b433e1c30dd9fd204",
+      "path": [
+        "write",
+        "keepDraft",
+        "draft"
+      ]
+    },
+    {
+      "id": "4829b39151b48ce7b5e112b1a128ce2fcab40af5cc66a3f21ff9fa1c20b6f762",
+      "path": [
+        "write",
+        "sendDraft",
+        "draft"
+      ]
+    },
+    {
+      "id": "5240300933befa0dec899442133b19f85ec7d83d6004c5fbd84f4f01e0d6a793",
+      "path": [
+        "write",
+        "sendDraft",
+        "notes"
+      ]
+    }
+  ]
+}

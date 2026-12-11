@@ -116,6 +116,29 @@ M10.6 last.
 - **Tests.** M10.1's revocation cases. A fence that fails leaves nothing
   written but the event's outcome.
 
+The native peer test holds the target's encrypted freshness request at
+the relay, withdraws the grant on the source, then releases the request.
+The target receives a refusal and records neither a row nor a receipt
+nor a remote basis for that event. The mirror then returns a refusal,
+while an independent viewer still reads the same source position. A
+previously admitted event keeps its recorded basis after withdrawal.
+This fixture withdraws an operator grant from local configuration. It
+does not establish a durable revocation position, race an already signed
+confirmation against withdrawal, or qualify confirmation expiry and
+consuming authority.
+
+The public mirror host checks lease expiry every 100 ms independently of
+its push socket. The four-host fixture withdraws the grant while the relay
+holds source replies, observes eviction while the consumer makes no read,
+drops the held connection, and checks refusal on the next read. One local
+run evicted the cached rows 2.014 seconds after withdrawal. Allocator
+usage, deployment lease length, and clock-skew qualification remain open.
+A durable grant
+transition needs an ordered change at the authority. The fixture's export
+file has no such operation, and reads cannot detect a remove/re-add that
+happened entirely between checks. Protected mirror authority remains
+gated on the label ruling.
+
 ### M10.6 The figures
 
 - [ ] **Goal.** The server targets across servers, reported beside floors
@@ -123,6 +146,31 @@ M10.6 last.
 - **Role.** The measurer.
 - **Rules.** Compute time is reported apart from the injected delay, and
   round trips are counted at the proxy.
+
+The public two-commit mTLS rehearsal uses two independent databases and a
+relay that holds the target acknowledgment after commit. After killing
+both hosts, the fixture restores the target to an earlier snapshot.
+The restored target keeps the inbox receipt byte-for-byte and exposes
+the older ordinary rows. With the exact source-generation grant
+withdrawn, the sender's outcome remains pending. Restoring the grant
+lets the sender confirm the historical outcome without recreating the
+rolled-back row. A fresh event commits normally on the restored target.
+The same fixture verifies source restore fencing and current target
+writer refusal.
+
+A three-host rehearsal restores source rows and one of two destinations
+from different checkpoints. The source advances to generation 2, and its
+destinations reach generations 3 and 1. Both read mirrors require current
+signed viewer statements and resume at the restored source position.
+A second destination restore preserves its generation floor and its original
+inbox receipts. Operators regrant rule admission to each destination for the
+source's new generation. The later destination processes two events in source
+order while the first destination's grant still refuses delivery. Restoring
+the first grant lets it process the same two source positions in order.
+The source records a separate acknowledgment for each fresh delivery. An inbox receipt does not recreate rows rolled back by restore.
+
+Atomic rollback across hosts, protected label translation, and deployment
+performance targets remain open.
 
 ## Gate
 

@@ -1,0 +1,89 @@
+{
+  "format": 1,
+  "lineage": "personal-queue",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "b1772394ae3dbffbc6fa874fad3ef2218f783e46dbea6f15eb5902358ee72fdf",
+      "name": "items",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "60a3c3a2dfb1cd2ec52f031c4c1cd1d06c3ab16881110458074e0eb36684d08a",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "c33ebf129a21805e4c6a39aa2742abcf0598191fd507e39187de6533b3aa3b24",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "6032212bd9990c57a912b895074f286f96aa2d8b96671ea0bed75deffc11dbd4",
+          "name": "position",
+          "storage": "position",
+          "type": "integer"
+        },
+        {
+          "id": "c12ff30498341c6a4966a28fb2376914a7b0a0bda882a4875f9a2dda274f2ef9",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "190a194575af2170adbac3f301334557c0789348855d60678e1b67599ab1ad65",
+      "path": [
+        "output",
+        "items"
+      ]
+    },
+    {
+      "id": "48efa795193f0a96e6f6e6ae6ca10c80f71fbf963cf43c445e0f44330b6e9885",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "a6264284f60a526e9ba2f1ca75e65d64c2af87258c95b2639023f4b60b40eaf4",
+      "path": [
+        "verb",
+        "finishItem"
+      ]
+    },
+    {
+      "id": "d94f54c160fb99e6d44be95b5c9008d7f5ad1df872f5e9fb5e69c2db3ab88863",
+      "path": [
+        "write",
+        "add",
+        "items"
+      ]
+    },
+    {
+      "id": "4fc60d9c6716166eadadb1b3281fdad3ad02d35fa78db823dc637fcd42195db4",
+      "path": [
+        "write",
+        "finishItem",
+        "items"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "b513e08e8d7fed5ba1066ed2327c78200a5adf6aa1e7a432e675be7597b939ca",
+      "path": [
+        "items",
+        "owned-item.child.tsx",
+        "Item"
+      ],
+      "site": "Item"
+    }
+  ]
+}

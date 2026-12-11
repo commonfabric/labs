@@ -337,7 +337,7 @@ short.
 | `#@<space>/top/42` | fully qualified; depends on no binding |
 
 A leading `@` marks a space segment, matching what `readSpaceSegment`
-(`runtime/runner/src/fabric-url.ts`) removes from a page URL, and it keeps a binding
+(`base/addresses/src/fabric-url.ts`) removes from a page URL, and it keeps a binding
 name and a space name from competing for the same slot. A space name is
 universal rather than personal: `createSession`
 (`base/identity/src/session.ts`) derives a space's DID from a fixed public
@@ -632,7 +632,7 @@ The slug grammar in `runtime/runner/src/slugs.ts` does not change, and a member
 answers to it too.
 
 Where the walk lives is what that split settles. `parseFabricUrl`
-(`runtime/runner/src/fabric-url.ts`) is deliberately pure and synchronous, and
+(`base/addresses/src/fabric-url.ts`) is deliberately pure and synchronous, and
 names turning a space name into a DID as the kind of work that belongs outside
 it. Walking into a collection is that kind of work — it syncs and reads a cell
 — so the walk sits beside the parse rather than inside it, and every reader of

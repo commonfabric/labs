@@ -90,6 +90,11 @@ the same number of rows to open as a room with 120.
 - **Done when.** Each test a package below names fails for the reason it
   states, and the record lists which of the others already pass.
 
+- **Local evidence.** The
+  [composition acceptance](../../../runtime/core/tests/composition/child_occurrences.py)
+  covers default-only child reads, scoped writes, reorder, filtering, restart,
+  removal, and statically linked child code. See M5.3 for the tested boundaries.
+
 ### M5.2 Instances and bindings
 
 - [ ] **Goal.** Installing an instance records its plan, its owner, and one
@@ -105,6 +110,12 @@ the same number of rows to open as a room with 120.
 - **Tests.** T-DATA-10, T-DATA-18. A bound query over 10,000 rows with two
   matches sends two rows, counted at the source.
 
+- **Local evidence.** The operator resolves an independently compiled installed
+  child by plan and component digest. It validates the bound projection and
+  permanent relation and field IDs. Reordering the declarations does not affect
+  this check. The resolved child code is kept with its consumer. Durable value,
+  reference, and parameterized query binding rows remain open.
+
 ### M5.3 State owned by a row
 
 - [ ] **Goal.** A sub-pattern applied per row is one plan. Its state is one
@@ -118,6 +129,84 @@ the same number of rows to open as a room with 120.
   verifier.
 - **Tests.** T-DATA-7, T-DATA-8, T-DATA-15. Rows read to show 50 messages
   with state are the same at 120 and 10,000 messages.
+
+- **Local evidence.** The
+  [child occurrence acceptance](../../../runtime/core/tests/composition/child_occurrences.py)
+  compiles an authored card, installs a consumer of its pinned fragment, and
+  exercises both patterns in Chromium. A sorted, filtered issuer-owned
+  projection keeps the same child across reordering, hiding, showing, and
+  restarting. Default-only reads allocate no state row. A child write creates
+  sparse state, removal retires it, and reused cross-owner or hidden-row
+  handles are refused. The installer checks permanent field IDs independent of
+  their order before linking child code.
+- **Local shared-row evidence.** The
+  [shared occurrence acceptance](../../../runtime/core/tests/composition/shared_occurrences.py)
+  installs authored public issuer rows with viewer-owned sparse child state.
+  The child correlates a declared public projection field at the current bound
+  owner key. The verifier restricts its write to the actor-and-owner state key
+  and refuses unrelated reads and access to that state from other verbs.
+  Chromium, HTTP and SSE check defaults, two actors, replay after restart, and
+  owner deletion. A view's position counts public and that actor's private
+  changes, so another viewer's write generates no visible change or position
+  increment. Deletion visits child states by their indexed owner field.
+- **Local nested evidence.** The
+  [nested occurrence acceptance](../../../runtime/core/tests/composition/nested_occurrences.py)
+  imports a two-verb card and applies it under a kept public parent projection.
+  The compiler checks the immediate parent key and the installer checks direct
+  public projections, request-minted parent identities, and request-minted
+  placement changes. Reorder and reopen preserve existing tokens. Reparenting
+  gives the same leaf a fresh placement token and preserves its sparse per-user
+  state. Returning to a former parent still requires the new token. A removed
+  parent hides its tasks from the nested screen and stops their child
+  actions. A leaf retains its state when it is detached or reparented.
+  Removing the leaf retires its state. Chromium covers two viewers and both
+  scoped card verbs.
+- **Scalar child inputs.** A nested card can bind named scalar
+  presentation arguments from its authorized current row, parent row, root
+  view or a literal. The imported task card receives its board's title.
+  Renaming the parent changes the argument while preserving the child token
+  and its saved state. A separately installed consumer can bind a different
+  value to the same pinned card fragment. The linker checks the parameter
+  types and keeps each application's binding.
+  [Nested card fixture](../../../runtime/core/tests/composition/nested_occurrences.py)
+- **Open.** Independent value, query, and reference bindings, joins and groups
+  as owners, dynamic instance collections, and D6-governed reference writes
+  still need executable evidence. The local public input requires neither
+  delegated authority nor transfer across spaces. Shared-resource timing was
+  outside this evidence.
+
+The [Room Assignments pattern](../../../row-patterns/samples/room-assignments.tsx)
+has an authored public inner join over stored string keys. Integer keys are
+also accepted. Each projected row has a key encoded from the ordered pair of
+input row keys. Duplicate values remain separate pairs. The declaration
+sets a result limit and projects named scalar fields from either side.
+The evaluator groups the right relation once and walks the left relation in
+row-key order. The native and Wasm profiles run the same evaluator. The
+[installed and wire comparison](../../../runtime/core/tests/composition/keyed_join.py)
+measures a fixed result at three input sizes. This join reads its input
+snapshots when evaluated. Index-backed storage execution, maintained results,
+outer joins, protected inputs and child state on join pairs remain open.
+
+The [Room Utilization pattern](../../../row-patterns/samples/room-utilization.tsx)
+uses ordinary TypeScript to count, sum, minimize and maximize matching Integer
+columns for each room in a bounded public window. An empty room reports
+zero bookings and seats, with null extrema. The key remains the room's
+stored row key when reservations arrive. The evaluator creates one
+accumulator per distinct key in the bounded left window and scans the
+right input once. The source uses `filter` once per parent in the written
+expression, then reads its length and reduces its Integer values. A sum
+starts at zero. An extremum starts at null and takes the first matching
+value before applying the standard `Math.min` or `Math.max`. The compiler
+emits the same plan as the explicit `summarizeRows` spelling.
+[Installed and wire comparison](../../../runtime/core/tests/composition/grouped_summary.py)
+exercises empty groups and twenty summaries at three input sizes.
+[Room Bookings](../../../row-patterns/samples/room-bookings.ts) also uses
+ordinary TypeScript `map` and `filter(...).length`. A strict equality
+between declared parent and child keys, an explicit parent row key, and
+a literal sorted window let the compiler emit the same grouped evaluator.
+The [correlated-count fixture](../../../runtime/core/tests/composition/correlated_count.py)
+runs the authored source on the installed host and compares native and
+Wasm. Index-backed execution and maintained grouped results remain open.
 
 ### M5.4 Collections of instances
 

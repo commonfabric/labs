@@ -1,0 +1,331 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/home",
+  "revision": 10,
+  "relations": [
+    {
+      "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
+      "name": "activations",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "94c7ce56de1356d8811963a4a2fa488d0f931feae68097329e4059d233bbeca8",
+          "name": "roomId",
+          "storage": "roomId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "2d7c2c9e7a040ca5d6c1c9caa69370dea39a3ffcc6ba61cffcd66d8c44ccb132",
+      "name": "namedProfiles",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "51b1c3f74bba17c4ddd187fe0d576ca5421009a3b9c67cb1b73a706500a239de",
+          "name": "bio",
+          "storage": "bio",
+          "type": "string"
+        },
+        {
+          "id": "7be29ffccd22ca01e7b8f86a59ac81f1a732553fa91c07c55de1aae8afe92086",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "edfda26e3e0f95104a95ebf452c5112dc45d51304c5f3a44752376afc793624e",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        },
+        {
+          "id": "3f46149648f1ca7daba9015c0f433e6b29ee757df3e407ed8224191556ae065a",
+          "name": "profileId",
+          "storage": "profileId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "e2ab1c286d8c21f291449b82757be5b05b5e6119778e7dba97bb7a32879a9e10",
+      "name": "privateRooms",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "e61d8d20756e6dd22c0b5672ea8daeccb8db41e8a676771fe067d133cdbdc2aa",
+          "name": "id",
+          "storage": "id",
+          "type": "string"
+        },
+        {
+          "id": "31291b67548c52d8a060e0ec0a27190ce23cc41ba7aa012b61e1bad8b5d27eb7",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "dba5d050d580ef9d692a29faf098a2cf85f5de807135b6f5051d5a0b098e423a",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "7e036390fe8126f15c5e4924d1d9985aa34f7a701c3bafedde23f613c0068199",
+      "name": "profiles",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "eb743389218fa30d59a8752c1fc2aec68f97d1637598084eebe7603c7992cc35",
+          "name": "bio",
+          "storage": "bio",
+          "type": "string"
+        },
+        {
+          "id": "8593c8ff4c3b90dff4e30279aca287089ede04101ad5ba34402bbd9f7060d36a",
+          "name": "name",
+          "storage": "name",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "f40090b90066f2801df3ab7a443842f0cee5a46c3fe3ff5808fbda71e7e588ed",
+      "name": "rooms",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "e62a2238cd9ef5b49242f3664756c5fcb0903974c65a05fd8ad9d308cd9d65bc",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "a71f6c47528618a2cc48223f1af08026bd72693acf95ef19cb0c6513226c95ea",
+      "name": "selectedProfiles",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "fe974c7efdfac1724b93d141089be12ca7e34fa8e2b7a9236e9fc53bcfdbb09b",
+          "name": "profileId",
+          "storage": "profileId",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "f9e2c982dd9154dafea1a31b9889d95d0e92ba01fc8db008c7869a9357e69a27",
+      "name": "favorites",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "2a6be2b872cedafebe45bef9ef55a2ddfa47fc6e7c43d4cd7e9e0a92610d5576",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "371fae5ed1e11fa3571be8d3106d7ddfe4fec684f1a90f34b9c08db3aa5c5071",
+          "name": "roomId",
+          "storage": "roomId",
+          "type": "string"
+        },
+        {
+          "id": "0ac7e796fbc3ba533a75b77f318300aac3657767c2d59fd9e6237f4bdfd1b0f3",
+          "name": "shared",
+          "storage": "shared",
+          "type": "boolean"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0cf4bd2aa370a9e395ba9d6d7f834399f1585fdb98c5db843003b01d2715d241",
+      "path": [
+        "output",
+        "activeRoom"
+      ]
+    },
+    {
+      "id": "d6ce356964c4bb45ecfe740820e3daee4385baa36aa7487f9c0b429d07470e1d",
+      "path": [
+        "output",
+        "namedProfiles"
+      ]
+    },
+    {
+      "id": "fc8facf91bf29928b1d695307519c35f06f4259216e244564c9e680601a99c8e",
+      "path": [
+        "output",
+        "privateRooms"
+      ]
+    },
+    {
+      "id": "fade68b8d9e46bb96ac82fe89af0ced7fb17e75de1baf6f07b93e2c42245c8b4",
+      "path": [
+        "output",
+        "profile"
+      ]
+    },
+    {
+      "id": "87d954d99d34f7ec93f5d389ca535e1f873180e4271f2edee3d99bd4dfad056d",
+      "path": [
+        "output",
+        "rooms"
+      ]
+    },
+    {
+      "id": "2614597791eec2e19f4f957879dc2ea5854b451320d71f03bd0624399e6e3839",
+      "path": [
+        "output",
+        "selectedProfile"
+      ]
+    },
+    {
+      "id": "b88db1b906d91a4f710bd17e47fa7024ce278e32921b51fd74894fb84db752f3",
+      "path": [
+        "verb",
+        "activateRoom"
+      ]
+    },
+    {
+      "id": "2b06cf7949c6842c667d9637c6cf1497843ea980b158adc22a143d4623ed3390",
+      "path": [
+        "verb",
+        "addRoom"
+      ]
+    },
+    {
+      "id": "46d9545a29cd318a17a286e564c0371564786d0628026972bf56072c097a3cde",
+      "path": [
+        "verb",
+        "createProfile"
+      ]
+    },
+    {
+      "id": "20fea4e9079032a26f30117e03aeaf973a56fd2b594694793c9a7ce74f6dc915",
+      "path": [
+        "verb",
+        "editNamedProfile"
+      ]
+    },
+    {
+      "id": "52e7f8469f3538640cd2641ee7edb69d2a604bcca399abfd599d2465549e8db0",
+      "path": [
+        "verb",
+        "editProfile"
+      ]
+    },
+    {
+      "id": "4622667482d5a99fda855a41110c94d4d708cfba8918b3872ff65b1c2d7dfd96",
+      "path": [
+        "verb",
+        "renameRoom"
+      ]
+    },
+    {
+      "id": "acb641d274d165287216a895c294cec0f24d62d4e54ac93386237f92be0dc951",
+      "path": [
+        "verb",
+        "selectProfile"
+      ]
+    },
+    {
+      "id": "233d2247caa7f5b0a765ba093096e89f3fd48e0b32b39675b2d1e97540b3e736",
+      "path": [
+        "write",
+        "activateRoom",
+        "activations"
+      ]
+    },
+    {
+      "id": "82daeb0a2c6e111c023329228936403beae7d199e133a040d5ea89fd7d9fb4c2",
+      "path": [
+        "write",
+        "addRoom",
+        "privateRooms"
+      ]
+    },
+    {
+      "id": "b61fcdf47811ac5e8921b69663651508c68ff37c30b1d5d267007b19784e20d0",
+      "path": [
+        "write",
+        "createProfile",
+        "namedProfiles"
+      ]
+    },
+    {
+      "id": "44e91d41fe6f57719f98e3e0110978f36e1718869519a287d9b27b1ef55456f7",
+      "path": [
+        "write",
+        "editNamedProfile",
+        "namedProfiles"
+      ]
+    },
+    {
+      "id": "dd5362aba23590f0ac2ed0fa9b803ca9d0c9403055324428f2377333100385ac",
+      "path": [
+        "write",
+        "editProfile",
+        "profiles"
+      ]
+    },
+    {
+      "id": "71b4907ba51767193fdef4a3d55f229a7afbc7ab4efcf2c1efe9a204e70ac42c",
+      "path": [
+        "write",
+        "renameRoom",
+        "privateRooms"
+      ]
+    },
+    {
+      "id": "d9b76f83313f14d678d76215e869d089a24facaa77d16599fac98e92e62bb8da",
+      "path": [
+        "write",
+        "selectProfile",
+        "selectedProfiles"
+      ]
+    },
+    {
+      "id": "e481f53a666a40829a3f8bce3264ec5be282f4fc1f77e6d7bd5b48db3d7ec9dc",
+      "path": [
+        "output",
+        "favorites"
+      ]
+    },
+    {
+      "id": "813417afc5f0ce315d28f06c6166605c791e0fd5a50a1f0785ab762ff0a68fea",
+      "path": [
+        "verb",
+        "addFavorite"
+      ]
+    },
+    {
+      "id": "b14dbcc101acde9966ad80ca2f9b0d78e6ee613a13000ec94b0375fa9ada0346",
+      "path": [
+        "verb",
+        "removeFavorite"
+      ]
+    },
+    {
+      "id": "50b8d0651ec5c410c0994fff0249d7b64a86b76c5132b51ad3ec2bd47b864bf7",
+      "path": [
+        "write",
+        "addFavorite",
+        "favorites"
+      ]
+    }
+  ]
+}

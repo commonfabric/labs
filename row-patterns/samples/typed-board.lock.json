@@ -1,0 +1,79 @@
+{
+  "format": 1,
+  "lineage": "typed-board",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "b3bfeee0b36e552b0386874f18087a3c0ed06616b9e0e101f62aa941fe615004",
+      "name": "tasks",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "466193e68e9dce82abed624ae7c0fb5345e9cc27eab4d625c376f6ecdfa820c5",
+          "name": "done",
+          "storage": "done",
+          "type": "boolean"
+        },
+        {
+          "id": "c61156284f74318e2eaf410f0521c679b342ee0646fb31edaa2a6a573c7bc18c",
+          "name": "priority",
+          "storage": "priority",
+          "type": "integer"
+        },
+        {
+          "id": "4c7288094f1c74624c4e514f0e4748086db76f55e5257a805f8dc9defb6830c4",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "aaf500a9d29bdf49cb62cd6cf06ea2b27496d4bffc61302885d7a3fb78ebd757",
+      "path": [
+        "output",
+        "tasks"
+      ]
+    },
+    {
+      "id": "e18e7fc087480c5153f8fb3976569077965ff39b18825336f602d6a136672013",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "1925672fd40a68da9686430a84f139004e42a96538fed58d56482fd6183201f0",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "cea124f39a62fe7b0e9bbe8a563941803cf380f72420f06aec6597d83311bf45",
+      "path": [
+        "verb",
+        "revise"
+      ]
+    },
+    {
+      "id": "79a9ec1bdeeb3a9e1d5125ad9f0a3cd11d55d673b234f745599c9af4d5da9946",
+      "path": [
+        "write",
+        "add",
+        "tasks"
+      ]
+    },
+    {
+      "id": "df622a0859a4cd4c1c2094ebd0f7c16978c8cdd4a21d854e2e3e8928ef6f2f32",
+      "path": [
+        "write",
+        "revise",
+        "tasks"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "lineage": "tool-cabinet",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "6d4f03514cea5425cf814cb72f5a4cc4beed3dbffa1a163e0fc68bdfd4461d86",
+      "name": "tools",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "02eb78bc3dffe1c1d4206133ebd538a40a0928c803615abf361d871b24cb7ec4",
+          "name": "available",
+          "storage": "available",
+          "type": "integer"
+        },
+        {
+          "id": "edb94ff7153d6b8b0c0c58c57b8997bedd26358e58c6909c9d40af76ab61c613",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "08608975855615d887a5844004b942b2a72a7ac0cfe7011ae35d378864481666",
+      "path": [
+        "output",
+        "tools"
+      ]
+    },
+    {
+      "id": "dfac0a6418435c03587830165b2b430202573d683485d8523bc2a80eb493b294",
+      "path": [
+        "verb",
+        "move"
+      ]
+    },
+    {
+      "id": "aaaaa04e5120873547fda675ff13ae111feb0cae6959b3dd6e3c11b077ad97d5",
+      "path": [
+        "verb",
+        "receive"
+      ]
+    },
+    {
+      "id": "a12f04e1c37a79da8df207331c0f68b745b5cb67a9927e4544f108d262502d06",
+      "path": [
+        "write",
+        "move",
+        "tools",
+        "[[\"borrow\"]]"
+      ]
+    },
+    {
+      "id": "c5f20ae8db345b29dc0e1240abef7927f03c9e82daba3b605d96cce534f458f6",
+      "path": [
+        "write",
+        "move",
+        "tools",
+        "[[\"return\"]]"
+      ]
+    },
+    {
+      "id": "74decc5f3b3471eb5ce1808fbe2315c385732cb8c080039ada07c3f44d232279",
+      "path": [
+        "write",
+        "receive",
+        "tools"
+      ]
+    }
+  ]
+}

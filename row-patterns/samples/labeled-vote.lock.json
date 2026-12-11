@@ -1,0 +1,45 @@
+{
+  "format": 1,
+  "lineage": "labeled-vote-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "816a9f676538cf3c3b4a2b73ee6ee571f13fcc234089209f4acc087c9c85441f",
+      "name": "ballots",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "1ad6a119a2e08e692e766d9268b26922e7e91dafdc25da8401a64c64e7f2ef74",
+          "name": "support",
+          "storage": "support",
+          "type": "boolean"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e92795a4d5bcb542a71437580ac415ac143a02c63db316dbe6d1cd6dc88f484e",
+      "path": [
+        "output",
+        "ballot"
+      ]
+    },
+    {
+      "id": "b0143b08bda7212536715c72b70877fa880f654b61c86fa3934a640dfb0017a1",
+      "path": [
+        "verb",
+        "cast"
+      ]
+    },
+    {
+      "id": "a391c68c9051dd03443ecec9edb26ff7bcdc7353759c8a455448d54b34e7464c",
+      "path": [
+        "write",
+        "cast",
+        "ballots"
+      ]
+    }
+  ]
+}

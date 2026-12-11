@@ -1,0 +1,350 @@
+{
+  "format": 1,
+  "family": "boolean",
+  "cases": [
+    {
+      "operation": "!",
+      "inputs": [
+        {
+          "kind": "undefined"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        {
+          "kind": "undefined"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        {
+          "kind": "undefined"
+        },
+        "fallback"
+      ],
+      "output": {
+        "kind": "undefined"
+      }
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        {
+          "kind": "undefined"
+        },
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        {
+          "kind": "undefined"
+        },
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        null
+      ],
+      "output": true
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        null
+      ],
+      "output": false
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        null,
+        "fallback"
+      ],
+      "output": null
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        null,
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        null,
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        false
+      ],
+      "output": true
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        false
+      ],
+      "output": false
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        false,
+        "fallback"
+      ],
+      "output": false
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        false,
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        false,
+        "fallback"
+      ],
+      "output": false
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        true
+      ],
+      "output": false
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        true
+      ],
+      "output": true
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        true,
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        true,
+        "fallback"
+      ],
+      "output": true
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        true,
+        "fallback"
+      ],
+      "output": true
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        {
+          "f64": "0000000000000000"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        {
+          "f64": "0000000000000000"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        {
+          "f64": "0000000000000000"
+        },
+        "fallback"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        {
+          "f64": "0000000000000000"
+        },
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        {
+          "f64": "0000000000000000"
+        },
+        "fallback"
+      ],
+      "output": {
+        "f64": "0000000000000000"
+      }
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        ""
+      ],
+      "output": true
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        ""
+      ],
+      "output": false
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        "",
+        "fallback"
+      ],
+      "output": ""
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        "",
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        "",
+        "fallback"
+      ],
+      "output": ""
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        {
+          "f64": "4000000000000000"
+        }
+      ],
+      "output": false
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        {
+          "f64": "4000000000000000"
+        }
+      ],
+      "output": true
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        {
+          "f64": "4000000000000000"
+        },
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        {
+          "f64": "4000000000000000"
+        },
+        "fallback"
+      ],
+      "output": {
+        "f64": "4000000000000000"
+      }
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        {
+          "f64": "4000000000000000"
+        },
+        "fallback"
+      ],
+      "output": {
+        "f64": "4000000000000000"
+      }
+    },
+    {
+      "operation": "!",
+      "inputs": [
+        "x"
+      ],
+      "output": false
+    },
+    {
+      "operation": "Boolean",
+      "inputs": [
+        "x"
+      ],
+      "output": true
+    },
+    {
+      "operation": "&&",
+      "inputs": [
+        "x",
+        "fallback"
+      ],
+      "output": "fallback"
+    },
+    {
+      "operation": "||",
+      "inputs": [
+        "x",
+        "fallback"
+      ],
+      "output": "x"
+    },
+    {
+      "operation": "??",
+      "inputs": [
+        "x",
+        "fallback"
+      ],
+      "output": "x"
+    }
+  ]
+}

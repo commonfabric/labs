@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "test/library-priorities",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "ff332330f7a0f89646d143fff6017d389301a4010089f37c6222170d610c6e04",
+      "name": "priorities",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "f08fa74b3cf79cc678cd431a420b4ab7d13ba3bfa0197a8487677e30ec2dfc94",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "708e508667ab83251061991b52a6c1427eea7b02aff0b0c0a37d9968e44db682",
+          "name": "project",
+          "storage": "project",
+          "type": "string"
+        },
+        {
+          "id": "d8aa3d9302e5e0e6a789590386abaac3d7aa664bf7dd6af36664bff09b37f879",
+          "name": "weight",
+          "storage": "weight",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e2e3cf84c95c763245a0f61741e662c4cc7ed5575c24b488988a28f3f0d22146",
+      "path": [
+        "output",
+        "priorities"
+      ]
+    },
+    {
+      "id": "7c2ae7be29eb54d1af7fd1ecc9251b686d886bbadf469a90effefe18b8848cb4",
+      "path": [
+        "verb",
+        "rank"
+      ]
+    },
+    {
+      "id": "c17cc72f1e3cce4ee088dace23a89498a81f47d7a3f6c8ebe99c2276f4514486",
+      "path": [
+        "write",
+        "rank",
+        "priorities"
+      ]
+    }
+  ]
+}

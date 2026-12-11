@@ -4,18 +4,13 @@ import {
 } from "@commonfabric/pattern-contract/jsx-prop-names";
 import { utf8SortedKeysOf } from "@commonfabric/text/utf8";
 
+export { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/component-host";
+
 export type SetPropHandler = <T>(
   target: T,
   key: string,
   value: unknown,
 ) => void;
-
-/**
- * What a render shows in place of content its confidentiality ceiling
- * refuses, and what a host showing a value it was refused shows instead, so
- * that the two say the same thing.
- */
-export const CFC_POLICY_PLACEHOLDER_TEXT = "Content hidden by policy";
 
 export const isEventProp = isEventPropName;
 

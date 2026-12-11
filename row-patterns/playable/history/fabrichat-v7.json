@@ -1,0 +1,1822 @@
+{
+  "collections": {
+    "messages": {
+      "orderField": "sequence",
+      "parentField": "replyTo"
+    }
+  },
+  "display": {
+    "template": [
+      {
+        "children": [
+          {
+            "attrs": {
+              "class": "panel chat"
+            },
+            "children": [
+              {
+                "attrs": {
+                  "class": "chat-room-header"
+                },
+                "children": [
+                  {
+                    "attrs": {},
+                    "children": [
+                      {
+                        "slot": "room"
+                      }
+                    ],
+                    "tag": "h2"
+                  }
+                ],
+                "tag": "div"
+              },
+              {
+                "no": [],
+                "test": {
+                  "slot": "hasFileDirectory"
+                },
+                "yes": [
+                  {
+                    "attrs": {
+                      "class": "chat-file-directory",
+                      "data-chat-file-directory": ""
+                    },
+                    "children": [
+                      {
+                        "attrs": {},
+                        "children": [
+                          "Files"
+                        ],
+                        "tag": "summary"
+                      },
+                      {
+                        "attrs": {
+                          "data-chat-file-list": ""
+                        },
+                        "children": [],
+                        "tag": "div"
+                      }
+                    ],
+                    "tag": "details"
+                  }
+                ]
+              },
+              {
+                "no": [
+                  {
+                    "attrs": {
+                      "class": "empty chat-empty"
+                    },
+                    "children": [
+                      "No messages yet. Say hello!"
+                    ],
+                    "tag": "p"
+                  }
+                ],
+                "test": {
+                  "slot": "hasMessages"
+                },
+                "yes": [
+                  {
+                    "attrs": {
+                      "aria-label": "Conversation",
+                      "class": "messages"
+                    },
+                    "children": [
+                      {
+                        "item": {
+                          "attrs": {
+                            "class": "message chat-message"
+                          },
+                          "children": [
+                            {
+                              "attrs": {
+                                "class": "chat-message-row",
+                                "data-message": {
+                                  "slot": "$key"
+                                }
+                              },
+                              "children": [
+                                {
+                                  "attrs": {
+                                    "aria-hidden": "true",
+                                    "class": "chat-author-badge",
+                                    "data-own-message": {
+                                      "slot": "ownMessage"
+                                    }
+                                  },
+                                  "children": [
+                                    {
+                                      "slot": "shortAuthor"
+                                    }
+                                  ],
+                                  "tag": "span"
+                                },
+                                {
+                                  "attrs": {},
+                                  "children": [
+                                    {
+                                      "attrs": {
+                                        "class": "author"
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "author"
+                                        }
+                                      ],
+                                      "tag": "span"
+                                    },
+                                    {
+                                      "no": [
+                                        {
+                                          "attrs": {},
+                                          "children": [
+                                            {
+                                              "attrs": {
+                                                "class": "message-text"
+                                              },
+                                              "children": [
+                                                {
+                                                  "slot": "text"
+                                                }
+                                              ],
+                                              "tag": "p"
+                                            },
+                                            {
+                                              "no": [],
+                                              "test": {
+                                                "slot": "edited"
+                                              },
+                                              "yes": [
+                                                {
+                                                  "attrs": {
+                                                    "class": "meta"
+                                                  },
+                                                  "children": [
+                                                    "Edited"
+                                                  ],
+                                                  "tag": "span"
+                                                }
+                                              ]
+                                            },
+                                            {
+                                              "no": [],
+                                              "test": {
+                                                "slot": "canEdit"
+                                              },
+                                              "yes": [
+                                                {
+                                                  "action": {
+                                                    "args": {
+                                                      "row": {
+                                                        "slot": "$key"
+                                                      }
+                                                    },
+                                                    "local": true,
+                                                    "verb": "toggleMessageEditor"
+                                                  },
+                                                  "attrs": {
+                                                    "class": "text-button",
+                                                    "type": "button"
+                                                  },
+                                                  "children": [
+                                                    " Edit message "
+                                                  ],
+                                                  "tag": "button"
+                                                }
+                                              ]
+                                            }
+                                          ],
+                                          "tag": "div"
+                                        }
+                                      ],
+                                      "test": {
+                                        "slot": "editing"
+                                      },
+                                      "yes": [
+                                        {
+                                          "action": {
+                                            "args": {
+                                              "messageId": {
+                                                "slot": "$key"
+                                              }
+                                            },
+                                            "verb": "editMessage"
+                                          },
+                                          "attrs": {
+                                            "class": "form chat-editor"
+                                          },
+                                          "children": [
+                                            {
+                                              "attrs": {
+                                                "class": "field"
+                                              },
+                                              "children": [
+                                                " Edit message body",
+                                                {
+                                                  "attrs": {
+                                                    "data-draft-key": {
+                                                      "args": [
+                                                        "edit-",
+                                                        {
+                                                          "slot": "$key"
+                                                        }
+                                                      ],
+                                                      "op": "add"
+                                                    },
+                                                    "name": "text",
+                                                    "value": {
+                                                      "slot": "text"
+                                                    }
+                                                  },
+                                                  "children": [],
+                                                  "field": "text",
+                                                  "tag": "textarea"
+                                                }
+                                              ],
+                                              "tag": "label"
+                                            },
+                                            {
+                                              "attrs": {
+                                                "class": "actions"
+                                              },
+                                              "children": [
+                                                {
+                                                  "attrs": {
+                                                    "class": "primary",
+                                                    "type": "submit"
+                                                  },
+                                                  "children": [
+                                                    " Save edit "
+                                                  ],
+                                                  "tag": "button"
+                                                },
+                                                {
+                                                  "action": {
+                                                    "args": {
+                                                      "row": {
+                                                        "slot": "$key"
+                                                      }
+                                                    },
+                                                    "local": true,
+                                                    "verb": "toggleMessageEditor"
+                                                  },
+                                                  "attrs": {
+                                                    "type": "button"
+                                                  },
+                                                  "children": [
+                                                    " Cancel edit "
+                                                  ],
+                                                  "tag": "button"
+                                                }
+                                              ],
+                                              "tag": "div"
+                                            }
+                                          ],
+                                          "tag": "form"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "attrs": {
+                                        "class": "chat-files"
+                                      },
+                                      "children": [],
+                                      "tag": "div"
+                                    },
+                                    {
+                                      "attrs": {
+                                        "class": "chat-reactions"
+                                      },
+                                      "children": [
+                                        {
+                                          "action": {
+                                            "args": {
+                                              "row": {
+                                                "slot": "$key"
+                                              }
+                                            },
+                                            "local": true,
+                                            "verb": "toggleReactionPicker"
+                                          },
+                                          "attrs": {
+                                            "aria-expanded": {
+                                              "slot": "reactionOpen"
+                                            },
+                                            "aria-label": "Add reaction",
+                                            "class": "text-button",
+                                            "data-writer-only": "",
+                                            "type": "button"
+                                          },
+                                          "children": [
+                                            " React "
+                                          ],
+                                          "tag": "button"
+                                        },
+                                        {
+                                          "item": {
+                                            "action": {
+                                              "args": {
+                                                "emoji": {
+                                                  "slot": "emoji"
+                                                },
+                                                "messageId": {
+                                                  "slot": "messageId"
+                                                },
+                                                "present": {
+                                                  "args": [
+                                                    {
+                                                      "slot": "own"
+                                                    }
+                                                  ],
+                                                  "op": "not"
+                                                }
+                                              },
+                                              "verb": "setReaction"
+                                            },
+                                            "attrs": {
+                                              "aria-label": {
+                                                "slot": "label"
+                                              },
+                                              "aria-pressed": {
+                                                "slot": "own"
+                                              },
+                                              "class": "chat-reaction",
+                                              "data-readonly": "disabled",
+                                              "type": "button"
+                                            },
+                                            "children": [
+                                              {
+                                                "slot": "display"
+                                              }
+                                            ],
+                                            "tag": "button"
+                                          },
+                                          "key": "$key",
+                                          "rows": {
+                                            "slot": "reactions"
+                                          }
+                                        }
+                                      ],
+                                      "tag": "div"
+                                    },
+                                    {
+                                      "action": {
+                                        "args": {
+                                          "row": {
+                                            "slot": "$key"
+                                          }
+                                        },
+                                        "local": true,
+                                        "verb": "toggleReply"
+                                      },
+                                      "attrs": {
+                                        "aria-expanded": {
+                                          "slot": "opened"
+                                        },
+                                        "class": "text-button chat-reply-link",
+                                        "type": "button"
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "replyLabel"
+                                        }
+                                      ],
+                                      "tag": "button"
+                                    }
+                                  ],
+                                  "tag": "div"
+                                }
+                              ],
+                              "tag": "div"
+                            }
+                          ],
+                          "tag": "article"
+                        },
+                        "key": "$key",
+                        "rows": {
+                          "slot": "threads"
+                        }
+                      }
+                    ],
+                    "tag": "div"
+                  }
+                ]
+              },
+              {
+                "action": {
+                  "args": {},
+                  "verb": "send"
+                },
+                "attrs": {
+                  "class": "form chat-composer"
+                },
+                "children": [
+                  {
+                    "attrs": {
+                      "class": "field"
+                    },
+                    "children": [
+                      {
+                        "attrs": {},
+                        "children": [
+                          {
+                            "slot": "messageLabel"
+                          }
+                        ],
+                        "tag": "span"
+                      },
+                      {
+                        "attrs": {
+                          "data-enter-submit": "",
+                          "name": "text"
+                        },
+                        "children": [],
+                        "field": "text",
+                        "tag": "textarea"
+                      }
+                    ],
+                    "tag": "label"
+                  },
+                  {
+                    "attrs": {
+                      "data-chat-compose-files": ""
+                    },
+                    "children": [],
+                    "tag": "div"
+                  },
+                  {
+                    "attrs": {
+                      "class": "primary",
+                      "type": "submit"
+                    },
+                    "children": [
+                      "Send message"
+                    ],
+                    "tag": "button"
+                  }
+                ],
+                "tag": "form"
+              },
+              {
+                "item": {
+                  "attrs": {
+                    "aria-label": "Message thread",
+                    "class": "thread chat-thread"
+                  },
+                  "children": [
+                    {
+                      "attrs": {
+                        "class": "chat-thread-header"
+                      },
+                      "children": [
+                        {
+                          "attrs": {},
+                          "children": [
+                            "Thread"
+                          ],
+                          "tag": "h3"
+                        },
+                        {
+                          "action": {
+                            "args": {
+                              "row": {
+                                "slot": "$key"
+                              }
+                            },
+                            "local": true,
+                            "verb": "toggleReply"
+                          },
+                          "attrs": {
+                            "class": "text-button",
+                            "type": "button"
+                          },
+                          "children": [
+                            " Close thread "
+                          ],
+                          "tag": "button"
+                        }
+                      ],
+                      "tag": "div"
+                    },
+                    {
+                      "attrs": {
+                        "class": "chat-thread-preview"
+                      },
+                      "children": [
+                        {
+                          "slot": "threadPreview"
+                        }
+                      ],
+                      "tag": "p"
+                    },
+                    {
+                      "item": {
+                        "attrs": {
+                          "class": "chat-message-row chat-reply",
+                          "data-message": {
+                            "slot": "$key"
+                          }
+                        },
+                        "children": [
+                          {
+                            "attrs": {
+                              "aria-hidden": "true",
+                              "class": "chat-author-badge",
+                              "data-own-message": {
+                                "slot": "ownMessage"
+                              }
+                            },
+                            "children": [
+                              {
+                                "slot": "shortAuthor"
+                              }
+                            ],
+                            "tag": "span"
+                          },
+                          {
+                            "attrs": {},
+                            "children": [
+                              {
+                                "attrs": {
+                                  "class": "author"
+                                },
+                                "children": [
+                                  {
+                                    "slot": "author"
+                                  }
+                                ],
+                                "tag": "span"
+                              },
+                              {
+                                "no": [
+                                  {
+                                    "attrs": {},
+                                    "children": [
+                                      {
+                                        "attrs": {
+                                          "class": "message-text"
+                                        },
+                                        "children": [
+                                          {
+                                            "slot": "text"
+                                          }
+                                        ],
+                                        "tag": "p"
+                                      },
+                                      {
+                                        "no": [],
+                                        "test": {
+                                          "slot": "edited"
+                                        },
+                                        "yes": [
+                                          {
+                                            "attrs": {
+                                              "class": "meta"
+                                            },
+                                            "children": [
+                                              "Edited"
+                                            ],
+                                            "tag": "span"
+                                          }
+                                        ]
+                                      },
+                                      {
+                                        "no": [],
+                                        "test": {
+                                          "slot": "canEdit"
+                                        },
+                                        "yes": [
+                                          {
+                                            "action": {
+                                              "args": {
+                                                "row": {
+                                                  "slot": "$key"
+                                                }
+                                              },
+                                              "local": true,
+                                              "verb": "toggleMessageEditor"
+                                            },
+                                            "attrs": {
+                                              "class": "text-button",
+                                              "type": "button"
+                                            },
+                                            "children": [
+                                              " Edit message "
+                                            ],
+                                            "tag": "button"
+                                          }
+                                        ]
+                                      }
+                                    ],
+                                    "tag": "div"
+                                  }
+                                ],
+                                "test": {
+                                  "slot": "editing"
+                                },
+                                "yes": [
+                                  {
+                                    "action": {
+                                      "args": {
+                                        "messageId": {
+                                          "slot": "$key"
+                                        }
+                                      },
+                                      "verb": "editMessage"
+                                    },
+                                    "attrs": {
+                                      "class": "form chat-editor"
+                                    },
+                                    "children": [
+                                      {
+                                        "attrs": {
+                                          "class": "field"
+                                        },
+                                        "children": [
+                                          " Edit message body",
+                                          {
+                                            "attrs": {
+                                              "data-draft-key": {
+                                                "args": [
+                                                  "edit-",
+                                                  {
+                                                    "slot": "$key"
+                                                  }
+                                                ],
+                                                "op": "add"
+                                              },
+                                              "name": "text",
+                                              "value": {
+                                                "slot": "text"
+                                              }
+                                            },
+                                            "children": [],
+                                            "field": "text",
+                                            "tag": "textarea"
+                                          }
+                                        ],
+                                        "tag": "label"
+                                      },
+                                      {
+                                        "attrs": {
+                                          "class": "actions"
+                                        },
+                                        "children": [
+                                          {
+                                            "attrs": {
+                                              "class": "primary",
+                                              "type": "submit"
+                                            },
+                                            "children": [
+                                              " Save edit "
+                                            ],
+                                            "tag": "button"
+                                          },
+                                          {
+                                            "action": {
+                                              "args": {
+                                                "row": {
+                                                  "slot": "$key"
+                                                }
+                                              },
+                                              "local": true,
+                                              "verb": "toggleMessageEditor"
+                                            },
+                                            "attrs": {
+                                              "type": "button"
+                                            },
+                                            "children": [
+                                              " Cancel edit "
+                                            ],
+                                            "tag": "button"
+                                          }
+                                        ],
+                                        "tag": "div"
+                                      }
+                                    ],
+                                    "tag": "form"
+                                  }
+                                ]
+                              },
+                              {
+                                "attrs": {
+                                  "class": "chat-files"
+                                },
+                                "children": [],
+                                "tag": "div"
+                              },
+                              {
+                                "attrs": {
+                                  "class": "chat-reactions"
+                                },
+                                "children": [
+                                  {
+                                    "action": {
+                                      "args": {
+                                        "row": {
+                                          "slot": "$key"
+                                        }
+                                      },
+                                      "local": true,
+                                      "verb": "toggleReactionPicker"
+                                    },
+                                    "attrs": {
+                                      "aria-expanded": {
+                                        "slot": "reactionOpen"
+                                      },
+                                      "aria-label": "Add reaction",
+                                      "class": "text-button",
+                                      "data-writer-only": "",
+                                      "type": "button"
+                                    },
+                                    "children": [
+                                      " React "
+                                    ],
+                                    "tag": "button"
+                                  },
+                                  {
+                                    "item": {
+                                      "action": {
+                                        "args": {
+                                          "emoji": {
+                                            "slot": "emoji"
+                                          },
+                                          "messageId": {
+                                            "slot": "messageId"
+                                          },
+                                          "present": {
+                                            "args": [
+                                              {
+                                                "slot": "own"
+                                              }
+                                            ],
+                                            "op": "not"
+                                          }
+                                        },
+                                        "verb": "setReaction"
+                                      },
+                                      "attrs": {
+                                        "aria-label": {
+                                          "slot": "label"
+                                        },
+                                        "aria-pressed": {
+                                          "slot": "own"
+                                        },
+                                        "class": "chat-reaction",
+                                        "data-readonly": "disabled",
+                                        "type": "button"
+                                      },
+                                      "children": [
+                                        {
+                                          "slot": "display"
+                                        }
+                                      ],
+                                      "tag": "button"
+                                    },
+                                    "key": "$key",
+                                    "rows": {
+                                      "slot": "reactions"
+                                    }
+                                  }
+                                ],
+                                "tag": "div"
+                              }
+                            ],
+                            "tag": "div"
+                          }
+                        ],
+                        "tag": "article"
+                      },
+                      "key": "$key",
+                      "rows": {
+                        "slot": "replies"
+                      }
+                    },
+                    {
+                      "action": {
+                        "args": {
+                          "rootId": {
+                            "slot": "$key"
+                          }
+                        },
+                        "verb": "reply"
+                      },
+                      "attrs": {
+                        "class": "form chat-thread-composer"
+                      },
+                      "children": [
+                        {
+                          "attrs": {
+                            "class": "field"
+                          },
+                          "children": [
+                            " Your reply",
+                            {
+                              "attrs": {
+                                "data-draft-key": {
+                                  "slot": "$key"
+                                },
+                                "data-enter-submit": "",
+                                "name": "text"
+                              },
+                              "children": [],
+                              "field": "text",
+                              "tag": "textarea"
+                            }
+                          ],
+                          "tag": "label"
+                        },
+                        {
+                          "attrs": {
+                            "data-chat-compose-files": ""
+                          },
+                          "children": [],
+                          "tag": "div"
+                        },
+                        {
+                          "attrs": {
+                            "class": "primary",
+                            "type": "submit"
+                          },
+                          "children": [
+                            "Send reply"
+                          ],
+                          "tag": "button"
+                        }
+                      ],
+                      "tag": "form"
+                    }
+                  ],
+                  "tag": "section"
+                },
+                "key": "$key",
+                "rows": {
+                  "slot": "threadPanel"
+                }
+              }
+            ],
+            "tag": "section"
+          }
+        ],
+        "presentation": "fabrichat"
+      }
+    ],
+    "title": "FabriChat",
+    "verbs": {
+      "editMessage": {
+        "args": {
+          "messageId": {
+            "required": true,
+            "type": "string"
+          },
+          "text": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "reply": {
+        "args": {
+          "rootId": {
+            "required": true,
+            "type": "string"
+          },
+          "text": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "replyAttached": {
+        "args": {
+          "rootId": {
+            "required": true,
+            "type": "string"
+          },
+          "text": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "send": {
+        "args": {
+          "text": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "sendAttached": {
+        "args": {
+          "text": {
+            "required": true,
+            "type": "string"
+          }
+        }
+      },
+      "setReaction": {
+        "args": {
+          "emoji": {
+            "required": true,
+            "type": "string"
+          },
+          "messageId": {
+            "required": true,
+            "type": "string"
+          },
+          "present": {
+            "required": true,
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  },
+  "fieldLock": {
+    "declarations": [
+      {
+        "id": "6cdcb9d664d3b586fe2593896944d13d305fc38d5766ff78f1a0070a75ac2d27",
+        "path": [
+          "output",
+          "messageEdits"
+        ]
+      },
+      {
+        "id": "2fa185cf0496f1622bc69162e49e297c870eb51c598461fdf1097fcaf57a1c77",
+        "path": [
+          "output",
+          "messages"
+        ]
+      },
+      {
+        "id": "2801bbb996d60d352049a56d3e0d6ac14dc9d4e1b4cb78547697af4f271ebe4b",
+        "path": [
+          "output",
+          "reactions"
+        ]
+      },
+      {
+        "id": "2440da7efba42c9586bdfc09297014bddbcbfac7b873db48405bb55fd41c6c02",
+        "path": [
+          "verb",
+          "editMessage"
+        ]
+      },
+      {
+        "id": "611e85b9e364088da7e4039eb87561c78f116f7bd130c5c1dfbb782d5936dd55",
+        "path": [
+          "verb",
+          "reply"
+        ]
+      },
+      {
+        "id": "b19b3d028b49ed3c577dbbc741e7282b5687f69f52425f1fd46599aea7e765b6",
+        "path": [
+          "verb",
+          "send"
+        ]
+      },
+      {
+        "id": "0471b853d039c58970910024f7a9ddb6c87d073a386bc7bcda6f42053e143ca6",
+        "path": [
+          "verb",
+          "setReaction"
+        ]
+      },
+      {
+        "id": "5d0d487c5a365bf97fc229d66a549704c3b7bd55bc86dc389f003dfbdc10a6d0",
+        "path": [
+          "write",
+          "editMessage",
+          "messageEdits"
+        ]
+      },
+      {
+        "id": "e2f3e37f8db5c3bff0429d2ebf1887cc6d063ae77e5347231dd174458a125de1",
+        "path": [
+          "write",
+          "editMessage",
+          "messages"
+        ]
+      },
+      {
+        "id": "9a9528caf3b73a09532cf6113f8803e670727d23a7b75ea7c80e5314c03b658b",
+        "path": [
+          "write",
+          "reply",
+          "messages"
+        ]
+      },
+      {
+        "id": "301d55259b3a1fd73f6189274c1526597d078609d2a2543a637d50e550b8d0cf",
+        "path": [
+          "write",
+          "send",
+          "messages"
+        ]
+      },
+      {
+        "id": "c4690e9aff19b8f57ccfd00b554f7b2a423b783f32751d2461ab7622a88835f8",
+        "path": [
+          "write",
+          "setReaction",
+          "reactions"
+        ]
+      },
+      {
+        "id": "51f3d4cf3922c43bd62200744c89ff5f550ae6fb374f74f3773b9d4d563e2945",
+        "path": [
+          "verb",
+          "replyAttached"
+        ]
+      },
+      {
+        "id": "8f53bc0f14639fcc175023a30fa9faf195d17d1c9cd45b1737d8110a66843f4d",
+        "path": [
+          "verb",
+          "sendAttached"
+        ]
+      },
+      {
+        "id": "5815e51ee540a018df8ab516ad5db0c0ec2f105528ba348467c7e4a313353331",
+        "path": [
+          "write",
+          "replyAttached",
+          "messages"
+        ]
+      },
+      {
+        "id": "0efe3627264e2189ee266fce6475b78f6c71a782178f0bc4315a92a8f5869624",
+        "path": [
+          "write",
+          "sendAttached",
+          "messages"
+        ]
+      }
+    ],
+    "format": 1,
+    "lineage": "compiled-row-local/fabrichat",
+    "relations": [
+      {
+        "fields": [
+          {
+            "id": "84856a06112acc4e90edfa3a63846fb6c18b1b2cf02cedacf5161f3904446087",
+            "name": "editedAt",
+            "storage": "editedAt",
+            "type": "integer"
+          },
+          {
+            "id": "c7b85877e8c536e8e3aa5d650553927f116f2af4720d57c66da26fc13af6b2b4",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "73f145d2508c21c0e7e69b27e25601982d84049580077228d699d860ab76b3de",
+            "name": "messageId",
+            "storage": "messageId",
+            "type": "string"
+          }
+        ],
+        "id": "f722aea28771651ec499c476095a033b205b7f875d0553605af91548c2e3b219",
+        "name": "messageEdits",
+        "read": "all",
+        "write": "issuer"
+      },
+      {
+        "fields": [
+          {
+            "id": "606c60a97db9a20174ac3dc2800288cbe676ca138936cbc56e9e03ac77cb2272",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "ed509aef8fc17be7dd3c1ef64a6cb75c30b24007dde5f926574eb43e885f0eb6",
+            "name": "replyTo",
+            "storage": "replyTo",
+            "type": "string"
+          },
+          {
+            "id": "3f7d44a14edf033849c029554e31215ea7bcf3dece823a6740acd3eebaa0dba3",
+            "name": "sequence",
+            "storage": "sequence",
+            "type": "integer"
+          },
+          {
+            "id": "4181784e7c7d764bab0ebb8fffaf75d03b8e2813b761164e2e321254b64eed7a",
+            "name": "text",
+            "storage": "text",
+            "type": "string"
+          }
+        ],
+        "id": "7bc161ed3b1a84915c56f70a9546b0c530e207a5f5cb4ec2c739af96c50f00fb",
+        "name": "messages",
+        "read": "all",
+        "write": "issuer"
+      },
+      {
+        "fields": [
+          {
+            "id": "6878bfd2dbe368ddeda0f90c9c1ede17951ecdc3b71ebb2c542d18f087004c8c",
+            "name": "emoji",
+            "storage": "emoji",
+            "type": "string"
+          },
+          {
+            "id": "b512aef8f3d74778e753d4adf5455d21f116846bcc58a04d5277b97a07769266",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "4b6e7e14177acdd659c753d0e43fd0e5c3cc96572cd272358ff74ec54fe404ab",
+            "name": "messageId",
+            "storage": "messageId",
+            "type": "string"
+          }
+        ],
+        "id": "f512c5101d95c2f9d0a8c4705d0ccb400ad6e843144fbcb69a97cf10fd2557ba",
+        "name": "reactions",
+        "read": "all",
+        "write": "issuer"
+      }
+    ],
+    "revision": 7
+  },
+  "plan": {
+    "events": {
+      "editMessage": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "field": "issuer",
+              "key": {
+                "$": "arg",
+                "name": "messageId"
+              },
+              "table": "messages"
+            },
+            "right": {
+              "$": "actor"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "text"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "fields": {
+            "replyTo": {
+              "$": "get",
+              "field": "replyTo",
+              "key": {
+                "$": "arg",
+                "name": "messageId"
+              },
+              "table": "messages"
+            },
+            "sequence": {
+              "$": "get",
+              "field": "sequence",
+              "key": {
+                "$": "arg",
+                "name": "messageId"
+              },
+              "table": "messages"
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          },
+          "key": {
+            "$": "arg",
+            "name": "messageId"
+          },
+          "op": "put",
+          "table": "messages"
+        },
+        {
+          "fields": {
+            "editedAt": {
+              "$": "time"
+            },
+            "messageId": {
+              "$": "arg",
+              "name": "messageId"
+            }
+          },
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "arg",
+                "name": "messageId"
+              }
+            ]
+          },
+          "op": "put",
+          "table": "messageEdits"
+        }
+      ],
+      "reply": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "key": {
+              "$": "arg",
+              "name": "rootId"
+            },
+            "table": "messages"
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "field": "replyTo",
+              "key": {
+                "$": "arg",
+                "name": "rootId"
+              },
+              "table": "messages"
+            },
+            "right": ""
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "text"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              },
+              "table": "messages"
+            },
+            "right": false
+          }
+        },
+        {
+          "fields": {
+            "replyTo": {
+              "$": "arg",
+              "name": "rootId"
+            },
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "field": "sequence",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                }
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          },
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "op": "put",
+          "table": "messages"
+        }
+      ],
+      "replyAttached": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "key": {
+              "$": "arg",
+              "name": "rootId"
+            },
+            "table": "messages"
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "field": "replyTo",
+              "key": {
+                "$": "arg",
+                "name": "rootId"
+              },
+              "table": "messages"
+            },
+            "right": ""
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              },
+              "table": "messages"
+            },
+            "right": false
+          }
+        },
+        {
+          "fields": {
+            "replyTo": {
+              "$": "arg",
+              "name": "rootId"
+            },
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "field": "sequence",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                }
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          },
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "op": "put",
+          "table": "messages"
+        }
+      ],
+      "send": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "text"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              },
+              "table": "messages"
+            },
+            "right": false
+          }
+        },
+        {
+          "fields": {
+            "replyTo": "",
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "field": "sequence",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                }
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          },
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "op": "put",
+          "table": "messages"
+        }
+      ],
+      "sendAttached": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "eventId"
+                  }
+                ]
+              },
+              "table": "messages"
+            },
+            "right": false
+          }
+        },
+        {
+          "fields": {
+            "replyTo": "",
+            "sequence": {
+              "$": "add",
+              "left": {
+                "$": "max",
+                "field": "sequence",
+                "rows": {
+                  "$": "rows",
+                  "table": "messages"
+                }
+              },
+              "right": 1
+            },
+            "text": {
+              "$": "arg",
+              "name": "text"
+            }
+          },
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "op": "put",
+          "table": "messages"
+        }
+      ],
+      "setReaction": [
+        {
+          "op": "require",
+          "test": {
+            "$": "if",
+            "else": {
+              "$": "if",
+              "else": {
+                "$": "if",
+                "else": {
+                  "$": "if",
+                  "else": {
+                    "$": "if",
+                    "else": {
+                      "$": "eq",
+                      "left": {
+                        "$": "arg",
+                        "name": "emoji"
+                      },
+                      "right": "🎉"
+                    },
+                    "test": {
+                      "$": "eq",
+                      "left": {
+                        "$": "arg",
+                        "name": "emoji"
+                      },
+                      "right": "😢"
+                    },
+                    "then": true
+                  },
+                  "test": {
+                    "$": "eq",
+                    "left": {
+                      "$": "arg",
+                      "name": "emoji"
+                    },
+                    "right": "😮"
+                  },
+                  "then": true
+                },
+                "test": {
+                  "$": "eq",
+                  "left": {
+                    "$": "arg",
+                    "name": "emoji"
+                  },
+                  "right": "😂"
+                },
+                "then": true
+              },
+              "test": {
+                "$": "eq",
+                "left": {
+                  "$": "arg",
+                  "name": "emoji"
+                },
+                "right": "❤️"
+              },
+              "then": true
+            },
+            "test": {
+              "$": "eq",
+              "left": {
+                "$": "arg",
+                "name": "emoji"
+              },
+              "right": "👍"
+            },
+            "then": true
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "key": {
+              "$": "arg",
+              "name": "messageId"
+            },
+            "table": "messages"
+          }
+        },
+        {
+          "else": [
+            {
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "messageId"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "emoji"
+                  }
+                ]
+              },
+              "op": "delete",
+              "table": "reactions"
+            }
+          ],
+          "op": "if",
+          "test": {
+            "$": "arg",
+            "name": "present"
+          },
+          "then": [
+            {
+              "fields": {
+                "emoji": {
+                  "$": "arg",
+                  "name": "emoji"
+                },
+                "messageId": {
+                  "$": "arg",
+                  "name": "messageId"
+                }
+              },
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "messageId"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "emoji"
+                  }
+                ]
+              },
+              "op": "put",
+              "table": "reactions",
+              "when": {
+                "$": "eq",
+                "left": {
+                  "$": "exists",
+                  "key": {
+                    "$": "key",
+                    "parts": [
+                      {
+                        "$": "actor"
+                      },
+                      {
+                        "$": "arg",
+                        "name": "messageId"
+                      },
+                      {
+                        "$": "arg",
+                        "name": "emoji"
+                      }
+                    ]
+                  },
+                  "table": "reactions"
+                },
+                "right": false
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "initial": {},
+    "tables": {
+      "messageEdits": {
+        "fields": {
+          "editedAt": "integer",
+          "issuer": "string",
+          "messageId": "string"
+        },
+        "read": "all",
+        "write": "issuer"
+      },
+      "messages": {
+        "fields": {
+          "issuer": "string",
+          "replyTo": "string",
+          "sequence": "integer",
+          "text": "string"
+        },
+        "read": "all",
+        "write": "issuer"
+      },
+      "reactions": {
+        "fields": {
+          "emoji": "string",
+          "issuer": "string",
+          "messageId": "string"
+        },
+        "read": "all",
+        "write": "issuer"
+      }
+    },
+    "view": {
+      "messageEdits": {
+        "$": "rows",
+        "project": [
+          "messageId",
+          "editedAt"
+        ],
+        "sort": [
+          {
+            "field": "$key"
+          }
+        ],
+        "table": "messageEdits"
+      },
+      "messages": {
+        "$": "rows",
+        "project": [
+          "$key",
+          "issuer",
+          "text",
+          "replyTo"
+        ],
+        "sort": [
+          {
+            "field": "sequence"
+          }
+        ],
+        "table": "messages"
+      },
+      "reactions": {
+        "$": "rows",
+        "project": [
+          "issuer",
+          "messageId",
+          "emoji"
+        ],
+        "sort": [
+          {
+            "field": "$key"
+          }
+        ],
+        "table": "reactions"
+      }
+    }
+  },
+  "source": "import {\n  handler,\n  pattern,\n  type PerSpace,\n  type Statement,\n  UI,\n  type Verb,\n} from \"@commonfabric/pattern-language\";\nimport {\n  compareRowKeys,\n  compositeKey,\n  type FabriChatPresentation,\n  type Integer,\n  type LocalRelation,\n  type LocalRowLink,\n  require,\n  rowKey,\n  submit,\n  template,\n} from \"@commonfabric/pattern-language/prototype\";\n\ninterface Message extends Statement {\n  text: string;\n  replyTo: LocalRowLink;\n  sequence: Integer;\n}\n\ninterface Room {\n  messages: PerSpace<LocalRelation<Message, \"issuer\">>;\n  reactions: PerSpace<LocalRelation<ReactionFact, \"issuer\">>;\n  messageEdits: PerSpace<LocalRelation<MessageEdit, \"issuer\">>;\n}\n\ninterface EditMessage extends Send {\n  messageId: string;\n}\n\ninterface MessageEdit extends Statement {\n  messageId: string;\n  editedAt: Integer;\n}\n\ninterface ReactionInput {\n  messageId: string;\n  emoji: string;\n  present: boolean;\n}\n\ninterface ReactionFact extends Statement {\n  messageId: string;\n  emoji: string;\n}\n\ninterface Send {\n  text: string;\n}\n\ninterface Reply extends Send {\n  rootId: string;\n}\n\ninterface Visible {\n  messages: {\n    $key: string;\n    issuer: Message[\"issuer\"];\n    text: string;\n    replyTo: string;\n  }[];\n  reactions: {\n    issuer: ReactionFact[\"issuer\"];\n    messageId: string;\n    emoji: string;\n  }[];\n  messageEdits: { messageId: string; editedAt: Integer }[];\n}\n\ninterface Verbs {\n  send: Verb<Send>;\n  reply: Verb<Reply>;\n  sendAttached: Verb<Send>;\n  replyAttached: Verb<Reply>;\n  setReaction: Verb<ReactionInput>;\n  editMessage: Verb<EditMessage>;\n}\n\ntype RoomActions = Verbs & {\n  toggleReply: Verb<{ row: string }>;\n  toggleReactionPicker: Verb<{ row: string }>;\n  toggleMessageEditor: Verb<{ row: string }>;\n};\n\ntype Output = Visible & Verbs & { [UI]: unknown };\nconst cleanText = (value: string): string => value.trim();\n\nconst send = handler<Send, Pick<Room, \"messages\">>((event, { messages }) => {\n  require(cleanText(event.text) !== \"\");\n  messages.push({\n    text: event.text,\n    replyTo: \"\",\n    sequence: messages.reduce((max, row) =>\n      Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n  });\n});\n\nconst reply = handler<Reply, Pick<Room, \"messages\">>((event, { messages }) => {\n  const root = messages.find((row) => rowKey(row) === event.rootId);\n  require(root !== undefined);\n  require(root.replyTo === \"\");\n  require(cleanText(event.text) !== \"\");\n  messages.push({\n    text: event.text,\n    replyTo: event.rootId,\n    sequence: messages.reduce((max, row) =>\n      Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n  });\n});\n\n// The host admits these two verbs only with a validated file bundle.\nconst sendAttached = handler<Send, Pick<Room, \"messages\">>(\n  (event, { messages }) => {\n    messages.push({\n      text: event.text,\n      replyTo: \"\",\n      sequence: messages.reduce((max, row) =>\n        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n    });\n  },\n);\n\nconst replyAttached = handler<Reply, Pick<Room, \"messages\">>(\n  (event, { messages }) => {\n    const root = messages.find((row) => rowKey(row) === event.rootId);\n    require(root !== undefined);\n    require(root.replyTo === \"\");\n    messages.push({\n      text: event.text,\n      replyTo: event.rootId,\n      sequence: messages.reduce((max, row) =>\n        Math.max(max, row.sequence), messages[0]?.sequence ?? 0) + 1,\n    });\n  },\n);\n\nconst quickEmoji = (emoji: string): boolean =>\n  emoji === \"👍\"\n    ? true\n    : emoji === \"❤️\"\n    ? true\n    : emoji === \"😂\"\n    ? true\n    : emoji === \"😮\"\n    ? true\n    : emoji === \"😢\"\n    ? true\n    : emoji === \"🎉\";\n\nconst setReaction = handler<\n  ReactionInput,\n  Pick<Room, \"messages\" | \"reactions\">\n>(\n  (event, { messages, reactions }, { issuer }) => {\n    require(quickEmoji(event.emoji));\n    const message = messages.find((row) => rowKey(row) === event.messageId);\n    require(message !== undefined);\n    const key = compositeKey(issuer, event.messageId, event.emoji);\n    if (event.present) {\n      reactions.putKey(key, {\n        messageId: event.messageId,\n        emoji: event.emoji,\n      }, reactions.hasKey(key) === false);\n    } else {\n      reactions.deleteKey(key);\n    }\n  },\n);\n\nconst editMessage = handler<\n  EditMessage,\n  Pick<Room, \"messages\" | \"messageEdits\">\n>(\n  (event, { messages, messageEdits }, { issuer, time }) => {\n    require(messages.field(event.messageId, \"issuer\") === issuer);\n    require(cleanText(event.text) !== \"\");\n    messages.putKey(event.messageId, {\n      text: event.text,\n      replyTo: messages.field(event.messageId, \"replyTo\")!,\n      sequence: messages.field(event.messageId, \"sequence\")!,\n    });\n    messageEdits.putKey(compositeKey(issuer, event.messageId), {\n      messageId: event.messageId,\n      editedAt: time,\n    });\n  },\n);\n\nexport default pattern<Room, Output>((\n  { messages, reactions, messageEdits },\n) => ({\n  messages: messages.toSorted((a, b) =>\n    (a.sequence - b.sequence) || compareRowKeys(a, b)\n  )\n    .map((row) => ({\n      $key: rowKey(row),\n      issuer: row.issuer,\n      text: row.text,\n      replyTo: row.replyTo,\n    })),\n  send: send({ messages }),\n  reply: reply({ messages }),\n  sendAttached: sendAttached({ messages }),\n  replyAttached: replyAttached({ messages }),\n  reactions: reactions.toSorted(compareRowKeys).map((row) => ({\n    issuer: row.issuer,\n    messageId: row.messageId,\n    emoji: row.emoji,\n  })),\n  setReaction: setReaction({ messages, reactions }),\n  messageEdits: messageEdits.toSorted(compareRowKeys).map((row) => ({\n    messageId: row.messageId,\n    editedAt: row.editedAt,\n  })),\n  editMessage: editMessage({ messages, messageEdits }),\n  [UI]: template(\n    \"fabrichat\",\n    (view: FabriChatPresentation, verbs: RoomActions) => (\n      <section className=\"panel chat\">\n        <div className=\"chat-room-header\">\n          <h2>{view.room}</h2>\n        </div>\n        {view.hasFileDirectory && (\n          <details className=\"chat-file-directory\" data-chat-file-directory=\"\">\n            <summary>Files</summary>\n            <div data-chat-file-list=\"\" />\n          </details>\n        )}\n        {view.hasMessages\n          ? (\n            <div className=\"messages\" aria-label=\"Conversation\">\n              {view.threads.map((thread) => (\n                <article key={thread.$key} className=\"message chat-message\">\n                  <div className=\"chat-message-row\" data-message={thread.$key}>\n                    <span\n                      className=\"chat-author-badge\"\n                      aria-hidden=\"true\"\n                      data-own-message={thread.ownMessage}\n                    >\n                      {thread.shortAuthor}\n                    </span>\n                    <div>\n                      <span className=\"author\">{thread.author}</span>\n                      {thread.editing\n                        ? (\n                          <form\n                            className=\"form chat-editor\"\n                            onSubmit={submit(verbs.editMessage, {\n                              messageId: thread.$key,\n                            })}\n                          >\n                            <label className=\"field\">\n                              Edit message body<textarea\n                                name=\"text\"\n                                value={thread.text}\n                                data-draft-key={\"edit-\" + thread.$key}\n                              />\n                            </label>\n                            <div className=\"actions\">\n                              <button type=\"submit\" className=\"primary\">\n                                Save edit\n                              </button>\n                              <button\n                                type=\"button\"\n                                onClick={() =>\n                                  verbs.toggleMessageEditor({\n                                    row: thread.$key,\n                                  })}\n                              >\n                                Cancel edit\n                              </button>\n                            </div>\n                          </form>\n                        )\n                        : (\n                          <div>\n                            <p className=\"message-text\">{thread.text}</p>\n                            {thread.edited && (\n                              <span className=\"meta\">Edited</span>\n                            )}\n                            {thread.canEdit && (\n                              <button\n                                type=\"button\"\n                                className=\"text-button\"\n                                onClick={() =>\n                                  verbs.toggleMessageEditor({\n                                    row: thread.$key,\n                                  })}\n                              >\n                                Edit message\n                              </button>\n                            )}\n                          </div>\n                        )}\n                      <div className=\"chat-files\" />\n                      <div className=\"chat-reactions\">\n                        <button\n                          type=\"button\"\n                          data-writer-only=\"\"\n                          className=\"text-button\"\n                          aria-label=\"Add reaction\"\n                          aria-expanded={thread.reactionOpen}\n                          onClick={() =>\n                            verbs.toggleReactionPicker({ row: thread.$key })}\n                        >\n                          React\n                        </button>\n                        {thread.reactions.map((reaction) => (\n                          <button\n                            key={reaction.$key}\n                            type=\"button\"\n                            className=\"chat-reaction\"\n                            data-readonly=\"disabled\"\n                            aria-label={reaction.label}\n                            aria-pressed={reaction.own}\n                            onClick={() =>\n                              verbs.setReaction({\n                                messageId: reaction.messageId,\n                                emoji: reaction.emoji,\n                                present: !reaction.own,\n                              })}\n                          >\n                            {reaction.display}\n                          </button>\n                        ))}\n                      </div>\n                      <button\n                        type=\"button\"\n                        className=\"text-button chat-reply-link\"\n                        aria-expanded={thread.opened}\n                        onClick={() =>\n                          verbs.toggleReply({ row: thread.$key })}\n                      >\n                        {thread.replyLabel}\n                      </button>\n                    </div>\n                  </div>\n                </article>\n              ))}\n            </div>\n          )\n          : <p className=\"empty chat-empty\">No messages yet. Say hello!</p>}\n        <form className=\"form chat-composer\" onSubmit={submit(verbs.send)}>\n          <label className=\"field\">\n            <span>{view.messageLabel}</span>\n            <textarea name=\"text\" data-enter-submit=\"\" />\n          </label>\n          <div data-chat-compose-files=\"\" />\n          <button type=\"submit\" className=\"primary\">Send message</button>\n        </form>\n        {view.threadPanel.map((thread) => (\n          <section\n            key={thread.$key}\n            className=\"thread chat-thread\"\n            aria-label=\"Message thread\"\n          >\n            <div className=\"chat-thread-header\">\n              <h3>Thread</h3>\n              <button\n                type=\"button\"\n                className=\"text-button\"\n                onClick={() => verbs.toggleReply({ row: thread.$key })}\n              >\n                Close thread\n              </button>\n            </div>\n            <p className=\"chat-thread-preview\">{thread.threadPreview}</p>\n            {thread.replies.map((reply) => (\n              <article\n                key={reply.$key}\n                className=\"chat-message-row chat-reply\"\n                data-message={reply.$key}\n              >\n                <span\n                  className=\"chat-author-badge\"\n                  aria-hidden=\"true\"\n                  data-own-message={reply.ownMessage}\n                >\n                  {reply.shortAuthor}\n                </span>\n                <div>\n                  <span className=\"author\">{reply.author}</span>\n                  {reply.editing\n                    ? (\n                      <form\n                        className=\"form chat-editor\"\n                        onSubmit={submit(verbs.editMessage, {\n                          messageId: reply.$key,\n                        })}\n                      >\n                        <label className=\"field\">\n                          Edit message body<textarea\n                            name=\"text\"\n                            value={reply.text}\n                            data-draft-key={\"edit-\" + reply.$key}\n                          />\n                        </label>\n                        <div className=\"actions\">\n                          <button type=\"submit\" className=\"primary\">\n                            Save edit\n                          </button>\n                          <button\n                            type=\"button\"\n                            onClick={() =>\n                              verbs.toggleMessageEditor({ row: reply.$key })}\n                          >\n                            Cancel edit\n                          </button>\n                        </div>\n                      </form>\n                    )\n                    : (\n                      <div>\n                        <p className=\"message-text\">{reply.text}</p>\n                        {reply.edited && <span className=\"meta\">Edited</span>}\n                        {reply.canEdit && (\n                          <button\n                            type=\"button\"\n                            className=\"text-button\"\n                            onClick={() =>\n                              verbs.toggleMessageEditor({ row: reply.$key })}\n                          >\n                            Edit message\n                          </button>\n                        )}\n                      </div>\n                    )}\n                  <div className=\"chat-files\" />\n                  <div className=\"chat-reactions\">\n                    <button\n                      type=\"button\"\n                      data-writer-only=\"\"\n                      className=\"text-button\"\n                      aria-label=\"Add reaction\"\n                      aria-expanded={reply.reactionOpen}\n                      onClick={() =>\n                        verbs.toggleReactionPicker({ row: reply.$key })}\n                    >\n                      React\n                    </button>\n                    {reply.reactions.map((reaction) => (\n                      <button\n                        key={reaction.$key}\n                        type=\"button\"\n                        className=\"chat-reaction\"\n                        data-readonly=\"disabled\"\n                        aria-label={reaction.label}\n                        aria-pressed={reaction.own}\n                        onClick={() =>\n                          verbs.setReaction({\n                            messageId: reaction.messageId,\n                            emoji: reaction.emoji,\n                            present: !reaction.own,\n                          })}\n                      >\n                        {reaction.display}\n                      </button>\n                    ))}\n                  </div>\n                </div>\n              </article>\n            ))}\n            <form\n              className=\"form chat-thread-composer\"\n              onSubmit={submit(verbs.reply, { rootId: thread.$key })}\n            >\n              <label className=\"field\">\n                Your reply<textarea\n                  name=\"text\"\n                  data-enter-submit=\"\"\n                  data-draft-key={thread.$key}\n                />\n              </label>\n              <div data-chat-compose-files=\"\" />\n              <button type=\"submit\" className=\"primary\">Send reply</button>\n            </form>\n          </section>\n        ))}\n      </section>\n    ),\n  ),\n}));\n"
+}

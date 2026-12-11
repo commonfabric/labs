@@ -125,6 +125,24 @@ answers differently.
   here with a mirror position advanced by the test, and the same case runs
   against a real mirror in [M10](m10-two-servers.md).
 
+The local row plan verifier derives the exact input set from typed operators,
+including conditional branches, nested keys, row predicates, reference gates,
+public projections, and the source read class of a nearest query. New artifacts
+can carry the checked `viewInputs` declaration using `--artifact-view-inputs`.
+Legacy artifacts derive the same set during verification and retain their
+installed digests. The declaration identifies the actual viewer and request
+inputs and whether the view reads a UTC day bucket.
+
+For shared public local views without engine prediction, physical window
+adapters, or host clock specialization, the store records committed relation
+positions in the row transaction. An unrelated commit can reuse the prepared
+view. A change to a relation reached through a reference forces recomputation
+after parking and wake. Time-sensitive preparations include the current
+trusted bucket. Protected views still check the viewer through their existing
+authorized read path, including issuer-scoped nearest queries. Column
+overrides, protected policy and grant positions, expiry, mirrors, and
+key-range invalidation remain open for the generalized declaration.
+
 ### M4.5 Demand
 
 - [ ] **Goal.** A view is maintained while it has a consumer: a subscriber,
@@ -146,6 +164,41 @@ answers differently.
   view whose position is below the history floor after a trim is read
   from the index, returns what a fresh read returns, and keeps nothing of
   its old state (VIEW-59, STORE-67).
+
+Installed local public views keep independent prepared states for writers
+and observers. Subscribers of one class share its preparation and drop
+their leases on disconnect. When the last subscriber in a class leaves,
+its preparation moves into the common byte-bounded parked cache. On
+return, a class reuses only a matching verified input stamp. Operator
+metrics count preparations and parked restores. The installed demand board
+test exercises two independent observers and a writer, a commit outside
+the view's declared inputs, a parked commit, revalidation, and SQLite reopen.
+
+This slice covers unparameterized local public views. Protected, scoped,
+and specialized reader paths retain their existing authorization and demand
+behavior. Rule and downstream view consumers, range-bound edges, single
+row-image ownership across viewer classes, and incremental change-index
+catch-up remain open. The operator counts track preparation of shared view
+fields. Per-viewer reads and process memory require separate measurements.
+
+The indexed public Topics board stamps its shared preparation with the
+committed batch head. On a returning demand, a parked preparation whose head
+is below the durable history floor is freed before reuse. The host rebuilds
+from the normal indexed inputs and applies each session's own page selection.
+An unrelated commit alone still permits a grace-period restore.
+
+The HTTP rehearsal generates 101 Topics at the 50-card and 100-card page
+boundaries. An independent recomputation uses submitted events, canonical
+row keys, and the host's recorded admission times. It checks activity
+ordering, comments and retractions, and off-window reference labels when a
+source or target changes page membership. Two writers and a read-only
+observer exercise each authorized page size.
+
+The rehearsal trims disposable batch history without changing the Topics
+revision, then checks one floor discard and one indexed preparation on the
+returning subscription. It checks both page sizes after SQLite reopen.
+Background retention, below-floor recovery for other plans, and process
+memory measurements remain open.
 
 ### M4.6 Parking with views
 
@@ -243,6 +296,50 @@ answers differently.
   indexes, T-SEARCH-7, T-SEARCH-10 for vectors, and T-SEARCH-15 for
   nearest. M4.1's harness runs for every nearest view of the search plan,
   with its parks and wakes (T-VIEW-1).
+
+The installed row server accepts a bounded direct nearest projection,
+`nearest(relation, row => toVector([...]), toVector([...]), options).slice(0, limit)`.
+Each coordinate is a declared Integer field, the target is a fixed numeric
+literal vector, and the compiled plan has one nearest output. The verifier
+accepts public and issuer-only relations. A public query selects its admitted
+space and public class. An issuer-only query selects the current authenticated
+actor's namespace and ranks only that partition. Issuer view and receipt
+revisions advance on changes to that actor's source rows. A mutation writes
+the derived vector, class revision, visible revision, row, and receipt in the
+same SQLite transaction. Deletion zeros the index entry before removal.
+A change to a retained neighbor's other fields reaches the viewer through a
+fresh row projection even when distances are reused. Each open store retains
+up to 16 recent windows and 1 MiB of accounted vector and neighbor storage.
+Windows are keyed by the admitted index namespace and check the committed class
+revision in the read transaction. An oversized result is returned without
+retention. Reopening clears the cache.
+
+The reproducible disk-backed probe runs
+`cargo test --locked -p commonfabric-row-server measure_nearest_store_path -- --ignored --nocapture`
+from `runtime/core`. On the local macOS debug build, 10,000 visible plus 10,000
+hidden vectors took 7.5 ms on first read after reopening the store and 80 µs on
+mean warm read over 20 repeats. With 100,000 of each, the figures were 71 ms
+and 91 µs. Both measurements used a one-coordinate vector, a two-result window,
+one cold authorized range scan, zero warm vector scans, and zero whole-relation
+loads. The measured interval covers the ordinary Store read path and excludes
+HTTP latency, startup, seeding, and any guarantee about OS page-cache residency.
+It compares the two results against fresh engine recomputation.
+
+The matched multi-workload probe runs
+`cargo test --locked -p commonfabric-row-server measure_alternating_nearest_windows -- --ignored --nocapture`.
+It alternates 80 requests across two workloads and two admitted issuers with
+10,000 vectors per partition. On the local debug build the one-entry cache
+took 1.433 s and made 80 authorized range scans. Bounded retention took 72 ms
+and made four scans. The views match and neither run loads a whole relation.
+A separate regression changes one issuer's vectors and observes only that
+window rebuild. These figures exclude HTTP, setup and cold filesystem
+qualification.
+
+`runtime/core/server/tests/nearest.py` installs authored source and checks the
+HTTP view, issuer isolation with a hidden exact match, replacement, deletion,
+reopening, and restoration. Source text and embedding-derived vectors, general
+protected contribution classes, dynamic targets, cursor paging, loaded-image
+search, index migrations, and the matched launch floors remain open.
 
 ### M4.11 Kept collections
 

@@ -1,0 +1,136 @@
+{
+  "format": 1,
+  "lineage": "test/maintenance-journal",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "0055801fdce51f2c77ac0673756a4259edaf64e033a9b44ec4620946854757ea",
+      "name": "corrections",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "87c89bd7bd55d1e72f872aa227989fdc9a6333e90747ee9ae927f790516b7e81",
+          "name": "amended",
+          "storage": "amended",
+          "type": "integer"
+        },
+        {
+          "id": "cab83b659a5ad610e6f35bd630d0a2db26fc04bdf1c7d0a6de4a09c4ca563c97",
+          "name": "entry",
+          "storage": "entry",
+          "type": "string"
+        },
+        {
+          "id": "6bf57dcc52eaa85217ebfa48c0cfe1104d6b1be66694d62e4328b587c812caac",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "4e8f4f4d92be41fd927368cd8e7d39820c30768f2f4a4c75afe9943c867bd995",
+          "name": "machine",
+          "storage": "machine",
+          "type": "string"
+        },
+        {
+          "id": "c1f61a7a8ba511a69c1f611e74e2af4245c89f4683e2bcf348d02c0ec4a0a548",
+          "name": "removed",
+          "storage": "removed",
+          "type": "boolean"
+        },
+        {
+          "id": "aae791bd9690a62aa14fa891ba5180e119c62d0a0c7337ea082b9e112f117161",
+          "name": "replacement",
+          "storage": "replacement",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "55f4a956f5caeff444e64d4729ea1c9a13607f9a5c8dd92abe973cf1da34f269",
+      "name": "entries",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "a409f9dca988dcd188d37d8c36023486693bcc0c0435b6eae312eb463e3fa795",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "a4fc7828598a523a2dc0b870f405f61cc2aa32bfa0d0c0e351d2a0a8cd1b9b19",
+          "name": "logged",
+          "storage": "logged",
+          "type": "integer"
+        },
+        {
+          "id": "56adba2e8cb59e8905eec6ccc84037844de8051bad41c0af7b661ed06cc53e5b",
+          "name": "machine",
+          "storage": "machine",
+          "type": "string"
+        },
+        {
+          "id": "07e77ebf626d6546d02e9d3c44efeeb4e68076cadd39ac349cd83f9988ced846",
+          "name": "note",
+          "storage": "note",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "eb4f2bc14c07d32021ec058662ff8da73931eb5b07cc74c0af0f3a847afd7b69",
+      "name": "machines",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "bf9c2b4342acf02b501f20b0d6cad6255d834bab45a9d5c1c5ab4166ce95e0e1",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1b99a32485b1f702526a639992f3fd1a94ee494dfe8f8fdc2f4465b9f9dbb7cf",
+      "path": [
+        "output",
+        "machines"
+      ]
+    },
+    {
+      "id": "1f201021e2b64c7d72f8509e90ba0d8e6521bb68c7c2944ced59f7f8eb386482",
+      "path": [
+        "verb",
+        "correct"
+      ]
+    },
+    {
+      "id": "630101303dee44542ef3e17dd1d2c06a6035df04941d67426740bf5facbcf5da",
+      "path": [
+        "verb",
+        "log"
+      ]
+    },
+    {
+      "id": "42d246048f355e8fdf498477e450e8e84b90af02a253049d07797081c964ef89",
+      "path": [
+        "write",
+        "correct",
+        "corrections"
+      ]
+    },
+    {
+      "id": "f1c3305c276212e313c84f06c134056ea34d66c9a1e73796292d1d2e0e09bbbf",
+      "path": [
+        "write",
+        "log",
+        "entries"
+      ]
+    }
+  ]
+}

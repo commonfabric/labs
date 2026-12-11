@@ -1,0 +1,10 @@
+[workspace]
+members = ["abi", "engine", "floors", "ir", "kernel", "oplib", "reference", "server", "store", "testgen", "verify", "wasm"]
+resolver = "3"
+
+[profile.wasm-release]
+inherits = "release"
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = "symbols"

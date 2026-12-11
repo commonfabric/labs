@@ -31,3 +31,4 @@ export * from "./fingerprint.ts";
 export * from "./detail.ts";
 export * from "./html.ts";
 export * from "./operations.ts";
+export * from "./row-store.ts";

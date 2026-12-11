@@ -1,0 +1,87 @@
+{
+  "format": 1,
+  "lineage": "sample:tab-board",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "1c1999d3273a8a23ffb174adeacdcb81828fe34010f080cb3b4fc3b211015d55",
+      "name": "chosen",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "c19cd3c82597b803642dab74a34ce9faf2fe9a322ef98bbd02827ffff91f1aa6",
+          "name": "value",
+          "storage": "value",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "7f5659ca1c5c13313fdf0f80e6e417d95fa528f6b29fdd3da932548e1d667f6e",
+      "name": "records",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "3ac2b090bf36a3c06773ab0c48bc3e6173fa40e12c5bffb0248fe60104d66df3",
+          "name": "group",
+          "storage": "group",
+          "type": "string"
+        },
+        {
+          "id": "77603fc6c628c45c3d0652357159d54c2711a27dd8a73d69f6ff5db0edc1c57f",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "f8d3ec4a8c564521515bcfa7587159af061fc3b6f7590a3e17b2ff92f332fa2b",
+      "path": [
+        "output",
+        "cards"
+      ]
+    },
+    {
+      "id": "9d50f4fdcfb49883ddc44648d625ea2054c2ca85f35df77a6062e971b2514ed4",
+      "path": [
+        "output",
+        "group"
+      ]
+    },
+    {
+      "id": "5668122d154748ca838ffb1c5d2f6f52722def6d28825d6e01d53eec81c70718",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "8646dab36fa6157ee8216c4ef74b5be2654860758c6611a6aa429f3ce3685513",
+      "path": [
+        "verb",
+        "openGroup"
+      ]
+    },
+    {
+      "id": "0180aabe256160d4322eacd9d674c55a46d1096bfbef3586d35ba149c8af1e84",
+      "path": [
+        "write",
+        "file",
+        "records"
+      ]
+    },
+    {
+      "id": "90f7132942c4e4ce9c77723b6f28016ce5d28201fd4b7914ad4c8c0baf5d2697",
+      "path": [
+        "write",
+        "openGroup",
+        "chosen"
+      ]
+    }
+  ]
+}

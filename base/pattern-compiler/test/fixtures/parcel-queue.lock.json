@@ -1,0 +1,81 @@
+{
+  "format": 1,
+  "lineage": "parcel-queue",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "2d05c59d4466ff9cdf238605f10745374452213c89653f11bc7c5e28c8db3223",
+      "name": "parcels",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6b269a9e3ede25c07168b1533b9d112705a440ed9bca254f62596b083a3f8203",
+          "name": "attempts",
+          "storage": "attempts",
+          "type": "integer"
+        },
+        {
+          "id": "e5a583f1da3616a2299f7143567aeb73c18131f3b721e209392407ba05ed5121",
+          "name": "destination",
+          "storage": "destination",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "55ec1c48faf84d3150524db2d1a9f42ff6eaaa07868cf20afd4544d558a321d4",
+      "path": [
+        "output",
+        "parcels"
+      ]
+    },
+    {
+      "id": "9e3f84f073bb4c70a8c58c8809f5b0d5b6b3cc4b54c85cd2757dc63574c41305",
+      "path": [
+        "verb",
+        "file"
+      ]
+    },
+    {
+      "id": "ecc9f616902bef458be48e044e2fd9cf7b5871bf13efa3a45525b8d0edc0165d",
+      "path": [
+        "verb",
+        "reroute"
+      ]
+    },
+    {
+      "id": "e8b839c0ac9259c7c32be67b415c5c373ae00765da162994d7299afd881955f1",
+      "path": [
+        "verb",
+        "retry"
+      ]
+    },
+    {
+      "id": "6d6dd643fe2d8a7e8cd4d27a76e467b2d9a8d896b3311df7d0a41bc6b873f46d",
+      "path": [
+        "write",
+        "file",
+        "parcels"
+      ]
+    },
+    {
+      "id": "a2d05f0265ecc23d204644c34df86c00561db6cd39a1b688b1daed0b34f4f6f3",
+      "path": [
+        "write",
+        "reroute",
+        "parcels"
+      ]
+    },
+    {
+      "id": "b0b24543f4db802f0c42c038d11847c839c3fb5c2ce8453cf8485816de3112ea",
+      "path": [
+        "write",
+        "retry",
+        "parcels"
+      ]
+    }
+  ]
+}

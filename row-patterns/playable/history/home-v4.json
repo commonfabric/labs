@@ -1,0 +1,1664 @@
+{
+  "plan": {
+    "tables": {
+      "activations": {
+        "fields": {
+          "roomId": "string"
+        },
+        "write": "self",
+        "read": "self"
+      },
+      "namedProfiles": {
+        "fields": {
+          "bio": "string",
+          "issuer": "string",
+          "name": "string",
+          "profileId": "string"
+        },
+        "write": "issuer",
+        "read": "issuer"
+      },
+      "privateRooms": {
+        "fields": {
+          "id": "string",
+          "issuer": "string",
+          "title": "string"
+        },
+        "write": "issuer",
+        "read": "issuer"
+      },
+      "profiles": {
+        "fields": {
+          "bio": "string",
+          "name": "string"
+        },
+        "write": "self",
+        "read": "self"
+      },
+      "rooms": {
+        "fields": {
+          "title": "string"
+        },
+        "write": "owner",
+        "read": "all"
+      },
+      "selectedProfiles": {
+        "fields": {
+          "profileId": "string"
+        },
+        "write": "self",
+        "read": "self"
+      }
+    },
+    "initial": {
+      "rooms": {
+        "general": {
+          "title": "General"
+        }
+      }
+    },
+    "events": {
+      "editProfile": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "name"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "profiles",
+          "key": {
+            "$": "actor"
+          },
+          "fields": {
+            "bio": {
+              "$": "arg",
+              "name": "bio"
+            },
+            "name": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "name"
+              }
+            }
+          }
+        }
+      ],
+      "createProfile": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "name"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "namedProfiles",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "fields": {
+            "bio": {
+              "$": "arg",
+              "name": "bio"
+            },
+            "name": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "name"
+              }
+            },
+            "profileId": {
+              "$": "eventId"
+            }
+          }
+        }
+      ],
+      "selectProfile": [
+        {
+          "op": "require",
+          "test": {
+            "$": "if",
+            "test": {
+              "$": "eq",
+              "left": {
+                "$": "arg",
+                "name": "profileId"
+              },
+              "right": ""
+            },
+            "then": true,
+            "else": {
+              "$": "exists",
+              "table": "namedProfiles",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "profileId"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "op": "put",
+          "table": "selectedProfiles",
+          "key": {
+            "$": "actor"
+          },
+          "fields": {
+            "profileId": {
+              "$": "arg",
+              "name": "profileId"
+            }
+          }
+        }
+      ],
+      "editNamedProfile": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "namedProfiles",
+            "key": {
+              "$": "key",
+              "parts": [
+                {
+                  "$": "actor"
+                },
+                {
+                  "$": "arg",
+                  "name": "profileId"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "name"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "namedProfiles",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "arg",
+                "name": "profileId"
+              }
+            ]
+          },
+          "fields": {
+            "bio": {
+              "$": "arg",
+              "name": "bio"
+            },
+            "name": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "name"
+              }
+            },
+            "profileId": {
+              "$": "arg",
+              "name": "profileId"
+            }
+          }
+        }
+      ],
+      "activateRoom": [
+        {
+          "op": "require",
+          "test": {
+            "$": "if",
+            "test": {
+              "$": "exists",
+              "table": "rooms",
+              "key": {
+                "$": "arg",
+                "name": "roomId"
+              }
+            },
+            "then": true,
+            "else": {
+              "$": "exists",
+              "table": "privateRooms",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "roomId"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "op": "put",
+          "table": "activations",
+          "key": {
+            "$": "actor"
+          },
+          "fields": {
+            "roomId": {
+              "$": "arg",
+              "name": "roomId"
+            }
+          }
+        }
+      ],
+      "addRoom": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "title"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "table": "rooms",
+              "key": {
+                "$": "eventId"
+              }
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "privateRooms",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "eventId"
+              }
+            ]
+          },
+          "fields": {
+            "id": {
+              "$": "eventId"
+            },
+            "title": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "title"
+              }
+            }
+          }
+        }
+      ],
+      "renameRoom": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "privateRooms",
+            "key": {
+              "$": "key",
+              "parts": [
+                {
+                  "$": "actor"
+                },
+                {
+                  "$": "arg",
+                  "name": "roomId"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "title"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "privateRooms",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "arg",
+                "name": "roomId"
+              }
+            ]
+          },
+          "fields": {
+            "id": {
+              "$": "arg",
+              "name": "roomId"
+            },
+            "title": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "title"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "view": {
+      "rooms": {
+        "$": "rows",
+        "table": "rooms",
+        "project": [
+          "$key",
+          "title"
+        ],
+        "sort": [
+          {
+            "field": "$key"
+          }
+        ]
+      },
+      "activeRoom": {
+        "$": "get",
+        "table": "activations",
+        "key": {
+          "$": "actor"
+        },
+        "field": "roomId"
+      },
+      "profile": {
+        "$": "if",
+        "test": {
+          "$": "exists",
+          "table": "profiles",
+          "key": {
+            "$": "actor"
+          }
+        },
+        "then": {
+          "bio": {
+            "$": "get",
+            "table": "profiles",
+            "key": {
+              "$": "actor"
+            },
+            "field": "bio"
+          },
+          "name": {
+            "$": "get",
+            "table": "profiles",
+            "key": {
+              "$": "actor"
+            },
+            "field": "name"
+          }
+        },
+        "else": null
+      },
+      "selectedProfile": {
+        "$": "get",
+        "table": "selectedProfiles",
+        "key": {
+          "$": "actor"
+        },
+        "field": "profileId"
+      },
+      "namedProfiles": {
+        "$": "map",
+        "rows": {
+          "$": "rows",
+          "table": "namedProfiles",
+          "project": [
+            "profileId",
+            "name",
+            "bio"
+          ],
+          "sort": [
+            {
+              "field": "name"
+            }
+          ]
+        },
+        "value": {
+          "$key": {
+            "$": "item",
+            "field": "profileId"
+          },
+          "name": {
+            "$": "item",
+            "field": "name"
+          },
+          "bio": {
+            "$": "item",
+            "field": "bio"
+          }
+        }
+      },
+      "privateRooms": {
+        "$": "map",
+        "rows": {
+          "$": "rows",
+          "table": "privateRooms",
+          "project": [
+            "id",
+            "title"
+          ],
+          "sort": [
+            {
+              "field": "id"
+            }
+          ]
+        },
+        "value": {
+          "$key": {
+            "$": "item",
+            "field": "id"
+          },
+          "title": {
+            "$": "item",
+            "field": "title"
+          }
+        }
+      }
+    }
+  },
+  "collections": {},
+  "fieldLock": {
+    "format": 1,
+    "lineage": "compiled-row-local/home",
+    "revision": 5,
+    "relations": [
+      {
+        "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
+        "name": "activations",
+        "write": "self",
+        "read": "self",
+        "fields": [
+          {
+            "id": "94c7ce56de1356d8811963a4a2fa488d0f931feae68097329e4059d233bbeca8",
+            "name": "roomId",
+            "storage": "roomId",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "2d7c2c9e7a040ca5d6c1c9caa69370dea39a3ffcc6ba61cffcd66d8c44ccb132",
+        "name": "namedProfiles",
+        "write": "issuer",
+        "read": "issuer",
+        "fields": [
+          {
+            "id": "51b1c3f74bba17c4ddd187fe0d576ca5421009a3b9c67cb1b73a706500a239de",
+            "name": "bio",
+            "storage": "bio",
+            "type": "string"
+          },
+          {
+            "id": "7be29ffccd22ca01e7b8f86a59ac81f1a732553fa91c07c55de1aae8afe92086",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "edfda26e3e0f95104a95ebf452c5112dc45d51304c5f3a44752376afc793624e",
+            "name": "name",
+            "storage": "name",
+            "type": "string"
+          },
+          {
+            "id": "3f46149648f1ca7daba9015c0f433e6b29ee757df3e407ed8224191556ae065a",
+            "name": "profileId",
+            "storage": "profileId",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "e2ab1c286d8c21f291449b82757be5b05b5e6119778e7dba97bb7a32879a9e10",
+        "name": "privateRooms",
+        "write": "issuer",
+        "read": "issuer",
+        "fields": [
+          {
+            "id": "e61d8d20756e6dd22c0b5672ea8daeccb8db41e8a676771fe067d133cdbdc2aa",
+            "name": "id",
+            "storage": "id",
+            "type": "string"
+          },
+          {
+            "id": "31291b67548c52d8a060e0ec0a27190ce23cc41ba7aa012b61e1bad8b5d27eb7",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "dba5d050d580ef9d692a29faf098a2cf85f5de807135b6f5051d5a0b098e423a",
+            "name": "title",
+            "storage": "title",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "7e036390fe8126f15c5e4924d1d9985aa34f7a701c3bafedde23f613c0068199",
+        "name": "profiles",
+        "write": "self",
+        "read": "self",
+        "fields": [
+          {
+            "id": "eb743389218fa30d59a8752c1fc2aec68f97d1637598084eebe7603c7992cc35",
+            "name": "bio",
+            "storage": "bio",
+            "type": "string"
+          },
+          {
+            "id": "8593c8ff4c3b90dff4e30279aca287089ede04101ad5ba34402bbd9f7060d36a",
+            "name": "name",
+            "storage": "name",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "f40090b90066f2801df3ab7a443842f0cee5a46c3fe3ff5808fbda71e7e588ed",
+        "name": "rooms",
+        "write": "owner",
+        "read": "all",
+        "fields": [
+          {
+            "id": "e62a2238cd9ef5b49242f3664756c5fcb0903974c65a05fd8ad9d308cd9d65bc",
+            "name": "title",
+            "storage": "title",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "a71f6c47528618a2cc48223f1af08026bd72693acf95ef19cb0c6513226c95ea",
+        "name": "selectedProfiles",
+        "write": "self",
+        "read": "self",
+        "fields": [
+          {
+            "id": "fe974c7efdfac1724b93d141089be12ca7e34fa8e2b7a9236e9fc53bcfdbb09b",
+            "name": "profileId",
+            "storage": "profileId",
+            "type": "string"
+          }
+        ]
+      }
+    ],
+    "declarations": [
+      {
+        "id": "0cf4bd2aa370a9e395ba9d6d7f834399f1585fdb98c5db843003b01d2715d241",
+        "path": [
+          "output",
+          "activeRoom"
+        ]
+      },
+      {
+        "id": "d6ce356964c4bb45ecfe740820e3daee4385baa36aa7487f9c0b429d07470e1d",
+        "path": [
+          "output",
+          "namedProfiles"
+        ]
+      },
+      {
+        "id": "fc8facf91bf29928b1d695307519c35f06f4259216e244564c9e680601a99c8e",
+        "path": [
+          "output",
+          "privateRooms"
+        ]
+      },
+      {
+        "id": "fade68b8d9e46bb96ac82fe89af0ced7fb17e75de1baf6f07b93e2c42245c8b4",
+        "path": [
+          "output",
+          "profile"
+        ]
+      },
+      {
+        "id": "87d954d99d34f7ec93f5d389ca535e1f873180e4271f2edee3d99bd4dfad056d",
+        "path": [
+          "output",
+          "rooms"
+        ]
+      },
+      {
+        "id": "2614597791eec2e19f4f957879dc2ea5854b451320d71f03bd0624399e6e3839",
+        "path": [
+          "output",
+          "selectedProfile"
+        ]
+      },
+      {
+        "id": "b88db1b906d91a4f710bd17e47fa7024ce278e32921b51fd74894fb84db752f3",
+        "path": [
+          "verb",
+          "activateRoom"
+        ]
+      },
+      {
+        "id": "2b06cf7949c6842c667d9637c6cf1497843ea980b158adc22a143d4623ed3390",
+        "path": [
+          "verb",
+          "addRoom"
+        ]
+      },
+      {
+        "id": "46d9545a29cd318a17a286e564c0371564786d0628026972bf56072c097a3cde",
+        "path": [
+          "verb",
+          "createProfile"
+        ]
+      },
+      {
+        "id": "20fea4e9079032a26f30117e03aeaf973a56fd2b594694793c9a7ce74f6dc915",
+        "path": [
+          "verb",
+          "editNamedProfile"
+        ]
+      },
+      {
+        "id": "52e7f8469f3538640cd2641ee7edb69d2a604bcca399abfd599d2465549e8db0",
+        "path": [
+          "verb",
+          "editProfile"
+        ]
+      },
+      {
+        "id": "4622667482d5a99fda855a41110c94d4d708cfba8918b3872ff65b1c2d7dfd96",
+        "path": [
+          "verb",
+          "renameRoom"
+        ]
+      },
+      {
+        "id": "acb641d274d165287216a895c294cec0f24d62d4e54ac93386237f92be0dc951",
+        "path": [
+          "verb",
+          "selectProfile"
+        ]
+      },
+      {
+        "id": "233d2247caa7f5b0a765ba093096e89f3fd48e0b32b39675b2d1e97540b3e736",
+        "path": [
+          "write",
+          "activateRoom",
+          "activations"
+        ]
+      },
+      {
+        "id": "82daeb0a2c6e111c023329228936403beae7d199e133a040d5ea89fd7d9fb4c2",
+        "path": [
+          "write",
+          "addRoom",
+          "privateRooms"
+        ]
+      },
+      {
+        "id": "b61fcdf47811ac5e8921b69663651508c68ff37c30b1d5d267007b19784e20d0",
+        "path": [
+          "write",
+          "createProfile",
+          "namedProfiles"
+        ]
+      },
+      {
+        "id": "44e91d41fe6f57719f98e3e0110978f36e1718869519a287d9b27b1ef55456f7",
+        "path": [
+          "write",
+          "editNamedProfile",
+          "namedProfiles"
+        ]
+      },
+      {
+        "id": "dd5362aba23590f0ac2ed0fa9b803ca9d0c9403055324428f2377333100385ac",
+        "path": [
+          "write",
+          "editProfile",
+          "profiles"
+        ]
+      },
+      {
+        "id": "71b4907ba51767193fdef4a3d55f229a7afbc7ab4efcf2c1efe9a204e70ac42c",
+        "path": [
+          "write",
+          "renameRoom",
+          "privateRooms"
+        ]
+      },
+      {
+        "id": "d9b76f83313f14d678d76215e869d089a24facaa77d16599fac98e92e62bb8da",
+        "path": [
+          "write",
+          "selectProfile",
+          "selectedProfiles"
+        ]
+      }
+    ]
+  },
+  "source": "import {\n  handler,\n  pattern,\n  type PerSpace,\n  type PerUser,\n  type Statement,\n  UI,\n  type Verb,\n  type Writable,\n} from \"@commonfabric/pattern-language\";\nimport {\n  compareRowKeys,\n  compareText,\n  compositeKey,\n  type LocalRelation,\n  requestId,\n  require,\n  rowKey,\n  seedRows,\n  submit,\n  template,\n} from \"@commonfabric/pattern-language/prototype\";\n\ninterface Room {\n  title: string;\n}\n\ninterface Profile {\n  name: string;\n  bio: string;\n}\n\ninterface ProfileSelection {\n  profileId: string;\n}\n\ninterface ProfileEdit {\n  profileId: string;\n  name: string;\n  bio: string;\n}\n\ninterface NamedProfile extends Statement {\n  profileId: string;\n  name: string;\n  bio: string;\n}\n\ninterface Activation {\n  roomId: string;\n}\n\ntype RoomTitle = Activation & Room;\n\ninterface PersonalRoom extends Statement {\n  title: string;\n  id: string;\n}\n\ninterface Home {\n  rooms: PerSpace<LocalRelation<Room, \"owner\">>;\n  profiles: PerUser<Writable<Profile | null>>;\n  namedProfiles: PerUser<LocalRelation<NamedProfile, \"issuer\", \"issuer\">>;\n  selectedProfiles: PerUser<Writable<ProfileSelection | null>>;\n  activations: PerUser<Writable<Activation | null>>;\n  privateRooms: PerUser<LocalRelation<PersonalRoom, \"issuer\", \"issuer\">>;\n}\n\ninterface RoomCard {\n  $key: string;\n  title: string;\n}\n\ntype ProfileCard = Profile & { $key: string };\n\ninterface Visible {\n  rooms: RoomCard[];\n  activeRoom: string | null;\n  profile: Profile | null;\n  namedProfiles: ProfileCard[];\n  selectedProfile: string | null;\n  privateRooms: RoomCard[];\n}\n\ninterface Verbs {\n  editProfile: Verb<Profile>;\n  createProfile: Verb<Profile>;\n  selectProfile: Verb<ProfileSelection>;\n  editNamedProfile: Verb<ProfileEdit>;\n  activateRoom: Verb<Activation>;\n  addRoom: Verb<Room>;\n  renameRoom: Verb<RoomTitle>;\n}\n\ntype Output = Visible & Verbs & { [UI]: unknown };\n\nexport const initial = seedRows({ rooms: { general: { title: \"General\" } } });\n\nconst edit = handler<Profile, Pick<Home, \"profiles\">>(\n  (event, { profiles }) => {\n    const name = event.name.trim();\n    require(name !== \"\");\n    profiles.set({ name: name, bio: event.bio });\n  },\n);\n\nconst createProfile = handler<Profile, Pick<Home, \"namedProfiles\">>(\n  (event, { namedProfiles }, { issuer }) => {\n    const name = event.name.trim();\n    require(name !== \"\");\n    namedProfiles.putKey(compositeKey(issuer, requestId()), {\n      profileId: requestId(),\n      name: name,\n      bio: event.bio,\n    });\n  },\n);\n\nconst selectProfile = handler<\n  ProfileSelection,\n  Pick<Home, \"namedProfiles\" | \"selectedProfiles\">\n>(\n  (event, { namedProfiles, selectedProfiles }, { issuer }) => {\n    require(\n      event.profileId === \"\" ||\n        namedProfiles.hasKey(compositeKey(issuer, event.profileId)),\n    );\n    selectedProfiles.set({ profileId: event.profileId });\n  },\n);\n\nconst editNamedProfile = handler<ProfileEdit, Pick<Home, \"namedProfiles\">>(\n  (event, { namedProfiles }, { issuer }) => {\n    const key = compositeKey(issuer, event.profileId);\n    require(namedProfiles.hasKey(key));\n    const name = event.name.trim();\n    require(name !== \"\");\n    namedProfiles.putKey(key, {\n      profileId: event.profileId,\n      name: name,\n      bio: event.bio,\n    });\n  },\n);\n\nconst activate = handler<\n  Activation,\n  Pick<Home, \"rooms\" | \"privateRooms\" | \"activations\">\n>(\n  (event, { rooms, privateRooms, activations }, { issuer }) => {\n    require(\n      rooms.hasKey(event.roomId) ||\n        privateRooms.hasKey(compositeKey(issuer, event.roomId)),\n    );\n    activations.set({ roomId: event.roomId });\n  },\n);\n\nconst add = handler<Room, Pick<Home, \"rooms\" | \"privateRooms\">>(\n  (event, { rooms, privateRooms }, { issuer }) => {\n    const title = event.title.trim();\n    require(title !== \"\");\n    require(rooms.hasKey(requestId()) === false);\n    privateRooms.putKey(compositeKey(issuer, requestId()), {\n      title: title,\n      id: requestId(),\n    });\n  },\n);\n\nconst rename = handler<RoomTitle, Pick<Home, \"privateRooms\">>(\n  (event, { privateRooms }, { issuer }) => {\n    const key = compositeKey(issuer, event.roomId);\n    require(privateRooms.hasKey(key));\n    const title = event.title.trim();\n    require(title !== \"\");\n    privateRooms.putKey(key, { title: title, id: event.roomId });\n  },\n);\n\nexport default pattern<Home, Output>((\n  {\n    rooms,\n    profiles,\n    namedProfiles,\n    selectedProfiles,\n    activations,\n    privateRooms,\n  },\n) => ({\n  rooms: rooms.toSorted(compareRowKeys).map((row) => ({\n    $key: rowKey(row),\n    title: row.title,\n  })),\n  activeRoom: activations.get()?.roomId ?? null,\n  profile: profiles.get(),\n  selectedProfile: selectedProfiles.get()?.profileId ?? null,\n  namedProfiles: namedProfiles.toSorted((a, b) =>\n    compareText(a.name, b.name) || compareRowKeys(a, b)\n  ).map((row) => ({ $key: row.profileId, name: row.name, bio: row.bio })),\n  privateRooms: privateRooms.toSorted((a, b) =>\n    compareText(a.id, b.id) || compareRowKeys(a, b)\n  )\n    .map((row) => ({ $key: row.id, title: row.title })),\n  editProfile: edit({ profiles }),\n  createProfile: createProfile({ namedProfiles }),\n  selectProfile: selectProfile({ namedProfiles, selectedProfiles }),\n  editNamedProfile: editNamedProfile({ namedProfiles }),\n  activateRoom: activate({ rooms, privateRooms, activations }),\n  addRoom: add({ rooms, privateRooms }),\n  renameRoom: rename({ privateRooms }),\n  [UI]: template((view: Visible, verbs: Verbs) => (\n    <div className=\"stack home-directory\">\n      <div className=\"home-tabs\" aria-label=\"Home sections\">\n        <a href=\"#home\" data-home-tab=\"spaces\">Spaces</a>\n        <a href=\"#home?tab=profile\" data-home-tab=\"profile\">Profile</a>\n      </div>\n      <section className=\"panel home-spaces\" aria-label=\"Spaces\">\n        <h2>My Spaces</h2>\n        <p className=\"meta\">\n          Open the shared General room or create a personal room only you can\n          open.\n        </p>\n        {view.rooms.map((room) => (\n          <div key={room.$key} className=\"room\">\n            <h3>{room.title}</h3>\n            <div className=\"actions\">\n              <button\n                type=\"button\"\n                disabled={view.activeRoom === room.$key}\n                onClick={() => verbs.activateRoom({ roomId: room.$key })}\n              >\n                {view.activeRoom === room.$key ? \"Selected\" : \"Select\"}\n              </button>\n              <a className=\"action-link\" href=\"#fabrichat\">Open room</a>\n            </div>\n          </div>\n        ))}\n        {view.privateRooms.map((room) => (\n          <div key={room.$key} className=\"room\">\n            <h3>{room.title}</h3>\n            <div className=\"actions\">\n              <button\n                type=\"button\"\n                disabled={view.activeRoom === room.$key}\n                onClick={() => verbs.activateRoom({ roomId: room.$key })}\n              >\n                {view.activeRoom === room.$key ? \"Selected\" : \"Select\"}\n              </button>\n              <a\n                className=\"action-link\"\n                href={\"#fabrichat?instance=\" + room.$key}\n              >\n                Open room\n              </a>\n            </div>\n            <form\n              className=\"form\"\n              onSubmit={submit(verbs.renameRoom, { roomId: room.$key })}\n            >\n              <label className=\"field\">\n                New room name<input name=\"title\" maxLength={80} required />\n              </label>\n              <button type=\"submit\">Rename private room</button>\n            </form>\n          </div>\n        ))}\n        <form className=\"form\" onSubmit={submit(verbs.addRoom)}>\n          <label className=\"field\">\n            Private room name<input name=\"title\" maxLength={80} required />\n          </label>\n          <button type=\"submit\" className=\"primary\">Create private room</button>\n        </form>\n      </section>\n      <section className=\"panel home-profiles\" aria-label=\"Profile\">\n        <h2>Profile</h2>\n        <h3>Your profiles</h3>\n        <div className=\"room\">\n          <h3>{view.profile?.name ?? \"Create your profile\"}</h3>\n          {!view.selectedProfile\n            ? (\n              <form className=\"form\" onSubmit={submit(verbs.editProfile)}>\n                <label className=\"field\">\n                  Name<input\n                    name=\"name\"\n                    maxLength={80}\n                    required\n                    value={view.profile?.name ?? \"\"}\n                  />\n                </label>\n                <label className=\"field\">\n                  Bio<textarea\n                    name=\"bio\"\n                    aria-label=\"Bio\"\n                    maxLength={500}\n                    value={view.profile?.bio ?? \"\"}\n                  />\n                </label>\n                <button type=\"submit\" className=\"primary\">\n                  {view.profile?.name ? \"Save profile\" : \"Create profile\"}\n                </button>\n              </form>\n            )\n            : (\n              <button\n                type=\"button\"\n                onClick={() => verbs.selectProfile({ profileId: \"\" })}\n              >\n                Select original profile\n              </button>\n            )}\n        </div>\n        {view.namedProfiles.map((profile) => (\n          <div key={profile.$key} className=\"room\">\n            <h3>{profile.name}</h3>\n            {view.selectedProfile === profile.$key\n              ? (\n                <form\n                  className=\"form\"\n                  onSubmit={submit(verbs.editNamedProfile, {\n                    profileId: profile.$key,\n                  })}\n                >\n                  <label className=\"field\">\n                    Name<input\n                      name=\"name\"\n                      maxLength={80}\n                      required\n                      value={profile.name}\n                    />\n                  </label>\n                  <label className=\"field\">\n                    Bio<textarea\n                      name=\"bio\"\n                      aria-label=\"Bio\"\n                      maxLength={500}\n                      value={profile.bio}\n                    />\n                  </label>\n                  <button type=\"submit\" className=\"primary\">\n                    Save profile\n                  </button>\n                </form>\n              )\n              : (\n                <button\n                  type=\"button\"\n                  aria-label={\"Select profile \" + profile.name}\n                  onClick={() =>\n                    verbs.selectProfile({ profileId: profile.$key })}\n                >\n                  Select profile\n                </button>\n              )}\n          </div>\n        ))}\n        {view.profile?.name && (\n          <section className=\"room\">\n            <h3>Add another profile</h3>\n            <form className=\"form\" onSubmit={submit(verbs.createProfile)}>\n              <label className=\"field\">\n                New profile name<input name=\"name\" maxLength={80} required />\n              </label>\n              <label className=\"field\">\n                New profile bio<textarea name=\"bio\" maxLength={500} />\n              </label>\n              <button type=\"submit\">Create profile</button>\n            </form>\n          </section>\n        )}\n      </section>\n    </div>\n  )),\n}));\n",
+  "display": {
+    "title": "Home",
+    "verbs": {
+      "editProfile": {
+        "args": {
+          "name": {
+            "type": "string",
+            "required": true
+          },
+          "bio": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "createProfile": {
+        "args": {
+          "name": {
+            "type": "string",
+            "required": true
+          },
+          "bio": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "selectProfile": {
+        "args": {
+          "profileId": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "editNamedProfile": {
+        "args": {
+          "profileId": {
+            "type": "string",
+            "required": true
+          },
+          "name": {
+            "type": "string",
+            "required": true
+          },
+          "bio": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "activateRoom": {
+        "args": {
+          "roomId": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "addRoom": {
+        "args": {
+          "title": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "renameRoom": {
+        "args": {
+          "roomId": {
+            "type": "string",
+            "required": true
+          },
+          "title": {
+            "type": "string",
+            "required": true
+          }
+        }
+      }
+    },
+    "template": [
+      {
+        "tag": "div",
+        "attrs": {
+          "class": "stack home-directory"
+        },
+        "children": [
+          {
+            "tag": "div",
+            "attrs": {
+              "class": "home-tabs",
+              "aria-label": "Home sections"
+            },
+            "children": [
+              {
+                "tag": "a",
+                "attrs": {
+                  "href": "#home",
+                  "data-home-tab": "spaces"
+                },
+                "children": [
+                  "Spaces"
+                ]
+              },
+              {
+                "tag": "a",
+                "attrs": {
+                  "href": "#home?tab=profile",
+                  "data-home-tab": "profile"
+                },
+                "children": [
+                  "Profile"
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "section",
+            "attrs": {
+              "class": "panel home-spaces",
+              "aria-label": "Spaces"
+            },
+            "children": [
+              {
+                "tag": "h2",
+                "attrs": {},
+                "children": [
+                  "My Spaces"
+                ]
+              },
+              {
+                "tag": "p",
+                "attrs": {
+                  "class": "meta"
+                },
+                "children": [
+                  " Open the shared General room or create a personal room only you can open. "
+                ]
+              },
+              {
+                "rows": {
+                  "slot": "rooms"
+                },
+                "key": "$key",
+                "item": {
+                  "tag": "div",
+                  "attrs": {
+                    "class": "room"
+                  },
+                  "children": [
+                    {
+                      "tag": "h3",
+                      "attrs": {},
+                      "children": [
+                        {
+                          "slot": "title"
+                        }
+                      ]
+                    },
+                    {
+                      "tag": "div",
+                      "attrs": {
+                        "class": "actions"
+                      },
+                      "children": [
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "button",
+                            "disabled": {
+                              "op": "eq",
+                              "args": [
+                                {
+                                  "root": "activeRoom"
+                                },
+                                {
+                                  "slot": "$key"
+                                }
+                              ]
+                            }
+                          },
+                          "children": [
+                            {
+                              "test": {
+                                "op": "eq",
+                                "args": [
+                                  {
+                                    "root": "activeRoom"
+                                  },
+                                  {
+                                    "slot": "$key"
+                                  }
+                                ]
+                              },
+                              "yes": [
+                                "Selected"
+                              ],
+                              "no": [
+                                "Select"
+                              ]
+                            }
+                          ],
+                          "action": {
+                            "verb": "activateRoom",
+                            "args": {
+                              "roomId": {
+                                "slot": "$key"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "tag": "a",
+                          "attrs": {
+                            "class": "action-link",
+                            "href": "#fabrichat"
+                          },
+                          "children": [
+                            "Open room"
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "rows": {
+                  "slot": "privateRooms"
+                },
+                "key": "$key",
+                "item": {
+                  "tag": "div",
+                  "attrs": {
+                    "class": "room"
+                  },
+                  "children": [
+                    {
+                      "tag": "h3",
+                      "attrs": {},
+                      "children": [
+                        {
+                          "slot": "title"
+                        }
+                      ]
+                    },
+                    {
+                      "tag": "div",
+                      "attrs": {
+                        "class": "actions"
+                      },
+                      "children": [
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "button",
+                            "disabled": {
+                              "op": "eq",
+                              "args": [
+                                {
+                                  "root": "activeRoom"
+                                },
+                                {
+                                  "slot": "$key"
+                                }
+                              ]
+                            }
+                          },
+                          "children": [
+                            {
+                              "test": {
+                                "op": "eq",
+                                "args": [
+                                  {
+                                    "root": "activeRoom"
+                                  },
+                                  {
+                                    "slot": "$key"
+                                  }
+                                ]
+                              },
+                              "yes": [
+                                "Selected"
+                              ],
+                              "no": [
+                                "Select"
+                              ]
+                            }
+                          ],
+                          "action": {
+                            "verb": "activateRoom",
+                            "args": {
+                              "roomId": {
+                                "slot": "$key"
+                              }
+                            }
+                          }
+                        },
+                        {
+                          "tag": "a",
+                          "attrs": {
+                            "class": "action-link",
+                            "href": {
+                              "op": "add",
+                              "args": [
+                                "#fabrichat?instance=",
+                                {
+                                  "slot": "$key"
+                                }
+                              ]
+                            }
+                          },
+                          "children": [
+                            " Open room "
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "tag": "form",
+                      "attrs": {
+                        "class": "form"
+                      },
+                      "children": [
+                        {
+                          "tag": "label",
+                          "attrs": {
+                            "class": "field"
+                          },
+                          "children": [
+                            " New room name",
+                            {
+                              "tag": "input",
+                              "attrs": {
+                                "name": "title",
+                                "maxlength": 80,
+                                "required": true
+                              },
+                              "children": [],
+                              "field": "title"
+                            }
+                          ]
+                        },
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "submit"
+                          },
+                          "children": [
+                            "Rename private room"
+                          ]
+                        }
+                      ],
+                      "action": {
+                        "verb": "renameRoom",
+                        "args": {
+                          "roomId": {
+                            "slot": "$key"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "tag": "form",
+                "attrs": {
+                  "class": "form"
+                },
+                "children": [
+                  {
+                    "tag": "label",
+                    "attrs": {
+                      "class": "field"
+                    },
+                    "children": [
+                      " Private room name",
+                      {
+                        "tag": "input",
+                        "attrs": {
+                          "name": "title",
+                          "maxlength": 80,
+                          "required": true
+                        },
+                        "children": [],
+                        "field": "title"
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "button",
+                    "attrs": {
+                      "type": "submit",
+                      "class": "primary"
+                    },
+                    "children": [
+                      "Create private room"
+                    ]
+                  }
+                ],
+                "action": {
+                  "verb": "addRoom",
+                  "args": {}
+                }
+              }
+            ]
+          },
+          {
+            "tag": "section",
+            "attrs": {
+              "class": "panel home-profiles",
+              "aria-label": "Profile"
+            },
+            "children": [
+              {
+                "tag": "h2",
+                "attrs": {},
+                "children": [
+                  "Profile"
+                ]
+              },
+              {
+                "tag": "h3",
+                "attrs": {},
+                "children": [
+                  "Your profiles"
+                ]
+              },
+              {
+                "tag": "div",
+                "attrs": {
+                  "class": "room"
+                },
+                "children": [
+                  {
+                    "tag": "h3",
+                    "attrs": {},
+                    "children": [
+                      {
+                        "op": "coalesce",
+                        "args": [
+                          {
+                            "op": "get",
+                            "args": [
+                              {
+                                "slot": "profile"
+                              },
+                              "name"
+                            ]
+                          },
+                          "Create your profile"
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "test": {
+                      "op": "not",
+                      "args": [
+                        {
+                          "slot": "selectedProfile"
+                        }
+                      ]
+                    },
+                    "yes": [
+                      {
+                        "tag": "form",
+                        "attrs": {
+                          "class": "form"
+                        },
+                        "children": [
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " Name",
+                              {
+                                "tag": "input",
+                                "attrs": {
+                                  "name": "name",
+                                  "maxlength": 80,
+                                  "required": true,
+                                  "value": {
+                                    "op": "coalesce",
+                                    "args": [
+                                      {
+                                        "op": "get",
+                                        "args": [
+                                          {
+                                            "slot": "profile"
+                                          },
+                                          "name"
+                                        ]
+                                      },
+                                      ""
+                                    ]
+                                  }
+                                },
+                                "children": [],
+                                "field": "name"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " Bio",
+                              {
+                                "tag": "textarea",
+                                "attrs": {
+                                  "name": "bio",
+                                  "aria-label": "Bio",
+                                  "maxlength": 500,
+                                  "value": {
+                                    "op": "coalesce",
+                                    "args": [
+                                      {
+                                        "op": "get",
+                                        "args": [
+                                          {
+                                            "slot": "profile"
+                                          },
+                                          "bio"
+                                        ]
+                                      },
+                                      ""
+                                    ]
+                                  }
+                                },
+                                "children": [],
+                                "field": "bio"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "button",
+                            "attrs": {
+                              "type": "submit",
+                              "class": "primary"
+                            },
+                            "children": [
+                              {
+                                "test": {
+                                  "op": "get",
+                                  "args": [
+                                    {
+                                      "slot": "profile"
+                                    },
+                                    "name"
+                                  ]
+                                },
+                                "yes": [
+                                  "Save profile"
+                                ],
+                                "no": [
+                                  "Create profile"
+                                ]
+                              }
+                            ]
+                          }
+                        ],
+                        "action": {
+                          "verb": "editProfile",
+                          "args": {}
+                        }
+                      }
+                    ],
+                    "no": [
+                      {
+                        "tag": "button",
+                        "attrs": {
+                          "type": "button"
+                        },
+                        "children": [
+                          " Select original profile "
+                        ],
+                        "action": {
+                          "verb": "selectProfile",
+                          "args": {
+                            "profileId": ""
+                          }
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "rows": {
+                  "slot": "namedProfiles"
+                },
+                "key": "$key",
+                "item": {
+                  "tag": "div",
+                  "attrs": {
+                    "class": "room"
+                  },
+                  "children": [
+                    {
+                      "tag": "h3",
+                      "attrs": {},
+                      "children": [
+                        {
+                          "slot": "name"
+                        }
+                      ]
+                    },
+                    {
+                      "test": {
+                        "op": "eq",
+                        "args": [
+                          {
+                            "root": "selectedProfile"
+                          },
+                          {
+                            "slot": "$key"
+                          }
+                        ]
+                      },
+                      "yes": [
+                        {
+                          "tag": "form",
+                          "attrs": {
+                            "class": "form"
+                          },
+                          "children": [
+                            {
+                              "tag": "label",
+                              "attrs": {
+                                "class": "field"
+                              },
+                              "children": [
+                                " Name",
+                                {
+                                  "tag": "input",
+                                  "attrs": {
+                                    "name": "name",
+                                    "maxlength": 80,
+                                    "required": true,
+                                    "value": {
+                                      "slot": "name"
+                                    }
+                                  },
+                                  "children": [],
+                                  "field": "name"
+                                }
+                              ]
+                            },
+                            {
+                              "tag": "label",
+                              "attrs": {
+                                "class": "field"
+                              },
+                              "children": [
+                                " Bio",
+                                {
+                                  "tag": "textarea",
+                                  "attrs": {
+                                    "name": "bio",
+                                    "aria-label": "Bio",
+                                    "maxlength": 500,
+                                    "value": {
+                                      "slot": "bio"
+                                    }
+                                  },
+                                  "children": [],
+                                  "field": "bio"
+                                }
+                              ]
+                            },
+                            {
+                              "tag": "button",
+                              "attrs": {
+                                "type": "submit",
+                                "class": "primary"
+                              },
+                              "children": [
+                                " Save profile "
+                              ]
+                            }
+                          ],
+                          "action": {
+                            "verb": "editNamedProfile",
+                            "args": {
+                              "profileId": {
+                                "slot": "$key"
+                              }
+                            }
+                          }
+                        }
+                      ],
+                      "no": [
+                        {
+                          "tag": "button",
+                          "attrs": {
+                            "type": "button",
+                            "aria-label": {
+                              "op": "add",
+                              "args": [
+                                "Select profile ",
+                                {
+                                  "slot": "name"
+                                }
+                              ]
+                            }
+                          },
+                          "children": [
+                            " Select profile "
+                          ],
+                          "action": {
+                            "verb": "selectProfile",
+                            "args": {
+                              "profileId": {
+                                "slot": "$key"
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "test": {
+                  "op": "get",
+                  "args": [
+                    {
+                      "slot": "profile"
+                    },
+                    "name"
+                  ]
+                },
+                "yes": [
+                  {
+                    "tag": "section",
+                    "attrs": {
+                      "class": "room"
+                    },
+                    "children": [
+                      {
+                        "tag": "h3",
+                        "attrs": {},
+                        "children": [
+                          "Add another profile"
+                        ]
+                      },
+                      {
+                        "tag": "form",
+                        "attrs": {
+                          "class": "form"
+                        },
+                        "children": [
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " New profile name",
+                              {
+                                "tag": "input",
+                                "attrs": {
+                                  "name": "name",
+                                  "maxlength": 80,
+                                  "required": true
+                                },
+                                "children": [],
+                                "field": "name"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "label",
+                            "attrs": {
+                              "class": "field"
+                            },
+                            "children": [
+                              " New profile bio",
+                              {
+                                "tag": "textarea",
+                                "attrs": {
+                                  "name": "bio",
+                                  "maxlength": 500
+                                },
+                                "children": [],
+                                "field": "bio"
+                              }
+                            ]
+                          },
+                          {
+                            "tag": "button",
+                            "attrs": {
+                              "type": "submit"
+                            },
+                            "children": [
+                              "Create profile"
+                            ]
+                          }
+                        ],
+                        "action": {
+                          "verb": "createProfile",
+                          "args": {}
+                        }
+                      }
+                    ]
+                  }
+                ],
+                "no": []
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

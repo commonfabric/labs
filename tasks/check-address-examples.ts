@@ -7,7 +7,7 @@
  * An address that stops parsing stops working, and nothing about changing the
  * grammar tells you that prose somewhere teaches the spelling it retired.
  *
- * `parseCellReference` in `runtime/runner/src/cell-reference.ts` is the judge,
+ * `parseCellReference` in `base/addresses/src/cell-reference.ts` is the judge,
  * so the tree's examples answer to the reader the fabric uses rather than to a
  * second copy of its rules. `cf` reaches that reader through
  * `normalizeLLMFriendlyRef` in `runtime/cli/lib/llm-friendly-ref.ts`, which
@@ -75,7 +75,7 @@
 
 import { dirname, fromFileUrl } from "@std/path";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import { parseCellReference } from "@commonfabric/runner/shared";
+import { parseCellReference } from "@commonfabric/addresses/cell-reference";
 
 import { repositoryFiles } from "./repository-files.ts";
 
@@ -490,7 +490,7 @@ function reportFindings(findings: readonly Finding[]): void {
         `      ${finding.message}`,
       ]),
       "",
-      "`parseCellReference` in runtime/runner/src/cell-reference.ts is the",
+      "`parseCellReference` in base/addresses/src/cell-reference.ts is the",
       "reader every address in the fabric answers to, and `cf` reaches it",
       "through runtime/cli/lib/llm-friendly-ref.ts. A string it refuses is a",
       "string a reader cannot paste into a command.",

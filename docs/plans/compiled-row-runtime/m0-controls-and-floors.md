@@ -32,10 +32,15 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Files owned.** The harness, and a new delay proxy beside it.
 - **Tests.** T-TGT-4: an empty round trip through the proxy takes 50 ms
   within a stated tolerance. A scenario that starts parked shows no open
-  database file for the space before the first request.
+  database file for the space before the first request. The harness's
+  `coldFileServer` option provides a process restart with the seeded file
+  closed, distinct server PIDs, and descriptor evidence on macOS and Linux.
+  T-TGT-11 also needs a space parked by the production path. A restart-only
+  sample stays outside the cold-open control.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
-  conditions on.
+  conditions on, including evidence of production parking after the space's
+  patterns have run. A process restart alone leaves this package open.
 
 ### M0.2 Each control ends where its target ends
 
@@ -45,9 +50,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       [The vote-burst benchmark](../../../patterns/integration/lunch-poll-vote-burst.bench.ts)
       is the starting point for the vote and is not itself the control: it
       drives worker clients with no browser and ends when the vote rows
-      arrive. The control runs ten voters and ten options with server
-      execution on, each viewer in its own browser, and its timer stops
-      when the last browser's rendered page shows the correct winner.
+      arrive. Set up ten voters and ten options with server execution on.
+      For the one-vote workload, keep three viewers in distinct browsers.
+      Time a cast and a recast separately, from the author's gesture to local
+      feedback, the second viewer's committed result, durable confirmation
+      at the author, and the last viewer's rendered winner.
+      The 100-concurrent-event server burst has a separate settlement endpoint.
 - **Read first.** TGT-2, TGT-3, TGT-6, TGT-17, the "Workloads" table.
 - **Files owned.** The benchmark files under `patterns/integration/` for
   Lunch Poll, FabriChat, Home, and Topics.
@@ -116,7 +124,8 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
       and a test confirms that the call reaches stable media.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
-  machine and gives the procedure, and the test.
+  machine and gives the procedure, and the test. The [qualification procedure](../../development/compiled-row-reference-hardware.md)
+  describes the candidate probe and independent device evidence.
 - **Out of scope.** Choosing the machine. The owner chooses. This package
   proposes candidates with their measured sync times.
 - **Done when.** The owner has chosen, and the test passes on that machine.
@@ -211,6 +220,12 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Done when.** Each floor reports a median and a 95th percentile from at
   least 300 samples, and every target row has its floor in the table
   above.
+
+The results script uses F23 for the ordinary-table on-disk nearest search
+selected in M4.10. It reports F20 separately so the cost of sqlite-vec's
+partitioned lookup remains visible. The gate also checks the 1,000-class
+measurements, F10 and the summed browser work accompanying F15c. Their
+local samples are available. Reference-machine qualification remains open.
 
 ### M0.8 The results script, and the M0 record
 

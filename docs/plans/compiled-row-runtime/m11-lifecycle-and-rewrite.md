@@ -103,6 +103,82 @@ M11.1's parity harness and M11.6's skill exist.
 - **Tests.** T-LIFE-1 to T-LIFE-4, and T-LIFE-10.
 - **Done when.** M11.1's upgrade tests pass, and T-LIFE-3 holds its bound.
 
+The private operator queue supports an online cutover for installed local
+patterns that keep their view, browser descriptor, verb signatures, and
+authority. The request names the expected executable digest and lock
+revision. The first slice accepts a stable-identifier rename or a typed
+defaulted addition. A compatible addition runs in one bounded writer turn,
+with up to 512 stored rows, 4 MiB of existing encoded rows, and 16 added
+fields. Neighboring spaces keep their independent writer turns. New committed
+event batches record their executable digest and lock revision, including
+when a rename preserves the digest.
+
+The installed Checklist rehearsal covers concurrent writes, an existing
+subscription, a previous event payload and receipt replay, invalid candidates,
+the row bound, a neighboring space, parking, and reopen. General transforming
+migrations, mixed-version browser contracts, and replay of historical
+batches without explicit plan metadata remain open.
+
+The private migration endpoint can transform an existing locked Integer
+field in one local public primitive relation. The verified shift writes
+a shadow table in logged keyset turns. Triggers record writes and deletes
+against the current table in the event transaction. Each turn processes
+at most 64 rows and checks a one-millisecond work target between rows.
+When the remaining dirty keys fit in one turn, that turn rechecks them
+and swaps the table names before admitting the next event. The old table
+remains durable for later reclamation. A persisted cursor supports resume.
+
+The 100,000-row rehearsal submits events to the target space during the
+transform and compares end-to-end durable-event p95 with an idle-migration
+control. Its provisional ratio guard is 10× on the same machine. It checks
+every transformed value, live writes and deletes, old receipt replay, and
+process kills after a logged turn and after cutover. Arbitrary typed transform
+functions, protected relations, dependent indexes and derived relations,
+production latency qualification and forced kills
+inside every transaction remain open.
+
+In one local debug run, 3,254 same-space HTTP writes completed during
+the migration. Durable-event p95 was 5.92 ms without migration and 9.28 ms
+during migration (1.57×). The 3,262 backfill turns took at most 1.12 ms
+before entering COMMIT, and the final cutover turn took 22.41 ms end to end.
+
+The cross-space rehearsal in `server/tests/migration_fairness.py` measures
+durable votes in each of 92 open spaces while a 93rd space transforms
+500,000 rows. It samples across the migration and compares each space
+with its own control rounds before and after the transform.
+
+The operator host discovers interrupted drain-to-completion jobs at startup
+and resumes through the same bounded writer queue. Explicitly paused jobs
+keep their durable cursor until requested again. A separate private
+reclamation turn removes at most 64 retired rows after the durable batch
+floor crosses the cutover and no subscription lease covers the workload.
+The retired-layout identity and both audit logs remain. The recovery fixture
+kills the host while the transform request is still pending, drives ordinary
+events during automatic resume, and kills again after a reclamation turn.
+It also checks refusal with a missing or inconsistent floor and with an
+active subscriber. Production advancement of the history floor remains a
+retention-policy decision.
+
+In the combined debug rehearsal with WAL pressure handling enabled, the
+host was killed while the transform request was pending after 17 durable
+turns had copied 557 of 8,192 rows. After restart, 321 ordinary HTTP writes
+completed during automatic recovery. Reclamation resumed after a second
+process kill and completed in 128 further turns, with 16 interleaved
+read/write checks. The reclaim audit accounts for all 8,192 retired rows. A separate
+100,000-row run on the same build completed 4,667 overlapping same-space
+writes in 4,668 migration turns. Durable-event p95 was 20.18 ms in the
+control and 57.78 ms during migration (2.86×). The slowest pre-COMMIT
+turn took 6.00 ms against the one-millisecond work target, and cutover
+took 36.27 ms end to end. The rehearsal allows up to 180 seconds for the
+operator request and retains the 10× p95 ratio guard.
+
+The same protocol also supports typed Boolean inversion with
+`operation: "invertBoolean"`. It retains the field ID and the original
+Integer `offset` request format. The Boolean fixture pauses a 512-row
+job, updates a row, kills the host, and checks the full Boolean result,
+the original receipt, and the post-cutover reopen. A request naming
+both operations or selecting a field of the wrong type is refused.
+
 ### M11.3 Undo, branches, and recovery
 
 - [ ] **Goal.** Undo, branches, merge, and recovery do what LIFE-18 to
@@ -113,6 +189,42 @@ M11.1's parity harness and M11.6's skill exist.
 - **Files owned.** `runtime/core/store/src/history/`.
 - **Tests.** T-LIFE-8.
 - **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
+
+An operator can checkpoint one selected installed workload with public
+primitive writer-owned rows in an unlabeled store. The fork uses the same
+source artifact and row identities with fresh credentials and event history.
+Comparison reports changes by relation and key, including Checklist and an
+independently installed Tool Library. Origin receipts remain with the
+original store.
+
+A supported public workload with a verified boolean inverse accepts
+`POST /api/{workload}/undo` with an `id` and `originalEventId`. Checklist
+and Equipment Inventory exercise this route. The
+host keeps receipts for this operation separately from authored verbs.
+For Checklist it restores the `done` column through the ordinary `check` handler,
+with the undo caller's current writer authorization and its own durable
+receipt. A newer patch to the row produces a retained skipped outcome,
+even if a later writer put the same value back. The original receipt and
+any other rows remain intact. The guard reads at most 257 recent batch
+records from the selected partition’s indexed history. New committed changes
+record their actual before and after Boolean by admission ingress in that
+same transaction. The guard uses that record to undo one direct caller event
+from a shared batch, including after restart. Any later same-batch change
+to its row causes a skip even if the Boolean has returned to the original
+result. Older batches without these records remain eligible only for the
+prior singleton rule.
+
+The disposable two-writer HTTP fixture committed 64 distinct updates with
+16 concurrent requests. Across two debug-host runs the largest batch had
+14–15 updates, the burst took 100–352 ms, and the retained undo took 11–30 ms.
+The fixture restarts before and after undo and checks that the undone mark
+and its exact receipt survive. A native case exercises same-batch changes away
+from and back to the original value.
+
+Labeled stores, rules, remote and fenced admissions, and other plans are
+outside this fixture. Physical compaction of retained per-event evidence,
+general undo, redo, branch overlays, merge replay, and owner recovery remain
+open.
 
 ### M11.4 The transition tool
 
@@ -157,8 +269,8 @@ M11.1's parity harness and M11.6's skill exist.
   `patterns/` for today's compiler, so a rewrite cannot sit beside its
   original there. This package chooses a parallel root for rewrites,
   excludes it from today's collection, and adds it to the new checker's.
-  The four application patterns of the language lane's L.1 move there from
-  the language package. The skill gives the loop for one pattern: the
+  The four L.1 survey patterns live under `row-patterns/survey/`, beside the
+  executable rewrites in `row-patterns/playable/`. The skill gives the loop for one pattern: the
   checker, the static flow check, the plain evaluation, and then the
   parity harness against the original's tests. It is written under
   `docs/development/skill-authoring.md`.

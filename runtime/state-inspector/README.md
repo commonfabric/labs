@@ -374,3 +374,14 @@ read it.
   dimension of convergence.
 - A shared read-only materializer in memory v2 so reconstruction calls the
   engine directly instead of a parity-tested replica.
+
+### Compiled-row databases
+
+Run `cf inspect --json summary /path/to/rows.sqlite` on a local compiled-row
+database. The command detects the compiled schema and delegates to the
+checkout's `runtime/core/target/debug/commonfabric-row-server`. Build that
+binary with the [compiled-row server instructions](../core/server/README.md).
+The native operator summary takes a read-only SQLite snapshot. It reports
+instance revisions, stored row counts, plan digests, batch sequence bounds, and
+receipt statuses. Row contents and history details use separate operator
+interfaces.

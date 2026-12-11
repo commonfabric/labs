@@ -1,0 +1,178 @@
+{
+  "format": 1,
+  "lineage": "row-server-test/cabinet-directory",
+  "revision": 2,
+  "relations": [
+    {
+      "id": "13cef50e725b593ed32ac6ce8068f11c93baaf1a282966eca6439d895104779c",
+      "name": "admitted",
+      "write": "owner",
+      "read": "all",
+      "fields": [
+        {
+          "id": "2646be4e2c7dee025c083fec85db826f1c2bedc99b6b7e8ea9bb7c719a08c2b7",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "ccd467d8033d17b45da9b0c561ac744c952ace3f5b59b3c3f1881c580daa54f5",
+      "name": "owned",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "0aa4789f262a15bd98e9d2e018ac9f62cb49a36220efdf9889d64a0af379d133",
+          "name": "caption",
+          "storage": "caption",
+          "type": "string"
+        },
+        {
+          "id": "75eb057fbf24bc483d5fde3d5149710c2048370b86b4e149e1a6eb75cedb0642",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "84313fdf51fe80eafe66a69122ef824f0ca8d4e2027c06b027a03b805f3c8913",
+          "name": "token",
+          "storage": "token",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "24965af127be1761c40fc38b83fbcb2950bfc94b12056004a0986a9366cf15d7",
+      "name": "pins",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "67992070a1e445a0c059e80f7f64c004e89bd702b9ddbb650693e70e6205fccb",
+          "name": "cabinet",
+          "storage": "cabinet",
+          "type": "string"
+        },
+        {
+          "id": "8b2757b6b93d8887f3dd86e685e770a03f144a1ba74be2423b68161a25b4a6ab",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "id": "8dad63df7645460cc5fac1b4271d8597aba7732ff114f10f0591c728ad7fdcd1",
+      "name": "pointer",
+      "write": "self",
+      "read": "self",
+      "fields": [
+        {
+          "id": "32fcdd1f2285c67ab9ec1390e2064ce956b2afe2093d33f31ad6bd6b59faea6c",
+          "name": "cabinet",
+          "storage": "cabinet",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "b0d67b1618be14b9ff39038abe6fcf7728e95a3569dc5b7aaee15fd0c7fcc80a",
+      "path": [
+        "output",
+        "focused"
+      ]
+    },
+    {
+      "id": "5d2d776ffd705b67065cfd1a5abb58af64144c3d92f3babf1cc96968ee7646b7",
+      "path": [
+        "output",
+        "personal"
+      ]
+    },
+    {
+      "id": "f75a9c5e4d62b6b0bb1a04f61623c9857b932a3457fdd582018f96c6ae7ea606",
+      "path": [
+        "output",
+        "saved"
+      ]
+    },
+    {
+      "id": "d1b3aad2babf5e2ac2b80dff9b8a666518b64c772900901187c615d22e2b004f",
+      "path": [
+        "output",
+        "supplied"
+      ]
+    },
+    {
+      "id": "d73a96fced27153d502c80cd08ccff7d1151216c5bf226f2605655507796c5c7",
+      "path": [
+        "verb",
+        "choose"
+      ]
+    },
+    {
+      "id": "638ffb9bd71c108979cc12f412a2c26aed917bd2ecfe1ced69767de3922ff9e7",
+      "path": [
+        "verb",
+        "establish"
+      ]
+    },
+    {
+      "id": "9ea5da5ccecf4964df78390f2d60520a7c39570f4203de4c7062ddf93c112f8f",
+      "path": [
+        "verb",
+        "remember"
+      ]
+    },
+    {
+      "id": "89775f9532bfd1bbbbc95c71701e53ad7a6a8797d4ac134ad9d0154ae3837a0c",
+      "path": [
+        "write",
+        "choose",
+        "pointer"
+      ]
+    },
+    {
+      "id": "2491216c54c3fc579fc0c246ea0e4ec7be0fa3c206643a0f3e1b3a69368d5819",
+      "path": [
+        "write",
+        "establish",
+        "owned"
+      ]
+    },
+    {
+      "id": "ec7a965d157c0eda664e4e11dbd20f75539e6438872c6f7d4520d918caad7f15",
+      "path": [
+        "write",
+        "remember",
+        "pins"
+      ]
+    },
+    {
+      "id": "6548706f136b54eb4f9db4783b600ed636096c779c0e21905456df1ae7954749",
+      "path": [
+        "verb",
+        "relabel"
+      ]
+    },
+    {
+      "id": "4bb01f3dd6d0147965b7c83c62e719b8c64c95d139a9e6a67a3c34c1c7438ce1",
+      "path": [
+        "verb",
+        "retire"
+      ]
+    },
+    {
+      "id": "6057a546ea95ebb65ac11cbc1c9616ab0f7aedfc2d7b896163cb609345dfddd2",
+      "path": [
+        "write",
+        "relabel",
+        "owned"
+      ]
+    }
+  ]
+}
