@@ -3,6 +3,10 @@ import { parseDiff } from "../lib/view/diff.ts";
 import { buildDiffDocument, type DiffWorkspace } from "../lib/view/diffdoc.ts";
 import { diffSource } from "../lib/view/diffedit.ts";
 import { test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const NO_WS: DiffWorkspace = { resolve: () => null, read: () => null };
 

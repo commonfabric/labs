@@ -19,6 +19,10 @@ import { diffSource } from "../lib/view/diffedit.ts";
 import { renderLineColored } from "../lib/view/highlight.ts";
 import { columns } from "../lib/view/width.ts";
 import { test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const MARKDOWN = [
   "# **Title** &amp;",

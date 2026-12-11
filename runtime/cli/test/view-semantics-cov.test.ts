@@ -15,11 +15,17 @@ import {
   createSemantics,
 } from "../lib/view/languages/typescript/semantics.ts";
 import { buildDiffDocument } from "../lib/view/diffdoc.ts";
-import { diffSemanticsFor } from "../lib/view/languages/language.ts";
+import {
+  diffSemanticsFor,
+  prepareLanguages,
+} from "../lib/view/languages/language.ts";
 import type { DiffMaps, DiffWorkspace } from "../lib/view/diffdoc.ts";
 import { parseDiff } from "../lib/view/diff.ts";
 import type { Document } from "../lib/view/model.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const CWD = Deno.cwd();
 

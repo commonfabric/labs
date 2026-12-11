@@ -18,8 +18,14 @@ import { renderFrame, type ViewState } from "../lib/view/render.ts";
 import { stripAnsi } from "../lib/view/ansi.ts";
 import { frameTop } from "../lib/view/actions.ts";
 import { gitBlobName } from "./view-helpers.ts";
-import { languageForFile } from "../lib/view/languages/language.ts";
+import {
+  languageForFile,
+  prepareLanguages,
+} from "../lib/view/languages/language.ts";
 import { test } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const TWO_FILES = [
   "diff --git a/src/app.ts b/src/app.ts",

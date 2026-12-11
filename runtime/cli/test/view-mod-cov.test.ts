@@ -18,6 +18,10 @@ import { plainTextLanguage } from "../lib/view/languages/plain-text/language.ts"
 import { pythonLanguage } from "../lib/view/languages/python/language.ts";
 import { buildPreparedView, buildView, ViewError } from "../lib/view/mod.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 // These cases color Python through its synchronous entry points, which show
 // plain text until its parser has loaded.
