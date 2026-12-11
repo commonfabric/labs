@@ -18,7 +18,10 @@
  * person's own data it learns one of two outcomes: a value was released, or
  * none was, whatever the reason. A search that did not complete, that the
  * command host refused, or that read data which is not the person's alone is
- * an error and no outcome, as it is for `loom_search_released`. Of a released
+ * an error and no outcome, as it is for `loom_search_released`. Once a
+ * standing grant the run holds has ended, a need whose search read the
+ * person's sources comes to the error `consent-ended` instead of an outcome,
+ * and keeps its count. Of a released
  * value the main agent reads the closed forms, and holds every other string by
  * a value reference.
  */

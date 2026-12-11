@@ -4302,9 +4302,11 @@ applies them in this order:
    references, also carry the label of the main agent's context unchanged.
 
 A need whose search answered with the person's own data has one of two outcomes,
-`released` and `none`, and `none` does not say which step refused. Of a value
-released to the task, the main agent reads the closed forms (booleans, numbers,
-dates, enumeration members) and receives every other string as an opaque value
+`released` and `none`, and `none` does not say which step refused, unless a
+standing grant the run holds has ended: the need then comes to the refusal
+`consent-ended` instead, which keeps its count (step 2). Of a value released to
+the task, the main agent reads the closed forms (booleans, numbers, dates,
+enumeration members) and receives every other string as an opaque value
 reference. Of a value released to a site it reads nothing: every part of it is a
 reference, since it enters the value there blind. A value released to the task
 may be quoted to a research agent through `ask_agent`'s `values`, and entered on
