@@ -790,8 +790,9 @@ This module states no rule about what CFC decides. Two of its mechanisms
 depend on rows of
 [Rulings needed](08-labels-and-policy.md#rulings-needed) in Labels and
 policy: the plan verifier as the trusted component for flow precision
-(CORE-47), and writes through a reference (CORE-42). Until the first is
-ruled, every function's labels are computed dynamically.
+(CORE-47), and writes through a reference (CORE-42). The owner has ruled
+on both, so a function's labels may be derived statically where the
+verifier admits the derivation.
 
 ## Open questions
 

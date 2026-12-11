@@ -511,8 +511,8 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   event from a person passes.
 - **VIEW-68.** A firing carries the label of everything that triggered it,
   including a trigger that a later change in the same coalescing window
-  canceled. This is a ruling [Labels and policy](08-labels-and-policy.md)
-  needs.
+  canceled. The owner has ruled this
+  ([Rulings needed](08-labels-and-policy.md#rulings-needed)).
 - **VIEW-69.** A budget is fuel and effect requests per interval, kept per
   rule and per label class of the trigger, so firings on confidential rows
   cannot use up the budget of public ones. The budget is checked before the

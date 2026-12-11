@@ -232,8 +232,8 @@ declares one.
 The rule's commit is a durable write that a read caused, and the sink learns
 that someone looked, and when. Both are the row "a request issued by a
 derived value" in
-[Rulings needed](08-labels-and-policy.md#rulings-needed), and nothing in this
-section is built before that ruling.
+[Rulings needed](08-labels-and-policy.md#rulings-needed), which the owner
+has ruled.
 
 ### Streaming
 
