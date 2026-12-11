@@ -157,14 +157,6 @@ fn projection(key: &str, row: &Map<String, Value>) -> Result<Value> {
     }))
 }
 
-pub(super) fn is_archived(connection: &Connection, key: &str) -> Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=?1)",
-        )?
-        .query_row([key], |row| row.get(0))?)
-}
-
 pub(super) fn detail(
     connection: &Connection,
     program: &Program,

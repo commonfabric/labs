@@ -192,12 +192,14 @@ export declare function publicItemRoute(keyFormat: "key" | "number"): void;
 export declare function publicItemArchive(
   output: string,
   fields: readonly string[],
+  protection?: "immutable",
 ): void;
 export declare function publicItemArchive(
   output: string,
   fields: readonly string[],
   window: string,
   summaryFields: readonly string[],
+  protection?: "immutable",
 ): void;
 
 /** Orders a bounded public window by a stored integer clock and position. */

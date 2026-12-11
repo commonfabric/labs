@@ -17,6 +17,14 @@ pub(super) struct Projection {
     fields: Vec<String>,
     #[serde(default)]
     summary: Option<Summary>,
+    #[serde(default)]
+    protection: Option<Protection>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+enum Protection {
+    Immutable,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -46,11 +54,20 @@ fn safe_name(name: &str) -> bool {
         )
 }
 
+pub(super) fn contains(db: &Connection, workload: &str, key: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM row_item_archive WHERE workload=?1 AND row_key=?2)",
+        )?
+        .query_row(params![workload, key], |row| row.get(0))?)
+}
+
 impl Projection {
     pub(super) fn verify(value: &Value, lookup: &Lookup, program: &Program) -> Result<Self> {
         let invalid = || Failure::new(409, "Invalid public item archive projection");
         let projection: Self = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-        if !safe_name(&projection.output)
+        if (projection.protects_records() && program.predict)
+            || !safe_name(&projection.output)
             || lookup.includes(&projection.output)
             || !fields_are_safe(&projection.fields)
             || projection.summary.as_ref().is_some_and(|summary| {
@@ -96,6 +113,10 @@ impl Projection {
 
     pub(super) fn outputs(&self, name: &str) -> bool {
         self.output == name
+    }
+
+    pub(super) fn protects_records(&self) -> bool {
+        self.protection == Some(Protection::Immutable)
     }
 
     pub(super) fn child_count(

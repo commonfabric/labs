@@ -162,6 +162,7 @@ pub(crate) struct Program {
     pub(crate) display: Arc<Value>,
     pub(crate) session_plan: Option<Arc<SessionPlan>>,
     pub(crate) session_inputs: Vec<String>,
+    pub(crate) session_transfers: BTreeMap<String, upgrade::session_state::Transfer>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     public_item_window: Option<Box<public_item_window::Window>>,
@@ -365,6 +366,7 @@ impl Program {
             display: Arc::default(),
             session_plan: None,
             session_inputs: Vec::new(),
+            session_transfers: BTreeMap::new(),
             reference_lookup: None,
             public_record: None,
             public_item_window: None,
@@ -1953,11 +1955,32 @@ fn apply_event(
     }: CommitResources<'_>,
 ) -> Result<Turn> {
     let raw = &admission.event;
+    let transfer = program.session_transfers.contains_key(&raw.action);
     if let Some(plan) = &program.session_plan {
-        if program.session_inputs.is_empty() || plan.source["events"].get(&raw.action).is_some() {
+        if program.session_inputs.is_empty()
+            || !transfer && plan.source["events"].get(&raw.action).is_some()
+        {
             return Err(Failure::new(400, "The action runs in the current tab"));
         }
         upgrade::session_state::require_plain_scope(tx, scope)?;
+    }
+    if transfer
+        && (input.is_some()
+            || admission.incoming.is_some()
+            || admission.fence.is_some()
+            || admission.attachments.is_some()
+            || !raw.args.as_object().is_some_and(|args| {
+                args.len() == 1
+                    && args
+                        .get("$session")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.len() <= 4096)
+            }))
+    {
+        return Err(Failure::new(
+            400,
+            "Supply the tab draft as explicit event input",
+        ));
     }
     let attachments = admission.attachments.as_ref();
     let composition = chat_files::admit(tx, program, &raw.action, attachments.is_some())?;
@@ -2050,6 +2073,11 @@ fn apply_event(
         }
     }
     .to_string();
+    let request = if transfer {
+        hash(request.as_bytes())
+    } else {
+        request
+    };
     let receipt_sql = "SELECT request,status,response FROM receipts
                         WHERE workload=? AND scope=? AND actor=? AND action=? AND event_id=?";
     let prior: Option<(String, u16, String)> = if undo.is_some() {
@@ -2120,13 +2148,22 @@ fn apply_event(
     log.image.get_mut().at(name, scope, revision);
     let has_topic_activity =
         name == "topics" && scope.is_empty() && topics_activity::supported(program);
-    let topic_edit =
-        name == "topics" && scope.is_empty() && topics_activity::is_edit(program, &event.action);
+    let protected_archive = program
+        .item_archive
+        .as_ref()
+        .filter(|archive| archive.protects_records())
+        .zip(program.public_record.as_ref())
+        .filter(|_| scope.is_empty());
+    let watched_relation = protected_archive.map(|(_, lookup)| lookup.relation());
+    let topic_edit = protected_archive.is_none()
+        && name == "topics"
+        && scope.is_empty()
+        && topics_activity::is_edit(program, &event.action);
     let archived_edit = topic_edit
         && args
             .get("topicId")
             .and_then(Value::as_str)
-            .map(|key| topics_search::is_archived(tx, key))
+            .map(|key| item_archive::contains(tx, name, key))
             .transpose()?
             .unwrap_or(false);
     let time = if program.compiled.event_uses_admission_time(action)
@@ -2141,6 +2178,7 @@ fn apply_event(
     } else {
         None
     };
+    let attempted = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let (output, request_site) = if skipped {
         (json!({"ok":true,"patches":[]}), None)
     } else if undo.is_some() && !restored {
@@ -2167,6 +2205,7 @@ fn apply_event(
                 program,
                 workload: name,
                 scope,
+                write_trace: watched_relation.map(|relation| (relation, &attempted)),
                 layouts: &program.layouts,
                 image: &log.image,
                 admitted_room: room_target
@@ -2202,6 +2241,15 @@ fn apply_event(
             || has_cfc_metadata(tx)?)
     {
         output["error"]["message"] = json!("Event precondition failed");
+    }
+    for key in attempted.into_inner() {
+        if output["ok"] != true {
+            break;
+        }
+        if item_archive::contains(tx, name, &key)? {
+            output = json!({"ok":false,"error":{"code":"refused","message":"Event precondition failed"}});
+            break;
+        }
     }
     if output["ok"] == true
         && scope.is_empty()

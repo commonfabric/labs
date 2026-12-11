@@ -134,11 +134,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
   let proseReferences: Lowering["publicItemProseReferences"];
   let childWindow: Lowering["publicItemChildWindow"];
   let editedWindow: Lowering["publicItemEditedWindow"];
-  let itemArchive: {
-    output: string;
-    fields: string[];
-    summary?: { window: string; fields: string[] };
-  } | undefined;
+  let itemArchive: Lowering["publicItemArchive"];
   let recordLookup: Lowering["publicRecordLookup"];
   let textIndex: { relation: string; referenceField: string } | undefined;
   let mixedLayout:
@@ -284,11 +280,15 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
       fields: string[],
       window?: string,
       summaryFields?: string[],
+      protection?: "immutable",
     ) => {
       assert(itemArchive === undefined);
       itemArchive = { output, fields };
       if (window !== undefined && summaryFields !== undefined) {
         itemArchive.summary = { window, fields: summaryFields };
+        if (protection) itemArchive.protection = protection;
+      } else if (window === "immutable") {
+        itemArchive.protection = window;
       }
     },
     publicRecordLookup: (
@@ -761,6 +761,31 @@ const topics: Fixture = {
 };
 
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/dispatch-transforms.tsx", import.meta.url),
+    tables: { decisions: "public" },
+    events: [
+      ["ada", "dispatch", {
+        id: "nothing",
+        loads: [{ code: "A", units: 1 }],
+        reserve: 2,
+      }],
+      ["bea", "dispatch", {
+        id: "loads",
+        loads: [
+          { code: "   ", units: 0 },
+          { code: " North ", units: 3 },
+          { code: "East", units: 5 },
+        ],
+        reserve: 2,
+      }],
+      ["ada", "dispatch", {
+        id: "empty-label",
+        loads: [{ code: " ", units: 1 }],
+        reserve: 0,
+      }],
+    ],
+  },
   {
     source: new URL("./fixtures/dispatch-choices.ts", import.meta.url),
     tables: { parcels: "public", decisions: "public" },

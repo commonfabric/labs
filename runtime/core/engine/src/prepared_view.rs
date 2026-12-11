@@ -217,17 +217,14 @@ pub(super) fn evaluate_view(
     let Expr::Object(fields) = view else {
         return eval(context, view);
     };
-    let view = fields
-        .iter()
-        .enumerate()
-        .map(|(index, (name, value))| {
-            let evaluated = shared
-                .and_then(|shared| shared.get(&index))
-                .cloned()
-                .unwrap_or_else(|| evaluate_field(context, name, value))?;
-            Ok((name.clone(), evaluated))
-        })
-        .collect::<Result<_>>()?;
+    let mut view = crate::Row::new();
+    for (index, (name, value)) in fields.iter().enumerate() {
+        let evaluated = shared
+            .and_then(|shared| shared.get(&index))
+            .cloned()
+            .unwrap_or_else(|| evaluate_field(context, name, value))?;
+        view.insert(name.clone(), evaluated);
+    }
     Ok(Value::Object(view))
 }
 

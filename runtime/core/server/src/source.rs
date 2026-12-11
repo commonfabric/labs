@@ -66,7 +66,7 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
                 .and_then(|stage| stage.source["events"].as_object()),
         )
         .flat_map(|events| events.keys());
-    for name in names {
+    for name in names.collect::<std::collections::BTreeSet<_>>() {
         let Some(fields) = program.display["verbs"][name]["args"].as_object() else {
             continue;
         };
@@ -93,6 +93,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
         descriptor["sessionPlan"] = plan.source.clone();
         if !program.session_inputs.is_empty() {
             descriptor["sessionInputs"] = json!(program.session_inputs);
+        }
+        if !program.session_transfers.is_empty() {
+            descriptor["sessionTransfers"] = json!(program.session_transfers);
         }
     }
     if let Some(binding) = program.file_controls() {

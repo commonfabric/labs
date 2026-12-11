@@ -400,6 +400,7 @@ export const capturedHistory = publicItemArchive(
   ],
   "topics",
   ["authorName", "createdAt", "lastActivityAt", "commentCount"],
+  "immutable",
 );
 
 export const selectedTopicLinks = publicItemChildWindow(

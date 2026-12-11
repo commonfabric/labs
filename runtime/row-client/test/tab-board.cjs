@@ -7,6 +7,21 @@ async function check(origin) {
   });
   try {
     const context = await browser.newContext();
+    await context.addInitScript(() => {
+      const Worker = globalThis.Worker;
+      globalThis.tabTransfers = [];
+      globalThis.Worker = class extends Worker {
+        postMessage(message, ...rest) {
+          if (message.kind === "session") {
+            globalThis.tabTransfers.push({
+              plan: Boolean(message.plan),
+              inputs: Object.keys(message.inputs ?? {}),
+            });
+          }
+          super.postMessage(message, ...rest);
+        }
+      };
+    });
     const first = await context.newPage();
     const second = await context.newPage();
     const route = new URL("/default/tab-board", origin).href;
@@ -47,6 +62,15 @@ async function check(origin) {
     await group(second, "North").waitFor();
     await title(second, "Southern seed").waitFor({ state: "detached" });
     assert.deepEqual(writes, []);
+    await choose(first, "North");
+    await title(first, "Northern seed").waitFor();
+    await choose(first, "South");
+    await title(first, "Southern seed").waitFor();
+    assert.deepEqual(await first.evaluate(() => globalThis.tabTransfers), [
+      { plan: true, inputs: ["records"] },
+      { plan: false, inputs: [] },
+      { plan: false, inputs: [] },
+    ]);
 
     await second.getByRole("textbox", { name: "Record title" }).fill(
       "New on both tabs",
@@ -54,6 +78,13 @@ async function check(origin) {
     await second.getByRole("textbox", { name: "Group" }).fill("South");
     await second.getByRole("button", { name: "File record" }).click();
     await title(first, "New on both tabs").waitFor();
+    assert.deepEqual(
+      await first.evaluate(() => globalThis.tabTransfers.at(-1)),
+      {
+        plan: true,
+        inputs: ["records"],
+      },
+    );
     await group(second, "North").waitFor();
     await title(second, "New on both tabs").waitFor({ state: "detached" });
     await choose(second, "South");

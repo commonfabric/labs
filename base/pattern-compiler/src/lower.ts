@@ -234,7 +234,8 @@ function usesInput(node: unknown): boolean {
   const object = node as Record<string, unknown>;
   return object.$ === "input" || object.$ === "inputPresent" ||
     object.$ === "arrayIncludes" || object.$ === "arraySome" ||
-    object.$ === "arrayEvery" || object.op === "eachInput" ||
+    object.$ === "arrayEvery" || object.$ === "arrayMap" ||
+    object.$ === "arrayFilter" || object.op === "eachInput" ||
     Object.values(object).some(usesInput);
 }
 
@@ -327,7 +328,7 @@ export class Lowering {
     return [...this.#sessionScalars.keys()].sort();
   }
   #arrayCallbackDepth = 0;
-  #capturesArrayPredicates = false;
+  #capturesArrayCallbacks = false;
   #capturesLocalArrays = false;
   readonly verbInputs: Record<
     string,
@@ -392,6 +393,7 @@ export class Lowering {
     output: string;
     fields: string[];
     summary?: { window: string; fields: string[] };
+    protection?: "immutable";
   };
   publicRecordLookup?: {
     window: string;
@@ -1035,20 +1037,27 @@ export class Lowering {
             continue;
           }
           if (
-            this.#isCall(
-              declaration.initializer,
-              "publicItemArchive",
-              prototype,
-              2,
-            ) || this.#isCall(
-              declaration.initializer,
-              "publicItemArchive",
-              prototype,
-              4,
-            )
+            [2, 3, 4, 5].some((length) =>
+              this.#isCall(
+                declaration.initializer!,
+                "publicItemArchive",
+                prototype,
+                length,
+              )
+            ) && ts.isCallExpression(declaration.initializer)
           ) {
-            const [output, projection, window, summary] =
-              declaration.initializer.arguments;
+            const args = declaration.initializer.arguments;
+            const [output, projection] = args;
+            const window = args.length >= 4 ? args[2] : undefined;
+            const summary = args.length >= 4 ? args[3] : undefined;
+            const protection = args.length % 2 === 1 ? args.at(-1) : undefined;
+            if (
+              protection &&
+              (!ts.isStringLiteral(protection) ||
+                protection.text !== "immutable")
+            ) {
+              refuse(protection, 'Use the "immutable" archive protection');
+            }
             if (this.publicItemArchive) {
               refuse(declaration, "Declare one public item archive");
             }
@@ -1100,13 +1109,14 @@ export class Lowering {
                 output: name,
                 fields,
                 summary: {
-                  window: this.#referenceName(window),
+                  window: this.#referenceName(window!),
                   fields: summaryFields,
                 },
               };
             } else {
               this.publicItemArchive = { output: name, fields };
             }
+            if (protection) this.publicItemArchive.protection = "immutable";
             continue;
           }
           if (
@@ -3042,15 +3052,19 @@ export class Lowering {
       this.#inputPath(node, bindings, event);
   }
 
-  #arrayPredicate(
+  #arrayCallback(
     node: ts.CallExpression,
     bindings: Bindings,
     event: ts.Symbol | undefined,
   ): Expr | undefined {
-    const all = this.#libraryMethod(node, "every");
+    if (!ts.isPropertyAccessExpression(node.expression)) return undefined;
+    const method = node.expression.name.text;
+    const maps = method === "map";
+    const filters = method === "filter";
+    if ((maps || filters) && !event) return undefined;
     if (
-      (!all && !this.#libraryMethod(node, "some")) ||
-      !ts.isPropertyAccessExpression(node.expression)
+      (!maps && !filters && method !== "every" && method !== "some") ||
+      !this.#libraryMethod(node, method)
     ) return undefined;
     const receiver = node.expression.expression;
     const type = this.#checker.getTypeAtLocation(receiver);
@@ -3058,24 +3072,37 @@ export class Lowering {
       return undefined;
     }
     const source = this.#arraySource(receiver, bindings, event);
+    if (!source && (maps || filters)) return undefined;
     if (
       !source || node.questionDotToken || node.expression.questionDotToken ||
       node.arguments.length !== 1
     ) {
-      return refuse(node, "Use one predicate on a declared event array");
+      return refuse(node, "Use one callback on a checked local or event array");
+    }
+    if (filters) {
+      const element = this.#checker.getIndexTypeOfType(
+        type,
+        ts.IndexKind.Number,
+      );
+      if (!element || !isHandlerScalar(element)) {
+        return refuse(receiver, "Filter an array of scalar values");
+      }
     }
     const predicate = callback(node.arguments[0]);
     const [parameter] = predicate.parameters;
+    const result = this.#checker.getTypeAtLocation(predicate.body);
     if (
       predicate.parameters.length > 1 || ts.isBlock(predicate.body) ||
-      !this.#checker.isTypeAssignableTo(
-        this.#checker.getTypeAtLocation(predicate.body),
+      !(maps ? isHandlerScalar(result) : this.#checker.isTypeAssignableTo(
+        result,
         this.#checker.getBooleanType(),
-      )
+      ))
     ) {
       return refuse(
         predicate,
-        "Return a Boolean expression using at most the element parameter",
+        maps
+          ? "Return a scalar expression using at most the element parameter"
+          : "Return a Boolean expression using at most the element parameter",
       );
     }
     if (this.#arrayCallbackDepth >= 4) {
@@ -3099,11 +3126,17 @@ export class Lowering {
         return refuse(parameter, "Bind the element or its named record fields");
       }
     }
-    this.#capturesArrayPredicates = true;
+    this.#capturesArrayCallbacks = true;
     this.#arrayCallbackDepth++;
     try {
       return {
-        $: all ? "arrayEvery" : "arraySome",
+        $: maps
+          ? "arrayMap"
+          : filters
+          ? "arrayFilter"
+          : method === "every"
+          ? "arrayEvery"
+          : "arraySome",
         source,
         predicate: this.#expr(predicate.body, scope, event),
       };
@@ -4804,7 +4837,7 @@ export class Lowering {
     }
     if (ts.isCallExpression(node)) {
       const result = this.#quantifier(node, bindings, event) ??
-        this.#arrayPredicate(node, bindings, event);
+        this.#arrayCallback(node, bindings, event);
       if (result) return result;
     }
     if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
@@ -5783,12 +5816,12 @@ export class Lowering {
     if (this.#usesWriteHelper(body.body)) {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
-    this.#capturesArrayPredicates = false;
+    this.#capturesArrayCallbacks = false;
     this.#capturesLocalArrays = false;
     this.#capturesNaturalRows = false;
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
-    return this.#capturesLocalArrays || this.#capturesArrayPredicates ||
+    return this.#capturesLocalArrays || this.#capturesArrayCallbacks ||
         this.#capturesNaturalRows ||
         readsAfterWrite(instructions, new Set())
       ? this.#steps(body.body, state, eventSymbol, 0)
@@ -6026,12 +6059,22 @@ export class Lowering {
               block.set(symbol, { kind: "localArray", slot: alias.slot });
               continue;
             }
-            if (ts.isArrayLiteralExpression(initializer)) {
+            const transform = ts.isCallExpression(initializer) &&
+                (this.#libraryMethod(initializer, "map") ||
+                  this.#libraryMethod(initializer, "filter"))
+              ? this.#arrayCallback(initializer, block, event)
+              : undefined;
+            if (
+              ts.isArrayLiteralExpression(initializer) ||
+              transform !== undefined
+            ) {
               if (
-                initializer.elements.length > 128 ||
-                initializer.elements.some((item) =>
-                  ts.isOmittedExpression(item) || ts.isSpreadElement(item) ||
-                  !isHandlerScalar(this.#checker.getTypeAtLocation(item))
+                ts.isArrayLiteralExpression(initializer) && (
+                  initializer.elements.length > 128 ||
+                  initializer.elements.some((item) =>
+                    ts.isOmittedExpression(item) || ts.isSpreadElement(item) ||
+                    !isHandlerScalar(this.#checker.getTypeAtLocation(item))
+                  )
                 )
               ) {
                 return refuse(
@@ -6047,9 +6090,11 @@ export class Lowering {
                     "Use at most 32 in-scope handler locals",
                   );
                 }
-                const value = initializer.elements.map((item) =>
-                  this.#expr(item, block, event)
-                );
+                const value = ts.isArrayLiteralExpression(initializer)
+                  ? initializer.elements.map((item) =>
+                    this.#expr(item, block, event)
+                  )
+                  : transform!;
                 output.push(this.#located({ op: "capture", value }, local));
               }
               block.set(symbol, { kind: "localArray", slot: nextSlot ?? 0 });

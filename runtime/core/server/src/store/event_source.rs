@@ -4,7 +4,10 @@ use commonfabric_core_engine::{RowSource, iteration_row_bytes};
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity};
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub(super) struct EventSource<'a> {
     pub tx: &'a Transaction<'a>,
@@ -14,6 +17,7 @@ pub(super) struct EventSource<'a> {
     pub image: &'a std::cell::RefCell<super::image::PartitionImage>,
     pub workload: &'a str,
     pub scope: &'a str,
+    pub write_trace: Option<(&'a str, &'a RefCell<BTreeSet<String>>)>,
     pub admitted_room: Option<(&'a str, &'a str, &'a str)>,
     pub layouts: &'a BTreeMap<String, super::collection_layout::Layout>,
 }
@@ -42,6 +46,14 @@ impl EventSource<'_> {
 }
 
 impl RowSource for EventSource<'_> {
+    fn trace_write(&self, relation: &str, key: &str) {
+        if let Some((watched, trace)) = self.write_trace
+            && relation == watched
+        {
+            trace.borrow_mut().insert(key.to_owned());
+        }
+    }
+
     fn mint_created(&self, site: &str, ordinal: u64) -> Result<Option<String>, String> {
         let mut bytes = [0; 32];
         for (index, byte) in bytes.iter_mut().enumerate() {

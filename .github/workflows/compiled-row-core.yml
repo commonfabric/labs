@@ -268,6 +268,8 @@ jobs:
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/tab_draft.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/tab_board.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/dispatch_transforms.py target/debug/commonfabric-row-server
+          python3 -B server/tests/tab_send.py target/debug/commonfabric-row-server
           python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
           python3 -B server/tests/item_route.py target/debug/commonfabric-row-server
           python3 -B server/tests/related_collection.py target/debug/commonfabric-row-server

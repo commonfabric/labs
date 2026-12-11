@@ -46,6 +46,7 @@ fn artifact(old: bool) -> Artifact {
     Artifact {
         session_plan: None,
         session_inputs: Vec::new(),
+        session_transfers: BTreeMap::new(),
         plan: json!({
             "tables":{"entries":{"fields":fields,"write":"issuer","read":"all"}},
             "initial":{},

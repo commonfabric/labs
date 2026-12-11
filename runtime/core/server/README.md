@@ -149,7 +149,10 @@ An optional `publicItemArchive(output, fields)` projects named fields from
 captured public metadata under an item output of the author's choice. The host
 reads the archive by workload and exact key after checking the current public
 record. A captured entry cannot make an absent row discoverable or create edit
-authority. The archive is operator-provisioned by the stopped snapshot fixture,
+authority. A final `"immutable"` argument protects captured records from writes
+to the declared relation. Admission checks the attempted keys before dropping
+redundant patches, so assigning a captured record its current value also refuses
+the event. The archive is operator-provisioned by the stopped snapshot fixture,
 with no mutation endpoint. Converted archives share a table keyed by workload
 and row. The release catalog explicitly attaches the compatibility projection
 for today's Topics discussion and links separately from its authored archive

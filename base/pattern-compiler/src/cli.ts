@@ -107,6 +107,7 @@ if (source === "--array-kernel" && option && value === undefined) {
         ? {
           sessionPlan: session.client,
           ...(session.inputs.length ? { sessionInputs: session.inputs } : {}),
+          ...(session.transfers ? { sessionTransfers: session.transfers } : {}),
         }
         : {}),
       fieldLock,

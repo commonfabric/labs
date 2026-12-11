@@ -61,7 +61,46 @@ fn ordinary_steps(steps: &Value) -> bool {
     })
 }
 
-pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Result<Value> {
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Transfer {
+    relation: String,
+    fallback: String,
+}
+
+fn restore_arguments(value: &mut Value, transfer: &Transfer) -> Result<usize> {
+    if value["$"] == "arg" {
+        if *value != json!({"$":"arg","name":"$session"}) {
+            return Err(invalid());
+        }
+        let table = &transfer.relation;
+        *value = json!({
+            "$":"if",
+            "test":{"$":"exists","table":table,"key":{"$":"actor"}},
+            "then":{"$":"get","table":table,"key":{"$":"actor"},"field":"value"},
+            "else":transfer.fallback,
+        });
+        return Ok(1);
+    }
+    match value {
+        Value::Object(fields) => fields
+            .values_mut()
+            .map(|value| restore_arguments(value, transfer))
+            .sum(),
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|value| restore_arguments(value, transfer))
+            .sum(),
+        _ => Ok(0),
+    }
+}
+
+pub(super) fn verify_plan(
+    plan: &Value,
+    host: &Value,
+    inputs: &[String],
+    transfers: &std::collections::BTreeMap<String, Transfer>,
+) -> Result<Value> {
     if plan.to_string().len() > 32_768
         || inputs.len() > 4
         || !inputs.windows(2).all(|pair| pair[0] < pair[1])
@@ -138,7 +177,7 @@ pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Resu
     }
 
     if inputs.is_empty() {
-        if *host != json!({"tables":{},"events":{},"view":{}}) {
+        if !transfers.is_empty() || *host != json!({"tables":{},"events":{},"view":{}}) {
             return Err(invalid());
         }
         return Ok(plan.clone());
@@ -147,17 +186,49 @@ pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Resu
     let host_events = host["events"].as_object().ok_or_else(invalid)?;
     if host["tables"] != Value::Object(durable)
         || host["view"] != Value::Object(views)
-        || host_events.keys().any(|name| local.contains_key(name))
+        || host_events
+            .keys()
+            .any(|name| local.contains_key(name) != transfers.contains_key(name))
         || !host_events.values().all(ordinary_steps)
     {
         return Err(invalid());
     }
     let mut combined = plan.clone();
     combined["initial"] = host["initial"].clone();
-    combined["events"]
-        .as_object_mut()
-        .unwrap()
-        .extend(host_events.clone());
+    let mut events = host_events.clone();
+    for (verb, transfer) in transfers {
+        let table = &transfer.relation;
+        if inputs.contains(table)
+            || tables
+                .get(table)
+                .is_none_or(|schema| schema["fields"]["value"] != "string")
+            || transfer.fallback.len() > 4096
+            || local.get(verb)
+                != Some(&json!([{
+                    "op":"put", "table":table, "key":{"$":"actor"}, "fields":{"value":""},
+                }]))
+            || host["eventInputs"].get(verb).is_some()
+            || plan["eventInputs"].get(verb).is_some()
+        {
+            return Err(invalid());
+        }
+        let steps = events.get_mut(verb).ok_or_else(invalid)?;
+        if restore_arguments(steps, transfer)? == 0 {
+            return Err(invalid());
+        }
+        steps
+            .as_array_mut()
+            .ok_or_else(invalid)?
+            .extend(local[verb].as_array().ok_or_else(invalid)?.clone());
+    }
+    combined["events"] = Value::Object(
+        local
+            .iter()
+            .filter(|(name, _)| !transfers.contains_key(*name))
+            .map(|(name, steps)| (name.clone(), steps.clone()))
+            .chain(events)
+            .collect(),
+    );
     if let Some(arguments) = host.get("eventInputs").and_then(Value::as_object) {
         if combined.get("eventInputs").is_none() {
             combined["eventInputs"] = json!({});
@@ -170,7 +241,17 @@ pub(super) fn verify_plan(plan: &Value, host: &Value, inputs: &[String]) -> Resu
     Ok(combined)
 }
 
-pub(super) fn verify_display(display: &Value, local: &Value, mixed: bool) -> Result<()> {
+pub(super) fn verify_display(
+    display: &Value,
+    local: &Value,
+    mixed: bool,
+    transfers: &std::collections::BTreeMap<String, Transfer>,
+) -> Result<()> {
+    let mut local = local.as_object().ok_or_else(invalid)?.clone();
+    for verb in transfers.keys() {
+        local.remove(verb);
+    }
+    let local = Value::Object(local);
     fn plain(value: &Value) -> bool {
         !value.is_object() && !value.is_array()
     }
@@ -297,7 +378,7 @@ pub(super) fn verify_display(display: &Value, local: &Value, mixed: bool) -> Res
                 "title" | "verbs" | "template" | "sourceModules" | "debug"
             )
         })
-    }) || !passive(&display["template"], local, false, false, mixed)
+    }) || !passive(&display["template"], &local, false, false, mixed)
     {
         return Err(invalid());
     }

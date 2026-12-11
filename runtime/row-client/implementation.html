@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 53 · Implementation progress</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 54 · Implementation progress</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -543,7 +543,7 @@
             <tr>
               <th scope="row">Topics</th>
               <td><strong>Generic renderer.</strong> The Topics pattern renders board cards, search, discussion, links and related-topic choices. Older displays can still load the named adapter.</td>
-              <td>The active board declares who may edit an item and which activity fields its detail shows. New and imported boards maintain activity order in compiled handlers. Snapshot import, some search enrichment, Web-link writes, archive-edit checks and historical indexes still use Topics services.</td>
+              <td>The active board declares who may edit an item and which activity fields its detail shows. New and imported boards maintain activity order in compiled handlers. Archive immutability now uses the same declaration as Workshop Ledger. Snapshot import, some search enrichment, Web-link input validation and retained revisions still use Topics services.</td>
             </tr>
             <tr>
               <th scope="row">Home</th>
@@ -577,12 +577,18 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>The row checker accepts <strong>43 / 43 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. 445 originals still report unresolved imports. The checker named 276 excluded constructs across 99 originals. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Read the census and its limits</a>.</p>
+        <p>The row checker accepts <strong>44 / 44 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. 445 originals still report unresolved imports. The checker named 276 excluded constructs across 99 originals. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Read the census and its limits</a>.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
+        </ul>
+        <h3>Build 54</h3>
+        <ul>
+          <li><strong>Recover a draft after a refused send.</strong> In Tab Send, keep text beginning with “Refuse ” and click Send draft. It returns after refusal. Send other text to commit it. <a href="/default/tab-send">Open Tab Send</a> · <a href="/source/tab-send">Read the handler</a>.</li>
+          <li><strong>Review a shipment.</strong> Dispatch Planner maps records into quantities and names, filters available loads, and saves the result. The installed pattern accepts up to 128 input records. <a href="/default/dispatch-transforms">Open Dispatch Planner</a>.</li>
+          <li><strong>Protect an archived item by declaration.</strong> Topics and Workshop Ledger reject an edit to an archived record, even if the submitted value is unchanged. New records stay editable by their owners. <a href="/source/topics">Read the Topics source</a>.</li>
         </ul>
         <h3>Build 53</h3>
         <ul>
@@ -1006,7 +1012,7 @@
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m8-client.md">Milestone acceptance criteria</a>
           <!-- package assessment -->
           <ol class="package-list" aria-label="M8 work packages">
-            <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. An authenticated tab can render its default draft or its filtered collection before downloading Wasm. Protected action evidence and full protocol qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. An authenticated tab can render its filtered collection before downloading Wasm. The send fixture predicts the draft clear, restores refused text and retries a lost response with the same event ID. Protected action evidence and full protocol qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.2</span><span class="package-copy"><b>Templates</b> The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M8.3</span><span class="package-copy"><b>Bindings for existing components</b> Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens. FabriChat and Photo Notebook share checked row-file controls. The notebook fixture covers upload ownership, image preview, downloads and revocation.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.4</span><span class="package-copy"><b>Pending events</b> Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -1131,6 +1137,7 @@
         <h2>Evidence &amp; decision log</h2>
         <nav
           aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-draft-sends-array-transforms-and-archives.md">Build 54 send recovery, array transformations, archive admission and worker timings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-filter-and-local-arrays.md">Build 53 per-tab filters, local arrays and first-screen timings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Build 52 tab scope, direct item opens, census and CI findings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-default-topics-and-windows.md">Build 51 language features, Topics import and remaining host code</a>

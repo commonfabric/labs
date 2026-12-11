@@ -347,6 +347,8 @@ export function flowReport(
         case "arrayLength":
         case "arrayIndex":
         case "arraySome":
+        case "arrayMap":
+        case "arrayFilter":
         case "arrayEvery":
         case "stringSlice":
         case "stringSubstring":

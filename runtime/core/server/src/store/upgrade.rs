@@ -121,6 +121,8 @@ pub(crate) struct Artifact {
     session_plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     session_inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    session_transfers: BTreeMap<String, session_state::Transfer>,
     collections: Value,
     pub(crate) field_lock: Value,
     pub(crate) source: Option<String>,
@@ -1073,7 +1075,7 @@ impl Artifact {
         if let Some(session) = &self.session_plan {
             return self.verified_session(session, private_space);
         }
-        if !self.session_inputs.is_empty() {
+        if !self.session_inputs.is_empty() || !self.session_transfers.is_empty() {
             return Err(refused("A tab-local input needs a verified client plan"));
         }
         let mut program = Program::load(self.plan.clone(), private_space, predict)
@@ -1296,12 +1298,17 @@ impl Artifact {
         {
             return Err(invalid());
         }
-        let combined = session_state::verify_plan(session, &self.plan, &self.session_inputs)?;
+        let combined = session_state::verify_plan(
+            session,
+            &self.plan,
+            &self.session_inputs,
+            &self.session_transfers,
+        )?;
         let visible = Program::load(combined.clone(), false, false).map_err(|_| invalid())?;
         let lock = check_lock(&self.field_lock, &visible)?;
         check_child_sites(&lock, &visible)?;
         let display = self.display.as_ref().ok_or_else(invalid)?;
-        session_state::verify_display(display, &session["events"], mixed)?;
+        session_state::verify_display(display, &session["events"], mixed, &self.session_transfers)?;
         super::source_debug::verify(&visible, self.source.as_deref(), display)?;
         if !crate::template::check_display(display, &combined, None)?.is_empty() {
             return Err(invalid());
@@ -1330,6 +1337,7 @@ impl Artifact {
             .into(),
         );
         host.session_inputs.clone_from(&self.session_inputs);
+        host.session_transfers.clone_from(&self.session_transfers);
         Ok(host)
     }
 
@@ -1673,6 +1681,27 @@ fn classify_upgrade(
     old: &Lock,
     next: &Lock,
 ) -> Result<(Vec<Change>, Vec<String>)> {
+    if before
+        .item_archive
+        .as_ref()
+        .is_some_and(|archive| archive.protects_records())
+        && (after
+            .public_record
+            .as_ref()
+            .map(super::public_record::Lookup::relation)
+            != before
+                .public_record
+                .as_ref()
+                .map(super::public_record::Lookup::relation)
+            || after
+                .item_archive
+                .as_ref()
+                .is_none_or(|archive| !archive.protects_records()))
+    {
+        return Err(refused(
+            "An upgrade cannot remove checked archive protection",
+        ));
+    }
     if before.digest != after.digest
         && (before.compiled.kept_flat_map().is_some() || after.compiled.kept_flat_map().is_some())
     {

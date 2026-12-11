@@ -1098,6 +1098,10 @@ impl Mutation {
         } else {
             None
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(source) = inputs.source {
+            source.trace_write(name, key);
+        }
         if !same_row(existing, row.as_ref()) {
             if first_write {
                 let previous = existing.cloned();
@@ -1416,6 +1420,24 @@ fn with_scheduled(mut reply: Value, scheduled: Option<ScheduledEffect>) -> Value
 
 fn capture(context: &Context, expression: &Expr) -> Result<Value> {
     let mut remaining = None;
+    let mut debit = |value: &Value| {
+        let bytes = local_text_bytes(value);
+        if bytes > 0 {
+            let remaining = remaining.get_or_insert_with(|| {
+                let retained: usize = context.locals.iter().map(local_text_bytes).sum();
+                commonfabric_core_oplib::collections::MAX_VALUE_BYTES - retained
+            });
+            *remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| failure("invalid_value", "Handler local storage limit exceeded"))?;
+        }
+        Ok(())
+    };
+    if matches!(expression, Expr::ArrayCallback { method, .. } if method.returns_array()) {
+        let value = eval(context, expression)?;
+        debit(&value)?;
+        return Ok(value);
+    }
     let mut evaluate = |expression, scalar_array| {
         let value = eval(context, expression)?;
         if scalar_array && !expression::scalar(&value) {
@@ -1430,15 +1452,7 @@ fn capture(context: &Context, expression: &Expr) -> Result<Value> {
                 "Handler locals require a scalar value",
             ));
         }
-        if let Some(text) = value.as_str() {
-            let remaining = remaining.get_or_insert_with(|| {
-                let retained: usize = context.locals.iter().map(local_text_bytes).sum();
-                commonfabric_core_oplib::collections::MAX_VALUE_BYTES - retained
-            });
-            *remaining = remaining
-                .checked_sub(text.len())
-                .ok_or_else(|| failure("invalid_value", "Handler local storage limit exceeded"))?;
-        }
+        debit(&value)?;
         Ok(value)
     };
     if let Expr::Array(items) = expression {

@@ -21,8 +21,12 @@ The selected-item declaration binds issuer ownership and the activity
 projection. The generic item route uses those declarations for the edit
 affordance and activity fields. The event still checks ownership on the server.
 Repair Cards exercises the same item detail with different relation and field
-names. Archive mutation guards and Web-link writes still depend on Topics
-services.
+names. The archive declaration marks captured parent records immutable. The host
+checks attempted writes to the declared relation and rejects the entire event
+when a target is captured, including an otherwise unchanged write. Stopped
+adoption keeps the same executable digest and existing receipts. Retained older
+display locks keep their compatibility guard. Web-link admission and the
+original snapshot importer remain Topics-specific.
 
 The comments relation is issuer-owned. The writer session and the compiled
 topic-existence guard admit an append. Editing and retracting additionally

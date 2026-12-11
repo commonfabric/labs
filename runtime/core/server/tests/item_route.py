@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+from uuid import uuid4
 from urllib.parse import urlencode
 
 from http_acceptance import Actor, call
@@ -22,7 +23,7 @@ def fixture(directory):
     text = source.read_text().replace("  requestId,", "  publicItemArchive,\n  publicItemRoute,\n  publicRecordLookup,\n  requestId,")
     text = text.replace("items.putKey(compositeKey(issuer, requestId()),", "items.putKey(title === \"Calibration retained\" ? \"W-0041 / gauge\" : title,")
     text = text.replace(".toSorted((a, b) => compareRowKeys(a, b)).map", ".toSorted((a, b) => compareRowKeys(a, b)).slice(0, 3).map")
-    text = text.replace("export default pattern", 'export const records = publicRecordLookup("items", ["title"]);\nexport const route = publicItemRoute("key");\nexport const history = publicItemArchive("provenance", ["sourceStamp", "remarks"]);\n\nexport default pattern')
+    text = text.replace("export default pattern", 'export const records = publicRecordLookup("items", ["title"]);\nexport const route = publicItemRoute("key");\nexport const history = publicItemArchive("provenance", ["sourceStamp", "remarks"], "immutable");\n\nexport default pattern')
     text = text.replace('<section aria-label="Shared checklist">', '<section aria-label="Workshop records" data-item-list="">').replace("<h2>Shared checklist</h2>", "<h2>Workshop records</h2>")
     text = text.replace("<span>{item.title}</span>", '<a href="#workshop-ledger" data-item-key={item.$key}>Choose the gauge</a>')
     authored = directory / "workshop-ledger.tsx"
@@ -113,6 +114,14 @@ def run(binary, snapshot):
                     assert "Invalid public item archive projection" in str(error)
                 else:
                     raise AssertionError("A colliding or authority-shaped archive output was accepted")
+            forbidden = json.loads(artifact)
+            forbidden["display"]["publicItemArchive"]["protection"] = "follow"
+            try:
+                loader.install(operator, "default", "unknown-protection", json.dumps(forbidden))
+            except ValueError as error:
+                assert "Invalid public item archive projection" in str(error)
+            else:
+                raise AssertionError("An unknown archive protection was accepted")
             assert loader.install(operator, "default", "other-ledger", artifact)["installed"]
             writer = Actor(port)
             _, cookie = call(port, "/api/session?role=reader")
@@ -159,6 +168,20 @@ def run(binary, snapshot):
             call(port, href, status=401)
             call(port, "/api/item?workload=home&key=W-0041", reader, status=404)
 
+            writer.event("workshop-ledger", "check", {"id": "W-0041 / gauge", "done": False},
+                         status=422)
+            edit = {"id": "W-0041 / gauge", "done": True}
+            request_id = str(uuid4())
+            blocked = writer.event("workshop-ledger", "check", edit, event_id=request_id, status=422)
+            assert writer.event("workshop-ledger", "check", edit, event_id=request_id, status=422) == blocked
+            assert call(port, href, writer.cookie)[0]["item"] == item
+            writer.event("other-ledger", "check", edit)
+            assert writer.view("other-ledger")["items"][0]["done"]
+            writer.event("workshop-ledger", "add", {"title": "Writable gauge"})
+            writer.event("workshop-ledger", "check", {"id": "Writable gauge", "done": True})
+            assert next(row for row in writer.view("workshop-ledger")["items"]
+                        if row["$key"] == "Writable gauge")["done"]
+
             if not snapshot:
                 writer.event("topics", "file", {"title": "Captured archive topic", "body": "Archived source"})
                 with sqlite3.connect(database) as db:
@@ -173,6 +196,21 @@ def run(binary, snapshot):
                            WHERE a.workload='topics' ORDER BY t.number LIMIT 1"""
                     ).fetchone()
             key = json.dumps([number], separators=(",", ":"))
+            if not snapshot:
+                def activity_state(connection):
+                    return connection.execute(
+                        "SELECT relation,body FROM row_values WHERE workload='topics' "
+                        "AND scope='' AND row_key=? ORDER BY relation", (key,),
+                    ).fetchall()
+
+                with closing(sqlite3.connect(database)) as stored:
+                    before_attempt = activity_state(stored)
+                    assert any(relation == "activityClocks" for relation, _ in before_attempt)
+                    writer.event("topics", "renameTopic", {"topicId": key, "title": "Forbidden"}, status=422)
+                    writer.event("topics", "editTopicBody", {"topicId": key, "body": "Forbidden"}, status=422)
+                    writer.event("topics", "renameTopic",
+                                 {"topicId": key, "title": "Captured archive topic"}, status=422)
+                    assert activity_state(stored) == before_attempt
             old, _ = call(port, "/api/topic?" + urlencode({"key": key}), reader)
             current, _ = call(port, "/api/item?" + urlencode({"workload": "topics", "key": key}), reader)
             assert current.pop("actor")["role"] == "reader"

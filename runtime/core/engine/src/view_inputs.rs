@@ -107,7 +107,7 @@ impl ViewInputs {
                     self.visit(tables, fallback);
                 }
             }
-            Expr::ArrayPredicate { predicate, .. } => {
+            Expr::ArrayCallback { predicate, .. } => {
                 self.request = true;
                 self.visit(tables, predicate);
             }

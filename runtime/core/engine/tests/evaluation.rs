@@ -1171,6 +1171,46 @@ fn array_membership_distinguishes_missing_null_and_signed_zero() {
 }
 
 #[test]
+fn mapped_and_filtered_arrays_capture_order_and_refuse_invalid_outputs() {
+    let local = |slot| json!({"$":"local","slot":slot});
+    let element = json!({"$":"input","callback":0,"path":[]});
+    let mut plan = json!({
+        "tables":{"rows":{"fields":{"first":"integer","size":"integer"},"write":"writer"}},
+        "view":{},
+        "events":{"run":[
+            {"op":"capture","value":[3, 0, 1]},
+            {"op":"capture","value":{"$":"arrayMap","source":local(0),
+                "predicate":{"$":"add","left":element,"right":1}}},
+            {"op":"capture","value":{"$":"arrayFilter","source":local(1),
+                "predicate":{"$":"lt","left":1,"right":element}}},
+            {"op":"put","table":"rows","key":"row","fields":{
+                "first":{"$":"arrayIndex","source":local(2),"index":0,"fallback":-1},
+                "size":{"$":"arrayLength","source":local(2)}
+            }}
+        ]}
+    });
+    let attempt = |plan| {
+        let mut event = request("event", plan, json!({}), "ada", "writer");
+        event["event"] = json!("run");
+        event["id"] = json!("array");
+        evaluate(event)
+    };
+    assert_eq!(
+        attempt(plan.clone())["patches"][0]["row"],
+        json!({"first":4,"size":2})
+    );
+    plan["events"]["run"][2]["value"]["predicate"] = json!(1);
+    assert_eq!(attempt(plan.clone())["error"]["code"], "invalid_value");
+    plan["events"]["run"][2]["value"]["predicate"] = json!(true);
+    plan["events"]["run"][1]["value"]["predicate"] = json!({"bad":"object"});
+    assert_eq!(attempt(plan.clone())["error"]["code"], "invalid_plan");
+    plan["events"]["run"][1]["value"]["predicate"] = json!("x".repeat(24_000));
+    let exhausted = attempt(plan);
+    assert_eq!(exhausted["error"]["code"], "fuel_exhausted");
+    assert!(exhausted.get("patches").is_none());
+}
+
+#[test]
 fn dense_array_locals_require_bounded_scalars_and_handle_missing_indices() {
     let source = json!({"$":"local","slot":0});
     let access =

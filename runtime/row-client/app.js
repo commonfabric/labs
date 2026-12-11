@@ -764,7 +764,7 @@ function predict(name, room, id, action, args, state) {
   });
 }
 
-function mutate(action, args, key, afterSave, attachmentDraft) {
+function mutate(action, args, key, afterSave, attachmentDraft, afterRefusal) {
   if (actor?.role !== "writer") return;
   const name = workload;
   const room = instance;
@@ -815,6 +815,7 @@ function mutate(action, args, key, afterSave, attachmentDraft) {
     } catch (error) {
       state.pending = undefined;
       if (!error.refused) state.retry = send;
+      else afterRefusal?.();
       if (isCurrent(name, room)) {
         if (state.retry) showRetry(state);
         else showNotice(error.message, true);
@@ -840,6 +841,7 @@ function mutate(action, args, key, afterSave, attachmentDraft) {
     }
   }
   void send();
+  return true;
 }
 
 function showRetry(state) {
@@ -1321,13 +1323,11 @@ function linkCanonicalDestinations() {
 
 // The local core never sends a session event through the durable mutation path.
 let sessionWorker;
+let sessionWorkerInput;
 function runSession(state, local, event, args, reset) {
   if (!globalThis.Worker || local.pending) return;
   const frame = state.view;
-  const inputs = Object.fromEntries(local.inputs.map((table) => [
-    table,
-    Object.fromEntries(frame[table].map(({ $key, ...row }) => [$key, row])),
-  ]));
+  const previous = local.snapshot;
   let worker;
   try {
     worker = sessionWorker ??= new Worker("./wasm-worker.js", {
@@ -1342,6 +1342,12 @@ function runSession(state, local, event, args, reset) {
     return;
   }
   const id = crypto.randomUUID();
+  const cached = local.workerInput;
+  const reuse = cached && cached.token === sessionWorkerInput &&
+    cached.worker === worker &&
+    (!local.inputs.length || cached.frame === frame);
+  const token = reuse ? cached.token : id;
+  sessionWorkerInput = token;
   local.pending = id;
   local.frame = frame;
   function done(reply) {
@@ -1350,19 +1356,22 @@ function runSession(state, local, event, args, reset) {
     if (local.pending !== id) return;
     local.pending = undefined;
     if (state.localSession !== local || actor?.id !== local.actor) return;
+    if (local.snapshot !== previous) {
+      local.frame = undefined;
+      if (isCurrent(local.name, local.room)) render();
+      return;
+    }
     if (reply?.ok) {
+      local.workerInput = { token, worker, frame };
       if (local.failed && isCurrent(local.name, local.room)) showNotice();
       local.failed = false;
       if (event) {
-        local.snapshot = Object.fromEntries(
-          Object.entries(reply.snapshot).filter(([table]) =>
-            !local.inputs.includes(table)
-          ),
-        );
+        local.snapshot = reply.snapshot;
       }
       if (!local.inputs.length || state.view === frame) local.view = reply.view;
       reset?.(reply);
     } else {
+      if (sessionWorkerInput === token) sessionWorkerInput = undefined;
       local.failed = true;
       if (isCurrent(local.name, local.room)) {
         showNotice(
@@ -1387,13 +1396,52 @@ function runSession(state, local, event, args, reset) {
     kind: "session",
     id,
     identity: local.digest,
-    plan: local.plan,
+    token,
+    ...(reuse ? {} : {
+      plan: local.plan,
+      inputs: Object.fromEntries(
+        local.inputs.map((table) => [table, frame[table]]),
+      ),
+    }),
     request: {
       op: event ? "event" : "read",
       actor: { id: local.actor, role: "writer" },
-      snapshot: { ...inputs, ...local.snapshot },
+      snapshot: previous,
       ...(event && { id, event, args }),
     },
+  });
+}
+
+function sendSessionDraft(state, local, verb, transfer, reset) {
+  if (
+    actor?.role !== "writer" || !state.fresh || !local?.view ||
+    local.pending || state.pending || state.retry
+  ) return;
+  const snapshot = local.snapshot;
+  const view = local.view;
+  const frame = state.view;
+  const draft = snapshot[transfer.relation]?.[local.actor]?.value ??
+    transfer.fallback;
+  function restore() {
+    if (state.localSession !== local || actor?.id !== local.actor) return;
+    local.snapshot = snapshot;
+    if (state.view === frame) {
+      local.view = view;
+      return;
+    }
+    local.frame = undefined;
+    runSession(state, local);
+  }
+  runSession(state, local, verb, {}, () => {
+    if (!isCurrent(local.name, local.room)) {
+      restore();
+      return;
+    }
+    if (
+      !mutate(verb, { $session: draft }, undefined, reset, undefined, restore)
+    ) {
+      restore();
+    }
   });
 }
 
@@ -1522,6 +1570,18 @@ function render() {
     content,
     installed.descriptor,
     (verb, args, reset, attachments) => {
+      const transfers = installed.descriptor.sessionTransfers ?? {};
+      if (Object.hasOwn(transfers, verb)) {
+        sendSessionDraft(
+          state,
+          tabSession(state),
+          verb,
+          transfers[verb],
+          reset,
+        );
+        render();
+        return;
+      }
       if (Object.hasOwn(installed.descriptor.sessionPlan?.events ?? {}, verb)) {
         const current = tabSession(state);
         if (state.fresh && current?.view) {

@@ -168,7 +168,15 @@ North and a South record, and select a different group in each tab. Reader
 sessions can change their local filter. The source page links to both compiled
 stages. On a fresh tab the authenticated first frame includes the default group
 and its matching records. Later edits and changes to shared records run the
-compiled tab stage in the Wasm worker. Reloading clears the local choice.
+compiled tab stage in the Wasm worker. Reloading clears the local choice. A
+worker keeps the verified plan and the latest public inputs for the active tab
+view. Repeated filter changes send local values and draw from that frame. A new
+frame or scope supplies a fresh input to the worker.
+
+Tab Send uses a mixed handler to submit text and clear the current tab's draft.
+The clear appears while the durable request is pending. A refusal restores the
+captured local text. A transport retry uses the same submitted text and event
+ID. The durable message appears after commit.
 
 ## Templates and Topics search
 

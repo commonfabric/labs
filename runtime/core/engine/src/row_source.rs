@@ -22,6 +22,10 @@ pub trait RowSource {
     fn seek(&self, relation: &str, key: &str) -> std::result::Result<Option<Row>, String>;
     fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String>;
 
+    /// Observes a validated write before net-change coalescing.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn trace_write(&self, _relation: &str, _key: &str) {}
+
     /// Mints one identity for an admitted event's locked allocation site.
     fn mint_created(
         &self,

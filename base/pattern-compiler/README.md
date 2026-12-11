@@ -119,9 +119,9 @@ explicit form input or fixed literals.
 
 Both versions use a separate installation. A mixed plan can supply up to four
 public relations, at most 100 rows per relation and 64 KiB per frame. An
-oversize result is refused with no truncated fallback. Protected inputs,
-mixed-scope handlers, local inputs to rules or durable verbs, effects, and
-trusted or non-display sinks are outside this subset.
+oversize result is refused with no truncated fallback. Protected inputs, local
+inputs to rules, effects, and trusted or non-display sinks are outside this
+subset.
 
 Run
 `python3 -B runtime/core/server/tests/tab_draft.py /path/to/commonfabric-row-server --browser`
@@ -129,13 +129,22 @@ or
 `python3 -B runtime/core/server/tests/tab_board.py /path/to/commonfabric-row-server --browser`
 to exercise independent same-cookie tabs and host restart.
 
-A handler can initialize an immutable dense array of up to 128 scalar
-expressions, bind an alias, and use its length, membership, or a Boolean
-predicate with `some` and `every`. The values are captured once in source order.
-Indexing a captured array or a required scalar event array can supply an
-explicit `??` fallback. The
-[dispatch fixture](test/fixtures/dispatch-choices.ts) keeps an earlier parcel
-state even after the handler updates the parcel.
+[Tab send](../../row-patterns/samples/tab-send.tsx) reads a declared session
+draft, writes an ordinary public row, and ends with an unconditional clear of
+that same draft. The compiler lists the transferred string and emits a
+client-only clear. Wasm applies the clear while the request is outstanding. A
+refusal restores the earlier tab snapshot against the latest public frame. A
+transport retry repeats the captured input with the same request ID. Server
+admission treats the string as explicit writer-supplied input and retains a
+request fingerprint for replay. The public message changes after authoritative
+commit. Session rows stay in tab memory, which resets on reload.
+
+This send path supports one text draft, an empty-string clear, and an ordinary
+public durable handler. It uses the same plain-scope and display restrictions as
+Tab board. Run
+`python3 -B runtime/core/server/tests/tab_send.py /path/to/commonfabric-row-server`
+for delayed acceptance and refusal, an incoming durable update during the
+refusal, response loss after commit, and exact replay after restart.
 
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
@@ -348,6 +357,15 @@ index. Use up to 128 elements. Holes, spread, nested objects, and array mutation
 are outside this slice. The
 [dispatch choices fixture](test/fixtures/dispatch-choices.ts) reads an earlier
 captured state after changing the source row.
+
+Capture `.map` or `.filter` results in another `const` array. A `.map` callback
+takes a scalar or record element and returns a scalar expression. A `.filter`
+callback takes a scalar element and returns a Boolean. The operations preserve
+input order, use the same scoped captures as `.some` and `.every`, and bound the
+output by the input size. Retained text is metered as well as inspected text.
+The [dispatch planner](test/fixtures/dispatch-transforms.tsx) maps structured
+event records to quantities and labels, filters them, and reads the results by
+index.
 
 ## Handler iteration
 
@@ -651,3 +669,17 @@ imports before the compiler checks its handlers. Bodies without a reported
 diagnostic in a rejected module therefore have unknown individual status.
 Whole-module acceptance by the checker still requires separate native, Wasm and
 plain-source execution evidence for the plan census.
+
+## Immutable captured items
+
+A checked public item route can declare
+`publicItemArchive(output, fields,
+"immutable")`. Supply the existing window and
+summary fields before `"immutable"` when the archive also contributes a board
+summary. An authorized event that attempts to write a captured key in the
+declared record relation receives an ordinary durable refusal. All changes from
+that event are discarded, including writes to companion relations. The check
+uses one indexed lookup per distinct attempted record key in the current
+workload. Public read and writer authorization continue to come from the
+verified item route and executable plan. The declaration requires authoritative
+evaluation.

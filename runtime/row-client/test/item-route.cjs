@@ -52,7 +52,7 @@ async function profile(browser, cookie) {
       level: 2,
     });
     await board.waitFor();
-    const selected = page.getByRole("link", { name: "Choose the gauge" });
+    const selected = page.locator('[data-item-key="W-0041 / gauge"]');
     await selected.press("Enter");
     const detail = page.getByRole("region", { name: "Record detail" });
     await detail.getByText("Calibration retained", { exact: true }).waitFor();
@@ -72,7 +72,7 @@ async function profile(browser, cookie) {
     await page.goBack();
     await board.waitFor();
     assert.equal(await detail.count(), 0);
-    await page.getByRole("link", { name: "Choose the gauge" }).click();
+    await selected.click();
     await detail.getByText("Calibration retained", { exact: true }).waitFor();
     // A fragment navigation stays in this document but enters a different admission scope.
     const standalone = await context.newPage();

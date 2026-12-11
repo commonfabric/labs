@@ -102,15 +102,42 @@ async function prediction(core, request) {
   );
 }
 
+// A tab gesture carries its local snapshot. Public rows cross once per changed frame.
+let sessionInput;
 async function runSession(data) {
   const core = await (engine ??= loadCore("./core.wasm"));
-  if (installed.get(core) !== data.identity) {
-    installed.delete(core);
-    const checked = invoke(core, core.install, JSON.stringify(data.plan));
-    if (!checked.ok) throw new Error("Could not install the tab-local plan");
-    installed.set(core, data.identity);
+  if (data.plan) {
+    if (installed.get(core) !== data.identity) {
+      installed.delete(core);
+      const checked = invoke(core, core.install, JSON.stringify(data.plan));
+      if (!checked.ok) throw new Error("Could not install the tab-local plan");
+      installed.set(core, data.identity);
+    }
+    const rows = Object.fromEntries(
+      Object.entries(data.inputs).map(([table, members]) => [
+        table,
+        Object.fromEntries(members.map(({ $key, ...row }) => [$key, row])),
+      ]),
+    );
+    sessionInput = { token: data.token, rows };
   }
-  return invoke(core, core.evaluate_prepared, JSON.stringify(data.request));
+  if (
+    sessionInput?.token !== data.token || installed.get(core) !== data.identity
+  ) {
+    throw new Error("Missing the tab's public input frame");
+  }
+  const snapshot = { ...sessionInput.rows, ...data.request.snapshot };
+  const reply = invoke(
+    core,
+    core.evaluate_prepared,
+    JSON.stringify({ ...data.request, snapshot }),
+  );
+  if (reply.snapshot) {
+    for (const table of Object.keys(sessionInput.rows)) {
+      delete reply.snapshot[table];
+    }
+  }
+  return reply;
 }
 
 async function checkSearchTerms(id, query) {

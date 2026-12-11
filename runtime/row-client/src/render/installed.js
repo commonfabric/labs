@@ -464,7 +464,8 @@ function mountAuthored(
     },
     permitsAction: (local, verb) =>
       local ? Boolean(invokeLocal) : state.canWrite || (state.fresh &&
-        Object.hasOwn(descriptor.sessionPlan?.events ?? {}, verb)),
+        Object.hasOwn(descriptor.sessionPlan?.events ?? {}, verb) &&
+        !Object.hasOwn(descriptor.sessionTransfers ?? {}, verb)),
     toggleEditor(key, control) {
       if (
         typeof key !== "string" || !state.fresh || !state.canWrite ||

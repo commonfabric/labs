@@ -1,0 +1,57 @@
+{
+  "format": 1,
+  "lineage": "dispatch-transforms",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "e37fa6761d3552ae669ac009a89c6fa1741b4df088915a66b9eca7212dfca889",
+      "name": "decisions",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "945021cfd59af224d36bd6a939ea77fe842bf625b8a25244d93f3959d2c9946d",
+          "name": "count",
+          "storage": "count",
+          "type": "integer"
+        },
+        {
+          "id": "472c8b76f0ece15c825c9d618bb79da529d424de8b18d97f077a695c7eee279e",
+          "name": "first",
+          "storage": "first",
+          "type": "string"
+        },
+        {
+          "id": "4f2544820cc37f3eee2a9e9a595a6c46e8cea2aabdc8f7443d4245b71ad0a4c5",
+          "name": "next",
+          "storage": "next",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "38f29126af3700888ed86269c9e836b26ad26a78f06167b596ee15b4f19141cb",
+      "path": [
+        "output",
+        "decisions"
+      ]
+    },
+    {
+      "id": "2c8a4f26affabf836ac954dab1cdfabb3ce3044dae38e4adc62497f4d09c337b",
+      "path": [
+        "verb",
+        "dispatch"
+      ]
+    },
+    {
+      "id": "f3d6eb754db2977edff70e39a8c41767af04569d30821cbd44218774586d469d",
+      "path": [
+        "write",
+        "dispatch",
+        "decisions"
+      ]
+    }
+  ]
+}

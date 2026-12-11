@@ -52,11 +52,11 @@ pub(super) enum Expr {
         needle: Box<Self>,
         position: Option<Box<Self>>,
     },
-    ArrayPredicate {
+    ArrayCallback {
         source: ArrayInput,
         predicate: Box<Self>,
         slot: u8,
-        all: bool,
+        method: ArrayMethod,
     },
     ArrayRead {
         source: ArrayInput,
@@ -134,12 +134,12 @@ impl Expr {
         let valid = |expr: &Expr| expr.bounded_input_scalar(relation);
         match self {
             Self::Literal(value) => scalar(value),
-            Self::Arg(_) | Self::Input { .. } | Self::Local(_) | Self::ArrayPredicate { .. } => {
-                true
-            }
+            Self::Arg(_) | Self::Input { .. } | Self::Local(_) => true,
+            Self::ArrayCallback { method, .. } => !method.returns_array(),
             Self::Get { table, key, .. } if Some(table.as_str()) == relation => matches!(
                 key.as_ref(), Self::Input { access, presence: false } if access.reads_item()
             ),
+            Self::Text(value, TextOperation::Trim(_)) if relation.is_none() => valid(value),
             Self::Not(value) => valid(value),
             Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
                 valid(left) && valid(right)
@@ -158,6 +158,20 @@ impl Expr {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ArrayMethod {
+    Some,
+    Every,
+    Map,
+    Filter,
+}
+
+impl ArrayMethod {
+    pub(super) fn returns_array(self) -> bool {
+        matches!(self, Self::Map | Self::Filter)
     }
 }
 
@@ -848,10 +862,19 @@ fn lower_scoped(
                     .transpose()?,
             }
         }
-        "arraySome" | "arrayEvery" => {
-            use crate::event_inputs::{Callback, MAX_CALLBACK_DEPTH};
+        "arraySome" | "arrayEvery" | "arrayMap" | "arrayFilter" => {
+            use crate::event_inputs::{Callback, MAX_CALLBACK_DEPTH, Shape};
             verify_keys(object, &["$", "source", "predicate"])?;
             let (source, element) = ArrayInput::source(field(object, "source")?, locals, inputs)?;
+            let method = match operator {
+                "arraySome" => ArrayMethod::Some,
+                "arrayEvery" => ArrayMethod::Every,
+                "arrayMap" => ArrayMethod::Map,
+                _ => ArrayMethod::Filter,
+            };
+            if matches!(method, ArrayMethod::Filter) && !matches!(element, Shape::Scalar { .. }) {
+                return Err(invalid("Filter a required array of scalars"));
+            }
             let slot = inputs.callback.map_or(0, |frame| frame.slot + 1);
             if slot >= MAX_CALLBACK_DEPTH {
                 return Err(invalid("Event array callback nesting exceeds its bound"));
@@ -876,11 +899,11 @@ fn lower_scoped(
                     "Use only bounded scalar operations and captures in an event array predicate",
                 ));
             }
-            Expr::ArrayPredicate {
+            Expr::ArrayCallback {
                 source,
                 predicate: Box::new(predicate),
                 slot,
-                all: operator == "arrayEvery",
+                method,
             }
         }
         "arrayLength" | "arrayIndex" => {
@@ -1108,15 +1131,17 @@ fn clone_expression_value(context: &Context, value: &Value) -> Result<Value> {
     Ok(value.clone())
 }
 
-fn array_predicate(
+fn array_callback(
     context: &Context,
     source: &ArrayInput,
     predicate: &Expr,
     slot: u8,
-    all: bool,
+    method: ArrayMethod,
 ) -> Result<Value> {
     use crate::event_inputs::Callback;
     let values = source.read(context)?;
+    let all = matches!(method, ArrayMethod::Every);
+    let mut output = Vec::new();
     for value in values {
         spend_callback_fuel(context, 1)?;
         let callback = Callback {
@@ -1128,11 +1153,39 @@ fn array_predicate(
             callback: Some(&callback),
             ..*context
         };
-        if crate::boolean(&eval(&scoped, predicate)?)? != all {
-            return Ok(Value::Bool(!all));
+        let result = eval(&scoped, predicate)?;
+        match method {
+            ArrayMethod::Some | ArrayMethod::Every => {
+                if crate::boolean(&result)? != all {
+                    return Ok(Value::Bool(!all));
+                }
+            }
+            ArrayMethod::Map => {
+                charge_array_output(context, &result)?;
+                output.push(result);
+            }
+            ArrayMethod::Filter if crate::boolean(&result)? => {
+                charge_array_output(context, value)?;
+                output.push(value.clone());
+            }
+            ArrayMethod::Filter => {}
         }
     }
-    Ok(Value::Bool(all))
+    Ok(if method.returns_array() {
+        Value::Array(output)
+    } else {
+        Value::Bool(all)
+    })
+}
+
+fn charge_array_output(context: &Context, value: &Value) -> Result<()> {
+    if !scalar(value) {
+        return Err(failure(
+            "invalid_value",
+            "Array callbacks must retain scalar values",
+        ));
+    }
+    spend_callback_fuel(context, value.as_str().map_or(0, |text| text.len() as u64))
 }
 
 fn eval_array(context: &Context, items: &[Expr]) -> Result<Vec<Value>> {
@@ -1490,12 +1543,12 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             }
             evaluate(fallback)
         }
-        Expr::ArrayPredicate {
+        Expr::ArrayCallback {
             source,
             predicate,
             slot,
-            all,
-        } => array_predicate(context, source, predicate, *slot, *all),
+            method,
+        } => array_callback(context, source, predicate, *slot, *method),
         Expr::ArrayIncludes {
             source,
             needle,
@@ -1616,18 +1669,16 @@ fn rollup(rows: &[Value], key: &str, spec: &Rollup) -> Result<Value> {
                 .ok_or_else(|| failure("range_error", "Rollup total overflow"))?;
         }
     }
-    let mut results = groups
-        .into_iter()
-        .map(|(name, (count, tie, totals))| {
-            let mut row = Row::new();
-            row.insert("$key".to_owned(), Value::from(name));
-            row.insert("count".to_owned(), Value::from(count));
-            for (field, total) in spec.totals.iter().zip(totals) {
-                row.insert(field.clone(), integer_result(Some(total))?);
-            }
-            Ok((row, tie))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut results = Vec::with_capacity(groups.len());
+    for (name, (count, tie, totals)) in groups {
+        let mut row = Row::new();
+        row.insert("$key".to_owned(), Value::from(name));
+        row.insert("count".to_owned(), Value::from(count));
+        for (field, total) in spec.totals.iter().zip(totals) {
+            row.insert(field.clone(), integer_result(Some(total))?);
+        }
+        results.push((row, tie));
+    }
     results.sort_by(|(left, left_tie), (right, right_tie)| {
         compare_columns(&spec.sort, |field| compare(&left[field], &right[field]))
             .then_with(|| left_tie.cmp(right_tie))
