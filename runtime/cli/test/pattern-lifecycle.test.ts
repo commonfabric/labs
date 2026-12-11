@@ -177,6 +177,79 @@ describe("pattern-lifecycle client", () => {
       }]);
     });
 
+    it("carries a revision pin and a revision id to a deployment that takes them", async () => {
+      const { cfg, sent } = sessionConfig(() =>
+        Promise.resolve({
+          pieceId: "p1",
+          pattern: { identity: "i", symbol: "s" },
+          revisionId: "cfs-r2",
+          seq: 8,
+          detachedOrigin: null,
+        })
+      );
+      cfg.takesRevisions = () => Promise.resolve(true);
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+        expectedPattern: { identity: "i0", symbol: "s" },
+        expectedRevision: "cfs-r1",
+        revisionId: "cfs-r2",
+      });
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+        expectedRevision: null,
+      });
+      expect(sent.map(({ body }) => body)).toEqual([{
+        piece: "p1",
+        program: PROGRAM,
+        expectedPattern: { identity: "i0", symbol: "s" },
+        expectedRevision: "cfs-r1",
+        revisionId: "cfs-r2",
+      }, {
+        piece: "p1",
+        program: PROGRAM,
+        expectedRevision: null,
+      }]);
+    });
+
+    for (
+      const [server, takes] of [
+        ["an older server, which does not advertise them", false],
+        ["a connection that cannot ask", undefined],
+      ] as const
+    ) {
+      it(`refuses a revision pin or a revision id as \`revision-unsupported\`, sending nothing, to ${server}`, async () => {
+        const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
+        cfg.takesRevisions = () => Promise.resolve(takes);
+        for (
+          const extra of [{ expectedRevision: "cfs-r1" }, {
+            expectedRevision: null,
+          }, { revisionId: "cfs-r2" }]
+        ) {
+          const failure = await setPieceSourceOnServer(cfg, {
+            space: SPACE_DID,
+            piece: "p1",
+            program: PROGRAM,
+            ...extra,
+          }).then(() => undefined, (error) => error);
+          expect(failure).toBeInstanceOf(ServedLifecycleError);
+          expect(failure.code).toBe("revision-unsupported");
+          expect(failure.refused).toBe(true);
+        }
+        expect(sent).toEqual([]);
+        // Without either, the update goes as before.
+        await setPieceSourceOnServer(cfg, {
+          space: SPACE_DID,
+          piece: "p1",
+          program: PROGRAM,
+        });
+        expect(sent).toHaveLength(1);
+      });
+    }
+
     it("raises the server's refusal with its code", async () => {
       const { cfg } = sessionConfig(() =>
         Promise.reject(refusal("source-moved", "the piece moved"))

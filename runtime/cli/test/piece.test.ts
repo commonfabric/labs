@@ -12,6 +12,7 @@ import {
   PieceController,
   PiecesController,
   PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
 } from "@commonfabric/piece/ops";
 import {
   type Cell,
@@ -1687,6 +1688,113 @@ describe("cli piece parsing", () => {
     );
     expect(receipt.revisionId).toBe("revision-2");
     expect(written).toBe(1);
+  });
+
+  it("setPiecePattern() sends a revision pin and a revision id through the memory session only to a deployment that takes them, and maps its refusals", async () => {
+    // The session below stands in for a server that keeps a source log and
+    // honors the revision pin and the revision id as the served verb does.
+    const log = ["revision-1"];
+    const bodies: Record<string, unknown>[] = [];
+    const flags: Record<string, boolean> = {};
+    const refuse = (code: string, message: string) =>
+      Promise.reject(
+        Object.assign(new Error(message), {
+          name: "PatternLifecycleRefusal",
+          code,
+        }),
+      );
+    const runtime = {
+      experimental: { serverExecution: true },
+      storageManager: {
+        serverFlags: () => Promise.resolve({ ...flags }),
+        runPatternLifecycle: (
+          _space: unknown,
+          verb: string,
+          body: Record<string, unknown>,
+        ) => {
+          expect(verb).toBe("setsrc");
+          bodies.push(body);
+          const head = log.at(-1) ?? null;
+          if (
+            body.expectedRevision !== undefined &&
+            body.expectedRevision !== head
+          ) {
+            return refuse("source-moved", `The log ends at ${head}.`);
+          }
+          const id = (body.revisionId as string | undefined) ??
+            `revision-${log.length + 1}`;
+          if (log.includes(id)) {
+            return refuse("revision-exists", `The log holds ${id}.`);
+          }
+          log.push(id);
+          return Promise.resolve({
+            pieceId: PIECE,
+            pattern: { identity: "C".repeat(43), symbol: "default" },
+            revisionId: id,
+            seq: 12,
+            detachedOrigin: null,
+          });
+        },
+      },
+    };
+    const deps = {
+      loadPieces: () =>
+        Promise.resolve({
+          runtime,
+          getSpace: () => SPACE_DID,
+          getPieceCell: () => Promise.resolve(servedPieceCell()),
+          getResult: () => ({}),
+        } as any),
+      resolvePieceAddress: () => Promise.resolve(PIECE),
+      getPinnedProgramFromFile: () =>
+        Promise.resolve({ main: "/main.tsx", files: [] } as any),
+      pullServed: () => Promise.resolve(),
+    };
+    const config = {
+      apiUrl: API_URL,
+      space: SPACE,
+      identity: ID,
+      piece: PIECE,
+    };
+    const entry = { mainPath: "/main.tsx" };
+    const failure = (options: Parameters<typeof setPiecePattern>[2]) =>
+      setPiecePattern(config, entry, options, deps).then(
+        () => undefined,
+        (error) => error,
+      );
+
+    // An older server, which does not advertise them: nothing is sent.
+    const older = await failure({
+      expectedRevision: "revision-1",
+      revisionId: "cfs-1",
+    });
+    expect(older).toBeInstanceOf(ServedLifecycleError);
+    expect(older.code).toBe("revision-unsupported");
+    expect(bodies).toEqual([]);
+
+    flags.patternLifecycleRevisions = true;
+    const receipt = await setPiecePattern(config, entry, {
+      expectedRevision: "revision-1",
+      revisionId: "cfs-1",
+    }, deps);
+    expect(receipt.revisionId).toBe("cfs-1");
+    expect(bodies[0]).toMatchObject({
+      expectedRevision: "revision-1",
+      revisionId: "cfs-1",
+    });
+
+    // A second writer that read the same revision.
+    const stale = await failure({
+      expectedRevision: "revision-1",
+      revisionId: "cfs-2",
+    });
+    expect(stale).toBeInstanceOf(PieceSourceChangedError);
+    expect(stale).not.toBeInstanceOf(PieceSourceRevisionExistsError);
+    expect(stale.message).toContain("cfs-1");
+
+    const held = await failure({ revisionId: "cfs-1" });
+    expect(held).toBeInstanceOf(PieceSourceRevisionExistsError);
+    expect(log).toEqual(["revision-1", "cfs-1"]);
   });
 
   it("setPiecePattern() sends the origin to a serving deployment, and fails over a receipt that records none", async () => {

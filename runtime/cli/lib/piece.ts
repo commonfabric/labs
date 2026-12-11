@@ -63,6 +63,7 @@ import {
   PiecesController,
   type PieceSourceActionResult,
   PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
   readServedInstantiateReceipt,
   servedInstantiatePiece,
   ServedLifecycleRefusal,
@@ -86,6 +87,7 @@ import {
   getCellOrThrow,
   getMetaLink,
   getPatternIdentityRef,
+  getPieceSourceRevisions,
   isCell,
   isCellResult,
   isReadableCell,
@@ -306,6 +308,21 @@ export interface SetPiecePatternOptions {
    * one is refused rather than written over.
    */
   expectedPattern?: { identity: string; symbol: string };
+
+  /**
+   * The revision the piece's source log must still end at, `null` for a log
+   * that must still be empty, refused the same way and checked the same two
+   * times. Unlike the pattern pin, it refuses a piece moved away from a
+   * pattern and back again since the caller read it.
+   */
+  expectedRevision?: string | null;
+
+  /**
+   * The id the revision this update appends gets, in place of a fresh random
+   * one; a log that already holds it is refused as
+   * `PieceSourceRevisionExistsError`, and nothing is written.
+   */
+  revisionId?: string;
 
   /**
    * The origin the piece follows from then on, recorded with the revision;
@@ -1937,6 +1954,8 @@ function lifecycleClient(pieces: PiecesController): LifecycleClientConfig {
     },
     takesScopes: async (space) =>
       (await storageManager?.serverFlags?.(space))?.patternLifecycleScopes,
+    takesRevisions: async (space) =>
+      (await storageManager?.serverFlags?.(space))?.patternLifecycleRevisions,
   };
 }
 
@@ -2482,6 +2501,12 @@ async function updateOnServer(
         ...(options.expectedPattern === undefined
           ? {}
           : { expectedPattern: options.expectedPattern }),
+        ...(options.expectedRevision === undefined
+          ? {}
+          : { expectedRevision: options.expectedRevision }),
+        ...(options.revisionId === undefined
+          ? {}
+          : { revisionId: options.revisionId }),
         ...(options.origin === undefined ? {} : { origin: options.origin }),
       });
   } catch (error) {
@@ -2489,10 +2514,18 @@ async function updateOnServer(
     // update that lost a race is a failure, not a refusal the caller asked
     // for.
     if (
-      options.expectedPattern !== undefined &&
+      (options.expectedPattern !== undefined ||
+        options.expectedRevision !== undefined) &&
       error instanceof ServedLifecycleError && error.code === "source-moved"
     ) {
       throw new PieceSourceChangedError(error.message);
+    }
+    if (
+      options.revisionId !== undefined &&
+      error instanceof ServedLifecycleError &&
+      error.code === "revision-exists"
+    ) {
+      throw new PieceSourceRevisionExistsError(error.message);
     }
     throw error;
   }
@@ -2746,9 +2779,13 @@ export type PieceSourceUpdate = PatternUpdateReceipt & {
  *
  * @throws ServedLifecycleError (`scope-unsupported`) for a piece addressed
  * at a scope on a serving deployment whose verbs do not take one;
- * `PieceSourceChangedError` under `options.expectedPattern` when the piece is
- * off that pattern when this update reads it, or another write changes its
- * source before the update commits.
+ * `PieceSourceChangedError` under `options.expectedPattern` or
+ * `options.expectedRevision` when the piece is off that pin when this update
+ * reads it, or another write changes its source before the update commits;
+ * `PieceSourceRevisionExistsError` when the piece's source log already holds
+ * `options.revisionId`; `ServedLifecycleError` (`revision-unsupported`) for
+ * either of those two options on a serving deployment whose `setsrc` takes
+ * neither.
  */
 export async function setPiecePattern(
   config: PieceConfig,
@@ -2808,6 +2845,12 @@ export async function setPiecePattern(
     ...(options.expectedPattern === undefined
       ? {}
       : { expectedPattern: options.expectedPattern }),
+    ...(options.expectedRevision === undefined
+      ? {}
+      : { expectedRevision: options.expectedRevision }),
+    ...(options.revisionId === undefined
+      ? {}
+      : { revisionId: options.revisionId }),
     ...(options.origin === undefined ? {} : { origin: options.origin }),
   });
   noteWroteTo(config.space);
@@ -2826,16 +2869,22 @@ export async function setPiecePattern(
  * Same shape as `setPiecePattern` up to the point of the swap, so the verdict
  * is about the source the user would actually apply — including its resolved
  * imports and pinned program — rather than an approximation of it. With
- * `options.expectedPattern` it also refuses a piece off that pin, as the
- * update would; the update checks the pin again when it commits.
+ * `options.expectedPattern` or `options.expectedRevision` it also refuses a
+ * piece off that pin, and with `options.revisionId` a piece whose source log
+ * already holds that id, as the update would; the update checks all three
+ * again when it commits.
  *
  * @throws PieceSourceChangedError when the piece is off
- * `options.expectedPattern`.
+ * `options.expectedPattern` or `options.expectedRevision`;
+ * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`.
  */
 export async function checkPiecePattern(
   config: PieceConfig,
   entry: EntryConfig,
-  options: Pick<SetPiecePatternOptions, "expectedPattern"> = {},
+  options: Pick<
+    SetPiecePatternOptions,
+    "expectedPattern" | "expectedRevision" | "revisionId"
+  > = {},
   deps: PieceOperationDependencies = {},
 ): Promise<PatternCompatibilityReport> {
   const pieces = await (deps.loadPieces ?? loadPieces)(config);
@@ -2864,6 +2913,33 @@ export async function checkPiecePattern(
             ? "no pattern"
             : `${current.identity}#${current.symbol}`
         }, not the ${pinned.identity}#${pinned.symbol} this check was given.`,
+      );
+    }
+  }
+  if (
+    options.expectedRevision !== undefined || options.revisionId !== undefined
+  ) {
+    const revisions = getPieceSourceRevisions(piece.getCell());
+    const head = revisions.at(-1)?.revisionId ?? null;
+    const where = (revision: string | null) =>
+      revision === null ? "is empty" : `ends at revision ${revision}`;
+    if (
+      options.expectedRevision !== undefined &&
+      head !== options.expectedRevision
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece's source log ${where(head)}, not the one that ` +
+          `${where(options.expectedRevision)} this check was given.`,
+      );
+    }
+    const chosen = options.revisionId;
+    if (
+      chosen !== undefined &&
+      revisions.some((revision) => revision.revisionId === chosen)
+    ) {
+      throw new PieceSourceRevisionExistsError(
+        `The piece's source log already holds revision ${chosen}, which ` +
+          `this check was given as the id of the revision to append.`,
       );
     }
   }

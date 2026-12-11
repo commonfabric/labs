@@ -40,6 +40,15 @@ export interface LifecycleClientConfig {
    * server that takes none changes the piece's space instance instead.
    */
   takesScopes?: (space: MemorySpace) => Promise<boolean | undefined>;
+
+  /**
+   * Whether the `setsrc` verb of the deployment serving `space` takes a
+   * revision pin and a revision id, as its memory server advertises
+   * (`patternLifecycleRevisions`). A `setsrc` carrying either is sent only
+   * when this answers `true`: a server that takes neither drops them, and
+   * would write unpinned under an id of its own.
+   */
+  takesRevisions?: (space: MemorySpace) => Promise<boolean | undefined>;
 }
 
 /** The scope a served verb names a piece's requester instance at. */
@@ -78,6 +87,8 @@ const REFUSED_CODES: ReadonlySet<string> = new Set([
   "payload-too-large",
   "pattern-not-found",
   "piece-not-found",
+  "revision-exists",
+  "revision-unsupported",
   "scope-unsupported",
   "server-execution-off",
   "setup-failed",
@@ -206,6 +217,26 @@ async function refuseUntakenScope(
 }
 
 /**
+ * Refuses, as `revision-unsupported` and before anything is sent, a `setsrc`
+ * that carries a revision pin or a revision id to a deployment that does not
+ * say its `setsrc` takes them: such a server reads past both, so the update
+ * would land unpinned on the revision, under an id the caller did not choose.
+ */
+async function refuseUntakenRevisions(
+  config: LifecycleClientConfig,
+  space: MemorySpace,
+): Promise<void> {
+  if (await config.takesRevisions?.(space) !== true) {
+    throw new ServedLifecycleError(
+      "revision-unsupported",
+      "This deployment's `setsrc` takes neither a revision pin " +
+        "(--expect-revision) nor a revision id (--revision-id), so the " +
+        "update was not sent.",
+    );
+  }
+}
+
+/**
  * Create a piece in `space` from `program`, or from a `pattern` the space
  * already holds (a request-key retry names the one its receipt recorded),
  * set up and not started here,
@@ -276,7 +307,13 @@ export async function instantiatePieceOnServer(
  * addressed at that scope. With `expectedPattern`, a piece that is not on
  * that pattern when the update reads it, or whose source another write moves
  * before it commits, is refused (`source-moved`); every server that serves
- * `setsrc` takes the pin, so it is sent without asking. The receipt is that
+ * `setsrc` takes the pin, so it is sent without asking. With
+ * `expectedRevision`, a piece whose source log does not end at that revision
+ * (`null`: is not empty) when the update reads it is refused the same way;
+ * with `revisionId`, the revision the update appends gets that id, and a log
+ * that already holds it is refused (`revision-exists`). Either is sent only
+ * to a deployment that advertises it takes them, and refused
+ * (`revision-unsupported`) before anything is sent otherwise. The receipt is that
  * transaction's: the pointer the piece now holds, the revision it appended,
  * the origin it detached, the origin it records, which a server that does not
  * take one leaves out, and the scope it changed. Unless `start` is `false`, the serving loop derives
@@ -293,6 +330,8 @@ export async function setPieceSourceOnServer(
     repository?: string;
     dangerouslyAllowIncompatibleSchema?: boolean;
     expectedPattern?: PatternRef;
+    expectedRevision?: string | null;
+    revisionId?: string;
     origin?: string;
     start?: boolean;
   },
@@ -316,6 +355,9 @@ export async function setPieceSourceOnServer(
         "update was not sent.",
     );
   }
+  if (input.expectedRevision !== undefined || input.revisionId !== undefined) {
+    await refuseUntakenRevisions(config, input.space);
+  }
   return await call(config, "setsrc", {
     space: input.space,
     piece: input.piece,
@@ -326,6 +368,10 @@ export async function setPieceSourceOnServer(
     ...(input.expectedPattern === undefined
       ? {}
       : { expectedPattern: input.expectedPattern }),
+    ...(input.expectedRevision === undefined
+      ? {}
+      : { expectedRevision: input.expectedRevision }),
+    ...(input.revisionId === undefined ? {} : { revisionId: input.revisionId }),
     ...(input.dangerouslyAllowIncompatibleSchema === undefined ? {} : {
       dangerouslyAllowIncompatibleSchema:
         input.dangerouslyAllowIncompatibleSchema,

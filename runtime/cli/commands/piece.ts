@@ -4,9 +4,11 @@ import type { CellScope, FabricValue } from "@commonfabric/api";
 import {
   type ApplyReport,
   type ApplyRow,
+  CALLER_SOURCE_REVISION_ID_FORM,
   decodePlan,
   diffPlan,
   encodePlan,
+  isCallerSourceRevisionId,
   type PatternCompatibilityReport,
   type PatternRef,
   type PatternUpdateReceipt,
@@ -125,6 +127,7 @@ import {
   setCellCfcLabel,
   setCellValue,
   setPiecePattern,
+  type SetPiecePatternOptions,
   setPieceSlug,
   SpaceConfig,
   stepPiece,
@@ -2790,7 +2793,13 @@ piece on another pattern when the update reads it, or whose source any other
 write changes between that read and the commit, is refused, leaving the
 piece's source as it was, with exit status 3. A serving deployment whose
 runtime predates this refuses the second case as a failure, with exit status
-1. --json prints the update's receipt as JSON.`),
+1. --expect-revision does the same for the revision the piece's source log
+ends at ('getsrc --json' reports it as revisionId; none for an empty log),
+which also catches a piece moved off a pattern and back. --revision-id gives
+the revision the update appends the caller's id; a log that already holds it
+is refused with exit status 3. A serving deployment that does not take these
+two is sent nothing, and the command exits 1. --json prints the update's
+receipt as JSON.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2810,6 +2819,12 @@ runtime predates this refuses the second case as a failure, with exit status
       `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default --json ./main.tsx`,
     ),
     `Update the source only while "${EX_PIECE}" runs that pattern, and print the receipt as JSON.`,
+  )
+  .example(
+    cliText(
+      `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default --expect-revision <revision> --revision-id <new-id> --json ./main.tsx`,
+    ),
+    `Update the source only while "${EX_PIECE}" runs that pattern at that revision, recording the update as revision <new-id>.`,
   )
   .option("-c,--cell, --piece <cell:string>", PIECE_OPTION_HELP)
   .option(
@@ -2850,6 +2865,14 @@ runtime predates this refuses the second case as a failure, with exit status
   .option(
     "--expect <pattern:string>",
     "Update only while the piece runs this pattern, as <identity>#<symbol>, and no other write changes its source during the update.",
+  )
+  .option(
+    "--expect-revision <revision:string>",
+    "Update only while the piece's source log ends at this revision, or is empty for none, and no other write changes its source during the update.",
+  )
+  .option(
+    "--revision-id <id:string>",
+    "Record the update as the source revision with this id (1 to 128 letters, digits, '.', '_', ':' or '-'), refused if the piece's source log already holds it.",
   )
   .option(
     "--check",
@@ -3770,6 +3793,15 @@ export interface PieceCLIOptions {
    * `<identity>#<symbol>`.
    */
   expect?: string;
+
+  /**
+   * `setsrc` and `follow`: the revision the piece's source log must still
+   * end at, or `none`.
+   */
+  expectRevision?: string;
+
+  /** `setsrc`: the id the revision the update appends gets. */
+  revisionId?: string;
 
   /** `setsrc` and `new`: `false` under `--no-index-version`. */
   indexVersion?: boolean;
@@ -6045,9 +6077,7 @@ export async function checkPieceSourceFromCommand(
     report = await (deps.checkPiecePattern ?? checkPiecePattern)(
       config,
       localPatternEntry(mainPath, options),
-      options.expect === undefined
-        ? {}
-        : { expectedPattern: parsePatternPin(options.expect) },
+      setsrcPins(options),
     );
   } catch (error) {
     if (!(error instanceof PieceSourceChangedError)) throw error;
@@ -6098,9 +6128,7 @@ export async function setPieceSourceFromCommand(
     {
       dangerouslyAllowIncompatibleSchema:
         options.dangerouslyAllowIncompatibleSchema,
-      ...(options.expect === undefined
-        ? {}
-        : { expectedPattern: parsePatternPin(options.expect) }),
+      ...setsrcPins(options),
       ...(options.origin === undefined ? {} : { origin: options.origin }),
       ...(deps.onDeployed === undefined ? {} : { onDeployed: deps.onDeployed }),
     },
@@ -6108,12 +6136,34 @@ export async function setPieceSourceFromCommand(
   return { config, update };
 }
 
+/**
+ * The preconditions `setsrc`'s flags name, as a source update and its check
+ * take them: `--expect`, `--expect-revision` and `--revision-id`.
+ *
+ * @throws ValidationError for a value any of them cannot take.
+ */
+function setsrcPins(
+  options: PieceCLIOptions,
+): Pick<
+  SetPiecePatternOptions,
+  "expectedPattern" | "expectedRevision" | "revisionId"
+> {
+  return {
+    ...(options.expect === undefined
+      ? {}
+      : { expectedPattern: parsePatternPin(options.expect) }),
+    ...(options.expectRevision === undefined
+      ? {}
+      : { expectedRevision: parseRevisionPin(options.expectRevision) }),
+    ...(options.revisionId === undefined
+      ? {}
+      : { revisionId: parseRevisionId(options.revisionId) }),
+  };
+}
+
 /** The flags `cf piece follow` takes beyond the shared piece flags. */
 export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
   quiet?: boolean;
-
-  /** The revision the piece's source log must still end at, or `none`. */
-  expectRevision?: string;
 }
 
 /**
@@ -6251,6 +6301,23 @@ export function parseRevisionPin(spec: string): string | null {
     );
   }
   return revision === "none" ? null : revision;
+}
+
+/**
+ * Parses `--revision-id`: the id the revision a source update appends gets,
+ * in the form a source update takes one.
+ *
+ * @throws ValidationError for an id not in that form.
+ */
+export function parseRevisionId(spec: string): string {
+  const id = spec.trim();
+  if (!isCallerSourceRevisionId(id)) {
+    throw new ValidationError(
+      `--revision-id takes ${CALLER_SOURCE_REVISION_ID_FORM}, got "${spec}".`,
+      { exitCode: 1 },
+    );
+  }
+  return id;
 }
 
 /**
