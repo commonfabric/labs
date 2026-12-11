@@ -128,6 +128,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     output: string;
     clock?: string;
   } | undefined;
+  let proseReferences: Lowering["publicItemProseReferences"];
   let childWindow: Lowering["publicItemChildWindow"];
   let editedWindow: Lowering["publicItemEditedWindow"];
   let itemArchive: {
@@ -233,6 +234,15 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         output,
         ...(clock === undefined ? {} : { clock }),
       };
+    },
+    publicItemProseReferences: (
+      window: string,
+      number: string,
+      title: string,
+      body: string,
+    ) => {
+      assert(proseReferences === undefined);
+      proseReferences = { window, number, title, body };
     },
     publicItemChildWindow: (
       relation: string,
@@ -459,6 +469,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     recordLookup,
     itemRoute,
     activityWindow,
+    proseReferences,
     childWindow,
     editedWindow,
     itemArchive,
@@ -533,6 +544,7 @@ async function check(fixture: Fixture) {
   assertEquals(reference.recordLookup, compiled.publicRecordLookup);
   assertEquals(reference.itemRoute, compiled.publicItemRoute);
   assertEquals(reference.activityWindow, compiled.publicActivityWindow);
+  assertEquals(reference.proseReferences, compiled.publicItemProseReferences);
   assertEquals(reference.childWindow, compiled.publicItemChildWindow);
   assertEquals(reference.editedWindow, compiled.publicItemEditedWindow);
   assertEquals(reference.itemArchive, compiled.publicItemArchive);
@@ -684,6 +696,40 @@ const firstComment = JSON.stringify(["ada", "comment"]);
 const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
+  {
+    source: new URL("./fixtures/label-ranges.ts", import.meta.url),
+    tables: { entries: "public" },
+    events: [
+      ["ada", "update", {
+        key: "label",
+        text: "A🙂B🙂C",
+        marker: "🙂",
+        start: 2,
+        end: 2,
+      }],
+      ["bea", "update", {
+        key: "label",
+        text: "A🙂B🙂C",
+        marker: "🙂",
+        start: -3,
+        end: -1,
+      }],
+      ["bea", "update", {
+        key: "absent",
+        text: "plain",
+        marker: "x",
+        start: 4,
+        end: 2,
+      }],
+      ["ada", "update", {
+        key: "trim",
+        text: "\uFEFFa\u0085",
+        marker: "",
+        start: 1,
+        end: 99,
+      }],
+    ],
+  },
   {
     source: new URL("./fixtures/catalog-commands.ts", import.meta.url),
     tables: { stock: "public" },

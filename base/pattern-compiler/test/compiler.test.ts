@@ -333,6 +333,64 @@ describe("compilePattern", () => {
     );
   });
 
+  it("preserves the row field in positive and negated Boolean predicates", async () => {
+    const fixture = new URL(
+      "./fixtures/quantified-inventory.tsx",
+      import.meta.url,
+    );
+    for (
+      const [predicate, expected] of [["row.reviewed", true], [
+        "!row.reviewed",
+        false,
+      ]] as const
+    ) {
+      await withSource(
+        (source) =>
+          source.replace(
+            'instruments.some((row) => "available" === row.status)',
+            `instruments.filter((row) => "available" === row.status && ${predicate}).length > 0`,
+          ),
+        (path) => {
+          const result = compilePattern(path);
+          assert(
+            result.ok,
+            result.ok ? undefined : JSON.stringify(result.diagnostics),
+          );
+          assertEquals(result.plan.view.someAvailable, {
+            $: "lt",
+            left: 0,
+            right: {
+              $: "count",
+              rows: {
+                $: "rows",
+                table: "instruments",
+                where: { status: "available", reviewed: expected },
+              },
+            },
+          });
+        },
+        fixture,
+      );
+    }
+    await withSource(
+      (source) =>
+        source.replace(
+          "instruments.every((row) => row.reviewed)",
+          "instruments.every((row) => !row.status)",
+        ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(
+          !result.ok &&
+            result.diagnostics.some(({ message }) =>
+              message.includes("Boolean row field")
+            ),
+        );
+      },
+      fixture,
+    );
+  });
+
   const bookingsSource = new URL(
     "../../../row-patterns/samples/room-bookings.ts",
     import.meta.url,

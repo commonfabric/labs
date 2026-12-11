@@ -138,16 +138,21 @@ def check(binary, capture=None, browser=False):
                 assert db.execute(
                     "SELECT target_number FROM row_topic_mentions WHERE source_key=?", (source_key,),
                 ).fetchall() == [(2,)]
+                assert db.execute(
+                    "SELECT target_number FROM row_public_prose_edges WHERE workload='topics' AND source_key=?",
+                    (source_key,),
+                ).fetchall() == [(2,)]
                 plan = db.execute(
-                    "EXPLAIN QUERY PLAN SELECT source_key FROM row_topic_mentions "
-                    "WHERE target_number=? ORDER BY source_number,source_key", (2,),
+                    "EXPLAIN QUERY PLAN SELECT source_key FROM row_public_prose_edges "
+                    "WHERE workload='topics' AND target_number=? ORDER BY source_number,source_key", (2,),
                 ).fetchall()
-                assert any("row_topic_mentions_target" in row[-1] for row in plan), plan
+                assert any("row_public_prose_reverse" in row[-1] for row in plan), plan
 
         # A pre-index database has exactly the same authoritative rows and
         # receipts. Native startup backfills the derived index in one transaction.
         with sqlite3.connect(database) as db:
-            db.executescript("DROP TABLE row_topic_mentions; DROP TABLE row_topic_mentions_version;")
+            db.executescript("DROP TABLE row_topic_mentions; DROP TABLE row_topic_mentions_version;"
+                             "DELETE FROM row_public_prose_edges; UPDATE row_public_prose_bindings SET revision=-1;")
         with running_server(binary, database, port, startup_timeout=60 if capture else 10):
             assert writer.event("topics", "editTopicBody", edit, event_id=event_id) == exact
             assert source_key in {link["key"] for link in detail(peer, "[2]")["topic"]["backlinks"]}

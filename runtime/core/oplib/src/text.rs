@@ -26,12 +26,14 @@ impl From<&str> for Text {
 #[derive(Clone, Copy)]
 pub enum Utf8Match {
     Find,
+    Last,
     Includes,
     Prefix,
     Suffix,
 }
 
 /// Counts JavaScript code units without allocating a UTF-16 copy.
+#[inline(never)]
 pub fn utf8_length(value: &str) -> usize {
     value
         .bytes()
@@ -39,32 +41,66 @@ pub fn utf8_length(value: &str) -> usize {
         .sum()
 }
 
+// Walk to the first code point boundary at or after the UTF-16 position.
+#[inline(never)]
+fn utf8_boundary(value: &str, position: usize) -> (usize, usize) {
+    let mut units = 0;
+    let mut boundary = 0;
+    let bytes = value.as_bytes();
+    while units < position && boundary < bytes.len() {
+        // A leading byte has zero, two, three, or four leading one bits.
+        let leading_ones = bytes[boundary].leading_ones();
+        boundary += leading_ones.max(1) as usize;
+        units += 1 + usize::from(leading_ones == 4);
+    }
+    (boundary, units)
+}
+
+/// Returns a JavaScript substring of well-formed text, or no slice if it
+/// would contain an unpaired surrogate.
+pub fn utf8_range(value: &str, start: f64, end: Option<f64>, slice: bool) -> Option<&str> {
+    let len = utf8_length(value);
+    let offset = if slice { relative } else { clamped };
+    let start = offset(start, len);
+    let end = end.map_or(len, |end| offset(end, len));
+    let (start, end) = if slice {
+        (start, end.max(start))
+    } else {
+        (start.min(end), start.max(end))
+    };
+    if start == end {
+        return Some("");
+    }
+    let (left, from) = utf8_boundary(value, start);
+    let (right, to) = utf8_boundary(&value[left..], end - start);
+    (from == start && to == end - start).then(|| &value[left..left + right])
+}
+
 /// Matches well-formed UTF-8, interpreting positions and results as UTF-16.
 #[inline(never)]
 pub fn utf8_match(value: &str, needle: &str, position: usize, kind: Utf8Match) -> isize {
-    let mut units = 0;
-    let mut boundary = 0;
-    if position >= value.len() {
-        boundary = value.len();
-        if matches!(kind, Utf8Match::Find) && needle.is_empty() {
+    let (boundary, units) = if position >= value.len() {
+        if matches!(kind, Utf8Match::Find | Utf8Match::Last) && needle.is_empty() {
             return utf8_length(value) as isize;
         }
+        (value.len(), 0)
     } else {
-        let bytes = value.as_bytes();
-        while units < position && boundary < bytes.len() {
-            // A leading byte has zero, two, three, or four leading one bits.
-            let leading_ones = bytes[boundary].leading_ones();
-            boundary += leading_ones.max(1) as usize;
-            units += 1 + usize::from(leading_ones == 4);
-        }
-    }
+        utf8_boundary(value, position)
+    };
     let inside_pair = units > position;
     if needle.is_empty() {
         return (units - usize::from(inside_pair)) as isize;
     }
     match kind {
-        Utf8Match::Find | Utf8Match::Includes => {
-            match find(value.as_bytes(), needle.as_bytes(), boundary, false) {
+        Utf8Match::Find | Utf8Match::Last | Utf8Match::Includes => {
+            let backward = matches!(kind, Utf8Match::Last);
+            let start = if backward && inside_pair {
+                boundary - 4
+            } else {
+                boundary
+            };
+            match find(value.as_bytes(), needle.as_bytes(), start, backward) {
+                Some(index) if backward => utf8_length(&value[..index]) as isize,
                 Some(index) if matches!(kind, Utf8Match::Find) => {
                     (units + utf8_length(&value[boundary..index])) as isize
                 }
@@ -359,10 +395,13 @@ impl Text {
     ) -> Result<Option<usize>, Fault> {
         self.charge(fuel)?;
         needle.charge(fuel)?;
-        if !backward && let Some((value, text)) = self.utf8_pair(needle) {
-            return Ok(
-                usize::try_from(utf8_match(value, text, from as usize, Utf8Match::Find)).ok(),
-            );
+        if let Some((value, text)) = self.utf8_pair(needle) {
+            let kind = if backward {
+                Utf8Match::Last
+            } else {
+                Utf8Match::Find
+            };
+            return Ok(usize::try_from(utf8_match(value, text, from as usize, kind)).ok());
         }
         Ok(if self.ascii && needle.ascii {
             find(
@@ -818,6 +857,11 @@ fn clamped(value: f64, length: usize) -> usize {
 
 fn integer(value: f64) -> f64 {
     if value.is_nan() { 0.0 } else { value.trunc() }
+}
+
+/// Trims ECMAScript white space from both ends of well-formed text.
+pub fn utf8_trim(value: &str) -> &str {
+    value.trim_matches(|point: char| is_whitespace(u32::from(point)))
 }
 
 /// Reports whether a code point belongs to ECMAScript white space or line terminators.

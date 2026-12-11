@@ -86,9 +86,11 @@ fn exchange<const LOCAL: bool, const SEARCH: bool, const TEXT: bool, const CALLB
         Ok(output.0)
     });
     result.unwrap_or_else(|code| {
-        serde_json::json!({"ok":false,"error":{"code":code}})
-            .to_string()
-            .into_bytes()
+        // Operation faults use fixed protocol codes containing only ASCII identifier characters.
+        let mut reply = br#"{"error":{"code":""#.to_vec();
+        reply.extend_from_slice(code.as_bytes());
+        reply.extend_from_slice(br#""},"ok":false}"#);
+        reply
     })
 }
 

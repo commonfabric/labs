@@ -210,6 +210,9 @@ pub(super) fn detail(
             bridge_edited_count(&mut topic)?;
         }
     }
+    if let Some(prose) = &program.public_prose_references {
+        prose.attach(connection, "topics", &mut topic)?;
+    }
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
 }
@@ -255,7 +258,9 @@ pub(super) fn enrich_detail(
             topics_activity::discussion(connection, program, key, discussion_slice)?
         };
     }
-    topics_mentions::detail(connection, topic)?;
+    if program.public_prose_references.is_none() {
+        topics_mentions::detail(connection, topic)?;
+    }
     if super::topics_links::supported(program)
         && program
             .public_item_window

@@ -1011,6 +1011,16 @@ impl<'a> Validator<'a> {
         {
             return true;
         }
+        if self.display.get("publicItemProseReferences").is_some()
+            && projection == "$item"
+            && matches!(
+                (field, kind),
+                ("bodyParts" | "backlinks", "present")
+                    | ("moreMentions" | "moreBacklinks", "boolean")
+            )
+        {
+            return true;
+        }
         self.trusted_item_context
             && matches!(
                 (projection.as_str(), field, kind),
@@ -1077,7 +1087,8 @@ impl<'a> Validator<'a> {
                 && collection == "comments"
                 && key == "id";
             let retained_detail = preview
-                && self.trusted_item_context
+                && (self.trusted_item_context
+                    || self.display.get("publicItemProseReferences").is_some())
                 && projection == "$item"
                 && key == "key"
                 && matches!(collection, "bodyParts" | "backlinks");

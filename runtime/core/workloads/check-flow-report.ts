@@ -71,3 +71,66 @@ for (const workload of ["home", "fabrichat", "topics", "lunch_poll"]) {
 console.log(
   "Authored flow diagnostics matched the portable checker, including the lookup and write positions.",
 );
+
+const queryFixture = path(
+  "base/pattern-compiler/test/fixtures/query-observations.ts",
+);
+const query = analyzePatternFlows(queryFixture, check);
+assert(query.ok, JSON.stringify(query));
+const queryText = (await Deno.readTextFile(queryFixture)).split("\n");
+const cases = [
+  [
+    "matchingCount",
+    "count",
+    "signals.active",
+    "signal.active === true",
+    ".length",
+  ],
+  [
+    "matchedNames",
+    "membership",
+    "signals.active",
+    "signal.active === false",
+    "matchedNames",
+  ],
+  [
+    "rankedNames",
+    "order",
+    "signals.priority",
+    "a.priority - b.priority",
+    "rankedNames",
+  ],
+] as const;
+for (const [name, kind, field, expression, output] of cases) {
+  const site = query.sites.find(({ target }) => target === `output.${name}`);
+  assert(site, `Missing output site for ${name}`);
+  assertEquals(site.declaredVerdict, "refused");
+  const influence = site.influences.find((item) => item.read === field);
+  assert(influence);
+  assertEquals(influence.kind, kind);
+  assertStringIncludes(
+    queryText[influence.line - 1].slice(influence.column - 1),
+    expression,
+  );
+  const diagnostic = query.diagnostics.find(({ message }) =>
+    message.includes(`output.${name}`)
+  );
+  assert(diagnostic);
+  assertStringIncludes(diagnostic.message, kind);
+  assertStringIncludes(diagnostic.message, field);
+  assertStringIncludes(queryText[diagnostic.line - 1], output);
+}
+for (
+  const name of ["publicCount", "publicNames", "publicGroups", "audienceCount"]
+) {
+  const site = query.sites.find(({ target }) => target === `output.${name}`);
+  assertEquals(site?.declaredVerdict, "allowed");
+}
+assertEquals(query.diagnostics.length, 3);
+assert(
+  !compilePattern(queryFixture).ok,
+  "The report cannot emit an executable for confidential relations",
+);
+console.log(
+  "Query count, membership and order point to the actual private read",
+);

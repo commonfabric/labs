@@ -1176,6 +1176,11 @@ impl Artifact {
                     super::public_edited_window::Window::verify(window, &program)?,
                 ));
             }
+            if let Some(binding) = display.get("publicItemProseReferences") {
+                program.public_prose_references = Some(Box::new(
+                    super::public_prose_references::Binding::verify(binding, display, &program)?,
+                ));
+            }
             if let Some(lookup) = display.get("publicReferenceLookup") {
                 program.reference_lookup =
                     Some(super::reference_lookup::Lookup::verify(lookup, &program)?);
@@ -1809,6 +1814,13 @@ pub(super) fn restore_programs(
                             .public_edited_window
                             .clone_from(&program.public_edited_window);
                     }
+                    if updated.public_prose_references.is_none()
+                        && old_lock["revision"].as_u64() < release_lock["revision"].as_u64()
+                    {
+                        updated
+                            .public_prose_references
+                            .clone_from(&program.public_prose_references);
+                    }
                     updated.topics_item_discussion = program.topics_item_discussion
                         && updated.item_archive == program.item_archive;
                 }
@@ -2395,9 +2407,11 @@ impl Store {
         primitive.finish(&tx, workload)?;
         super::public_search::install(&tx, workload, &next)?;
         super::public_item_window::install(&tx, workload, &next)?;
+        super::public_prose_references::install(&tx, workload, &next)?;
         super::public_edited_window::install(&tx, workload, &next)?;
         if updated > 0 || transformed.is_some() {
             super::public_item_window::rebuild(&tx, workload, &next)?;
+            super::public_prose_references::rebuild(&tx, workload, &next)?;
             super::public_edited_window::rebuild(&tx, workload, &next)?;
         }
         if workload == "topics" {

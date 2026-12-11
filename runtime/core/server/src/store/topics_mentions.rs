@@ -1,16 +1,13 @@
 //! Derived same-board prose references over the admitted public Topics relation.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-const MAX_TOPIC: i64 = (1 << 53) - 1;
-const LINK_LIMIT: usize = 50;
-const TITLE_LIMIT: usize = 160;
-const INLINE_LIMIT: usize = 100;
+use super::prose_spans::{LINK_LIMIT, MAX_NUMBER, excerpt, mentions, render};
 const INCOMING: &str = "SELECT m.source_number,r.row_key,json_extract(r.body,'$.number'),substr(json_extract(r.body,'$.title'),1,161)
           FROM row_topic_mentions AS m INDEXED BY row_topic_mentions_target CROSS JOIN rows AS r
             ON r.workload='topics' AND r.scope='' AND r.relation='topics'
@@ -18,66 +15,6 @@ const INCOMING: &str = "SELECT m.source_number,r.row_key,json_extract(r.body,'$.
          WHERE m.target_number=?1
            AND NOT EXISTS(SELECT 1 FROM row_item_archive WHERE workload='topics' AND row_key=m.source_key)
          ORDER BY m.source_number,m.source_key LIMIT ?2";
-
-struct Mention<'a> {
-    span: Range<usize>,
-    label: &'a str,
-    number: i64,
-}
-
-// The bracketed reference uses a canonical board number. Bare #42 and the
-// original editor's opaque reference keys remain ordinary body text here.
-fn mentions(body: &str) -> Vec<Mention<'_>> {
-    let mut result = Vec::new();
-    let mut start = None;
-    let mut cursor = 0;
-    let mut escaped = false;
-    let bytes = body.as_bytes();
-    while cursor < bytes.len() {
-        match bytes[cursor] {
-            b'\\' => escaped = !escaped,
-            byte => {
-                match byte {
-                    b'[' if !escaped => start = Some(cursor),
-                    b'\n' | b'\r' => start = None,
-                    b']' => {
-                        let opening = start.take();
-                        if let Some(opening) = opening.filter(|_| !escaped)
-                            && let Some(target) = body[cursor + 1..].strip_prefix("[#")
-                        {
-                            let digits = target
-                                .as_bytes()
-                                .iter()
-                                .take(17)
-                                .take_while(|b| b.is_ascii_digit())
-                                .count();
-                            let label = &body[opening + 1..cursor];
-                            if !label.trim().is_empty()
-                                && target.as_bytes().get(digits) == Some(&b']')
-                                && !target.starts_with('0')
-                                && let Ok(number) = target[..digits].parse::<i64>()
-                                && (1..=MAX_TOPIC).contains(&number)
-                            {
-                                let end = cursor + 4 + digits;
-                                result.push(Mention {
-                                    span: opening..end,
-                                    label,
-                                    number,
-                                });
-                                cursor = end;
-                                continue;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                escaped = false;
-            }
-        }
-        cursor += 1;
-    }
-    result
-}
 
 pub(super) fn install(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
@@ -151,15 +88,8 @@ fn corrupt() -> Failure {
 fn stored_number(entry: &Value) -> Option<i64> {
     let number = entry["number"]
         .as_i64()
-        .filter(|num| (1..=MAX_TOPIC).contains(num))?;
+        .filter(|num| (1..=MAX_NUMBER).contains(num))?;
     (entry["key"] == format!("[{number}]")).then_some(number)
-}
-
-fn excerpt(text: &str) -> std::borrow::Cow<'_, str> {
-    match text.char_indices().nth(TITLE_LIMIT) {
-        Some((end, _)) => format!("{}…", &text[..end]).into(),
-        None => text.into(),
-    }
 }
 
 fn link(row: &rusqlite::Row<'_>) -> Result<(i64, Value)> {
@@ -228,66 +158,7 @@ pub(super) fn detail(db: &Connection, topic: &mut Value) -> Result<()> {
         incoming.insert(number, value);
     }
 
-    let more_mentions = outgoing.len() > LINK_LIMIT
-        || archived["mentions"]
-            .as_array()
-            .is_some_and(|rows| rows.len() > LINK_LIMIT);
-    let more_backlinks = incoming.len() > LINK_LIMIT
-        || archived["backlinks"]
-            .as_array()
-            .is_some_and(|rows| rows.len() > LINK_LIMIT);
-    let outgoing = outgoing
-        .into_iter()
-        .take(LINK_LIMIT)
-        .collect::<BTreeMap<_, _>>();
-
-    if archived.is_null() {
-        let body = topic["body"].as_str().ok_or_else(corrupt)?;
-        let mut parts = Vec::new();
-        let mut offset = 0;
-        for mention in mentions(body)
-            .into_iter()
-            .filter(|mention| outgoing.contains_key(&mention.number))
-            .take(INLINE_LIMIT)
-        {
-            if offset < mention.span.start {
-                parts.push(
-                    json!({"key":offset.to_string(),"text":&body[offset..mention.span.start]}),
-                );
-            }
-            parts.push(json!({
-                "key":mention.span.start.to_string(),"text":mention.label,"number":mention.number
-            }));
-            offset = mention.span.end;
-        }
-        if offset != 0 {
-            if offset < body.len() {
-                parts.push(json!({"key":offset.to_string(),"text":&body[offset..]}));
-            }
-            topic["bodyParts"] = json!(parts);
-        }
-    }
-    if let Some(archive) = topic.get_mut("archive") {
-        for field in ["mentions", "backlinks"] {
-            if let Some(links) = archive.get_mut(field).and_then(Value::as_array_mut) {
-                links.truncate(LINK_LIMIT);
-                for link in links {
-                    if let Some(title) = link["title"].as_str() {
-                        link["title"] = json!(excerpt(title));
-                    }
-                }
-            }
-        }
-    }
-    topic["mentions"] = json!(outgoing.into_values().collect::<Vec<_>>());
-    topic["backlinks"] = json!(incoming.into_values().take(LINK_LIMIT).collect::<Vec<_>>());
-    if more_mentions {
-        topic["moreMentions"] = json!(true);
-    }
-    if more_backlinks {
-        topic["moreBacklinks"] = json!(true);
-    }
-    Ok(())
+    render(topic, Some("archive"), "body", outgoing, incoming)
 }
 
 #[cfg(test)]

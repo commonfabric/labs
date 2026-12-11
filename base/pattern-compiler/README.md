@@ -229,14 +229,20 @@ iterators, and resumable cursors remain outside this subset.
 ## String scalars
 
 A row projection or handler expression can read a string's `.length` or call
-`.includes`, `.startsWith`, `.endsWith`, and `.indexOf` with a string needle. A
-needle can be a literal or come from a checked field or argument. Lengths,
-positions, and returned offsets are measured in UTF-16 code units. An optional
-position uses a numeric value available in the row subset.
+`.includes`, `.startsWith`, `.endsWith`, `.indexOf`, and `.lastIndexOf` with a
+string needle. A needle can be a literal or come from a checked field or
+argument. `.slice` and `.substring` take numeric UTF-16 bounds. Slice counts
+negative positions from the end, while substring clamps negative bounds and
+swaps reversed bounds. An omitted or explicit `undefined` end uses the length.
+An omitted or explicit `undefined` position in `lastIndexOf` searches from the
+end, and a failed search returns `-1`. These operations use the existing 32 MiB
+text input budget.
 
 Installed row strings use the JSON string representation and require well-formed
-Unicode. The standalone portable operation library also handles unpaired UTF-16
-surrogates.
+Unicode. An installed range that would return an unpaired surrogate is refused.
+An empty range within a pair is valid. The standalone portable operation library
+can represent unpaired UTF-16 surrogates. Installed `trim` uses ECMAScript white
+space.
 
 String interpolation and string addition combine well-formed text, safe
 integers, Booleans and null in a handler or projection. JSX text also accepts
@@ -250,8 +256,10 @@ a projected text field never grant access to the representation of a
 relation using `===` or `!==`. The predicate takes one row and compares the
 field with a compatible scalar literal. A statement's `issuer` can be compared
 with the runtime viewer. The verified evaluator stops at the first witness or
-counterexample without building a projected list. Empty visible relations
-produce false for `some` and true for `every`.
+counterexample without building a projected list. Either side of the equality
+can hold the row field. A Boolean field can be tested directly or negated. The
+same Boolean predicates work in a filtered collection count. Empty visible
+relations produce false for `some` and true for `every`.
 
 ## Supported source
 
@@ -409,13 +417,18 @@ deno run --frozen --allow-read --allow-env runtime/core/workloads/report-flows.t
   base/pattern-compiler/test/fixtures/declared-flow.ts
 ```
 
-The report lists each write and its known inputs. It compares declared
-`Confidential` field floors to explicit `MaxConfidentiality` write ceilings
-using literal User atoms and `AnyOf` clauses. The declared verdict describes the
-fixed input subset. The effective verdict remains `not_static` for stored
-labels, handler arguments, context, and other unresolved inputs. The command
-emits diagnostics only. Annotated execution, runtime refusal-site mapping, and
-activation of static derivations require the remaining verifier and policy work.
+The report lists writes and explicitly labeled outputs with their known inputs.
+It attributes a filtered row count, selected membership, and stored-column
+ordering to their source expressions. A public projection or unfiltered count
+can omit a confidential field. The report compares declared `Confidential` field
+floors to the sink’s declared audience using literal User atoms and `AnyOf`
+clauses. The declared verdict describes the fixed input subset. The effective
+verdict remains `not_static` for stored labels, handler arguments, context, and
+other unresolved inputs. The command emits diagnostics only. Annotated
+execution, runtime refusal-site mapping, and activation of static derivations
+require the remaining verifier and policy work. The
+[query fixture](test/fixtures/query-observations.ts) demonstrates the separate
+influences and an output with a matching declared audience.
 
 ### Nested kept applications
 

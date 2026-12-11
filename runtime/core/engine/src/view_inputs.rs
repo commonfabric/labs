@@ -103,14 +103,16 @@ impl ViewInputs {
             Expr::Count(value) | Expr::Not(value) => self.visit(tables, value),
             Expr::Text(value, operation) => {
                 self.visit(tables, value);
-                if let TextOperation::Match {
-                    needle, position, ..
-                } = operation
-                {
-                    self.visit(tables, needle);
-                    if let Some(position) = position {
-                        self.visit(tables, position);
-                    }
+                let (argument, end) = match operation {
+                    TextOperation::Match {
+                        needle, position, ..
+                    } => (needle, position),
+                    TextOperation::Range { start, end, .. } => (start, end),
+                    TextOperation::Length | TextOperation::Trim => return,
+                };
+                self.visit(tables, argument);
+                if let Some(end) = end {
+                    self.visit(tables, end);
                 }
             }
             #[cfg(feature = "flat-map")]

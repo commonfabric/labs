@@ -234,6 +234,14 @@ export declare function publicItemEditedWindow(binding: {
   collection: string;
 }): void;
 
+/** Resolves bracketed numeric references in the checked public item body. */
+export declare function publicItemProseReferences(
+  window: string,
+  number: string,
+  title: string,
+  body: string,
+): void;
+
 /** Searches two text fields in a bounded public row view. */
 export declare function publicSearchLookup(
   window: string,

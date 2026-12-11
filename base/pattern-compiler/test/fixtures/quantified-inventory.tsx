@@ -42,8 +42,8 @@ const put = handler<PutInstrument, Inventory>((event, { instruments }) => {
 export default pattern<Inventory, Projection & Verbs & { [UI]: unknown }>((
   { instruments },
 ) => ({
-  someAvailable: instruments.some((row) => row.status === "available"),
-  allReviewed: instruments.every((row) => row.reviewed !== false),
+  someAvailable: instruments.some((row) => "available" === row.status),
+  allReviewed: instruments.every((row) => row.reviewed),
   put: put({ instruments }),
   [UI]: template((view: Projection, _verbs: Verbs) => (
     <section aria-label="Instrument inventory">

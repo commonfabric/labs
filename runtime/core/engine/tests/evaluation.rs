@@ -1017,3 +1017,30 @@ fn tagged_arguments_validate_and_resolve_paths_only_in_the_selected_branch() {
         json!([{"op":"require","test":{"$":"eq","left":input("memo"),"right":"good"}}]);
     assert!(CompiledPlan::compile(unchecked).is_err());
 }
+
+#[test]
+fn utf16_ranges_keep_boundaries_and_backward_search_keeps_the_start_inclusive() {
+    let mut source = plan();
+    source["view"] = json!({
+        "emptyInsidePair": {"$":"stringSlice","value":"A🙂","start":2,"end":2},
+        "negative": {"$":"stringSlice","value":"A🙂B🙂C","start":-3,"end":-1},
+        "swapped": {"$":"stringSubstring","value":"A🙂B","start":3,"end":-4},
+        "whole": {"$":"stringSlice","value":"A🙂B","start":0},
+        "last": {"$":"stringMatch","method":"lastIndexOf","value":"A🙂B🙂C","needle":"🙂"},
+        "insidePair": {"$":"stringMatch","method":"lastIndexOf","value":"A🙂🙂","needle":"🙂","position":2},
+        "insideEmpty": {"$":"stringMatch","method":"lastIndexOf","value":"A🙂🙂","needle":"","position":2},
+        "noMatch": {"$":"stringMatch","method":"lastIndexOf","value":"A🙂B","needle":"missing"},
+        "trim": {"$":"trim","value":"\u{feff}a\u{85}"}
+    });
+    let read = |plan| evaluate(request("read", plan, json!({}), "ada", "reader"));
+    assert_eq!(
+        read(source.clone())["view"],
+        json!({"emptyInsidePair":"","negative":"🙂","swapped":"A🙂","whole":"A🙂B","last":4,"insidePair":1,"insideEmpty":2,"noMatch":-1,"trim":"a\u{85}"})
+    );
+    source["view"]["emptyInsidePair"]["end"] = json!(3);
+    assert_eq!(read(source.clone())["error"]["code"], "invalid_value");
+    source["view"]["emptyInsidePair"]["end"] = Value::Null;
+    assert_eq!(read(source.clone())["error"]["code"], "invalid_value");
+    source["view"]["emptyInsidePair"]["position"] = json!(1);
+    assert_eq!(read(source)["error"]["code"], "invalid_plan");
+}

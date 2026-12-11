@@ -38,8 +38,10 @@ mod mixed_rows;
 mod nearest;
 mod peer_generation;
 mod period_carry;
+mod prose_spans;
 mod public_edited_window;
 mod public_item_window;
+mod public_prose_references;
 mod public_record;
 mod public_rules;
 mod public_search;
@@ -114,6 +116,7 @@ pub(crate) struct Program {
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     public_item_window: Option<Box<public_item_window::Window>>,
+    public_prose_references: Option<Box<public_prose_references::Binding>>,
     public_edited_window: Option<Box<public_edited_window::Window>>,
     pub(crate) item_key: Option<ItemKey>,
     pub(crate) related_collection: Option<String>,
@@ -194,7 +197,7 @@ impl Program {
         Some(json!({
             "links":binding["links"], "source":binding["sourceKey"],
             "target":binding["targetKey"], "targets":binding["output"],
-            "additional": self.topics_item_discussion.then(|| json!({
+            "additional": (self.topics_item_discussion || self.public_prose_references.is_some()).then(|| json!({
                 "rows":"mentions", "key":"key", "title":"title", "position":"number",
             })),
         }))
@@ -305,6 +308,7 @@ impl Program {
             reference_lookup: None,
             public_record: None,
             public_item_window: None,
+            public_prose_references: None,
             public_edited_window: None,
             item_key: None,
             related_collection: None,
@@ -432,6 +436,7 @@ impl Store {
             locked_text::install_program(&tx, name, program)?;
             public_search::install(&tx, name, program)?;
             public_item_window::install(&tx, name, program)?;
+            public_prose_references::install(&tx, name, program)?;
             public_edited_window::install(&tx, name, program)?;
             activity_rank::bind(&tx, name, program)?;
             if name == "topics" {
@@ -811,6 +816,9 @@ impl Store {
             if program.topics_item_discussion && window.supplies("discussion", "comments") {
                 topics_search::bridge_edited_count(&mut item)?;
             }
+        }
+        if let Some(prose) = &program.public_prose_references {
+            prose.attach(&tx, workload, &mut item)?;
         }
         tx.commit()?;
         if let Some(page) = page {
@@ -2239,6 +2247,11 @@ fn apply_event(
             {
                 window.advance(tx, name, &output["patches"], revision)?;
             }
+            if scope.is_empty()
+                && let Some(binding) = &program.public_prose_references
+            {
+                binding.advance(tx, name, &output["patches"], revision)?;
+            }
             kept_rows::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
             child_viewers::advance(tx, program, name, scope, actor, &event.action)?;
             actor_positions::advance(tx, program, name, scope, &actor.id, &output["patches"])?;
@@ -2450,6 +2463,11 @@ fn open_space(tx: &Transaction<'_>, name: &str, scope: &str, program: &Program) 
         && let Some(window) = &program.public_edited_window
     {
         window.advance(tx, name, &result["patches"], 0)?;
+    }
+    if scope.is_empty()
+        && let Some(binding) = &program.public_prose_references
+    {
+        binding.advance(tx, name, &result["patches"], 0)?;
     }
     if scope.is_empty() && program.public_search.is_some() {
         public_search::apply(tx, name, program, &result["patches"])?;

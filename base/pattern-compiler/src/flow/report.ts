@@ -14,7 +14,13 @@ export type Verdict = "allowed" | "refused" | "not_static";
 export type CheckFlows = (frame: Uint8Array) => Uint8Array;
 
 type Term = { kind: "declared"; policy: number } | { kind: "dynamic" };
-type Part = "value" | "destination" | "control";
+type Part =
+  | "value"
+  | "destination"
+  | "control"
+  | "membership"
+  | "order"
+  | "count";
 
 interface Location {
   file: string;
@@ -53,6 +59,7 @@ interface Site {
   event: string;
   instruction: string;
   target: string;
+  output?: true;
   influences: Influence[];
   ceiling?: Clauses;
   declared: Pair;
@@ -157,6 +164,25 @@ export function flowReport(
     return { kind: "declared", policy };
   }
 
+  function fieldRead(
+    table: string,
+    field: string,
+    kind: Part,
+    node: ts.Node,
+    declared: Term[],
+    influences: Influence[],
+  ) {
+    const floor = compiler.fieldPolicies.get(table)?.get(field)?.floor;
+    if (!floor?.length) return;
+    declared.push(declare(floor));
+    influences.push({
+      ...location(node),
+      kind,
+      read: `${table}.${field}`,
+      declaredFloor: floor,
+    });
+  }
+
   function inspect(
     expr: Expr,
     kind: Part,
@@ -165,6 +191,7 @@ export function flowReport(
     influences: Influence[],
     locals: readonly Expr[],
     iteration?: string,
+    rowUse: "projection" | "count" | "aggregate" = "projection",
   ) {
     if (!expr || typeof expr !== "object") return;
     if (!Array.isArray(expr) && typeof expr.$ === "string") {
@@ -190,6 +217,105 @@ export function flowReport(
           locals,
         );
         return;
+      }
+      if (
+        ["count", "groupCount", "max", "numberSum", "rollup"].includes(expr.$)
+      ) {
+        const rows = expr.rows;
+        if (
+          rows && typeof rows === "object" && !Array.isArray(rows) &&
+          rows.$ === "rows" && typeof rows.table === "string"
+        ) {
+          const node = compiler.flowReads.get(expr) ?? fallback;
+          const counting = expr.$ === "count" || expr.$ === "groupCount";
+          inspect(
+            rows,
+            kind,
+            node,
+            declared,
+            influences,
+            locals,
+            iteration,
+            counting ? "count" : "aggregate",
+          );
+          const fields = expr.$ === "rollup"
+            ? [
+              expr.key,
+              expr.tie,
+              ...(Array.isArray(expr.totals) ? expr.totals : []),
+            ]
+            : [expr.field];
+          for (const field of fields) {
+            if (typeof field === "string") {
+              fieldRead(
+                rows.table,
+                field,
+                counting ? "count" : kind,
+                node,
+                declared,
+                influences,
+              );
+            }
+          }
+          return;
+        }
+      }
+      if (expr.$ === "rows" && typeof expr.table === "string") {
+        const name = expr.table;
+        const origin = compiler.flowReads.get(expr) ?? fallback;
+        const membership = rowUse === "count" ? "count" : "membership";
+        if (
+          expr.where && typeof expr.where === "object" &&
+          !Array.isArray(expr.where)
+        ) {
+          for (const field of Object.keys(expr.where)) {
+            const node = compiler.flowPredicates.get(expr.where)?.get(field) ??
+              origin;
+            fieldRead(name, field, membership, node, declared, influences);
+          }
+        }
+        const ref = expr.requireKey;
+        if (
+          ref && typeof ref === "object" && !Array.isArray(ref) &&
+          typeof ref.field === "string"
+        ) {
+          const node = compiler.flowReferences.get(ref) ?? origin;
+          fieldRead(name, ref.field, membership, node, declared, influences);
+          if (typeof ref.table === "string") {
+            influences.push({
+              ...location(node),
+              kind: membership,
+              read: ref.table,
+            });
+          }
+        }
+        if (rowUse === "projection" || expr.limit !== undefined) {
+          for (const column of Array.isArray(expr.sort) ? expr.sort : []) {
+            if (
+              column && typeof column === "object" && !Array.isArray(column) &&
+              typeof column.field === "string"
+            ) {
+              fieldRead(
+                name,
+                column.field,
+                "order",
+                compiler.flowOrderKeys.get(column) ?? origin,
+                declared,
+                influences,
+              );
+            }
+          }
+        }
+        if (rowUse === "projection") {
+          const fields = Array.isArray(expr.project)
+            ? expr.project
+            : Object.keys(plan.tables[name]?.fields ?? {});
+          for (const field of fields) {
+            if (typeof field === "string") {
+              fieldRead(name, field, kind, origin, declared, influences);
+            }
+          }
+        }
       }
       const knownRead = typeof expr.table === "string";
       const field = knownRead && typeof expr.field === "string"
@@ -217,6 +343,8 @@ export function flowReport(
         case "sort":
         case "stringLength":
         case "stringMatch":
+        case "stringSlice":
+        case "stringSubstring":
         case "textJoin":
         case "trim":
           break;
@@ -224,7 +352,7 @@ export function flowReport(
           const position = location(compiler.flowReads.get(expr) ?? fallback);
           influences.push({
             ...position,
-            kind,
+            kind: expr.$ === "quantify" ? "membership" : kind,
             read: knownRead
               ? [expr.table, field].filter(Boolean).join(".")
               : expr.$ === "arg"
@@ -266,7 +394,10 @@ export function flowReport(
         continue;
       }
       if (instruction.op === "each") {
-        const source = { $: "rows", table: instruction.table };
+        const source = {
+          $: "count",
+          rows: { $: "rows", table: instruction.table },
+        };
         stepList(
           event,
           instruction.steps,
@@ -411,6 +542,28 @@ export function flowReport(
   for (const [event, instructions] of Object.entries(plan.events)) {
     stepList(event, instructions, [], "");
   }
+  const view = plan.view as Record<string, Expr>;
+  for (const [name, { node, policy }] of compiler.flowOutputs) {
+    const declared: Term[] = [];
+    const influences: Influence[] = [];
+    inspect(view[name], "value", node, declared, influences, []);
+    const ceiling = [...policy.floor, ...policy.ceiling ?? []];
+    const sink = [declare(ceiling)];
+    sites.push({
+      node,
+      event: "view",
+      instruction: name,
+      target: `output.${name}`,
+      output: true,
+      influences,
+      ceiling,
+      declared: { source: declared, destination: sink },
+      effective: {
+        source: influences.length ? [...declared, dynamic] : declared,
+        destination: sink,
+      },
+    });
+  }
   const output: FlowSite[] = [];
   const diagnostics: FlowDiagnostic[] = [];
   for (let start = 0; start < sites.length; start += 64) {
@@ -445,14 +598,18 @@ export function flowReport(
           severity: verdict === "refused" ? "error" : "notice",
           message: `The declared flow to ${site.target} is refused` +
             (read
-              ? ` from ${read.read} at ${read.file}:${read.line}:${read.column}`
+              ? ` from ${
+                site.output ? read.kind + " reading " : ""
+              }${read.read} at ${read.file}:${read.line}:${read.column}`
               : "") +
             (site.ceiling
-              ? ` (source audience ${describe(floor)}, write ceiling ${
-                describe(site.ceiling)
-              })`
+              ? ` (source audience ${describe(floor)}, ${
+                site.output ? "output" : "write"
+              } ceiling ${describe(site.ceiling)})`
               : "") +
-            ". Use a write ceiling with the source's reader constraints, or compute the write from public inputs.",
+            (site.output
+              ? ". Compute the output from inputs its readers can see."
+              : ". Use a write ceiling with the source's reader constraints, or compute the write from public inputs."),
         });
       }
     }

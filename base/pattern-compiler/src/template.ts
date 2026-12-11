@@ -319,6 +319,7 @@ export function lowerTemplate(
     | { output: string; collection: string; fields: string[] }
     | undefined,
   editedWindow: { output: string; collection: string } | undefined,
+  proseReferences: boolean,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -1731,7 +1732,8 @@ export function lowerTemplate(
         (presentation === "topics" || !presentation) &&
         identity === "discussion.comments" && key.text === "id";
       const retainedDetail = preview &&
-        (presentation === "topics" || !presentation) &&
+        (proseReferences || presentation === "topics" ||
+          itemArchive?.fields.includes("mentions")) &&
         projection.text === "$item" && key.text === "key" &&
         ["bodyParts", "backlinks"].includes(collection.text);
       const retainedLinks = preview &&

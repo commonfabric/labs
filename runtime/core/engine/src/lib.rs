@@ -446,289 +446,354 @@ fn compile_steps(
                 Some("require" | "capture" | "each" | "eachInput")
             )
         });
-    steps
-        .iter()
-        .map(|step| {
-            let object = record(step)?;
-            let compile = |expression| {
-                let result = compile_expr(tables, expression, locals, item.is_some(), inputs)?;
-                if let Some((name, first_slot)) = item
-                    && !result.iteration_scalar(&tables[name], first_slot)
-                {
+    let mut compiled = Vec::new();
+    for step in steps {
+        let object = record(step)?;
+        let compile = |expression| {
+            let result = compile_expr(tables, expression, locals, item.is_some(), inputs)?;
+            if let Some((name, first_slot)) = item
+                && !result.iteration_scalar(&tables[name], first_slot)
+            {
+                return Err(invalid(
+                    "Loop expressions must use scalar input or captured row fields",
+                ));
+            }
+            Ok(result)
+        };
+        let operand = |name| compile(field(object, name)?);
+        let operation = match string(object, "op")? {
+            "eachInput" => {
+                verify_keys(object, &["op", "source", "steps"])?;
+                let Expr::Input {
+                    access: source,
+                    presence: false,
+                } = operand("source")?
+                else {
+                    return Err(invalid("Iterate a declared event array"));
+                };
+                let Some((Shape::Array(element), true)) =
+                    source.shape(inputs.fields, None, inputs.variant)
+                else {
+                    return Err(invalid("Iterate a required event array"));
+                };
+                let steps = array(object, "steps")?;
+                if !can_iterate || steps.len() > 32 {
+                    return Err(invalid("Use one bounded event-array loop per handler"));
+                }
+                can_iterate = false;
+                let inner = InputScope {
+                    fields: inputs.fields,
+                    item: Some(element),
+                    variant: None,
+                };
+                let body = compile_steps(tables, steps, false, locals, None, false, inner)?;
+                let Some((write, setup)) = body.split_last() else {
+                    return Err(invalid("An input loop must end in an existing-row update"));
+                };
+                if !setup.iter().all(|op| {
+                    matches!(
+                        op.operation,
+                        Instruction::Require { .. } | Instruction::Capture(_)
+                    )
+                }) {
                     return Err(invalid(
-                        "Loop expressions must use scalar input or captured row fields",
+                        "An input loop allows only checks and locals before its row update",
                     ));
                 }
-                Ok(result)
-            };
-            let operand = |name| compile(field(object, name)?);
-            let operation = match string(object, "op")? {
-                "eachInput" => {
-                    verify_keys(object, &["op", "source", "steps"])?;
-                    let Expr::Input { access: source, presence: false } = operand("source")? else {
-                        return Err(invalid("Iterate a declared event array"));
-                    };
-                    let Some((Shape::Array(element), true)) = source.shape(inputs.fields, None, inputs.variant) else {
-                        return Err(invalid("Iterate a required event array"));
-                    };
-                    let steps = array(object, "steps")?;
-                    if !can_iterate || steps.len() > 32 {
-                        return Err(invalid("Use one bounded event-array loop per handler"));
-                    }
-                    can_iterate = false;
-                    let inner = InputScope { fields: inputs.fields, item: Some(element), variant: None };
-                    let body = compile_steps(tables, steps, false, locals, None, false, inner)?;
-                    let Some((write, setup)) = body.split_last() else {
-                        return Err(invalid("An input loop must end in an existing-row update"));
-                    };
-                    if !setup.iter().all(|op| matches!(op.operation, Instruction::Require { .. } | Instruction::Capture(_))) {
-                        return Err(invalid("An input loop allows only checks and locals before its row update"));
-                    }
-                    let Instruction::Put { table: name, key: Expr::Input { access, presence: false }, .. } = &write.operation else {
-                        return Err(invalid("Target the update by a String key from the current element"));
-                    };
-                    let valid = |expr: &Expr| expr.input_loop_scalar(name);
-                    if !body.iter().all(|step| {
-                        step.condition.as_ref().is_none_or(valid) && match &step.operation {
-                            Instruction::Require { test, .. } | Instruction::Capture(test) => valid(test),
-                            Instruction::Put { fields, .. } => fields.iter().all(|(_, value)| valid(value)),
+                let Instruction::Put {
+                    table: name,
+                    key:
+                        Expr::Input {
+                            access,
+                            presence: false,
+                        },
+                    ..
+                } = &write.operation
+                else {
+                    return Err(invalid(
+                        "Target the update by a String key from the current element",
+                    ));
+                };
+                let valid = |expr: &Expr| expr.input_loop_scalar(name);
+                if !body.iter().all(|step| {
+                    step.condition.as_ref().is_none_or(valid)
+                        && match &step.operation {
+                            Instruction::Require { test, .. } | Instruction::Capture(test) => {
+                                valid(test)
+                            }
+                            Instruction::Put { fields, .. } => {
+                                fields.iter().all(|(_, value)| valid(value))
+                            }
                             _ => false,
                         }
-                    }) {
-                        return Err(invalid("Use scalar expressions and indexed reads of the updated relation"));
-                    }
-                    let schema = table(tables, name)?;
-                    if !access.reads_item() || !matches!(access.shape(inputs.fields, Some(element), None), Some((Shape::Scalar { kind: FieldType::String, nullable: false }, true)))
-                        || !matches!(schema.read, Read::All) || !matches!(schema.write, Write::Writer | Write::Owner)
-                        || schema.fields.values().any(|field| matches!(field, FieldType::Json))
-                    {
-                        return Err(invalid("Update a public scalar relation by the current element's required String key"));
-                    }
-                    Instruction::EachInput { source, steps: body }
+                }) {
+                    return Err(invalid(
+                        "Use scalar expressions and indexed reads of the updated relation",
+                    ));
                 }
-                "each" => {
-                    verify_keys(object, &["op", "table", "steps"])?;
-                    let name = string(object, "table")?;
-                    let relation = table(tables, name)?;
-                    if !can_iterate
-                        || !matches!(relation.read, Read::All)
-                        || !matches!(relation.write, Write::Owner | Write::Writer)
-                        || relation.fields.contains_key("$key")
-                        || relation
-                            .fields
-                            .values()
-                            .any(|field| matches!(field, FieldType::Json))
-                    {
-                        return Err(invalid(
-                            "Iterate one complete public scalar relation per handler",
-                        ));
+                let schema = table(tables, name)?;
+                if !access.reads_item()
+                    || !matches!(
+                        access.shape(inputs.fields, Some(element), None),
+                        Some((
+                            Shape::Scalar {
+                                kind: FieldType::String,
+                                nullable: false
+                            },
+                            true
+                        ))
+                    )
+                    || !matches!(schema.read, Read::All)
+                    || !matches!(schema.write, Write::Writer | Write::Owner)
+                    || schema
+                        .fields
+                        .values()
+                        .any(|field| matches!(field, FieldType::Json))
+                {
+                    return Err(invalid(
+                        "Update a public scalar relation by the current element's required String key",
+                    ));
+                }
+                Instruction::EachInput {
+                    source,
+                    steps: body,
+                }
+            }
+            "each" => {
+                verify_keys(object, &["op", "table", "steps"])?;
+                let name = string(object, "table")?;
+                let relation = table(tables, name)?;
+                if !can_iterate
+                    || !matches!(relation.read, Read::All)
+                    || !matches!(relation.write, Write::Owner | Write::Writer)
+                    || relation.fields.contains_key("$key")
+                    || relation
+                        .fields
+                        .values()
+                        .any(|field| matches!(field, FieldType::Json))
+                {
+                    return Err(invalid(
+                        "Iterate one complete public scalar relation per handler",
+                    ));
+                }
+                can_iterate = false;
+                let body = compile_steps(
+                    tables,
+                    array(object, "steps")?,
+                    false,
+                    locals,
+                    Some((name, locals)),
+                    false,
+                    inputs,
+                )?;
+                let mut budget = 32;
+                if count_loop_writes(&body, name, &mut budget) != Some(1) {
+                    return Err(invalid(
+                        "Loop body needs one current-row write site within 32 steps",
+                    ));
+                }
+                Instruction::Each {
+                    table: name.to_owned(),
+                    steps: body,
+                }
+            }
+            "capture" => {
+                verify_keys(object, &["op", "value"])?;
+                if locals == MAX_HANDLER_LOCALS {
+                    return Err(invalid("Too many handler locals"));
+                }
+                let initial = operand("value")?;
+                locals += 1;
+                compiled.push(Mutation {
+                    condition: None,
+                    operation: Instruction::Capture(initial),
+                });
+                continue;
+            }
+            "schedule" => {
+                verify_keys(
+                    object,
+                    &[
+                        "op",
+                        "sink",
+                        "site",
+                        "payload",
+                        #[cfg(feature = "typed-effects")]
+                        "response",
+                    ],
+                )?;
+                let sink = string(object, "sink")?;
+                let site = string(object, "site")?;
+                #[cfg(feature = "typed-effects")]
+                let response = object.get("response").filter(|value| !value.is_null());
+                if !can_schedule || !valid_site(site) {
+                    return Err(invalid(
+                        "Scheduled effects require a single public handler site",
+                    ));
+                }
+                let sink = match sink {
+                    "loopback" => ScheduledSink::Loopback,
+                    "loopback-record" => ScheduledSink::LoopbackRecord,
+                    #[cfg(feature = "typed-effects")]
+                    "loopback-typed-record" => ScheduledSink::LoopbackTypedRecord,
+                    "loopback-tool" => ScheduledSink::LoopbackTool,
+                    "loopback-embedding" => ScheduledSink::LoopbackEmbedding,
+                    _ => return Err(invalid("Unknown scheduled sink")),
+                };
+                #[cfg(feature = "typed-effects")]
+                if match response {
+                    Some(fields) => {
+                        !matches!(sink, ScheduledSink::LoopbackTypedRecord)
+                            || response_fields(fields).is_none()
                     }
-                    can_iterate = false;
-                    let body = compile_steps(
+                    None => matches!(sink, ScheduledSink::LoopbackTypedRecord),
+                } {
+                    return Err(invalid("Invalid scheduled response contract"));
+                }
+                let payload = operand("payload")?;
+                if !payload.is_explicit_effect_text() {
+                    return Err(invalid(
+                        "Scheduled effect text must be explicit handler input",
+                    ));
+                }
+                can_schedule = false;
+                Instruction::Schedule {
+                    sink,
+                    site: site.to_owned(),
+                    payload,
+                    #[cfg(feature = "typed-effects")]
+                    response: response.cloned(),
+                }
+            }
+            "put" => {
+                verify_keys(
+                    object,
+                    &[
+                        "op",
+                        "table",
+                        "key",
+                        "fields",
+                        "when",
+                        "caseSite",
+                        "allocationSite",
+                    ],
+                )?;
+                if let Some(site) = object.get("caseSite")
+                    && !site
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
+                {
+                    return Err(invalid("Invalid switch write site"));
+                }
+                let name = string(object, "table")?;
+                let schema = table(tables, name)?;
+                let allocation_site = object
+                    .get("allocationSite")
+                    .map(|site| {
+                        site.as_str()
+                            .filter(|site| valid_site(site))
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("Invalid allocation site"))
+                    })
+                    .transpose()?;
+                let key = operand("key")?;
+                if schema.append_order != allocation_site.is_some()
+                    || allocation_site.is_some()
+                        && (item.is_some()
+                            || !matches!(schema.read, Read::All)
+                            || schema.write == Write::SelfOnly
+                            || !matches!(schema.fields.get(APPEND_ORDER), Some(FieldType::Integer))
+                            || !matches!(key, Expr::EventId))
+                {
+                    return Err(invalid("An ordered append requires a fresh locked site"));
+                }
+                let fields = record(field(object, "fields")?)?
+                    .iter()
+                    .map(|(field, value)| {
+                        if !schema.fields.contains_key(field)
+                            || (field == "issuer" && schema.write == Write::Issuer)
+                            || (schema.append_order && field == APPEND_ORDER)
+                        {
+                            return Err(invalid(format!("Unwritable field `{field}` in `{name}`")));
+                        }
+                        Ok((field.clone(), compile(value)?))
+                    })
+                    .collect::<Result<_>>()?;
+                Instruction::Put {
+                    table: name.to_owned(),
+                    key,
+                    fields,
+                    allocation_site,
+                }
+            }
+            "delete" => {
+                verify_keys(object, &["op", "table", "key", "when"])?;
+                let name = string(object, "table")?;
+                table(tables, name)?;
+                Instruction::Delete {
+                    table: name.to_owned(),
+                    key: operand("key")?,
+                }
+            }
+            "if" => {
+                verify_keys(object, &["op", "test", "then", "else", "when"])?;
+                let test = operand("test")?;
+                let guard = inputs.positive_guard(&test);
+                let then_steps = compile_steps(
+                    tables,
+                    array(object, "then")?,
+                    false,
+                    locals,
+                    item,
+                    false,
+                    InputScope {
+                        variant: guard.as_ref().or(inputs.variant),
+                        ..inputs
+                    },
+                )?;
+                Instruction::If {
+                    test,
+                    then_steps,
+                    else_steps: compile_steps(
                         tables,
-                        array(object, "steps")?,
+                        array(object, "else")?,
                         false,
                         locals,
-                        Some((name, locals)),
+                        item,
                         false,
                         inputs,
-                    )?;
-                    let mut budget = 32;
-                    if count_loop_writes(&body, name, &mut budget) != Some(1) {
-                        return Err(invalid(
-                            "Loop body needs one current-row write site within 32 steps",
-                        ));
-                    }
-                    Instruction::Each {
-                        table: name.to_owned(),
-                        steps: body,
-                    }
+                    )?,
                 }
-                "capture" => {
-                    verify_keys(object, &["op", "value"])?;
-                    if locals == MAX_HANDLER_LOCALS {
-                        return Err(invalid("Too many handler locals"));
-                    }
-                    let initial = operand("value")?;
-                    locals += 1;
-                    return Ok(Mutation {
-                        condition: None,
-                        operation: Instruction::Capture(initial),
-                    });
-                }
-                "schedule" => {
-                    verify_keys(
-                        object,
-                        &[
-                            "op",
-                            "sink",
-                            "site",
-                            "payload",
-                            #[cfg(feature = "typed-effects")]
-                            "response",
-                        ],
-                    )?;
-                    let sink = string(object, "sink")?;
-                    let site = string(object, "site")?;
-                    #[cfg(feature = "typed-effects")]
-                    let response = object.get("response").filter(|value| !value.is_null());
-                    if !can_schedule
-                        || !valid_site(site)
-                    {
-                        return Err(invalid(
-                            "Scheduled effects require a single public handler site",
-                        ));
-                    }
-                    let sink = match sink {
-                        "loopback" => ScheduledSink::Loopback,
-                        "loopback-record" => ScheduledSink::LoopbackRecord,
-                        #[cfg(feature = "typed-effects")]
-                        "loopback-typed-record" => ScheduledSink::LoopbackTypedRecord,
-                        "loopback-tool" => ScheduledSink::LoopbackTool,
-                        "loopback-embedding" => ScheduledSink::LoopbackEmbedding,
-                        _ => return Err(invalid("Unknown scheduled sink")),
-                    };
-                    #[cfg(feature = "typed-effects")]
-                    if match response {
-                        Some(fields) => {
-                            !matches!(sink, ScheduledSink::LoopbackTypedRecord)
-                                || response_fields(fields).is_none()
-                        }
-                        None => matches!(sink, ScheduledSink::LoopbackTypedRecord),
-                    } {
-                        return Err(invalid("Invalid scheduled response contract"));
-                    }
-                    let payload = operand("payload")?;
-                    if !payload.is_explicit_effect_text() {
-                        return Err(invalid(
-                            "Scheduled effect text must be explicit handler input",
-                        ));
-                    }
-                    can_schedule = false;
-                    Instruction::Schedule {
-                        sink,
-                        site: site.to_owned(),
-                        payload,
-                        #[cfg(feature = "typed-effects")]
-                        response: response.cloned(),
-                    }
-                }
-                "put" => {
-                    verify_keys(
-                        object,
-                        &["op", "table", "key", "fields", "when", "caseSite", "allocationSite"],
-                    )?;
-                    if let Some(site) = object.get("caseSite")
-                        && !site
+            }
+            "require" => {
+                verify_keys(object, &["op", "test", "when", "reason"])?;
+                let reason = object
+                    .get("reason")
+                    .map(|value| {
+                        value
                             .as_str()
-                            .is_some_and(|s| !s.is_empty() && s.len() <= 1024)
-                    {
-                        return Err(invalid("Invalid switch write site"));
-                    }
-                    let name = string(object, "table")?;
-                    let schema = table(tables, name)?;
-                    let allocation_site = object.get("allocationSite").map(|site| {
-                        site.as_str().filter(|site| {
-                            valid_site(site)
-                        }).map(str::to_owned).ok_or_else(|| invalid("Invalid allocation site"))
-                    }).transpose()?;
-                    let key = operand("key")?;
-                    if schema.append_order != allocation_site.is_some()
-                        || allocation_site.is_some() && (
-                            item.is_some() || !matches!(schema.read, Read::All) ||
-                            schema.write == Write::SelfOnly ||
-                            !matches!(schema.fields.get(APPEND_ORDER), Some(FieldType::Integer)) ||
-                            !matches!(key, Expr::EventId)
-                        )
-                    {
-                        return Err(invalid("An ordered append requires a fresh locked site"));
-                    }
-                    let fields = record(field(object, "fields")?)?
-                        .iter()
-                        .map(|(field, value)| {
-                            if !schema.fields.contains_key(field)
-                                || (field == "issuer" && schema.write == Write::Issuer)
-                                || (schema.append_order && field == APPEND_ORDER)
-                            {
-                                return Err(invalid(format!(
-                                    "Unwritable field `{field}` in `{name}`"
-                                )));
-                            }
-                            Ok((field.clone(), compile(value)?))
-                        })
-                        .collect::<Result<_>>()?;
-                    Instruction::Put {
-                        table: name.to_owned(),
-                        key,
-                        fields,
-                        allocation_site,
-                    }
+                            .filter(|text| !text.is_empty() && text.len() <= 512)
+                            .map(str::to_owned)
+                            .ok_or_else(|| invalid("Invalid literal refusal reason"))
+                    })
+                    .transpose()?;
+                Instruction::Require {
+                    test: operand("test")?,
+                    reason,
                 }
-                "delete" => {
-                    verify_keys(object, &["op", "table", "key", "when"])?;
-                    let name = string(object, "table")?;
-                    table(tables, name)?;
-                    Instruction::Delete {
-                        table: name.to_owned(),
-                        key: operand("key")?,
-                    }
-                }
-                "if" => {
-                    verify_keys(object, &["op", "test", "then", "else", "when"])?;
-                    let test = operand("test")?;
-                    let guard = inputs.positive_guard(&test);
-                    let then_steps = compile_steps(
-                            tables,
-                            array(object, "then")?,
-                            false,
-                            locals,
-                            item,
-                            false,
-                            InputScope { variant: guard.as_ref().or(inputs.variant), ..inputs },
-                        )?;
-                    Instruction::If {
-                        test,
-                        then_steps,
-                        else_steps: compile_steps(
-                            tables,
-                            array(object, "else")?,
-                            false,
-                            locals,
-                            item,
-                            false,
-                            inputs,
-                        )?,
-                    }
-                }
-                "require" => {
-                    verify_keys(object, &["op", "test", "when", "reason"])?;
-                    let reason = object
-                        .get("reason")
-                        .map(|value| {
-                            value
-                                .as_str()
-                                .filter(|text| !text.is_empty() && text.len() <= 512)
-                                .map(str::to_owned)
-                                .ok_or_else(|| invalid("Invalid literal refusal reason"))
-                        })
-                        .transpose()?;
-                    Instruction::Require {
-                        test: operand("test")?,
-                        reason,
-                    }
-                }
-                _ => return Err(invalid("Unknown mutation operation")),
-            };
-            Ok(Mutation {
-                condition: object
-                    .get("when")
-                    .filter(|value| !value.is_null())
-                    .map(compile)
-                    .transpose()?,
-                operation,
-            })
-        })
-        .collect()
+            }
+            _ => return Err(invalid("Unknown mutation operation")),
+        };
+        compiled.push(Mutation {
+            condition: object
+                .get("when")
+                .filter(|value| !value.is_null())
+                .map(compile)
+                .transpose()?,
+            operation,
+        });
+    }
+    Ok(compiled)
 }
 
 fn count_loop_writes(steps: &[Mutation], relation: &str, budget: &mut usize) -> Option<usize> {

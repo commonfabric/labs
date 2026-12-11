@@ -307,6 +307,17 @@ canonical rows. The binding adds no event permission. A conflicting overlay is
 refused before writes and recorded as a normal refusal receipt. These windows
 are available only to unlabeled stores.
 
+Use `publicItemProseReferences(output, number, title, body)` to resolve
+bracketed references like `[meeting notes][#123]` inside the selected public
+item. Declare a numeric `publicItemRoute` and a matching `publicRecordLookup`
+over the same public row projection. Bare numbers remain text. The host
+maintains outgoing and reverse edges in the same transaction as item writes and
+repairs stale indexes on reopen. The detail response includes up to 50 resolved
+references and backlinks each, plus up to 100 inline link spans for live prose.
+Unknown targets remain text and can resolve when the target is created. Forward
+lookup may scan unresolved targets. This binding adds no event permission and
+refuses reads in stores with contextual-flow metadata.
+
 A selected item can display fixed companion collections with
 `selectedItemPreviewRows(sources, limit)`. Use
 `selectedItemLocalRows(sources, pageSize, emptyMessage)` to page independently

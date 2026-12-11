@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::function::Arithmetic;
-use commonfabric_core_oplib::text::{Utf8Match, utf8_length, utf8_match};
+use commonfabric_core_oplib::text::{Utf8Match, utf8_length, utf8_match, utf8_range, utf8_trim};
 use serde_json::{Value, json};
 
 use super::{
@@ -145,6 +145,11 @@ impl Expr {
 pub(super) enum TextOperation {
     Trim,
     Length,
+    Range {
+        slice: bool,
+        start: Box<Expr>,
+        end: Option<Box<Expr>>,
+    },
     Match {
         operation: Utf8Match,
         needle: Box<Expr>,
@@ -335,17 +340,20 @@ fn lower_scoped(
     let object = match expression {
         Value::Object(object) => object,
         Value::Array(items) => {
-            return Ok(Expr::Array(items.iter().map(lower).collect::<Result<_>>()?));
+            let mut compiled = Vec::new();
+            for item in items {
+                compiled.push(lower(item)?);
+            }
+            return Ok(Expr::Array(compiled));
         }
         _ => return Ok(Expr::Literal(expression.clone())),
     };
     let Some(operator) = operator(object)? else {
-        return Ok(Expr::Object(
-            object
-                .iter()
-                .map(|(name, value)| Ok((name.clone(), lower(value)?)))
-                .collect::<Result<_>>()?,
-        ));
+        let mut fields = Vec::new();
+        for (name, value) in object {
+            fields.push((name.clone(), lower(value)?));
+        }
+        return Ok(Expr::Object(fields));
     };
 
     let member = |name| Ok(Box::new(lower(field(object, name)?)?));
@@ -728,15 +736,26 @@ fn lower_scoped(
         }
         "key" | "textJoin" => {
             verify_keys(object, &["$", "parts"])?;
-            let parts = array(object, "parts")?
-                .iter()
-                .map(lower)
-                .collect::<Result<_>>()?;
+            let mut parts = Vec::new();
+            for part in array(object, "parts")? {
+                parts.push(lower(part)?);
+            }
             if operator == "key" {
                 Expr::Key(parts)
             } else {
                 Expr::TextJoin(parts)
             }
+        }
+        "stringSlice" | "stringSubstring" => {
+            verify_keys(object, &["$", "value", "start", "end"])?;
+            Expr::Text(
+                member("value")?,
+                TextOperation::Range {
+                    slice: operator == "stringSlice",
+                    start: member("start")?,
+                    end: object.get("end").map(lower).transpose()?.map(Box::new),
+                },
+            )
         }
         "stringMatch" => {
             verify_keys(object, &["$", "method", "value", "needle", "position"])?;
@@ -748,6 +767,7 @@ fn lower_scoped(
                         "startsWith" => Utf8Match::Prefix,
                         "endsWith" => Utf8Match::Suffix,
                         "indexOf" => Utf8Match::Find,
+                        "lastIndexOf" => Utf8Match::Last,
                         _ => return Err(invalid("Unknown string match method")),
                     },
                     needle: member("needle")?,
@@ -816,6 +836,7 @@ fn text(value: &Value) -> Result<&str> {
         .ok_or_else(|| failure("invalid_value", "Expected a string"))
 }
 
+#[inline(never)]
 fn string_budget(bytes: usize) -> Result<()> {
     if bytes > commonfabric_core_oplib::collections::MAX_VALUE_BYTES {
         return Err(failure(
@@ -824,6 +845,13 @@ fn string_budget(bytes: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[inline(never)]
+fn string_position(value: Value) -> Result<f64> {
+    value
+        .as_f64()
+        .ok_or_else(|| failure("invalid_value", "Expected a numeric string position"))
 }
 
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
@@ -1061,10 +1089,26 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             let value = evaluate(value)?;
             let value = text(&value)?;
             match operation {
-                TextOperation::Trim => Ok(Value::String(value.trim().to_owned())),
+                TextOperation::Trim => Ok(Value::from(utf8_trim(value))),
                 TextOperation::Length => {
                     string_budget(value.len())?;
                     Ok(Value::from(utf8_length(value)))
+                }
+                TextOperation::Range { slice, start, end } => {
+                    let start = string_position(evaluate(start)?)?;
+                    let end = end
+                        .as_deref()
+                        .map(|end| string_position(evaluate(end)?))
+                        .transpose()?;
+                    string_budget(value.len())?;
+                    utf8_range(value, start, end, *slice)
+                        .map(Value::from)
+                        .ok_or_else(|| {
+                            failure(
+                                "invalid_value",
+                                "String range splits a UTF-16 surrogate pair",
+                            )
+                        })
                 }
                 TextOperation::Match {
                     operation,
@@ -1075,16 +1119,12 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                     let needle = text(&needle)?;
                     let position = position
                         .as_deref()
-                        .map(|expr| {
-                            evaluate(expr)?.as_f64().ok_or_else(|| {
-                                failure("invalid_value", "Expected a numeric string position")
-                            })
-                        })
+                        .map(|expr| string_position(evaluate(expr)?))
                         .transpose()?;
                     string_budget(value.len().saturating_add(needle.len()))?;
                     let position = position.map_or_else(
                         || {
-                            if matches!(operation, Utf8Match::Suffix) {
+                            if matches!(operation, Utf8Match::Suffix | Utf8Match::Last) {
                                 usize::MAX
                             } else {
                                 0
@@ -1093,7 +1133,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                         |at| at as usize,
                     );
                     let result = utf8_match(value, needle, position, *operation);
-                    Ok(if matches!(operation, Utf8Match::Find) {
+                    Ok(if matches!(operation, Utf8Match::Find | Utf8Match::Last) {
                         Value::from(result as i64)
                     } else {
                         Value::Bool(result >= 0)
@@ -1104,11 +1144,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
         #[cfg(feature = "flat-map")]
         Expr::CallbackTrim(value) => evaluate(value)?
             .as_str()
-            .map(|value| {
-                json!(value.trim_matches(|ch: char| {
-                    commonfabric_core_oplib::text::is_whitespace(u32::from(ch))
-                }))
-            })
+            .map(|value| Value::from(utf8_trim(value)))
             .ok_or_else(|| failure("invalid_value", "Expected a string")),
         Expr::Not(value) => Ok(Value::Bool(
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),

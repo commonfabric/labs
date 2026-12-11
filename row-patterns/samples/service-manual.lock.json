@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "lineage": "test/service-manual",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "605770f213c0da2ef310d61d9a484599abb3822c08cdfb620f6854c3a9890cde",
+      "name": "chapters",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "f6b969569331cb7c0ba7f980dfadf28b3bfc832eceb908117ba867821ac2718a",
+          "name": "heading",
+          "storage": "heading",
+          "type": "string"
+        },
+        {
+          "id": "91d7a59285b164311d7e68c5437609ce360d1f3600a393e19d7e619b3b791c94",
+          "name": "instructions",
+          "storage": "instructions",
+          "type": "string"
+        },
+        {
+          "id": "4e2fcf049f8edb86ace9d357b35b48f3d7029bb32b45b051b12758a0ebf55a3f",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "f06dfb71afcbe4c01b93e457c46af5d144281b40833adfbecc679050e8c6cdbb",
+          "name": "ordinal",
+          "storage": "ordinal",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "ad48dd4bad8c3940482862e9f822f5c907180e80ebf3d09fafa5ca6af84651fd",
+      "path": [
+        "output",
+        "entries"
+      ]
+    },
+    {
+      "id": "6e6bd4a4bb0d65980cf28a801296fc142b29668d8a110d01f31c95e58428f344",
+      "path": [
+        "verb",
+        "write"
+      ]
+    },
+    {
+      "id": "a695fb02186c9e4716fb111ed53fcc426ed6922edbc1dc1e3a002be499398469",
+      "path": [
+        "write",
+        "write",
+        "chapters"
+      ]
+    }
+  ]
+}

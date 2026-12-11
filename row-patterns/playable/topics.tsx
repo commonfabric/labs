@@ -16,6 +16,7 @@ import {
   publicItemArchive,
   publicItemChildWindow,
   publicItemEditedWindow,
+  publicItemProseReferences,
   publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
@@ -342,6 +343,13 @@ export const selectedTopicDiscussion = publicItemEditedWindow({
   output: "discussion",
   collection: "comments",
 });
+
+export const selectedTopicProse = publicItemProseReferences(
+  "topics",
+  "number",
+  "title",
+  "body",
+);
 
 export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",

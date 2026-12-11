@@ -92,12 +92,15 @@ const stringMatchMethods = new Set([
   "startsWith",
   "endsWith",
   "indexOf",
+  "lastIndexOf",
 ]);
 
 const scalarProjectionOps = new Set([
   "textJoin",
   "stringLength",
   "stringMatch",
+  "stringSlice",
+  "stringSubstring",
   "item",
   "add",
   "sub",
@@ -297,6 +300,12 @@ export class Lowering {
     }
     | { kind: "referenceConsumer"; relation: string; key: string };
   publicReferenceLookup?: PublicReferenceLookup;
+  publicItemProseReferences?: {
+    window: string;
+    number: string;
+    title: string;
+    body: string;
+  };
   publicItemEditedWindow?: {
     entries: Record<string, string>;
     changes: Record<string, string>;
@@ -350,6 +359,13 @@ export class Lowering {
   readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
   readonly flowSites = new Map<Instruction, ts.Node>();
   readonly flowReads = new Map<Expr, ts.Node>();
+  readonly flowOutputs = new Map<
+    string,
+    { node: ts.Node; policy: FieldPolicy }
+  >();
+  readonly flowPredicates = new Map<object, Map<string, ts.Node>>();
+  readonly flowOrderKeys = new Map<object, ts.Node>();
+  readonly flowReferences = new Map<object, ts.Node>();
 
   constructor(
     program: ts.Program,
@@ -843,6 +859,24 @@ export class Lowering {
           if (
             this.#isCall(
               declaration.initializer,
+              "publicItemProseReferences",
+              prototype,
+              4,
+            )
+          ) {
+            if (this.publicItemProseReferences) {
+              refuse(declaration, "Declare one public prose reference binding");
+            }
+            const [window, number, title, body] = declaration.initializer
+              .arguments.map(
+                (field) => this.#referenceName(field),
+              );
+            this.publicItemProseReferences = { window, number, title, body };
+            continue;
+          }
+          if (
+            this.#isCall(
+              declaration.initializer,
               "publicItemEditedWindow",
               prototype,
               1,
@@ -1152,6 +1186,9 @@ export class Lowering {
     const mountedReferences = new Set<string>();
     let templateSource: ts.Expression | undefined;
     const projectedTypes = new Map<string, ts.Type>();
+    const outputType = this.reportFlows && call.typeArguments[1]
+      ? this.#checker.getTypeFromTypeNode(call.typeArguments[1])
+      : undefined;
     for (const property of object(this.#result(body, bindings)).properties) {
       if (
         !ts.isPropertyAssignment(property) &&
@@ -1267,6 +1304,11 @@ export class Lowering {
           ]);
         } else {
           view.push([name, this.#expr(value, bindings)]);
+        }
+        const output = outputType?.getProperty(name)?.valueDeclaration;
+        if (output && ts.isPropertySignature(output) && output.type) {
+          const { policy } = fieldPolicy(output.type, this.#checker);
+          if (policy) this.flowOutputs.set(name, { node: value, policy });
         }
         projectedTypes.set(name, this.#checker.getTypeAtLocation(value));
       }
@@ -1410,6 +1452,7 @@ export class Lowering {
         },
         this.publicItemChildWindow,
         this.publicItemEditedWindow,
+        this.publicItemProseReferences !== undefined,
       );
     }
     if (mountedReferences.size !== fieldReferences.size) {
@@ -2169,6 +2212,7 @@ export class Lowering {
         ts.SyntaxKind.AmpersandAmpersandToken,
       );
       const fields = new Map<string, Expr>();
+      const predicates = new Map<string, ts.Node>();
       let requireKey: RowQuery["requireKey"];
       for (const term of terms) {
         if (ts.isCallExpression(term)) {
@@ -2187,37 +2231,43 @@ export class Lowering {
             );
           }
           requireKey = { table: target.table, field: read.name.text };
+          if (this.reportFlows) this.flowReferences.set(requireKey, term);
           continue;
         }
-        if (
-          !ts.isBinaryExpression(term) ||
-          term.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
-          !ts.isPropertyAccessExpression(term.left) ||
-          this.#symbol(term.left.expression) !== this.#symbol(parameter)
-        ) {
+        const comparison = this.#rowPredicate(
+          term,
+          parameter,
+          this.#tables[table.name],
+        );
+        if (!comparison || comparison.unequal) {
           return refuse(
             term,
-            "Filter with strict equality on declared row fields",
+            "Filter by a Boolean row field or a strict equality",
           );
         }
-        const field = term.left.name.text;
+        const { field, operand } = comparison;
         if (
           !Object.hasOwn(this.#tables[table.name].fields, field) ||
           fields.has(field)
         ) {
-          return refuse(term.left, "Filter each declared column once");
+          return refuse(term, "Filter each declared column once");
         }
+        if (this.reportFlows) predicates.set(field, term);
         fields.set(
           field,
-          this.#expr(term.right, bindings, event, {
-            allowActor: field === "issuer",
-          }),
+          typeof operand === "boolean"
+            ? operand
+            : this.#expr(operand, bindings, event, {
+              allowActor: field === "issuer",
+            }),
         );
       }
+      const where = Object.fromEntries(fields);
+      if (this.reportFlows) this.flowPredicates.set(where, predicates);
       return this.#readAt<RowQuery>({
         $: "rows",
         table: table.name,
-        where: Object.fromEntries(fields),
+        where,
         ...(requireKey ? { requireKey } : {}),
       }, node);
     }
@@ -2341,6 +2391,55 @@ export class Lowering {
     return row && { row, receiver: condition.left };
   }
 
+  #predicateField(
+    node: ts.Expression,
+    parameter: ts.Identifier,
+  ): string | undefined {
+    return ts.isPropertyAccessExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        this.#symbol(node.expression) === this.#symbol(parameter)
+      ? node.name.text
+      : undefined;
+  }
+
+  #rowPredicate(
+    node: ts.Expression,
+    parameter: ts.Identifier,
+    table: Table,
+  ):
+    | { field: string; operand: ts.Expression | boolean; unequal: boolean }
+    | undefined {
+    if (ts.isParenthesizedExpression(node)) {
+      return this.#rowPredicate(node.expression, parameter, table);
+    }
+    if (ts.isBinaryExpression(node)) {
+      const unequal =
+        node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      if (
+        !unequal &&
+        node.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+      ) return undefined;
+      const left = this.#predicateField(node.left, parameter);
+      const right = this.#predicateField(node.right, parameter);
+      if (left !== undefined && right === undefined) {
+        return { field: left, operand: node.right, unequal };
+      }
+      if (right !== undefined && left === undefined) {
+        return { field: right, operand: node.left, unequal };
+      }
+      return undefined;
+    }
+    const negated = ts.isPrefixUnaryExpression(node) &&
+      node.operator === ts.SyntaxKind.ExclamationToken;
+    const field = this.#predicateField(
+      negated ? node.operand : node,
+      parameter,
+    );
+    return field !== undefined && table.fields[field] === "boolean"
+      ? { field, operand: !negated, unequal: false }
+      : undefined;
+  }
+
   #quantifier(
     node: ts.CallExpression,
     bindings: Bindings,
@@ -2359,30 +2458,24 @@ export class Lowering {
     }
     const predicate = callback(node.arguments[0]);
     const [parameter] = predicate.parameters;
-    const comparison = predicate.body;
-    if (
-      predicate.parameters.length !== 1 || !ts.isIdentifier(parameter.name) ||
-      !ts.isBinaryExpression(comparison) ||
-      (comparison.operatorToken.kind !==
-          ts.SyntaxKind.EqualsEqualsEqualsToken &&
-        comparison.operatorToken.kind !==
-          ts.SyntaxKind.ExclamationEqualsEqualsToken) ||
-      !ts.isPropertyAccessExpression(comparison.left) ||
-      !ts.isIdentifier(comparison.left.expression) ||
-      this.#symbol(comparison.left.expression) !== this.#symbol(parameter.name)
-    ) {
+    const table = this.#tables[relation.name];
+    const comparison =
+      predicate.parameters.length === 1 && ts.isIdentifier(parameter.name) &&
+        !ts.isBlock(predicate.body)
+        ? this.#rowPredicate(predicate.body, parameter.name, table)
+        : undefined;
+    if (!comparison) {
       return refuse(
         predicate,
-        "Compare one projected row field using === or !==",
+        "Test a Boolean row field or compare one field using === or !==",
       );
     }
-    const field = comparison.left.name.text;
-    const table = this.#tables[relation.name];
+    const { field, operand, unequal } = comparison;
     const type = table.fields[field];
     const issuer = field === "issuer" && table.write === "issuer";
-    const value = this.#expr(comparison.right, bindings, event, {
-      allowActor: issuer,
-    });
+    const value = typeof operand === "boolean"
+      ? operand
+      : this.#expr(operand, bindings, event, { allowActor: issuer });
     const actor = value && typeof value === "object" && !Array.isArray(value) &&
       value.$ === "actor";
     const valid = issuer
@@ -2392,19 +2485,18 @@ export class Lowering {
         (type === "boolean" && typeof value === "boolean");
     if (!valid) {
       return refuse(
-        comparison.right,
+        typeof operand === "boolean" ? predicate : operand,
         "Use a compatible scalar literal or compare issuer with the viewer",
       );
     }
-    return {
+    return this.#readAt<Expr>({
       $: "quantify",
       table: relation.name,
       field,
       value,
       all,
-      unequal: comparison.operatorToken.kind ===
-        ts.SyntaxKind.ExclamationEqualsEqualsToken,
-    };
+      unequal,
+    }, predicate.body);
   }
 
   #numberFold(node: ts.CallExpression, bindings: Bindings): Expr | undefined {
@@ -3382,14 +3474,16 @@ export class Lowering {
       }
       const first = this.#symbol(left.expression);
       const last = this.#symbol(right.expression);
-      if (first === aSymbol && last === bSymbol) {
-        columns.push({ field: left.name.text });
-      } else if (first === bSymbol && last === aSymbol) {
-        columns.push({ field: left.name.text, desc: true });
-      } else {return refuse(
-          part,
-          "Compare the two rows supplied to this comparator",
-        );}
+      const descending = first === bSymbol && last === aSymbol;
+      if (!descending && !(first === aSymbol && last === bSymbol)) {
+        return refuse(part, "Compare the two rows supplied to this comparator");
+      }
+      const column = {
+        field: left.name.text,
+        ...(descending ? { desc: true as const } : {}),
+      };
+      if (this.reportFlows) this.flowOrderKeys.set(column, part);
+      columns.push(column);
     }
     return columns.length ? columns : [{ field: "$key" }];
   }
@@ -3594,6 +3688,11 @@ export class Lowering {
         "time",
         "utcDay",
         "rows",
+        "count",
+        "groupCount",
+        "numberSum",
+        "rollup",
+        "max",
         "nearest",
       ]
         .includes(String(value.$)) &&
@@ -4041,39 +4140,59 @@ export class Lowering {
       if (ts.isPropertyAccessExpression(node.expression)) {
         const receiver = node.expression.expression;
         const method = node.expression.name.text;
+        const range = method === "slice" || method === "substring";
         if (
-          stringMatchMethods.has(method) && this.#libraryMethod(node, method) &&
+          (range || stringMatchMethods.has(method)) &&
+          this.#libraryMethod(node, method) &&
           this.#checker.isTypeAssignableTo(
             this.#checker.getTypeAtLocation(receiver),
             this.#checker.getStringType(),
           )
         ) {
-          const [needle, position] = node.arguments;
+          const [first, offset] = node.arguments.map((argument) =>
+            ts.isIdentifier(argument) && argument.text === "undefined" &&
+              !this.#symbol(argument).declarations?.length
+              ? undefined
+              : argument
+          );
           if (
             node.questionDotToken || node.expression.questionDotToken ||
-            !needle || node.arguments.length > 2 ||
-            !this.#checker.isTypeAssignableTo(
-              this.#checker.getTypeAtLocation(needle),
-              this.#checker.getStringType(),
-            ) ||
-            position && !this.#checker.isTypeAssignableTo(
-                this.#checker.getTypeAtLocation(position),
+            (!first && method !== "slice") || node.arguments.length > 2 ||
+            first && !this.#checker.isTypeAssignableTo(
+                this.#checker.getTypeAtLocation(first),
+                range
+                  ? this.#checker.getNumberType()
+                  : this.#checker.getStringType(),
+              ) ||
+            offset && !this.#checker.isTypeAssignableTo(
+                this.#checker.getTypeAtLocation(offset),
                 this.#checker.getNumberType(),
               )
           ) {
             return refuse(
               node,
-              "Use a string needle and an optional numeric position",
+              range
+                ? "Use numeric string range bounds"
+                : "Use a string needle and an optional numeric position",
             );
           }
-          return {
-            $: "stringMatch",
-            method,
-            value: this.#expr(receiver, bindings, event),
-            needle: this.#expr(needle, bindings, event),
-            ...(position &&
-              { position: this.#expr(position, bindings, event) }),
-          };
+          const value = this.#expr(receiver, bindings, event);
+          const argument = first ? this.#expr(first, bindings, event) : 0;
+          const position = offset && this.#expr(offset, bindings, event);
+          return range
+            ? {
+              $: method === "slice" ? "stringSlice" : "stringSubstring",
+              value,
+              start: argument,
+              ...(position === undefined ? {} : { end: position }),
+            }
+            : {
+              $: "stringMatch",
+              method,
+              value,
+              needle: argument,
+              ...(position === undefined ? {} : { position }),
+            };
         }
       }
       if (
