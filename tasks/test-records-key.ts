@@ -209,27 +209,48 @@ function keyFilePath(env: Environment): string {
   return path;
 }
 
+/**
+ * The statuses GitHub answers a token with that may not do what was
+ * asked: one that has expired, one that may only read, and one that
+ * cannot see the repository.
+ */
+const REFUSALS = [401, 403, 404];
+
+/**
+ * Makes a GitHub API request with each of a person's tokens in turn,
+ * going on to the next while GitHub refuses one, and answers with the
+ * first response that is not a refusal, or with the last refusal. A
+ * refused request did nothing, so asking again with another token cannot
+ * do anything twice.
+ */
 async function github(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   method: string,
   path: string,
   body?: unknown,
 ): Promise<Response> {
-  try {
-    return await deps.fetchImpl(`${API}${path}`, {
-      method,
-      headers: {
-        accept: "application/vnd.github+json",
-        authorization: `Bearer ${token}`,
-        ...(body !== undefined ? { "content-type": "application/json" } : {}),
-      },
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch (error) {
-    throw new KeyToolError(
-      `Cannot reach ${API}: ${describeFailure(error)}`,
-    );
+  for (let index = 0;; index += 1) {
+    let response: Response;
+    try {
+      response = await deps.fetchImpl(`${API}${path}`, {
+        method,
+        headers: {
+          accept: "application/vnd.github+json",
+          authorization: `Bearer ${tokens[index]}`,
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    } catch (error) {
+      throw new KeyToolError(
+        `Cannot reach ${API}: ${describeFailure(error)}`,
+      );
+    }
+    if (index === tokens.length - 1 || !REFUSALS.includes(response.status)) {
+      return response;
+    }
+    await response.text();
   }
 }
 
@@ -286,10 +307,11 @@ async function signIn(deps: KeyToolDeps): Promise<SignIn> {
   const refusals: string[] = [];
   let signedIn: { login: string; tokens: [string, ...string[]] } | undefined;
   for (const { source, token } of await deps.githubTokens()) {
-    const who = await github(deps, token, "GET", "/user");
+    const who = await github(deps, [token], "GET", "/user");
     if (!who.ok) {
       await who.text();
-      const limited = who.headers.get("x-ratelimit-remaining") === "0";
+      const limited = who.status === 429 ||
+        who.headers.get("x-ratelimit-remaining") === "0";
       if (who.status === 401 || (who.status === 403 && !limited)) {
         refusals.push(`${source}: HTTP ${who.status}`);
       } else if (signedIn === undefined) {
@@ -343,8 +365,8 @@ function mintWorkflowUrl(): string {
 }
 
 interface DispatchResult {
-  /** The run GitHub started, and the token that could start it. */
-  started?: { runId: number; token: string };
+  /** The run GitHub started, when a token could dispatch. */
+  runId?: number;
 
   /**
    * GitHub's clock at a refused dispatch. A run started by hand after the
@@ -361,51 +383,41 @@ interface DispatchResult {
  */
 async function dispatchMint(
   deps: KeyToolDeps,
-  tokens: readonly string[],
+  tokens: readonly [string, ...string[]],
   recipient: string,
   username: string,
 ): Promise<DispatchResult> {
-  let refusal: Response | undefined;
-  for (const token of tokens) {
-    const dispatched = await github(
-      deps,
-      token,
-      "POST",
-      `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/dispatches`,
-      {
-        ref: "main",
-        inputs: { recipient, username },
-        return_run_details: true,
-      },
-    );
-    if (dispatched.status === 200) {
-      const { workflow_run_id } = await dispatched.json() as {
-        workflow_run_id?: unknown;
-      };
-      if (typeof workflow_run_id !== "number") {
-        throw new KeyToolError(
-          "Dispatching the minting workflow did not say which run it started",
-        );
-      }
-      return { started: { runId: workflow_run_id, token } };
-    }
-    const body = await dispatched.text();
-    // A token that may only read is answered 401, 403, or — on a
-    // repository it cannot see — 404. Anything else is the workflow or
-    // GitHub failing, which no amount of clicking in a browser fixes.
-    if (![401, 403, 404].includes(dispatched.status)) {
+  const dispatched = await github(
+    deps,
+    tokens,
+    "POST",
+    `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/dispatches`,
+    { ref: "main", inputs: { recipient, username }, return_run_details: true },
+  );
+  if (dispatched.status === 200) {
+    const { workflow_run_id } = await dispatched.json() as {
+      workflow_run_id?: unknown;
+    };
+    if (typeof workflow_run_id !== "number") {
       throw new KeyToolError(
-        `Dispatching the minting workflow failed: HTTP ${dispatched.status} ` +
-          `${body.slice(0, 200)}`,
+        "Dispatching the minting workflow did not say which run it started",
       );
     }
-    refusal = dispatched;
+    return { runId: workflow_run_id };
   }
-  if (refusal === undefined) return {};
+  const body = await dispatched.text();
+  // Anything but a refusal is the workflow or GitHub failing, which no
+  // amount of clicking in a browser fixes.
+  if (!REFUSALS.includes(dispatched.status)) {
+    throw new KeyToolError(
+      `Dispatching the minting workflow failed: HTTP ${dispatched.status} ` +
+        `${body.slice(0, 200)}`,
+    );
+  }
   console.log(
-    `No token here can dispatch the workflow (HTTP ${refusal.status}).`,
+    `No token here can dispatch the workflow (HTTP ${dispatched.status}).`,
   );
-  const at = Date.parse(refusal.headers.get("date") ?? "");
+  const at = Date.parse(dispatched.headers.get("date") ?? "");
   return Number.isNaN(at) ? {} : { refusedAt: at };
 }
 
@@ -445,7 +457,7 @@ interface RunMatch {
 
 /** What a search for the requester's own minting run works from. */
 interface RunSearch {
-  token: string;
+  tokens: readonly [string, ...string[]];
   recipient: string;
   artifactName: string;
   login: string;
@@ -480,7 +492,7 @@ async function listCandidateRuns(
   if (search.runId !== undefined) {
     const res = await github(
       deps,
-      search.token,
+      search.tokens,
       "GET",
       `/repos/${REPO}/actions/runs/${search.runId}`,
     );
@@ -504,7 +516,7 @@ async function listCandidateRuns(
   for (let page = 1;; page += 1) {
     const res = await github(
       deps,
-      search.token,
+      search.tokens,
       "GET",
       `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/runs` +
         `?per_page=${RUNS_PER_PAGE}&page=${page}` +
@@ -569,7 +581,7 @@ async function findMintRun(
     if (run.status === "completed" && run.conclusion === "success") {
       const artifact = await deliveryArtifact(
         deps,
-        search.token,
+        search.tokens,
         run.id,
         search.artifactName,
       );
@@ -598,13 +610,13 @@ async function findMintRun(
 /** The id of a run's sealed delivery, when it published an unexpired one. */
 async function deliveryArtifact(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   runId: number,
   artifactName: string,
 ): Promise<number | undefined> {
   const res = await github(
     deps,
-    token,
+    tokens,
     "GET",
     `/repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`,
   );
@@ -632,14 +644,14 @@ async function deliveryArtifact(
  */
 async function installDelivery(
   deps: KeyToolDeps,
-  token: string,
+  tokens: readonly [string, ...string[]],
   identity: KeyDeliveryIdentity,
   login: string,
   artifactId: number,
 ): Promise<string> {
   const download = await github(
     deps,
-    token,
+    tokens,
     "GET",
     `/repos/${REPO}/actions/artifacts/${artifactId}/zip`,
   );
@@ -838,7 +850,7 @@ export async function requestCommand(
       identity.recipient,
       auth.login,
     );
-    if (dispatch.started !== undefined) {
+    if (dispatch.runId !== undefined) {
       console.log(
         `Minting workflow dispatched for ${auth.login}; ` +
           "run `deno task test-records-key collect` once it finishes.",
@@ -936,7 +948,7 @@ export async function setupCommand(
   let found: RunMatch | undefined;
   if (auth.signedIn && stored !== undefined) {
     search = {
-      token: auth.tokens[0],
+      tokens: auth.tokens,
       recipient: stored.recipient,
       artifactName: await deliveryName(stored.recipient),
       login: auth.login,
@@ -988,7 +1000,7 @@ To rotate deliberately:
   const identity = await ensureIdentity(deps);
   console.log(`Recipient: ${identity.recipient}`);
   const watching: RunSearch = search ?? {
-    token: tokens[0],
+    tokens,
     recipient: identity.recipient,
     artifactName: await deliveryName(identity.recipient),
     login,
@@ -1013,10 +1025,9 @@ To rotate deliberately:
         identity.recipient,
         login,
       );
-      if (dispatch.started !== undefined) {
+      if (dispatch.runId !== undefined) {
         console.log(`Minting workflow dispatched for ${login}`);
-        watching.runId = dispatch.started.runId;
-        watching.token = dispatch.started.token;
+        watching.runId = dispatch.runId;
       } else {
         console.log(`${browserInstructions(identity.recipient)}
 
@@ -1030,13 +1041,7 @@ finishes. Ctrl-C stops watching; rerunning picks up where it left off.
     }
     artifact = await awaitDelivery(deps, watching);
   }
-  const path = await installDelivery(
-    deps,
-    watching.token,
-    identity,
-    login,
-    artifact,
-  );
+  const path = await installDelivery(deps, tokens, identity, login, artifact);
   console.log(`Key installed: ${path}`);
   reportKeyInUse(deps, path);
   return 0;
@@ -1057,9 +1062,9 @@ export async function collectCommand(
   // whoever collects it.
   const auth = await signIn(deps);
   if (!auth.signedIn) throw new KeyToolError(auth.problem);
-  const { tokens: [token], login } = auth;
+  const { tokens, login } = auth;
   const { match } = await findMintRun(deps, {
-    token,
+    tokens,
     recipient: identity.recipient,
     artifactName: await deliveryName(identity.recipient),
     login,
@@ -1097,7 +1102,7 @@ export async function collectCommand(
     );
   }
   const artifact = match.artifact;
-  const path = await installDelivery(deps, token, identity, login, artifact);
+  const path = await installDelivery(deps, tokens, identity, login, artifact);
   console.log(`Key installed: ${path}`);
   reportKeyInUse(deps, path);
   return 0;
@@ -1188,8 +1193,16 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
     key,
     deps.env,
   );
-  for (const path of profiles) {
+  for (const path of profiles.repointed) {
     console.log(`${path} now exports ${RECORDS_KEY_FILE_VARIABLE}=${key}`);
+  }
+  for (const path of profiles.stuck) {
+    // A test run follows the old path to the key, so this costs nothing
+    // until the key is removed, when uninstall names the file again.
+    console.log(
+      `${path} exports ${RECORDS_KEY_FILE_VARIABLE} at the key's old place ` +
+        "and cannot be rewritten; test runs still find the key through it.",
+    );
   }
   const configs = await reexportFromAgentConfigs(
     RECORDS_KEY_FILE_VARIABLE,
@@ -1215,9 +1228,12 @@ export async function uninstallCommand(
   // What names the key comes apart before the key itself. A removal
   // that fails part way then leaves a workstation that still records,
   // rather than one pointing every shell at a file that is gone.
+  // A profile the legacy move could not rewrite still names the key's
+  // old place, so that line comes out too.
+  const legacy = legacyConfigDir(deps.env);
   const removals = await unexportFromProfiles(
     RECORDS_KEY_FILE_VARIABLE,
-    key,
+    legacy === undefined ? [key] : [key, join(legacy, KEY_FILE_NAME)],
     deps.env,
   );
   for (const removal of removals) {
@@ -1252,7 +1268,6 @@ Left alone. Recording continues from whatever key that names.`);
 
   // What the legacy directory still holds is what could not move
   // beside a file already in the shared one.
-  const legacy = legacyConfigDir(deps.env);
   const files = [key, identity];
   if (legacy !== undefined) {
     files.push(join(legacy, KEY_FILE_NAME), join(legacy, IDENTITY_FILE_NAME));

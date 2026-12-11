@@ -89,10 +89,12 @@ that is when none is named. The same rename applies to every variant.
   below). Unset, it defaults to the key `deno task test-records-key setup`
   installs, `~/.config/commonfabric/test-records-key.json` (or under
   `$XDG_CONFIG_HOME/commonfabric/` when that variable is set), so nothing
-  needs to set it. A key at that path, or at the path the variable names,
-  is the local opt-in: with one, `deno task test`, `deno task integration`,
-  and `deno task run-recorded` stamp a spool, ship it when the run ends,
-  and sweep any orphaned spools a killed run left behind. Because the
+  needs to set it. Set, it replaces that default: a run uses the file it
+  names, and records nothing, with a warning, when that file is missing.
+  The key a run finds is the local opt-in: with one, `deno task test`,
+  `deno task integration`, and `deno task run-recorded` stamp a spool,
+  ship it when the run ends, and sweep any orphaned spools a killed run
+  left behind. Because the
   default is a file rather than a variable, it reaches every run on the
   workstation, an agent's included, however the run was started, as long
   as the run sees the same `XDG_CONFIG_HOME` that setup did. Set the

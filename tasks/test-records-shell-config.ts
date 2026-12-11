@@ -211,13 +211,14 @@ export function stripMarkedBlock(
  */
 export async function unexportFromProfiles(
   name: string,
-  value: string,
+  values: readonly string[],
   env: Environment = Deno.env.get,
   os: string = Deno.build.os,
 ): Promise<ProfileRemoval[]> {
   const removals: ProfileRemoval[] = [];
   const home = readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
-  const written = exportLine(shellKind(env), name, value, home);
+  const kind = shellKind(env);
+  const lines = values.map((value) => exportLine(kind, name, value, home));
   const paths = [...profileCandidates(env, os), ...profilesToInspect(env)];
   for (const path of paths) {
     const read = await readProfile(path);
@@ -227,7 +228,11 @@ export async function unexportFromProfiles(
       continue;
     }
     const { text } = read;
-    const stripped = stripMarkedBlock(text, written);
+    let stripped = { text, removed: false };
+    for (const written of lines) {
+      const next = stripMarkedBlock(stripped.text, written);
+      stripped = { text: next.text, removed: stripped.removed || next.removed };
+    }
     if (stripped.removed) {
       const replaced = await replaceFile(path, stripped.text).then(
         () => true,
@@ -246,9 +251,11 @@ export async function unexportFromProfiles(
 
 /**
  * Points this tool's export of a variable at a new value in every
- * profile it writes or reads, returning the profiles it changed. Only a
- * marked line that is word for word the one this tool writes for the
- * old value changes; any other line is a person's own.
+ * profile it writes or reads, saying which profiles it changed and which
+ * hold the old line but could not be rewritten. Only a marked line that
+ * is word for word the one this tool writes for the old value changes;
+ * any other line is a person's own. A profile that cannot be read is
+ * passed over here and named by uninstall.
  */
 export async function reexportFromProfiles(
   name: string,
@@ -256,17 +263,18 @@ export async function reexportFromProfiles(
   to: string,
   env: Environment = Deno.env.get,
   os: string = Deno.build.os,
-): Promise<string[]> {
+): Promise<{ repointed: string[]; stuck: string[] }> {
   const home = readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
   const kind = shellKind(env);
   const written = exportLine(kind, name, from, home);
   const replacement = exportLine(kind, name, to, home);
-  const changed: string[] = [];
+  const result: { repointed: string[]; stuck: string[] } = {
+    repointed: [],
+    stuck: [],
+  };
   for (
     const path of [...profileCandidates(env, os), ...profilesToInspect(env)]
   ) {
-    // A profile that cannot be read or rewritten is left for uninstall
-    // to report; a test run follows the old path to the key regardless.
     const read = await readProfile(path);
     if (read.kind !== "text") continue;
     const lines = read.text.split("\n");
@@ -284,7 +292,7 @@ export async function reexportFromProfiles(
       () => true,
       () => false,
     );
-    if (replaced) changed.push(path);
+    (replaced ? result.repointed : result.stuck).push(path);
   }
-  return changed;
+  return result;
 }
