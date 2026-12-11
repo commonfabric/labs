@@ -2567,7 +2567,8 @@ export class Client {
     this.#helloPending = ack;
     // `sessionReportV1`, `watchRemoveV1`, `watchSetPartsV1`,
     // `patternLifecycle`, `patternLifecycleOrigins`,
-    // `patternLifecycleScopes`, `servedRequests`, `spaceInvites`,
+    // `patternLifecycleScopes`, `patternLifecycleRevisions`,
+    // `servedRequests`, `spaceInvites`,
     // `spaceInvitesRevision`, `instanceNameMark` and `branches` are the
     // server's capabilities alone: the client reads them from `hello.ok` and
     // never offers them. Other flags an endpoint does not know are ignored
@@ -2580,6 +2581,7 @@ export class Client {
       patternLifecycle: _lifecycleServerOnly,
       patternLifecycleOrigins: _lifecycleOriginsServerOnly,
       patternLifecycleScopes: _lifecycleScopesServerOnly,
+      patternLifecycleRevisions: _lifecycleRevisionsServerOnly,
       servedRequests: _servedServerOnly,
       spaceInvites: _invitesServerOnly,
       spaceInvitesRevision: _invitesRevisionServerOnly,

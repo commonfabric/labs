@@ -1629,6 +1629,16 @@ export type MemoryProtocolFlags = {
   patternLifecycleScopes?: boolean;
 
   /**
+   * Server capability: the `setsrc` verb this server runs takes
+   * `expectedRevision`, the source-log head the piece must still end at, and
+   * `revisionId`, the id the revision it appends gets (04-protocol.md
+   * §4.3.10). Build-inherent. Absent (an older server) parses to false: such
+   * a server drops both, so it would neither hold the update to the revision
+   * nor record the id; a client sends neither.
+   */
+  patternLifecycleRevisions?: boolean;
+
+  /**
    * Server capability: the server runs `served` requests (04-protocol.md
    * §4.3.12), the crossings one serving process sends the process that owns
    * the target space. Advertised exactly while the deployment has a served
@@ -1743,6 +1753,7 @@ export type WireMemoryProtocolFlags = {
   patternLifecycle?: boolean;
   patternLifecycleOrigins?: boolean;
   patternLifecycleScopes?: boolean;
+  patternLifecycleRevisions?: boolean;
   servedRequests?: boolean;
   spaceInvites?: boolean;
   spaceInvitesRevision?: boolean;
@@ -3463,6 +3474,9 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   patternLifecycleOrigins: true,
   // Build-inherent: this build's `setsrc` and `follow` take a scope.
   patternLifecycleScopes: true,
+  // Build-inherent: this build's `setsrc` takes a revision pin and a revision
+  // id.
+  patternLifecycleRevisions: true,
   // Build-inherent: this build's invitation service moves the ledger's
   // revision document with every change to the ledger.
   spaceInvitesRevision: true,
@@ -3549,6 +3563,7 @@ const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   patternLifecycle: true,
   patternLifecycleOrigins: true,
   patternLifecycleScopes: true,
+  patternLifecycleRevisions: true,
   servedRequests: true,
   spaceInvites: true,
   spaceInvitesRevision: true,
@@ -3672,6 +3687,9 @@ export const parseMemoryProtocolFlags = (
     // Absent (an older server) parses to false: a client then sends no
     // scoped `setsrc` or `follow`.
     patternLifecycleScopes: value.patternLifecycleScopes === true,
+    // Absent (an older server) parses to false: a client then sends no
+    // `setsrc` with a revision pin or a revision id.
+    patternLifecycleRevisions: value.patternLifecycleRevisions === true,
     // Absent (an older server) parses to false: a client then finds the
     // links out of a space by reading what it synced.
     syncCrossingsV1: value.syncCrossingsV1 === true,
@@ -3736,6 +3754,7 @@ export const wireMemoryProtocolFlags = (
   patternLifecycle: flags.patternLifecycle,
   patternLifecycleOrigins: flags.patternLifecycleOrigins,
   patternLifecycleScopes: flags.patternLifecycleScopes,
+  patternLifecycleRevisions: flags.patternLifecycleRevisions,
   servedRequests: flags.servedRequests,
   spaceInvites: flags.spaceInvites,
   spaceInvitesRevision: flags.spaceInvitesRevision,

@@ -250,6 +250,20 @@ describe("pattern.lifecycle", () => {
           ?.patternLifecycleScopes,
       ).toBe(false);
     });
+
+    it("advertises that `setsrc` takes a revision pin and a revision id, and parses an older server's silence as `false`", async () => {
+      const server = serverWith();
+      server.setPatternLifecycleHandler(recording().handler);
+      expect((await greet(server)).hello.flags.patternLifecycleRevisions)
+        .toBe(true);
+      expect(
+        parseMemoryProtocolFlags({
+          patternLifecycle: true,
+          patternLifecycleOrigins: true,
+          patternLifecycleScopes: true,
+        })?.patternLifecycleRevisions,
+      ).toBe(false);
+    });
   });
 
   describe("request", () => {
