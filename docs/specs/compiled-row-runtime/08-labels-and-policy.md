@@ -744,16 +744,36 @@ identifier that no parked or open row cites, or when a parked or open
 row's requirement that has been built has no marker. It runs at every
 milestone's gate, and its list is what the owner reads at the revisit.
 
-A marked site refuses where the proposal is in doubt: it never admits a
-flow or a write that the proposed requirement would refuse, and where the
-proposal is itself a relaxation, such as a release by a gesture, the site
-is behind a setting that is off unless a deployment turns it on. After
-the build the owner goes through every parked and open row with what was
-learned, rules on it, and the ruling is filed with the CFC specification
-under the correspondence procedure, with its proof. A ruling that differs
-from what was built changes the code at the marked sites. The deployment
-does not move to this engine (D19) while a marker names a row with no
-ruling, unless the owner records for that row that it moves as built.
+A marked site refuses where the proposal is in doubt: it never admits a flow or
+a write that the proposed requirement would refuse, and where the proposal is
+itself a relaxation, the site is behind a setting that is off unless a
+deployment turns it on. [Settings for proposed
+relaxations](#settings-for-proposed-relaxations) lists them. After the build
+the owner goes through every parked and open row with what was learned, rules
+on it, and the ruling is filed with the CFC specification under the
+correspondence procedure, with its proof. A ruling that differs from what was
+built changes the code at the marked sites. The deployment does not move to
+this engine (D19) while a marker names a row with no ruling, unless the owner
+records for that row that it moves as built.
+
+### Settings for proposed relaxations
+
+A proposed requirement is a relaxation when it shows a viewer something,
+or admits a write, that the rules already ruled would refuse. Each has
+one setting, read per space from the deployment's configuration, and off
+unless set. A package that builds another relaxation adds its row here in
+the same change, and the marker script fails on a marked site that reads
+a setting this table does not list.
+
+| Setting | Requirement | With it off |
+| --- | --- | --- |
+| `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
+| `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
+
+Neither setting changes a handler that requires an integrity (LABEL-93),
+which is not run in either case, or any rule on confidentiality. A test
+that depends on a setting runs with it off and with it on, and states
+what holds in each case.
 
 ### Ruled by the owner
 

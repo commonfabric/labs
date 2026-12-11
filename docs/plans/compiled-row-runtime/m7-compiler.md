@@ -177,6 +177,10 @@ counts a compiled plan has to match.
       require.
 - **Role.** One implementer, and the measurer for the record.
 - **Read first.** Compiler and plan: "The census".
+- **Tests.** The server run of T-VERIFY-5 on the plans compiled from
+  [L.10](language-lane.md)'s sources, each compiled separately, with
+  their counts beside those of [M5.14](m5-rows-and-composition.md)'s
+  hand-written plans.
 - **Rules.** Each compiled plan's counts are printed beside the
   hand-written plan's. A compiled plan that reads more rows than the
   hand-written one is a finding against the compiler and not against the

@@ -56,6 +56,22 @@ needs L.3, and L.9 needs L.8.
 - **Done when.** Each `NEEDS.md` lists every construct the pattern used, by
   kind, and every place the author wanted something the language lacks.
 
+### L.10 The chat extensions written in the language
+
+- [ ] **Goal.** Every pattern of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      as a source file in the proposed language, each compiled on its own.
+- **Needs.** L.1 and L.2.
+- **Files owned.** `base/pattern-language/survey/chat-extensions/`, one
+  file per pattern, with a `NEEDS.md`.
+- **Rules.** L.1's rules. The chat's source imports none of the other
+  files and holds no list, switch, or table of kinds. Each kind states its
+  own read and write rules.
+- **Tests.** Each file type-checks against the authoring types of L.2.
+- **Done when.** `NEEDS.md` lists every place a pattern wanted something
+  the language lacks, and each such place is a finding against
+  [the pattern language](../../specs/compiled-row-runtime/02-pattern-language.md).
+
 ### L.2 The authoring types
 
 - [ ] **Goal.** `base/pattern-language/` exports the types and functions an

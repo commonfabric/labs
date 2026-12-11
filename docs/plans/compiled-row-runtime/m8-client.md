@@ -151,6 +151,22 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
 - **Tests.** T-CLIENT-21, and the end-to-end rows of the shared-text
   targets.
 
+### M8.10 The chat extensions in browsers
+
+- [ ] **Goal.** Every scenario and every condition of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      passing in browsers, on plans compiled from source.
+- **Needs.** M8.9, [M7.9](m7-compiler.md), and
+  [M5.14](m5-rows-and-composition.md).
+- **Files owned.** The browser suite under
+  `runtime/row-client/test/chat-extensions/`.
+- **Rules.** A browser per person, through the proxy, with Bea's
+  connection delayed by a varying amount in the S scenarios. No session
+  reloads where a scenario says so. The suite waits on events and never
+  on a time. It runs with both settings off and with both on.
+- **Tests.** T-VERIFY-5, for the browser run.
+- **Role.** One implementer.
+
 ### M8.7 The figures
 
 - [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
@@ -161,6 +177,8 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
 
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
+- M8.10 is merged, and the browser run of the chat extensions passes
+  every condition with both settings off and with both on (T-VERIFY-5).
 - M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
   hold with five people typing.
 - The three end-to-end rows of

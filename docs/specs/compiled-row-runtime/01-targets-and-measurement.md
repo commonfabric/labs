@@ -252,8 +252,9 @@ Eight constraints follow:
 
 A target is measured on a named workload. Each workload is an existing
 pattern, rewritten in [the pattern language](02-pattern-language.md), with a
-fixed data set and a fixed sequence of actions. "A mixed list" and "A
-mixed board" are the exceptions: they are written for this specification,
+fixed data set and a fixed sequence of actions. "A mixed list", "A
+mixed board", and "Chat extensions" are the exceptions: they are written
+for this specification,
 to exercise a collection whose members are of kinds its reader does not
 name.
 
@@ -269,6 +270,7 @@ name.
 | A mixed list | A chat of 1,000 messages that are instances of 10 plans exporting one interface, with one more plan installed while the chat is open. The plans supply the interface's title differently: one stores it, one computes it, one binds it to another instance's output, and one row has it overridden. Members carry different confidentiality and integrity labels and a nested field with a label of its own. Each member's view has a verb and a writable field. | The mixed-kind targets for a list, with the counts of T-DATA-12, T-DATA-9, and T-LABEL-13 |
 | A mixed board | The Topics board at 1,000 and 10,000 topics, where every topic is an instance of a plan that exports the board's minimum (a title, a status, an order, and a text to show) and may be of a different plan: 1, 10, and 100 plans, and one plan per topic. The board lists, orders, filters, and searches by the minimum, a topic is opened, edited, and created, and one create is of a plan the space does not hold. | The mixed-kind targets for a board, and the board's own targets at each number of plans |
 | A shared note | One Markdown text of 100,000 characters in space scope, edited by five people at once through the code editor, with 200 comments that each hold a range and a thread of replies, a list of the comments beside the text, and a verb that appends a line while people type | The shared-text targets |
+| Chat extensions | [Module 16](16-chat-extensions-workload.md): a chat whose source names no message kind and no reaction kind, with ten message kinds, an eleventh compiled while it is open, reaction kinds passed as pattern references between two chats, and a note edited by several people at once, at 1,000 and 10,000 messages | None of its own. It passes or fails on counts and observations. |
 | A search | The Topics board's topics at 10,000 and 100,000, with bodies of about 200 words, searched by words over titles and bodies and by meaning | The search targets |
 
 ## How a figure is taken

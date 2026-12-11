@@ -452,7 +452,10 @@ ends.
   of it. `Anchor` and `TextRange` are the types of a position and of a
   span in a text field. A handler makes them with `text.anchor(offset,
   version)` and `text.range(from, to, version)`, from the selection an
-  editor reports, and reads `range.from` and `range.to` as numbers. The
+  editor reports, or with the version left out for an offset it found in
+  the text it read (DATA-85). It reads `range.from` and `range.to` as
+  numbers, and `text.version` as the number of edits committed to the
+  field. The
   spellings are placeholders.
 - **LANG-95.** An editor is bound to a text field as any input is bound to
   a field, `<cf-code-editor $value={note.body} />`, and that binding is

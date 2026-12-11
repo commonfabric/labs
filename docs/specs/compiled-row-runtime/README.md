@@ -76,11 +76,12 @@ knowledge a review needs.
 | [13 Lifecycle and migration](13-lifecycle-and-migration.md) | Schema and plan changes, undo, branches, recovery, the one transition from today's runtime, tools | Pattern updates and operations |
 | [14 Verification](14-verification.md) | The tests that define what correct means, the rules every test follows, and the catalog of each module's tests | Testing and continuous integration |
 | [15 Search](15-search.md) | Full-text search ranked by relevance, nearest neighbors among embedding vectors, their indexes in SQLite through FTS5 and sqlite-vec, and embeddings | Search ranking, SQLite, and the embedding services |
+| [16 Chat extensions: a conformance workload](16-chat-extensions-workload.md) | One workload in full: a chat that holds message kinds and reaction kinds its source does not name, with the scenarios and the counts a run must pass | Pattern authors, and anyone checking that the design composes |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
 06, 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends
 on 06 to 08 and 10. 13 depends on all of them. 01 and 14 state what every
-module is held to.
+module is held to. 16 states no requirement and exercises 02 to 09.
 
 Two documents sit beside the specification:
 

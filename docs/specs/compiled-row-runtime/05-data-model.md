@@ -472,11 +472,11 @@ string. What differs is how it is written: by edits that the core
 integrates in order, so that two people typing at once both keep what
 they typed.
 
-- **DATA-81.** A field typed `Text` holds a string and a version, which
-  starts at zero and grows by one with each committed edit. Every read of
-  it, in a derived value, a query, a text index, and a handler, gives the
-  string. Offsets into it count UTF-16 code units, as an index into a
-  JavaScript string does.
+- **DATA-81.** A field typed `Text` holds a string and a version, which starts
+  at zero and grows by one with each committed edit. Every read of it, in a
+  derived value, a query, a text index, and a handler, gives the string, and
+  `text.version` reads the version as a number. Offsets into it count UTF-16
+  code units, as an index into a JavaScript string does.
 - **DATA-82.** An _edit_ is a list of changes, each a range of the text
   and the text that replaces it, stated against one version of the field.
   An edit is an event's write like any other and is committed at the
@@ -508,7 +508,21 @@ they typed.
   the offset was read at, which a selection in an editor carries. The core
   maps the offset through the edits committed since that version, as it
   maps an edit. A handler never compares text to find out whether a
-  selection is still where it was.
+  selection is still where it was. A handler that found the offset itself,
+  in the text it read in its own event, gives no version: the offset is
+  stated against that text, as its edit is (DATA-83), and has nothing to
+  be mapped through.
+- **DATA-88.** A field typed `Text` that a pattern exports, through an
+  output or an interface, reaches its reader as a text field: the reader
+  reads its string and its version, and makes anchors and ranges on it,
+  which the core moves (DATA-84) wherever they are stored. Such an export
+  is matched (DATA-34, DATA-69) only by a stored text field or by a
+  binding to one. A computed string has no edits to move an anchor
+  through, so it does not match, and the binding or the member is refused
+  when it is made. The reader edits the text only where the export is
+  typed `Writable<Text>`, and each such edit is admitted at commit like any
+  write through a reference. The interface relation holds the string, as
+  it holds any field (VIEW-85).
 - **DATA-86.** The anchors of a text field are found through an index the
   system keeps by the field they name, and the work of an edit is in
   proportion to the anchors at or after its first change. An anchor is
@@ -657,19 +671,21 @@ they typed.
   read their reference as absent. A new option with the same name has a new
   identifier, and no vote refers to it. A derived list of mentions changes
   when the text it is computed from is edited.
-- **T-DATA-23. Shared text.** Three clients each make a generated
-  sequence of edits to one text field, stated against versions that lag by
-  a generated amount, and the events are committed in a generated order.
-  The text after every commit equals what a reference implementation of
-  CodeMirror's change sets gives for that order, in both builds, and every
-  client that applies the delivered edits holds that text. Anchors and
-  ranges placed before and during the sequence end where DATA-84 says: at
-  the start of a deletion that covered them, inside for text typed at a
-  range's start, and outside for text typed at its end. An anchor made
-  from a selection at an old version is where the selected text is now.
-  A handler's `applyChanges` in the same batch as a client's edit loses
-  neither. An edit against a version older than the store holds is refused
-  and changes nothing.
+- **T-DATA-23. Shared text.** Three clients each make a generated sequence of
+  edits to one text field, stated against versions that lag by a generated
+  amount, and the events are committed in a generated order. The text after
+  every commit equals what a reference implementation of CodeMirror's change
+  sets gives for that order, in both builds, and every client that applies the
+  delivered edits holds that text. Anchors and ranges placed before and during
+  the sequence end where DATA-84 says: at the start of a deletion that covered
+  them, inside for text typed at a range's start, and outside for text typed at
+  its end. A text field read through an interface gives its reader anchors that
+  move with the owner's edits, and a member that supplies a computed string for
+  an exported `Text` is refused. An anchor a handler makes with no version is
+  at the offset in the text that handler read. An anchor made from a selection
+  at an old version is where the selected text is now. A handler's
+  `applyChanges` in the same batch as a client's edit loses neither. An edit
+  against a version older than the store holds is refused and changes nothing.
 - **T-DATA-22. Pattern references.** A host whose plan names no card
   pattern is given a reference with one input bound. It stores it, a
   second instance reads it and stores it again, and each makes an instance

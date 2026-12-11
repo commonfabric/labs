@@ -212,6 +212,14 @@ One library of generators serves every test, in `runtime/core/testgen/`:
   fails if a module has a `T-` identifier outside the range the catalog
   gives it, or a gap in its numbering. It also fails if the implementation
   plan assigns a test to no work package.
+- **T-VERIFY-5. Chat extensions.** Every scenario of
+  [the chat extensions workload](16-chat-extensions-workload.md) passes
+  every condition it lists, in each run that module's "Where it runs"
+  names, once with both settings off and once with both on. The chat's
+  plan identity is the same before the first scenario and after the last.
+  The recorded counts of the W scenarios are equal at 1,000 and at 10,000
+  messages wherever a condition says so, and Cy's observations are equal
+  across the paired runs of W4, W5, and S5.
 
 ## Catalog
 
@@ -236,10 +244,10 @@ code it tests.
 | [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-15` | 15 | M3 for the first server host, M6 |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-14` | 14 | M6 on one server, M10 across servers |
 | [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-12` | 12 | M7 for the lock, M11, M12 |
-| [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-4` | 4 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies |
+| [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-17` | 17 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings |
 
-There are 274 tests in all. The six tests of this module run for every
+There are 275 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules
