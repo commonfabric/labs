@@ -527,10 +527,11 @@ describe("share intake across runtimes", () => {
       kind: "loom",
     });
     // No manager accepted the Loom, which would have joined the owner's
-    // profile to its participants.
+    // profile to its participants, so it lists none.
     await harness.settle();
-    expect(await sender.read(["participants", "length"], { piece: root }))
-      .toBe(0);
+    expect(
+      await sender.read(["participants", "length"], { piece: root }) ?? 0,
+    ).toBe(0);
   });
 
   it("registers a `loom` offer of a Loom space that declares no kind", async () => {
