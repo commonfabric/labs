@@ -3405,6 +3405,19 @@ describe("stage D seal-into-wave", () => {
       }]);
       expect(homeOnlyHead).toBeGreaterThan(0);
     });
+
+    it("holds that event to the failed-state budget, given a terminal refusal naming an operation the batch does not hold", async () => {
+      const { outcome, streamEntry } = await commitRefusedCrossing({
+        name: "AclDocumentWriteRefused",
+        message: "injected foreign ACL refusal",
+        failedOperation: 99,
+      });
+
+      expect(outcome.provenNoCommitDeliveryFailures).toEqual([]);
+      expect(outcome.isolatedRejections).toEqual([
+        { eventId: "e-crossing", streamEntry },
+      ]);
+    });
   });
 
   it("records the served event of a wave whose one unit the sink refuses naming no operation", async () => {

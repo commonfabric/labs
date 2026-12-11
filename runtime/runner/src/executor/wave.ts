@@ -3515,7 +3515,7 @@ export class WaveAccumulator
     while (foreignRebuild) {
       foreignRebuild = false;
       for (
-        const { key, batch } of this.#buildForeignBatches(
+        const { key, batch, owners } of this.#buildForeignBatches(
           requeued,
           droppedWhole,
         )
@@ -3558,20 +3558,23 @@ export class WaveAccumulator
           }
           // The one unit the batch carries withdraws whole, its home writes
           // included, and the rest of the wave goes on without it. A
-          // deterministic refusal naming an operation ends its event, as at
-          // home; any other is held to the failed-state budget.
+          // deterministic refusal naming an operation ends the event that
+          // wrote it, as at home; any other is held to the failed-state
+          // budget.
           for (const contribution of units[0]) withdrawWhole(contribution);
           const epoch = TERMINAL_REJECTION_EPOCHS[result.error.name];
-          const served = this.#servedEventOfUnit(units[0]);
-          if (
-            epoch !== undefined &&
-            Number.isInteger(result.error.failedOperation) &&
-            served !== undefined
-          ) {
+          const owner = epoch === undefined ||
+              !Number.isInteger(result.error.failedOperation)
+            ? undefined
+            : owners[result.error.failedOperation!];
+          const served = owner === undefined
+            ? undefined
+            : this.#servedEventOf(this.#contributions[owner]);
+          if (served !== undefined) {
             outcome.provenNoCommitDeliveryFailures.push({
               ...served,
               failureClass: "protocol",
-              recoveryEpoch: epoch,
+              recoveryEpoch: epoch!,
               permanentEvidence: true,
             });
           } else {
@@ -4297,18 +4300,6 @@ export class WaveAccumulator
     return streamEntry === undefined ? undefined : { eventId, streamEntry };
   }
 
-  /** The served event of the first contribution of `unit` that delivers
-   * one, as `#servedEventOf()` gives it. */
-  #servedEventOfUnit(
-    unit: readonly WaveContribution[] | undefined,
-  ): WaveCommitOutcome["isolatedRejections"][number] | undefined {
-    for (const contribution of unit ?? []) {
-      const served = this.#servedEventOf(contribution);
-      if (served !== undefined) return served;
-    }
-    return undefined;
-  }
-
   /**
    * Records in `outcome` the served event of `unit`, a unit the sink refused
    * on its own without naming an operation, for the serving loop to hold to
@@ -4318,8 +4309,13 @@ export class WaveAccumulator
     outcome: WaveCommitOutcome,
     unit: readonly WaveContribution[] | undefined,
   ): void {
-    const served = this.#servedEventOfUnit(unit);
-    if (served !== undefined) outcome.isolatedRejections.push(served);
+    for (const contribution of unit ?? []) {
+      const served = this.#servedEventOf(contribution);
+      if (served !== undefined) {
+        outcome.isolatedRejections.push(served);
+        return;
+      }
+    }
   }
 
   /**
@@ -4755,13 +4751,17 @@ export class WaveAccumulator
   #buildForeignBatches(
     requeued: ReadonlySet<number>,
     droppedWhole: ReadonlySet<number>,
-  ): Array<{ key: string; batch: WaveSpaceCommit }> {
+  ): Array<{ key: string; batch: WaveSpaceCommit; owners: number[] }> {
     // One batch per (space, acting identity, capability grant): a foreign
     // provisioning commit carries ONE originating chain actor + ONE
     // grant in its metadata (protocol.md §2's server-produced authored
     // row, §2b), so contributions acting as different principals never
     // share a commit.
     const batches = new Map<string, WaveSpaceCommit>();
+
+    /** Per batch key, the owning contribution index of each operation, kept
+     * off the batch, which crosses to the foreign space's owner. */
+    const owners = new Map<string, number[]>();
     for (const contribution of this.#survivors(requeued, droppedWhole)) {
       for (const sealed of this.#foreignSealed(contribution)) {
         const context = contribution.context;
@@ -4793,13 +4793,23 @@ export class WaveAccumulator
         // per (space, actor, grant) above.
         for (const operation of sealed.sealed.commit.operations) {
           batch.operations.push(operation);
+          let operationOwners = owners.get(batchKey);
+          if (operationOwners === undefined) {
+            operationOwners = [];
+            owners.set(batchKey, operationOwners);
+          }
+          operationOwners.push(contribution.index);
         }
         for (const precondition of sealed.sealed.commit.preconditions ?? []) {
           batch.preconditions.push(precondition);
         }
       }
     }
-    return [...batches.entries()].map(([key, batch]) => ({ key, batch }));
+    return [...batches.entries()].map(([key, batch]) => ({
+      key,
+      batch,
+      owners: owners.get(key) ?? [],
+    }));
   }
 
   /**
