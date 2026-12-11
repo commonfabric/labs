@@ -9817,8 +9817,11 @@ export class SpaceServer implements TransactionSealDestination {
     // no operation, enters the same policy with nothing showing the refusal
     // is permanent: one clean retry, a retry on each input, and a
     // `needs-attention` notice once its failed-state budget is spent
-    // (events.md §5), rather than a replay in every wave.
+    // (events.md §5), rather than a replay in every wave. A refused
+    // `needs-attention` notice is not such a run: its write failure holds
+    // the event already, until a later input.
     for (const { eventId, streamEntry } of outcome.isolatedRejections) {
+      if (this.#attentionSealWriteBlocked.has(eventId)) continue;
       const entry = this.#storedStreamEntry(
         streamEntry.sidecarId,
         eventId,

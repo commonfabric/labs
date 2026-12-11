@@ -2660,8 +2660,8 @@ export class WaveAccumulator
      * Withdraws the later half of `units`, for a commit the sink rejected
      * with `message` and without naming what it refused, so that the next
      * attempt commits the earlier half or rejects it again. An event
-     * requeues, and any other run drops and is owed again, so a later wave
-     * runs whatever was not at fault.
+     * requeues, and any other run drops, owed again once the wave commits,
+     * so a later wave runs whatever was not at fault.
      */
     const isolate = (
       units: readonly WaveContribution[][],
@@ -3525,7 +3525,7 @@ export class WaveAccumulator
         // today's synchronous sink, but an ASYNC sink would re-open the
         // same-process C7b window between entry and this call.
         if (this.#tenureEnded) {
-          this.#abortAfterForeignFailure(outcome, rerunOwed);
+          this.#abortAfterForeignFailure(outcome);
           outcome.aborted = "lease-lost";
           return outcome;
         }
@@ -3550,7 +3550,7 @@ export class WaveAccumulator
             "home commit withheld (protocol.md §2b)",
             result.error,
           ]);
-          this.#abortAfterForeignFailure(outcome, rerunOwed);
+          this.#abortAfterForeignFailure(outcome);
           this.#noteIsolatedRejection(outcome, units[0]);
           outcome.aborted = "foreign-commit-failed";
           return outcome;
@@ -3759,7 +3759,6 @@ export class WaveAccumulator
           "wave commit rejected without resolvable conflicts",
           rejection.message,
         ]);
-        for (const idx of rerunOwed) this.#contributions[idx].rerunOwed = true;
         for (const contribution of this.#contributions) {
           this.#withdraw(
             contribution,
@@ -5092,15 +5091,7 @@ export class WaveAccumulator
     return outcome;
   }
 
-  /**
-   * Withdraws every contribution because a foreign provisioning commit
-   * failed, marking each one of `rerunOwed` as owed its run again.
-   */
-  #abortAfterForeignFailure(
-    outcome: WaveCommitOutcome,
-    rerunOwed: ReadonlySet<number>,
-  ): void {
-    for (const idx of rerunOwed) this.#contributions[idx].rerunOwed = true;
+  #abortAfterForeignFailure(outcome: WaveCommitOutcome): void {
     for (const contribution of this.#contributions) {
       const idx = contribution.index;
       const message =
