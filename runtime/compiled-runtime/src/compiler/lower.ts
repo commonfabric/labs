@@ -54,6 +54,7 @@ import {
   type FunctionLike,
   unwrapExpression,
 } from "./census.ts";
+import { verifySsaFunctionReference } from "../vm/reference-interpreter.ts";
 
 /** Options accepted by `compilePatternSource()`. */
 export interface CompilePatternOptions {
@@ -229,6 +230,9 @@ interface LowerFunctionOptions {
   readonly explicitReturnType?: SsaValueType;
   readonly explicitMaxFuel?: number;
   readonly coerceReturnToBool?: boolean;
+  readonly omitTupleArgForViewKernel?: boolean;
+  readonly trailingReturnExpr?: ts.Expression;
+  readonly stripReturnedUtf8Prefix?: string;
 }
 
 interface SlotBindingSpec {
@@ -422,7 +426,9 @@ function readStringValue(expr: ts.Expression | undefined): string | undefined {
  * `1.5`, `1e3`) and should therefore lower as `f64` rather than `i64`.
  */
 function isFloatNumericLiteral(lit: ts.NumericLiteral): boolean {
-  const raw = lit.getText();
+  const raw = lit.pos >= 0 && lit.getSourceFile() !== undefined
+    ? lit.getText()
+    : lit.text;
   return (
     raw.includes(".") ||
     raw.includes("e") ||
@@ -879,6 +885,42 @@ class SsaEmitter {
         paramTypes.push(p.kind);
       }
       this.#bindManifestParameters(fn.parameters, options.manifestParams);
+    } else if (options.omitTupleArgForViewKernel) {
+      if (options.viewEnvIdentName) {
+        this.#envNamespaceNames.add(options.viewEnvIdentName);
+      }
+      const extraAliases = new Map<string, string>(
+        options.viewEnvAliases ?? [],
+      );
+      if (fn.parameters.length > 1) {
+        const secondParam = fn.parameters[1];
+        if (ts.isIdentifier(secondParam.name)) {
+          this.#envNamespaceNames.add(secondParam.name.text);
+        } else if (ts.isObjectBindingPattern(secondParam.name)) {
+          for (const el of secondParam.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue;
+            const propName = el.propertyName &&
+                (ts.isIdentifier(el.propertyName) ||
+                  ts.isStringLiteral(el.propertyName))
+              ? el.propertyName.text
+              : el.name.text;
+            extraAliases.set(el.name.text, propName);
+          }
+        }
+      }
+      for (let j = 0; j < (options.viewKernelParams?.length ?? 0); j++) {
+        const desc = options.viewKernelParams![j];
+        paramTypes.push(desc.kind);
+        this.#bindSingleManifestParam(desc.name, j, desc);
+        const bound = this.#lookup(desc.name);
+        if (bound) {
+          for (const [aliasName, targetProp] of extraAliases) {
+            if (targetProp === desc.name && aliasName !== desc.name) {
+              this.#defineVar(aliasName, bound);
+            }
+          }
+        }
+      }
     } else if (
       options.viewKernelParams !== undefined &&
       options.viewKernelParams.length > 0
@@ -960,7 +1002,11 @@ class SsaEmitter {
     }
 
     let retBinding: SsaBinding | undefined;
-    if (fn.body && this.#bodyNeedsExitTaint(fn.body)) {
+    if (
+      (fn.body && this.#bodyNeedsExitTaint(fn.body)) ||
+      (options.trailingReturnExpr !== undefined &&
+        this.#bodyNeedsExitTaint(options.trailingReturnExpr))
+    ) {
       this.#exitTaintReg = this.#allocReg();
       this.#instructions.push({
         op: "const_bool",
@@ -970,7 +1016,7 @@ class SsaEmitter {
     }
     if (fn.body) {
       if (ts.isBlock(fn.body)) {
-        retBinding = this.#emitBlock(fn.body);
+        retBinding = this.#emitBlock(fn.body, options.trailingReturnExpr);
       } else {
         const unwrappedBody = unwrapExpression(fn.body);
         if (
@@ -981,7 +1027,76 @@ class SsaEmitter {
         } else {
           retBinding = this.#emitExpr(fn.body);
         }
+        if (options.trailingReturnExpr !== undefined) {
+          retBinding = this.#emitExpr(options.trailingReturnExpr);
+        }
       }
+    } else if (options.trailingReturnExpr !== undefined) {
+      retBinding = this.#emitExpr(options.trailingReturnExpr);
+    }
+    if (
+      retBinding &&
+      options.stripReturnedUtf8Prefix !== undefined &&
+      options.stripReturnedUtf8Prefix.length > 0
+    ) {
+      const utf8Val = this.#coerceToUtf8(retBinding);
+      const prefix = options.stripReturnedUtf8Prefix;
+      const zeroReg = this.#allocReg();
+      this.#instructions.push({ op: "const_i64", dst: zeroReg, value: 0n });
+      const prefReg = this.#allocReg();
+      this.#instructions.push({
+        op: "const_utf8",
+        dst: prefReg,
+        value: prefix,
+      });
+      const prefLenReg = this.#allocReg();
+      this.#instructions.push({
+        op: "const_i64",
+        dst: prefLenReg,
+        value: BigInt(prefix.length),
+      });
+      const headReg = this.#allocReg();
+      this.#instructions.push({
+        op: "str_slice_utf16",
+        dst: headReg,
+        src: utf8Val.reg,
+        start: zeroReg,
+        end: prefLenReg,
+      });
+      const condReg = this.#allocReg();
+      this.#instructions.push({
+        op: "eq",
+        dst: condReg,
+        lhs: headReg,
+        rhs: prefReg,
+      });
+      const fullLenReg = this.#allocReg();
+      this.#instructions.push({
+        op: "str_len_utf16",
+        dst: fullLenReg,
+        src: utf8Val.reg,
+      });
+      const tailReg = this.#allocReg();
+      this.#instructions.push({
+        op: "str_slice_utf16",
+        dst: tailReg,
+        src: utf8Val.reg,
+        start: prefLenReg,
+        end: fullLenReg,
+      });
+      const outReg = this.#allocReg();
+      this.#instructions.push({
+        op: "select",
+        dst: outReg,
+        condReg,
+        whenTrueReg: tailReg,
+        whenFalseReg: utf8Val.reg,
+      });
+      retBinding = {
+        reg: outReg,
+        type: "utf8",
+        isSecretOrTuple: utf8Val.isSecretOrTuple,
+      };
     }
 
     if (retBinding) {
@@ -1438,12 +1553,18 @@ class SsaEmitter {
     };
   }
 
-  #emitBlock(block: ts.Block): SsaBinding | undefined {
+  #emitBlock(
+    block: ts.Block,
+    trailingReturnExpr?: ts.Expression,
+  ): SsaBinding | undefined {
     this.#scopes.push(new Map());
     let lastReturn: SsaBinding | undefined;
     for (const stmt of block.statements) {
       const res = this.#emitStatement(stmt);
       if (res) lastReturn = res;
+    }
+    if (trailingReturnExpr !== undefined) {
+      lastReturn = this.#emitExpr(trailingReturnExpr);
     }
     this.#scopes.pop();
     return lastReturn;
@@ -7695,6 +7816,666 @@ export function compilePatternSource(
     return meta;
   };
 
+  const countOperatorConsumers = (targetOpId: string): number => {
+    let count = 0;
+    for (const op of operators) {
+      if (
+        (op.kind === "filter" ||
+          op.kind === "map_project" ||
+          op.kind === "aggregate" ||
+          op.kind === "top_k" ||
+          op.kind === "distinct") &&
+        op.inputId === targetOpId
+      ) {
+        count += 1;
+      } else if (
+        (op.kind === "inner_join" || op.kind === "left_join") &&
+        (op.leftInputId === targetOpId || op.rightInputId === targetOpId)
+      ) {
+        count += op.leftInputId === targetOpId && op.rightInputId === targetOpId
+          ? 2
+          : 1;
+      } else if (
+        op.kind === "left_aspect_join" &&
+        op.leftInputId === targetOpId
+      ) {
+        count += 1;
+      }
+    }
+    for (const boundMeta of bindingOperators.values()) {
+      if (boundMeta.operatorId === targetOpId) {
+        count += 2;
+      }
+    }
+    return count;
+  };
+
+  /**
+   * Inserts a pre-join `top_k` immediately below a `1-to-(0..1)` primary-key
+   * `left_join` inside `defineView` whenever the outer `top_k` orders by an
+   * unmodified left-input slot.
+   */
+  const tryPushDownTopKPastPrimaryKeyLeftJoin = (
+    upstreamOpId: string,
+    orderBySlot: SlotId,
+    direction: "asc" | "desc",
+    limitVal: number,
+  ): void => {
+    if (
+      insideDefineViewDepth <= 0 ||
+      !Number.isInteger(limitVal) ||
+      limitVal <= 0 ||
+      limitVal >= 0x7fff_ffff
+    ) {
+      return;
+    }
+    if (countOperatorConsumers(upstreamOpId) !== 0) {
+      return;
+    }
+
+    const upstreamOp = operators.find((o) => o.operatorId === upstreamOpId);
+    let mapOp:
+      | Extract<GraphOperator, { readonly kind: "map_project" }>
+      | undefined;
+    let joinOp:
+      | Extract<GraphOperator, { readonly kind: "left_join" }>
+      | undefined;
+    if (upstreamOp?.kind === "map_project") {
+      const candidateJoin = operators.find(
+        (o) => o.operatorId === upstreamOp.inputId,
+      );
+      if (
+        candidateJoin?.kind !== "left_join" ||
+        countOperatorConsumers(candidateJoin.operatorId) !== 1
+      ) {
+        return;
+      }
+      mapOp = upstreamOp;
+      joinOp = candidateJoin;
+    } else if (upstreamOp?.kind === "left_join") {
+      joinOp = upstreamOp;
+    } else {
+      return;
+    }
+
+    const rightOp = operators.find(
+      (o) => o.operatorId === joinOp.rightInputId,
+    );
+    if (rightOp?.kind !== "scan") {
+      return;
+    }
+    const rightRel = relationsById.get(rightOp.relationId);
+    if (!rightRel || rightRel.primaryKeyFieldUids.length !== 1) {
+      return;
+    }
+    const rightKeyCol = rightRel.columns[joinOp.rightKeySlot];
+    if (
+      !rightKeyCol ||
+      rightKeyCol.fieldUid !== rightRel.primaryKeyFieldUids[0]
+    ) {
+      return;
+    }
+
+    const leftMeta = operatorsById.get(joinOp.leftInputId);
+    const leftSchema = leftMeta?.relationSchema;
+    const leftColCount = leftSchema?.columns.length ?? 0;
+    if (!leftMeta || !leftSchema || leftColCount <= 0) {
+      return;
+    }
+
+    let leftOrderSlot: SlotId;
+    if (mapOp === undefined) {
+      if (orderBySlot < 0 || orderBySlot >= leftColCount) {
+        return;
+      }
+      leftOrderSlot = orderBySlot;
+    } else {
+      const mapMeta = operatorsById.get(mapOp.operatorId);
+      const projFn = functions.find((f) => f.name === mapOp.projectFn);
+      if (!projFn) {
+        return;
+      }
+      if (projFn.instructions.some((inst) => inst.op === "assert_true")) {
+        return;
+      }
+      const retInsts = projFn.instructions.filter((inst) => inst.op === "ret");
+      if (
+        retInsts.length !== 1 ||
+        projFn.instructions[projFn.instructions.length - 1]?.op !== "ret"
+      ) {
+        return;
+      }
+      const defByReg = new Map<number, SsaInstruction>();
+      const writeCount = new Map<number, number>();
+      for (const inst of projFn.instructions) {
+        if ("dst" in inst && typeof inst.dst === "number") {
+          defByReg.set(inst.dst, inst);
+          writeCount.set(inst.dst, (writeCount.get(inst.dst) ?? 0) + 1);
+        }
+      }
+      const unwrapSingleDef = (reg: number): SsaInstruction | undefined => {
+        let cur = reg;
+        for (let hop = 0; hop < 16; hop++) {
+          if (writeCount.get(cur) !== 1) {
+            return undefined;
+          }
+          const inst = defByReg.get(cur);
+          if (inst?.op === "select" && inst.whenTrueReg === inst.whenFalseReg) {
+            cur = inst.whenTrueReg;
+            continue;
+          }
+          return inst;
+        }
+        return undefined;
+      };
+
+      const makeTupleInst = unwrapSingleDef(retInsts[0].src);
+      if (makeTupleInst?.op !== "make_tuple") {
+        return;
+      }
+      const slotEntry = makeTupleInst.slotValues.find(
+        (sv) => sv.slotId === orderBySlot,
+      );
+      if (!slotEntry) {
+        return;
+      }
+      const tupleGetInst = unwrapSingleDef(slotEntry.reg);
+      if (tupleGetInst?.op !== "tuple_get") {
+        return;
+      }
+      const argInst = unwrapSingleDef(tupleGetInst.tupleReg);
+      if (
+        argInst?.op !== "load_arg" ||
+        argInst.argIndex !== 0 ||
+        argInst.expectedType !== "tuple"
+      ) {
+        return;
+      }
+      if (tupleGetInst.slotId < 0 || tupleGetInst.slotId >= leftColCount) {
+        return;
+      }
+      const leftColKind = leftSchema.columns[tupleGetInst.slotId]?.kind;
+      const outColKind = mapMeta?.relationSchema?.columns[orderBySlot]?.kind;
+      if (
+        !leftColKind ||
+        (outColKind !== undefined && leftColKind !== outColKind)
+      ) {
+        return;
+      }
+      leftOrderSlot = tupleGetInst.slotId;
+    }
+
+    const existingLeftOp = operators.find(
+      (o) => o.operatorId === joinOp.leftInputId,
+    );
+    if (
+      existingLeftOp?.kind === "top_k" &&
+      existingLeftOp.orderBySlot === leftOrderSlot &&
+      existingLeftOp.direction === direction &&
+      existingLeftOp.limit <= limitVal
+    ) {
+      return;
+    }
+
+    const joinIdx = operators.findIndex(
+      (o) => o.operatorId === joinOp.operatorId,
+    );
+    if (joinIdx < 0) {
+      return;
+    }
+    const preTopKId = `op_${nextOpId++}`;
+    const preTopKOp: GraphOperator = {
+      kind: "top_k",
+      operatorId: preTopKId,
+      inputId: joinOp.leftInputId,
+      orderBySlot: leftOrderSlot,
+      direction,
+      limit: limitVal,
+    };
+    operators.splice(joinIdx, 0, preTopKOp);
+    operators[joinIdx + 1] = {
+      ...joinOp,
+      leftInputId: preTopKId,
+    };
+    operatorsById.set(preTopKId, {
+      operatorId: preTopKId,
+      baseRelationId: leftMeta.baseRelationId,
+      relationSchema: leftMeta.relationSchema,
+      attachedAspectIds: leftMeta.attachedAspectIds,
+      isBounded: true,
+    });
+  };
+
+  /**
+   * Extracts row-invariant equality disjuncts (`1..4` disjuncts) from a
+   * `.filter(...)` predicate directly consuming `scan(localRel)` and compiles
+   * standalone `TypedSsaFunction` key kernels without a leading `tuple`
+   * parameter.
+   */
+  const tryCompileFilterIndexEqDisjuncts = (
+    cb: FunctionLike,
+    upstream: OperatorMeta,
+    activeView: ActiveViewContext | undefined,
+  ):
+    | readonly {
+      readonly slot: SlotId;
+      readonly keyFn: string;
+      readonly primaryKeyIsSlot0?: boolean;
+    }[]
+    | undefined => {
+    const upstreamOp = operators.find(
+      (o) => o.operatorId === upstream.operatorId,
+    );
+    if (upstreamOp?.kind !== "scan") {
+      return undefined;
+    }
+    const localRel = relationsById.get(upstreamOp.relationId);
+    if (!localRel || localRel.foreignSource !== undefined) {
+      return undefined;
+    }
+    const rowParam = cb.parameters[0];
+    if (!rowParam || !ts.isIdentifier(rowParam.name) || !cb.body) {
+      return undefined;
+    }
+    const rowIdent = rowParam.name.text;
+    const disallowedRowNames = new Set<string>([rowIdent]);
+
+    const collectBoundPatternNames = (
+      pat: ts.BindingName,
+      target: Set<string>,
+    ): void => {
+      if (ts.isIdentifier(pat)) {
+        target.add(pat.text);
+        return;
+      }
+      for (const el of pat.elements) {
+        if (!ts.isOmittedExpression(el)) {
+          collectBoundPatternNames(el.name, target);
+        }
+      }
+    };
+
+    const collectReferencedIdents = (
+      node: ts.Node,
+      target: Set<string>,
+    ): void => {
+      const visit = (n: ts.Node): void => {
+        if (ts.isIdentifier(n)) {
+          if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) {
+            return;
+          }
+          if (ts.isPropertyAssignment(n.parent) && n.parent.name === n) {
+            return;
+          }
+          target.add(n.text);
+          return;
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(node);
+    };
+
+    const exprReferencesNames = (
+      node: ts.Node,
+      names: ReadonlySet<string>,
+    ): boolean => {
+      let found = false;
+      const visit = (n: ts.Node): void => {
+        if (found) return;
+        if (ts.isIdentifier(n)) {
+          if (ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) {
+            return;
+          }
+          if (ts.isPropertyAssignment(n.parent) && n.parent.name === n) {
+            return;
+          }
+          if (names.has(n.text)) {
+            found = true;
+          }
+          return;
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(node);
+      return found;
+    };
+
+    const exprHasSideEffectOrMutation = (node: ts.Node): boolean => {
+      let bad = false;
+      const visit = (n: ts.Node): void => {
+        if (bad) return;
+        if (
+          (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+          (n.operator === ts.SyntaxKind.PlusPlusToken ||
+            n.operator === ts.SyntaxKind.MinusMinusToken)
+        ) {
+          bad = true;
+          return;
+        }
+        if (
+          ts.isBinaryExpression(n) &&
+          n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          n.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) {
+          bad = true;
+          return;
+        }
+        if (
+          ts.isCallExpression(n) &&
+          ts.isIdentifier(n.expression) &&
+          n.expression.text === "assert"
+        ) {
+          bad = true;
+          return;
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(node);
+      return bad;
+    };
+
+    const invariantConsts: {
+      readonly name: string;
+      readonly stmt: ts.VariableStatement;
+      readonly init: ts.Expression;
+    }[] = [];
+    let retExpr: ts.Expression | undefined;
+    if (ts.isBlock(cb.body)) {
+      const stmts = cb.body.statements;
+      if (stmts.length === 0) return undefined;
+      const lastStmt = stmts[stmts.length - 1];
+      if (!ts.isReturnStatement(lastStmt) || !lastStmt.expression) {
+        return undefined;
+      }
+      retExpr = lastStmt.expression;
+      for (let i = 0; i < stmts.length - 1; i++) {
+        const st = stmts[i];
+        if (
+          !ts.isVariableStatement(st) ||
+          (st.declarationList.flags & ts.NodeFlags.Const) === 0
+        ) {
+          return undefined;
+        }
+        const decls = st.declarationList.declarations;
+        for (const decl of decls) {
+          if (!ts.isIdentifier(decl.name) || !decl.initializer) {
+            collectBoundPatternNames(decl.name, disallowedRowNames);
+            continue;
+          }
+          if (
+            exprReferencesNames(decl.initializer, disallowedRowNames) ||
+            exprHasSideEffectOrMutation(decl.initializer)
+          ) {
+            disallowedRowNames.add(decl.name.text);
+            continue;
+          }
+          const singleStmt = decls.length === 1
+            ? st
+            : ts.factory.createVariableStatement(
+              undefined,
+              ts.factory.createVariableDeclarationList(
+                [decl],
+                ts.NodeFlags.Const,
+              ),
+            );
+          invariantConsts.push({
+            name: decl.name.text,
+            stmt: singleStmt,
+            init: decl.initializer,
+          });
+        }
+      }
+    } else {
+      retExpr = cb.body;
+    }
+
+    if (!retExpr) return undefined;
+
+    const isPrimaryKeySlot0 = (col: ColumnDescriptor): boolean =>
+      col.slotId === 0 &&
+      localRel.primaryKeyFieldUids.length === 1 &&
+      localRel.columns[0]?.fieldUid === localRel.primaryKeyFieldUids[0];
+
+    type ExtractedEq = {
+      readonly col: ColumnDescriptor;
+      readonly rhs: ts.Expression;
+      readonly prefix?: string;
+    };
+
+    const extractAtomicEqSide = (
+      colSide: ts.Expression,
+      rhsSide: ts.Expression,
+    ): ExtractedEq | undefined => {
+      if (
+        isNullLiteralExpr(rhsSide) ||
+        exprReferencesNames(rhsSide, disallowedRowNames) ||
+        exprHasSideEffectOrMutation(rhsSide)
+      ) {
+        return undefined;
+      }
+      const lhs = unwrapExpression(colSide);
+      if (
+        ts.isPropertyAccessExpression(lhs) &&
+        ts.isIdentifier(lhs.expression) &&
+        lhs.expression.text === rowIdent
+      ) {
+        const col = localRel.columns.find((c) => c.name === lhs.name.text);
+        if (col && (col.kind === "utf8" || col.kind === "i64")) {
+          return { col, rhs: rhsSide };
+        }
+      }
+      if (
+        ts.isBinaryExpression(lhs) &&
+        lhs.operatorToken.kind === ts.SyntaxKind.PlusToken
+      ) {
+        const litPrefix = readStringOrConst(lhs.left, constStrings);
+        const rightProp = unwrapExpression(lhs.right);
+        if (
+          litPrefix !== undefined &&
+          litPrefix.length > 0 &&
+          ts.isPropertyAccessExpression(rightProp) &&
+          ts.isIdentifier(rightProp.expression) &&
+          rightProp.expression.text === rowIdent
+        ) {
+          const col = localRel.columns.find(
+            (c) => c.name === rightProp.name.text,
+          );
+          if (col && col.kind === "utf8") {
+            return { col, rhs: rhsSide, prefix: litPrefix };
+          }
+        }
+      }
+      return undefined;
+    };
+
+    const extractSingleAtomicEquality = (
+      raw: ts.Expression,
+    ): ExtractedEq | undefined => {
+      const e = unwrapExpression(raw);
+      if (
+        !ts.isBinaryExpression(e) ||
+        e.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+      ) {
+        return undefined;
+      }
+      return (
+        extractAtomicEqSide(e.left, e.right) ??
+          extractAtomicEqSide(e.right, e.left)
+      );
+    };
+
+    const flattenBinary = (
+      raw: ts.Expression,
+      opKind: ts.SyntaxKind,
+    ): ts.Expression[] => {
+      const out: ts.Expression[] = [];
+      const visit = (n: ts.Expression): void => {
+        const u = unwrapExpression(n);
+        if (ts.isBinaryExpression(u) && u.operatorToken.kind === opKind) {
+          visit(u.left);
+          visit(u.right);
+        } else {
+          out.push(u);
+        }
+      };
+      visit(raw);
+      return out;
+    };
+
+    const candidates: {
+      readonly disjuncts: readonly ExtractedEq[];
+      readonly rank: number;
+    }[] = [];
+
+    for (
+      const conj of flattenBinary(
+        retExpr,
+        ts.SyntaxKind.AmpersandAmpersandToken,
+      )
+    ) {
+      const atomic = extractSingleAtomicEquality(conj);
+      if (atomic !== undefined) {
+        candidates.push({
+          disjuncts: [atomic],
+          rank: isPrimaryKeySlot0(atomic.col) ? 0 : 1,
+        });
+        continue;
+      }
+      const orParts = flattenBinary(conj, ts.SyntaxKind.BarBarToken);
+      if (orParts.length >= 2 && orParts.length <= 4) {
+        const disjEqs: ExtractedEq[] = [];
+        let allValid = true;
+        for (const part of orParts) {
+          let chosen: ExtractedEq | undefined;
+          for (
+            const subConj of flattenBinary(
+              part,
+              ts.SyntaxKind.AmpersandAmpersandToken,
+            )
+          ) {
+            const subEq = extractSingleAtomicEquality(subConj);
+            if (subEq !== undefined) {
+              if (chosen === undefined || isPrimaryKeySlot0(subEq.col)) {
+                chosen = subEq;
+              }
+            }
+          }
+          if (chosen === undefined) {
+            allValid = false;
+            break;
+          }
+          disjEqs.push(chosen);
+        }
+        if (allValid && disjEqs.length >= 2 && disjEqs.length <= 4) {
+          const hasPk0 = disjEqs.some((d) => isPrimaryKeySlot0(d.col));
+          candidates.push({
+            disjuncts: disjEqs,
+            rank: (hasPk0 ? 2 : 10) + disjEqs.length,
+          });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.rank - b.rank);
+
+    for (const candidate of candidates) {
+      const savedNextFnId = nextFnId;
+      const compiledFns: TypedSsaFunction[] = [];
+      const specs: {
+        readonly slot: SlotId;
+        readonly keyFn: string;
+        readonly primaryKeyIsSlot0?: boolean;
+      }[] = [];
+      let candidateOk = true;
+
+      for (const eq of candidate.disjuncts) {
+        const neededNames = new Set<string>();
+        collectReferencedIdents(eq.rhs, neededNames);
+        const neededConstFlags = new Array<boolean>(
+          invariantConsts.length,
+        ).fill(false);
+        for (let i = invariantConsts.length - 1; i >= 0; i--) {
+          if (neededNames.has(invariantConsts[i].name)) {
+            neededConstFlags[i] = true;
+            collectReferencedIdents(invariantConsts[i].init, neededNames);
+          }
+        }
+        const neededStmts: ts.Statement[] = [];
+        for (let i = 0; i < invariantConsts.length; i++) {
+          if (neededConstFlags[i]) {
+            neededStmts.push(invariantConsts[i].stmt);
+          }
+        }
+
+        const synthFn: FunctionLike = ts.factory.createArrowFunction(
+          undefined,
+          undefined,
+          cb.parameters,
+          undefined,
+          undefined,
+          ts.factory.createBlock(neededStmts, true),
+        );
+
+        let hadDiagError = false;
+        const expectedRetType = columnKindToSsaType(eq.col.kind);
+        const keyFnName = `idx_key_${nextFnId++}`;
+        const emitter = new SsaEmitter(
+          relationsByName,
+          constScalars,
+          constStrings,
+          localFunctions,
+          capColumnSsaTypes,
+          (_code, _msg, severity = "error") => {
+            if (severity === "error") {
+              hadDiagError = true;
+            }
+          },
+        );
+        const ssaFn = emitter.lowerFunction(synthFn, keyFnName, "kernel", {
+          viewKernelParams: activeView?.params,
+          viewEnvIdentName: activeView?.envIdentName,
+          viewEnvAliases: activeView?.envAliases,
+          omitTupleArgForViewKernel: true,
+          trailingReturnExpr: eq.rhs,
+          explicitReturnType: expectedRetType,
+          ...(eq.prefix !== undefined
+            ? { stripReturnedUtf8Prefix: eq.prefix }
+            : {}),
+        });
+
+        if (
+          hadDiagError ||
+          emitter.unsupportedReasons.length > 0 ||
+          emitter.usedDateNow ||
+          ssaFn.declaredWriteRelations.length > 0 ||
+          ssaFn.returnType !== expectedRetType ||
+          ssaFn.instructions.some((inst) => inst.op === "assert_true") ||
+          !verifySsaFunctionReference(ssaFn).ok
+        ) {
+          candidateOk = false;
+          break;
+        }
+        compiledFns.push(ssaFn);
+        const pk0 = isPrimaryKeySlot0(eq.col);
+        specs.push({
+          slot: eq.col.slotId,
+          keyFn: keyFnName,
+          ...(pk0 ? { primaryKeyIsSlot0: true } : {}),
+        });
+      }
+
+      if (candidateOk && specs.length > 0) {
+        for (const fn of compiledFns) {
+          functions.push(fn);
+        }
+        return specs;
+      }
+      nextFnId = savedNextFnId;
+    }
+
+    return undefined;
+  };
+
   const inferSortSpec = (
     expr: ts.CallExpression,
     schema: RelationSchema | undefined,
@@ -7904,14 +8685,28 @@ export function compilePatternSource(
       const cb = extractCallback(expr, localFunctions);
       const fnName = `pred_${nextFnId++}`;
       const activeView = activeViewContexts[activeViewContexts.length - 1];
+      let indexEqDisjuncts:
+        | readonly {
+          readonly slot: SlotId;
+          readonly keyFn: string;
+          readonly primaryKeyIsSlot0?: boolean;
+        }[]
+        | undefined;
       if (cb) {
-        lowerCallback(cb, fnName, "computed", expr, {
+        const loweredPred = lowerCallback(cb, fnName, "computed", expr, {
           defaultTupleSchema: upstream.relationSchema,
           viewKernelParams: activeView?.params,
           viewEnvIdentName: activeView?.envIdentName,
           viewEnvAliases: activeView?.envAliases,
           coerceReturnToBool: true,
         });
+        if (loweredPred !== undefined) {
+          indexEqDisjuncts = tryCompileFilterIndexEqDisjuncts(
+            cb,
+            upstream,
+            activeView,
+          );
+        }
         const optsExpr = asObjectLiteral(expr.arguments[1]);
         const hasIndexHint = optsExpr !== undefined &&
           (findObjectProp(optsExpr, "indexHint") !== undefined ||
@@ -7955,6 +8750,7 @@ export function compilePatternSource(
         operatorId,
         inputId: upstream.operatorId,
         predicateFn: fnName,
+        ...(indexEqDisjuncts !== undefined ? { indexEqDisjuncts } : {}),
       });
       const meta: OperatorMeta = {
         ...upstream,
@@ -8493,6 +9289,12 @@ export function compilePatternSource(
         direction: "asc" as const,
         line: lineOf(expr),
       };
+      tryPushDownTopKPastPrimaryKeyLeftJoin(
+        upstream.operatorId,
+        sort.orderBySlot,
+        sort.direction,
+        limitVal,
+      );
       const operatorId = `op_${nextOpId++}`;
       operators.push({
         kind: "top_k",
@@ -8530,13 +9332,21 @@ export function compilePatternSource(
           50)
         : (readNumberValue(expr.arguments[2], constScalars) ?? 50);
 
+      const orderBySlot = resolveSlotId(upstream.relationSchema, colName);
+      const direction = dirRaw === "desc" ? "desc" : "asc";
+      tryPushDownTopKPastPrimaryKeyLeftJoin(
+        upstream.operatorId,
+        orderBySlot,
+        direction,
+        limitVal,
+      );
       const operatorId = `op_${nextOpId++}`;
       operators.push({
         kind: "top_k",
         operatorId,
         inputId: upstream.operatorId,
-        orderBySlot: resolveSlotId(upstream.relationSchema, colName),
-        direction: dirRaw === "desc" ? "desc" : "asc",
+        orderBySlot,
+        direction,
         limit: limitVal,
       });
       const meta: OperatorMeta = {

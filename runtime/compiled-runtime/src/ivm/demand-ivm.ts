@@ -431,10 +431,28 @@ type OperatorState =
   | { readonly kind: "top_k"; readonly state: TopKState }
   | { readonly kind: "distinct"; readonly keys: Map<string, DistinctKeyState> };
 
+interface IndexedDisjunctValue {
+  readonly slot: SlotId;
+  readonly primaryKeyIsSlot0: boolean;
+  readonly value: ScalarValue;
+}
+
+interface IndexedScanBinding {
+  readonly scanOpId: string;
+  readonly relationId: RelationId;
+  readonly filterOps: readonly Extract<
+    GraphOperator,
+    { readonly kind: "filter" }
+  >[];
+  readonly keyReadRelations: ReadonlySet<RelationId>;
+  disjunctValues: readonly IndexedDisjunctValue[];
+}
+
 interface MaterializedViewState {
   readonly operatorStates: Map<string, OperatorState>;
   frontier: FreshnessFrontier;
   readonly viewerCache: Map<string, ViewPullResult>;
+  readonly indexedScans?: Map<string, IndexedScanBinding>;
 }
 
 interface ParameterizedMatEntry {
@@ -476,6 +494,12 @@ interface ViewRecord {
   readonly relationToOps: Map<RelationId, string[]>;
   readonly sourceRelationsByOp: Map<string, readonly RelationId[]>;
   readonly tier1ExactOps: ReadonlySet<string>;
+  readonly tier1ConsumedRelations: ReadonlySet<RelationId>;
+  readonly requiresKernelArgs: boolean;
+  readonly scanIndexFilters: ReadonlyMap<
+    string,
+    readonly Extract<GraphOperator, { readonly kind: "filter" }>[]
+  >;
   readonly fnByName: Map<string, TypedSsaFunction>;
   demandState: DemandState;
   leaseRefCount: number;
@@ -766,12 +790,46 @@ function fnvMixScalar(hash: bigint, val: ScalarValue): bigint {
  * `externalRelations` `(length + maxUpdatedSeq + primaryKeys/values/labels hash)`,
  * `callerDid`, and `clearedConfIds`. Returns `""` when none are provided.
  */
-function buildParameterContextKey(options: ViewPullOptions): string {
+function hashExternalRelationTuples(
+  relStr: string,
+  tuples: readonly StoredTuple[],
+): string {
+  let maxUpdatedSeq = 0;
+  let th = FNV64_OFFSET;
+  for (const t of tuples) {
+    if (t.updatedSeq > maxUpdatedSeq) {
+      maxUpdatedSeq = t.updatedSeq;
+    }
+    th = fnvMixStr(th, t.primaryKey);
+    th = fnvMixU64(th, BigInt(t.createdSeq));
+    th = fnvMixU64(th, BigInt(t.opIdx));
+    th = fnvMixU64(th, BigInt(t.updatedSeq));
+    th = fnvMixU64(th, BigInt(t.header.derivedConfId));
+    th = fnvMixU64(th, BigInt(t.header.derivedIntegId));
+    th = fnvMixU64(th, BigInt(t.header.shapeConfId));
+    th = fnvMixU64(th, BigInt(t.header.linkCarriedConfId));
+    th = fnvMixU64(th, BigInt(t.values.length));
+    for (let i = 0; i < t.values.length; i++) {
+      th = fnvMixScalar(th, t.values[i]);
+    }
+  }
+  return `ext:${relStr}:${tuples.length}:${maxUpdatedSeq}:${th.toString(16)}`;
+}
+
+function buildParameterContextKey(
+  options: ViewPullOptions,
+  tier1ConsumedRelations?: ReadonlySet<RelationId>,
+): string {
   const hasKernelArgs = options.kernelArgs !== undefined &&
     options.kernelArgs.length > 0;
-  const extEntries = options.externalRelations !== undefined
+  const rawExtEntries = options.externalRelations !== undefined
     ? Object.entries(options.externalRelations)
     : [];
+  const extEntries = tier1ConsumedRelations !== undefined
+    ? rawExtEntries.filter(([relStr]) =>
+      tier1ConsumedRelations.has(Number(relStr))
+    )
+    : rawExtEntries;
   const hasExternal = extEntries.length > 0;
   const hasCaller = options.callerDid !== undefined;
   const hasCleared = options.clearedConfIds !== undefined &&
@@ -798,29 +856,9 @@ function buildParameterContextKey(options: ViewPullOptions): string {
   if (hasExternal) {
     extEntries.sort((a, b) => Number(a[0]) - Number(b[0]));
     for (const [relStr, tuples] of extEntries) {
-      let maxUpdatedSeq = 0;
-      let th = FNV64_OFFSET;
-      for (const t of tuples) {
-        if (t.updatedSeq > maxUpdatedSeq) {
-          maxUpdatedSeq = t.updatedSeq;
-        }
-        th = fnvMixStr(th, t.primaryKey);
-        th = fnvMixU64(th, BigInt(t.createdSeq));
-        th = fnvMixU64(th, BigInt(t.opIdx));
-        th = fnvMixU64(th, BigInt(t.updatedSeq));
-        th = fnvMixU64(th, BigInt(t.header.derivedConfId));
-        th = fnvMixU64(th, BigInt(t.header.derivedIntegId));
-        th = fnvMixU64(th, BigInt(t.header.shapeConfId));
-        th = fnvMixU64(th, BigInt(t.header.linkCarriedConfId));
-        th = fnvMixU64(th, BigInt(t.values.length));
-        for (let i = 0; i < t.values.length; i++) {
-          th = fnvMixScalar(th, t.values[i]);
-        }
-      }
-      h = fnvMixU64(h, th);
-      parts.push(
-        `ext:${relStr}:${tuples.length}:${maxUpdatedSeq}:${th.toString(16)}`,
-      );
+      const part = hashExternalRelationTuples(relStr, tuples);
+      h = fnvMixStr(h, part);
+      parts.push(part);
     }
   }
 
@@ -922,6 +960,23 @@ export class DemandIvmEngine {
   readonly #externalRelIndexCache = new WeakMap<
     Readonly<Record<number, readonly StoredTuple[]>>,
     Map<number, Map<string, StoredTuple>>
+  >();
+  readonly #externalRelHashCache = new WeakMap<
+    Readonly<Record<number, readonly StoredTuple[]>>,
+    Map<number, string>
+  >();
+  readonly #slotIndexByRel = new Map<
+    RelationId,
+    {
+      builtAtSeq: SeqNo;
+      readonly slots: Map<
+        SlotId,
+        {
+          readonly byKey: Map<string, Set<string>>;
+          readonly keyByPk: Map<string, string>;
+        }
+      >;
+    }
   >();
   #cachedSmallLattice:
     | {
@@ -1087,6 +1142,22 @@ export class DemandIvmEngine {
             relationToOps.set(relId, list);
           }
         }
+        if (op.kind === "filter" && op.indexEqDisjuncts !== undefined) {
+          for (const disj of op.indexEqDisjuncts) {
+            const keyFn = fnByName.get(disj.keyFn);
+            if (keyFn !== undefined) {
+              for (const relId of keyFn.declaredReadRelations) {
+                indirectReadRelations.add(relId);
+                boundSet.add(relId);
+                const list = relationToOps.get(relId) ?? [];
+                if (!list.includes(op.operatorId)) {
+                  list.push(op.operatorId);
+                }
+                relationToOps.set(relId, list);
+              }
+            }
+          }
+        }
       } else if (op.kind === "inner_join") {
         sourceRelationsByOp.set(
           op.operatorId,
@@ -1124,6 +1195,92 @@ export class DemandIvmEngine {
       }
     }
 
+    let requiresKernelArgs = false;
+    const tier1ConsumedRelations = new Set<RelationId>();
+    const directConsumersByOp = new Map<string, GraphOperator[]>();
+    const recordConsumer = (srcId: string, consumer: GraphOperator): void => {
+      let list = directConsumersByOp.get(srcId);
+      if (list === undefined) {
+        list = [];
+        directConsumersByOp.set(srcId, list);
+      }
+      list.push(consumer);
+    };
+    const addInputScanRelations = (opId: string): void => {
+      const srcOp = opById.get(opId);
+      if (srcOp?.kind === "scan") {
+        tier1ConsumedRelations.add(srcOp.relationId);
+      }
+    };
+
+    for (const op of topoOrder) {
+      if (op.kind === "filter" || op.kind === "map_project") {
+        recordConsumer(op.inputId, op);
+        const fnName = op.kind === "filter" ? op.predicateFn : op.projectFn;
+        const fn = fnByName.get(fnName);
+        if (fn !== undefined && fn.paramTypes.length > 1) {
+          requiresKernelArgs = true;
+        }
+        if (tier1ExactOps.has(op.operatorId)) {
+          addInputScanRelations(op.inputId);
+        }
+      } else if (
+        op.kind === "aggregate" ||
+        op.kind === "top_k" ||
+        op.kind === "distinct"
+      ) {
+        recordConsumer(op.inputId, op);
+        if (tier1ExactOps.has(op.inputId)) {
+          addInputScanRelations(op.inputId);
+        }
+      } else if (op.kind === "inner_join") {
+        recordConsumer(op.leftInputId, op);
+        recordConsumer(op.rightInputId, op);
+        if (tier1ExactOps.has(op.operatorId)) {
+          addInputScanRelations(op.leftInputId);
+          addInputScanRelations(op.rightInputId);
+        }
+      } else if (op.kind === "left_join") {
+        recordConsumer(op.leftInputId, op);
+        recordConsumer(op.rightInputId, op);
+        if (
+          tier1ExactOps.has(op.leftInputId) &&
+          tier1ExactOps.has(op.rightInputId)
+        ) {
+          addInputScanRelations(op.leftInputId);
+          addInputScanRelations(op.rightInputId);
+        }
+      } else if (op.kind === "left_aspect_join") {
+        recordConsumer(op.leftInputId, op);
+        if (tier1ExactOps.has(op.leftInputId)) {
+          addInputScanRelations(op.leftInputId);
+        }
+      }
+    }
+
+    const scanIndexFilters = new Map<
+      string,
+      readonly Extract<GraphOperator, { readonly kind: "filter" }>[]
+    >();
+    for (const op of topoOrder) {
+      if (op.kind !== "scan" || op.operatorId === def.rootOperatorId) {
+        continue;
+      }
+      const consumers = directConsumersByOp.get(op.operatorId) ?? [];
+      if (
+        consumers.length > 0 &&
+        consumers.every(
+          (c): c is Extract<GraphOperator, { readonly kind: "filter" }> =>
+            c.kind === "filter" &&
+            c.indexEqDisjuncts !== undefined &&
+            c.indexEqDisjuncts.length > 0 &&
+            c.indexEqDisjuncts.every((d) => fnByName.has(d.keyFn)),
+        )
+      ) {
+        scanIndexFilters.set(op.operatorId, consumers);
+      }
+    }
+
     this.#views.set(def.viewId, {
       def,
       opById,
@@ -1133,6 +1290,9 @@ export class DemandIvmEngine {
       relationToOps,
       sourceRelationsByOp,
       tier1ExactOps,
+      tier1ConsumedRelations,
+      requiresKernelArgs,
+      scanIndexFilters,
       fnByName,
       demandState: "Cold",
       leaseRefCount: 0,
@@ -1149,26 +1309,33 @@ export class DemandIvmEngine {
   acquireLease(viewId: string, counters?: WorkCounters): void {
     const view = this.#requireView(viewId);
     view.leaseRefCount += 1;
-    if (view.demandState === "Maintained" && view.mat !== undefined) {
+    if (
+      view.demandState === "Maintained" &&
+      (view.mat !== undefined || view.requiresKernelArgs)
+    ) {
       return;
     }
     this.#removeFromParkedLru(viewId);
-    if (view.mat === undefined) {
-      const checkpoint = !this.#store.isParkedCold()
-        ? this.#store.loadMatCheckpoint(viewId, view.def.planHash)
-        : undefined;
-      if (checkpoint !== undefined) {
-        view.mat = this.#buildMatFromCheckpoint(
-          view,
-          checkpoint.atSeq,
-          checkpoint.payload,
-          counters,
-        );
-        this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
+    if (!view.requiresKernelArgs) {
+      if (view.mat === undefined) {
+        const checkpoint = !this.#store.isParkedCold()
+          ? this.#store.loadMatCheckpoint(viewId, view.def.planHash)
+          : undefined;
+        if (checkpoint !== undefined) {
+          view.mat = this.#buildMatFromCheckpoint(
+            view,
+            checkpoint.atSeq,
+            checkpoint.payload,
+            counters,
+          );
+          this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
+        } else {
+          view.mat = this.#buildInitialMat(view, counters);
+        }
       } else {
-        view.mat = this.#buildInitialMat(view, counters);
+        this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
       }
-    } else {
+    } else if (view.mat !== undefined) {
       this.#catchUpMatTarget(view, view.mat, "UTC", undefined, counters);
     }
     for (const entry of view.paramMats.values()) {
@@ -1213,7 +1380,6 @@ export class DemandIvmEngine {
       if (shouldSave && view.mat !== undefined && !this.#store.isParkedCold()) {
         this.saveCheckpoint(viewId);
       }
-      view.leaseRefCount = 0;
       view.mat = undefined;
       view.paramMats.clear();
       view.demandState = "Cold";
@@ -1221,6 +1387,7 @@ export class DemandIvmEngine {
     }
     this.#parkedLru.length = 0;
     this.#magicActiveKeys.clear();
+    this.#slotIndexByRel.clear();
   }
 
   /**
@@ -1276,29 +1443,21 @@ export class DemandIvmEngine {
       w.writeU32(Number(relStr));
       w.writeU64(seq);
     }
-    const rootOp = view.opById.get(view.def.rootOperatorId);
+    const truncSpec = this.#findCheckpointTruncatableTopK(view);
     let allowedTopKPks: Set<string> | undefined;
     let truncatedCutoffTuple: StoredTuple | undefined;
-    if (
-      rootOp?.kind === "top_k" &&
-      view.topoOrder.every(
-        (op) =>
-          op.kind === "scan" ||
-          op.kind === "filter" ||
-          op.kind === "map_project" ||
-          op.operatorId === rootOp.operatorId,
-      )
-    ) {
-      const topState = view.mat.operatorStates.get(rootOp.operatorId);
+    if (truncSpec !== undefined) {
+      const { topKOp } = truncSpec;
+      const topState = view.mat.operatorStates.get(topKOp.operatorId);
       if (topState?.kind === "top_k") {
         if (topState.state.dirty) {
           topState.state.sortedRows = [...topState.state.rowsByPk.values()]
             .sort((a, b) =>
-              compareTopKTuples(a, b, rootOp.orderBySlot, rootOp.direction)
+              compareTopKTuples(a, b, topKOp.orderBySlot, topKOp.direction)
             );
           topState.state.dirty = false;
         }
-        const cap = Math.max(4 * rootOp.limit, 256);
+        const cap = Math.max(4 * topKOp.limit, 256);
         if (topState.state.sortedRows.length > cap) {
           allowedTopKPks = new Set();
           for (let i = 0; i < cap; i++) {
@@ -1316,11 +1475,11 @@ export class DemandIvmEngine {
       if (op.kind === "scan") {
         const st = view.mat.operatorStates.get(op.operatorId);
         if (st?.kind === "scan") {
+          const filterToTopK = truncSpec !== undefined &&
+            op.relationId === truncSpec.localRelationId &&
+            allowedTopKPks !== undefined;
           for (const tuple of st.rows.values()) {
-            if (
-              allowedTopKPks === undefined ||
-              allowedTopKPks.has(tuple.primaryKey)
-            ) {
+            if (!filterToTopK || allowedTopKPks!.has(tuple.primaryKey)) {
               scanTuples.push(tuple);
             }
           }
@@ -1358,7 +1517,14 @@ export class DemandIvmEngine {
     const view = this.#requireView(viewId);
     const viewerTzBucket = options.viewerTzBucket ?? "UTC";
     const remoteFrontiers = options.remoteFrontiers ?? {};
-    const paramKey = buildParameterContextKey(options);
+    const paramKey = buildParameterContextKey(
+      options,
+      view.tier1ConsumedRelations,
+    );
+    const tier2ExtKey = this.#buildTier2ExternalRelationsKey(
+      options,
+      view.tier1ConsumedRelations,
+    );
     const kernelContext: KernelEvalContext = {
       kernelArgs: options.kernelArgs,
       externalRelations: options.externalRelations,
@@ -1388,39 +1554,50 @@ export class DemandIvmEngine {
     // Regime 5: store is parked COLD -> wake, check checkpoint, replay tail.
     if (this.#store.isParkedCold()) {
       this.#store.wakeFromCold();
-      const checkpoint = this.#store.loadMatCheckpoint(
-        viewId,
-        view.def.planHash,
-      );
-      if (checkpoint !== undefined) {
-        view.mat = this.#buildMatFromCheckpoint(
-          view,
-          checkpoint.atSeq,
-          checkpoint.payload,
-          options.counters,
+      let targetMat: MaterializedViewState;
+      if (paramKey === "") {
+        const checkpoint = this.#store.loadMatCheckpoint(
+          viewId,
+          view.def.planHash,
         );
-        this.#catchUpMatTarget(
+        if (checkpoint !== undefined) {
+          view.mat = this.#buildMatFromCheckpoint(
+            view,
+            checkpoint.atSeq,
+            checkpoint.payload,
+            options.counters,
+          );
+          this.#catchUpMatTarget(
+            view,
+            view.mat,
+            viewerTzBucket,
+            remoteFrontiers,
+            options.counters,
+          );
+        } else {
+          view.mat = this.#buildInitialMat(
+            view,
+            options.counters,
+            undefined,
+            viewerTzBucket,
+            remoteFrontiers,
+          );
+        }
+        targetMat = view.mat;
+      } else {
+        targetMat = this.#getOrCreateParamMat(
           view,
-          view.mat,
+          paramKey,
+          kernelContext,
           viewerTzBucket,
           remoteFrontiers,
           options.counters,
         );
-      } else {
-        view.mat = this.#buildInitialMat(view, options.counters);
       }
       view.demandState = view.leaseRefCount > 0 ? "Maintained" : "Parked";
       if (view.demandState === "Parked") {
         this.#touchParkedLru(viewId);
       }
-      const targetMat = paramKey === "" ? view.mat : this.#getOrCreateParamMat(
-        view,
-        paramKey,
-        kernelContext,
-        viewerTzBucket,
-        remoteFrontiers,
-        options.counters,
-      );
       const res = this.#evaluateTier2(
         view,
         targetMat,
@@ -1430,7 +1607,7 @@ export class DemandIvmEngine {
         boundary,
       );
       targetMat.viewerCache.set(
-        this.#viewerResultCacheKey(viewerKey, options, paramKey),
+        this.#viewerResultCacheKey(viewerKey, options, paramKey, tier2ExtKey),
         res,
       );
       return res;
@@ -1507,14 +1684,45 @@ export class DemandIvmEngine {
     }
 
     // Regime 1: Maintained (`leaseRefCount > 0`).
-    if (
-      view.leaseRefCount > 0 &&
-      (view.mat !== undefined || view.paramMats.size > 0)
-    ) {
-      const targetMat = paramKey === ""
-        ? (view.mat ??
-          (view.mat = this.#buildInitialMat(view, options.counters)))
-        : this.#getOrCreateParamMat(
+    if (view.leaseRefCount > 0) {
+      if (view.demandState !== "Maintained") {
+        this.#removeFromParkedLru(viewId);
+        view.demandState = "Maintained";
+      }
+      let targetMat: MaterializedViewState;
+      if (paramKey === "") {
+        if (view.mat === undefined) {
+          const checkpoint = this.#store.loadMatCheckpoint(
+            viewId,
+            view.def.planHash,
+          );
+          if (checkpoint !== undefined) {
+            view.mat = this.#buildMatFromCheckpoint(
+              view,
+              checkpoint.atSeq,
+              checkpoint.payload,
+              options.counters,
+            );
+            this.#catchUpMatTarget(
+              view,
+              view.mat,
+              viewerTzBucket,
+              remoteFrontiers,
+              options.counters,
+            );
+          } else {
+            view.mat = this.#buildInitialMat(
+              view,
+              options.counters,
+              undefined,
+              viewerTzBucket,
+              remoteFrontiers,
+            );
+          }
+        }
+        targetMat = view.mat;
+      } else {
+        targetMat = this.#getOrCreateParamMat(
           view,
           paramKey,
           kernelContext,
@@ -1522,6 +1730,7 @@ export class DemandIvmEngine {
           remoteFrontiers,
           options.counters,
         );
+      }
       const frontier = targetMat.frontier;
       const relationsUnchanged = this.#relationsMatchFrontier(
         storeBoundRels,
@@ -1538,7 +1747,12 @@ export class DemandIvmEngine {
       const cacheableActor = options.includeUserPartitionDid === undefined &&
         options.actorContext.singleUseGrants === undefined &&
         (options.actorContext.valueRefDischarges?.length ?? 0) === 0;
-      const cacheKey = this.#viewerResultCacheKey(viewerKey, options, paramKey);
+      const cacheKey = this.#viewerResultCacheKey(
+        viewerKey,
+        options,
+        paramKey,
+        tier2ExtKey,
+      );
 
       if (
         relationsUnchanged &&
@@ -1611,7 +1825,12 @@ export class DemandIvmEngine {
       const tzUnchanged = frontier.viewerTzBucket === viewerTzBucket;
       const notExpired = options.actorContext.nowSec < frontier.validUntilSec;
 
-      const cacheKey = this.#viewerResultCacheKey(viewerKey, options, paramKey);
+      const cacheKey = this.#viewerResultCacheKey(
+        viewerKey,
+        options,
+        paramKey,
+        tier2ExtKey,
+      );
       if (
         relationsUnchanged &&
         remoteUnchanged &&
@@ -1742,6 +1961,12 @@ export class DemandIvmEngine {
 
     const scanOp = view.topoOrder[0];
     const baseTuples = options.externalRelations?.[scanOp.relationId] ??
+      this.#tryLoadIndexedScanTuples(
+        view,
+        scanOp,
+        options.counters,
+        kernelContext,
+      )?.tuples ??
       this.#store.scanRelation(scanOp.relationId, {
         counters: options.counters,
       });
@@ -2119,6 +2344,7 @@ export class DemandIvmEngine {
     const deltasByRel = new Map<RelationId, ZSetDelta[]>();
     for (const delta of deltas) {
       this.#trackedRelationSeqs.set(delta.relationId, committedSeq);
+      this.#applyDeltaToSlotIndex(delta, committedSeq);
       let list = deltasByRel.get(delta.relationId);
       if (list === undefined) {
         list = [];
@@ -2133,6 +2359,7 @@ export class DemandIvmEngine {
       context?: KernelEvalContext,
     ): boolean => {
       let touched = false;
+      let indirectKeyTouched = false;
       const nextFrontierSeqs: Record<number, SeqNo> = {
         ...targetMat.frontier.boundRelationSeqs,
       };
@@ -2154,10 +2381,25 @@ export class DemandIvmEngine {
             context,
           );
         }
+        if (targetMat.indexedScans !== undefined) {
+          for (const binding of targetMat.indexedScans.values()) {
+            if (binding.keyReadRelations.has(relId)) {
+              indirectKeyTouched = true;
+            }
+          }
+        }
         nextFrontierSeqs[relId] = committedSeq;
       }
       if (!touched) {
         return false;
+      }
+      if (indirectKeyTouched) {
+        this.#refreshIndexedScansIfKeysChanged(
+          view,
+          targetMat,
+          counters,
+          context,
+        );
       }
       targetMat.viewerCache.clear();
       targetMat.frontier = {
@@ -2212,6 +2454,7 @@ export class DemandIvmEngine {
     frontierSeqs: Record<number, SeqNo>,
     viewerTzBucket = "UTC",
     remoteFrontiers: Readonly<Record<string, SeqNo>> = {},
+    indexedScans?: Map<string, IndexedScanBinding>,
   ): MaterializedViewState {
     const operatorStates = new Map<string, OperatorState>();
     for (const op of view.topoOrder) {
@@ -2227,6 +2470,7 @@ export class DemandIvmEngine {
         validUntilSec: Infinity,
       },
       viewerCache: new Map(),
+      ...(indexedScans !== undefined ? { indexedScans } : {}),
     };
   }
 
@@ -2306,18 +2550,49 @@ export class DemandIvmEngine {
         frontierSeqs[relId] = this.#currentRelationSeq(relId);
       }
     }
+    const indexedScans = new Map<string, IndexedScanBinding>();
     const mat = this.#createEmptyMat(
       view,
       frontierSeqs,
       viewerTzBucket,
       remoteFrontiers,
+      indexedScans,
     );
     const scannedRels = new Set<RelationId>();
     for (const op of view.topoOrder) {
       if (op.kind === "scan" && !scannedRels.has(op.relationId)) {
         scannedRels.add(op.relationId);
-        const tuples = kernelContext?.externalRelations?.[op.relationId] ??
-          this.#store.scanRelation(op.relationId, { counters });
+        const ext = kernelContext?.externalRelations?.[op.relationId];
+        if (
+          ext !== undefined &&
+          !view.tier1ConsumedRelations.has(op.relationId) &&
+          op.operatorId !== view.def.rootOperatorId
+        ) {
+          continue;
+        }
+        let tuples: readonly StoredTuple[];
+        if (ext !== undefined) {
+          tuples = ext;
+        } else {
+          const sameRelScans = view.topoOrder.filter(
+            (s): s is Extract<GraphOperator, { readonly kind: "scan" }> =>
+              s.kind === "scan" && s.relationId === op.relationId,
+          );
+          const indexed = sameRelScans.length === 1
+            ? this.#tryLoadIndexedScanTuples(
+              view,
+              op,
+              counters,
+              kernelContext,
+            )
+            : undefined;
+          if (indexed !== undefined) {
+            indexedScans.set(op.operatorId, indexed.binding);
+            tuples = indexed.tuples;
+          } else {
+            tuples = this.#store.scanRelation(op.relationId, { counters });
+          }
+        }
         const deltas: ZSetDelta[] = tuples.map((tuple) => ({
           relationId: op.relationId,
           tuple,
@@ -2385,12 +2660,12 @@ export class DemandIvmEngine {
       this.#applyRelationDeltasToMat(view, mat, relId, deltas, counters);
     }
     if (truncatedCutoffTuple !== undefined) {
-      const rootOp = view.opById.get(view.def.rootOperatorId);
-      if (rootOp?.kind === "top_k") {
-        const topState = mat.operatorStates.get(rootOp.operatorId);
-        if (topState?.kind === "top_k") {
-          topState.state.truncatedCutoffTuple = truncatedCutoffTuple;
-        }
+      const truncSpec = this.#findCheckpointTruncatableTopK(view);
+      const targetOpId = truncSpec?.topKOp.operatorId ??
+        view.def.rootOperatorId;
+      const topState = mat.operatorStates.get(targetOpId);
+      if (topState?.kind === "top_k") {
+        topState.state.truncatedCutoffTuple = truncatedCutoffTuple;
       }
     }
     return mat;
@@ -2409,6 +2684,7 @@ export class DemandIvmEngine {
       ...mat.frontier.boundRelationSeqs,
     };
     let changed = false;
+    let indirectKeyTouched = false;
 
     for (const relId of view.boundRelations) {
       if (kernelContext?.externalRelations?.[relId] !== undefined) {
@@ -2434,19 +2710,41 @@ export class DemandIvmEngine {
             );
           }
         }
+        if (mat.indexedScans !== undefined) {
+          for (const binding of mat.indexedScans.values()) {
+            if (binding.keyReadRelations.has(relId)) {
+              indirectKeyTouched = true;
+            }
+          }
+        }
         nextSeqs[relId] = currentSeq;
         changed = true;
       }
     }
 
-    if (changed) {
+    if (indirectKeyTouched) {
+      this.#refreshIndexedScansIfKeysChanged(
+        view,
+        mat,
+        counters,
+        kernelContext,
+      );
+    }
+
+    const nextRemoteFrontiers = remoteFrontiers !== undefined
+      ? { ...remoteFrontiers }
+      : mat.frontier.remoteFrontiers;
+    if (
+      changed ||
+      !this.#recordsEqual(mat.frontier.remoteFrontiers, nextRemoteFrontiers) ||
+      mat.frontier.policyEpoch !== this.#policyEpoch ||
+      mat.frontier.viewerTzBucket !== viewerTzBucket
+    ) {
       mat.viewerCache.clear();
     }
     mat.frontier = {
       boundRelationSeqs: nextSeqs,
-      remoteFrontiers: remoteFrontiers !== undefined
-        ? { ...remoteFrontiers }
-        : mat.frontier.remoteFrontiers,
+      remoteFrontiers: nextRemoteFrontiers,
       policyEpoch: this.#policyEpoch,
       viewerTzBucket,
       validUntilSec: this.#computeViewValidUntil(view, mat),
@@ -2470,15 +2768,26 @@ export class DemandIvmEngine {
         if (op.relationId !== relId) continue;
         const state = mat.operatorStates.get(op.operatorId)!;
         if (state.kind === "scan") {
+          const indexedBinding = mat.indexedScans?.get(op.operatorId);
           const out: ZSetDelta[] = [];
           for (const d of deltas) {
             if (d.weight === 1) {
+              const matchesIndex = indexedBinding === undefined ||
+                this.#tupleMatchesIndexedDisjuncts(
+                  d.tuple,
+                  indexedBinding.disjunctValues,
+                );
               const prev = state.rows.get(d.tuple.primaryKey);
               if (prev !== undefined) {
+                if (!matchesIndex) {
+                  state.rows.delete(d.tuple.primaryKey);
+                }
                 out.push({ relationId: relId, tuple: prev, weight: -1 });
               }
-              state.rows.set(d.tuple.primaryKey, d.tuple);
-              out.push(d);
+              if (matchesIndex) {
+                state.rows.set(d.tuple.primaryKey, d.tuple);
+                out.push(d);
+              }
             } else {
               const prev = state.rows.get(d.tuple.primaryKey);
               if (prev !== undefined) {
@@ -3499,6 +3808,13 @@ export class DemandIvmEngine {
             options.externalRelations,
           );
       }
+      if (
+        op.kind === "scan" &&
+        options.externalRelations?.[op.relationId] !== undefined &&
+        !view.tier1ConsumedRelations.has(op.relationId)
+      ) {
+        return false;
+      }
       if (view.tier1ExactOps.has(op.operatorId)) return true;
       if (
         (op.kind === "aggregate" ||
@@ -3772,12 +4088,27 @@ export class DemandIvmEngine {
     switch (op.kind) {
       case "scan": {
         const ext = options.externalRelations?.[op.relationId];
-        const tuples = ext !== undefined
-          ? [...ext].sort((a, b) => utf8Compare(a.primaryKey, b.primaryKey))
-          : [...this.#store.scanRelation(op.relationId, {
-            includeUserPartitionDid: options.includeUserPartitionDid,
-            counters: options.counters,
-          })].sort((a, b) => utf8Compare(a.primaryKey, b.primaryKey));
+        let rawTuples: readonly StoredTuple[];
+        if (ext !== undefined) {
+          rawTuples = ext;
+        } else {
+          const indexed = this.#tryLoadIndexedScanTuples(
+            view,
+            op,
+            options.counters,
+            kernelContext,
+            options.includeUserPartitionDid,
+          );
+          rawTuples = indexed !== undefined
+            ? indexed.tuples
+            : this.#store.scanRelation(op.relationId, {
+              includeUserPartitionDid: options.includeUserPartitionDid,
+              counters: options.counters,
+            });
+        }
+        const tuples = [...rawTuples].sort((a, b) =>
+          utf8Compare(a.primaryKey, b.primaryKey)
+        );
         return this.#filterTuplesByClearance(
           view,
           op.operatorId,
@@ -5906,7 +6237,7 @@ export class DemandIvmEngine {
 
   /** Helper assembling `VmLatticeConfig` over tuple and argument labels for SSA execution. */
   #buildLatticeConfig(
-    tuple: StoredTuple,
+    tuple: StoredTuple | undefined,
     counters?: WorkCounters,
     extraArgs?: readonly VmSidecarValue[],
     extraTuples?: readonly StoredTuple[],
@@ -5934,9 +6265,11 @@ export class DemandIvmEngine {
       }
     };
 
-    addTupleLabels(tuple);
+    if (tuple !== undefined) {
+      addTupleLabels(tuple);
+    }
     if (extraArgs !== undefined) {
-      for (let i = 1; i < extraArgs.length; i++) {
+      for (let i = tuple !== undefined ? 1 : 0; i < extraArgs.length; i++) {
         const a = extraArgs[i];
         confSet.add(a.confId);
         integSet.add(a.integId);
@@ -6454,11 +6787,576 @@ export class DemandIvmEngine {
     }|${boundary.boundaryProfileId}|${rowModeOverride ?? "default"}`;
   }
 
+  /**
+   * Locates a Tier-1 `top_k` operator whose upstream subgraph is purely
+   * `scan(localRel) -> (filter | map_project)*` with no side consumers or other
+   * scans of `localRel`, enabling `max(4K, 256)` checkpoint truncation.
+   */
+  #findCheckpointTruncatableTopK(view: ViewRecord):
+    | {
+      readonly topKOp: Extract<GraphOperator, { readonly kind: "top_k" }>;
+      readonly localRelationId: RelationId;
+    }
+    | undefined {
+    const candidates = view.topoOrder.filter(
+      (op): op is Extract<GraphOperator, { readonly kind: "top_k" }> =>
+        op.kind === "top_k" && view.tier1ExactOps.has(op.inputId),
+    );
+    for (const topKOp of candidates) {
+      const upstreamIds = new Set<string>();
+      let validUpstream = true;
+      let localRelId: RelationId | undefined;
+      const collectUpstream = (opId: string): void => {
+        if (!validUpstream || upstreamIds.has(opId)) return;
+        const op = view.opById.get(opId);
+        if (op === undefined) {
+          validUpstream = false;
+          return;
+        }
+        if (op.kind === "scan") {
+          if (localRelId !== undefined && localRelId !== op.relationId) {
+            validUpstream = false;
+            return;
+          }
+          localRelId = op.relationId;
+          upstreamIds.add(opId);
+          return;
+        }
+        if (op.kind === "filter" || op.kind === "map_project") {
+          upstreamIds.add(opId);
+          collectUpstream(op.inputId);
+          return;
+        }
+        validUpstream = false;
+      };
+      collectUpstream(topKOp.inputId);
+      if (
+        !validUpstream ||
+        localRelId === undefined ||
+        view.indirectReadRelations.has(localRelId)
+      ) {
+        continue;
+      }
+      let leaked = false;
+      for (const op of view.topoOrder) {
+        if (
+          upstreamIds.has(op.operatorId) || op.operatorId === topKOp.operatorId
+        ) {
+          continue;
+        }
+        if (op.kind === "scan" && op.relationId === localRelId) {
+          leaked = true;
+          break;
+        }
+        if (
+          op.kind === "left_aspect_join" &&
+          op.statementRelationId === localRelId
+        ) {
+          leaked = true;
+          break;
+        }
+        if (
+          (op.kind === "filter" ||
+            op.kind === "map_project" ||
+            op.kind === "aggregate" ||
+            op.kind === "top_k" ||
+            op.kind === "distinct") &&
+          upstreamIds.has(op.inputId)
+        ) {
+          leaked = true;
+          break;
+        }
+        if (
+          (op.kind === "inner_join" || op.kind === "left_join") &&
+          (upstreamIds.has(op.leftInputId) || upstreamIds.has(op.rightInputId))
+        ) {
+          leaked = true;
+          break;
+        }
+        if (
+          op.kind === "left_aspect_join" &&
+          upstreamIds.has(op.leftInputId)
+        ) {
+          leaked = true;
+          break;
+        }
+      }
+      if (!leaked) {
+        return { topKOp, localRelationId: localRelId };
+      }
+    }
+    return undefined;
+  }
+
+  /** Builds a cached hash key over Tier-2-only `externalRelations` entries. */
+  #buildTier2ExternalRelationsKey(
+    options: ViewPullOptions,
+    tier1ConsumedRelations: ReadonlySet<RelationId>,
+  ): string {
+    const ext = options.externalRelations;
+    if (ext === undefined) return "";
+    const tier2Entries = Object.entries(ext).filter(
+      ([relStr]) => !tier1ConsumedRelations.has(Number(relStr)),
+    );
+    if (tier2Entries.length === 0) return "";
+    tier2Entries.sort((a, b) => Number(a[0]) - Number(b[0]));
+
+    let perRelCache = this.#externalRelHashCache.get(ext);
+    if (perRelCache === undefined) {
+      perRelCache = new Map<number, string>();
+      this.#externalRelHashCache.set(ext, perRelCache);
+    }
+    const parts: string[] = [];
+    for (const [relStr, tuples] of tier2Entries) {
+      const relId = Number(relStr);
+      let part = perRelCache.get(relId);
+      if (part === undefined) {
+        part = hashExternalRelationTuples(relStr, tuples);
+        perRelCache.set(relId, part);
+      }
+      parts.push(part);
+    }
+    return parts.join("|");
+  }
+
+  /** Evaluates a row-invariant equality-index `keyFn` without a leading tuple argument. */
+  #evalIndexKeyFn(
+    view: ViewRecord,
+    keyFnName: string,
+    counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+  ):
+    | { readonly ok: true; readonly value: ScalarValue }
+    | { readonly ok: false } {
+    const fn = view.fnByName.get(keyFnName);
+    if (fn === undefined) return { ok: false };
+    const provided = kernelContext?.kernelArgs;
+    if (
+      fn.paramTypes.length > 0 &&
+      (provided === undefined || provided.length < fn.paramTypes.length)
+    ) {
+      return { ok: false };
+    }
+    const args: VmSidecarValue[] = [];
+    for (let i = 0; i < fn.paramTypes.length; i++) {
+      const raw = provided![i];
+      args.push({
+        confId: raw?.confId ?? PUBLIC_CONF_ID,
+        integId: raw?.integId ?? EMPTY_INTEG_ID,
+        value: raw !== undefined ? raw.value : null,
+      });
+    }
+
+    const hasReadRelations = fn.declaredReadRelations.length > 0;
+    const extRelations = kernelContext?.externalRelations;
+    const customResolver = this.#tupleResolver;
+    const tupleResolver = hasReadRelations
+      ? (relId: RelationId, pk: string): StoredTuple | undefined => {
+        if (extRelations !== undefined && Object.hasOwn(extRelations, relId)) {
+          const idxMap = this.#getExternalRelationIndex(extRelations);
+          return idxMap.get(relId)?.get(pk);
+        }
+        if (customResolver !== undefined) {
+          return customResolver(relId, pk, kernelContext?.callerDid, counters);
+        }
+        const shared = this.#store.getTuple(relId, pk, { counters });
+        if (shared !== undefined || kernelContext?.callerDid === undefined) {
+          return shared;
+        }
+        return this.#store.getTuple(relId, pk, {
+          userPartitionDid: kernelContext.callerDid,
+          counters,
+        });
+      }
+      : undefined;
+
+    const lattice = this.#getSmallSpaceLattice() ??
+      this.#buildLatticeConfig(
+        undefined,
+        counters,
+        args,
+        undefined,
+        kernelContext?.clearedConfIds,
+      );
+    const vmInput: ExtendedVmExecutionInput = {
+      func: fn,
+      eventId: `ivm:idx:${keyFnName}`,
+      commitSeq: this.#store.headSeq(),
+      args,
+      ...(tupleResolver !== undefined
+        ? { tupleResolver, onDemandReads: true }
+        : {}),
+      lattice,
+      ...(kernelContext?.callerDid !== undefined
+        ? { callerDid: kernelContext.callerDid }
+        : {}),
+      ...(kernelContext?.clearedConfIds !== undefined
+        ? { clearedConfIds: kernelContext.clearedConfIds }
+        : {}),
+    };
+    const exec = this.#wasmEngine !== undefined
+      ? this.#wasmEngine.executeFunction(vmInput)
+      : executeSsaFunctionReference(vmInput);
+    if (!exec.ok || exec.returnValue === undefined) {
+      return { ok: false };
+    }
+    return { ok: true, value: exec.returnValue.value as ScalarValue };
+  }
+
+  /** Applies a committed shared delta to any active fallback `#slotIndexByRel` entry. */
+  #applyDeltaToSlotIndex(delta: ZSetDelta, committedSeq: SeqNo): void {
+    const relEntry = this.#slotIndexByRel.get(delta.relationId);
+    if (relEntry === undefined) return;
+    if (committedSeq < relEntry.builtAtSeq) return;
+    const pk = delta.tuple.primaryKey;
+    for (const [slotId, slotIdx] of relEntry.slots) {
+      if (delta.weight === 1) {
+        const nextKey = canonicalKeyString([
+          delta.tuple.values[slotId] ?? null,
+        ]);
+        const prevKey = slotIdx.keyByPk.get(pk);
+        if (prevKey !== undefined && prevKey !== nextKey) {
+          const prevSet = slotIdx.byKey.get(prevKey);
+          if (prevSet !== undefined) {
+            prevSet.delete(pk);
+            if (prevSet.size === 0) slotIdx.byKey.delete(prevKey);
+          }
+        }
+        slotIdx.keyByPk.set(pk, nextKey);
+        let set = slotIdx.byKey.get(nextKey);
+        if (set === undefined) {
+          set = new Set();
+          slotIdx.byKey.set(nextKey, set);
+        }
+        set.add(pk);
+      } else {
+        const prevKey = slotIdx.keyByPk.get(pk) ??
+          canonicalKeyString([delta.tuple.values[slotId] ?? null]);
+        slotIdx.keyByPk.delete(pk);
+        const prevSet = slotIdx.byKey.get(prevKey);
+        if (prevSet !== undefined) {
+          prevSet.delete(pk);
+          if (prevSet.size === 0) slotIdx.byKey.delete(prevKey);
+        }
+      }
+    }
+    relEntry.builtAtSeq = committedSeq;
+  }
+
+  /** Ensures the fallback `#slotIndexByRel` entry for `(relId, slotId)` is built and caught up. */
+  #ensureFallbackSlotIndex(
+    relId: RelationId,
+    slotId: SlotId,
+  ): Map<string, Set<string>> {
+    const currentSeq = this.#currentRelationSeq(relId);
+    let relEntry = this.#slotIndexByRel.get(relId);
+    if (relEntry !== undefined && relEntry.builtAtSeq < currentSeq) {
+      const tailDeltas = this.#store.readAspectDeltasSince(
+        relId,
+        relEntry.builtAtSeq,
+      );
+      if (tailDeltas.length > 0) {
+        for (const d of tailDeltas) {
+          this.#applyDeltaToSlotIndex(d, currentSeq);
+        }
+      } else {
+        // Direct store writes without aspect postings require a fresh slot rebuild.
+        relEntry = undefined;
+        this.#slotIndexByRel.delete(relId);
+      }
+    }
+    if (relEntry === undefined) {
+      relEntry = { builtAtSeq: currentSeq, slots: new Map() };
+      this.#slotIndexByRel.set(relId, relEntry);
+    }
+    let slotIdx = relEntry.slots.get(slotId);
+    if (slotIdx === undefined) {
+      const byKey = new Map<string, Set<string>>();
+      const keyByPk = new Map<string, string>();
+      // One-time lazy index build is intentionally not charged to a single query's WorkCounters.
+      const allRows = this.#store.scanRelation(relId);
+      for (const row of allRows) {
+        const k = canonicalKeyString([row.values[slotId] ?? null]);
+        keyByPk.set(row.primaryKey, k);
+        let set = byKey.get(k);
+        if (set === undefined) {
+          set = new Set();
+          byKey.set(k, set);
+        }
+        set.add(row.primaryKey);
+      }
+      slotIdx = { byKey, keyByPk };
+      relEntry.slots.set(slotId, slotIdx);
+    }
+    return slotIdx.byKey;
+  }
+
+  /** Probes matching shared-partition tuples for one `(relId, slot, keyVal)` equality disjunct. */
+  #probeSharedRelationBySlotEquality(
+    relId: RelationId,
+    slot: SlotId,
+    primaryKeyIsSlot0: boolean,
+    keyVal: ScalarValue,
+    counters?: WorkCounters,
+  ): readonly StoredTuple[] {
+    if (primaryKeyIsSlot0 && slot === 0 && typeof keyVal === "string") {
+      const hit = this.#store.getTuple(relId, keyVal, { counters });
+      return hit !== undefined ? [hit] : [];
+    }
+    const indexName = `slot_${slot}`;
+    if (
+      this.#store.hasSecondaryIndex?.(relId, indexName) === true &&
+      this.#store.probeSecondaryIndex !== undefined
+    ) {
+      return this.#store.probeSecondaryIndex(
+        relId,
+        indexName,
+        keyVal,
+        counters,
+      );
+    }
+    const byKey = this.#ensureFallbackSlotIndex(relId, slot);
+    if (counters !== undefined) {
+      counters.indexSeeks += 1;
+    }
+    const pks = byKey.get(canonicalKeyString([keyVal]));
+    if (pks === undefined || pks.size === 0) {
+      return [];
+    }
+    const out: StoredTuple[] = [];
+    for (const pk of pks) {
+      const t = this.#store.getTuple(relId, pk, { counters });
+      if (t !== undefined) {
+        out.push(t);
+      }
+    }
+    return out;
+  }
+
+  /** Evaluates all `indexEqDisjuncts` across `filterOps` for an indexed `scan`. */
+  #evalScanDisjunctValues(
+    view: ViewRecord,
+    filterOps: readonly Extract<GraphOperator, { readonly kind: "filter" }>[],
+    counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+  ): readonly IndexedDisjunctValue[] | undefined {
+    const out: IndexedDisjunctValue[] = [];
+    for (const fOp of filterOps) {
+      if (fOp.indexEqDisjuncts === undefined) return undefined;
+      for (const disj of fOp.indexEqDisjuncts) {
+        const res = this.#evalIndexKeyFn(
+          view,
+          disj.keyFn,
+          counters,
+          kernelContext,
+        );
+        if (!res.ok) {
+          return undefined;
+        }
+        out.push({
+          slot: disj.slot,
+          primaryKeyIsSlot0: Boolean(disj.primaryKeyIsSlot0),
+          value: res.value,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Checks whether `tuple` matches at least one evaluated equality disjunct. */
+  #tupleMatchesIndexedDisjuncts(
+    tuple: StoredTuple,
+    disjuncts: readonly IndexedDisjunctValue[],
+  ): boolean {
+    for (const d of disjuncts) {
+      const tupleVal = tuple.values[d.slot] ?? null;
+      if (tupleVal === d.value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Loads candidate tuples for `scanOp` via primary-key point seeks or secondary
+   * equality indexes whenever all direct consumers of `scanOp` carry
+   * `indexEqDisjuncts`.
+   */
+  #tryLoadIndexedScanTuples(
+    view: ViewRecord,
+    scanOp: Extract<GraphOperator, { readonly kind: "scan" }>,
+    counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+    includeUserPartitionDid?: string,
+  ):
+    | {
+      readonly tuples: readonly StoredTuple[];
+      readonly binding: IndexedScanBinding;
+    }
+    | undefined {
+    const filterOps = view.scanIndexFilters.get(scanOp.operatorId);
+    if (filterOps === undefined || filterOps.length === 0) {
+      return undefined;
+    }
+    const disjunctValues = this.#evalScanDisjunctValues(
+      view,
+      filterOps,
+      counters,
+      kernelContext,
+    );
+    if (disjunctValues === undefined || disjunctValues.length === 0) {
+      return undefined;
+    }
+
+    const byPk = new Map<string, StoredTuple>();
+    const seenProbes = new Set<string>();
+    for (const d of disjunctValues) {
+      const probeKey = `${d.slot}|${d.primaryKeyIsSlot0 ? 1 : 0}|${
+        canonicalKeyString([d.value])
+      }`;
+      if (seenProbes.has(probeKey)) continue;
+      seenProbes.add(probeKey);
+      const matches = this.#probeSharedRelationBySlotEquality(
+        scanOp.relationId,
+        d.slot,
+        d.primaryKeyIsSlot0,
+        d.value,
+        counters,
+      );
+      for (const t of matches) {
+        byPk.set(t.primaryKey, t);
+      }
+    }
+
+    if (includeUserPartitionDid !== undefined) {
+      const userRows = this.#store.scanUserPartition !== undefined
+        ? this.#store.scanUserPartition(
+          scanOp.relationId,
+          includeUserPartitionDid,
+          counters,
+        )
+        : this.#collectUserPartitionRowsForRelation(
+          scanOp.relationId,
+          includeUserPartitionDid,
+        );
+      for (const t of userRows) {
+        if (this.#tupleMatchesIndexedDisjuncts(t, disjunctValues)) {
+          byPk.set(t.primaryKey, t);
+        }
+      }
+    }
+
+    const keyReadRelations = new Set<RelationId>();
+    for (const fOp of filterOps) {
+      for (const disj of fOp.indexEqDisjuncts ?? []) {
+        const fn = view.fnByName.get(disj.keyFn);
+        if (fn !== undefined) {
+          for (const relId of fn.declaredReadRelations) {
+            keyReadRelations.add(relId);
+          }
+        }
+      }
+    }
+
+    return {
+      tuples: [...byPk.values()],
+      binding: {
+        scanOpId: scanOp.operatorId,
+        relationId: scanOp.relationId,
+        filterOps,
+        keyReadRelations,
+        disjunctValues,
+      },
+    };
+  }
+
+  /**
+   * Re-evaluates `indexEqDisjuncts` key functions on `mat` after an indirect
+   * lookup relation changes, reloading only `scan`s whose resolved key values
+   * changed.
+   */
+  #refreshIndexedScansIfKeysChanged(
+    view: ViewRecord,
+    mat: MaterializedViewState,
+    counters?: WorkCounters,
+    kernelContext?: KernelEvalContext,
+  ): void {
+    if (mat.indexedScans === undefined || mat.indexedScans.size === 0) {
+      return;
+    }
+    for (const binding of mat.indexedScans.values()) {
+      const nextDisjuncts = this.#evalScanDisjunctValues(
+        view,
+        binding.filterOps,
+        counters,
+        kernelContext,
+      );
+      if (nextDisjuncts === undefined) continue;
+      const unchanged =
+        nextDisjuncts.length === binding.disjunctValues.length &&
+        nextDisjuncts.every(
+          (nd, idx) =>
+            nd.slot === binding.disjunctValues[idx].slot &&
+            nd.value === binding.disjunctValues[idx].value,
+        );
+      if (unchanged) {
+        continue;
+      }
+      binding.disjunctValues = nextDisjuncts;
+      const scanOp = view.opById.get(binding.scanOpId);
+      const scanState = mat.operatorStates.get(binding.scanOpId);
+      if (scanOp?.kind !== "scan" || scanState?.kind !== "scan") {
+        continue;
+      }
+      const reloaded = this.#tryLoadIndexedScanTuples(
+        view,
+        scanOp,
+        counters,
+        kernelContext,
+      );
+      if (reloaded === undefined) continue;
+      const nextByPk = new Map<string, StoredTuple>();
+      for (const t of reloaded.tuples) {
+        nextByPk.set(t.primaryKey, t);
+      }
+      const deltas: ZSetDelta[] = [];
+      for (const [pk, prevTuple] of scanState.rows) {
+        if (!nextByPk.has(pk)) {
+          deltas.push({
+            relationId: binding.relationId,
+            tuple: prevTuple,
+            weight: -1,
+          });
+        }
+      }
+      for (const [pk, nextTuple] of nextByPk) {
+        if (!scanState.rows.has(pk)) {
+          deltas.push({
+            relationId: binding.relationId,
+            tuple: nextTuple,
+            weight: 1,
+          });
+        }
+      }
+      if (deltas.length > 0) {
+        this.#applyRelationDeltasToMat(
+          view,
+          mat,
+          binding.relationId,
+          deltas,
+          counters,
+          kernelContext,
+        );
+      }
+    }
+  }
+
   /** Helper building a cache key for `Maintained` / `Parked` viewer cache entries. */
   #viewerResultCacheKey(
     viewerKey: string,
     options: ViewPullOptions,
     paramKey = "",
+    tier2ExtKey = "",
   ): string {
     const acceptKey = options.acceptFilters !== undefined
       ? JSON.stringify(options.acceptFilters)
@@ -6470,7 +7368,7 @@ export class DemandIvmEngine {
       options.viewerTzBucket ?? "UTC"
     }|${options.actorContext.viewerEpoch}|${options.actorContext.grantEpoch}|u:${userSeq}|${
       options.lookupKey ?? ""
-    }|${acceptKey}|${paramKey}`;
+    }|${acceptKey}|${paramKey}|${tier2ExtKey}`;
   }
 }
 

@@ -2779,5 +2779,251 @@ describe("lower", () => {
       expect(unsupportedDiags.length).toBeGreaterThanOrEqual(2);
       expect(counterBundle.legacyNodes.length).toBeGreaterThanOrEqual(2);
     });
+
+    it("pushes top_k below 1-to-(0..1) primary-key left_join and lowers scan -> filter indexEqDisjuncts into WASM-verified kernels", async () => {
+      // Verifies automatic compiler `top_k` pushdown past primary-key
+      // `left_join` (while refusing non-PK or right-ordered joins) and
+      // `.wasm`-verified `indexEqDisjuncts` extraction on `scan -> filter`.
+
+      const source = `
+        import {
+          defineRelation,
+          defineView,
+          defineWishRelation,
+          scan,
+          strTrim,
+        } from "../src/stdlib/pattern-dsl.ts";
+
+        const Profiles = defineWishRelation("profiles", {
+          spaceAlias: "#profile",
+          wishQuery: "#profile",
+          viewName: "faces",
+          primaryKey: "principalDid",
+          columns: {
+            profileId: "utf8",
+            principalDid: "utf8",
+            displayName: "utf8",
+            rankHint: "i64",
+          },
+        });
+
+        const Tags = defineRelation("tags", {
+          primaryKey: "tagId",
+          columns: {
+            tagId: "utf8",
+            itemEntityId: "utf8",
+            label: "utf8",
+          },
+        });
+
+        const Aliases = defineRelation("aliases", {
+          primaryKey: "shortCode",
+          columns: {
+            shortCode: "utf8",
+            entityId: "utf8",
+          },
+        });
+
+        const Items = defineRelation("items", {
+          primaryKey: "entityId",
+          columns: {
+            entityId: "utf8",
+            shortCode: "utf8",
+            authorDid: "utf8",
+            title: "utf8",
+            archived: "bool",
+            activitySeq: "i64",
+          },
+        });
+
+        function resolveAlias(raw: string): string {
+          let out = "";
+          const t = strTrim(raw);
+          if (t.length > 0 && Aliases.has(t)) {
+            out = Aliases.get(t).entityId;
+          }
+          return out;
+        }
+
+        export const boardWindow = defineView(
+          "boardWindow",
+          scan(Items)
+            .filter((r) => !r.archived)
+            .leftJoin(Profiles, "authorDid", "principalDid", {
+              rightPrefix: "author",
+            })
+            .map((r) => ({
+              entityId: r.entityId,
+              title: r.title,
+              authorLabel: r.authorDisplayName.length > 0
+                ? r.authorDisplayName
+                : r.authorDid,
+              activitySeq: r.activitySeq,
+            }))
+            .topK("activitySeq", "desc", 50),
+        );
+
+        export const nonPkJoinWindow = defineView(
+          "nonPkJoinWindow",
+          scan(Items)
+            .leftJoin(Tags, "entityId", "itemEntityId")
+            .map((r) => ({
+              entityId: r.entityId,
+              tagLabel: r.label,
+              activitySeq: r.activitySeq,
+            }))
+            .topK("activitySeq", "desc", 20),
+        );
+
+        export const rightOrderedJoinWindow = defineView(
+          "rightOrderedJoinWindow",
+          scan(Items)
+            .leftJoin(Profiles, "authorDid", "principalDid")
+            .map((r) => ({
+              entityId: r.entityId,
+              rankHint: r.rankHint,
+            }))
+            .topK("rankHint", "desc", 20),
+        );
+
+        export const itemDetailView = defineView(
+          "itemDetailView",
+          { params: [{ name: "queryId", kind: "utf8" }] },
+          (env) =>
+            scan(Items)
+              .filter((r) => {
+                const q = strTrim(env.queryId);
+                const resolved = resolveAlias(q);
+                return (
+                  r.entityId === q ||
+                  "itm/" + r.shortCode === q ||
+                  (resolved.length > 0 && r.entityId === resolved)
+                );
+              })
+              .topK("activitySeq", "desc", 1),
+        );
+
+        export const itemTagsView = defineView(
+          "itemTagsView",
+          { params: [{ name: "entityId", kind: "utf8" }] },
+          (env) =>
+            scan(Tags)
+              .filter((r) => r.itemEntityId === env.entityId)
+              .topK("tagId", "asc", 50),
+        );
+      `;
+
+      const bundle = compilePatternSource({
+        file: "patterns/pushdown-check.ts",
+        sourceText: source,
+      });
+      const bundleRepeat = compilePatternSource({
+        file: "patterns/pushdown-check.ts",
+        sourceText: source,
+      });
+      expect(bundle.diagnostics).toEqual([]);
+      expect(bundle.planHash).toBe(bundleRepeat.planHash);
+
+      const wasm = await WasmCoreEngine.create();
+      for (const fn of bundle.functions) {
+        const verdict = wasm.verifyFunction(fn);
+        expect(verdict.ok).toBe(true);
+      }
+
+      const opById = new Map(bundle.operators.map((o) => [o.operatorId, o]));
+      const views = bundle.views ?? [];
+
+      // 1. `boardWindow` pushes a pre-join `top_k(50)` below `left_join(Profiles)`
+      // while preserving the outer `top_k(50)` root.
+      const boardManifest = views.find((v) => v.name === "boardWindow")!;
+      const boardOuterTopK = opById.get(boardManifest.rootOperatorId)!;
+      expect(boardOuterTopK.kind).toBe("top_k");
+      if (boardOuterTopK.kind === "top_k") {
+        expect(boardOuterTopK.limit).toBe(50);
+        const mapOp = opById.get(boardOuterTopK.inputId)!;
+        expect(mapOp.kind).toBe("map_project");
+        if (mapOp.kind === "map_project") {
+          const joinOp = opById.get(mapOp.inputId)!;
+          expect(joinOp.kind).toBe("left_join");
+          if (joinOp.kind === "left_join") {
+            const preTopK = opById.get(joinOp.leftInputId)!;
+            expect(preTopK.kind).toBe("top_k");
+            if (preTopK.kind === "top_k") {
+              expect(preTopK.limit).toBe(50);
+              expect(preTopK.direction).toBe("desc");
+              expect(preTopK.orderBySlot).toBe(5);
+              const filterOp = opById.get(preTopK.inputId)!;
+              expect(filterOp.kind).toBe("filter");
+              if (filterOp.kind === "filter") {
+                expect(filterOp.indexEqDisjuncts).toBeUndefined();
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Non-PK `left_join` and right-column-ordered `left_join` do NOT push down.
+      for (const viewName of ["nonPkJoinWindow", "rightOrderedJoinWindow"]) {
+        const manifest = views.find((v) => v.name === viewName)!;
+        const outer = opById.get(manifest.rootOperatorId)!;
+        expect(outer.kind).toBe("top_k");
+        if (outer.kind === "top_k") {
+          const mapOp = opById.get(outer.inputId)!;
+          expect(mapOp.kind).toBe("map_project");
+          if (mapOp.kind === "map_project") {
+            const joinOp = opById.get(mapOp.inputId)!;
+            expect(joinOp.kind).toBe("left_join");
+            if (joinOp.kind === "left_join") {
+              expect(opById.get(joinOp.leftInputId)?.kind).toBe("scan");
+            }
+          }
+        }
+      }
+
+      // 3. `itemDetailView` lowers 3 `indexEqDisjuncts` (PK slot 0, prefix-stripped
+      // slot 1, and indirect-lookup PK slot 0) with no leading `tuple` param.
+      const detailManifest = views.find(
+        (v) => v.name === "itemDetailView",
+      )!;
+      const detailTopK = opById.get(detailManifest.rootOperatorId)!;
+      expect(detailTopK.kind).toBe("top_k");
+      if (detailTopK.kind === "top_k") {
+        const detailFilter = opById.get(detailTopK.inputId)!;
+        expect(detailFilter.kind).toBe("filter");
+        if (detailFilter.kind === "filter") {
+          expect(detailFilter.indexEqDisjuncts).toHaveLength(3);
+          expect(detailFilter.indexEqDisjuncts![0]).toMatchObject({
+            slot: 0,
+            primaryKeyIsSlot0: true,
+          });
+          expect(detailFilter.indexEqDisjuncts![1]).toMatchObject({
+            slot: 1,
+          });
+          expect(detailFilter.indexEqDisjuncts![2]).toMatchObject({
+            slot: 0,
+            primaryKeyIsSlot0: true,
+          });
+          for (const disj of detailFilter.indexEqDisjuncts!) {
+            const keyFn = bundle.functions.find((f) => f.name === disj.keyFn)!;
+            expect(keyFn.role).toBe("kernel");
+            expect(keyFn.paramTypes).toEqual(["utf8"]);
+            expect(keyFn.returnType).toBe("utf8");
+          }
+        }
+      }
+
+      // 4. `itemTagsView` lowers a single non-PK `indexEqDisjuncts` on slot 1.
+      const tagsManifest = views.find((v) => v.name === "itemTagsView")!;
+      const tagsTopK = opById.get(tagsManifest.rootOperatorId)!;
+      if (tagsTopK.kind === "top_k") {
+        const tagsFilter = opById.get(tagsTopK.inputId)!;
+        if (tagsFilter.kind === "filter") {
+          expect(tagsFilter.indexEqDisjuncts).toHaveLength(1);
+          expect(tagsFilter.indexEqDisjuncts![0].slot).toBe(1);
+          expect(tagsFilter.indexEqDisjuncts![0].primaryKeyIsSlot0)
+            .toBeUndefined();
+        }
+      }
+    });
   });
 });

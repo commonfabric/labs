@@ -295,7 +295,47 @@ export class SqliteTupleStore implements TupleStore {
     }
     if (!list.some((s) => s.indexName === spec.indexName)) {
       list.push(spec);
+      if (this.#headSeq > 0 && this.#db !== undefined) {
+        const hasAny = this.#db
+          .prepare(
+            "SELECT 1 FROM idx WHERE relation_id = ? AND index_name = ? LIMIT 1",
+          )
+          .value<[number]>(spec.relationId, spec.indexName);
+        if (hasAny === undefined) {
+          const curRows = this.#db
+            .prepare(
+              "SELECT primary_key, encoded_bytes FROM cur WHERE relation_id = ?",
+            )
+            .values<[string, Uint8Array]>(spec.relationId);
+          if (curRows.length > 0) {
+            const tx = this.#db.transaction(() => {
+              for (const [pk, encoded] of curRows) {
+                const tuple = decodeBinaryTuple(encoded);
+                if (spec.slotId < tuple.values.length) {
+                  this.#stmts!.insertIdx.run(
+                    spec.relationId,
+                    spec.indexName,
+                    encodeSecondaryKey(tuple.values[spec.slotId]),
+                    pk,
+                    encoded,
+                  );
+                }
+              }
+            });
+            tx();
+          }
+        }
+      }
     }
+  }
+
+  /** Returns whether `indexName` is registered on `relationId`. */
+  hasSecondaryIndex(relationId: RelationId, indexName: string): boolean {
+    return (
+      this.#secondaryIndexes
+        .get(relationId)
+        ?.some((s) => s.indexName === indexName) === true
+    );
   }
 
   /** Queries a registered secondary covering index in `O(log N + |matches|)`. */
@@ -743,7 +783,6 @@ export class SqliteTupleStore implements TupleStore {
     this.#schemas.clear();
     this.#userSeqHeads.clear();
     this.#relationSeqHeads.clear();
-    this.#secondaryIndexes.clear();
     this.#parkedCold = true;
   }
 
@@ -765,6 +804,7 @@ export class SqliteTupleStore implements TupleStore {
       this.#db?.close();
       this.#db = undefined;
     }
+    this.#secondaryIndexes.clear();
     this.#closed = true;
     this.#parkedCold = false;
   }

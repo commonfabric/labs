@@ -478,14 +478,59 @@ function collectViewsInAction(
   }
 }
 
+/** Returns whether `expr` references a per-row `repeat` item `field`. */
+function valueExprReferencesItemField(expr: UiValueExpr): boolean {
+  switch (expr.kind) {
+    case "field":
+      return true;
+    case "literal":
+    case "uiState":
+    case "viewCount":
+      return false;
+    case "length":
+      return valueExprReferencesItemField(expr.target);
+    case "concat":
+      return expr.parts.some(valueExprReferencesItemField);
+    case "coalesce":
+      return expr.candidates.some(valueExprReferencesItemField);
+    case "ternary":
+      return (
+        condExprReferencesItemField(expr.cond) ||
+        valueExprReferencesItemField(expr.whenTrue) ||
+        valueExprReferencesItemField(expr.whenFalse)
+      );
+  }
+}
+
+/** Returns whether `cond` references a per-row `repeat` item `field`. */
+function condExprReferencesItemField(cond: UiCondExpr): boolean {
+  switch (cond.kind) {
+    case "truthy":
+      return valueExprReferencesItemField(cond.value);
+    case "not":
+      return condExprReferencesItemField(cond.inner);
+    case "cmp":
+      return (
+        valueExprReferencesItemField(cond.lhs) ||
+        valueExprReferencesItemField(cond.rhs)
+      );
+    case "logic":
+      return cond.items.some(condExprReferencesItemField);
+  }
+}
+
 /**
- * Walks a declarative `UiNode` tree to collect all referenced `viewName`s and
- * `repeat.viewParams` bindings.
+ * Walks active branches of a declarative `UiNode` tree to collect referenced
+ * `viewName`s and `repeat.viewParams` bindings, evaluating Stage-0 `viewCount`
+ * condition dependencies on demand.
  */
-function collectSurfaceViewBindings(
+function collectActiveSurfaceViewBindings(
   node: UiNode | undefined,
   referencedViews: Set<string>,
   repeatParamsByView: Map<string, Record<string, UiValueExpr>>,
+  evalCtx: UiEvalContext,
+  ensureCondViewEvaluated: (viewName: string) => void,
+  insideRepeat = false,
 ): void {
   if (node === undefined) return;
   switch (node.kind) {
@@ -498,7 +543,14 @@ function collectSurfaceViewBindings(
       collectViewsInAction(node.onClick, referencedViews);
       collectViewsInAction(node.onSubmit, referencedViews);
       for (const child of node.children) {
-        collectSurfaceViewBindings(child, referencedViews, repeatParamsByView);
+        collectActiveSurfaceViewBindings(
+          child,
+          referencedViews,
+          repeatParamsByView,
+          evalCtx,
+          ensureCondViewEvaluated,
+          insideRepeat,
+        );
       }
       break;
     }
@@ -519,30 +571,74 @@ function collectSurfaceViewBindings(
         }
       }
       for (const child of node.children) {
-        collectSurfaceViewBindings(child, referencedViews, repeatParamsByView);
+        collectActiveSurfaceViewBindings(
+          child,
+          referencedViews,
+          repeatParamsByView,
+          evalCtx,
+          ensureCondViewEvaluated,
+          true,
+        );
       }
       if (node.emptyChildren !== undefined) {
         for (const child of node.emptyChildren) {
-          collectSurfaceViewBindings(
+          collectActiveSurfaceViewBindings(
             child,
             referencedViews,
             repeatParamsByView,
+            evalCtx,
+            ensureCondViewEvaluated,
+            insideRepeat,
           );
         }
       }
       break;
     }
     case "cond": {
-      collectViewsInCondExpr(node.cond, referencedViews);
-      for (const child of node.thenChildren) {
-        collectSurfaceViewBindings(child, referencedViews, repeatParamsByView);
+      const condViews = new Set<string>();
+      collectViewsInCondExpr(node.cond, condViews);
+      for (const v of condViews) {
+        referencedViews.add(v);
       }
-      if (node.elseChildren !== undefined) {
-        for (const child of node.elseChildren) {
-          collectSurfaceViewBindings(
+      if (insideRepeat && condExprReferencesItemField(node.cond)) {
+        for (const child of node.thenChildren) {
+          collectActiveSurfaceViewBindings(
             child,
             referencedViews,
             repeatParamsByView,
+            evalCtx,
+            ensureCondViewEvaluated,
+            insideRepeat,
+          );
+        }
+        if (node.elseChildren !== undefined) {
+          for (const child of node.elseChildren) {
+            collectActiveSurfaceViewBindings(
+              child,
+              referencedViews,
+              repeatParamsByView,
+              evalCtx,
+              ensureCondViewEvaluated,
+              insideRepeat,
+            );
+          }
+        }
+      } else {
+        for (const v of condViews) {
+          ensureCondViewEvaluated(v);
+        }
+        const branchTaken = evaluateUiCondExpr(node.cond, evalCtx);
+        const activeChildren = branchTaken
+          ? node.thenChildren
+          : (node.elseChildren ?? []);
+        for (const child of activeChildren) {
+          collectActiveSurfaceViewBindings(
+            child,
+            referencedViews,
+            repeatParamsByView,
+            evalCtx,
+            ensureCondViewEvaluated,
+            insideRepeat,
           );
         }
       }
@@ -758,36 +854,24 @@ export class SpaceHost {
       ...(options.uiState ?? {}),
     };
 
-    const referencedViews = new Set<string>();
-    const repeatParamsByView = new Map<string, Record<string, UiValueExpr>>();
-    collectSurfaceViewBindings(
-      surface?.uiTree,
-      referencedViews,
-      repeatParamsByView,
-    );
-
-    const viewsToQuery = new Set<string>(referencedViews);
-    for (const view of bundle.views ?? []) {
-      const hasRequiredUserParam = (view.params ?? []).some(
-        (p) => p.systemBinding === undefined && !p.optional,
-      );
-      if (
-        !hasRequiredUserParam ||
-        options.viewParams?.[view.name] !== undefined
-      ) {
-        viewsToQuery.add(view.name);
-      }
-    }
-
     const counters = createWorkCounters();
     const skipAuditRecords: SkipAuditRecord[] = [];
     const views: Record<string, EvaluatedViewSnapshot> = {};
     const viewCounts: Record<string, number> = {};
+    const evalCtx: UiEvalContext = {
+      uiState: effectiveUiState,
+      views,
+      viewCounts,
+    };
+    const viewsByName = new Map(
+      (bundle.views ?? []).map((v) => [v.name, v] as const),
+    );
 
     const executeViewQuery = (
       viewName: string,
       boundParams: Readonly<Record<string, ScalarValue>> | undefined,
     ): void => {
+      if (Object.hasOwn(views, viewName)) return;
       const hasParams = boundParams !== undefined &&
         Object.keys(boundParams).length > 0;
       const res = this.queryView(spaceId, viewName, {
@@ -819,6 +903,58 @@ export class SpaceHost {
       viewCounts[viewName] = res.records.length;
     };
 
+    const referencedViews = new Set<string>();
+    const repeatParamsByView = new Map<string, Record<string, UiValueExpr>>();
+    const ensureCondViewEvaluated = (viewName: string): void => {
+      if (Object.hasOwn(views, viewName)) return;
+      const paramExprs = repeatParamsByView.get(viewName);
+      if (paramExprs !== undefined) {
+        const resolvedParams: Record<string, ScalarValue> = {};
+        for (const [paramName, expr] of Object.entries(paramExprs)) {
+          resolvedParams[paramName] = evaluateUiValueExpr(expr, evalCtx);
+        }
+        const explicitOverrides = options.viewParams?.[viewName];
+        if (explicitOverrides !== undefined) {
+          for (const [k, v] of Object.entries(explicitOverrides)) {
+            resolvedParams[k] = v;
+          }
+        }
+        executeViewQuery(viewName, resolvedParams);
+        return;
+      }
+      const manifest = viewsByName.get(viewName);
+      if (manifest === undefined) return;
+      const hasRequiredUserParam = (manifest.params ?? []).some(
+        (p) => p.systemBinding === undefined && !p.optional,
+      );
+      if (
+        !hasRequiredUserParam || options.viewParams?.[viewName] !== undefined
+      ) {
+        executeViewQuery(viewName, options.viewParams?.[viewName]);
+      }
+    };
+
+    collectActiveSurfaceViewBindings(
+      surface?.uiTree,
+      referencedViews,
+      repeatParamsByView,
+      evalCtx,
+      ensureCondViewEvaluated,
+    );
+
+    const viewsToQuery = new Set<string>(referencedViews);
+    for (const view of bundle.views ?? []) {
+      const hasRequiredUserParam = (view.params ?? []).some(
+        (p) => p.systemBinding === undefined && !p.optional,
+      );
+      if (
+        (!hasRequiredUserParam && view.keyLookupSlot === undefined) ||
+        options.viewParams?.[view.name] !== undefined
+      ) {
+        viewsToQuery.add(view.name);
+      }
+    }
+
     // Stage 1: Evaluate views without `UiValueExpr` repeat parameters so their
     // counts are available to `viewCount` expressions in Stage 2.
     for (const viewName of viewsToQuery) {
@@ -830,11 +966,6 @@ export class SpaceHost {
     for (const viewName of viewsToQuery) {
       const paramExprs = repeatParamsByView.get(viewName);
       if (paramExprs === undefined) continue;
-      const evalCtx: UiEvalContext = {
-        uiState: effectiveUiState,
-        views,
-        viewCounts,
-      };
       const resolvedParams: Record<string, ScalarValue> = {};
       for (const [paramName, expr] of Object.entries(paramExprs)) {
         resolvedParams[paramName] = evaluateUiValueExpr(expr, evalCtx);
@@ -880,7 +1011,6 @@ export class SpaceHost {
   parkAllCold(): void {
     this.#assertOpen();
     for (const entry of this.#spaces.values()) {
-      entry.leasedViews.clear();
       entry.runtime.parkCold();
     }
   }

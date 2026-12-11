@@ -785,9 +785,34 @@ export class PlanBundleRuntime {
       const foreignRelIdsSet = new Set<RelationId>();
       let readsUserPartitions = false;
 
+      const viewOpById = new Map<string, GraphOperator>();
+      for (const op of viewOps) {
+        viewOpById.set(op.operatorId, op);
+      }
+
       for (const op of viewOps) {
         if (op.kind === "filter") {
           kernelNames.add(op.predicateFn);
+          if (op.indexEqDisjuncts !== undefined) {
+            const inputOp = viewOpById.get(op.inputId);
+            const scanRel = inputOp?.kind === "scan"
+              ? this.#relationsById.get(inputOp.relationId)
+              : undefined;
+            for (const disj of op.indexEqDisjuncts) {
+              kernelNames.add(disj.keyFn);
+              if (
+                scanRel !== undefined &&
+                scanRel.foreignSource === undefined &&
+                !disj.primaryKeyIsSlot0
+              ) {
+                this.#store.registerSecondaryIndex?.({
+                  indexName: `slot_${disj.slot}`,
+                  relationId: scanRel.relationId,
+                  slotId: disj.slot,
+                });
+              }
+            }
+          }
         } else if (op.kind === "map_project") {
           kernelNames.add(op.projectFn);
         } else if (op.kind === "scan") {
@@ -822,7 +847,12 @@ export class PlanBundleRuntime {
           if (rel?.foreignSource !== undefined) {
             foreignRelIdsSet.add(relId);
           }
-          if (rel?.recipientPrincipalSlot !== undefined) {
+          if (
+            rel !== undefined &&
+            (rel.recipientPrincipalSlot !== undefined ||
+              rel.ownerPrincipalSlot !== undefined ||
+              rel.tableKind === "statement")
+          ) {
             readsUserPartitions = true;
           }
         }

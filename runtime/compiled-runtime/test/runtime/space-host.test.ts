@@ -1,7 +1,14 @@
 import { expect } from "@std/expect";
-import { join } from "@std/path";
+import { fromFileUrl, join } from "@std/path";
 import { describe, it } from "@std/testing/bdd";
 
+import {
+  ALICE_DEMO_DID,
+  BOB_DEMO_DID,
+  importTopicsSnapshotIntoSpace,
+  parseTopicsBoardSnapshot,
+  VISITOR_DEMO_DID,
+} from "../../demo/seed.ts";
 import { PUBLIC_CONF_ID } from "../../src/cfc/mod.ts";
 import { compilePatternSource } from "../../src/compiler/mod.ts";
 import {
@@ -1012,6 +1019,321 @@ describe("SpaceHost", () => {
           expect(bobCounters.rowsVisited).toBe(55);
         } finally {
           host.close();
+        }
+      });
+
+      it("evaluates real compiled `patterns/topics.tsx` + `patterns/profile-home.tsx` at N = 9,230 topics in O(K) (< 50 ms) across cold wake, multi-viewer, uncleared Visitor noninterference, post-write, and Topic Detail open", async () => {
+        // Verifies all four O(K) surface evaluation optimizations end-to-end on
+        // 9,230 topics persisted in on-disk SQLite with 10% `team-eng` rows,
+        // links, comments, and `@top/N` cross-references.
+
+        const packageRoot = fromFileUrl(new URL("../..", import.meta.url));
+        const tempDir = await Deno.makeTempDir({
+          prefix: "cf-space-host-9230-",
+        });
+        const host = await SpaceHost.create();
+        try {
+          host.setPrincipalClearance(ALICE_DEMO_DID, [
+            "team-eng",
+            "owner-private",
+          ]);
+          host.setPrincipalClearance(BOB_DEMO_DID, [
+            "team-eng",
+            "owner-private",
+          ]);
+          host.setPrincipalClearance(VISITOR_DEMO_DID, []);
+
+          const [profilesSrc, topicsSrc] = await Promise.all([
+            Deno.readTextFile(join(packageRoot, "patterns/profile-home.tsx")),
+            Deno.readTextFile(join(packageRoot, "patterns/topics.tsx")),
+          ]);
+
+          await host.mountSpace({
+            spaceId: "profiles",
+            bundle: compilePatternSource({
+              file: "patterns/profile-home.tsx",
+              sourceText: profilesSrc,
+            }),
+            dbPath: join(tempDir, "profiles.sqlite"),
+          });
+          await host.mountSpace({
+            spaceId: "topics",
+            bundle: compilePatternSource({
+              file: "patterns/topics.tsx",
+              sourceText: topicsSrc,
+            }),
+            dbPath: join(tempDir, "topics.sqlite"),
+            wishMap: { "#profile": "profiles" },
+          });
+
+          host.dispatchHandler("profiles", "createProfile", {
+            callerDid: ALICE_DEMO_DID,
+            args: { name: "Alice Chen", avatar: "🧭", bio: "Engineering Lead" },
+          });
+          host.dispatchHandler("profiles", "createProfile", {
+            callerDid: BOB_DEMO_DID,
+            args: { name: "Bob Rivera", avatar: "🛠️", bio: "Systems Engineer" },
+          });
+
+          const totalTopics = 9_230;
+          const authors = [
+            {
+              kind: "person",
+              name: "Alice Chen",
+              principalDid: ALICE_DEMO_DID,
+            },
+            {
+              kind: "person",
+              name: "Bob Rivera",
+              principalDid: BOB_DEMO_DID,
+            },
+          ] as const;
+
+          const snapshotTopics = [];
+          for (let n = 1; n <= totalTopics; n++) {
+            const id = `top/${n}`;
+            const author = authors[n % 2]!;
+            const isTeam = n % 10 === 0 && n !== totalTopics;
+            const baseSec = 1_765_000_000 + n * 60;
+            const createdAt = new Date(baseSec * 1000).toISOString();
+            const hasLink = n % 3 === 0 || n === totalTopics;
+            const hasComment = n % 2 === 0 || n === totalTopics;
+            const refsOther = n > 1 &&
+              (n % 4 === 0 || n === totalTopics || n === totalTopics - 1);
+            const refTarget = n === totalTopics - 1
+              ? `top/${totalTopics}`
+              : `top/${n - 1}`;
+
+            snapshotTopics.push({
+              id,
+              numericId: n,
+              address: `/of:fid1:topic9230_${String(n).padStart(8, "0")}`,
+              title: `Topic ${id}`,
+              body: refsOther
+                ? `Specification for ${id} referencing @${refTarget}.`
+                : `Specification for ${id}.`,
+              author,
+              createdAt,
+              lastActivityAt: createdAt,
+              links: hasLink
+                ? [{
+                  id: `lnk-${n}`,
+                  kind: "pr",
+                  url: `https://example.org/pr/${n}`,
+                  label: `PR #${n}`,
+                  addedBy: author,
+                  addedAt: createdAt,
+                }]
+                : [],
+              comments: hasComment
+                ? [{
+                  id: `cmt-${n}`,
+                  body: `Review comment on ${id}.`,
+                  author,
+                  createdAt,
+                }]
+                : [],
+              mentions: [],
+              confidentiality: isTeam ? "team-eng" : "public",
+            });
+          }
+
+          const snapshot = parseTopicsBoardSnapshot({
+            spaceDid: "did:key:space:topics-9230",
+            boardPieceId: "of:fid1:topics9230_root",
+            capturedAt: "2026-12-10T00:00:00Z",
+            topicCount: totalTopics,
+            maxNumericId: totalTopics,
+            topics: snapshotTopics,
+          });
+          const impSummary = importTopicsSnapshotIntoSpace(
+            host,
+            host.getSpace("topics"),
+            snapshot,
+          );
+          expect(impSummary.importedTopics).toBe(9_230);
+          expect(impSummary.importedLinks).toBeGreaterThan(3_000);
+          expect(impSummary.importedComments).toBeGreaterThan(4_600);
+          expect(impSummary.totalCrossrefs).toBeGreaterThan(2_300);
+
+          // Warm board once so truncated checkpoints are written on `parkAllCold()`.
+          host.evaluateSurface("topics", {
+            viewerDid: ALICE_DEMO_DID,
+            rowMode: "cleared",
+          });
+          host.parkAllCold();
+          expect(host.getSpace("topics").tupleStore.isParkedCold()).toBe(true);
+
+          // 1. Cold wake first `evaluateSurface("topics")` read (Alice).
+          const tCold0 = performance.now();
+          const coldAlice = host.evaluateSurface("topics", {
+            viewerDid: ALICE_DEMO_DID,
+            rowMode: "cleared",
+          });
+          const coldAliceMs = performance.now() - tCold0;
+
+          expect(coldAlice.views.activeTopicsWindow.status).toBe("ok");
+          expect(coldAlice.views.activeTopicsWindow.records).toHaveLength(50);
+          expect(coldAlice.views.activeTopicsWindow.records[0].displayId).toBe(
+            "top/9230",
+          );
+          // Inactive detail `cond` branch views and keyed `topicBacklinks` are omitted.
+          expect(coldAlice.views.selectedTopicView).toBeUndefined();
+          expect(coldAlice.views.topicLinksView).toBeUndefined();
+          expect(coldAlice.views.topicCommentsView).toBeUndefined();
+          expect(coldAlice.views.topicOutboundRefsView).toBeUndefined();
+          expect(coldAlice.views.topicInboundRefsView).toBeUndefined();
+          expect(coldAlice.views.topicBacklinks).toBeUndefined();
+          expect(coldAlice.counters.rowsVisited).toBeLessThan(600);
+          expect(coldAliceMs).toBeLessThan(50);
+
+          // 2. Second viewer's first `evaluateSurface("topics")` read (Bob).
+          const tBob0 = performance.now();
+          const bobBoard = host.evaluateSurface("topics", {
+            viewerDid: BOB_DEMO_DID,
+            rowMode: "cleared",
+          });
+          const bobBoardMs = performance.now() - tBob0;
+
+          expect(bobBoard.views.activeTopicsWindow.status).toBe("ok");
+          expect(bobBoard.views.activeTopicsWindow.demandState).toBe(
+            "Maintained",
+          );
+          expect(bobBoard.views.activeTopicsWindow.records).toHaveLength(50);
+          expect(bobBoard.counters.rowsVisited).toBeLessThan(300);
+          expect(bobBoardMs).toBeLessThan(50);
+
+          // 3. Third viewer's uncleared `evaluateSurface("topics")` read (`Visitor`)
+          // + Two-World Noninterference when a `team-eng` topic body changes.
+          const tVisitor0 = performance.now();
+          const visitorBefore = host.evaluateSurface("topics", {
+            viewerDid: VISITOR_DEMO_DID,
+            rowMode: "cleared",
+          });
+          const visitorBeforeMs = performance.now() - tVisitor0;
+
+          expect(visitorBefore.views.activeTopicsWindow.status).toBe("ok");
+          expect(visitorBefore.views.activeTopicsWindow.records).toHaveLength(
+            50,
+          );
+          expect(
+            visitorBefore.views.activeTopicsWindow.records.every(
+              (r) => r.isTeamOnly === false,
+            ),
+          ).toBe(true);
+          expect(visitorBefore.skipAuditRecords).toHaveLength(1);
+          expect(
+            visitorBefore.skipAuditRecords[0].skippedStrataCount,
+          ).toBeGreaterThanOrEqual(4);
+          expect(visitorBefore.counters.rowsVisited).toBeLessThan(300);
+          expect(visitorBeforeMs).toBeLessThan(50);
+
+          // Edit a top-window confidential `team-eng` topic (`top/9220`) and verify
+          // `Visitor`'s public output rows exhibit two-world noninterference.
+          host.dispatchHandler("topics", "setBody", {
+            callerDid: BOB_DEMO_DID,
+            nowMs: 1_765_553_210_000,
+            args: {
+              topicId: "top/9220",
+              body: "Updated confidential engineering body for top/9220.",
+            },
+          });
+          const tVisitorAfter0 = performance.now();
+          const visitorAfter = host.evaluateSurface("topics", {
+            viewerDid: VISITOR_DEMO_DID,
+            rowMode: "cleared",
+          });
+          const visitorAfterMs = performance.now() - tVisitorAfter0;
+          expect(visitorAfter.views.activeTopicsWindow.records).toEqual(
+            visitorBefore.views.activeTopicsWindow.records,
+          );
+          expect(visitorAfter.counters.rowsVisited).toBeLessThan(300);
+          expect(visitorAfterMs).toBeLessThan(50);
+
+          // 4. Post-write `evaluateSurface("topics")` read right after `submitTopic`.
+          host.dispatchHandler("topics", "submitTopic", {
+            callerDid: ALICE_DEMO_DID,
+            nowMs: 1_766_800_000_000,
+            args: {
+              title: "Live O(K) Verification Topic",
+              body: "Follow-up referencing @top/9230.",
+              isTeamOnly: false,
+            },
+          });
+
+          const tPostWrite0 = performance.now();
+          const postWriteAlice = host.evaluateSurface("topics", {
+            viewerDid: ALICE_DEMO_DID,
+            rowMode: "cleared",
+          });
+          const postWriteMs = performance.now() - tPostWrite0;
+
+          expect(postWriteAlice.views.activeTopicsWindow.frontierHit).toBe(
+            false,
+          );
+          expect(
+            postWriteAlice.views.activeTopicsWindow.records[0].displayId,
+          ).toBe("top/9231");
+          expect(postWriteAlice.counters.rowsVisited).toBeLessThan(300);
+          expect(postWriteMs).toBeLessThan(50);
+
+          // 5. Opening `Topic Detail` (`selectedTopicId: "top/9230"`) for Alice & Bob.
+          const tDetailAlice0 = performance.now();
+          const detailAlice = host.evaluateSurface("topics", {
+            viewerDid: ALICE_DEMO_DID,
+            rowMode: "cleared",
+            uiState: { viewMode: "detail", selectedTopicId: "top/9230" },
+          });
+          const detailAliceMs = performance.now() - tDetailAlice0;
+
+          expect(detailAlice.views.selectedTopicView.records).toHaveLength(1);
+          expect(detailAlice.views.selectedTopicView.records[0].displayId).toBe(
+            "top/9230",
+          );
+          expect(detailAlice.views.topicLinksView.records).toHaveLength(1);
+          expect(detailAlice.views.topicLinksView.records[0].url).toBe(
+            "https://example.org/pr/9230",
+          );
+          expect(detailAlice.views.topicCommentsView.records).toHaveLength(1);
+          expect(detailAlice.views.topicCommentsView.records[0].body).toBe(
+            "Review comment on top/9230.",
+          );
+          expect(detailAlice.views.topicOutboundRefsView.records).toHaveLength(
+            1,
+          );
+          expect(
+            detailAlice.views.topicOutboundRefsView.records[0].targetTopicId,
+          ).toBe("top/9229");
+          expect(
+            detailAlice.views.topicInboundRefsView.records.map(
+              (r) => r.sourceTopicId,
+            ),
+          ).toEqual(["top/9229", "top/9231"]);
+          expect(detailAlice.counters.rowsVisited).toBeLessThan(400);
+          expect(detailAliceMs).toBeLessThan(50);
+
+          const tDetailBob0 = performance.now();
+          const detailBob = host.evaluateSurface("topics", {
+            viewerDid: BOB_DEMO_DID,
+            rowMode: "cleared",
+            uiState: { viewMode: "detail", selectedTopicId: "top/9230" },
+          });
+          const detailBobMs = performance.now() - tDetailBob0;
+
+          expect(detailBob.views.selectedTopicView.records).toHaveLength(1);
+          expect(detailBob.views.topicLinksView.records).toHaveLength(1);
+          expect(detailBob.views.topicCommentsView.records).toHaveLength(1);
+          expect(detailBob.views.topicOutboundRefsView.records).toHaveLength(1);
+          expect(
+            detailBob.views.topicInboundRefsView.records.map(
+              (r) => r.sourceTopicId,
+            ),
+          ).toEqual(["top/9229", "top/9231"]);
+          expect(detailBob.counters.rowsVisited).toBeLessThan(400);
+          expect(detailBobMs).toBeLessThan(50);
+        } finally {
+          host.close();
+          await Deno.remove(tempDir, { recursive: true });
         }
       });
     });

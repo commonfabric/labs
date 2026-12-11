@@ -657,6 +657,11 @@ export type GraphOperator =
     readonly operatorId: string;
     readonly inputId: string;
     readonly predicateFn: string;
+    readonly indexEqDisjuncts?: readonly {
+      readonly slot: SlotId;
+      readonly keyFn: string;
+      readonly primaryKeyIsSlot0?: boolean;
+    }[];
   }
   | {
     readonly kind: "map_project";
@@ -1121,6 +1126,21 @@ export interface TupleStore {
   scanUserPartition?(
     relationId: RelationId,
     ownerDid: string,
+    counters?: WorkCounters,
+  ): readonly StoredTuple[];
+  /** Registers a secondary covering index over `(relationId, slotId)`. */
+  registerSecondaryIndex?(spec: {
+    readonly indexName: string;
+    readonly relationId: RelationId;
+    readonly slotId: SlotId;
+  }): void;
+  /** Whether a secondary covering index `indexName` is registered on `relationId`. */
+  hasSecondaryIndex?(relationId: RelationId, indexName: string): boolean;
+  /** Probes a registered secondary covering index in `O(log N + |matches|)`. */
+  probeSecondaryIndex?(
+    relationId: RelationId,
+    indexName: string,
+    keyValue: ScalarValue,
     counters?: WorkCounters,
   ): readonly StoredTuple[];
   /** Reads only deltas for `relationId` strictly after `sinceSeq` (`O(|Δ|)`). */

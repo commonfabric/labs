@@ -2990,5 +2990,197 @@ describe("demand-ivm", () => {
         expect(afterRetract.rows[0].values).toEqual(["g1", 69n]);
       }
     });
+
+    it("truncates prefix top_k checkpoints to max(4K, 256), preserves sibling leases across evictToCold(), and refills when >206 rows are skipped", () => {
+      // Verifies Tier-1 prefix `top_k` checkpoint truncation (`256` rows),
+      // Tier-2-only `externalRelations` `paramKey` sharing, sibling lease
+      // preservation across `evictToCold()`, and automatic cutoff refill when
+      // an uncleared viewer skips 220 confidential rows.
+
+      const store = new InMemoryTupleStore(SPACE_MAIN);
+      const cfc = new SplitCfcEngine();
+      const teamConf = cfc.confInterner.intern(["tag:team"]);
+      const planHash =
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+      const ivm = new DemandIvmEngine(store, cfc);
+      store.registerSchema(makeSchema(1, "posts", "audited"));
+      store.registerSchema(makeSchema(2, "profiles", "audited"));
+
+      const joinedViewDef: ViewDefinition = {
+        viewId: "v:joined-window",
+        planHash,
+        rootOperatorId: "outer_topk",
+        operators: [
+          { kind: "scan", operatorId: "scan_posts", relationId: 1 },
+          {
+            kind: "filter",
+            operatorId: "flt_active",
+            inputId: "scan_posts",
+            predicateFn: "is_active",
+          },
+          {
+            kind: "top_k",
+            operatorId: "pre_topk",
+            inputId: "flt_active",
+            orderBySlot: 2,
+            direction: "desc",
+            limit: 50,
+          },
+          { kind: "scan", operatorId: "scan_profiles", relationId: 2 },
+          {
+            kind: "left_join",
+            operatorId: "lj_prof",
+            leftInputId: "pre_topk",
+            rightInputId: "scan_profiles",
+            leftKeySlot: 1,
+            rightKeySlot: 0,
+            rightColumnDefaults: ["", "Guest"],
+          },
+          {
+            kind: "map_project",
+            operatorId: "proj_card",
+            inputId: "lj_prof",
+            projectFn: "card_proj",
+            preservedSlots: [0, 2, 5],
+          },
+          {
+            kind: "top_k",
+            operatorId: "outer_topk",
+            inputId: "proj_card",
+            orderBySlot: 1,
+            direction: "desc",
+            limit: 50,
+          },
+        ],
+        nativePredicates: {
+          is_active: (t) => t.values[3] === false,
+        },
+        nativeProjections: {
+          card_proj: (t) =>
+            makeTuple(
+              1,
+              t.primaryKey,
+              [t.values[0], t.values[2], t.values[5]],
+              {
+                createdSeq: t.createdSeq,
+                opIdx: t.opIdx,
+                derivedConfId: t.header.derivedConfId,
+                derivedIntegId: t.header.derivedIntegId,
+              },
+            ),
+        },
+      };
+      const siblingViewDef: ViewDefinition = {
+        viewId: "v:public-window",
+        planHash,
+        rootOperatorId: "pub_topk",
+        operators: [
+          { kind: "scan", operatorId: "scan_posts", relationId: 1 },
+          {
+            kind: "top_k",
+            operatorId: "pub_topk",
+            inputId: "scan_posts",
+            orderBySlot: 2,
+            direction: "desc",
+            limit: 10,
+          },
+        ],
+      };
+
+      ivm.registerView(joinedViewDef);
+      ivm.registerView(siblingViewDef);
+      ivm.acquireLease("v:joined-window");
+      ivm.acquireLease("v:public-window");
+
+      const deltas = [];
+      for (let i = 1; i <= 600; i++) {
+        // Top 220 rows (`381..600`) require `tag:team` clearance.
+        const derivedConfId = i > 380 ? teamConf : PUBLIC_CONF_ID;
+        deltas.push({
+          relationId: 1,
+          tuple: makeTuple(
+            1,
+            `p-${i}`,
+            [`p-${i}`, ALICE, BigInt(i), false],
+            { derivedConfId, createdSeq: 1, opIdx: i },
+          ),
+          weight: 1 as const,
+        });
+      }
+      ivm.commitWave({
+        eventId: "seed-600",
+        actorDid: ALICE,
+        timeSec: 1000,
+        partition: { kind: "space" },
+        deltas,
+        stagedOutboxIntents: [],
+      });
+
+      const extProfiles = {
+        2: [makeTuple(2, ALICE, [ALICE, "Alice Chen"])],
+      };
+      const clearedBoundary: BoundaryProfile = {
+        boundaryProfileId: "display:team-cleared",
+        sinkClass: "display",
+        sinkName: "render",
+        fieldRole: "content",
+        ceilingConfId: teamConf,
+      };
+
+      ivm.evictToCold({ saveCheckpoints: true });
+      const savedCp = store.loadMatCheckpoint("v:joined-window", planHash);
+      expect(savedCp).toBeDefined();
+      const dv = new DataView(
+        savedCp!.payload.buffer,
+        savedCp!.payload.byteOffset,
+        savedCp!.payload.byteLength,
+      );
+      const seqEntryCount = dv.getUint32(0, true);
+      const savedTupleCount = dv.getUint32(4 + seqEntryCount * 12, true);
+      expect(savedTupleCount).toBe(256);
+      store.parkCold();
+
+      // View #1 wakes the store (`demandState: "COLD"`) and transitions back to `"Maintained"`.
+      const wakeCleared = ivm.pull("v:joined-window", {
+        actorContext: actor(ALICE),
+        boundary: clearedBoundary,
+        rowModeOverride: "cleared",
+        externalRelations: extProfiles,
+      });
+      expect(wakeCleared.status).toBe("ok");
+      expect(wakeCleared.demandState).toBe("COLD");
+      if (wakeCleared.status === "ok") {
+        expect(wakeCleared.rows).toHaveLength(50);
+        expect(wakeCleared.rows[0].values).toEqual([
+          "p-600",
+          600n,
+          "Alice Chen",
+        ]);
+      }
+
+      // Sibling leased View #2 restores its checkpoint in Regime 1 (`"Maintained"`).
+      const siblingRes = ivm.pull("v:public-window", {
+        actorContext: actor(ALICE),
+        boundary: clearedBoundary,
+        rowModeOverride: "cleared",
+      });
+      expect(siblingRes.status).toBe("ok");
+      expect(siblingRes.demandState).toBe("Maintained");
+
+      // Uncleared Bob skips 220 > 206 `team-eng` rows, triggering seamless refill
+      // past the 256-row checkpoint cutoff to return 50 cleared public rows.
+      const bobRes = ivm.pull("v:joined-window", {
+        actorContext: actor(BOB),
+        rowModeOverride: "cleared",
+        externalRelations: extProfiles,
+      });
+      expect(bobRes.status).toBe("ok");
+      expect(bobRes.demandState).toBe("Maintained");
+      if (bobRes.status === "ok") {
+        expect(bobRes.rows).toHaveLength(50);
+        expect(bobRes.rows[0].values).toEqual(["p-380", 380n, "Alice Chen"]);
+        expect(bobRes.skipAuditRecord?.skippedStrataCount).toBe(220);
+      }
+    });
   });
 });
