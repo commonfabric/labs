@@ -273,16 +273,18 @@ certificate private key, compromise exposes that key too.
     remains separate; public upload and private response headers cannot carry
     private request ordinals. The exact records are specified in
     [Mode A header admission](../specs/memory-v2/routed-mode-a.md#private-request-body-admission).
-    On output, one message sent alone on a data socket is at most 8 MiB on
-    the wire, or 64 MiB to a client that negotiated `routedLargeMessagesV1`,
-    which the toolshed encodes from at most 256 MiB of text; output queued
-    behind other output is bounded by `limits.outputBytesPerSocket` (4 MiB by
-    default), the parts of split syncs by eight times that, and output without
-    room under those waits beyond them in a room of one message's worth,
-    whose refusal closes the socket. These bounds
-    are per data socket too: at 512 contexts, messages sent alone come to
-    4 GiB on the wire at 8 MiB and 32 GiB at 64 MiB, before the encoding
-    copies.
+    On output, a data socket retains at most `limits.outputBytesPerSocket`
+    (4 MiB by default) of ordinary output, eight times that (32 MiB) in the
+    parts of split syncs, and one message's worth waiting beyond those bounds:
+    8 MiB, or 64 MiB for a client that negotiated `routedLargeMessagesV1`, a
+    message the toolshed encodes from at most 256 MiB of text. Past that it
+    closes the socket. At the defaults the worst case per data socket is
+    therefore 44 MiB, or 100 MiB for a client with the capability, before the
+    copies encoding and compressing a message make. These bounds are per data
+    socket, one per context: at the 512 contexts one router link admits by
+    default, that is 22 GiB, or 50 GiB with every client capable. No
+    toolshed-wide output budget exists, so a toolshed's retained output grows
+    with its data sockets, and with the up to 16 routers it links to.
 
 ## Process isolation and operations
 

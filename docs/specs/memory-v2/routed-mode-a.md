@@ -571,7 +571,10 @@ under `limits.outputBytesPerSocket` and the room beyond it taken as
 a message within the bound on one message waits rather than closing the
 socket; a reader that stops acknowledging sits paused. The toolshed's memory
 for the socket's output is bounded by `outputBytesPerSocket`, eight times it
-for the parts of split syncs, and one message's worth beyond them (with the bound disabled, nothing waits beyond it, and retained output stays under the 4 MiB high mark plus the response that crosses it, which is already admitted). Unsolicited effects, presence and revocation are output
+for the parts of split syncs, and one message's worth beyond them (with the
+bound disabled, nothing waits beyond it, and retained output stays under the
+4 MiB high mark plus the response that crosses it, which is already admitted).
+Unsolicited effects, presence and revocation are output
 producers under the same bounds: one may wait beyond them, and one that finds
 that room taken closes the connection.
 
@@ -722,7 +725,8 @@ exposure is also bounded by the byte caps (on input, `limits.requestBytes` on
 the wire and `limits.requestExpandedBytes` expanded; on output, one message of
 8 MiB on the wire and 16 MiB expanded, or 64 MiB and 256 MiB to a client that
 negotiated `routedLargeMessagesV1`, and per data socket 4 MiB of output queued
-behind other output with one message's worth waiting beyond it), including when value counting is disabled. A sync
+behind other output with one message's worth waiting beyond it), including
+when value counting is disabled. A sync
 past those byte caps or the value cap is sent in parts to a client that takes
 one in parts, so these bounds apply to each part. A single document past them
 cannot be delivered, nor can a sync whose compressed whole exceeds the bound
@@ -910,8 +914,9 @@ failed send, before socket accounting can change during close:
 - `frameBytes`: the attempted message's encoded payload size, in UTF-8 bytes
   for text or byte-array length for binary.
 - `bufferedBytes`: the larger of retained logical output bytes, parts of
-  split syncs excluded, and npm `ws`'s `bufferedAmount`; for a part of a split
-  sync, the bytes of parts retained. Control sockets use `bufferedAmount`
+  split syncs and bodies waiting beyond the bound excluded (those are
+  reported as `overflowBytes`), and npm `ws`'s `bufferedAmount`; for a part
+  of a split sync, the bytes of parts retained. Control sockets use `bufferedAmount`
   alone. Socket writable bytes can include framing.
 - `limitBytes`: the bound that refused the send: the bound on one message on
   the wire (8 MiB, or 64 MiB for a client that negotiated

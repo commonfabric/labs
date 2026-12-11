@@ -379,7 +379,12 @@ type OutputLimit = {
   /** Encoded payload bytes in the attempted send. */
   readonly frameBytes: number;
 
-  /** Larger of socket-buffered and retained logical bytes at admission. */
+  /**
+   * Larger of socket-buffered and retained logical bytes at admission. The
+   * retained bytes leave out parts of split syncs (for a part, they are the
+   * parts retained) and bodies waiting beyond the bound, which
+   * `overflowBytes` reports.
+   */
   readonly bufferedBytes: number;
 
   /**
@@ -883,9 +888,8 @@ export interface RoutedHostLimits {
    * The parts of split syncs are not counted here: they are bounded together
    * by eight times this bound, a part without room waits in the same room
    * beyond it, and the pause counts them. `null` disables both bounds and
-   * leaves
-   * `ROUTED_RAW_LIMIT` (8 MiB) in its place for the marks; the ceiling on one
-   * message always holds. At most `ROUTED_RAW_LIMIT`.
+   * leaves `ROUTED_RAW_LIMIT` (8 MiB) in its place for the marks; the ceiling
+   * on one message always holds. At most `ROUTED_RAW_LIMIT`.
    */
   outputBytesPerSocket: number | null;
   /**
