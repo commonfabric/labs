@@ -4,10 +4,12 @@ import argparse
 import json
 import math
 from pathlib import Path
+import re
 import shlex
 import statistics
 import subprocess
 import sys
+from typing import NamedTuple
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,72 +18,73 @@ SECTIONS = {
     "End-to-end targets", "Server targets", "Search targets", "Mixed-kind targets",
 }
 
-# Exact target labels and equations from the M0.7 target table.
-TARGETS = {
-    "Cold open of an existing Home or room": (("F16-browser", 1), ("F9-single", 1), ("F1-sqlite", 1), ("F17", 1)),
-    "First-time Home creation": (("F16-browser", 1), ("F14", 1), ("F7", 1), ("F17", 1)),
-    "Shared edit, second viewer": (("F16-browser", 1), ("F5-native", 1), ("F6", 1), ("F15", 1)),
-    "Shared edit, local feedback": (("F5-wasm", 1), ("F15", 1)),
-    "Shared edit, durable confirmation": (("F16-browser", 1), ("F5-native", 1), ("F6", 1)),
-    "Shared edit, convergence": (("F16-browser", 1), ("F5-native", 1), ("F6", 1), ("F15c", 1)),
-    "One event: its handler, its CFC check, and one incremental derivation step": (("F5-native", 1),),
-    "The same, through the durable commit": (("F5-native", 1), ("F6", 1)),
-    "A burst of 100 concurrent events aimed at one pattern, until all are durably settled, with no commit rolled back for a conflict": (("F5-native", 100), ("F7", 1)),
-    "A two-hop join or walk over 2,000 rows, with no state kept for it": (("F3-single", 1),),
-    "The CFC check of a commit with 800 reads and 200 writes": (("F4", 1),),
-    "Read a 50-row window of a maintained view": (("F1-memory", 1),),
-    "Read a board summary of about 200 rows from a maintained view": (("F2-200", 1),),
-    "Read a parked view that has not changed": (("F11", 1),),
-    "Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not": (("F12", 1),),
-    "Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning. A `skip` read that owes an audit record is a durable event and has that target (VIEW-10).": (("F2-1000", 1),),
-    "Wake a space parked on disk, and return a read or fire a rule": (("F9-single", 1), ("F1-sqlite", 1)),
-    "A join across two spaces, or following a statement into another space": (("F3-cross", 1),),
-    "A rule in one space fired by a commit in another, through both durable commits": (("F5-native", 2), ("F8", 1)),
-    "Read a summary and its labels from 100 spaces in parallel": (("F13", 1),),
-    "The same when all 100 spaces start parked on local solid-state storage": (("F9-parallel", 1),),
-    "Read from a mirror of a remote projection, held under a current lease": (("F1-memory", 1),),
-    "A write on a remote server, until a local view or rule has been updated from it and committed": (("F16-servers", .5), ("F5-native", 1), ("F6", 1)),
-    "A read that reaches 1 to 20 spaces on remote servers, through several hops, from parked or cold views": (("F16-servers", 1), ("F13-20", 1)),
-    "The same when the remote spaces start parked on disk": (("F16-servers", 1), ("F9-parallel-20", 1)),
-    "A commit that depends on remote state being current": (("F16-servers", 1), ("F5-native", 1), ("F6", 1)),
-    "A 20-row window of a text search for three words over 100,000 rows of about 200 words each, of which up to 10,000 match, with no state kept for it": (("F18-100000-10-classes", 1),),
-    "The same window of a maintained text search, after a commit that changes a searched field in a class the view reads": (("F22-100000-10-classes", 1), ("F18-100000-10-classes", 1)),
-    "A 20-row window of a nearest search over 50,000 vectors of 768 dimensions, with the relation in memory": (("F19-100000-10-classes", 1),),
-    "The same with the relation not loaded, through the vector index": (("F20-100000-10-classes", 1),),
-    "One event that writes a searched field of about 200 words and the row's vector, through the durable commit": (("F5-native", 1), ("F21", 1)),
-
-    # The plan omits the spec's mixed-kind table. These are the primitive
-    # equivalents. Per-plan delivery and verification remain engine figures.
-    "Cold open of a list of 1,000 messages of 10 plans, from navigation to an interactive first screen of 50 messages": (("F16-browser", 1), ("F9-single", 1), ("F1-sqlite", 1), ("F17", 1)),
-    "The same when the 50 messages are of 50 plans and the client holds none of them": (("F16-browser", 1), ("F9-single", 1), ("F1-sqlite", 1), ("F17", 1)),
-    "Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, ordered by a field of the interface": (("F1-memory", 1),),
-    "Wake that board from parked on disk, and return its first window": (("F9-single", 1), ("F1-sqlite", 1)),
-    "One event that changes a topic's title, through the durable commit, with the board's order updated": (("F5-native", 1), ("F6", 1)),
-    "Adding a topic of a plan the space does not hold, where the process holds the verified plan by its hash, through the shape check and the durable commit": (("F14", .001), ("F5-native", 1), ("F6", 1)),
-    "Shared edit of a topic of a plan the second viewer's client does not hold, from the author's gesture to the second viewer seeing the board's row change": (("F16-browser", 1), ("F5-native", 1), ("F6", 1), ("F15", 1)),
-}
-
-# Each name below must be independently observed for its operation.
+PLAN = ROOT / "docs/plans/compiled-row-runtime/m0-controls-and-floors.md"
 STORE = {"pagesRead", "storeBytesRead", "syncs"}
 CONTROL_COUNTS = {"rowsRead", "rowsWritten", "pagesRead", "syncs", "roundTrips", "coreEntries", "wireBytes"}
+DURABLE_COUNTS = {"logRowsWritten", "eventRowsWritten", "indexEntriesWritten", "changeIndexEntriesWritten"}
 MIXED_COUNTS = {"plansEvaluated", "plansLoaded", "plansSent"}
-SEARCH_ALTERNATIVES = {
-    "A 20-row window of a text search": ("F18",),
-    "The same window of a maintained text search": ("F22", "F18"),
-    "A 20-row window of a nearest search": ("F19",),
-    "The same with the relation not loaded": ("F23",),
+NO_COUNTERPART = {
+    "Search targets": "Today's runtime has no server search (TGT-16).",
+    "Mixed-kind targets": "Today's runtime has no mixed-kind collection (TGT-16).",
 }
-SEARCH_FLOORS = {
-    f"F{number}-{size}-{classes}-classes"
-    for number in (18, 19, 20, 22, 23)
-    for size, classes in ((10_000, 10), (100_000, 10), (100_000, 1000))
-}
-COMPANIONS = {"F10", "F15c-summed"} | SEARCH_FLOORS
-REQUIRED = COMPANIONS | {floor for terms in TARGETS.values() for floor, _ in terms}
+STORED_VECTOR_TARGET = "The same with the relation not loaded, through the vector index"
+Equation = tuple[tuple[str, float], ...]
 
 
-def targets(spec=SPEC):
-    """Read target labels and budgets directly from the authoritative tables."""
+class Target(NamedTuple):
+    category: str
+    median: str
+    p95: str
+    floor: Equation
+    ordinary_floor: Equation | None
+    absence_reason: str | None
+
+
+def plan_rows(markdown, header):
+    """Read a uniquely labeled two-column table from the M0 plan."""
+    lines = [line.strip() for line in markdown.splitlines()]
+    if lines.count(header) != 1:
+        raise ValueError(f"Expected exactly one plan table with header {header}")
+    start = lines.index(header) + 1
+    if lines[start:start + 1] != ["| --- | --- |"]:
+        raise ValueError(f"Missing separator for plan table {header}")
+    rows = {}
+    for line in lines[start + 1:]:
+        if not line.startswith("|"):
+            break
+        match = re.fullmatch(r"\| ([^|]+) \| ([^|]+) \|", line)
+        if not match:
+            raise ValueError(f"Invalid plan row: {line}")
+        label, value = match.groups()
+        if label in rows:
+            raise ValueError(f"Duplicate plan row: {label}")
+        rows[label] = value
+    return rows
+
+
+def parse_equations(text, label):
+    """Read one sum or a pair of explicitly selected backend equations."""
+    equations = []
+    for expression in text.split(" or "):
+        terms = []
+        for term in expression.split(" + "):
+            match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F[1-9]\d*[a-z]?(?:-[a-z0-9]+)*)", term)
+            if not match:
+                raise ValueError(f"{label}: invalid floor term {term}")
+            factor, floor = match.groups()
+            terms.append((floor, float(factor) if factor is not None else 1.0))
+        equations.append(tuple(terms))
+    expected = 2 if label == STORED_VECTOR_TARGET else 1
+    if len(equations) != expected:
+        raise ValueError(f"{label}: expected {expected} floor equation(s)")
+    return equations[0], equations[1] if expected == 2 else None
+
+
+def targets(spec=SPEC, plan=PLAN):
+    """Join the target budgets and the floor and control decisions from the live plan."""
+    markdown = plan.read_text(encoding="utf-8")
+    mappings = plan_rows(markdown, "| Target | Its floor |")
+    absences = plan_rows(markdown, "| Server target without a counterpart | Reason |")
     section = None
     found = {}
     for line in spec.read_text(encoding="utf-8").splitlines():
@@ -97,12 +100,64 @@ def targets(spec=SPEC):
             raise ValueError(f"Duplicate target in specification: {label}")
         offset = 2 if section == "End-to-end targets" else 1
         found[label] = (section, fields[offset], fields[offset + 1])
-    if found.keys() != TARGETS.keys():
+    if found.keys() != mappings.keys():
         raise ValueError(
-            f"Floor mappings missing for {sorted(found.keys() - TARGETS.keys())}; "
-            f"stale mappings: {sorted(TARGETS.keys() - found.keys())}"
+            f"Floor mappings missing for {sorted(found.keys() - mappings.keys())}; "
+            f"stale mappings: {sorted(mappings.keys() - found.keys())}"
         )
-    return found
+    for label, reason in absences.items():
+        if label not in found or found[label][0] != "Server targets" or not reason.strip():
+            raise ValueError(f"Invalid server counterpart decision: {label}")
+    return {
+        label: Target(category, median, p95, *parse_equations(mappings[label], label),
+                      absences.get(label, NO_COUNTERPART.get(category)))
+        for label, (category, median, p95) in found.items()
+    }
+
+
+def search_variants(target):
+    """Yield the comparable row and class sizes for each search backend."""
+    if target.category != "Search targets":
+        return
+    backends = [(target.floor, "sqlite-vec" if target.ordinary_floor else "")]
+    if target.ordinary_floor:
+        backends.append((target.ordinary_floor, "ordinary table"))
+    for terms, backend in backends:
+        if not all(key.endswith("-100000-10-classes") for key, _ in terms):
+            continue
+        for size, classes in ((10_000, 10), (100_000, 10), (100_000, 1000)):
+            yield size, classes, backend, tuple(
+                (key.removesuffix("-100000-10-classes") + f"-{size}-{classes}-classes", factor)
+                for key, factor in terms
+            )
+
+
+def required_floors(target_data):
+    """Collect every floor used in a target equation or companion report."""
+    required = {"F10", "F15c-summed"}
+    for target in target_data.values():
+        for terms in (target.floor, target.ordinary_floor or ()):
+            required.update(key for key, _ in terms)
+        for _, _, _, terms in search_variants(target):
+            required.update(key for key, _ in terms)
+    return required
+
+
+def required_target_counts(target):
+    """Require counters for the work each target performs."""
+    counts = CONTROL_COUNTS.copy()
+    operations = {key.split("-")[0] for key, _ in target.floor}
+    if operations & {"F6", "F7", "F8", "F21"}:
+        counts |= DURABLE_COUNTS
+    if operations & {"F12", "F18"}:
+        counts.add("indexEntriesRead")
+    if "F22" in operations:
+        counts.add("indexEntriesWritten")
+    if operations & {"F19", "F20"}:
+        counts.add("vectorsRead")
+    if target.category == "Mixed-kind targets":
+        counts |= MIXED_COUNTS
+    return counts
 
 
 def required_floor_counts(key):
@@ -221,23 +276,25 @@ def index(records, field):
     return indexed
 
 
-def control_for(label, category, controls):
+def control_for(label, target, controls):
     record = controls.get(label)
+    reason = target.absence_reason
     if record is None:
-        if category == "Search targets":
-            return "No counterpart per TGT-16. Today's runtime has no server search."
-        if category == "Mixed-kind targets":
-            return "No counterpart per TGT-16. Today's runtime has no mixed-kind collection."
-        raise ValueError(f"{label}: missing control or recorded absence")
-    if record.get("noCounterpart") is True:
-        if category == "End-to-end targets" or not all(
-            description(record.get(key)) for key in ("reason", "source")
-        ):
-            raise ValueError(f"{label}: missing required control or sourced reason")
+        if reason:
+            source = "TGT-16" if target.category in NO_COUNTERPART else "M0.3, TGT-16"
+            return f"No counterpart. {reason} ({source})"
+        raise ValueError(f"{label}: missing required control")
+    if "noCounterpart" in record:
+        if record["noCounterpart"] is not True:
+            raise ValueError(f"{label}: noCounterpart must be true when supplied")
+        if not reason:
+            raise ValueError(f"{label}: missing required control, no counterpart waiver permitted")
+        if not all(description(record.get(key)) for key in ("reason", "source")):
+            raise ValueError(f"{label}: no counterpart waiver needs a reason and source")
         return f"No counterpart. {record['reason']} ({record['source']})"
     if not all(description(record.get(key)) for key in ("mainRevision", "rawEvidence")):
         raise ValueError(f"{label}: control needs its main revision and raw evidence")
-    validate_record(f"{label} control", record, CONTROL_COUNTS, unavailable=True)
+    validate_record(f"{label} control", record, required_target_counts(target), unavailable=True)
     return record
 
 
@@ -268,11 +325,12 @@ def budget_ms(text):
     return float(value) * {"ms": 1, "s": 1000}[unit]
 
 
-def validate_floors(floors, *, complete=True):
+def validate_floors(floors, target_data, *, complete=True):
     if not floors:
         raise ValueError("No floor observations were supplied")
-    unknown = floors.keys() - REQUIRED
-    missing = REQUIRED - floors.keys()
+    required = required_floors(target_data)
+    unknown = floors.keys() - required
+    missing = required - floors.keys()
     if unknown:
         raise ValueError(f"Unrecognized floors: {', '.join(sorted(unknown))}")
     if complete and missing:
@@ -306,20 +364,22 @@ def floor_rows(floors):
         yield (key, times(record), counts_text(record), record["endpoint"], record["scope"], record["hardware"])
 
 
-def report(floors, controls, figures, *, sqlite_vectors, check_targets):
+def over_budget(median_ms, p95_ms, target):
+    return median_ms > budget_ms(target.median) or p95_ms > budget_ms(target.p95)
+
+
+def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targets):
     rows = []
     misses = []
-    target_data = targets()
     for unused, kind in ((controls.keys() - target_data.keys(), "controls"), (figures.keys() - target_data.keys(), "figures")):
         if unused:
             raise ValueError(f"Unknown targets in {kind}: {sorted(unused)}")
-    for label, (category, median, p95) in target_data.items():
-        terms = TARGETS[label]
-        prefix = next((p for p in SEARCH_ALTERNATIVES if label.startswith(p)), None)
-        if sqlite_vectors == "ordinary" and prefix == "The same with the relation not loaded":
-            terms = (("F23-100000-10-classes", 1),)
+    for label, target in target_data.items():
+        terms = target.floor
+        if sqlite_vectors == "ordinary" and target.ordinary_floor is not None:
+            terms = target.ordinary_floor
         floor_median, floor_p95 = floor_sum(terms, floors)
-        control = control_for(label, category, controls)
+        control = control_for(label, target, controls)
         figure = figures.get(label)
         control_text = control if isinstance(control, str) else (
             f"{times(control)}. {control['endpoint']}. {control['scope']}. "
@@ -327,40 +387,54 @@ def report(floors, controls, figures, *, sqlite_vectors, check_targets):
         )
         control_counts = "" if isinstance(control, str) else counts_text(control)
         observed = "Pending engine measurement"
-        verdict = ""
-        if figure:
-            required_counts = CONTROL_COUNTS.copy()
-            if category == "Mixed-kind targets":
-                required_counts |= MIXED_COUNTS
-            if category == "Search targets" and prefix is not None:
-                required_counts.add("indexEntriesRead" if prefix in tuple(SEARCH_ALTERNATIVES)[:2] else "vectorsRead")
-            validate_record(f"{label} engine", figure, required_counts)
+        status = []
+        if figure is not None:
+            validate_record(f"{label} engine", figure, required_target_counts(target))
             if isinstance(control, dict) and control["endpoint"] != figure["endpoint"]:
                 raise ValueError(f"{label}: control and engine endpoints differ")
             observed = f"{times(figure)}. {counts_text(figure)}. {figure['endpoint']}. {figure['scope']}. {figure['hardware']}."
-            if figure["medianMs"] > budget_ms(median) or figure["p95Ms"] > budget_ms(p95):
-                verdict = "Target miss"
+            if over_budget(figure["medianMs"], figure["p95Ms"], target):
+                status.append("Target miss")
             if figure["medianMs"] > 5 * floor_median or figure["p95Ms"] > 5 * floor_p95:
-                verdict = f"{verdict}. Investigate >5× floor".strip(". ")
+                status.append("Investigate >5× floor")
             if check_targets:
                 if figure.get("referenceQualified") is not True:
                     raise ValueError(f"{label}: gate requires reference-hardware evidence")
-                if verdict:
+                if status:
                     misses.append(label)
         elif check_targets:
             raise ValueError(f"{label}: missing engine figure for the gate")
-        if prefix:
-            components = SEARCH_ALTERNATIVES[prefix]
-            if prefix == "The same with the relation not loaded":
-                components = ("F20",) if sqlite_vectors == "vec0" else ("F23",)
-            for size, classes in ((10_000, 10), (100_000, 1000)):
-                alternate = tuple((f"{component}-{size}-{classes}-classes", 1) for component in components)
-                component_times = f"{equation(alternate)} = {floor_times(alternate, floors)}"
-                observed += f" Floor at {size:,} rows and {classes:,} classes: {component_times}."
+        variants = {}
+        for size, classes, backend, alternate in search_variants(target):
+            component = f"{backend} {equation(alternate)}".strip()
+            variants.setdefault((size, classes), []).append(
+                f"{component} = {floor_times(alternate, floors)}"
+            )
+            if over_budget(*floor_sum(alternate, floors), target):
+                status.append(f"Floor miss: {equation(alternate)}")
+        if not variants and over_budget(floor_median, floor_p95, target):
+            status.append(f"Floor miss: {equation(terms)}")
+        comparisons = [
+            f"{size:,} rows, {classes:,} classes: {'; '.join(variants[(size, classes)])}"
+            for size, classes in sorted(variants)
+        ]
         floor_counts = "; ".join(f"{key}: {counts_text(floors[key])}" for key, _ in terms)
-        rows.append((label, f"{median} / {p95}", equation(terms), floor_times(terms, floors),
-                     floor_counts, control_text, control_counts, observed, verdict))
+        rows.append((label, f"{target.median} / {target.p95}", equation(terms),
+                     floor_times(terms, floors), "; ".join(comparisons), floor_counts,
+                     control_text, control_counts, observed, ". ".join(status)))
     return rows, misses
+
+
+def require_clean_evidence(records, *, revision=None, revision_field="revision"):
+    """Accept observations only when their recorded source was identified and clean."""
+    for key, record in records.items():
+        recorded = record.get(revision_field)
+        if not isinstance(recorded, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded):
+            raise ValueError(f"{key}: missing or invalid measurement {revision_field}")
+        if revision is not None and recorded != revision:
+            raise ValueError(f"{key}: measurement revision {recorded} differs from checkout {revision}")
+        if record.get("dirty") is not False:
+            raise ValueError(f"{key}: measurement needs affirmative clean-tree evidence (dirty: false)")
 
 
 def read_commands(paths, commands):
@@ -378,40 +452,54 @@ def main(argv=None):
     parser.add_argument("--run-floor", action="append", default=[])
     parser.add_argument("--run-control", action="append", default=[])
     parser.add_argument("--sqlite-vectors", choices=["vec0", "ordinary"], default="vec0")
-    parser.add_argument("--floors-only", action="store_true", help="Check a floor smoke run outside the publication gate.")
+    parser.add_argument("--smoke", "--floors-only", dest="smoke", action="store_true",
+                        help="Check local floors, including dirty or unstamped builds, outside publication.")
     parser.add_argument("--check-targets", action="store_true")
     args = parser.parse_args(argv)
-    if args.floors_only and (args.control or args.run_control or args.figures or args.check_targets):
-        parser.error("--floors-only accepts floor evidence only")
+    if args.smoke and (args.control or args.run_control or args.figures or args.check_targets):
+        parser.error("--smoke accepts floor evidence only")
     try:
-        targets()
+        target_data = targets()
         floors = index(read_commands(args.floor, args.run_floor), "floor")
-        validate_floors(floors, complete=not args.floors_only)
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
+        validate_floors(floors, target_data, complete=not args.smoke)
         rows, misses = [], []
-        if not args.floors_only:
+        if not args.smoke:
             controls = index(read_commands(args.control, args.run_control), "target")
             figures = index(read_commands(args.figures, []), "target")
-            for observations in (floors, figures):
-                for key, record in observations.items():
-                    if record.get("revision") != revision:
-                        raise ValueError(f"{key}: measurement revision differs from checkout {revision}")
-            revisions = {record.get("mainRevision") for record in controls.values()
-                         if record.get("noCounterpart") is not True and description(record.get("mainRevision"))}
-            if len(revisions) > 1:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
+            if dirty:
+                raise ValueError("Publication requires a clean checkout")
+            require_clean_evidence(floors, revision=revision)
+            require_clean_evidence(figures, revision=revision)
+            measured_controls = {
+                key: record for key, record in controls.items() if record.get("noCounterpart") is not True
+            }
+            require_clean_evidence(measured_controls, revision_field="mainRevision")
+            if len({record["mainRevision"] for record in measured_controls.values()}) > 1:
                 raise ValueError("Control evidence spans multiple main revisions")
-            rows, misses = report(floors, controls, figures, sqlite_vectors=args.sqlite_vectors,
-                                   check_targets=args.check_targets)
+            rows, misses = report(floors, controls, figures, target_data,
+                                   sqlite_vectors=args.sqlite_vectors, check_targets=args.check_targets)
     except (OSError, OverflowError, ValueError, subprocess.CalledProcessError) as error:
         print(f"T-TGT-1: {error}", file=sys.stderr)
         return 1
 
-    print(f"# {'Floor smoke check' if args.floors_only else 'Compiled row runtime results'}\n")
-    print(f"Checkout `{revision}`{' with working tree changes' if dirty else ''}.\n")
+    print(f"# {'Floor smoke check' if args.smoke else 'Compiled row runtime results'}\n")
+    if args.smoke:
+        builds = sorted({
+            (str(record.get("revision") or "unknown"), record.get("dirty") is not False)
+            for record in floors.values()
+        })
+        print("Floor builds: " + ", ".join(
+            f"`{build}` ({'dirty or unverified' if unclean else 'clean'})"
+            for build, unclean in builds
+        ) + ".\n")
+    else:
+        print(f"Checkout `{revision}`.\n")
     if rows:
         print(table(["Target", "Median / p95 budget", "Floor equation", "Floor median / p95",
-                     "Floor counts", "Current-runtime control", "Control counts", "Engine figure",
+                     "Floor comparisons by scale", "Floor counts", "Current-runtime control",
+                     "Control counts", "Engine figure",
                      "Status"], rows))
         print("\nSums of component percentiles describe the floor model.\n")
     print(table(["Floor", "Median / p95", "External counts per sample", "Timed endpoint",

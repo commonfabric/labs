@@ -15,10 +15,7 @@ python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
 
 The catalog checks definitions, references, and ownership for the compiled row
 specification. The two-column table in the execution plan supplies ownership for
-tests that work packages leave implicit. The exact supplemental assignments in
-`floors/catalog-assignments.txt` cover gaps in that table, with owners
-transcribed from the expanded assignment table at `a821da0898`. Move those
-assignments to the execution plan when that file can be edited.
+tests that work packages leave implicit.
 
 ## Provisional CORE-17 ceiling
 
@@ -30,8 +27,10 @@ and for wake, evaluation, compilation, and render on a cache miss. This is a
 proposed allocation for owner approval. The assumed throughput and the rest of
 the response budget need verification with the full client.
 
-At this stage CI exercises the check on the F5 browser artifact. The production
-browser build must become the checked artifact when it is added.
+CI reports the compressed size of the F5 browser artifact and warns if it
+exceeds the proposed budget. The production browser build becomes the measured
+artifact when it is added. The script accepts `--enforce` to fail on a budget
+overrun once the owner approves the ceiling.
 
 ```sh
 cargo build --locked -p commonfabric-core-floors --profile wasm-release --target wasm32-unknown-unknown --lib
@@ -50,17 +49,19 @@ smaller search fixtures.
 ```sh
 cargo run --locked --release -p commonfabric-core-floors -- > /tmp/native-floors.jsonl
 node floors/browser.mjs "$CHROMIUM" target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm > /tmp/browser-floors.jsonl
-python3 results.py --floors-only --floor /tmp/native-floors.jsonl --floor /tmp/browser-floors.jsonl
+python3 results.py --smoke --floor /tmp/native-floors.jsonl --floor /tmp/browser-floors.jsonl
 ```
 
 The browser floors use an HTTP endpoint in another process, a socket proxy with
 25 ms of injected delay each way for F16, and three distinct Chromium processes
-for F15c. F15 and F17 end at forced layout. F17 starts with one received
-response, so its floor can be composed with the network floor. F15c includes
-dispatch and returns at the last completed layout, with a separate sum of the
-three in-browser timings. F5 in Chromium amortizes clock resolution over
-distinct Wasm entries. The browser's built-in performance clock can quantize
-short samples.
+for F15c. F16 verifies one completed socket exchange per sample, a minimum
+elapsed time of 50 ms, and a p95 of at most 100 ms to allow for scheduling
+overhead in the local proxy and clients. F15 and F17 end at forced layout. F17
+starts with one received response, so its floor can be composed with the network
+floor. F15c includes dispatch and returns at the last completed layout, with a
+separate sum of the three in-browser timings. F5 in Chromium amortizes clock
+resolution over distinct Wasm entries. The browser's built-in performance clock
+can quantize short samples.
 
 The native floors use deterministic synthetic inputs and independently check
 their outputs. SQLite probes count complete 4 KiB page reads and sync calls at
@@ -80,32 +81,40 @@ and leave reference-hardware qualification to the measurement lane.
 JSON or JSON Lines. `--run-floor` and `--run-control` accept quoted command
 strings and read their stdout as JSON. The default report requires all floor
 variants and a control decision for every target. `--floors-only` validates
-supplied floor observations for local smoke runs. `--sqlite-vectors ordinary`
-uses the M4.10 ordinary-table alternative. Use `--check-targets` on
-reference-qualified engine evidence to fail the gate on misses or figures more
-than five times their floors. The script prints the record to stdout for the
-measurement lane to publish under `docs/history/development/performance/` with
-the history index entry after real controls are available.
+supplied floor observations for local smoke runs and is an alias for `--smoke`.
+Publication requires a clean checkout and clean, revision-stamped observations.
+`--sqlite-vectors ordinary` selects the M4.10 ordinary-table alternative. The
+search row shows both disk backends at 10 and 1,000 classes and marks any floor
+over the search budget. Use `--check-targets` on reference-qualified engine
+evidence to fail the gate on misses or figures more than five times their
+floors. The script prints the record to stdout for the measurement lane to
+publish under `docs/history/development/performance/` with the history index
+entry after real controls are available.
 
 - A floor record uses its variant name as `floor`. A control or engine record
   uses the exact spec row label as `target`.
+- Floor executables embed their Git revision and dirty flag at build time. Floor
+  and engine evidence carries `revision` with the full Git commit hash. All
+  measured evidence carries a boolean `dirty` flag, which must be `false` for
+  publication.
 - A measurement includes `samples` in milliseconds, `count`, `medianMs`,
   `p95Ms`, `naiveCheck: true`, `endpoint`, `scope`, `hardware`, and `counts`.
   Counts are integers or per-sample `{min, max}` ranges.
 - A control adds `mainRevision` and `rawEvidence`. Its independent counters are
   `rowsRead`, `rowsWritten`, `pagesRead`, `syncs`, `roundTrips`, `coreEntries`,
-  and `wireBytes`. A control binding that cannot observe a count supplies
-  `{unavailable: "reason"}` for that count. A server operation with no
-  counterpart supplies `{target, noCounterpart: true, reason, source}`. The
-  specification itself records the reason for search and mixed-kind rows.
+  and `wireBytes`, together with the counts specific to the operation. A control
+  binding that cannot observe a count supplies `{unavailable: "reason"}` for
+  that count. The report uses the counterpart decisions in M0.3 for server
+  targets and TGT-16 for search and mixed-kind targets. An explicit waiver for
+  one of those operations supplies
+  `{target, noCounterpart: true, reason, source}`.
 - Engine figures use the same endpoint names as their controls and add the
-  applicable search or mixed-kind counts. Reference-qualified inputs carry
-  `referenceQualified: true`.
+  applicable operation counts. Durable events report `logRowsWritten`,
+  `eventRowsWritten`, `indexEntriesWritten`, and `changeIndexEntriesWritten`.
+  Text search reports `indexEntriesRead`, along with `indexEntriesWritten` for
+  maintained text search after a write. Vector search reports `vectorsRead`.
+  Mixed-kind targets add `plansEvaluated`, `plansLoaded`, and `plansSent`.
+  Reference-qualified inputs carry `referenceQualified: true`.
 
-The plan specifies 31 equations. The seven mixed-kind spec rows use their
-primitive analogues. The two list opens use the cold-open equation. The board
-window and wake use the indexed window and file-open equations. The title edit
-uses the durable event equation. The add also includes one minted identifier
-(one thousandth of F14). The last row uses the second-viewer edit equation. Plan
-loading, delivery, compilation, and shape checking are measured on the engine
-arms.
+The target-to-floor equations are in
+[M0.7](../../docs/plans/compiled-row-runtime/m0-controls-and-floors.md#m07-floors).

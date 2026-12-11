@@ -21,6 +21,16 @@ import { fileURLToPath } from "node:url";
 
 const [mode, option] = process.argv.slice(2);
 const width = 50;
+const eventEntries = 8192;
+const hopDelayMs = 25;
+
+/** Inject one hop's latency using the proxy's monotonic clock. */
+async function delayHop() {
+  const end = performance.now() + hopDelayMs;
+  for (let remaining; (remaining = end - performance.now()) > 0;) {
+    await delay(Math.ceil(remaining));
+  }
+}
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -34,6 +44,17 @@ async function endpoint(handler) {
 
 async function serve(wasmPath) {
   const wasm = await readFile(wasmPath);
+  const module = await WebAssembly.compile(wasm);
+  const stamps = WebAssembly.Module.customSections(
+    module,
+    "commonfabric.floor-build",
+  );
+  assert(stamps.length === 1, "Expected one floor Wasm build stamp");
+  const [revision, dirty] = new TextDecoder().decode(stamps[0]).split("\n");
+  assert(
+    dirty === "true" || dirty === "false",
+    "Invalid floor Wasm build stamp",
+  );
   const backend = await endpoint((req, res) => {
     const url = new URL(req.url, "http://local");
     if (url.pathname === "/empty") {
@@ -59,6 +80,7 @@ async function serve(wasmPath) {
     }
   });
   const observations = new Map();
+  const sockets = new WeakSet();
   const proxy = await endpoint(async (req, res) => {
     const url = new URL(req.url, "http://local");
     if (url.pathname !== "/empty") {
@@ -73,32 +95,42 @@ async function serve(wasmPath) {
       return;
     }
     // A fresh downstream TCP socket isolates the bytes for each empty exchange.
-    const start = req.socket.bytesWritten;
     const socket = req.socket;
-    await delay(25);
+    const id = url.searchParams.get("id");
+    assert(id && !observations.has(id), "Duplicate or unidentified exchange");
+    assert(!sockets.has(socket), "Expected a fresh transport socket");
+    sockets.add(socket);
+    const start = socket.bytesWritten;
+    const observation = { roundTrips: 0, wireBytes: 0 };
+    const finished = once(res, "finish").then(() => {
+      observation.wireBytes = socket.bytesRead + socket.bytesWritten - start;
+      return observation;
+    });
+    observations.set(id, finished);
+    await delayHop();
     const upstream = request(
       backend + req.url,
-      { method: req.method },
+      { method: req.method, agent: false },
       async (response) => {
+        const received = once(response, "end");
         response.resume();
-        await delay(25);
+        await received;
+        observation.roundTrips++;
+        await delayHop();
         res.writeHead(response.statusCode, { Connection: "close" });
-        res.end(() =>
-          observations.set(url.searchParams.get("id"), {
-            roundTrips: 1,
-            wireBytes: socket.bytesRead + socket.bytesWritten - start,
-          })
-        );
+        res.end();
       },
     );
     upstream.end();
   });
-  process.stdout.write(JSON.stringify({ proxy }) + "\n");
+  process.stdout.write(
+    JSON.stringify({ proxy, revision, dirty: dirty === "true" }) + "\n",
+  );
   for await (const id of createInterface({ input: process.stdin })) {
     const observation = observations.get(id);
     assert(observation, `No transport observation for ${id}`);
+    process.stdout.write(JSON.stringify(await observation) + "\n");
     observations.delete(id);
-    process.stdout.write(JSON.stringify(observation) + "\n");
   }
 }
 
@@ -231,6 +263,8 @@ async function browserOperations() {
   const observer = new MutationObserver(() => {});
   observer.observe(list, { childList: true, subtree: true });
   const wasm = await WebAssembly.instantiateStreaming(fetch("/wasm"));
+  const event = wasm.instance.exports.floor_event;
+  let deltaRecords;
   globalThis.floors = {
     delta(sample, suppliedRows) {
       const rows = suppliedRows ??
@@ -241,12 +275,18 @@ async function browserOperations() {
         list.children[index].textContent = text;
       }
       list.getBoundingClientRect();
-      const elapsed = performance.now() - start;
+      const completed = performance.now();
+      deltaRecords = observer.takeRecords();
+      return {
+        completed: performance.timeOrigin + completed,
+        elapsed: completed - start,
+      };
+    },
+    inspectDelta() {
       const changed = new Set(
-        observer.takeRecords().map((record) => record.target),
+        deltaRecords.map((record) => record.target),
       );
       return {
-        elapsed,
         count: changed.size,
         actual: Array.from(list.children, (el) => el.textContent),
       };
@@ -279,13 +319,13 @@ async function browserOperations() {
         empty: (await response.text()) === "",
       };
     },
-    event(sample) {
+    event(sample, count) {
       const entries = [];
       const start = performance.now();
-      for (let index = 0; index < 1024; index++) {
-        const previous = sample * 1024 + index;
+      for (let index = 0; index < count; index++) {
+        const previous = sample * count + index;
         entries.push(
-          wasm.instance.exports.floor_event(previous, previous + 4, 0x8421),
+          event(previous, previous + 4),
         );
       }
       const elapsed = (performance.now() - start) / entries.length;
@@ -294,9 +334,19 @@ async function browserOperations() {
   };
 }
 
-function emit(floor, endpoint, raw, evidence, revision) {
-  if (raw.length < 300) return;
+function emit(floor, endpoint, raw, evidence, build) {
   const rank = raw.toSorted((a, b) => a - b);
+  const p95Ms = rank[Math.ceil(rank.length * 0.95) - 1];
+  // Allow scheduling overhead while requiring the measured RTT to include both hops.
+  if (floor.startsWith("F16-")) {
+    assert(
+      rank[0] >= 2 * hopDelayMs && p95Ms <= 4 * hopDelayMs,
+      `${floor}: expected a 50 ms injected RTT with p95 at most 100 ms, observed min ${
+        rank[0]
+      } ms and p95 ${p95Ms} ms`,
+    );
+  }
+  if (raw.length < 300) return;
   const counts = {};
   for (const name of Object.keys(evidence[0])) {
     let min = Infinity;
@@ -310,11 +360,11 @@ function emit(floor, endpoint, raw, evidence, revision) {
   process.stdout.write(
     JSON.stringify({
       floor,
-      revision,
+      ...build,
       count: raw.length,
       medianMs: (rank[Math.floor((rank.length - 1) / 2)] +
         rank[Math.floor(rank.length / 2)]) / 2,
-      p95Ms: rank[Math.ceil(rank.length * 0.95) - 1],
+      p95Ms,
       samples: raw,
       naiveCheck: true,
       counts,
@@ -329,10 +379,11 @@ function emit(floor, endpoint, raw, evidence, revision) {
 async function drive(samples, chromium, wasmPath) {
   const resources = [];
   try {
-    const revision = spawnSync("git", ["rev-parse", "HEAD"], {
-      cwd: new URL(".", import.meta.url),
-      encoding: "utf8",
-    }).stdout?.trim() || null;
+    const git = (args) =>
+      spawnSync("git", args, {
+        cwd: new URL(".", import.meta.url),
+        encoding: "utf8",
+      });
     const script = fileURLToPath(import.meta.url);
     const server = useChild(resources, process.execPath, [
       script,
@@ -340,7 +391,15 @@ async function drive(samples, chromium, wasmPath) {
       wasmPath,
     ], ["pipe", "pipe", "inherit"]);
     const readServer = lineReader(server.stdout);
-    const { proxy } = JSON.parse(await readServer());
+    const { proxy, revision, dirty } = JSON.parse(await readServer());
+    const checkout = git(["rev-parse", "HEAD"]);
+    const status = git(["status", "--porcelain"]);
+    const build = {
+      revision,
+      dirty: dirty || checkout.status !== 0 ||
+        checkout.stdout.trim() !== revision ||
+        status.status !== 0 || status.stdout.length > 0,
+    };
     const peer = useChild(resources, process.execPath, [
       script,
       "--peer",
@@ -349,7 +408,12 @@ async function drive(samples, chromium, wasmPath) {
     const readPeer = lineReader(peer.stdout);
     const transport = async (id) => {
       server.stdin.write(id + "\n");
-      return JSON.parse(await readServer());
+      const observation = JSON.parse(await readServer());
+      assert(
+        observation.roundTrips === 1 && observation.wireBytes > 0,
+        `Expected one completed socket exchange for ${id}`,
+      );
+      return observation;
     };
     const clients = [];
     for (let index = 0; index < 3; index++) {
@@ -359,12 +423,17 @@ async function drive(samples, chromium, wasmPath) {
     const definitions = [
       [
         "F5-wasm",
-        "One accepted browser-to-Wasm event call, amortized over 1,024 distinct inputs",
+        `One accepted browser-to-Wasm event call, amortized over ${eventEntries} distinct inputs`,
         async (sample) => {
-          const { elapsed, entries } = await browser(`floors.event(${sample})`);
-          assert(entries.length === 1024, "Missing Wasm call observations");
+          const { elapsed, entries } = await browser(
+            `floors.event(${sample}, ${eventEntries})`,
+          );
+          assert(
+            entries.length === eventEntries,
+            "Missing Wasm call observations",
+          );
           for (const [index, packed] of entries.entries()) {
-            const previous = sample * 1024 + index;
+            const previous = sample * eventEntries + index;
             const expected = (BigInt(previous + 4) << 32n) | 3n;
             assert(
               BigInt(packed) === expected,
@@ -375,9 +444,10 @@ async function drive(samples, chromium, wasmPath) {
         },
       ],
       ["F15", "Apply 50 DOM deltas and flush layout", async (sample) => {
-        const result = await browser(`floors.delta(${sample})`);
+        const { elapsed } = await browser(`floors.delta(${sample})`);
+        const result = await browser("floors.inspectDelta()");
         verifyRows(result, sample);
-        return [result.elapsed, { domRows: result.count }];
+        return [elapsed, { domRows: result.count }];
       }],
       [
         "F15c",
@@ -388,18 +458,27 @@ async function drive(samples, chromium, wasmPath) {
             (_, i) => `row ${i} revision ${sample}`,
           );
           const expression = `floors.delta(${sample},${JSON.stringify(rows)})`;
-          const start = performance.now();
-          const results = await Promise.all(
+          // Time origins place all three layout timestamps on the same clock.
+          const start = performance.timeOrigin + performance.now();
+          const layouts = await Promise.all(
             clients.map((evaluate) => evaluate(expression)),
           );
-          const elapsed = performance.now() - start;
+          const completed = layouts.reduce(
+            (latest, layout) => Math.max(latest, layout.completed),
+            -Infinity,
+          );
+          const elapsed = completed - start;
+          assert(elapsed >= 0, "Browser layout timestamp precedes dispatch");
+          const results = await Promise.all(
+            clients.map((evaluate) => evaluate("floors.inspectDelta()")),
+          );
           for (const result of results) {
             verifyRows(result, sample);
           }
           return [elapsed, {
             domRows: results.reduce((sum, result) => sum + result.count, 0),
             viewers: results.length,
-          }, results.reduce((sum, result) => sum + result.elapsed, 0)];
+          }, layouts.reduce((sum, result) => sum + result.elapsed, 0)];
         },
       ],
       [
@@ -449,14 +528,14 @@ async function drive(samples, chromium, wasmPath) {
         evidence.push(counts);
         if (work !== undefined) summed.push(work);
       }
-      emit(floor, description, times, evidence, revision);
+      emit(floor, description, times, evidence, build);
       if (summed.length) {
         emit(
           "F15c-summed",
           "Sum of the three individual renderer timings per fan-out",
           summed,
           evidence,
-          revision,
+          build,
         );
       }
     }

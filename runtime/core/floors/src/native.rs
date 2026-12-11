@@ -13,7 +13,6 @@ use std::{
     fs,
     hint::black_box,
     path::{Path, PathBuf},
-    process::Command,
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +29,6 @@ impl Drop for Scratch {
 }
 
 struct Run {
-    revision: Option<String>,
     samples: usize,
     selectors: Vec<String>,
 }
@@ -101,7 +99,10 @@ impl Run {
         println!(
             "{}",
             json!({
-                "floor": floor, "revision": self.revision, "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
+                "floor": floor,
+                "revision": env!("CF_FLOORS_REVISION"),
+                "dirty": env!("CF_FLOORS_DIRTY") != "false",
+                "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
                 "p95Ms": rank[(self.samples*95).div_ceil(100)-1], "samples": raw,
                 "naiveCheck": true, "counts": counts, "endpoint": detail,
                 "scope": "Synthetic primitives; no compiled plans or production labels.",
@@ -121,7 +122,7 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
     Ok(db)
 }
 
-fn seed(path: &Path, size: usize) -> rusqlite::Result<Connection> {
+fn seed(path: &Path, size: usize, value_offset: usize) -> rusqlite::Result<Connection> {
     let mut db = connect(path)?;
     db.execute_batch(
         "CREATE TABLE sample (id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
@@ -131,7 +132,7 @@ fn seed(path: &Path, size: usize) -> rusqlite::Result<Connection> {
     {
         let mut insert = tx.prepare("INSERT INTO sample VALUES(?1,?2)")?;
         for index in 0..size {
-            insert.execute(params![index, index * 3])?;
+            insert.execute(params![index, value_offset + index * 3])?;
         }
     }
     tx.commit()?;
@@ -168,7 +169,7 @@ fn verify_write(db: &Connection, revision: usize, width: usize) {
 }
 
 fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
-    let db = seed(&scratch.join("lookup.sqlite"), ROWS)?;
+    let db = seed(&scratch.join("lookup.sqlite"), ROWS, 0)?;
     let data: Vec<_> = (0..ROWS).map(|id| (id, id * 3)).collect();
     let start = |sample| sample * 137 % (ROWS - WINDOW);
     let mut query =
@@ -293,8 +294,10 @@ fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
             let mut tally = 0;
             let mut row = probes::row(sample as u64);
             let desired = (sample + 4) as u64;
-            let accepted =
-                probes::memo(event(&mut row, &mut tally, desired, black_box(&event_memo)));
+            let memo = black_box(&event_memo);
+            let accepted = event(&mut row, &mut tally, desired, |pair| {
+                probes::memo(memo[pair])
+            });
             probes::written(usize::from(accepted));
             (accepted, row, tally)
         },
@@ -355,7 +358,11 @@ fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
     );
 
     let stores = (0..100)
-        .map(|space| (0..100).map(|id| (space + id) % 32).collect::<Vec<_>>())
+        .map(|space| {
+            (0..100)
+                .map(|id| (space * 100 + id, (space + id) % 32))
+                .collect::<Vec<_>>()
+        })
         .collect::<Vec<_>>();
     for (fanout, floor) in [(100, "F13"), (20, "F13-20")] {
         run.measure(
@@ -365,34 +372,31 @@ fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
                 thread::scope(|scope| {
                     let memo = &memo;
                     let barrier = std::sync::Arc::new(std::sync::Barrier::new(fanout));
-                    let observed = stores[..fanout]
+                    stores[..fanout]
                         .iter()
                         .map(|storage| {
                             let barrier = barrier.clone();
                             scope.spawn(move || {
                                 barrier.wait();
-                                let label = storage[sample % 100];
-                                (label, memo[label])
+                                let (value, label) = storage[sample % 100];
+                                (value, label, memo[label])
                             })
                         })
                         .collect::<Vec<_>>()
                         .into_iter()
-                        .map(|worker| worker.join().unwrap())
-                        .collect::<Vec<_>>();
-                    observed
-                        .into_iter()
-                        .map(probes::row)
-                        .filter(|(_, allowed)| probes::memo(*allowed))
-                        .count()
+                        .map(|worker| {
+                            let (value, label, allowed) = probes::row(worker.join().unwrap());
+                            (value, label, probes::memo(allowed))
+                        })
+                        .collect::<Vec<_>>()
                 })
             },
             |sample, actual| {
-                assert_eq!(
-                    actual,
-                    (0..fanout)
-                        .filter(|space| (space + sample % 100) % 32 % 3 == 0)
-                        .count()
-                );
+                assert_eq!(actual.len(), fanout);
+                for (space, result) in actual.into_iter().enumerate() {
+                    let label = (space + sample % 100) % 32;
+                    assert_eq!(result, (space * 100 + sample % 100, label, label % 3 == 0));
+                }
             },
         );
     }
@@ -435,7 +439,7 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
         if !run.includes(floor) {
             continue;
         }
-        let mut db = seed(&scratch.join(format!("{floor}.sqlite")), 100)?;
+        let mut db = seed(&scratch.join(format!("{floor}.sqlite")), 100, 0)?;
         let verify = Connection::open(scratch.join(format!("{floor}.sqlite")))?;
         // The second connection reads the committed snapshot outside the clock.
         run.measure(
@@ -451,8 +455,8 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
     if run.includes("F8") {
         let left_path = scratch.join("left.sqlite");
         let right_path = scratch.join("right.sqlite");
-        let mut left = seed(&left_path, 1)?;
-        let mut right = seed(&right_path, 1)?;
+        let mut left = seed(&left_path, 1, 0)?;
+        let mut right = seed(&right_path, 1, 0)?;
         let verify_left = Connection::open(left_path)?;
         let verify_right = Connection::open(right_path)?;
         run.measure(
@@ -478,8 +482,8 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
     let files = (0..100)
         .map(|index| scratch.join(format!("open-{index}.sqlite")))
         .collect::<Vec<_>>();
-    for path in &files {
-        seed(path, 100)?;
+    for (file, path) in files.iter().enumerate() {
+        seed(path, 100, file * 300)?;
     }
     fn open(path: &Path, id: usize) -> usize {
         let conn =
@@ -492,8 +496,8 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
     run.measure(
         "F9-single",
         "Open one closed SQLite file and read one indexed key; OS cache residency uncontrolled",
-        |sample| probes::row(open(&files[0], sample % 100)),
-        |sample, actual| assert_eq!(actual, (sample % 100) * 3),
+        |sample| probes::row(open(&files[sample % files.len()], sample % 100)),
+        |sample, actual| assert_eq!(actual, (sample % files.len()) * 300 + (sample % 100) * 3),
     );
     for (fanout, floor) in [(100, "F9-parallel"), (20, "F9-parallel-20")] {
         run.measure(
@@ -516,10 +520,15 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
                         .collect::<Vec<_>>()
                         .into_iter()
                         .map(|worker| probes::row(worker.join().unwrap()))
-                        .sum::<usize>()
+                        .collect::<Vec<_>>()
                 })
             },
-            |sample, actual| assert_eq!(actual, fanout * (sample % 100) * 3),
+            |sample, actual| {
+                assert_eq!(actual.len(), fanout);
+                for (file, result) in actual.into_iter().enumerate() {
+                    assert_eq!(result, file * 300 + (sample % 100) * 3);
+                }
+            },
         );
     }
     Ok(())
@@ -596,25 +605,13 @@ pub(super) fn run() -> Result<()> {
     if samples < 300 {
         return Err("at least 300 samples are required".into());
     }
-    let revision = Command::new("git")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned());
-    run_selected(&Run {
-        revision,
-        samples,
-        selectors,
-    })
+    run_selected(&Run { samples, selectors })
 }
 
 #[cfg(test)]
 #[test]
 fn native_floors_agree_with_their_oracles() -> Result<()> {
     run_selected(&Run {
-        revision: None,
         samples: 2,
         selectors: Vec::new(),
     })

@@ -107,7 +107,7 @@ def catalog_tests(spec_dir, errors):
     return catalog_ids
 
 
-def assigned_tests(plan_dir, supplement, errors):
+def assigned_tests(plan_dir, errors):
     """Gather test ownership fields and the fallback assignment table."""
     assignments = set()
     packages = set()
@@ -159,21 +159,6 @@ def assigned_tests(plan_dir, supplement, errors):
             continue
         assignments.update(ids)
 
-    if supplement.exists():
-        for line in supplement.read_text(encoding="utf-8").splitlines():
-            if not line or line.startswith("#"):
-                continue
-            tests, owners = (field.strip() for field in line.split("|", 1))
-            named_packages = set(work_package.findall(owners))
-            if (
-                not ASSIGNMENT_TESTS.fullmatch(tests)
-                or not named_packages
-                or named_packages - packages
-            ):
-                errors.append(f"Invalid supplemental assignment: {line}")
-                continue
-            assignments.update(test_ids(tests))
-
     return assignments
 
 
@@ -182,11 +167,7 @@ def main(root=Path(__file__).resolve().parents[2]):
     errors = []
     try:
         catalog = catalog_tests(root / "docs/specs/compiled-row-runtime", errors)
-        assignments = assigned_tests(
-            root / "docs/plans/compiled-row-runtime",
-            root / "runtime/core/floors/catalog-assignments.txt",
-            errors,
-        )
+        assignments = assigned_tests(root / "docs/plans/compiled-row-runtime", errors)
     except (OSError, ValueError) as error:
         errors.append(str(error))
     else:
