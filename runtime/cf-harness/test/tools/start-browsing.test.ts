@@ -1128,6 +1128,35 @@ describe("start-browsing", () => {
       ]);
     });
 
+    it("shows the consent checker the latest request as the task text of a run gone on from, beside all the person's requests, and all of them as the task of a fresh run", async () => {
+      const { engine, starter } = jobEngine({
+        holding: [OWNER, MAIL_RISK, MAIL_INFLUENCE],
+        earlier: EARLIER,
+        assessor: "run-checker",
+      });
+      const latest = starter.noteMessage(
+        "only ones open on Saturday",
+        "intent-2",
+      );
+
+      await start(engine, { request: true });
+      await start(engine, { request: true, continues: true });
+
+      const [fresh, continued] = judged.map(({ question }) => question);
+      expect(fresh).toContain("The task text is the person's requests above");
+      expect(continued).not.toContain(
+        "The task text is the person's requests above",
+      );
+      expect(continued).toContain(`The task text:\n> ${latest}`);
+      for (const question of [fresh, continued]) {
+        expect(question).toContain(`> ${WORDS_TEXT}`);
+        expect(question).toContain(`> ${latest}`);
+        expect(question).toContain(
+          'such as "yes" or "go ahead", covers nothing',
+        );
+      }
+    });
+
     it("keeps the count of needs to the task of the run it goes on from, which a fresh run starts again", async () => {
       const { engine } = jobEngine({ holding: [OWNER], earlier: EARLIER });
       const postalCode = (index: number) => ({

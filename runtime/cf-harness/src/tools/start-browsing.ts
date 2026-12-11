@@ -348,10 +348,12 @@ export const startBrowsingTool: HarnessToolDefinition<
       let assessor: string | undefined;
       if (basis === undefined) {
         assessor = await start.judge(
-          // The needs' schemas, too, are the starter's words.
+          // The needs' schemas, too, are the starter's words. A run gone on
+          // from is given the latest request alone, which is judged as the
+          // task text beside the others.
           withoutCardNumbersIn(startConsentQuestion(
             consent,
-            request ? undefined : taskText,
+            request && !continues ? undefined : taskText,
             needs.map(({ need }) => need),
           )),
           release.confidentiality,
