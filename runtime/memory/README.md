@@ -205,17 +205,17 @@ retained logical output. It decodes and dispatches the next request, or produces
 a host refusal, while retained output is below the high mark: half of
 `limits.outputBytesPerSocket` when set, else half of 8 MiB. At the high mark
 reads pause at body boundaries and dispatch waits; both resume once retained
-output falls below the low mark, a quarter of the bound, as completion-record
-write callbacks release bodies. Records are passed to the socket while the bytes
-awaiting write callbacks are below a 256 KiB send window
-(`ROUTER_SEND_WINDOW_BYTES`), so a response drains without an event-loop turn
-per record. An admitted partial body finishes with its input reservation held.
-Already buffered receiver events remain subject to the hard input queue bound.
-Closing the connection cancels the wait. Output past the bound is refused as
-`queued-output` as before, so a slow reader is back-pressured first and refused
-only by a message that would take retained output past the bound. Unsolicited
-effects, presence, and revocations retain bounded-close behavior on output
-exhaustion.
+output falls below the low mark, a quarter of the bound, and none waits beyond
+the bound, as completion-record write callbacks release bodies. Records are
+passed to the socket while the bytes awaiting write callbacks are below a 256
+KiB send window (`ROUTER_SEND_WINDOW_BYTES`), so a response drains without an
+event-loop turn per record. An admitted partial body finishes with its input
+reservation held. Already buffered receiver events remain subject to the hard
+input queue bound. Closing the connection cancels the wait. Output past the
+bound waits beyond it, in a room of one message's worth, so a slow reader is
+back-pressured first and refused only by a message that finds that room taken
+too. Unsolicited effects, presence, and revocations wait the same way, and close
+the connection the same way on output exhaustion.
 
 The private Mode A host accepts partial `RoutedHostLimits` overrides. Omitted
 fields retain defaults, `null` disables an individual quota, and a positive safe
@@ -237,15 +237,18 @@ The host's `context-closed` audit retains the first socket failure. An
 `output-limit` close includes `outputLimit` with `frameBytes`, `bufferedBytes`,
 `limitBytes`, `endpoint` (`data` or `control`), and `classification`
 (`single-message` or `queued-output`), sampled before close. `messageType` is
-included when the sender has a structured Memory message. The output bound
+included when the sender has a structured Memory message. No message past the
+bound on one message on the wire is sent, whatever the quotas. That bound is 8
+MiB, with 16 MiB expanded; a client that negotiated `routedLargeMessagesV1`
+takes 64 MiB on the wire and 256 MiB expanded. The output bound
 (`limits.outputBytesPerSocket`, default 4 MiB, `null` disables it) applies to
 the larger of retained logical output and outstanding socket bytes, plus the
-attempted payload, when the socket already holds output; a message sent to a
-socket holding nothing is admitted up to the bound on one message on the wire,
-and no message past it is sent, whatever the quotas. That bound is 8 MiB, with
-16 MiB expanded; a client that negotiated `routedLargeMessagesV1` takes 64 MiB
-on the wire and 256 MiB expanded. `single-message` means past the bound on the
-wire. The audit carries no payload or error text.
+attempted payload. A message without room under it waits beyond it, behind the
+output before it and in order, in a room of the bound on one message, and the
+socket's reads and dispatch pause until it has been written. `single-message`
+means past the bound on one message; `queued-output` means no room under the
+output bound and that room taken, and then `overflowBytes` gives what the room
+held. The audit carries no payload or error text.
 
 Structured data refusals also carry `outputLimit.diagnostics`: separate
 `socketBytes` and `sender.retainedBytes`, queued-body counts, lifetime logical

@@ -594,7 +594,7 @@ describe("router-protocol", () => {
     const { sender, errors } = heldSender(100);
     // Three parts pass a bound smaller than they are together, and are not
     // counted against it.
-    for (let i = 0; i < 3; i++) sender.send(route, "x".repeat(80), true);
+    for (let i = 0; i < 3; i++) sender.send(route, "x".repeat(80), "part");
     expect(sender.bufferedBytes).toBe(240);
     expect(sender.partBytes).toBe(240);
     expect(sender.boundedBytes).toBe(0);
@@ -608,9 +608,29 @@ describe("router-protocol", () => {
     expect(sender.partBytes).toBe(0);
   });
 
+  it("counts output admitted beyond the bound apart, sends it in order, and releases it when written", () => {
+    const { sender, errors, writes, ack, callbacks } = heldSender(100);
+    sender.send(route, "a".repeat(80));
+    // Beyond the bound, the caller's to bound, and not counted against it.
+    sender.send(route, "b".repeat(200), "overflow");
+    expect(sender.overflowBytes).toBe(200);
+    expect(sender.boundedBytes).toBe(80);
+    sender.send(route, "c".repeat(20));
+    expect(sender.boundedBytes).toBe(100);
+    expect(errors).toEqual([]);
+    while (callbacks.length > 0) ack();
+    // The bodies' headers went out in the order they were sent.
+    expect(
+      writes.filter((record) => decodeRouterRecord(record).kind === 0)
+        .map((record) => decodeRouterHeader(record).bytes),
+    ).toEqual([80, 200, 20]);
+    expect(sender.overflowBytes).toBe(0);
+    expect(sender.bufferedBytes).toBe(0);
+  });
+
   it("releases a part's bytes when its body completes", () => {
     const { sender, ack, callbacks } = heldSender(100);
-    sender.send(route, "x".repeat(80), true);
+    sender.send(route, "x".repeat(80), "part");
     sender.send(route, "y".repeat(10));
     while (callbacks.length > 0) ack();
     expect(sender.bufferedBytes).toBe(0);

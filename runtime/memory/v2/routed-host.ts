@@ -396,12 +396,20 @@ type OutputLimit = {
   readonly endpoint: "data" | "control";
 
   /**
+   * On a data socket refused for want of room, the bytes it held beyond its
+   * bound in the room for one message its client takes, where a message
+   * without room under the bound waits: the bodies retained there and any
+   * unflushed socket bytes past the bound.
+   */
+  readonly overflowBytes?: number;
+
+  /**
    * `single-message` when the message exceeds the most one message to the
    * client may take, which no socket may send; `queued-output` when it would
-   * fit alone but not behind the output the socket already retains;
-   * `sync-parts` when it is a part of a split sync that would fit alone but
-   * not behind the parts the socket retains, past their bound of eight times
-   * `limits.outputBytesPerSocket`.
+   * fit alone but neither behind the output the socket already retains nor
+   * in the room beyond the bound, which other output waiting there takes;
+   * `sync-parts` likewise for a part of a split sync, whose bound is on the
+   * parts the socket retains, eight times `limits.outputBytesPerSocket`.
    */
   readonly classification: "single-message" | "queued-output" | "sync-parts";
 
@@ -863,17 +871,19 @@ export interface RoutedHostLimits {
   /**
    * Bytes of output one private socket may hold queued: the larger of its
    * retained logical bodies and its unflushed socket bytes, plus the message
-   * being sent. A message sent while nothing is queued is admitted up to the
-   * most its client takes regardless: `ROUTED_RAW_LIMIT` (8 MiB), or
-   * `ROUTER_BODY_LIMIT` (64 MiB) for a client that negotiated
-   * `routedLargeMessagesV1`; this bound decides what may queue behind other
-   * output. Retained output at half this bound pauses reads of new requests
-   * and their dispatch, released when retained output falls below a quarter
-   * of it, so a slow reader is back-pressured before a response can exceed
-   * the bound; a message that would take retained output past the bound is
-   * still refused as `queued-output`. The parts of split syncs are not
-   * counted here: they are bounded together by eight times this bound, and
-   * the pause counts them. `null` disables both bounds and leaves
+   * being sent. A message without room under this bound waits beyond it,
+   * behind the output retained, in a room of the most one message to its
+   * client takes: `ROUTED_RAW_LIMIT` (8 MiB), or `ROUTER_BODY_LIMIT`
+   * (64 MiB) for a client that negotiated `routedLargeMessagesV1`. While
+   * output waits there, reads and dispatch of new requests pause; a message
+   * that finds that room taken too is refused as `queued-output`. Retained
+   * output at half this bound also pauses them, released when retained
+   * output falls below a quarter of it and none waits beyond the bound, so a
+   * slow reader is back-pressured before a response can exceed the bound.
+   * The parts of split syncs are not counted here: they are bounded together
+   * by eight times this bound, a part without room waits in the same room
+   * beyond it, and the pause counts them. `null` disables both bounds and
+   * leaves
    * `ROUTED_RAW_LIMIT` (8 MiB) in its place for the marks; the ceiling on one
    * message always holds. At most `ROUTED_RAW_LIMIT`.
    */
@@ -2178,12 +2188,16 @@ export class RoutedMemoryHost {
     );
     let readsPaused = false;
 
-    /** Latches the watermark state from the sender's retained bytes. */
+    /**
+     * Latches the watermark state from the sender's retained bytes. Output
+     * admitted beyond the bounds holds the pause until it has been written.
+     */
     const updateOutputFlow = (): void => {
       const bytes = outgoing.bufferedBytes;
-      if (!outputPaused && bytes >= outputHighMark) {
+      const beyond = outgoing.overflowBytes > 0;
+      if (!outputPaused && (bytes >= outputHighMark || beyond)) {
         outputPaused = true;
-      } else if (outputPaused && bytes < outputLowMark) {
+      } else if (outputPaused && bytes < outputLowMark && !beyond) {
         outputPaused = false;
         outputResumed?.resolve(true);
         outputResumed = undefined;
@@ -2266,7 +2280,9 @@ export class RoutedMemoryHost {
     // synchronous pass. They are bounded together, apart from other output:
     // the parts retained on the socket, of however many split syncs, by eight
     // times the queued-output bound (none when that bound is disabled), which
-    // does not count them. A reader that falls behind is still closed.
+    // does not count them. Output without room under its bound waits beyond
+    // it, in a room of one message's worth shared by parts and other output;
+    // a reader that falls behind further is still closed.
     const partBound = this.#limits.outputBytesPerSocket === null
       ? null
       : 8 * this.#limits.outputBytesPerSocket;
@@ -2464,7 +2480,9 @@ export class RoutedMemoryHost {
         : payload;
       const size = typeof frame === "string" ? bytes.length : frame.length;
       const part = splitPart(message);
-      checkOutput(
+      // A message without room under its bound waits beyond it, behind the
+      // output already retained, rather than closing the socket.
+      const beyond = checkOutput(
         socket,
         size,
         part
@@ -2484,10 +2502,15 @@ export class RoutedMemoryHost {
         }),
         part ? "sync-parts" : "queued-output",
         messageBounds.raw,
+        outgoing.overflowBytes,
       );
       enqueueSource = source;
       try {
-        outgoing.send(route, frame, part);
+        outgoing.send(
+          route,
+          frame,
+          beyond ? "overflow" : part ? "part" : "queued",
+        );
       } finally {
         enqueueSource = undefined;
       }
@@ -3376,15 +3399,18 @@ export function sendBounded(
 }
 
 /**
- * Checks output and records operands before terminating a full socket. A
- * message larger than `messageLimit` is refused on any socket: the most its
- * receiver takes, `ROUTED_RAW_LIMIT` unless a data socket's client negotiated
- * `routedLargeMessagesV1`. A smaller message is admitted when the socket
- * holds nothing (`bufferedBytes` is zero), however large; otherwise
- * `queueLimit`, when enabled, bounds the queued bytes plus the message, so
- * one socket's queue stays bounded while a response that only fits alone
- * still goes out. A part of a split sync is checked against the parts
- * retained and their own bound, and refused as `queued`.
+ * Checks output and records operands before terminating a full socket, and
+ * returns whether the message goes beyond `queueLimit`. A message larger than
+ * `messageLimit` is refused on any socket: the most its receiver takes,
+ * `ROUTED_RAW_LIMIT` unless a data socket's client negotiated
+ * `routedLargeMessagesV1`. Otherwise `queueLimit`, when enabled, bounds the
+ * queued bytes plus the message. A message without room under it goes beyond
+ * it: on a control socket only when the socket holds nothing, and on a data
+ * socket, which gives the `overflowBytes` it retains beyond its bounds, while
+ * those, any unflushed socket bytes past the bound and the message together
+ * take at most `messageLimit`, the room for one message its client takes.
+ * Past that room it is refused as `queued`. A part of a split sync is checked
+ * against the parts retained and their own bound.
  */
 function checkOutput(
   socket: WebSocket,
@@ -3397,22 +3423,34 @@ function checkOutput(
   diagnostics?: () => RoutedOutputSnapshot,
   queued: "queued-output" | "sync-parts" = "queued-output",
   messageLimit = ROUTED_RAW_LIMIT,
-): void {
+  overflowBytes?: number,
+): boolean {
   const tooLarge = size > messageLimit;
-  if (
-    tooLarge ||
-    (bufferedBytes > 0 && queueLimit !== null &&
-      bufferedBytes + size > queueLimit)
-  ) {
+  // What a data socket holds beyond its bound: the bodies retained there,
+  // and any unflushed socket bytes past the bound.
+  let held: number | undefined;
+  let beyond = false;
+  let refused = tooLarge;
+  if (queueLimit !== null && bufferedBytes + size > queueLimit) {
+    held = overflowBytes === undefined
+      ? undefined
+      : overflowBytes + Math.max(0, bufferedBytes - queueLimit);
+    beyond = held === undefined
+      ? bufferedBytes === 0
+      : held + size <= messageLimit;
+    refused ||= !beyond;
+  }
+  if (refused) {
     // Socket accounting can change during close; keep this check's operands.
     rememberClose(
       "output-limit",
       Object.freeze({
         frameBytes: size,
         bufferedBytes,
-        limitBytes: tooLarge ? messageLimit : queueLimit as number,
+        limitBytes: tooLarge || queueLimit === null ? messageLimit : queueLimit,
         endpoint,
         classification: tooLarge ? "single-message" : queued,
+        ...(held === undefined ? {} : { overflowBytes: held }),
         ...(messageType === undefined ? {} : { messageType }),
         ...(diagnostics === undefined ? {} : { diagnostics: diagnostics() }),
       }),
@@ -3420,4 +3458,5 @@ function checkOutput(
     safeClose(socket);
     throw new Error("Routed memory output limit");
   }
+  return beyond;
 }

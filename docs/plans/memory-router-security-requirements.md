@@ -277,7 +277,9 @@ certificate private key, compromise exposes that key too.
     the wire, or 64 MiB to a client that negotiated `routedLargeMessagesV1`,
     which the toolshed encodes from at most 256 MiB of text; output queued
     behind other output is bounded by `limits.outputBytesPerSocket` (4 MiB by
-    default), and the parts of split syncs by eight times that. These bounds
+    default), the parts of split syncs by eight times that, and output without
+    room under those waits beyond them in a room of one message's worth,
+    whose refusal closes the socket. These bounds
     are per data socket too: at 512 contexts, messages sent alone come to
     4 GiB on the wire at 8 MiB and 32 GiB at 64 MiB, before the encoding
     copies.
