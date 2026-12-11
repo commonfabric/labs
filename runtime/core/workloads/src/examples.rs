@@ -3,12 +3,124 @@
 use commonfabric_core_ir::{
     function::{Type, Value},
     plan::{
-        Arithmetic, Arm, Block, Branch, BranchKind, Exit, FunctionId, Instruction, LineageId,
-        Operation, TypeId, ValueId,
+        Arithmetic, Arm, AtomParameter, Block, Branch, BranchKind, Confidentiality, ContextValue,
+        Exit, FieldId, FieldUse, FlowCheck, FlowPair, FunctionId, Instruction, IntegrityExpr,
+        LabelExpr, LineageId, Operation, ParameterId, PolicyAtom, PolicyClause, PolicyDef,
+        PolicyId, RelationId, TypeId, ValueId, atom_kind,
     },
 };
 
 use super::PlanBuilder;
+
+/// A portable CORE-99 request covering static, contextual, and unresolved flows.
+pub fn sample_flow_check(unknown_policy: bool) -> FlowCheck {
+    let declared = |id| LabelExpr::Declared {
+        policy: PolicyId(id),
+    };
+    let joined = |terms| LabelExpr::Join { terms };
+    let atom = |kind, parameter| PolicyAtom {
+        kind,
+        parameters: vec![parameter],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    let user = atom(
+        atom_kind::USER,
+        AtomParameter::Principal {
+            value: "did:key:parity-reader".into(),
+        },
+    );
+    let expiry = atom(atom_kind::EXPIRES, AtomParameter::Time { ticks: 30 });
+    let mut guarded = user.clone();
+    guarded.guards.insert(
+        0,
+        AtomParameter::Context {
+            value: ContextValue::Principal,
+        },
+    );
+    let policy = |clauses, integrity| PolicyDef {
+        confidentiality: Confidentiality { clauses },
+        integrity,
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let confidentiality = |atom| {
+        policy(
+            [PolicyClause {
+                alternatives: [atom].into(),
+            }]
+            .into(),
+            IntegrityExpr::None,
+        )
+    };
+    let policies = [
+        (PolicyId(4), policy(Default::default(), IntegrityExpr::None)),
+        (PolicyId(42), confidentiality(user.clone())),
+        (PolicyId(80), confidentiality(expiry)),
+        (PolicyId(255), confidentiality(guarded)),
+        (
+            PolicyId(256),
+            policy(Default::default(), IntegrityExpr::Atom { atom: user }),
+        ),
+    ]
+    .into();
+    let pairs = if unknown_policy {
+        vec![(joined(vec![LabelExpr::Dynamic, declared(99)]), declared(4))]
+    } else {
+        vec![
+            (joined(vec![declared(4), declared(42)]), declared(4)),
+            (declared(4), declared(42)),
+            (declared(42), declared(42)),
+            (
+                joined(vec![
+                    declared(42),
+                    joined(vec![
+                        LabelExpr::Dynamic,
+                        LabelExpr::Param {
+                            parameter: ParameterId(7),
+                        },
+                    ]),
+                ]),
+                declared(4),
+            ),
+            (declared(4), declared(80)),
+            (declared(4), declared(255)),
+            (declared(256), declared(4)),
+            (
+                LabelExpr::Field {
+                    field: FieldUse {
+                        relation: RelationId(1),
+                        field: FieldId(2),
+                    },
+                },
+                declared(4),
+            ),
+            (
+                LabelExpr::Existence {
+                    relation: RelationId(1),
+                },
+                declared(4),
+            ),
+            (
+                LabelExpr::Context {
+                    value: ContextValue::Time,
+                },
+                declared(4),
+            ),
+        ]
+    };
+    FlowCheck {
+        policies,
+        pairs: pairs
+            .into_iter()
+            .map(|(source, destination)| FlowPair {
+                source,
+                destination,
+            })
+            .collect(),
+    }
+}
 
 /// A plan exercising selection, text, exact integer division, and a loop.
 pub fn sample_plan() -> commonfabric_core_ir::plan::ExecutablePlan {

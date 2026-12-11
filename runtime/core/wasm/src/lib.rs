@@ -55,7 +55,11 @@ mod browser {
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn reset() {
-        INSTANCE.with_borrow_mut(|instance| *instance = Instance::default());
+        INSTANCE.with_borrow_mut(|instance| {
+            instance.core.reset();
+            instance.input = None;
+            instance.output = None;
+        });
     }
 
     /// Installs a plan from the input slot.

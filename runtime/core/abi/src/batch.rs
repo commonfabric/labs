@@ -16,12 +16,17 @@ const MAX_LANES: usize = 4_096;
 const MAX_LABELS: usize = 16;
 const MAX_BATCH_LABEL_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) fn evaluate(plans: &[InstalledProgram], bytes: &[u8]) -> Result<Writer> {
+pub(super) fn evaluate(
+    plans: &[InstalledProgram],
+    handle_base: u32,
+    bytes: &[u8],
+) -> Result<Writer> {
     let mut input = Reader::new(bytes)?;
     let handle = input.u32()?;
     let function = input.u32()?.try_into().map_err(|_| Error::Handle)?;
     let entry = handle
-        .checked_sub(1)
+        .checked_sub(handle_base)
+        .and_then(|offset| offset.checked_sub(1))
         .and_then(|index| plans.get(index as usize))
         .and_then(|plan| plan.entry(FunctionId(function)))
         .ok_or(Error::Handle)?;

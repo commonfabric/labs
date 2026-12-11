@@ -181,6 +181,13 @@ impl Writer {
         Self(bytes)
     }
 
+    pub fn installed(handle: u32, digest: [u8; 32]) -> Self {
+        let mut output = Self::success();
+        output.0.extend_from_slice(&handle.to_le_bytes());
+        output.0.extend_from_slice(&digest);
+        output
+    }
+
     pub fn error(code: &str, detail: &str) -> Vec<u8> {
         let mut bytes = HEADER.to_vec();
         bytes.push(1);

@@ -65,10 +65,15 @@ async function replayWasm(path, calls) {
   const handlers = [install, evaluate_batch, check_flows, run_operation];
   let entries = 0;
   const observations = calls.map(({ opcode, bytes, name }) => {
+    entries++;
+    if (opcode === 4) {
+      assert.equal(bytes.length, 0);
+      reset();
+      return Buffer.alloc(0);
+    }
     const address = alloc(bytes.length) >>> 0;
     assert.ok(address, `${name}: alloc failed`);
     new Uint8Array(memory.buffer, address, bytes.length).set(bytes);
-    entries++;
     const packed = handlers[opcode](address, bytes.length);
     assert.notEqual(packed, 0n, `${name}: missing reply`);
     const offset = Number(BigInt.asUintN(64, packed) >> 32n);
@@ -107,6 +112,8 @@ function compare(calls, expected, actual) {
 const calls = corpus(
   run(recordPlan, []).stdout,
   run(recordPlan, [String(seed)]).stdout,
+  run(recordPlan, ["flows"]).stdout,
+  run(recordPlan, ["flows-unknown"]).stdout,
 );
 const nativeRun = replayNative(calls);
 const wasmRun = await replayWasm(wasmPath, calls);

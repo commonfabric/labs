@@ -31,6 +31,10 @@ fn main() -> std::io::Result<()> {
             1 => core.evaluate_batch(&bytes),
             2 => check_flows(&bytes),
             3 => run_operation(&bytes),
+            4 if bytes.is_empty() => {
+                core.reset();
+                Vec::new()
+            }
             _ => {
                 return Err(Error::new(
                     ErrorKind::InvalidData,

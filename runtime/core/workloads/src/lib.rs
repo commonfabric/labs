@@ -12,7 +12,7 @@ use commonfabric_core_ir::{
 };
 
 mod examples;
-pub use examples::{generated_plan, sample_plan};
+pub use examples::{generated_plan, sample_flow_check, sample_plan};
 
 /// Assembles typed plan sections in the same order the executable codec uses.
 pub struct PlanBuilder {
@@ -188,8 +188,20 @@ mod tests {
 mod rejected_plans {
     use commonfabric_core_abi::Core;
     use commonfabric_core_ir::plan::{Exit, ValueId};
+    use serde_json::{Value, json};
 
     use super::{install_frame, sample_plan};
+
+    fn refusal(reply: &[u8], code: &str) -> Value {
+        assert_eq!(&reply[..6], b"CRAB\x01\x01");
+        let code_len = u32::from_le_bytes(reply[6..10].try_into().unwrap()) as usize;
+        let offset = 10 + code_len;
+        assert_eq!(&reply[10..offset], code.as_bytes());
+        let detail_len = u32::from_le_bytes(reply[offset..offset + 4].try_into().unwrap());
+        let detail = &reply[offset + 4..];
+        assert_eq!(detail.len(), detail_len as usize);
+        serde_json::from_slice(detail).unwrap()
+    }
 
     #[test]
     fn refused_plan_does_not_issue_a_handle_or_replace_an_installed_plan() {
@@ -200,21 +212,44 @@ mod rejected_plans {
         assert_eq!(&initial[..10], b"CRAB\x01\0\x01\0\0\0");
 
         let mut invalid = plan;
-        invalid.functions[0].body.exit = Exit::Return {
+        invalid.functions[1].body.exit = Exit::Return {
             value: Some(ValueId(999)),
         };
         let reply = core.install(&install_frame(&invalid).unwrap());
         assert_eq!(
-            reply,
-            b"CRAB\x01\x01\x13\0\0\0verification_failed\x0e\0\0\0UndefinedValue"
+            refusal(&reply, "verification_failed"),
+            json!({ "rule": "UndefinedValue",
+                    "location": { "kind": "entry", "section": "functions", "index": 1 } })
         );
         assert_eq!(core.install(&frame), initial);
 
-        invalid.functions[0].body.exit = Exit::Return {
-            value: Some(ValueId(3)),
+        invalid.functions[1].body.exit = Exit::Return {
+            value: Some(ValueId(0)),
         };
         invalid.header.lineage.0[0] = 99;
         let reply = core.install(&install_frame(&invalid).unwrap());
         assert_eq!(&reply[..10], b"CRAB\x01\0\x02\0\0\0");
+    }
+
+    #[test]
+    fn refusal_locates_a_decode_error_and_an_invalid_profile_section() {
+        let mut core = Core::default();
+        let mut plan = sample_plan();
+        let mut frame = install_frame(&plan).unwrap();
+        let executable_end = frame.len() - 37;
+        frame.push(0);
+        assert_eq!(
+            refusal(&core.install(&frame), "invalid_plan"),
+            json!({ "rule": "TrailingBytes",
+                    "location": { "kind": "byte", "section": "executable", "offset": executable_end } })
+        );
+
+        plan.header.language_version = 2;
+        let frame = install_frame(&plan).unwrap();
+        assert_eq!(
+            refusal(&core.install(&frame), "invalid_plan"),
+            json!({ "rule": "execution profile",
+                    "location": { "kind": "section", "section": "header" } })
+        );
     }
 }

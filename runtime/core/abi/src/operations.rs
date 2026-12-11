@@ -41,15 +41,14 @@ fn run(bytes: &[u8]) -> Result<Writer> {
         1 => number(name, &arguments, &mut fuel)?,
         2 => collections::run_text(name, arguments, &mut fuel).map_err(collection_error)?,
         3 => collections::run_search(name, arguments, &mut fuel).map_err(collection_error)?,
-        4..=10 => {
+        4..=9 => {
             let family = match family {
                 4 => Family::Boolean,
                 5 => Family::Json,
                 6 => Family::Array,
                 7 => Family::Map,
                 8 => Family::Set,
-                9 => Family::Record,
-                _ => Family::Rows,
+                _ => Family::Record,
             };
             collections::run(family, name, arguments, &mut fuel).map_err(collection_error)?
         }

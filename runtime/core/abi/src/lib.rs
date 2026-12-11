@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::{PlanHash, ProfileHash};
 use commonfabric_core_verify::InstalledProgram;
+use plan::{Location, Refusal};
 
 mod batch;
 mod flows;
@@ -32,9 +33,6 @@ enum Error {
     Version,
     Encoding,
     Limit,
-    Digest,
-    Plan(&'static str),
-    Verify(commonfabric_core_verify::Rejection),
     Handle,
     Arguments,
     Label,
@@ -50,9 +48,6 @@ impl Error {
             Self::Version => ("unsupported_frame", String::new()),
             Self::Encoding => ("invalid_encoding", String::new()),
             Self::Limit => ("limit_exceeded", String::new()),
-            Self::Digest => ("digest_mismatch", String::new()),
-            Self::Plan(reason) => ("invalid_plan", reason.into()),
-            Self::Verify(reason) => ("verification_failed", format!("{reason:?}")),
             Self::Handle => ("unknown_handle", String::new()),
             Self::Arguments => ("invalid_arguments", String::new()),
             Self::Label => ("invalid_label", String::new()),
@@ -79,59 +74,96 @@ pub struct Core {
     plans: Vec<InstalledProgram>,
     handles: BTreeMap<PlanHash, u32>,
     installed_bytes: usize,
+    last_handle: u32,
 }
 
 impl Core {
     /// Installs canonical executable bytes after checking the digest and function table.
     /// Duplicate executable plans return the existing handle.
     pub fn install(&mut self, bytes: &[u8]) -> Vec<u8> {
-        reply(self.install_plan(bytes))
+        match self.install_plan(bytes) {
+            Ok(writer) => writer.finish(),
+            Err(refusal) => refusal.reply(),
+        }
+    }
+
+    /// Releases installed programs while preserving the handle sequence.
+    pub fn reset(&mut self) {
+        *self = Self {
+            last_handle: self.last_handle,
+            ..Self::default()
+        };
     }
 
     /// Evaluates the entire batch using a previously installed handle.
     pub fn evaluate_batch(&self, bytes: &[u8]) -> Vec<u8> {
-        reply(batch::evaluate(&self.plans, bytes))
+        let handle_base = self.last_handle - self.plans.len() as u32;
+        reply(batch::evaluate(&self.plans, handle_base, bytes))
     }
 
-    fn install_plan(&mut self, bytes: &[u8]) -> Result<wire::Writer> {
-        let mut input = wire::Reader::new(bytes)?;
-        let claimed = PlanHash(input.fixed()?);
+    fn install_plan(&mut self, bytes: &[u8]) -> std::result::Result<wire::Writer, Refusal> {
+        use commonfabric_core_ir::plan as ir;
+
+        let mut input = wire::Reader::new(bytes).map_err(|error| match error {
+            Error::Limit => Refusal::limit("frame byte limit", Location::section("frame")),
+            _ => Refusal::new(
+                "unsupported_frame",
+                "frame version",
+                Location::section("frame"),
+            ),
+        })?;
+        let claimed = PlanHash(input.fixed().map_err(|_| {
+            Refusal::new(
+                "invalid_encoding",
+                "missing claimed digest",
+                Location::section("digest"),
+            )
+        })?);
         let executable = input.rest();
-        let plan = commonfabric_core_ir::plan::decode_executable(executable)
-            .map_err(|_| Error::Plan("canonical executable encoding"))?;
-        let digest = commonfabric_core_ir::plan::executable_hash(&plan)
-            .map_err(|_| Error::Plan("canonical executable digest"))?;
+        let plan = ir::decode_executable_located(executable).map_err(Refusal::decode)?;
+        let digest = ir::executable_hash(&plan).map_err(|error| {
+            Refusal::new(
+                "invalid_plan",
+                format!("{error:?}"),
+                Location::section("executable"),
+            )
+        })?;
         if digest != claimed {
-            return Err(Error::Digest);
+            return Err(Refusal::new(
+                "digest_mismatch",
+                "executable digest",
+                Location::section("digest"),
+            ));
         }
 
-        let mut output = wire::Writer::success();
         let handle = if let Some(&handle) = self.handles.get(&digest) {
             handle
         } else {
             if self.plans.len() >= MAX_PLANS {
-                return Err(Error::Limit);
+                return Err(Refusal::limit(
+                    "installed plan count",
+                    Location::section("executable"),
+                ));
             }
-            let scalar_bytes = plan::project(&plan)?;
+            let handle = self.last_handle.checked_add(1).ok_or_else(|| {
+                Refusal::limit("plan handle exhaustion", Location::section("executable"))
+            })?;
+            let projected = plan::project(&plan)?;
+            let scalar_bytes = plan::encode(&projected)?;
             let total = self.installed_bytes + scalar_bytes.len();
             if total > MAX_INSTALLED_BYTES {
-                return Err(Error::Limit);
+                return Err(Refusal::limit(
+                    "installed program byte limit",
+                    Location::section("functions"),
+                ));
             }
-            let program =
-                InstalledProgram::install(&scalar_bytes).map_err(|error| match error {
-                    commonfabric_core_verify::InstallError::Verification(reason) => {
-                        Error::Verify(reason)
-                    }
-                    commonfabric_core_verify::InstallError::Encoding(_) => Error::Encoding,
-                })?;
-            let handle = self.plans.len() as u32 + 1;
+            let program = plan::verify(projected, &scalar_bytes)?;
             self.plans.push(program);
             self.handles.insert(digest, handle);
             self.installed_bytes = total;
+            self.last_handle = handle;
             handle
         };
-        output.u32(handle)?;
-        output.bytes(&digest.0)?;
-        Ok(output)
+        Ok(wire::Writer::installed(handle, digest.0))
     }
 }

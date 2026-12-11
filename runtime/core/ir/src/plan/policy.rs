@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Portable IDs for the M1 confidentiality atoms understood by static checking.
+pub mod atom_kind {
+    pub const USER: u32 = 0;
+    pub const SERVICE: u32 = 1;
+    pub const DISPLAYABLE_TO_USER: u32 = 2;
+    pub const EXPIRES: u32 = 3;
+    pub const TTL: u32 = 4;
+}
+
 record! {
     PolicyDef {
         confidentiality: Confidentiality,
@@ -94,6 +103,21 @@ tagged! {
         4 => Context { value: ContextValue },
         5 => Join { terms: Vec<LabelExpr> },
         6 => Dynamic,
+    }
+}
+
+record! {
+    /// The canonical policies section followed by the pairs to check under CORE-99.
+    FlowCheck {
+        policies: BTreeMap<PolicyId, PolicyDef>,
+        pairs: Vec<FlowPair>,
+    }
+}
+
+record! {
+    FlowPair {
+        source: LabelExpr,
+        destination: LabelExpr,
     }
 }
 

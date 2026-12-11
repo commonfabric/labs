@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    Constant, DebugInfo, ExecutablePlan, InputKind, Operator, Plan, PlanHash, RefKind,
+    Constant, DebugInfo, ExecutablePlan, FlowCheck, InputKind, Operator, Plan, PlanHash, RefKind,
     TemplateNode, Text, TypeDef, TypeId,
 };
 
@@ -50,6 +50,38 @@ impl Error for CodecError {}
 
 type Result<T> = std::result::Result<T, CodecError>;
 
+/// A decode failure and the byte cursor within the executable payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DecodeError {
+    pub rule: CodecError,
+    pub offset: usize,
+}
+
+/// Encodes a flow check using the same policies and label expressions as a plan.
+pub fn encode_flow_check(check: &FlowCheck) -> Result<Vec<u8>> {
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        budget: Budget::default(),
+    };
+    check.write(&mut writer)?;
+    Ok(writer.bytes)
+}
+
+/// Reads a canonical policies section and its flow pairs.
+pub fn decode_flow_check(bytes: &[u8]) -> Result<FlowCheck> {
+    if bytes.len() > MAX_BYTES {
+        return Err(CodecError::LimitExceeded);
+    }
+    let mut reader = Reader {
+        bytes,
+        offset: 0,
+        budget: Budget::default(),
+    };
+    let check = FlowCheck::read(&mut reader)?;
+    reader.finish()?;
+    Ok(check)
+}
+
 /// Encodes the sections that determine plan identity.
 pub fn encode_executable(plan: &ExecutablePlan) -> Result<Vec<u8>> {
     Ok(executable_writer(plan)?.bytes)
@@ -71,16 +103,27 @@ pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>> {
 
 /// Reads an executable payload and checks canonical syntax and stored types.
 pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
+    decode_executable_located(bytes).map_err(|error| error.rule)
+}
+
+/// Reads a canonical executable and retains the decoder cursor on failure.
+pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
     let mut reader = executable_reader(bytes)?;
-    let executable = ExecutablePlan::read(&mut reader)?;
-    reader.finish()?;
-    check_stored_types(&executable)?;
-    Ok(executable)
+    let mut decode = || {
+        let executable = ExecutablePlan::read(&mut reader)?;
+        reader.finish()?;
+        check_stored_types(&executable)?;
+        Ok(executable)
+    };
+    decode().map_err(|rule| DecodeError {
+        rule,
+        offset: reader.position(),
+    })
 }
 
 /// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
-    let mut reader = executable_reader(bytes)?;
+    let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;
     let executable = ExecutablePlan::read(&mut reader)?;
     let executable_end = reader.position();
     let debug = match reader.tag()? {
@@ -311,19 +354,30 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
     Ok(())
 }
 
-fn executable_reader(bytes: &[u8]) -> Result<Reader<'_>> {
+fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeError> {
     if bytes.len() > MAX_BYTES {
-        return Err(CodecError::LimitExceeded);
+        return Err(DecodeError {
+            rule: CodecError::LimitExceeded,
+            offset: MAX_BYTES,
+        });
     }
     if !bytes.starts_with(MAGIC) {
-        return Err(CodecError::InvalidMagic);
+        return Err(DecodeError {
+            rule: CodecError::InvalidMagic,
+            offset: bytes.iter().zip(MAGIC).take_while(|(a, b)| a == b).count(),
+        });
     }
     let mut reader = Reader {
         bytes,
         offset: MAGIC.len(),
         budget: Budget::default(),
     };
-    check_format(u32::read(&mut reader)?)?;
+    u32::read(&mut reader)
+        .and_then(check_format)
+        .map_err(|rule| DecodeError {
+            rule,
+            offset: reader.position(),
+        })?;
     reader.offset = MAGIC.len();
     Ok(reader)
 }

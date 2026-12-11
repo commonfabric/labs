@@ -18,7 +18,21 @@ mutant=$(mktemp -d "${TMPDIR:-/tmp}/crr2-utf16.XXXXXXXX")
 trap 'rm -rf "$mutant"' EXIT
 mkdir -p "$mutant/runtime/core" "$mutant/base/pattern-language/src"
 cp Cargo.toml Cargo.lock rust-toolchain.toml "$mutant/runtime/core/"
-cp -R abi floors ir kernel oplib reference verify wasm workloads "$mutant/runtime/core/"
+cargo metadata --locked --no-deps --format-version 1 | python3 -c '
+import json
+from pathlib import Path
+import shutil
+import sys
+
+workspace = json.load(sys.stdin)
+source = Path(workspace["workspace_root"])
+destination = Path(sys.argv[1])
+members = set(workspace["workspace_members"])
+for package in workspace["packages"]:
+    if package["id"] in members:
+        directory = Path(package["manifest_path"]).parent
+        shutil.copytree(directory, destination / directory.relative_to(source), dirs_exist_ok=True)
+' "$mutant/runtime/core"
 cp ../../base/pattern-language/src/unicode-data.json "$mutant/base/pattern-language/src/"
 python3 - "$mutant/runtime/core/oplib/src/text.rs" <<'PY'
 from pathlib import Path

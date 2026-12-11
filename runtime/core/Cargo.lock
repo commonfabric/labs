@@ -135,6 +135,7 @@ version = "0.0.0"
 dependencies = [
  "commonfabric-core-abi",
  "commonfabric-core-ir",
+ "serde_json",
 ]
 
 [[package]]

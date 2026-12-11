@@ -14,11 +14,9 @@ import {
   header,
   int,
   join,
-  list,
   number,
   observations,
   operation,
-  policy,
   record,
   response,
   text,
@@ -32,7 +30,7 @@ export const lanes = 32;
 export const mutantCase = "text compare U+10000 against U+E000";
 
 /** Records requests once, preserving response assertions alongside the bytes. */
-export function corpus(sample, generated) {
+export function corpus(sample, generated, flows, unknownPolicy) {
   const calls = [];
   const add = (opcode, name, bytes, check) => {
     calls.push({ opcode, name, bytes, check });
@@ -69,10 +67,11 @@ export function corpus(sample, generated) {
     [[boolean(false), 1], [int(7)], [int(12)]],
     [[boolean(true), 1], [int(7)], [int(12)]],
   ];
+  const selectionRequest = batch(1, 0, selection, 100, [label]);
   add(
     1,
     "hand-written branch labels result and fuel",
-    batch(1, 0, selection, 100, [label]),
+    selectionRequest,
     (reply) => {
       const results = observations(reply);
       assert.deepEqual(results.map(({ value }) => value), [12n, 7n]);
@@ -343,72 +342,85 @@ export function corpus(sample, generated) {
     }]),
   );
 
-  const declared = (id) => join(byte(0), u32(id));
-  const term = (tag, id) => join(byte(tag), u32(id));
-  const dynamic = byte(6);
-  const and = (...terms) => join(byte(5), list(terms));
-  const publicPolicy = join(
-    u32(4),
-    byte(1),
-    policy({ confidentiality: [], integrity: [] }),
+  fail(
+    3,
+    "CORE-21 rejects a detached single-row push",
+    operation(10, "push", [
+      text("id"),
+      array([]),
+      record([["id", text("one")]]),
+    ]),
+    "unknown_operation",
   );
-  const privatePolicy = join(
-    u32(42),
-    byte(1),
-    policy({ confidentiality: label, integrity: [] }),
-  );
-  const expiryPolicy = join(
-    u32(80),
-    byte(1),
-    policy({
-      confidentiality: [[{ expires: 30 }]],
-      integrity: [],
-    }),
-  );
-  const policies = list([
-    publicPolicy,
-    privatePolicy,
-    expiryPolicy,
-    join(u32(900), byte(0)),
-  ]);
   add(
     2,
-    "CORE-99 allows, refuses and defers declared policies with sparse IDs",
-    join(
-      header,
-      policies,
-      list([
-        join(and(declared(4), declared(42)), declared(4)),
-        join(declared(4), declared(42)),
-        join(declared(42), declared(42)),
-        join(and(declared(42), and(dynamic, term(1, 7))), declared(4)),
-        join(declared(4), declared(900)),
-        join(declared(4), declared(80)),
-      ]),
-    ),
+    "CORE-99 allows, refuses, and defers portable policy pairs",
+    flows,
     (reply) => {
       const result = response(reply);
-      assert.deepEqual(result.list(() => result.byte()), [1, 0, 0, 2, 2, 2]);
+      assert.deepEqual(result.list(() => result.byte()), [
+        1,
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+      ]);
       result.finish();
     },
   );
+  const unorderedPolicies = Buffer.from(flows);
+  const firstPolicyId = header.length + 1;
+  assert.equal(unorderedPolicies[firstPolicyId], 4);
+  unorderedPolicies[firstPolicyId] = 43;
   fail(
     2,
-    "CORE-99 refuses noncanonical policy order",
-    join(header, list([privatePolicy, publicPolicy]), list([])),
+    "CORE-99 refuses noncanonical portable policy order",
+    unorderedPolicies,
+    "invalid_encoding",
+  );
+  fail(
+    2,
+    "CORE-99 refuses trailing bytes after the portable flow request",
+    join(flows, byte(0)),
     "invalid_encoding",
   );
   fail(
     2,
     "CORE-99 reports an unknown policy even in a dynamic join",
-    join(
-      header,
-      policies,
-      list([
-        join(and(dynamic, declared(99)), declared(4)),
-      ]),
-    ),
+    unknownPolicy,
     "unknown_policy",
+  );
+
+  add(4, "reset installed plans", Buffer.alloc(0), exact(Buffer.alloc(0)));
+  install("install a different plan after reset", generated, 3);
+  fail(
+    1,
+    "reject the old evaluation after reset and reinstall",
+    selectionRequest,
+    "unknown_handle",
+  );
+  install("reinstall the original plan after reset", sample, 4);
+  fail(
+    1,
+    "reject the old evaluation after reinstalling the original plan",
+    selectionRequest,
+    "unknown_handle",
+  );
+  add(
+    1,
+    "evaluate the original plan with its new handle",
+    batch(4, 0, selection, 100, [label]),
+    (reply) => {
+      assert.deepEqual(observations(reply).map(({ value }) => value), [
+        12n,
+        7n,
+      ]);
+    },
   );
   return calls;
 }

@@ -8,8 +8,9 @@ pub use commonfabric_core_oplib::text::Text;
 
 pub use crate::identity::SiteId;
 pub use codec::{
-    Bytes, CodecError, Component, Number, decode_executable, decode_plan, encode_executable,
-    encode_plan, executable_hash, plan_hash,
+    Bytes, CodecError, Component, DecodeError, Number, decode_executable,
+    decode_executable_located, decode_flow_check, decode_plan, encode_executable,
+    encode_flow_check, encode_plan, executable_hash, plan_hash,
 };
 
 // The declarations below are the wire schema. Field order and tags are part

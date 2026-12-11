@@ -1,81 +1,78 @@
-//! Stateless adapter to the kernel's static subset of declared policies.
+//! Lowers portable plan declarations for the kernel's static flow check.
 
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::plan::{self as ir, AtomParameter, PolicyId, atom_kind};
 use commonfabric_core_kernel::{
-    DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelExpr, check_flows as decide,
+    Atom, DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelExpr, check_flows as decide,
 };
 
 use super::{
     Error, Result, reply,
-    wire::{Reader, Writer},
+    wire::{MAX_POLICY_BYTES, Reader, Writer},
 };
 
+const MAX_FLOW_BYTES: usize = 1024 * 1024;
 const MAX_POLICIES: usize = 256;
 const MAX_PAIRS: usize = 256;
 const MAX_TERMS: usize = 256;
 const MAX_DEPTH: usize = 16;
 const MAX_REFERENCED_POLICY_BYTES: usize = 4 * 1024 * 1024;
 
-struct Policy {
-    id: u32,
-    label: Option<FactoredLabel>,
-    size: usize,
-}
-
-/// Classifies source and destination expressions over kernel declarations.
+/// Classifies pairs of portable label expressions over the plan's policies.
 pub fn check_flows(bytes: &[u8]) -> Vec<u8> {
     reply(check(bytes))
 }
 
 fn check(bytes: &[u8]) -> Result<Writer> {
-    let mut input = Reader::new(bytes)?;
-    let count = input.count(MAX_POLICIES, 5)?;
-    let mut policies: Vec<Policy> = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = input.u32()?;
-        if policies.last().is_some_and(|last| last.id >= id) {
-            return Err(Error::Encoding);
-        }
-        let (label, size) = match input.byte()? {
-            0 => (None, 0),
-            1 => {
-                let (label, size): (Label, _) = input.policy()?;
-                (
-                    Some(FactoredLabel::try_from(label).map_err(|_| Error::Label)?),
-                    size,
-                )
-            }
-            _ => return Err(Error::Encoding),
-        };
-        policies.push(Policy { id, label, size });
+    let payload = Reader::new(bytes)?.rest();
+    if payload.len() > MAX_FLOW_BYTES {
+        return Err(Error::Limit);
     }
-    let declared: Vec<_> = policies
+    let ir::FlowCheck { policies, pairs } =
+        ir::decode_flow_check(payload).map_err(|error| match error {
+            ir::CodecError::LimitExceeded => Error::Limit,
+            _ => Error::Encoding,
+        })?;
+    if policies.len() > MAX_POLICIES || pairs.len() > MAX_PAIRS {
+        return Err(Error::Limit);
+    }
+
+    let mut labels = Vec::with_capacity(policies.len());
+    let mut indices = BTreeMap::new();
+    for (id, policy) in policies {
+        let (label, cost) = lower_policy(policy)?;
+        indices.insert(id, (labels.len() as u32, cost));
+        labels.push(label);
+    }
+    let declared: Vec<_> = labels
         .iter()
-        .map(|policy| match &policy.label {
+        .map(|label| match label {
             None => DeclaredPolicy::Runtime,
             Some(label) => DeclaredPolicy::FactoredConfidentialityOnly(label),
         })
         .collect();
 
-    let count = input.count(MAX_PAIRS, 2)?;
-    let mut decoder = Expressions {
-        policies: &policies,
+    let mut lowering = Expressions {
+        indices: &indices,
         policy_budget: MAX_REFERENCED_POLICY_BYTES,
     };
-    let terms = (0..count * 2)
-        .map(|_| {
+    let terms = pairs
+        .iter()
+        .flat_map(|pair| [&pair.source, &pair.destination])
+        .map(|expression| {
             let mut terms = Vec::new();
             let mut remaining = MAX_TERMS;
-            decoder.expression(&mut input, 0, &mut remaining, &mut terms)?;
+            lowering.expression(expression, 0, &mut remaining, &mut terms)?;
             Ok(terms)
         })
         .collect::<Result<Vec<_>>>()?;
-    input.finish()?;
     let joined: Vec<_> = terms.iter().map(|terms| LabelExpr::Join(terms)).collect();
     let pairs: Vec<_> = joined
         .chunks_exact(2)
         .map(|pair| (&pair[0], &pair[1]))
         .collect();
-    let verdicts = decide(&declared, &pairs).map_err(|error| Error::UnknownPolicy(error.0))?;
+    let verdicts = decide(&declared, &pairs).map_err(|_| Error::Encoding)?;
     let mut output = Writer::success();
     output.len(verdicts.len())?;
     for verdict in verdicts {
@@ -88,8 +85,77 @@ fn check(bytes: &[u8]) -> Result<Writer> {
     Ok(output)
 }
 
+fn lower_policy(policy: ir::PolicyDef) -> Result<(Option<FactoredLabel>, usize)> {
+    if policy.integrity != ir::IntegrityExpr::None
+        || policy.authorship.is_some()
+        || policy.represented_principal.is_some()
+        || policy.authorized_writers.is_some()
+    {
+        return Ok((None, 0));
+    }
+
+    let mut cost = 0;
+    let mut confidentiality = Vec::new();
+    for clause in policy.confidentiality.clauses {
+        let mut alternatives = Vec::new();
+        cost += 1;
+        for atom in clause.alternatives {
+            let Some(lowered) = lower_atom(atom)? else {
+                return Ok((None, 0));
+            };
+            cost += 1 + match &lowered {
+                Atom::User(name) | Atom::Service(name) | Atom::DisplayableToUser(name) => {
+                    name.len()
+                }
+                _ => 8,
+            };
+            if cost > MAX_POLICY_BYTES {
+                return Err(Error::Limit);
+            }
+            alternatives.push(lowered);
+        }
+        if cost > MAX_POLICY_BYTES {
+            return Err(Error::Limit);
+        }
+        confidentiality.push(alternatives);
+    }
+    let label = FactoredLabel::try_from(Label {
+        confidentiality,
+        integrity: Vec::new(),
+    })
+    .map_err(|_| Error::Label)?;
+    Ok((Some(label), cost))
+}
+
+fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>> {
+    if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+        return Ok(None);
+    }
+    let atom = match (atom.kind, atom.parameters.as_slice()) {
+        (
+            kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
+            [AtomParameter::Principal { value }],
+        ) => {
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| Error::Label)?;
+            match kind {
+                atom_kind::USER => Atom::User(name.into()),
+                atom_kind::SERVICE => Atom::Service(name.into()),
+                _ => Atom::DisplayableToUser(name.into()),
+            }
+        }
+        (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
+            Atom::Expires((*ticks).try_into().map_err(|_| Error::Label)?)
+        }
+        (atom_kind::TTL, [AtomParameter::Int { value }]) => {
+            Atom::Ttl((*value).try_into().map_err(|_| Error::Label)?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(atom))
+}
+
 struct Expressions<'a> {
-    policies: &'a [Policy],
+    indices: &'a BTreeMap<PolicyId, (u32, usize)>,
     policy_budget: usize,
 }
 
@@ -97,7 +163,7 @@ impl Expressions<'_> {
     /// Flattens joins in encounter order, as the kernel does when resolving leaves.
     fn expression(
         &mut self,
-        input: &mut Reader<'_>,
+        expression: &ir::LabelExpr,
         depth: usize,
         remaining: &mut usize,
         terms: &mut Vec<LabelExpr<'static>>,
@@ -106,36 +172,26 @@ impl Expressions<'_> {
             return Err(Error::Limit);
         }
         *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
-        let term = match input.byte()? {
-            0 => LabelExpr::Declared(self.policy_index(input.u32()?)?),
-            1 => LabelExpr::Param(input.u32()?),
-            2 => LabelExpr::Field(input.u32()?, input.u32()?),
-            3 => LabelExpr::Existence(input.u32()?),
-            4 => LabelExpr::Context(input.u32()?),
-            5 => {
-                let count = input.count(*remaining, 1)?;
-                for _ in 0..count {
-                    self.expression(input, depth + 1, remaining, terms)?;
+        match expression {
+            ir::LabelExpr::Join { terms: nested } => {
+                for term in nested {
+                    self.expression(term, depth + 1, remaining, terms)?;
                 }
-                return Ok(());
             }
-            6 => LabelExpr::Dynamic,
-            _ => return Err(Error::Encoding),
-        };
-        terms.push(term);
+            ir::LabelExpr::Declared { policy } => {
+                let &(index, cost) = self
+                    .indices
+                    .get(policy)
+                    .ok_or(Error::UnknownPolicy(policy.0))?;
+                self.policy_budget = self.policy_budget.checked_sub(cost).ok_or(Error::Limit)?;
+                terms.push(LabelExpr::Declared(index));
+            }
+            ir::LabelExpr::Param { .. }
+            | ir::LabelExpr::Field { .. }
+            | ir::LabelExpr::Existence { .. }
+            | ir::LabelExpr::Context { .. }
+            | ir::LabelExpr::Dynamic => terms.push(LabelExpr::Dynamic),
+        }
         Ok(())
-    }
-
-    /// Translates a plan-local identifier into the kernel's dense policy index.
-    fn policy_index(&mut self, id: u32) -> Result<u32> {
-        let index = self
-            .policies
-            .binary_search_by_key(&id, |policy| policy.id)
-            .map_err(|_| Error::UnknownPolicy(id))?;
-        self.policy_budget = self
-            .policy_budget
-            .checked_sub(self.policies[index].size)
-            .ok_or(Error::Limit)?;
-        Ok(index as u32)
     }
 }

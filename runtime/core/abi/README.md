@@ -23,6 +23,11 @@ handle. Installation checks the pure scalar profile, constructs the scalar
 function table, and verifies it before publishing a handle. An instance holds up
 to 32 plans and 32 MiB of canonical scalar programs.
 
+Install refusal details are JSON objects with a `rule` string and a `location`
+object. Every location names a `section`. Its `kind` is `section` for a whole
+section, `entry` with a zero-based `index` for a table entry, or `byte` with an
+`offset` for the decoder cursor within the executable payload.
+
 The M1 scalar profile supports pure functions with `Unit`, `Bool`, `Int`,
 `Number`, and `String` types. The instruction subset covers constants, boolean
 negation, integer and number arithmetic and comparison, calls, value-producing
@@ -52,42 +57,35 @@ are limited to 4 MiB of referenced JSON bytes across the batch.
 
 ## Flow checks and operations
 
-`check_flows` takes a policy count followed by the policies, then a pair count
-followed by two label expressions per pair. It accepts the kernel's static
-declaration input. Each policy begins with its plan-local `u32` ID. IDs are
-unique and appear in increasing order. The next byte is tag `0` for a
-runtime-dependent declaration or tag `1` followed by the compact Serde encoding
-of a kernel `Label` as length-prefixed JSON. Expressions have one-byte tags in
-this order from zero:
-
-| Tag | Expression | Payload                        |
-| --- | ---------- | ------------------------------ |
-| 0   | Declared   | Policy ID                      |
-| 1   | Parameter  | Parameter ID                   |
-| 2   | Field      | Relation and field IDs         |
-| 3   | Existence  | Relation ID                    |
-| 4   | Context    | Context ID                     |
-| 5   | Join       | Count and expressions in order |
-| 6   | Dynamic    | Empty                          |
+`check_flows` takes a canonical `ir::plan::encode_flow_check` payload. It
+contains the portable plan's policies section followed by a list of source and
+destination `LabelExpr` pairs. The static subset supports unguarded `User`,
+`Service`, and `DisplayableToUser` atoms with a literal principal. The adapter
+passes literal `Expires` and `TTL` atoms to the kernel, which defers
+time-dependent checks. Integrity, authorship, represented principals, authorized
+writers, guards, evidence, and other contextual declarations defer the decision
+to runtime.
 
 The reply is a count and one verdict byte per pair. The verdicts from zero are
-allowed, refused, and not static. The request allows 256 policies, 256 pairs,
-and 256 terms per expression at a maximum nesting depth of 16. Policy references
-are limited to 4 MiB of referenced JSON bytes across the call.
+allowed, refused, and not static. The payload allows up to 1 MiB, 256 policies,
+256 pairs, and 256 terms per expression at a maximum nesting depth of 16. Each
+lowered static policy has a 4 KiB budget, charging one byte per clause, one per
+atom, and the UTF-8 length of a principal or eight bytes for a time value.
+Policy references share a 4 MiB budget using the same cost per reference.
 
 `run_operation` takes a one-byte family, a length-prefixed UTF-8 operation name
 of up to 64 bytes, a fuel budget as `u64`, and a count and list of values.
-Families from zero through ten are string, numeric, regexp and normalization,
-search and vector, boolean, JSON, array, map, set, record, and rows. The string
-family exposes `compare`, `concat`, and `length`. Comparison returns an exact
-integer in the range −1 to 1. The numeric family exposes `add`, `subtract`,
-`multiply`, `divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`.
-The remaining families use the operation names from `oplib`. The reply includes
-the fuel used as `u64`, then one result value. A call allows 64 arguments and at
-most 33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget
-before allocating text or collection entries. Each value slot costs 64 bytes,
-and each record entry costs another 64 bytes for its key and key index. Strings
-cost two bytes per code unit, charged twice for record keys.
+Families from zero through nine are string, numeric, regexp and normalization,
+search and vector, boolean, JSON, array, map, set, and record. The string family
+exposes `compare`, `concat`, and `length`. Comparison returns an exact integer
+in the range −1 to 1. The numeric family exposes `add`, `subtract`, `multiply`,
+`divide`, `remainder`, `exp`, `log`, `log2`, `log10`, and `power`. The remaining
+families use the operation names from `oplib`. The reply includes the fuel used
+as `u64`, then one result value. A call allows 64 arguments and at most
+33,554,432 fuel units. Decoding charges a shared 8 MiB storage budget before
+allocating text or collection entries. Each value slot costs 64 bytes, and each
+record entry costs another 64 bytes for its key and key index. Strings cost two
+bytes per code unit, charged twice for record keys.
 
 | Tag | Value   | Payload                                                           |
 | --- | ------- | ----------------------------------------------------------------- |
@@ -112,13 +110,15 @@ It consumes the input and returns the reply address in the high 32 bits of an
 `i64` and the length in the low 32 bits. Read the reply from the current memory
 buffer and release it with `dealloc(address, length)` before the next call. A
 zero return denotes an invalid transport call. `reset()` clears both slots and
-invalidates all installed handles.
+invalidates all installed handles. Handle values increase for the lifetime of
+the instance, and installation refuses once the handle space is exhausted.
 
 The native `compiled-row-abi` host reads calls from standard input. Each call
 has an opcode, a four-byte frame length, and the ABI frame. Opcodes `0` to `3`
-select install, batch, flow check, and operation respectively. Each reply on
-standard output is length-prefixed. The CLI and Wasm replay host count calls at
-their entry boundaries.
+select install, batch, flow check, and operation respectively. Opcode `4` resets
+the instance with an empty request and reply. Each reply on standard output is
+length-prefixed. The CLI and Wasm replay host count calls at their entry
+boundaries.
 
 From the repository root, run the replay and UTF-16 mutant check with
 `bash runtime/core/tests/two_builds/run.sh`.
