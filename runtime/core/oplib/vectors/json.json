@@ -1,0 +1,63 @@
+{
+  "format": 1,
+  "family": "json",
+  "cases": [
+    {
+      "operation": "parse number array",
+      "inputs": [
+        "[0,-0,1e2]"
+      ],
+      "output": [
+        {
+          "f64": "0000000000000000"
+        },
+        {
+          "f64": "8000000000000000"
+        },
+        {
+          "f64": "4059000000000000"
+        }
+      ]
+    },
+    {
+      "operation": "parse number array",
+      "inputs": [
+        "[1,]"
+      ],
+      "output": {
+        "fault": "SyntaxError"
+      }
+    },
+    {
+      "operation": "stringify",
+      "inputs": [
+        {
+          "b": {
+            "f64": "4000000000000000"
+          },
+          "a": {
+            "f64": "3ff0000000000000"
+          }
+        }
+      ],
+      "output": "{\"b\":2,\"a\":1}"
+    },
+    {
+      "operation": "stringify",
+      "inputs": [
+        [
+          {
+            "utf16": [
+              55296
+            ]
+          },
+          "𝄞",
+          {
+            "f64": "8000000000000000"
+          }
+        ]
+      ],
+      "output": "[\"\\ud800\",\"𝄞\",0]"
+    }
+  ]
+}

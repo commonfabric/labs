@@ -1,0 +1,10 @@
+[workspace]
+members = ["ir", "kernel", "oplib", "reference", "verify"]
+resolver = "3"
+
+[profile.wasm-release]
+inherits = "release"
+codegen-units = 1
+lto = true
+opt-level = "z"
+strip = "symbols"

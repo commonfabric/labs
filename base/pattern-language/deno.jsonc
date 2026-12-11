@@ -1,0 +1,15 @@
+{
+  "name": "@commonfabric/pattern-language",
+  "compilerOptions": {
+    "jsxImportSource": "@commonfabric/pattern-language"
+  },
+  "exports": {
+    ".": "./src/mod.ts",
+    "./jsx-runtime": "./src/jsx-runtime.ts",
+    "./for-testing-only": "./src/for-testing-only.ts"
+  },
+  "tasks": {
+    "test": "deno run --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_SKIP_LIST --no-check"
+  }
+}

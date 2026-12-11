@@ -1,0 +1,86 @@
+/** Search tokens with offsets into the original UTF-16 text. */
+
+import data from "./unicode-data.json" with { type: "json" };
+
+const decompositions: Readonly<Record<number, string | undefined>> =
+  data.decompositions;
+const caseFold: Readonly<Record<number, string | undefined>> = data.caseFold;
+
+/** A normalized term and its source range, with an exclusive end. */
+export interface SearchToken {
+  term: string;
+  start: number;
+  end: number;
+}
+
+/** Check sorted inclusive Unicode ranges stored as pairs of bounds. */
+function contains(ranges: readonly number[], point: number): boolean {
+  let low = 0;
+  let high = ranges.length / 2;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (point < ranges[2 * middle]) high = middle;
+    else if (point > ranges[2 * middle + 1]) low = middle + 1;
+    else return true;
+  }
+  return false;
+}
+
+/** Expand the canonical decomposition, including algorithmic Hangul. */
+function* decomposed(character: string): Iterable<string> {
+  const point = character.codePointAt(0)!;
+  const syllable = point - 0xac00;
+  if (syllable >= 0 && syllable < 11172) {
+    yield String.fromCodePoint(0x1100 + Math.floor(syllable / 588));
+    yield String.fromCodePoint(0x1161 + Math.floor((syllable % 588) / 28));
+    const trailing = syllable % 28;
+    if (trailing !== 0) yield String.fromCodePoint(0x11a7 + trailing);
+    return;
+  }
+  const mapping = decompositions[point];
+  if (mapping === undefined) {
+    yield character;
+    return;
+  }
+  for (const part of mapping) yield* decomposed(part);
+}
+
+/**
+ * Normalize, strip marks, and fold before tokenizing. Canonical reordering
+ * changes only marks, which are stripped, so each emitted character can keep
+ * the source range of its original character.
+ */
+export function tokenize(text: string): SearchToken[] {
+  const tokens: SearchToken[] = [];
+  let active: SearchToken | undefined;
+  let offset = 0;
+  for (const character of text) {
+    const start = offset;
+    offset += character.length;
+    for (const normalized of decomposed(character)) {
+      const point = normalized.codePointAt(0)!;
+      if (contains(data.marks, point)) {
+        // Keep the accent in a highlight of the character that owns it.
+        const previous = active ?? tokens.at(-1);
+        if (previous && previous.end >= start) previous.end = offset;
+        continue;
+      }
+      for (const folded of caseFold[point] ?? normalized) {
+        const foldedPoint = folded.codePointAt(0)!;
+        if (!contains(data.lettersAndNumbers, foldedPoint)) {
+          active = undefined;
+        } else if (contains(data.singleCharacterScripts, foldedPoint)) {
+          tokens.push({ term: folded, start, end: offset });
+          active = undefined;
+        } else if (active) {
+          active.term += folded;
+          active.end = offset;
+        } else {
+          active = { term: folded, start, end: offset };
+          tokens.push(active);
+        }
+      }
+    }
+  }
+  return tokens;
+}

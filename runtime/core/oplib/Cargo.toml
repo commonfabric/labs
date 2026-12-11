@@ -1,0 +1,17 @@
+[package]
+name = "commonfabric-core-oplib"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["text"]
+text = ["dep:unicode-normalization"]
+
+[dependencies]
+libm = { version = "=0.2.15", default-features = false, features = ["force-soft-floats"] }
+serde_json = "1"
+unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }
+
+[build-dependencies]
+serde_json = "1"

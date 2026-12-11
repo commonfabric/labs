@@ -60,6 +60,7 @@ const DIRS = [
   "runtime/memory",
   "runtime/navigation",
   "base/pattern-contract",
+  "base/pattern-language",
   "patterns/apps/annotation",
   "patterns/apps/annotation-manager",
   "patterns/apps/bookmarks",
@@ -306,6 +307,14 @@ export const UNCHECKED_TREES: readonly UncheckedTree[] = [
       "than modules this repository builds, and it does not compile beside " +
       "the tree it describes, since it redeclares what `runtime/html` " +
       "declares.",
+  },
+  {
+    tree: "runtime/core",
+    because:
+      "the Rust Cargo workspace for the compiled row runtime. Its helper " +
+      "scripts (`run-wasm-tests.mjs`, vector generators) run under Node or " +
+      "standalone Deno outside the Deno workspace graph and are verified by " +
+      "the compiled-row core test suite.",
   },
 ];
 
