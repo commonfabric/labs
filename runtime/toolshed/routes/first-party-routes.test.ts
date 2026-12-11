@@ -21,6 +21,20 @@ if (env.ENV !== "test") {
 
 const signer = await Identity.fromPassphrase("first-party routes");
 
+/** The app's answer to a preflight from `origin` for a signed POST to `path`. */
+async function preflight(path: string, origin: string) {
+  const response = await app.request(path, {
+    method: "OPTIONS",
+    headers: {
+      Origin: origin,
+      "Access-Control-Request-Method": "POST",
+      "Access-Control-Request-Headers": FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
+    },
+  });
+  await response.text();
+  return response;
+}
+
 describe("first-party routes", () => {
   for (
     const [method, path] of [
@@ -69,53 +83,126 @@ describe("first-party routes", () => {
     );
   });
 
-  for (const path of ["/api/ai/llm", "/api/ai/llm/generateObject"]) {
-    it(`allows the proof headers in the preflight of a cross-origin model call to ${path}`, async () => {
-      const response = await app.request(path, {
-        method: "OPTIONS",
-        headers: {
-          Origin: "https://elsewhere.example",
-          "Access-Control-Request-Method": "POST",
-          "Access-Control-Request-Headers": FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
-        },
-      });
-      await response.text();
+  describe("a model call", () => {
+    // Each call names no model the server has, so a call the proof check
+    // admits gets the handler's 400, where a refused one gets 401.
 
-      expect(response.status).toBe(204);
-      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-      expect(response.headers.get("Access-Control-Allow-Methods")).toContain(
-        "POST",
-      );
-      expect(response.headers.get("Access-Control-Allow-Headers")).toContain(
-        FIRST_PARTY_HTTP_AUTH_HEADERS.proof,
-      );
+    const body = JSON.stringify({
+      model: "no-such-model",
+      messages: [{ role: "user", content: "hi" }],
+      schema: { type: "object" },
     });
 
-    it(`answers an unsigned cross-origin model call to ${path}`, async () => {
-      // The call names no model the server has, so the handler answers it
-      // with 400, where the proof check would have answered 401.
+    for (const path of ["/api/ai/llm", "/api/ai/llm/generateObject"]) {
+      it(`is refused with 401 without a proof, at ${path}`, async () => {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+        });
 
-      const response = await app.request(path, {
-        method: "POST",
-        headers: {
-          Origin: "https://elsewhere.example",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          model: "no-such-model",
-          messages: [{ role: "user", content: "hi" }],
-          schema: { type: "object" },
-        }),
+        expect(response.status).toBe(401);
+        expect(await response.json()).toEqual({ error: "Unauthorized" });
       });
-      await response.text();
 
-      expect(response.status).toBe(400);
-      expect(response.headers.get("Access-Control-Allow-Origin")).toBe("*");
-      expect(response.headers.get("Access-Control-Expose-Headers")).toContain(
-        "x-cf-llm-trace-id",
-      );
-    });
-  }
+      it(`is admitted with a proof, at ${path}`, async () => {
+        const response = await app.request(path, {
+          method: "POST",
+          headers: await signFirstPartyHttpRequest({
+            url: new URL(path, env.API_URL),
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+            signer,
+          }),
+          body,
+        });
+        await response.text();
+
+        expect(response.status).toBe(400);
+      });
+
+      for (
+        const origin of [
+          "http://localhost:9900",
+          "http://127.0.0.1:5173",
+          "http://[::1]:8000",
+        ]
+      ) {
+        it(`grants a preflight from the loopback origin ${origin} the proof headers, at ${path}`, async () => {
+          const response = await preflight(path, origin);
+
+          expect(response.headers.get("Access-Control-Allow-Origin")).toBe(
+            origin,
+          );
+          expect(response.headers.get("Access-Control-Allow-Headers"))
+            .toContain(FIRST_PARTY_HTTP_AUTH_HEADERS.proof);
+        });
+      }
+
+      for (
+        const origin of [
+          "https://elsewhere.example",
+          "http://localhost.elsewhere.example",
+          "null",
+          "capacitor://localhost",
+          "http://user@localhost",
+        ]
+      ) {
+        it(`grants no preflight from the origin ${origin}, at ${path}`, async () => {
+          const response = await preflight(path, origin);
+
+          expect(response.headers.get("Access-Control-Allow-Origin")).toBe(
+            null,
+          );
+        });
+      }
+
+      it(`answers a signed call from another origin with no CORS grant, at ${path}`, async () => {
+        const headers = await signFirstPartyHttpRequest({
+          url: new URL(path, env.API_URL),
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          signer,
+        });
+        headers.set("Origin", "https://elsewhere.example");
+        const response = await app.request(path, {
+          method: "POST",
+          headers,
+          body,
+        });
+        await response.text();
+
+        expect(response.headers.get("Access-Control-Allow-Origin")).toBe(null);
+      });
+
+      it(`admits a signed call from a loopback origin, exposing its trace header, at ${path}`, async () => {
+        const headers = await signFirstPartyHttpRequest({
+          url: new URL(path, env.API_URL),
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          signer,
+        });
+        headers.set("Origin", "http://localhost:9900");
+        const response = await app.request(path, {
+          method: "POST",
+          headers,
+          body,
+        });
+        await response.text();
+
+        expect(response.status).toBe(400);
+        expect(response.headers.get("Access-Control-Allow-Origin")).toBe(
+          "http://localhost:9900",
+        );
+        expect(response.headers.get("Access-Control-Expose-Headers")).toContain(
+          "x-cf-llm-trace-id",
+        );
+      });
+    }
+  });
 
   it("serves a page on any origin the model list, without a proof", async () => {
     const response = await app.request("/api/ai/llm/models", {
