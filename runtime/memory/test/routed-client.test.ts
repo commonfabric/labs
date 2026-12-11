@@ -100,6 +100,27 @@ function peer(
   };
 }
 
+/**
+ * Counts arrivals, numbering them from 1, for a test to await one by its
+ * number. A statement waits for its signature, which is made on another
+ * thread and so on the real clock: a test that awaits its arrival, rather
+ * than advancing the fake clock until it comes, reads the time it was sent.
+ */
+function arrivals() {
+  const promises = new Map<number, PromiseWithResolvers<void>>();
+  const promise = (n: number) => {
+    if (!promises.has(n)) promises.set(n, Promise.withResolvers());
+    return promises.get(n)!;
+  };
+  let count = 0;
+  return {
+    /** Records the next arrival. */
+    arrive: () => promise(++count).resolve(),
+    /** Settles when arrival `n` has happened. */
+    arrived: (n: number) => promise(n).promise,
+  };
+}
+
 test("routed hello rejects malformed audiences, deployments and inconsistent capabilities", async (t) => {
   setModernCellRepConfig(true);
   const cases: [string, unknown, ReturnType<typeof flags>][] = [
@@ -188,6 +209,25 @@ function principal(): SessionPrincipal {
         }).sign(identity),
       ),
     }),
+  };
+}
+
+/**
+ * `principal()`, taking several turns of the event loop to sign, as a
+ * signature made on another thread can when the machine is busy.
+ */
+function slowPrincipal(): SessionPrincipal {
+  const fast = principal();
+  return {
+    ...fast,
+    authorizeConnection: async (context) => {
+      for (let turn = 0; turn < 3; turn++) {
+        await FakeTime.restoreFor(() =>
+          new Promise((resolve) => setTimeout(resolve, 0))
+        );
+      }
+      return await fast.authorizeConnection(context);
+    },
   };
 }
 
@@ -386,13 +426,18 @@ test("an automatic renewal refused for now sends the same statement again a seco
   }
 });
 
-test("a ten-minute lease is renewed two minutes ahead of each expiry, over several leases", async () => {
+/** Checks when the client renews the ten-minute leases of `signing`. */
+async function leaseRenewals(signing: SessionPrincipal) {
   setModernCellRepConfig(true);
   const start = Date.UTC(2026, 9, 1);
   const time = new FakeTime(start);
   const renewedAt: number[] = [];
+  const signed: unknown[] = [];
+  const statements = arrivals();
+  let challenges = 0;
   const p = peer(frame(hello()), (body, push) => {
     if (body.type === "connection.challenge") {
+      challenges++;
       push({
         type: "response",
         requestId: body.requestId,
@@ -400,6 +445,8 @@ test("a ten-minute lease is renewed two minutes ahead of each expiry, over sever
       });
     } else if (body.type === "connection.auth") {
       renewedAt.push((Date.now() - start) / 1000);
+      signed.push(body.statement);
+      statements.arrive();
       push({
         type: "response",
         requestId: body.requestId,
@@ -422,15 +469,26 @@ test("a ten-minute lease is renewed two minutes ahead of each expiry, over sever
   });
   const client = await connect({ transport: p.transport });
   try {
-    const session = await client.mount(identity.did(), {}, principal());
-    for (let i = 0; i < 2000 && renewedAt.length < 5; i++) {
-      await time.tickAsync(1000);
+    const session = await client.mount(identity.did(), {}, signing);
+    // Each renewal asks for a challenge of its own and signs it. The clock
+    // stops at the end of the step in which the renewal asked, and stands
+    // still until the signed statement comes.
+    for (let renewal = 1; renewal <= 4; renewal++) {
+      for (let i = 0; i < 600 && challenges < renewal; i++) {
+        await time.tickAsync(1000);
+      }
+      assertEquals(challenges, renewal);
+      await statements.arrived(renewal + 1);
     }
     // Each grant of 600 s is renewed at 480 s, before it lapses.
     assertEquals(renewedAt.length, 5);
     for (let i = 1; i < renewedAt.length; i++) {
       const gap = renewedAt[i] - renewedAt[i - 1];
       assert(gap >= 479 && gap <= 481, `renewal ${i} came after ${gap} s`);
+      assert(
+        signed[i] !== signed[i - 1],
+        `renewal ${i} sent its last statement`,
+      );
     }
     assertEquals(session.closeError, undefined);
     assertEquals(client.isConnected(), true);
@@ -438,7 +496,13 @@ test("a ten-minute lease is renewed two minutes ahead of each expiry, over sever
     await client.close();
     time.restore();
   }
-});
+}
+
+test("a ten-minute lease is renewed two minutes ahead of each expiry, over several leases", () =>
+  leaseRenewals(principal()));
+
+test("a ten-minute lease of a key that is slow to sign is renewed two minutes ahead of each expiry", () =>
+  leaseRenewals(slowPrincipal()));
 
 test("a lease's renewal that falls due while the connection is down sends nothing, and the next connection authenticates the key", async () => {
   setModernCellRepConfig(true);
@@ -955,6 +1019,7 @@ function routedPeer(
   const log: { type: string; at: number; statement?: unknown }[] = [];
   const counts = new Map<string, number>();
   const waiting: (() => void)[] = [];
+  const statements = arrivals();
   const forNow = {
     error: {
       name: "AuthorizationError",
@@ -1001,6 +1066,7 @@ function routedPeer(
       );
     } else if (type === "connection.auth") {
       log.push({ type: "auth", at: Date.now(), statement: body.statement });
+      statements.arrive();
       respond(() =>
         refused(count) ? forNow : {
           ok: {
@@ -1028,6 +1094,8 @@ function routedPeer(
     log,
     /** The statements sent so far, in order. */
     auths: () => log.filter((e) => e.type === "auth"),
+    /** Settles when the statement numbered `statement` has come. */
+    statementSent: statements.arrived,
     /** Answers a hello that was left unanswered. */
     greet: () => p.raw(first),
     /** Sends the answers held back so far. */
@@ -1069,17 +1137,24 @@ async function tickUntil(
   for (let i = 0; i < steps && !done(); i++) await time.tickAsync(stepMs);
 }
 
-test("a pushed challenge's signature refused for now is sent again a second later, with no open waiting for it", async () => {
+/**
+ * Has a router refuse for now the statement answering a pushed challenge,
+ * and checks when `signing` sends it again and then renews it.
+ */
+async function refusedPushedChallenge(signing: SessionPrincipal) {
   setModernCellRepConfig(true);
   const time = new FakeTime(Date.UTC(2026, 9, 1));
-  const { p, log, auths, pushChallenge } = routedPeer((n) => n === 2);
+  const { p, log, auths, statementSent, pushChallenge } = routedPeer((n) =>
+    n === 2
+  );
+  const challenges = () => log.filter((e) => e.type === "challenge");
   const client = await connect({ transport: p.transport });
   try {
-    const session = await client.mount(identity.did(), {}, principal());
+    const session = await client.mount(identity.did(), {}, signing);
     // The mount is over, so no open waits for this signature and no session
     // retries when it is refused.
     pushChallenge();
-    await tickUntil(time, () => auths().length >= 2, 0, 40);
+    await statementSent(2);
     assertEquals(auths().length, 2);
     // The challenge cancelled the key's renewal. The refusal arms another
     // attempt, so the statement is sent once more, a second or more later.
@@ -1090,12 +1165,17 @@ test("a pushed challenge's signature refused for now is sent again a second late
     // A second, and the first step of the backoff on top of it: the
     // backoff's jitter is what keeps keys refused together apart.
     assert(sent[2].at - sent[1].at >= 1025, `${sent[2].at - sent[1].at} ms`);
-    assertEquals(log.filter((e) => e.type === "challenge").length, 0);
-    // Admitted, the key is renewed two minutes before its new lease ends.
+    assertEquals(challenges().length, 0);
+    // Admitted, the key is renewed two minutes before its new lease ends,
+    // by signing a challenge it asks for then. The clock stops at the end of
+    // the step in which the key asked, and stands still while it signs.
     await time.tickAsync(470_000);
-    await tickUntil(time, () => auths().length >= 4, 1000, 30);
-    assertEquals(auths().length, 4);
-    const gap = (auths()[3].at - sent[2].at) / 1000;
+    await tickUntil(time, () => challenges().length >= 1, 1000, 30);
+    assertEquals(challenges().length, 1);
+    await statementSent(4);
+    const renewal = auths()[3];
+    assert(renewal.statement !== sent[2].statement);
+    const gap = (renewal.at - sent[2].at) / 1000;
     assert(gap >= 479 && gap <= 481, `renewed after ${gap} s`);
     assertEquals(session.closeError, undefined);
     assertEquals(client.isConnected(), true);
@@ -1103,7 +1183,13 @@ test("a pushed challenge's signature refused for now is sent again a second late
     await client.close();
     time.restore();
   }
-});
+}
+
+test("a pushed challenge's signature refused for now is sent again a second later, with no open waiting for it", () =>
+  refusedPushedChallenge(principal()));
+
+test("a key whose signature over its renewal's challenge is slow is renewed two minutes before its lease ends", () =>
+  refusedPushedChallenge(slowPrincipal()));
 
 test("an attempt armed after a refusal for now waits for an authentication already under way", async (t) => {
   setModernCellRepConfig(true);
@@ -1117,9 +1203,12 @@ test("an attempt armed after a refusal for now waits for an authentication alrea
       const time = new FakeTime(Date.UTC(2026, 9, 1));
       // The answer to the third statement is held back, so that
       // authentication is still under way when the armed attempt comes due.
-      const { p, auths, pushChallenge, release } = routedPeer((n) => n === 2, {
-        held: (type, count) => type === "connection.auth" && count === 3,
-      });
+      const { p, auths, statementSent, pushChallenge, release } = routedPeer(
+        (n) => n === 2,
+        {
+          held: (type, count) => type === "connection.auth" && count === 3,
+        },
+      );
       const client = await connect({ transport: p.transport });
       try {
         await client.mount(identity.did(), {}, principal());
@@ -1129,7 +1218,7 @@ test("an attempt armed after a refusal for now waits for an authentication alrea
           await tickUntil(time, () => auths().length >= 2);
         } else {
           pushChallenge();
-          await tickUntil(time, () => auths().length >= 2, 0, 40);
+          await statementSent(2);
         }
         assertEquals(auths().length, 2);
         // A mount as the same key, made before the refused statement may be
@@ -1174,7 +1263,7 @@ test("a key released while a refusal for now is on its way is not authenticated 
       const time = new FakeTime(Date.UTC(2026, 9, 1));
       // The second statement's refusal is held back until the key is
       // released.
-      const { p, auths, pushChallenge, release } = routedPeer(
+      const { p, auths, statementSent, pushChallenge, release } = routedPeer(
         (n) => n === 2,
         { held: (type, count) => type === "connection.auth" && count === 2 },
       );
@@ -1186,7 +1275,7 @@ test("a key released while a refusal for now is on its way is not authenticated 
           await tickUntil(time, () => auths().length >= 2);
         } else {
           pushChallenge();
-          await tickUntil(time, () => auths().length >= 2, 0, 40);
+          await statementSent(2);
         }
         assertEquals(auths().length, 2);
         await client.release(identity.did());
@@ -1213,9 +1302,12 @@ test("a key released while its authentication is unanswered is not renewed when 
       const time = new FakeTime(Date.UTC(2026, 9, 1));
       // The second statement is admitted, but only after the key is
       // released.
-      const { p, auths, pushChallenge, release } = routedPeer(() => false, {
-        held: (type, count) => type === "connection.auth" && count === 2,
-      });
+      const { p, auths, statementSent, pushChallenge, release } = routedPeer(
+        () => false,
+        {
+          held: (type, count) => type === "connection.auth" && count === 2,
+        },
+      );
       const client = await connect({ transport: p.transport });
       try {
         await client.mount(identity.did(), {}, principal());
@@ -1224,7 +1316,7 @@ test("a key released while its authentication is unanswered is not renewed when 
           await tickUntil(time, () => auths().length >= 2);
         } else {
           pushChallenge();
-          await tickUntil(time, () => auths().length >= 2, 0, 40);
+          await statementSent(2);
         }
         assertEquals(auths().length, 2);
         await client.release(identity.did());
@@ -1283,7 +1375,7 @@ test("a lease's renewal signs a challenge of its own while a refused statement's
   // admitted late. 3 answers a pushed challenge and is refused for now. 4 is
   // a second mount's, refused for now. 5 is its resend, and from there on
   // nothing is answered.
-  const { p, auths, pushChallenge, release } = routedPeer(
+  const { p, auths, statementSent, pushChallenge, release } = routedPeer(
     (n) => n === 3 || n === 4,
     {
       held: (type, count) =>
@@ -1296,9 +1388,9 @@ test("a lease's renewal signs a challenge of its own while a refused statement's
     const key = namedSigner(identity.did());
     await client.mount(identity.did(), {}, key);
     await time.tickAsync(480_000);
-    await tickUntil(time, () => auths().length >= 2, 0, 40);
+    await statementSent(2);
     pushChallenge();
-    await tickUntil(time, () => auths().length >= 3, 0, 40);
+    await statementSent(3);
     assertEquals(auths().length, 3);
     // The renewal's lease is admitted now, so it is renewed 480 s from now.
     const fires = (Math.floor(Date.now() / 1000) + 600) * 1000 - 120_000;
@@ -1308,16 +1400,16 @@ test("a lease's renewal signs a challenge of its own while a refused statement's
     // refused for now, and it sends the statement again 1,025 ms later.
     await time.tickAsync(fires - 1100 - Date.now());
     const mount = settling(client.mount(elsewhere, {}, key));
-    await tickUntil(time, () => auths().length >= 4, 0, 40);
+    await statementSent(4);
     await time.tickAsync(1030);
-    await tickUntil(time, () => auths().length >= 5, 0, 40);
+    await statementSent(5);
     assertEquals(auths().length, 5);
     assertEquals(auths()[4].statement, auths()[3].statement);
     // The renewal comes due while that resend is unanswered. It must not
     // send the kept statement a second time: a router closes the
     // connection on a second statement for a challenge it has accepted.
     await time.tickAsync(fires - Date.now() + 5);
-    await tickUntil(time, () => auths().length >= 6, 0, 40);
+    await statementSent(6);
     assertEquals(auths().length, 6);
     assert(auths()[5].statement !== auths()[4].statement);
     assertEquals(mount, { settled: false });
@@ -1445,14 +1537,14 @@ test("two mounts as one key both resolve after a refusal for now of the statemen
 test("mounts waiting to send one refused statement all resolve when the connection drops first", async () => {
   setModernCellRepConfig(true);
   const time = new FakeTime(Date.UTC(2026, 9, 1));
-  const { p, log, auths } = routedPeer((n) => n === 1);
+  const { p, log, auths, statementSent } = routedPeer((n) => n === 1);
   const client = await connect({ transport: p.transport });
   try {
     // The first mount is refused and held. The second, made right after,
     // is the one that will send the refused statement again, a second
     // after the refusal; the third waits for the second's authentication.
     const mounts = [settling(client.mount(identity.did(), {}, principal()))];
-    await tickUntil(time, () => auths().length >= 1, 0, 40);
+    await statementSent(1);
     assertEquals(auths().length, 1);
     mounts.push(
       settling(client.mount(elsewhere, {}, principal())),
@@ -1485,13 +1577,15 @@ test("a refused statement whose wait outlasts its connection asks the next conne
   const time = new FakeTime(Date.UTC(2026, 9, 1));
   // Seven seconds: the refused statement may be sent again a second later,
   // and may not once that wait has run two seconds late.
-  const { p, log, auths } = routedPeer((n) => n === 1, { helloLife: 7 });
+  const { p, log, auths, statementSent } = routedPeer((n) => n === 1, {
+    helloLife: 7,
+  });
   const client = await connect({ transport: p.transport });
   try {
     // The first mount is refused and held. The second, made right after,
     // waits to send the refused statement again.
     const mounts = [settling(client.mount(identity.did(), {}, principal()))];
-    await tickUntil(time, () => auths().length >= 1, 0, 40);
+    await statementSent(1);
     mounts.push(settling(client.mount(elsewhere, {}, principal())));
     // The connection drops and comes back during that wait, and the wait
     // then runs late. Its statement belongs to the connection that is
@@ -1823,6 +1917,101 @@ test("a held mount that wakes between a drop and the next hello signs for the ne
   }
 });
 
+test("mounts sharing a key's authentication go on to the next connection when it drops while the key signs", async () => {
+  setModernCellRepConfig(true);
+  const time = new FakeTime(Date.UTC(2026, 9, 1));
+  const { p, log } = routedPeer(() => false);
+  // The key signs once the test lets it, the first time it is asked to.
+  const named = namedSigner(identity.did());
+  const asked = Promise.withResolvers<void>();
+  const signed = Promise.withResolvers<void>();
+  const signer: SessionPrincipal = {
+    ...named,
+    authorizeConnection: async (context) => {
+      asked.resolve();
+      await signed.promise;
+      return await named.authorizeConnection(context);
+    },
+  };
+  const client = await connect({ transport: p.transport });
+  try {
+    const first = settling(client.mount(identity.did(), {}, signer));
+    await asked.promise;
+    // A mount of another space as the same key waits for the signature
+    // already being made, rather than asking for one of its own.
+    const second = settling(client.mount(elsewhere, {}, signer));
+    await time.runMicrotasks();
+    // The signature is over the challenge of a connection that is gone, so
+    // neither mount sends it; both authenticate the key on the next one.
+    p.drop();
+    signed.resolve();
+    await tickUntil(time, () => first.settled && second.settled);
+    assertEquals(first, { settled: true });
+    assertEquals(second, { settled: true });
+    assertEquals(p.hellos(), 2);
+    assertEquals(log.map((e) => e.type), ["auth", "open", "open"]);
+  } finally {
+    await client.close();
+    time.restore();
+  }
+});
+
+test("a mount waiting for another key's challenge request opens when that request fails", async (t) => {
+  setModernCellRepConfig(true);
+  for (
+    const [failure, hellos, firstFailure] of [
+      // The first mount's request is lost with its connection, which fails
+      // that mount; the second waits for the next connection.
+      ["the connection drops", 2, "ConnectionError"],
+      // A refusal for now holds both mounts, which then ask again.
+      ["the router refuses it for now", 1, undefined],
+    ] as const
+  ) {
+    await t.step(failure, async () => {
+      const time = new FakeTime(Date.UTC(2026, 9, 1));
+      // The hello's challenge has expired, so the first key asks for one,
+      // and the answer to that request waits for the test.
+      const { p, log, release } = routedPeer(() => false, {
+        helloLife: 0,
+        held: (type, count) => type === "connection.challenge" && count === 1,
+        refusedToo: (type, count) =>
+          failure === "the router refuses it for now" &&
+          type === "connection.challenge" && count === 1,
+      });
+      const client = await connect({ transport: p.transport });
+      try {
+        const first = settling(
+          client.mount(identity.did(), {}, namedSigner(identity.did())),
+        );
+        await time.runMicrotasks();
+        // The second key waits for the first key's request rather than
+        // asking for a challenge of its own.
+        const second = settling(
+          client.mount(elsewhere, {}, namedSigner(elsewhere)),
+        );
+        await time.runMicrotasks();
+        assertEquals(log.map((e) => e.type), ["challenge"]);
+        if (failure === "the connection drops") p.drop();
+        else release();
+        await tickUntil(time, () => first.settled && second.settled);
+        assertEquals(
+          first.failure instanceof Error ? first.failure.name : undefined,
+          firstFailure,
+        );
+        assertEquals(second, { settled: true });
+        assertEquals(p.hellos(), hellos);
+        assertEquals(
+          log.filter((e) => e.type === "open").length,
+          firstFailure === undefined ? 2 : 1,
+        );
+      } finally {
+        await client.close();
+        time.restore();
+      }
+    });
+  }
+});
+
 /** The DIDs of `count` keys no other test uses. */
 const manyKeys = (count: number) =>
   Promise.all(
@@ -2037,14 +2226,14 @@ test("a mount held after a refusal for now ends when its caller cancels it or th
 test("a mount cancelled while its refused statement waits sends nothing more", async () => {
   setModernCellRepConfig(true);
   const time = new FakeTime(Date.UTC(2026, 9, 1));
-  const { p, log, auths } = routedPeer((n) => n === 1);
+  const { p, log, auths, statementSent } = routedPeer((n) => n === 1);
   const client = await connect({ transport: p.transport });
   try {
     const caller = new AbortController();
     const mount = settling(
       client.mount(identity.did(), {}, principal(), caller.signal),
     );
-    await tickUntil(time, () => auths().length >= 1, 0, 40);
+    await statementSent(1);
     assertEquals(mount, { settled: false });
     // Half a second into the wait the caller gives the mount up and
     // releases its key.
@@ -2067,13 +2256,13 @@ test("a mount cancelled while its refused statement waits sends nothing more", a
 test("a mount cancelled while its key is being authenticated sends no open", async () => {
   setModernCellRepConfig(true);
   const time = new FakeTime(Date.UTC(2026, 9, 1));
-  const { p, log, auths } = routedPeer((n) => n === 1);
+  const { p, log, auths, statementSent } = routedPeer((n) => n === 1);
   const client = await connect({ transport: p.transport });
   try {
     // The first mount is refused and held. The second, made right after,
     // is the one waiting to send the refused statement again.
     const first = settling(client.mount(identity.did(), {}, principal()));
-    await tickUntil(time, () => auths().length >= 1, 0, 40);
+    await statementSent(1);
     const caller = new AbortController();
     const second = settling(
       client.mount(elsewhere, {}, principal(), caller.signal),
