@@ -1,10 +1,12 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 import {
   type JobNews,
   jobNewsOf,
   JobTracker,
   newsOf,
   outcomeOf,
+  recentKindsOf,
   type RunNews,
   runNewsOf,
 } from "./runner-jobs.ts";
@@ -204,6 +206,17 @@ describe("runner-jobs", () => {
 
           expect(tracker.take(runningNews(1, { runner: "ci-mac-01-3" }))).toBe(true);
           expect(tracker.jobs.get(1)?.runner).toBe("ci-mac-01-3");
+        });
+
+        it("keeps the runner of a running job when later news that it runs names none", () => {
+          const tracker = new JobTracker();
+          tracker.take(runningNews(1));
+          tracker.take(jobNews(2));
+
+          tracker.take(runningNews(1, { runner: null }));
+          tracker.take(runningNews(2, { runner: "" }));
+          expect(tracker.jobs.get(1)?.runner).toBe("ci-mac-01-2");
+          expect(tracker.jobs.get(2)?.runner).toBeNull();
         });
 
         it("ends a held job that completes, returning `true`, and notes how it ended", () => {
@@ -415,46 +428,185 @@ describe("runner-jobs", () => {
         });
       });
 
-      describe("replace()", () => {
-        it("holds only the jobs of the news given, and still knows how jobs ended", () => {
+      describe("forget()", () => {
+        it("forgets every job held, and still knows how jobs ended", () => {
           const tracker = new JobTracker();
           tracker.take(runningNews(1));
           tracker.take(jobNews(2, { status: "completed", conclusion: "failure" }));
 
-          tracker.replace([jobNews(3, { runId: 200 }), runningNews(4, { runId: 300 })]);
-          expect([...tracker.jobs.keys()].sort()).toEqual([3, 4]);
+          tracker.forget();
+          expect(tracker.jobs.size).toBe(0);
           expect(tracker.outcome(2)).toBe("failed");
           expect(tracker.take(runningNews(2))).toBe(false);
+          expect(tracker.take(runningNews(1))).toBe(true);
         });
 
-        it("keeps the jobs `keep` picks out, and the attempts of their runs", () => {
+        it("forgets only the jobs `drop` picks out, and keeps the attempts of every run", () => {
           const tracker = new JobTracker();
           tracker.take(jobNews(1, { attempt: 2 }));
-          tracker.take(jobNews(2, { runId: 200 }));
+          tracker.take(jobNews(2, { runId: 200, attempt: 2 }));
 
-          tracker.replace([jobNews(3, { runId: 300 })], (job) => job.runId === 100);
-          expect([...tracker.jobs.keys()]).toEqual([1, 3]);
-          expect(tracker.take(jobNews(4, { attempt: 1 }))).toBe(false);
-          expect(tracker.take(jobNews(5, { runId: 200, attempt: 1 }))).toBe(true);
-          expect([...tracker.jobs.keys()]).toEqual([1, 3, 5]);
-        });
-
-        it("keeps which attempt of each run is the latest", () => {
-          const tracker = new JobTracker();
-          tracker.take(runNews(100, { attempt: 2 }));
-
-          tracker.replace([jobNews(1, { attempt: 1 }), jobNews(2, { attempt: 2 })]);
-          expect([...tracker.jobs.keys()]).toEqual([2]);
+          tracker.forget((job) => job.runId === 200);
+          expect([...tracker.jobs.keys()]).toEqual([1]);
+          expect(tracker.take(jobNews(3, { attempt: 1 }))).toBe(false);
+          expect(tracker.take(jobNews(4, { runId: 200, attempt: 1 }))).toBe(false);
+          expect(tracker.take(jobNews(5, { runId: 200, attempt: 2 }))).toBe(true);
+          expect([...tracker.jobs.keys()]).toEqual([1, 5]);
         });
 
         it("keeps which runs have finished, so that late news of a job of one is taken for nothing", () => {
           const tracker = new JobTracker();
           tracker.take(runNews(100, { status: "completed", conclusion: "success" }));
 
-          tracker.replace([]);
+          tracker.forget();
           expect(tracker.take(jobNews(1))).toBe(false);
           expect(tracker.take(jobNews(2, { runId: 200 }))).toBe(true);
           expect([...tracker.jobs.keys()]).toEqual([2]);
+        });
+      });
+
+      describe("recent()", () => {
+        const NOW = Date.parse("2026-11-24T12:00:00Z");
+
+        it("returns the kind of each job that left, with the runner group it was in and when it left", () => {
+          using time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(runningNews(1, { runnerGroup: "cf-mac" }));
+          tracker.take(jobNews(2));
+          time.tick(1000);
+
+          tracker.take(runningNews(1, { runnerGroup: "cf-mac", status: "completed", conclusion: "success" }));
+          expect(tracker.recent()).toEqual([
+            { owner: "acme", labels: ["self-hosted", "cf-mac"], runnerGroup: "cf-mac", at: NOW + 1000 },
+          ]);
+        });
+
+        it("returns one kind for jobs asking for the same labels in any order and case, as the last of them left", () => {
+          using time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(jobNews(1, { labels: ["self-hosted", "Linux"] }));
+          tracker.take(jobNews(2, { labels: ["linux", "self-hosted"] }));
+          tracker.take(jobNews(3, { labels: ["linux"] }));
+
+          tracker.take(jobNews(1, { status: "completed", conclusion: "cancelled" }));
+          time.tick(1000);
+          tracker.take(jobNews(2, { status: "completed", conclusion: "cancelled" }));
+          expect(tracker.recent()).toEqual([
+            { owner: "acme", labels: ["linux", "self-hosted"], runnerGroup: null, at: NOW + 1000 },
+          ]);
+        });
+
+        it("returns the kinds of jobs dropped by `forget()`, by a later attempt of their run, and by their run ending", () => {
+          using _time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(jobNews(1, { labels: ["a"] }));
+          tracker.take(jobNews(2, { labels: ["b"], runId: 200 }));
+          tracker.take(jobNews(3, { labels: ["c"], runId: 300 }));
+          tracker.take(jobNews(4, { labels: ["d"], runId: 400 }));
+
+          tracker.forget((job) => job.id === 1);
+          tracker.take(jobNews(5, { labels: ["e"], runId: 200, attempt: 2 }));
+          tracker.take(runNews(300, { status: "completed", conclusion: "success" }));
+          expect(tracker.recent().map((kind) => kind.labels)).toEqual([["a"], ["b"], ["c"]]);
+        });
+
+        it("keeps the runner group a kind was known to use when its last job left knowing none", () => {
+          using _time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(runningNews(1, { labels: ["big"], runnerGroup: "cf-hosted" }));
+          tracker.take(jobNews(2, { labels: ["big"] }));
+          tracker.take(jobNews(3, { labels: ["small"] }));
+
+          tracker.forget();
+          expect(tracker.recent().map((kind) => [kind.labels, kind.runnerGroup])).toEqual([
+            [["big"], "cf-hosted"],
+            [["small"], null],
+          ]);
+        });
+
+        it("keeps apart kinds that ask for no labels by the runner group they ask for", () => {
+          using _time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(jobNews(1, { labels: [], runnerGroup: "signers" }));
+          tracker.take(jobNews(2, { labels: [], runnerGroup: "builders" }));
+
+          tracker.forget();
+          expect(tracker.recent().map((kind) => kind.runnerGroup)).toEqual(["signers", "builders"]);
+        });
+
+        it("takes in kinds remembered elsewhere, keeping the later of each, as having left no later than now, with the runner group known", () => {
+          let now = 10_000;
+          const tracker = new JobTracker(() => now);
+          tracker.take(runningNews(1, { labels: ["big"], runnerGroup: "cf-hosted" }));
+          tracker.forget();
+          now = 20_000;
+
+          tracker.remember([
+            { owner: "acme", labels: ["big"], runnerGroup: null, at: 15_000 },
+            { owner: "acme", labels: ["late"], runnerGroup: null, at: 99_000 },
+            { owner: "acme", labels: ["early"], runnerGroup: null, at: 5_000 },
+          ]);
+          tracker.remember([{ owner: "acme", labels: ["early"], runnerGroup: "x", at: 4_000 }]);
+          expect(tracker.recent()).toEqual([
+            { owner: "acme", labels: ["big"], runnerGroup: "cf-hosted", at: 15_000 },
+            { owner: "acme", labels: ["late"], runnerGroup: null, at: 20_000 },
+            { owner: "acme", labels: ["early"], runnerGroup: null, at: 5_000 },
+          ]);
+        });
+
+        it("returns the kind of a job that ran, as news of its end says, though it was not held, and not that of one that never ran", () => {
+          using _time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+
+          tracker.take(jobNews(1, { labels: ["ran"], runnerGroup: "cf-spot", status: "completed", conclusion: "success" }));
+          tracker.take(jobNews(2, { labels: ["skipped"], runnerGroup: "", status: "completed", conclusion: "skipped" }));
+          expect(tracker.recent()).toEqual([{ owner: "acme", labels: ["ran"], runnerGroup: "cf-spot", at: NOW }]);
+        });
+
+        it("returns `true` for the first news of the end of a job that ran and was not held, and notes its kind only then", () => {
+          using time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          const ended = jobNews(1, { labels: ["ran"], runnerGroup: "cf-spot", status: "completed", conclusion: "success" });
+
+          expect(tracker.take(ended)).toBe(true);
+          time.tick(1000);
+          expect(tracker.take(ended)).toBe(false);
+          expect(tracker.recent().map((kind) => kind.at)).toEqual([NOW]);
+        });
+
+        it("keeps no runner group from a kind whose day is over when a job of the kind that knows none leaves", () => {
+          let now = 10_000;
+          const tracker = new JobTracker(() => now);
+          tracker.take(runningNews(1, { labels: ["big"], runnerGroup: "cf-hosted" }));
+          tracker.forget();
+          now += JobTracker.recently;
+          tracker.take(jobNews(2, { labels: ["big"] }));
+          tracker.forget();
+
+          expect(tracker.recent().map((kind) => kind.runnerGroup)).toEqual([null]);
+        });
+
+        it("reads the time from the clock it is given", () => {
+          let now = 5_000;
+          const tracker = new JobTracker(() => now);
+          tracker.take(jobNews(1));
+          tracker.forget();
+
+          expect(tracker.recent().map((kind) => kind.at)).toEqual([5_000]);
+          now += JobTracker.recently;
+          expect(tracker.recent()).toEqual([]);
+        });
+
+        it("returns a kind until `recently` has passed since its last job left", () => {
+          using time = new FakeTime(NOW);
+          const tracker = new JobTracker();
+          tracker.take(jobNews(1));
+          tracker.forget();
+
+          time.tick(JobTracker.recently - 1);
+          expect(tracker.recent().length).toBe(1);
+          time.tick(1);
+          expect(tracker.recent()).toEqual([]);
         });
       });
 
@@ -471,6 +623,7 @@ describe("runner-jobs", () => {
           expect(snapshot.runs).toEqual([[100, 1, 0], [200, 1, 1], [300, 1, 0]]);
           expect(snapshot.pullRequests).toEqual([[100, 12]]);
           expect(snapshot.outcomes).toEqual([[2, "failed"]]);
+          expect(snapshot.recent).toEqual([]);
         });
 
         it("survives JSON unchanged", () => {
@@ -484,12 +637,27 @@ describe("runner-jobs", () => {
       });
 
       describe("restore()", () => {
+        it("takes in each kind of job as having left as long before by its own clock as by the clock of the tracker it came from", () => {
+          let now = 1_000_000;
+          const original = new JobTracker(() => now);
+          original.take(jobNews(1, { labels: ["linux"] }));
+          original.forget();
+          now += 60_000;
+
+          const restored = new JobTracker(() => 9_000_000);
+          restored.restore(original.snapshot());
+          expect(restored.recent().map((kind) => kind.at)).toEqual([9_000_000 - 60_000]);
+        });
+
         it("holds what the snapshot held, and acts as the tracker it came from did", () => {
+          using _time = new FakeTime(Date.parse("2026-11-24T12:00:00Z"));
           const original = new JobTracker();
           original.take(runNews(100, { pullRequest: 12 }));
           original.take(runningNews(1));
           original.take(runNews(200, { status: "completed", conclusion: "success" }));
           original.take(jobNews(5, { runId: 300, status: "completed", conclusion: "failure" }));
+          original.take(jobNews(6, { runId: 400, labels: ["linux"] }));
+          original.take(jobNews(6, { runId: 400, status: "completed", conclusion: "success" }));
 
           const restored = new JobTracker();
           restored.take(jobNews(9, { runId: 900 }));
@@ -498,6 +666,7 @@ describe("runner-jobs", () => {
           expect([...restored.jobs.keys()]).toEqual([1]);
           expect(restored.pullRequest(100)).toBe(12);
           expect(restored.outcome(5)).toBe("failed");
+          expect(restored.recent().map((kind) => kind.labels)).toEqual([["linux"]]);
           // Run 200 finished, so its jobs are refused; run 100 did not.
           expect(restored.take(jobNews(2, { runId: 200 }))).toBe(false);
           expect(restored.take(jobNews(3, { runId: 100 }))).toBe(true);
@@ -508,6 +677,12 @@ describe("runner-jobs", () => {
     });
 
     describe("static members", () => {
+      describe("recently", () => {
+        it("is a day", () => {
+          expect(JobTracker.recently).toBe(24 * 60 * 60_000);
+        });
+      });
+
       describe("remembered", () => {
         it("is 4000", () => {
           expect(JobTracker.remembered).toBe(4000);
@@ -564,6 +739,20 @@ describe("runner-jobs", () => {
           expect(tracker.outcome(oldest)).toBe("passed");
         });
       });
+    });
+  });
+
+  describe("recentKindsOf()", () => {
+    it("returns the entries of a list that have the shape of a kind of job, and leaves out the others", () => {
+      const kind = { owner: "acme", labels: ["linux"], runnerGroup: null, at: 5 };
+
+      expect(recentKindsOf([kind, { ...kind, runnerGroup: "cf-spot" }, { ...kind, labels: [1] }, { ...kind, at: "5" }, 7]))
+        .toEqual([kind, { ...kind, runnerGroup: "cf-spot" }]);
+    });
+
+    it("returns no kinds for a value that is not a list", () => {
+      expect(recentKindsOf({ owner: "acme", labels: [], runnerGroup: null, at: 5 })).toEqual([]);
+      expect(recentKindsOf(null)).toEqual([]);
     });
   });
 
