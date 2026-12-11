@@ -186,6 +186,16 @@ that `check.sh` and the `deno-setup` action both still read `mise.toml` rather
 than a hardcoded version, and that the action holds no version literal that
 disagrees with the pin.
 
+Every Deno on a machine shares one cache directory, unless `DENO_DIR` names
+another. A Deno of another version that opens one of its SQLite caches empties
+it: the type-check, fast-check, lint, format, module-analysis, and
+CommonJS-analysis caches, and V8's compiled-code cache. So where another
+repository on the same machine pins another version, each run of that
+repository's Deno makes the next labs command type-check, analyze, and compile
+everything again, and `cf` starts without compiled code. When the pin here
+changes, the pins of the other Common Fabric repositories worked on alongside
+this one, such as infra and web-weaver, should change with it.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository

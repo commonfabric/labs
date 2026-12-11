@@ -23,6 +23,10 @@ import { createDiffHighlighter, diffSource } from "../lib/view/diffedit.ts";
 import { renderFrame } from "../lib/view/render.ts";
 import { Session } from "../lib/view/session.ts";
 import { promptText } from "./view-helpers.ts";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 function press(s: Session, ...names: string[]): void {
   for (const name of names) {

@@ -9,6 +9,10 @@ import {
 import { diffSource } from "../../../lib/view/diffedit.ts";
 import type { Document } from "../../../lib/view/model.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../../../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../../../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 /** A diff of a Markdown file, which is colored from the whole file. */
 const OPENED = [

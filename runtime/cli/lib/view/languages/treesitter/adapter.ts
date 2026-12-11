@@ -260,10 +260,26 @@ export async function finishGrammarLoads(): Promise<boolean> {
 /** Load a grammar's runtime and parser, once per grammar. */
 export function prepareGrammar(grammar: TreeSitterGrammar): Promise<void> {
   if (loaded.has(grammar.id)) return Promise.resolve();
-  const started = loading.get(grammar.id);
+  return prepareParser(
+    grammar.id,
+    () => loadGrammarNow(grammar, grammar.wasmUrl()),
+  );
+}
+
+/**
+ * Runs `load`, which loads the parser of the language `id` names, once per
+ * identifier, as a grammar's load: {@link finishGrammarLoads} waits for it
+ * while it runs, and {@link onGrammarLoad}'s listeners hear when it ends. A
+ * language whose parser is not a Tree-sitter grammar loads it here.
+ */
+export function prepareParser(
+  id: string,
+  load: () => Promise<void>,
+): Promise<void> {
+  const started = loading.get(id);
   if (started !== undefined) return started;
-  const pending = loadGrammar(grammar);
-  loading.set(grammar.id, pending);
+  const pending = reportLoad(load);
+  loading.set(id, pending);
   unfinished.add(pending);
   pending.then(
     () => unfinished.delete(pending),
@@ -272,8 +288,8 @@ export function prepareGrammar(grammar: TreeSitterGrammar): Promise<void> {
   return pending;
 }
 
-async function loadGrammar(grammar: TreeSitterGrammar): Promise<void> {
-  const failed = await loadGrammarNow(grammar, grammar.wasmUrl()).then(
+async function reportLoad(load: () => Promise<void>): Promise<void> {
+  const failed = await load().then(
     () => undefined,
     (error: unknown) => ({ error }),
   );

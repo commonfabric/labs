@@ -8,10 +8,11 @@ import { orgLanguage } from "../../../../../lib/view/languages/org/language.ts";
 import { shellLanguage } from "../../../../../lib/view/languages/shell/language.ts";
 import type { Line, TokenClass } from "../../../../../lib/view/model.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../../../../../lib/view/languages/typescript/language.ts";
 
 // Source blocks are colored through their languages' synchronous entry
 // points, which show plain text until the language's parser has loaded.
-await prepareLanguages([shellLanguage]);
+await prepareLanguages([typeScriptLanguage, shellLanguage]);
 
 /** The source each colored line reconstructs. */
 function verbatim(lines: readonly Line[]): string {

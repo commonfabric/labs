@@ -30,9 +30,9 @@ import { xmlLanguage } from "../lib/view/languages/xml/language.ts";
 import type { Line, TokenClass } from "../lib/view/model.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
-// Shell and Python color through their synchronous entry points, which show
-// plain text until their parsers have loaded.
-await prepareLanguages([shellLanguage, pythonLanguage]);
+// TypeScript, shell and Python color through their synchronous entry points,
+// which show plain text until their parsers have loaded.
+await prepareLanguages([typeScriptLanguage, shellLanguage, pythonLanguage]);
 
 const SCRIPT_PATH = "bin/greet";
 
