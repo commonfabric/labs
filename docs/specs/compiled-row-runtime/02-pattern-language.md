@@ -201,12 +201,39 @@ State is declared by TypeScript types, and by nothing else.
   a field whose type includes `undefined`, and it reads as `undefined`. A
   field left out of an update is not changed by the update. A field that
   holds zero, `false`, or the empty string holds a value.
+- **LANG-96.** There is one empty value, `undefined`. A field that may
+  hold no value is written `note?: string` or `note: string | undefined`,
+  and the two mean the same. `null` is not a value of stored state: a row
+  type, a nested record in a row, an input, an output, an event's type,
+  and a query's parameters do not include `null`, and one that does is a
+  compile error that names the field and offers `| undefined`. An element
+  of a stored array is always a value, so its type includes neither
+  `undefined` nor `null`.
+- **LANG-97.** `null` is a value only in data from outside. The declared
+  type of a decoded value, of a connector's response, and of a request's
+  payload may include `null`, because JSON has it, and an opaque value
+  keeps whatever it held. In a handler and in a derived value such a
+  `null` is an ordinary JavaScript value, distinct from `undefined`:
+  `=== null`, `??`, and `?.` do what they do in JavaScript. To store it,
+  the code maps it to a value or to `undefined`, as `price ?? undefined`
+  does. A decoder gives `undefined` for a missing key where the declared
+  type allows it, gives `null` for a JSON null where the declared type
+  allows it, and refuses the input in every other case. It never turns
+  one into the other.
+- **LANG-98.** Two fields that both hold no value are equal under `===`,
+  as two `undefined` values are in JavaScript, in a filter, in a join's
+  condition, and in a grouping. The engine does not use SQL's comparison
+  with NULL, under which they would not be.
 - **LANG-18.** The result of a lookup is narrowed before a field that may
   itself hold no value is read through it. `mine?.note`, where `mine` may be
   absent and `note` may hold no value, is a compile error, because its
   result does not say which of the two was the case.
 - **LANG-19.** Creating a row is checked as a complete record: every field
-  with no default and no empty value is present. Changing a row is one
+  with no default and no empty value is present. A field may be left out
+  when its type includes `undefined` or it has a `Default`, and leaving it
+  out is the same as passing `undefined`. In an update the two differ: a
+  field left out is not changed, and a field given as `undefined` is
+  emptied. Changing a row is one
   assignment per field, or `Object.assign(row, patch)` with a patch whose
   type is `Partial` of the row type.
 - **LANG-20.** A natural key, such as an order number a person types,
@@ -864,9 +891,6 @@ implementation plan sets out.
 - **The spellings of the added names.** `Statement`, `issuer`, `remove`,
   `Writable`, and the collection's insert and move methods are placeholders.
   The survey settles them.
-- **One empty value.** LANG-17 uses `undefined` for a field with no value.
-  Whether `null` is also a field value, or appears only inside decoded
-  external data, is not decided.
 - **A comparison function for strings.** JavaScript's only function that
   compares two strings is `localeCompare`, which is excluded. A comparator
   can be written with `<` and `>`, which compare by code point (LANG-75).

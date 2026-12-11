@@ -89,10 +89,10 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Tests.** A deliberately misformatted file and a clippy warning each fail
   the workflow.
 - **Out of scope.** Any engine code.
-- **Rules.** The ceiling on the WebAssembly build's size (CORE-17) is
-  proposed here from the cold-open target and the bytes the first screen
-  already carries, and the owner agrees to it before M1 starts. The check
-  that enforces it exists from this package on.
+- **Rules.** The WebAssembly build's size, compressed and not, is
+  reported on every pull request from this package on, and fails nothing
+  (CORE-17). The build is made twice and the two are compared byte for
+  byte (CORE-18). The ceiling is set in [M8](m8-client.md).
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
@@ -117,9 +117,11 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
   machine and gives the procedure, and the test.
-- **Out of scope.** Choosing the machine. The owner chooses. This package
-  proposes candidates with their measured sync times.
-- **Done when.** The owner has chosen, and the test passes on that machine.
+- **Rules.** The machine is the host the controls of this milestone run
+  on. The document records its processor, memory, storage, operating
+  system, and the measured time of its sync call.
+- **Done when.** The document names the machine, and the test passes on
+  it.
 
 ### M0.7 Floors
 

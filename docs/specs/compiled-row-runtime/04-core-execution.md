@@ -131,15 +131,19 @@ browser (D1). Both builds are held to one result for one input.
   `exec`, the memory image of `store`, and `abi`. It does not contain the
   SQLite binding or the server host. A second WebAssembly build that adds
   `reference` exists for tests only.
-- **CORE-17.** The browser build has a size ceiling in bytes, which
-  [Client and rendering](09-client-and-rendering.md) sets as part of the
-  first screen's budget. Continuous integration fails a change that exceeds
-  it. The ceiling is not raised to make a change pass. It is a number that
-  is set, with the owner's agreement, before the first crate of the core
-  is written, from the bytes the cold-open target leaves for the build. It
-  is not the size the first build happens to have.
-- **CORE-18.** Continuous integration produces the WebAssembly build and
-  compares it, byte for byte, with the committed one.
+- **CORE-17.** The browser build's size in bytes, compressed and not, is
+  reported by continuous integration for every change, with the difference
+  from the base. Until the client milestone, the report fails nothing. The
+  ceiling is set then, with the owner's agreement, from the bytes the
+  cold-open target leaves for the build
+  ([Client and rendering](09-client-and-rendering.md)), and not from the
+  size the build happens to have. From then on continuous integration
+  fails a change that exceeds it, and the ceiling is not raised to make a
+  change pass.
+- **CORE-18.** Continuous integration builds the WebAssembly build twice,
+  from a pinned toolchain, and fails when the two differ in any byte. No
+  build is committed until the client milestone, which decides between a
+  committed build and a published build with its hash committed.
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
 
@@ -596,7 +600,19 @@ then evaluated as something else.
   zeros equal, strings by code point, integers and decimals by value, and
   false before true. Rows that are equal in every order key are ordered by
   their identifier's bytes, which is deterministic and carries no meaning.
-  Sorting is stable.
+  Sorting is stable. A field that holds no value comes after every value
+  of its type, in an ascending sort and in a descending one, as
+  `toSorted` places `undefined` whatever its comparator. An index key
+  therefore holds a leading mark that puts the rows with no value in a
+  range of their own, which a window reads last in either direction.
+  `null` has no place in an order: an order key, a grouping value, an
+  index key, and a distinct value are stored types and never hold it
+  (LANG-96), and ordering by an expression whose type includes `null` is a
+  compile error.
+- **CORE-105.** A value in the function representation has one of two
+  empty tags, `undefined` or `null`, and they are different values with
+  different canonical encodings. A field of a row has no tag for `null`:
+  its layout holds a value or a mark that it has none.
 
 **Data that changes.** Calendar and time zone operations, where the
 language has them, read a snapshot of the time zone database whose hash is
@@ -803,8 +819,10 @@ which CORE-20, CORE-21, and CORE-61 remove.
   only in the confidential item give the same outcome, label, and fuel. The
   same handler written with a lookup by a title field carries the labels of
   the titles of the rows considered.
-- **T-CORE-16. Size.** The shipped WebAssembly build is within its ceiling,
-  and equals the committed build byte for byte.
+- **T-CORE-16. Size.** Two builds of the WebAssembly build from one commit
+  are equal byte for byte, and each change reports the build's size. From
+  the client milestone on, the shipped build is within its ceiling and
+  equals the pinned one.
 
 ## Interfaces to other modules
 
@@ -848,16 +866,15 @@ verifier admits the derivation.
   plain-evaluation test compare strings with a supplied comparator and not
   with the engine's own `<`.
 - **Approximated mathematical functions.** Under CORE-84 the engine's result
-  can differ from a JavaScript engine's in the last place. Whether such a
-  function may decide membership or order in a view is not settled.
+  can differ from a JavaScript engine's in the last place. Such a function
+  may decide membership and order in a view: the one pinned implementation
+  gives the same bits in both builds, which is what a view needs. The
+  plain-evaluation test compares such results with a stated tolerance.
 - **The limits.** The fuel limit, the memory limit of a run, the size limit
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed
   starting points are a run of at most one millisecond on the reference
   hardware, 16 MiB per run, and 4 MiB per value.
-- **A committed WebAssembly build.** CORE-18 compares against a committed
-  binary. The alternative is to publish the build from continuous
-  integration and commit only its hash.
 - **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
   Whether a browser keeps rows across page loads is a question for
   [Client and rendering](09-client-and-rendering.md).

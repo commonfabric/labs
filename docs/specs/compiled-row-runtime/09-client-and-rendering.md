@@ -85,8 +85,9 @@ dedicated worker.
   one.
 - **CLIENT-12.** The size of the WebAssembly build on the wire, and the time
   from fetching it to its first entry, are budgets. CORE-17 enforces the size
-  as a ceiling in continuous integration, and the ceiling is not raised to
-  make a change pass. The JavaScript a client loads before its first screen,
+  as a ceiling in continuous integration from the client milestone on, and
+  reports it before then. The ceiling is not raised to make a change
+  pass. The JavaScript a client loads before its first screen,
   the kept components included, has a ceiling in bytes of its own,
   compressed and not, enforced the same way. The build is loaded with the
   shell, compiled while it
@@ -783,14 +784,12 @@ One further item is open. It is also in that table:
 
 - **The budget for the WebAssembly build.** The core holds the verifier, the
   executor, the kernel, and the operation library, so it is larger than an
-  interpreter alone. The ceiling on its compressed size is set before the
-  core is written (CORE-17), in
-  [M0](../../plans/compiled-row-runtime/m0-controls-and-floors.md), from
-  the cold-open target. Whether the core fits under it is not known until
-  [M1](../../plans/compiled-row-runtime/m1-core-foundations.md) builds it.
-  A core that does not fit is a result for the owner, and the ceiling is
-  not raised to fit it. The budget for the time to the first entry is
-  fixed after M1 measures it.
+  interpreter alone. Its size is reported from the first build on, and the
+  ceiling on its compressed size is set in
+  [M8](../../plans/compiled-row-runtime/m8-client.md) from the cold-open
+  target (CORE-17). A core that does not fit is a result for the owner, and
+  the ceiling is not raised to fit it. The budget for the time to the first
+  entry is fixed after M1 measures it.
 - **How many handlers can be predicted.** CLIENT-49 and CLIENT-50 predict a
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the

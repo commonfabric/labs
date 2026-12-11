@@ -628,7 +628,10 @@ separately.
 
 ## Open questions
 
-- The reference hardware is not chosen.
+- The reference hardware is the machine that
+  [M0.6](../../plans/compiled-row-runtime/m0-controls-and-floors.md)
+  records, with its measured sync. What it is on shared cloud storage is
+  the next question below.
 - Whether the 95th percentile of the durable event (4.0 ms) can hold on
   shared cloud storage is not known.
 - The size of the cap on machine-paced input, and the rate of the bound per

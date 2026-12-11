@@ -169,6 +169,9 @@ M8.9 needs M8.3 and M8.4. M8.7 last.
   from the hand-written plans of [M5.10](m5-rows-and-composition.md),
   because their member plans are generated and the language lane writes
   no source for them.
+- The ceiling on the WebAssembly build's size is set with the owner
+  (CORE-17) and enforced, and whether the build is committed or published
+  with its hash is decided (CORE-18).
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).

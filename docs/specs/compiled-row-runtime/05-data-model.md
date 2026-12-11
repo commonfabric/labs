@@ -67,7 +67,11 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
 - **DATA-7.** A field's type distinguishes three things: a field that holds
   no value, a field that holds a value, and, in an update, a field the update
   does not mention. A read of a row that does not exist is a fourth thing,
-  and it is not a row of empty fields.
+  and it is not a row of empty fields. A field has one way of holding no
+  value (LANG-96). `null` is not it and is never stored in a field. A
+  grouping value or a distinct value that is part of a cause (DATA-17) may
+  be "no value", which has its own canonical encoding there, and is never
+  `null`.
 - **DATA-56.** Creating a row always creates a new row. No operation creates
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
@@ -623,6 +627,15 @@ they typed.
 - **T-DATA-14. Three kinds of nothing.** A field holding no value, a field
   holding zero or the empty string, a field an update omits, and a row that
   does not exist are told apart through an outer join and through a handler.
+  A row created with a field left out and one created with it as
+  `undefined` are the same, and an update that gives `undefined` empties a
+  field that an update leaving it out does not touch. Rows with no value
+  in the order key come last ascending and descending, through an index
+  and through the recomputing evaluator. Two rows with no value in a field
+  join on it and fall in one group. A response with a JSON null and one
+  with the key missing decode to `null` and `undefined`, and a declared
+  type that allows neither refuses both. A row type that includes `null`
+  does not compile.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.
