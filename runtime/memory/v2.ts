@@ -2833,9 +2833,9 @@ export type EventAttentionResolveResult = {
 };
 
 /**
- * Most UTF-8 bytes a `pattern.lifecycle` message may take. A routed
- * connection bounds every request more tightly (`ROUTED_QUEUE_LIMIT`), and a
- * client holds a request to the smaller bound before sending it.
+ * Most UTF-8 bytes a `pattern.lifecycle` message may take. A connection can
+ * bound every request more tightly, and a client holds a request to the
+ * smaller bound before sending it.
  */
 export const PATTERN_LIFECYCLE_MAX_BYTES = 8 * 1024 * 1024;
 
@@ -2867,9 +2867,9 @@ export type PatternLifecycleRequest = {
 
 /**
  * Most UTF-8 bytes a `served` message may take on a direct connection, the
- * bound `pattern.lifecycle` has. A routed connection bounds every request
- * more tightly (`ROUTED_QUEUE_LIMIT`), and a client holds a request to the
- * smaller bound before sending it.
+ * bound `pattern.lifecycle` has. A connection can bound every request more
+ * tightly, and a client holds a request to the smaller bound before sending
+ * it.
  */
 export const SERVED_REQUEST_MAX_BYTES = PATTERN_LIFECYCLE_MAX_BYTES;
 

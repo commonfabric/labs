@@ -107,7 +107,10 @@ import {
 } from "./client-info.ts";
 import type { AppliedCommit } from "./engine.ts";
 import { logIncomingFrame, logOutgoingFrame } from "./frame-log.ts";
-import { memoryMessageFrameBytes } from "./message-compression.ts";
+import {
+  MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
+  memoryMessageFrameBytes,
+} from "./message-compression.ts";
 import {
   ROUTED_DEFAULT_SLOT_LIMIT,
   ROUTED_HOLDINGS_LIMIT,
@@ -910,13 +913,22 @@ export class Client {
   #cidBodyFetches = new Map<string, Promise<boolean>>();
   /**
    * The bounds one request is held to on this connection, which a watch
-   * set is staged in parts to fit and a commit past them is refused unsent:
-   * on a routed connection, the frame cap and the 4 MiB a request may take,
-   * in parts of 1 MiB; on a direct one, the server's slot limit on a client
-   * message, which is the one its `hello.ok` carries (`messageSlots`) or
-   * else the default.
+   * set is staged in parts to fit: on a routed connection, the frame cap and
+   * the 4 MiB a control message the router assembles may take, in parts of
+   * 1 MiB; on a direct one, the server's slot limit on a client message,
+   * which is the one its `hello.ok` carries (`messageSlots`) or else the
+   * default.
    */
   #requestLimits: PartLimits | undefined;
+  /**
+   * Most UTF-8 bytes any other request, such as a commit, may take sent
+   * whole, which one past it is refused unsent: on a routed connection, what
+   * the toolshed expands a streamed body to, since the router forwards one
+   * without reading it; on a direct one, the bytes of `#requestLimits`. The
+   * transport refuses, unsent, a routed body that still takes more than
+   * `ROUTER_BODY_BYTES` on the wire.
+   */
+  #requestBytes: number | undefined;
   /** The endpoint charges this limit after expanding grouped commit reads. */
   #messageSlots?: number;
   /** The split syncs whose last part has not arrived, by session. */
@@ -1104,9 +1116,7 @@ export class Client {
    * own where it declares one; `undefined` before the first handshake.
    */
   get requestBytesLimit(): number | undefined {
-    return this.#requestLimits === undefined
-      ? undefined
-      : wholeLimits(this.#requestLimits).bytes;
+    return this.#requestBytes;
   }
 
   /**
@@ -1118,7 +1128,11 @@ export class Client {
    */
   fitsOneRequest(encoded: string): boolean {
     return this.#requestLimits === undefined ||
-      payloadFits(encoded, wholeLimits(this.#requestLimits));
+      this.#requestBytes === undefined ||
+      payloadFits(encoded, {
+        bytes: this.#requestBytes,
+        values: this.#requestLimits.values,
+      });
   }
 
   /**
@@ -2549,6 +2563,7 @@ export class Client {
     this.#dropCidReferenceHolds();
     this.#syncPartAssembler.clear();
     this.#requestLimits = undefined;
+    this.#requestBytes = undefined;
     this.#transport.setMessageCompressionEnabled?.(false);
     this.#connectionEpoch += 1;
     this.#authenticated.clear();
@@ -2827,6 +2842,9 @@ export class Client {
             bytes: Number.MAX_SAFE_INTEGER,
             values: directSlots,
           };
+        this.#requestBytes = routed
+          ? MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES
+          : wholeLimits(this.#requestLimits).bytes;
         this.#helloPending.resolve();
         return;
       }
@@ -4134,8 +4152,8 @@ export class SpaceSession {
    *   before anything is sent: `lifecycle-unsupported` when the server does
    *   not advertise `patternLifecycle`, and `payload-too-large` when the
    *   request takes more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than
-   *   the connection takes in one request (`ROUTED_QUEUE_LIMIT` when
-   *   routed). A connection lost before the answer throws a
+   *   the connection takes in one request (`requestBytesLimit`). A
+   *   connection lost before the answer throws a
    *   `ConnectionError`, and the verb's outcome is then unknown.
    */
   async runPatternLifecycle(

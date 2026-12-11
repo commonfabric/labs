@@ -11,6 +11,7 @@ import {
   MAX_UNTRUSTED_MESSAGE_SLOTS,
 } from "@commonfabric/memory/v2";
 import { Runtime } from "@commonfabric/runner";
+import { MAX_BLOB_RECORD_BYTES } from "@commonfabric/runner/blob-record";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
 import {
   afterAll,
@@ -245,7 +246,7 @@ describe("Blob Routes", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Content-Length": String(10 * 1024 * 1024 + 1),
+        "Content-Length": String(MAX_BLOB_RECORD_BYTES + 1),
       },
       body: "not decoded",
     });
@@ -279,8 +280,10 @@ describe("Blob Routes", () => {
     expect(post.status).toBe(413);
     expect(await post.text()).toBe("Blob payload too large");
     expect(cancelled).toBe(true);
-    // Ten full chunks fit; the eleventh crosses the limit and is the last.
-    expect(pulled).toBeLessThanOrEqual(12);
+    // Full chunks fit up to the limit; the next crosses it and is the last.
+    expect(pulled).toBeLessThanOrEqual(
+      MAX_BLOB_RECORD_BYTES / chunk.length + 2,
+    );
   });
 
   it("returns 400 for an upload with no body", async () => {

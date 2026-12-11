@@ -22,21 +22,23 @@ export const MAX_BLOB_FILE_NAME_BYTES = 1024;
 /**
  * The most bytes a blob record may take in its JSON encoding (see
  * {@link encodedBlobRecordBytes}), which carries the bytes as unpadded
- * base64url: a record of about 7.86 MB of bytes, with a short name and media
- * type, fits.
+ * base64url, four characters for every three bytes: a record of just under
+ * 60 MiB of bytes, with a short name and media type, fits.
  *
- * An upload is refused above this before anything is sent. The bound is well
- * under what one commit can carry on a direct memory connection, which refuses
- * a message over 64 MiB by closing the socket. A direct connection declares no
- * bound of its own, so the memory client then sends the same commit again on
- * each new connection: a record of 64 MiB of incompressible bytes takes the
- * connection down again and again, for up to two minutes, before its commit
- * fails. A routed connection takes 4 MiB in one request
- * (`ROUTED_QUEUE_LIMIT`), and the memory client refuses a commit past what its
- * connection takes, unsent, so there an upload of a record past about 4 MiB is
- * refused that way.
+ * An upload is refused above this before anything is sent. A commit is
+ * compressed for the wire, and incompressible bytes, the worst case, come
+ * back from base64url to about their own size: 60 MiB of them take about
+ * 61.9 MiB on a routed connection, under the 64 MiB a routed message may take
+ * (`ROUTER_BODY_BYTES`), and about 60.3 MiB on a direct one, under the 64 MiB
+ * message Deno's WebSocket server accepts. On a routed connection the memory
+ * client refuses, unsent, a commit that takes more than its bound on the wire.
+ * A direct connection declares no bound of its own, and closes the socket on a
+ * larger message, so the memory client then sends the same commit again on
+ * each new connection, for up to two minutes, before its commit fails; that
+ * happens only to a commit sent uncompressed, on a connection that did not
+ * negotiate compression.
  */
-export const MAX_BLOB_RECORD_BYTES = 10 * 1024 * 1024;
+export const MAX_BLOB_RECORD_BYTES = 80 * 1024 * 1024;
 
 /** The extension a blob of each of these media types is served under. */
 const DEFAULT_SUFFIX_BY_TYPE: Record<string, string> = {
