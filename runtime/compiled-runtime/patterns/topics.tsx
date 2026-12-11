@@ -1620,6 +1620,14 @@ export const activeTopicsWindow = defineView(
     .topK("lastActivitySeq", "desc", 50),
 );
 
+/** `O(1)` board sequence watermark (`top/1..top/N`) backed by `Counters`. */
+export const boardStatsView = defineView(
+  "boardStatsView",
+  scan(Counters)
+    .filter((c) => c.counterKey === TOPIC_SEQ_KEY)
+    .topK("nextValue", "desc", 1),
+);
+
 /** Zero-skip fast-path public-only Topics board window (`K = 50`). */
 export const publicTopicsWindow = defineView(
   "publicTopicsWindow",
@@ -1820,9 +1828,25 @@ export default pattern(() => {
         >
           <cf-hstack justify="between" align="center" gap="3">
             <cf-profile-badge $profile={profileWish.result} />
-            <cf-badge variant="outline" color="neutral" size="sm">
-              {"Active Topics: " + viewCount(activeTopicsWindow)}
-            </cf-badge>
+            <cf-each
+              view={boardStatsView}
+              key="counterKey"
+              empty={
+                <cf-badge variant="outline" color="neutral" size="sm">
+                  {"Showing " + viewCount(activeTopicsWindow) + " Topics"}
+                </cf-badge>
+              }
+            >
+              {(stats: ViewRow<typeof boardStatsView>) => (
+                <cf-badge variant="outline" color="neutral" size="sm">
+                  {"Showing " +
+                    viewCount(activeTopicsWindow) +
+                    " of " +
+                    stats.nextValue +
+                    " Topics"}
+                </cf-badge>
+              )}
+            </cf-each>
           </cf-hstack>
 
           {uiState("viewMode", "board") === "board"
@@ -1882,6 +1906,28 @@ export default pattern(() => {
                     </cf-hstack>
                   </cf-vstack>
                 </cf-card>
+
+                <cf-hstack gap="2" align="center">
+                  <cf-input
+                    placeholder="Jump to topic (e.g. top/1, top/500, top/4222)"
+                    value={uiState("jumpTopicDraft", "")}
+                    oncf-input={bindUiState("jumpTopicDraft")}
+                  />
+                  <cf-button
+                    color="neutral"
+                    variant="outline"
+                    size="md"
+                    onClick={setUiState({
+                      selectedTopicId: uiState("jumpTopicDraft", "top/1"),
+                      viewMode: "detail",
+                      editingTitle: "",
+                      editingBody: "",
+                      editingCommentId: "",
+                    })}
+                  >
+                    Open Topic
+                  </cf-button>
+                </cf-hstack>
 
                 <div className="cf-feed-scroll">
                   <cf-vstack gap="3">
@@ -2436,6 +2482,7 @@ export default pattern(() => {
       </cf-theme>
     ),
     activeTopicsWindow,
+    boardStatsView,
     publicTopicsWindow,
     selectedTopicView,
     topicLinksView,
