@@ -529,6 +529,9 @@ fn first_reply(
     }
     let program = &db.programs[workload];
     reply["descriptor"] = source::describe(workload, program)?;
+    if let Some(stage) = &program.session_plan {
+        reply["sessionDefaults"] = stage.default_view(actor)?;
+    }
     if db.supports_room_directory(workload)? {
         reply["roomDirectory"] = json!(true);
     }
@@ -707,6 +710,14 @@ async fn changes(State(app): State<App>, headers: HeaderMap) -> Result<Response>
 #[derive(serde::Deserialize)]
 struct PlanQuery {
     digest: Option<String>,
+    stage: Option<PlanStage>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PlanStage {
+    Host,
+    Session,
 }
 
 async fn plan(
@@ -725,7 +736,17 @@ async fn plan(
                     .is_none_or(|digest| digest == &entry.digest)
             })
             .ok_or_else(|| Failure::new(404, "Unknown plan"))?;
-        Ok(Json(entry.plan.clone()))
+        let plan = match query.stage.unwrap_or(PlanStage::Host) {
+            PlanStage::Host => &entry.plan,
+            PlanStage::Session => {
+                &entry
+                    .session_plan
+                    .as_ref()
+                    .ok_or_else(|| Failure::new(404, "Unknown session plan"))?
+                    .source
+            }
+        };
+        Ok(Json(plan.clone()))
     })
     .await
 }
@@ -746,7 +767,7 @@ async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     if !app.space_name.is_empty()
         && key
             .strip_prefix('/')
-            .and_then(first_document_workload)
+            .and_then(|path| app.db.first_document_target(path))
             .is_some()
     {
         return address_shell(State(app), request).await;
@@ -780,10 +801,10 @@ async fn address_shell(State(app): State<App>, request: Request) -> Result<Respo
     };
     let first_request = if request.method() == axum::http::Method::GET
         && request.uri().query().is_none()
-        && let Some(workload) = suffix.and_then(first_document_workload)
+        && let Some(target) = suffix.and_then(|path| app.db.first_document_target(path))
         && let Some(token) = cookie(request.headers(), &app.cookie_name)
     {
-        Some((workload, token))
+        Some((target, token))
     } else {
         // Hint only simple canonical startup slugs. Hyphenated and encoded
         // addresses use the browser's normal parser and fetch.
@@ -806,13 +827,21 @@ async fn address_shell(State(app): State<App>, request: Request) -> Result<Respo
     let policy =
         HeaderValue::from_str(&CONTENT_POLICY.replace("base-uri 'none'", "base-uri 'self'"))
             .map_err(Failure::internal)?;
-    if let Some((workload, token)) = first_request
+    if let Some(((workload, item), token)) = first_request
         && let Ok(Some(data)) = app
             .with_store(move |db| {
                 let Some(actor) = db.principal(Some(&token))? else {
                     return Ok(None);
                 };
-                let frame = first_reply(db, &workload, &actor, None, None)?;
+                if item.is_some()
+                    && !matches!(
+                        db.programs.get(&workload).and_then(|p| p.item_key),
+                        Some(store::ItemKey::Number)
+                    )
+                {
+                    return Ok(None);
+                }
+                let frame = first_reply(db, &workload, &actor, None, item)?;
                 Ok(Some(json!({ "workload": workload, "frame": frame })))
             })
             .await
@@ -821,7 +850,7 @@ async fn address_shell(State(app): State<App>, request: Request) -> Result<Respo
         let json = data.to_string().replace('<', "\\u003c");
         write!(
             &mut head,
-            r#"<script type="application/json" id="row-first-document">{json}</script>"#,
+            r#"<link rel="modulepreload" href="./src/render/installed.js"><script type="application/json" id="row-first-document">{json}</script>"#,
         )
         .expect("write first screen");
     }

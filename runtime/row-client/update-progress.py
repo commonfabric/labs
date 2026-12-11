@@ -68,7 +68,7 @@ P A served authored nearest query was tested with 100,000 visible and 100,000 hi
 P Kept rows have stable keys and grouped reads; the complete collection contract remains open.
 """,
     "m5": """
-P A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
+P A tab-local String, Boolean or Integer can hold a literal default. Two tabs with the same session cookie kept independent drafts and generated zero durable rows or receipts. A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.
 P The operator can link a child from a separately compiled, installed provider by digest and field IDs. An installed reader can bind a typed query from a separately installed same-space provider, keep distinct per-viewer parameters, and follow live changes. Reference inputs and cross-space or protected query grants remain open.
 D An item keeps its bound action across reordering and refuses another actor.
 P Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.
@@ -97,7 +97,7 @@ P An authored write report identifies the source read and destination, calls the
 P Four workloads compile from source; full census and target qualification remain open.
 """,
     "m8": """
-P Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.
+P Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. A tab-local draft can render its default before downloading Wasm. Protected action evidence and full protocol qualification remain open.
 D The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.
 P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens. FabriChat and Photo Notebook share checked row-file controls. The notebook fixture covers upload ownership, image preview, downloads and revocation.
 P Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.
@@ -144,8 +144,8 @@ O The plan remains active until the production switch and retirement are complet
     "language": """
 D The four runnable workload sources are checked into row-patterns.
 D All four survey patterns import only the workspace authoring package. Type checks distinguish issuer, represented principal and writer, and express two alternative tasters with an expiry. Tokenizer and vector search examples agree with the generated vectors.
-P The checker diagnoses unsupported source locations within its current language subset.
-P The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,183 had a directly located diagnostic. Independent per-body verdicts remain open.
+P The checker collects source locations and suggested rewrites for host clock and randomness calls, timers, async code, exception handling and selected excluded library methods, including beside TypeScript errors. Other rules still stop at the first lowering error.
+P The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,237 had a directly located diagnostic. In 99 modules it also names excluded source constructs. Independent per-body verdicts remain open.
 P The language is specified with open constructs and authority decisions.
 P Operation vectors are checked in; implementation coverage is incomplete.
 D Trusted JavaScript runs the workload fixtures beside native and Wasm.

@@ -185,7 +185,7 @@ def build(snapshot, directory, binary, *, inherit_topic_classification=False):
                 upgrade = json.loads(subprocess.check_output(
                     [binary, "--upgrade-workload", database, "topics"], text=True,
                 ))
-                if (upgrade["from"], upgrade["to"], upgrade["lockRevision"]) != (PREDECESSOR, AUTHORED, 30):
+                if (upgrade["from"], upgrade["to"], upgrade["lockRevision"]) != (PREDECESSOR, AUTHORED, artifact["fieldLock"]["revision"]):
                     raise ValueError("The snapshot did not adopt the authored Topics clock")
                 report["activityClock"] = upgrade["to"]
             with server(binary, database) as origin:

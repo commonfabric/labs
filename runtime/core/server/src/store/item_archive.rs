@@ -90,6 +90,10 @@ impl Projection {
         self.output == other.output && self.fields == other.fields
     }
 
+    pub(super) fn present(&self, item: &Value) -> bool {
+        item.get(&self.output).is_some()
+    }
+
     pub(super) fn outputs(&self, name: &str) -> bool {
         self.output == name
     }

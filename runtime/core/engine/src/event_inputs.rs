@@ -45,26 +45,20 @@ fn compile_record(value: &Value, depth: usize, remaining: &mut usize) -> Result<
             "Event input shape exceeds its depth or field budget",
         ));
     }
-    fields
-        .iter()
-        .map(|(key, value)| {
-            if !name(key) {
-                return Err(invalid("Invalid event input field name"));
-            }
-            let value = record(value)?;
-            verify_keys(value, &["required", "shape"])?;
-            let required = field(value, "required")?
-                .as_bool()
-                .ok_or_else(|| invalid("Event input required must be Boolean"))?;
-            Ok((
-                key.clone(),
-                InputField {
-                    required,
-                    shape: compile_shape(field(value, "shape")?, depth + 1, remaining)?,
-                },
-            ))
-        })
-        .collect()
+    let mut compiled = EventFields::new();
+    for (key, value) in fields {
+        if !name(key) {
+            return Err(invalid("Invalid event input field name"));
+        }
+        let value = record(value)?;
+        verify_keys(value, &["required", "shape"])?;
+        let required = field(value, "required")?
+            .as_bool()
+            .ok_or_else(|| invalid("Event input required must be Boolean"))?;
+        let shape = compile_shape(field(value, "shape")?, depth + 1, remaining)?;
+        compiled.insert(key.clone(), InputField { required, shape });
+    }
+    Ok(compiled)
 }
 
 fn compile_shape(value: &Value, depth: usize, remaining: &mut usize) -> Result<Shape> {
@@ -282,19 +276,18 @@ impl Access {
         if path.len() > MAX_DEPTH {
             return Err(invalid("Event field path exceeds its depth budget"));
         }
-        let path = path
-            .iter()
-            .map(|part| {
-                part.as_str()
-                    .filter(|part| name(part))
-                    .map(str::to_owned)
-                    .ok_or_else(|| invalid("Invalid event field path"))
-            })
-            .collect::<Result<_>>()?;
+        let mut fields = Vec::with_capacity(path.len());
+        for part in path {
+            let field = part
+                .as_str()
+                .filter(|part| name(part))
+                .ok_or_else(|| invalid("Invalid event field path"))?;
+            fields.push(field.to_owned());
+        }
         Ok(Self {
             argument,
             callback,
-            path,
+            path: fields,
         })
     }
 

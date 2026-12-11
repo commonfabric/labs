@@ -96,6 +96,7 @@ export declare function publicReferenceLookup(
 export declare function publicRecordLookup(
   window: string,
   fields: readonly string[],
+  details?: { ownership?: "issuer"; activity?: string },
 ): void;
 
 /** Enables selection and reload of a declared public record. */

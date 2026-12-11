@@ -39,11 +39,10 @@ fn scalar(expr: &Expr, row: &Table) -> Option<&'static str> {
             FieldType::Boolean => Some("boolean"),
             FieldType::Json => None,
         },
-        Expr::Text(inner, crate::expression::TextOperation::Trim)
-            if scalar(inner, row) == Some("string") =>
-        {
-            Some("string")
-        }
+        Expr::Text(
+            inner,
+            crate::expression::TextOperation::Trim(commonfabric_core_oplib::text::TrimEnds::Both),
+        ) if scalar(inner, row) == Some("string") => Some("string"),
         Expr::Not(inner) if scalar(inner, row) == Some("boolean") => Some("boolean"),
         Expr::Eq(left, right) if scalar(left, row)? == scalar(right, row)? => Some("boolean"),
         Expr::If { test, yes, no } if scalar(test, row) == Some("boolean") => {
@@ -90,32 +89,6 @@ fn verified_callback(expr: &Expr, row: &Table) -> bool {
     }
 }
 
-// Existing hand-written plans keep their historical trim. Authored
-// flatMap calls share the checked ECMAScript white-space set.
-fn use_callback_trim(expr: Expr) -> Expr {
-    let visit = |child| Box::new(use_callback_trim(child));
-    match expr {
-        Expr::Text(value, crate::expression::TextOperation::Trim) => {
-            Expr::CallbackTrim(visit(*value))
-        }
-        Expr::Not(value) => Expr::Not(visit(*value)),
-        Expr::Eq(left, right) => Expr::Eq(visit(*left), visit(*right)),
-        Expr::If { test, yes, no } => Expr::If {
-            test: visit(*test),
-            yes: visit(*yes),
-            no: visit(*no),
-        },
-        Expr::Array(items) => Expr::Array(items.into_iter().map(use_callback_trim).collect()),
-        Expr::Object(fields) => Expr::Object(
-            fields
-                .into_iter()
-                .map(|(name, value)| (name, use_callback_trim(value)))
-                .collect(),
-        ),
-        unchanged => unchanged,
-    }
-}
-
 impl FlatMap {
     pub(super) fn compile(tables: &Tables, object: &Row) -> Result<Self> {
         crate::expression::verify_keys(object, &["$", "table", "callback", "limit", "kept"])?;
@@ -145,7 +118,7 @@ impl FlatMap {
         }
         Ok(Self {
             table: source.into(),
-            callback: use_callback_trim(callback),
+            callback,
             limit,
             kept,
         })

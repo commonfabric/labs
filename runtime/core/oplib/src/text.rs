@@ -44,9 +44,13 @@ pub fn utf8_length(value: &str) -> usize {
 // Walk to the first code point boundary at or after the UTF-16 position.
 #[inline(never)]
 fn utf8_boundary(value: &str, position: usize) -> (usize, usize) {
+    code_boundary(value.as_bytes(), position)
+}
+
+#[inline(never)]
+fn code_boundary(bytes: &[u8], position: usize) -> (usize, usize) {
     let mut units = 0;
     let mut boundary = 0;
-    let bytes = value.as_bytes();
     while units < position && boundary < bytes.len() {
         // A leading byte has zero, two, three, or four leading one bits.
         let leading_ones = bytes[boundary].leading_ones();
@@ -268,34 +272,29 @@ impl Text {
     /// Returns the numeric code unit, with absence representing JavaScript NaN.
     pub fn char_code_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u16>, Fault> {
         self.charge(fuel)?;
-        let index = integer(index);
-        Ok((index >= 0.0)
-            .then(|| self.unit_at(index as usize))
-            .flatten())
+        if self.ascii {
+            let index = integer(index);
+            return Ok((index >= 0.0)
+                .then(|| self.bytes.get(index as usize))
+                .flatten()
+                .copied()
+                .map(u16::from));
+        }
+        Ok(code_at(&self.bytes, index, false).map(|point| point as u16))
     }
 
     /// Returns the Unicode scalar or surrogate at a UTF-16 position.
     pub fn code_point_at(&self, index: f64, fuel: &mut Fuel) -> Result<Option<u32>, Fault> {
         self.charge(fuel)?;
-        let index = integer(index);
-        if index < 0.0 {
-            return Ok(None);
-        }
-        let position = index as usize;
         if self.ascii {
-            return Ok(self.bytes.get(position).map(|&byte| u32::from(byte)));
+            let index = integer(index);
+            return Ok((index >= 0.0)
+                .then(|| self.bytes.get(index as usize))
+                .flatten()
+                .copied()
+                .map(u32::from));
         }
-        let units = self.to_utf16();
-        Ok(units.get(position..).and_then(|units| {
-            char::decode_utf16(units.iter().copied())
-                .next()
-                .map(|point| {
-                    point.map_or_else(
-                        |unpaired| u32::from(unpaired.unpaired_surrogate()),
-                        u32::from,
-                    )
-                })
-        }))
+        Ok(code_at(&self.bytes, index, true))
     }
 
     /// Returns a UTF-16 range, letting negative positions count from the end.
@@ -746,25 +745,58 @@ impl Text {
     }
 
     fn points(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        let mut rest = &self.bytes[..];
-        std::iter::from_fn(move || {
-            let &first = rest.first()?;
-            let (len, mask) = match first {
-                0x00..=0x7f => (1, 0x7f),
-                0xc2..=0xdf => (2, 0x1f),
-                0xe0..=0xef => (3, 0x0f),
-                _ => (4, 0x07),
-            };
-            let (bytes, next) = rest.split_at(len);
-            rest = next;
-            let point = bytes[1..]
-                .iter()
-                .fold(u32::from(first & mask), |point, &byte| {
-                    (point << 6) | u32::from(byte & 0x3f)
-                });
-            Some((point, bytes))
-        })
+        points(&self.bytes)
     }
+}
+
+/// Returns the UTF-16 code unit or Unicode code point at a numeric position.
+pub fn utf8_code_at(value: &str, index: f64, scalar: bool) -> Option<u32> {
+    code_at(value.as_bytes(), index, scalar)
+}
+
+fn code_at(bytes: &[u8], index: f64, scalar: bool) -> Option<u32> {
+    let index = integer(index);
+    if index < 0.0 {
+        return None;
+    }
+    let position = index as usize;
+    if position >= bytes.len() {
+        return None;
+    }
+    let (offset, units) = code_boundary(bytes, position);
+    if units > position {
+        return Some(
+            0xdc00
+                | (u32::from(bytes[offset - 2] & 0x0f) << 6)
+                | u32::from(bytes[offset - 1] & 0x3f),
+        );
+    }
+    let (point, _) = points(&bytes[offset..]).next()?;
+    Some(if scalar || point <= 0xffff {
+        point
+    } else {
+        0xd800 | ((point - 0x1_0000) >> 10)
+    })
+}
+
+fn points(mut rest: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    std::iter::from_fn(move || {
+        let &first = rest.first()?;
+        let (len, mask) = match first {
+            0x00..=0x7f => (1, 0x7f),
+            0xc2..=0xdf => (2, 0x1f),
+            0xe0..=0xef => (3, 0x0f),
+            _ => (4, 0x07),
+        };
+        let (bytes, next) = rest.split_at(len);
+        rest = next;
+        let point = bytes[1..]
+            .iter()
+            .fold(u32::from(first & mask), |point, &byte| {
+                (point << 6) | u32::from(byte & 0x3f)
+            });
+        Some((point, bytes))
+    })
 }
 
 fn find<T: Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Option<usize> {
@@ -862,9 +894,27 @@ fn integer(value: f64) -> f64 {
     if value.is_nan() { 0.0 } else { value.trunc() }
 }
 
-/// Trims ECMAScript white space from both ends of well-formed text.
-pub fn utf8_trim(value: &str) -> &str {
-    value.trim_matches(|point: char| is_whitespace(u32::from(point)))
+/// The ends from which to remove ECMAScript white space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrimEnds {
+    Both,
+    Start,
+    End,
+}
+
+/// Trims ECMAScript white space from well-formed text.
+pub fn utf8_trim(value: &str, ends: TrimEnds) -> &str {
+    let whitespace = |point: char| is_whitespace(u32::from(point));
+    let value = if ends == TrimEnds::End {
+        value
+    } else {
+        value.trim_start_matches(whitespace)
+    };
+    if ends == TrimEnds::Start {
+        value
+    } else {
+        value.trim_end_matches(whitespace)
+    }
 }
 
 /// Reports whether a code point belongs to ECMAScript white space or line terminators.

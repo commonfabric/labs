@@ -17,6 +17,12 @@ on this artifact. Snapshot imports stage the retained predecessor, import its
 archive, then adopt the current compiled handlers.
 [Authored Topics activity](playable/topics.tsx) ·
 [Upgrade and browser checks](../runtime/core/server/tests/topics_clock_upgrade.py).
+The selected-item declaration binds issuer ownership and the activity
+projection. The generic item route uses those declarations for the edit
+affordance and activity fields. The event still checks ownership on the server.
+Repair Cards exercises the same item detail with different relation and field
+names. Archive mutation guards and Web-link writes still depend on Topics
+services.
 
 The comments relation is issuer-owned. The writer session and the compiled
 topic-existence guard admit an append. Editing and retracting additionally

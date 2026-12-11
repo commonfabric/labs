@@ -22,15 +22,23 @@ async function checkTopics(page, origin, space) {
   const coldRequests = [];
   const recordCold = (request) => coldRequests.push(new URL(request.url()));
   page.on("request", recordCold);
-  const firstFrame = page.waitForResponse((response) =>
-    new URL(response.url()).pathname.endsWith("/api/first")
+  const response = await page.reload();
+  const frame = (await response.text()).match(
+    /<script type="application\/json" id="row-first-document">([^<]*)<\/script>/,
   );
-  await page.reload();
-  const first = await (await firstFrame).json();
-  assert.equal(first.itemDetail.item.key, "[1]");
+  if (space === "default") {
+    assert.equal(JSON.parse(frame[1]).frame.itemDetail.item.key, "[1]");
+  } else {
+    // A named-space alias sits outside the session cookie's path.
+    assert.equal(frame, null);
+  }
   await topicHeading(page, `${space} path topic 1`).waitFor();
   await page.locator('#connection[data-transport="scoped"]').waitFor();
   page.off("request", recordCold);
+  assert.equal(
+    coldRequests.some((url) => url.pathname.endsWith("/api/first")),
+    space !== "default",
+  );
   assert.equal(
     coldRequests.some((url) => url.pathname.endsWith("/api/item")),
     false,
@@ -107,7 +115,7 @@ async function run(origin, mode) {
     assert.equal(requests.includes(base + "src/address.js"), false);
     requests.length = 0;
     await checkTopics(page, origin, name);
-    assert.ok(requests.includes(base + "api/first"));
+    assert.equal(requests.includes(base + "api/first"), mode === "named");
     assert.ok(requests.includes(base + "api/item"));
     assert.ok(requests.includes(base + "src/address.js"));
     if (mode === "named") {

@@ -11,7 +11,7 @@ use crate::Result;
 #[derive(PartialEq, Eq)]
 pub(super) enum Stamp {
     WholeSpace(i64, Option<i64>),
-    IndexedTopics {
+    IndexedWindow {
         revision: i64,
         head: i64,
         floor: i64,
@@ -26,8 +26,8 @@ impl Stamp {
     pub(super) fn same_inputs(&self, current: &Self) -> bool {
         match (self, current) {
             (
-                Self::IndexedTopics { revision, .. },
-                Self::IndexedTopics {
+                Self::IndexedWindow { revision, .. },
+                Self::IndexedWindow {
                     revision: other, ..
                 },
             ) => revision == other,
@@ -37,12 +37,12 @@ impl Stamp {
 
     pub(super) fn below_history_floor(&self, current: &Self) -> bool {
         matches!((self, current),
-            (Self::IndexedTopics { head, .. }, Self::IndexedTopics { floor, .. }) if head < floor)
+            (Self::IndexedWindow { head, .. }, Self::IndexedWindow { floor, .. }) if head < floor)
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::WholeSpace(..) | Self::IndexedTopics { .. } => 0,
+            Self::WholeSpace(..) | Self::IndexedWindow { .. } => 0,
             Self::Inputs { digest, positions } => digest.len() + positions.len() * size_of::<i64>(),
         }
     }
@@ -82,10 +82,10 @@ pub(super) fn current(
     revision: i64,
     time: Option<i64>,
 ) -> Result<Stamp> {
-    if workload == "topics"
-        && scope.is_empty()
+    if scope.is_empty()
         && program.windows.is_some()
-        && super::topics_activity::supported(program)
+        && (program.activity_window.is_some()
+            || workload == "topics" && super::topics_activity::supported(program))
     {
         let (head, floor): (i64, i64) = db.query_row(
             "SELECT coalesce((SELECT max(sequence) FROM event_batches),0),
@@ -94,7 +94,7 @@ pub(super) fn current(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         // Both coordinates belong to the same database snapshot as the view inputs.
-        return Ok(Stamp::IndexedTopics {
+        return Ok(Stamp::IndexedWindow {
             revision,
             head: head.max(floor),
             floor,

@@ -497,7 +497,7 @@
     <header>
       <div>
         <div
-          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 51 · Live on Tailscale</span></div>
+          class="mast"><a href="/">← Demo workspace</a><a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR #10499</a><span>Build 52 · Live on Tailscale</span></div>
         <h1>Compiled row runtime</h1>
         <nav aria-label="On this page">
           <a href="#host-specialization">Remaining host code</a>
@@ -525,7 +525,7 @@
       <section id="host-specialization">
         <h2>Remaining host code</h2>
         <p
-          class="section-note">Serving Build 51. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
+          class="section-note">Serving Build 52. <strong>All four apps have some custom code</strong> when older-store compatibility is included. All four current screens render through the generic template renderer. The directory follows verified room admission. Several server services and compatibility paths still contain app code.</p>
         <table class="host-table">
           <thead>
             <tr>
@@ -543,7 +543,7 @@
             <tr>
               <th scope="row">Topics</th>
               <td><strong>Generic renderer.</strong> The Topics pattern renders board cards, search, discussion, links and related-topic choices. Older displays can still load the named adapter.</td>
-              <td>New and imported boards use compiled handlers to maintain activity order and comment counts. Snapshot import, some search enrichment, Web-link writes, archive-edit checks and historical indexes still use Topics services.</td>
+              <td>The active board declares who may edit an item and which activity fields its detail shows. New and imported boards maintain activity order in compiled handlers. Snapshot import, some search enrichment, Web-link writes, archive-edit checks and historical indexes still use Topics services.</td>
             </tr>
             <tr>
               <th scope="row">Home</th>
@@ -567,6 +567,7 @@
         <p
           class="section-note">Warm local medians. The discussion comparison uses 10,000 seeded comments. The handler measurement includes its durable receipt.</p>
         <dl class="timings">
+          <div><dt>Open a topic by number</dt><dd>129 <small>ms</small></dd><span>Navigation to visible title, down from 185 ms · 50 ms simulated network latency, eight opens per build</span></div>
           <div><dt>Topics discussion · 50 of 10,000 comments</dt><dd>1.65 <small>ms</small></dd><span>First HTTP page, 16.8 KB · full discussion 51.25 ms and 3.30 MB</span></div>
           <div><dt>Unique order check · 10,000 rows</dt><dd>4.98 <small>ms</small></dd><span>Matched handler request, down from 9.42 ms</span></div>
           <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
@@ -576,14 +577,21 @@
       </section>
       <section id="language-progress">
         <h2>Language capabilities and performance</h2>
-        <p>The row checker accepts <strong>40 / 40 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. The Build 50 census reported unresolved imports in 453 original modules. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-original-corpus.md">Read the census and its limits</a>.</p>
+        <p>The row checker accepts <strong>42 / 42 authored demos and samples</strong> and <strong>0 / 477 unchanged original modules</strong>. 445 originals still report unresolved imports. The checker named 276 excluded constructs across 99 originals. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Read the census and its limits</a>.</p>
         <ul>
           <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
           <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
           <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
           <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
         </ul>
-        <h3>New in Build 51</h3>
+        <h3>New in Build 52</h3>
+        <ul>
+          <li><strong>Keep a different draft in each tab.</strong> Open Tab Draft twice with the same login. Keep some text and toggle Preview in one tab. The other starts empty. Reload clears that tab’s draft. <a href="/default/tab-draft">Try Tab Draft</a> · <a href="/source/tab-draft">Read the source</a>.</li>
+          <li><strong>Open a topic by number.</strong> An existing session can get the item and its first discussion page in the initial document. The browser used zero extra first-frame or item fetches on a direct reload in the session’s cookie scope. <a href="/default/top/2884">Open topic 2884</a>.</li>
+          <li><strong>Read a character from a label.</strong> Handlers and projections can read UTF-16 code units or Unicode code points, and trim just one end of a string. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/base/pattern-compiler/test/fixtures/label-glyph.ts">Read the label pattern</a>.</li>
+          <li><strong>Find the calls an original pattern needs to change.</strong> The checker reported 124 calls to <code>Date.now</code>, 43 to <code>Math.random</code> and 31 locale comparisons across the original corpus. It can report several sites in a single pass alongside type errors.</li>
+        </ul>
+        <h3>Build 51</h3>
         <ul>
           <li><strong>Show the latest visits.</strong> Lunch Poll filters visits, sorts by recency and selects the fields to display before taking a page. In a separate thread fixture, an indexed hit used 28 SQLite VM steps at 100, 1,000 and 10,000 rows. <a href="/source/lunch_poll">Read the Lunch Poll pattern</a>.</li>
           <li><strong>Check a list supplied to a handler.</strong> A pattern can ask whether any route qualifies or every route is allowed using <code>some</code> and <code>every</code>. The callback stops once it knows the answer.</li>
@@ -901,7 +909,7 @@
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m5-rows-and-composition.md">Milestone acceptance criteria</a>
           <!-- package assessment -->
           <ol class="package-list" aria-label="M5 work packages">
-            <li><span class="package-id">M5.1</span><span class="package-copy"><b>Tests for composition</b> A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M5.1</span><span class="package-copy"><b>Tests for composition</b> A tab-local String, Boolean or Integer can hold a literal default. Two tabs with the same session cookie kept independent drafts and generated zero durable rows or receipts. A child reads its default without allocating a row. A public nested card has two scoped actions. Tests cover reordered parents, moving a child back, and reopening. Older placement tokens are refused. Removing the leaf retires its state.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M5.2</span><span class="package-copy"><b>Instances and bindings</b> The operator can link a child from a separately compiled, installed provider by digest and field IDs. An installed reader can bind a typed query from a separately installed same-space provider, keep distinct per-viewer parameters, and follow live changes. Reference inputs and cross-space or protected query grants remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M5.3</span><span class="package-copy"><b>State owned by a row</b> An item keeps its bound action across reordering and refuses another actor.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M5.4</span><span class="package-copy"><b>Collections of instances</b> Two people can give a shared row different private child state. A private write leaves the other viewer’s revision unchanged.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -947,8 +955,8 @@
           <ol class="package-list" aria-label="Language work packages">
             <li><span class="package-id">L.1</span><span class="package-copy"><b>Four patterns written in the language</b> The four runnable workload sources are checked into row-patterns.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">L.2</span><span class="package-copy"><b>The authoring types</b> All four survey patterns import only the workspace authoring package. Type checks distinguish issuer, represented principal and writer, and express two alternative tasters with an expiry. Tokenizer and vector search examples agree with the generated vectors.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
-            <li><span class="package-id">L.3</span><span class="package-copy"><b>The strict checker</b> The checker diagnoses unsupported source locations within its current language subset.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">L.4</span><span class="package-copy"><b>The census</b> The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,183 had a directly located diagnostic. Independent per-body verdicts remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.3</span><span class="package-copy"><b>The strict checker</b> The checker collects source locations and suggested rewrites for host clock and randomness calls, timers, async code, exception handling and selected excluded library methods, including beside TypeScript errors. Other rules still stop at the first lowering error.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">L.4</span><span class="package-copy"><b>The census</b> The checker accepted 0 of 477 original modules unchanged. Of 7,438 executable bodies, 2,237 had a directly located diagnostic. In 99 modules it also names excluded source constructs. Independent per-body verdicts remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.5</span><span class="package-copy"><b>The language&#x27;s definition</b> The language is specified with open constructs and authority decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.6</span><span class="package-copy"><b>Vectors for the standard library</b> Operation vectors are checked in; implementation coverage is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">L.7</span><span class="package-copy"><b>Plain evaluation of the workloads</b> Trusted JavaScript runs the workload fixtures beside native and Wasm.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
@@ -993,7 +1001,7 @@
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m8-client.md">Milestone acceptance criteria</a>
           <!-- package assessment -->
           <ol class="package-list" aria-label="M8 work packages">
-            <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users, browser recovery and navigation. Build 24 puts the authorized first data in the initial document for existing sessions on the four startup screens and a separately installed Checklist. Protected action evidence and full protocol qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M8.1</span><span class="package-copy"><b>Tests in browsers</b> Chromium exercises the four workloads, independent users, browser recovery and navigation. Existing sessions can receive signed-in first data for all four startup screens, installed screens, and canonical numeric item links in their cookie scope. A tab-local draft can render its default before downloading Wasm. Protected action evidence and full protocol qualification remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.2</span><span class="package-copy"><b>Templates</b> The template renderer mounts keyed controls and read-only text rows from authorized views. Duplicate roster names retain separate occurrences without exposing identifiers.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M8.3</span><span class="package-copy"><b>Bindings for existing components</b> Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and FabriChat uses cf-checkbox for thread replies. The checkbox loads when a thread opens. Room files load when the Files list opens. FabriChat and Photo Notebook share checked row-file controls. The notebook fixture covers upload ownership, image preview, downloads and revocation.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M8.4</span><span class="package-copy"><b>Pending events</b> Lunch predicts votes while the focused button and the other ballot cards stay in place. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Only a writer on the approved public Lunch display can keep a read-only view after disconnect. Other screens clear. General offline replay remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -1118,6 +1126,7 @@
         <h2>Evidence &amp; decision log</h2>
         <nav
           aria-label="Supporting records">
+<a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-tab-drafts-and-item-opens.md">Build 52 tab scope, direct item opens, census and CI findings</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-11-compiled-row-default-topics-and-windows.md">Build 51 language features, Topics import and remaining host code</a>
 <a href="https://github.com/commonfabric/labs/pull/10499">Implementation PR</a>
 <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/history/development/2026-12-10-compiled-row-keyed-reads-and-review-journal.md">Build 36 keyed reads, review recovery and CI evidence</a>

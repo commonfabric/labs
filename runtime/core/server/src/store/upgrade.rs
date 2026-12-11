@@ -6,6 +6,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+#[path = "session_state.rs"]
+mod session_state;
+
 use super::{Program, Store};
 use crate::{Failure, Result};
 
@@ -114,6 +117,8 @@ struct Field {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Artifact {
     pub(super) plan: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_plan: Option<Value>,
     collections: Value,
     pub(crate) field_lock: Value,
     pub(crate) source: Option<String>,
@@ -1063,6 +1068,9 @@ impl Artifact {
         predict: bool,
         trusted: Option<&str>,
     ) -> Result<Program> {
+        if let Some(session) = &self.session_plan {
+            return self.verified_session(session, private_space);
+        }
         let mut program = Program::load(self.plan.clone(), private_space, predict)
             .and_then(|program| program.with_collection_layouts(&self.collections.to_string()))
             .map_err(|_| refused("The candidate plan or collection layout failed verification"))?
@@ -1171,6 +1179,23 @@ impl Artifact {
                     super::public_item_window::Window::verify(window, &program)?,
                 ));
             }
+            if let Some(output) = program
+                .public_record
+                .as_ref()
+                .and_then(super::public_record::Lookup::activity_projection)
+                && (program
+                    .item_archive
+                    .as_ref()
+                    .is_some_and(|archive| archive.outputs(output))
+                    || program
+                        .public_item_window
+                        .as_ref()
+                        .is_some_and(|window| window.supplies(output)))
+            {
+                return Err(refused(
+                    "The activity detail collides with an item projection",
+                ));
+            }
             if let Some(window) = display.get("publicItemEditedWindow") {
                 program.public_edited_window = Some(Box::new(
                     super::public_edited_window::Window::verify(window, &program)?,
@@ -1250,7 +1275,53 @@ impl Artifact {
         Ok(program)
     }
 
+    fn verified_session(&self, session: &Value, private_space: bool) -> Result<Program> {
+        let invalid = || refused("Install a plain tab-local scalar plan");
+        if self.plan != serde_json::json!({"tables":{},"events":{},"view":{}})
+            || self.collections != serde_json::json!({})
+            || self.observation.is_some()
+            || self.embedding.is_some()
+            || self.attachment_view.is_some()
+            || self.room_admission.is_some()
+            || self.room_directory.is_some()
+            || self.civil_calendar
+            || self.boolean_undo.is_some()
+            || !self.collection_inputs.is_empty()
+        {
+            return Err(invalid());
+        }
+        session_state::verify_plan(session)?;
+        let client = Program::load(session.clone(), false, false).map_err(|_| invalid())?;
+        let lock = check_lock(&self.field_lock, &client)?;
+        check_child_sites(&lock, &client)?;
+        let display = self.display.as_ref().ok_or_else(invalid)?;
+        session_state::verify_display(display)?;
+        super::source_debug::verify(&client, self.source.as_deref(), display)?;
+        if !crate::template::check_display(display, session, None)?.is_empty() {
+            return Err(invalid());
+        }
+        let mut host = Program::load(
+            serde_json::json!({"tables":{},"events":{},"view":{"sessionDigest":client.digest}}),
+            private_space,
+            false,
+        )
+        .map_err(|_| invalid())?;
+        host.source = self.source.as_deref().map(Into::into);
+        host.display = display.clone().into();
+        host.session_plan = Some(
+            super::SessionPlan {
+                source: session.clone(),
+                compiled: client.compiled,
+            }
+            .into(),
+        );
+        Ok(host)
+    }
+
     fn program(&self, installed: &Program) -> Result<Program> {
+        if installed.session_plan.is_some() || self.session_plan.is_some() {
+            return Err(refused("A tab-local plan requires a separate installation"));
+        }
         if installed.embedding.is_some() || self.embedding.is_some() {
             return Err(refused(
                 "An embedding binding requires a separate installation",
@@ -1324,7 +1395,11 @@ impl Artifact {
                 .as_ref()
                 .zip(installed.item_archive.as_ref())
                 .is_some_and(|(candidate, installed)| candidate.same_detail(installed))
-            && candidate.public_record == installed.public_record
+            && candidate
+                .public_record
+                .as_ref()
+                .zip(installed.public_record.as_ref())
+                .is_some_and(|(candidate, installed)| candidate.same_fields(installed))
             && candidate.item_key.map(super::ItemKey::name)
                 == installed.item_key.map(super::ItemKey::name)
         {
@@ -1500,7 +1575,11 @@ impl Program {
             return Err(refused("Duplicate retained predecessor digest"));
         }
         if self.topics_item_discussion
-            && prior.public_record == self.public_record
+            && prior
+                .public_record
+                .as_ref()
+                .zip(self.public_record.as_ref())
+                .is_some_and(|(prior, current)| prior.same_fields(current))
             && prior.item_key.map(super::ItemKey::name) == self.item_key.map(super::ItemKey::name)
             && prior
                 .item_archive

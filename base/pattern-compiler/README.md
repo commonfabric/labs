@@ -95,6 +95,26 @@ caller's authorized point input and literal conditions such as `!row.removed`.
 Public and issuer-only results use the same lowering. Unsupported prepared
 shapes keep ordinary verified evaluation.
 
+[Tab draft](../../row-patterns/samples/tab-draft.tsx) declares
+`PerSession<Writable<Default<T, Value>>>` fields and changes them with ordinary
+typed handlers. A pattern can own up to sixteen tab-local String, Integer, or
+Boolean scalars in this subset. The installed host verifies the client plan and
+its plain-display template. It serves an inert durable plan and supplies the
+client plan on the first screen. The browser runs the local handlers and the
+reactive view with the shared Wasm core. Browser document memory holds the rows.
+Reloading or switching principal resets them independently of the durable
+browser session cookie.
+
+An authenticated first frame contains the initial view evaluated against an
+empty snapshot. The browser can display it before fetching Wasm, and fetches
+Wasm when the first local action needs it. Returning to the pattern in the same
+tab preserves its existing local values. A tab-local plan requires a separate
+installation. Mixed durable and session handlers, session input to rules,
+effects, and trusted or non-display sinks are outside this subset. Use
+`python3 -B runtime/core/server/tests/tab_draft.py /path/to/commonfabric-row-server --browser`
+to exercise two same-cookie tabs, reload, a direct server refusal, and the
+populated installed catalog across host restart.
+
 Separately installed patterns can declare a local persisted query input. An
 `exportQuery` declaration chooses a public relation, its String equality key,
 the exported fields, and a fixed window limit. An `inputQuery` declaration
@@ -324,11 +344,21 @@ An omitted or explicit `undefined` position in `lastIndexOf` searches from the
 end, and a failed search returns `-1`. These operations use the existing 32 MiB
 text input budget.
 
-Installed row strings use the JSON string representation and require well-formed
-Unicode. An installed range that would return an unpaired surrogate is refused.
-An empty range within a pair is valid. The standalone portable operation library
-can represent unpaired UTF-16 surrogates. Installed `trim` uses ECMAScript white
-space.
+Use `.charAt(position)` for a single UTF-16 code unit as text or an empty string
+beyond the end, and `.charCodeAt(position)` for the numeric code unit. Test a
+missing code unit with `Number.isNaN(text.charCodeAt(position))` before using it
+as a number. Installed JSON cannot store NaN. Use
+`text.codePointAt(position) ?? fallback` to handle a missing code point
+explicitly. Within a surrogate pair, a leading position gives the complete code
+point and a trailing position gives the numeric low surrogate. Numeric positions
+truncate toward zero. These operations share the text input budget.
+
+Installed JSON strings require well-formed Unicode. A range or `charAt` that
+would return an unpaired surrogate is refused. An empty range within a pair is
+valid. The standalone portable operation library can represent unpaired
+surrogates. `trim`, `trimStart`, and `trimEnd` use the ECMAScript white-space
+set. The [label fixture](test/fixtures/label-glyph.ts) uses these operations in
+both a handler and a row projection.
 
 String interpolation and string addition combine well-formed text, safe
 integers, Booleans and null in a handler or projection. JSX text also accepts
@@ -578,10 +608,14 @@ history.
 
 Run `deno task -q compiled-row-census` from the checkout to produce a JSON
 report for the same modules as `deno task cfcheck`. Each entry records the row
-compiler's whole-module result and diagnostic codes. It also counts function
-bodies, including nested handlers and projections. A diagnostic belongs to its
-innermost enclosing body. A module can fail at its imports before the compiler
-checks its handlers. Bodies without a reported diagnostic in a rejected module
-therefore have unknown individual status. Whole-module acceptance by the checker
-still requires separate native, Wasm and plain-source execution evidence for the
-plan census.
+compiler's whole-module result, diagnostic codes, and named constructs reported
+by the language checker. It resolves calls to the host clock, randomness, timers
+and selected excluded library methods by their TypeScript declaration. It also
+locates async functions, await, try and dynamic imports. These diagnostics are
+collected across authored modules even when another site has a type error. The
+census also counts function bodies, including nested handlers and projections. A
+diagnostic belongs to its innermost enclosing body. A module can fail at its
+imports before the compiler checks its handlers. Bodies without a reported
+diagnostic in a rejected module therefore have unknown individual status.
+Whole-module acceptance by the checker still requires separate native, Wasm and
+plain-source execution evidence for the plan census.

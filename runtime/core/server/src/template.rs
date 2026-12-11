@@ -1023,6 +1023,24 @@ impl<'a> Validator<'a> {
         {
             return true;
         }
+        if projection.as_str().is_some()
+            && projection == &self.display["publicRecordLookup"]["activity"]
+            && matches!(
+                (field, kind),
+                ("createdAt", "dateTime") | ("$projection", "present")
+            )
+        {
+            return true;
+        }
+        if self.display["publicRecordLookup"]["ownership"] == "issuer"
+            && projection == "$item"
+            && matches!(
+                (field, kind),
+                ("authorship", "text") | ("canEdit", "boolean")
+            )
+        {
+            return true;
+        }
         self.trusted_item_context
             && matches!(
                 (projection.as_str(), field, kind),

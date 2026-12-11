@@ -102,6 +102,17 @@ async function prediction(core, request) {
   );
 }
 
+async function runSession(data) {
+  const core = await (engine ??= loadCore("./core.wasm"));
+  if (installed.get(core) !== data.identity) {
+    installed.delete(core);
+    const checked = invoke(core, core.install, JSON.stringify(data.plan));
+    if (!checked.ok) throw new Error("Could not install the tab-local plan");
+    installed.set(core, data.identity);
+  }
+  return invoke(core, core.evaluate_prepared, JSON.stringify(data.request));
+}
+
 async function checkSearchTerms(id, query) {
   if (typeof query !== "string" || query.length > 512) return;
   try {
@@ -143,6 +154,17 @@ self.onmessage = async ({ data }) => {
       self.postMessage({ kind: "operation", id, reply });
     } catch {
       self.postMessage({ kind: "operation", id });
+    }
+    return;
+  }
+  if (data.kind === "session") {
+    const { id } = data;
+    try {
+      const reply = await runSession(data);
+      self.postMessage({ kind: "session", id, reply });
+    } catch {
+      engine = undefined;
+      self.postMessage({ kind: "session", id });
     }
     return;
   }

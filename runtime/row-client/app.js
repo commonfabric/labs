@@ -226,7 +226,10 @@ let addressModule;
 let addressDestination;
 let addressGeneration = 0;
 
-const hintedModules = new Set();
+const hintedModules = new Set(Array.from(
+  document.querySelectorAll('link[rel="modulepreload"]'),
+  (link) => link.getAttribute("href"),
+));
 const initialNavigation = performance.getEntriesByType("navigation")[0];
 let firstPreload =
   navigator.onLine && initialNavigation?.type !== "back_forward"
@@ -1303,16 +1306,108 @@ function linkCanonicalDestinations() {
   }
 }
 
+// The local core never sends a session event through the durable mutation path.
+let sessionWorker;
+function runSession(state, local, event, args, reset) {
+  if (local.pending) return;
+  let worker;
+  try {
+    worker = sessionWorker ??= new Worker("./wasm-worker.js", {
+      type: "module",
+    });
+  } catch {
+    local.failed = true;
+    showNotice(
+      "This browser could not start the worker for tab-local edits.",
+      true,
+    );
+    return;
+  }
+  const id = crypto.randomUUID();
+  local.pending = id;
+  function done(reply) {
+    worker.removeEventListener("message", receive);
+    worker.removeEventListener("error", failed);
+    if (local.pending !== id) return;
+    local.pending = undefined;
+    if (state.localSession !== local || actor?.id !== local.actor) return;
+    if (reply?.ok) {
+      if (local.failed && isCurrent(local.name, local.room)) showNotice();
+      local.failed = false;
+      if (event) local.snapshot = reply.snapshot;
+      local.view = reply.view;
+      reset?.(reply);
+    } else {
+      local.failed = true;
+      if (isCurrent(local.name, local.room)) {
+        showNotice(
+          "The tab-local action could not run. You can try it again.",
+          true,
+        );
+      }
+    }
+    if (isCurrent(local.name, local.room)) render();
+  }
+  function receive({ data }) {
+    if (data.kind === "session" && data.id === id) done(data.reply);
+  }
+  function failed() {
+    worker.terminate();
+    if (sessionWorker === worker) sessionWorker = undefined;
+    done();
+  }
+  worker.addEventListener("message", receive);
+  worker.addEventListener("error", failed);
+  worker.postMessage({
+    kind: "session",
+    id,
+    identity: local.digest,
+    plan: local.plan,
+    request: {
+      op: event ? "event" : "read",
+      actor: { id: local.actor, role: "writer" },
+      snapshot: local.snapshot,
+      ...(event && { id, event, args }),
+    },
+  });
+}
+
+function tabSession(state, defaults) {
+  const descriptor = installed?.descriptor;
+  if (!descriptor?.sessionPlan || descriptor.id !== workload || !actor?.id) {
+    return;
+  }
+  let local = state.localSession;
+  if (local?.digest !== descriptor.digest || local?.actor !== actor.id) {
+    local = state.localSession = {
+      name: workload,
+      room: instance,
+      digest: descriptor.digest,
+      actor: actor.id,
+      plan: descriptor.sessionPlan,
+      snapshot: {},
+      view: defaults,
+    };
+  }
+  if (state.fresh && !local.view && !local.failed) runSession(state, local);
+  return local;
+}
+
 // Retained descriptors used empty elements for fields that are now bound.
 function render() {
   const state = record(workload, instance);
   if (!state.view) return;
+  const local = tabSession(state);
+  if (local && !local.view) return;
   const pending = state.pending;
-  const view = state.fresh && pending?.revision === state.revision
-    ? pending.view ?? state.view
-    : state.view;
-  const saving = Boolean(pending || state.retry || !state.fresh);
-  const busy = state.fresh && Boolean(pending);
+  const view = local?.view ??
+    (state.fresh && pending?.revision === state.revision
+      ? pending.view ?? state.view
+      : state.view);
+  const saving = Boolean(
+    pending || local?.pending || state.retry || !state.fresh,
+  );
+  const busy = state.fresh && Boolean(pending || local?.pending);
   const room = instance && typeof view.roomTitle === "string"
     ? view.roomTitle
     : undefined;
@@ -1362,7 +1457,7 @@ function render() {
       : "General",
     instance,
     actor: actor?.id,
-    canWrite: actor?.role === "writer",
+    canWrite: Boolean(local) || actor?.role === "writer",
     search: installed?.descriptor.authoredSearchState
       ? undefined
       : state.search,
@@ -1394,6 +1489,14 @@ function render() {
     content,
     installed.descriptor,
     (verb, args, reset, attachments) => {
+      if (installed.descriptor.sessionPlan) {
+        const current = tabSession(state);
+        if (state.fresh && current?.view) {
+          runSession(state, current, verb, args, reset);
+        }
+        render();
+        return;
+      }
       const scope = itemScope;
       const selected = items.key;
       const route = routeGeneration;
@@ -1493,6 +1596,8 @@ function render() {
   }
   content.dataset.viewSource = !state.fresh
     ? "stale"
+    : local
+    ? "session"
     : view === state.view
     ? "authoritative"
     : "prediction";
@@ -1769,7 +1874,12 @@ async function firstFrame(params, current) {
     location.href === initialNavigation?.name;
   if (documentFrame && fresh() && initialNavigation?.type !== "back_forward") {
     const { workload, frame } = JSON.parse(documentFrame.textContent);
-    if (params.toString() === scope(workload).toString()) return frame;
+    const target = scope(workload);
+    if (frame.itemDetail) {
+      const detail = frame.itemDetail;
+      target.set("item", detail.item?.key ?? detail.key);
+    }
+    if (params.toString() === target.toString()) return frame;
   }
   if (
     fresh() &&
@@ -1823,6 +1933,9 @@ async function boot(name, room, generation) {
       replyRoot = undefined;
     }
     actor = initial.actor;
+    if (initial.sessionDefaults) {
+      tabSession(record(name, room), initial.sessionDefaults);
+    }
     roomDirectory.set(initial.roomDirectory === true ? name : undefined);
     startItems(name, room, initial.actor, firstItem, initial.itemDetail);
     record(name, room).retainStale = initial.retainStale === true && !room &&

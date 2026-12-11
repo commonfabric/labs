@@ -2,6 +2,7 @@
 
 import ts from "typescript";
 import { basename, dirname, fromFileUrl, join } from "@std/path";
+import { checkLanguage } from "./check/language.ts";
 import { bindChildSites } from "./child-sites.ts";
 import type { TemplateNode } from "./template.ts";
 import {
@@ -52,12 +53,14 @@ export interface Diagnostic {
   column: number;
   code: string;
   message: string;
+  construct?: string;
 }
 
 export type CompileResult =
   | {
     ok: true;
     plan: Plan;
+    sessionOnly?: true;
     collections: Collections;
     verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
     source: string;
@@ -178,6 +181,7 @@ function checkPattern(
     host.getCanonicalFileName(ts.sys.resolvePath(file));
   const sourceDirectory = canonical(dirname(sourcePath));
   const moduleDiagnostics: Diagnostic[] = [];
+  const authoredFiles = new Set([canonical(sourcePath)]);
   host.resolveModuleNames = (names, containingFile) =>
     names.map((name) => {
       const child = childImport.test(name);
@@ -202,6 +206,7 @@ function checkPattern(
         ) {
           return undefined;
         }
+        authoredFiles.add(canonical(file));
         return {
           resolvedFileName: file,
           extension: child ? ts.Extension.Tsx : ts.Extension.Ts,
@@ -282,25 +287,25 @@ function checkPattern(
     return source;
   };
   const program = ts.createProgram([sourcePath, templateTypes], options, host);
-  if (moduleDiagnostics.length) {
-    return { ok: false, diagnostics: moduleDiagnostics };
+  const typeDiagnostics = ts.getPreEmitDiagnostics(program)
+    .filter((item) => item.category === ts.DiagnosticCategory.Error)
+    .map((item) =>
+      position(
+        item.file,
+        item.start ?? 0,
+        `TS${item.code}`,
+        ts.flattenDiagnosticMessageText(item.messageText, "\n"),
+      )
+    );
+  const diagnostics = moduleDiagnostics.concat(typeDiagnostics);
+  for (const file of program.getSourceFiles()) {
+    if (authoredFiles.has(canonical(file.fileName))) {
+      for (const diagnostic of checkLanguage(program, file)) {
+        diagnostics.push(diagnostic);
+      }
+    }
   }
-  const errors = ts.getPreEmitDiagnostics(program).filter(
-    (item) => item.category === ts.DiagnosticCategory.Error,
-  );
-  if (errors.length) {
-    return {
-      ok: false,
-      diagnostics: errors.map((item) =>
-        position(
-          item.file,
-          item.start ?? 0,
-          `TS${item.code}`,
-          ts.flattenDiagnosticMessageText(item.messageText, "\n"),
-        )
-      ),
-    };
-  }
+  if (diagnostics.length) return { ok: false, diagnostics };
   const source = program.getSourceFile(sourcePath);
   if (!source) {
     return {
@@ -334,6 +339,7 @@ function checkPattern(
     return {
       ok: true,
       plan,
+      ...(compiler.sessionOnly ? { sessionOnly: true as const } : {}),
       childApplications: applications,
       collections: deriveAppendCollections(plan, links),
       verbInputs: compiler.verbInputs,

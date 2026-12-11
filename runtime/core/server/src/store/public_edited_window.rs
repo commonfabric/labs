@@ -171,7 +171,12 @@ impl Window {
             item[&self.output] = json!({});
         }
         let detail = item[&self.output].as_object_mut().ok_or_else(malformed)?;
-        detail.insert("count".into(), json!(count));
+        let count_field = if detail.contains_key("commentCount") {
+            "commentCount"
+        } else {
+            "count"
+        };
+        detail.insert(count_field.into(), json!(count));
         detail.insert("canManageComments".into(), json!(true));
         detail.insert(self.collection.clone(), json!(projection));
         Ok(())

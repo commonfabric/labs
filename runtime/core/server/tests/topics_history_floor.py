@@ -20,11 +20,13 @@ def parked(operator):
     return observe(operator, lambda m: m["consumers"] == 0 and m["parkedViews"] == 1, 5)
 
 
-def trim(database):
+def trim(database, workload="topics"):
     with closing(sqlite3.connect(database)) as db, db:
         newest, = db.execute("SELECT max(sequence) FROM event_batches").fetchone()
-        topics, = db.execute("SELECT max(sequence) FROM event_batches WHERE workload='topics'").fetchone()
-        assert newest > topics
+        before, = db.execute(
+            "SELECT max(sequence) FROM event_batches WHERE workload=?", (workload,),
+        ).fetchone()
+        assert newest > before
         removed = db.execute("DELETE FROM event_batches WHERE sequence<?", (newest,)).rowcount
         db.execute("DELETE FROM crr_batch_plan WHERE sequence<?", (newest,))
         db.execute("INSERT INTO crr_history_floor VALUES(1,?)", (newest,))

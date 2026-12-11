@@ -78,6 +78,17 @@ def check(port, prefix, canonical, browser, operator, checklist):
         assert document(port, canonical + "/" + slug) is None
         assert document(port, canonical + "/" + slug, writer.split("=")[0] + "=expired") is None
     assert document(port, canonical + "/fabrichat?role=reader", writer) is None
+    for key, exists in [(1, True), (2884, False)]:
+        path = f"{canonical}/top/{key}"
+        for identity, token in [(actor, writer), (observer, reader)]:
+            item = document(port, path, token)["frame"]["itemDetail"]
+            assert item["actor"] == identity
+            assert (item["item"]["key"] if exists else item["key"]) == f"[{key}]"
+            assert bool(item.get("missing")) == (not exists)
+        assert document(port, path) is None
+    for invalid in ["00", "1/comments", "9007199254740992"]:
+        if not prefix:
+            assert document(port, canonical + "/top/" + invalid, reader) is None
     if prefix:
         assert document(port, "/trial/fabrichat", writer) is None
         neighbor = "/spaces/neighbor"

@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::function::Arithmetic;
-use commonfabric_core_oplib::text::{Utf8Match, utf8_length, utf8_match, utf8_range, utf8_trim};
+use commonfabric_core_oplib::text::{
+    TrimEnds, Utf8Match, utf8_code_at, utf8_length, utf8_match, utf8_range, utf8_trim,
+};
 use serde_json::{Value, json};
 
 use super::{
@@ -80,8 +82,6 @@ pub(super) enum Expr {
     Key(Vec<Self>),
     TextJoin(Vec<Self>),
     Text(Box<Self>, TextOperation),
-    #[cfg(feature = "flat-map")]
-    CallbackTrim(Box<Self>),
     Not(Box<Self>),
     If {
         test: Box<Self>,
@@ -100,7 +100,7 @@ impl Expr {
                 value.is_null() || value.is_boolean() || value.is_i64() || value.is_string()
             }
             Self::Arg(_) => true,
-            Self::Text(value, TextOperation::Trim) | Self::Not(value) => {
+            Self::Text(value, TextOperation::Trim(TrimEnds::Both)) | Self::Not(value) => {
                 value.only_request_scalars()
             }
             Self::Eq(left, right) | Self::Less(left, right) | Self::Arithmetic(_, left, right) => {
@@ -149,14 +149,21 @@ impl Expr {
         match self {
             Self::Literal(value) => value.is_string(),
             Self::Arg(_) => true,
-            Self::Text(value, TextOperation::Trim) => value.is_explicit_effect_text(),
+            Self::Text(value, TextOperation::Trim(TrimEnds::Both)) => {
+                value.is_explicit_effect_text()
+            }
             _ => false,
         }
     }
 }
 
 pub(super) enum TextOperation {
-    Trim,
+    Trim(TrimEnds),
+    Access {
+        method: TextAccess,
+        position: Box<Expr>,
+        fallback: Option<Box<Expr>>,
+    },
     Length,
     Range {
         slice: bool,
@@ -168,6 +175,13 @@ pub(super) enum TextOperation {
         needle: Box<Expr>,
         position: Option<Box<Expr>>,
     },
+}
+
+pub(super) enum TextAccess {
+    Character,
+    Unit,
+    UnitMissing,
+    Point,
 }
 
 pub(super) enum Aggregate {
@@ -841,13 +855,42 @@ fn lower_scoped(
                 },
             )
         }
-        "trim" | "not" | "stringLength" => {
+        "stringAccess" => {
+            verify_keys(object, &["$", "method", "value", "position", "fallback"])?;
+            let method = match string(object, "method")? {
+                "charAt" if !object.contains_key("fallback") => TextAccess::Character,
+                "charCodeAt" if !object.contains_key("fallback") => TextAccess::Unit,
+                "isNaNCharCodeAt" if !object.contains_key("fallback") => TextAccess::UnitMissing,
+                "codePointAt" if object.contains_key("fallback") => TextAccess::Point,
+                _ => {
+                    return Err(invalid(
+                        "Use a valid string access method and an explicit code point fallback",
+                    ));
+                }
+            };
+            Expr::Text(
+                member("value")?,
+                TextOperation::Access {
+                    method,
+                    position: member("position")?,
+                    fallback: object.get("fallback").map(lower).transpose()?.map(Box::new),
+                },
+            )
+        }
+        "trim" | "trimStart" | "trimEnd" | "not" | "stringLength" => {
             verify_keys(object, &["$", "value"])?;
             let value = member("value")?;
             match operator {
-                "trim" => Expr::Text(value, TextOperation::Trim),
                 "not" => Expr::Not(value),
-                _ => Expr::Text(value, TextOperation::Length),
+                "stringLength" => Expr::Text(value, TextOperation::Length),
+                _ => Expr::Text(
+                    value,
+                    TextOperation::Trim(match operator {
+                        "trimStart" => TrimEnds::Start,
+                        "trimEnd" => TrimEnds::End,
+                        _ => TrimEnds::Both,
+                    }),
+                ),
             }
         }
         "if" => {
@@ -1125,16 +1168,15 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             .ok_or_else(|| failure("invalid_value", "Mapped row is missing the requested field")),
         Expr::Map { source, value } => {
             let items = evaluate(source)?;
-            let mapped = values(&items)?
-                .iter()
-                .map(|item| {
-                    let scoped = Context {
-                        item: Some(item),
-                        ..*context
-                    };
-                    eval(&scoped, value)
-                })
-                .collect::<Result<_>>()?;
+            let items = values(&items)?;
+            let mut mapped = Vec::with_capacity(items.len());
+            for item in items {
+                let scoped = Context {
+                    item: Some(item),
+                    ..*context
+                };
+                mapped.push(eval(&scoped, value)?);
+            }
             Ok(Value::Array(mapped))
         }
         Expr::Sort { source, columns } => {
@@ -1265,7 +1307,40 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             let value = evaluate(value)?;
             let value = text(&value)?;
             match operation {
-                TextOperation::Trim => Ok(Value::from(utf8_trim(value))),
+                TextOperation::Trim(ends) => {
+                    if *ends != TrimEnds::Both {
+                        string_budget(value.len())?;
+                    }
+                    Ok(Value::from(utf8_trim(value, *ends)))
+                }
+                TextOperation::Access {
+                    method,
+                    position,
+                    fallback,
+                } => {
+                    let position = string_position(evaluate(position)?)?;
+                    string_budget(value.len())?;
+                    let point = utf8_code_at(value, position, matches!(method, TextAccess::Point));
+                    match (method, point) {
+                        (TextAccess::UnitMissing, point) => Ok(Value::Bool(point.is_none())),
+                        (TextAccess::Character, None) => Ok(Value::from("")),
+                        (TextAccess::Character, Some(unit)) => {
+                            let character = char::from_u32(unit).ok_or_else(|| {
+                                failure(
+                                    "invalid_value",
+                                    "String access yields an unpaired UTF-16 surrogate",
+                                )
+                            })?;
+                            let mut bytes = [0; 4];
+                            Ok(Value::from(character.encode_utf8(&mut bytes) as &str))
+                        }
+                        (_, Some(point)) => Ok(Value::from(point)),
+                        (_, None) => fallback.as_deref().map_or_else(
+                            || Err(failure("invalid_value", "Missing numeric UTF-16 code unit")),
+                            evaluate,
+                        ),
+                    }
+                }
                 TextOperation::Length => {
                     string_budget(value.len())?;
                     Ok(Value::from(utf8_length(value)))
@@ -1317,11 +1392,6 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 }
             }
         }
-        #[cfg(feature = "flat-map")]
-        Expr::CallbackTrim(value) => evaluate(value)?
-            .as_str()
-            .map(|value| Value::from(utf8_trim(value)))
-            .ok_or_else(|| failure("invalid_value", "Expected a string")),
         Expr::Not(value) => Ok(Value::Bool(
             commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),

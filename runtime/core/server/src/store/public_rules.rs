@@ -157,7 +157,8 @@ pub(super) fn stage(
 }
 
 pub(super) fn is_public(program: &Program) -> bool {
-    !program.private_space
+    program.session_plan.is_none()
+        && !program.private_space
         && program.compiled.all_rows_visible()
         && !program.compiled.has_scheduled_effects()
 }

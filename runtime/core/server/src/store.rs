@@ -105,6 +105,27 @@ pub(crate) fn has_cfc_metadata(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+pub(crate) struct SessionPlan {
+    pub(crate) source: Value,
+    compiled: Arc<CompiledPlan>,
+}
+
+impl SessionPlan {
+    pub(crate) fn default_view(&self, actor: &Session) -> Result<Value> {
+        // A new tab has no rows. Local actions use writer access only to this in-memory snapshot.
+        let mut result = self.compiled.evaluate(json!({
+            "op": "read", "snapshot": {}, "actor": {"id": actor.id, "role": "writer"}
+        }));
+        if result["ok"] != true || !result["view"].is_object() {
+            return Err(Failure::new(
+                409,
+                "The tab's initial view could not be evaluated",
+            ));
+        }
+        Ok(result["view"].take())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Program {
     pub(crate) plan: Value,
@@ -113,6 +134,7 @@ pub(crate) struct Program {
     pub(crate) source_file: Option<String>,
     pub(crate) source: Option<Arc<str>>,
     pub(crate) display: Arc<Value>,
+    pub(crate) session_plan: Option<Arc<SessionPlan>>,
     reference_lookup: Option<reference_lookup::Lookup>,
     public_record: Option<public_record::Lookup>,
     public_item_window: Option<Box<public_item_window::Window>>,
@@ -201,6 +223,15 @@ impl Program {
                 "rows":"mentions", "key":"key", "title":"title", "position":"number",
             })),
         }))
+    }
+
+    fn has_authored_item_context(&self) -> bool {
+        self.public_record
+            .as_ref()
+            .is_some_and(public_record::Lookup::supplies_detail_context)
+            && self.public_edited_window.is_some()
+            && self.public_item_window.is_some()
+            && self.public_prose_references.is_some()
     }
 
     pub(crate) fn supports_public_search(&self) -> bool {
@@ -305,6 +336,7 @@ impl Program {
             source_file: None,
             source: None,
             display: Arc::default(),
+            session_plan: None,
             reference_lookup: None,
             public_record: None,
             public_item_window: None,
@@ -791,10 +823,11 @@ impl Store {
             )?;
         }
         let mut item = Value::Object(saved.projection);
+        lookup.project_detail_context(&tx, workload, program, actor, &saved.source, &mut item)?;
         if let Some(window) = &program.public_item_window {
             window.attach(&tx, workload, key, actor.role, &mut item)?;
         }
-        if program.topics_item_discussion {
+        if program.topics_item_discussion && !program.has_authored_item_context() {
             topics_search::enrich_detail(
                 &tx,
                 program,
@@ -813,9 +846,6 @@ impl Store {
                 page.as_ref().and_then(|page| page.edited),
                 &mut item,
             )?;
-            if program.topics_item_discussion && window.supplies("discussion", "comments") {
-                topics_search::bridge_edited_count(&mut item)?;
-            }
         }
         if let Some(prose) = &program.public_prose_references {
             prose.attach(&tx, workload, &mut item)?;
@@ -1890,6 +1920,9 @@ fn apply_event(
         input,
     }: CommitResources<'_>,
 ) -> Result<Turn> {
+    if program.session_plan.is_some() {
+        return Err(Failure::new(400, "The action runs in the current tab"));
+    }
     let raw = &admission.event;
     let attachments = admission.attachments.as_ref();
     let composition = chat_files::admit(tx, program, &raw.action, attachments.is_some())?;

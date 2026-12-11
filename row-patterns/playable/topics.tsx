@@ -443,7 +443,7 @@ export const selectedTopicRecord = publicRecordLookup("topics", [
   "number",
   "title",
   "body",
-]);
+], { ownership: "issuer", activity: "discussion" });
 
 export const searchTopics = publicSearchLookup(
   "topics",

@@ -56,7 +56,11 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
     }
     let mut verbs = Vec::new();
     // Verb names are drawn from the verified plan.
-    if let Some(events) = program.plan["events"].as_object() {
+    let plan = program
+        .session_plan
+        .as_ref()
+        .map_or(&program.plan, |stage| &stage.source);
+    if let Some(events) = plan["events"].as_object() {
         for name in events.keys() {
             let Some(fields) = program.display["verbs"][name]["args"].as_object() else {
                 continue;
@@ -81,6 +85,9 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
         "id":id,"title":title(id,program),"digest":program.digest,
         "verbs":verbs,"template":template
     });
+    if let Some(plan) = &program.session_plan {
+        descriptor["sessionPlan"] = plan.source.clone();
+    }
     if let Some(binding) = program.file_controls() {
         descriptor["fileControls"] = binding;
     }
@@ -193,7 +200,7 @@ fn escape(text: &str) -> String {
 
 pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Result<Html<String>> {
     let requested = name.clone();
-    let (title, text, file, digest, modules) = app
+    let (title, text, file, digest, modules, session) = app
         .with_store(move |db| {
             let source = active(db, &requested)?;
             let text = source
@@ -209,11 +216,19 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
                     .unwrap_or_else(|| format!("{requested} (installed source)")),
                 source.digest.clone(),
                 source.display["sourceModules"].clone(),
+                source.session_plan.is_some(),
             ))
         })
         .await?;
     let title = escape(&title);
     let file = escape(&file);
+    let session_link = if session {
+        format!(
+            r#" · <a href="../plans/{name}.json?stage=session&amp;digest={digest}">Compiled tab plan</a>"#
+        )
+    } else {
+        String::new()
+    };
     use std::fmt::Write;
     let mut links = String::new();
     let mut bundle = String::new();
@@ -234,7 +249,7 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Pattern source</title><link rel="stylesheet" href="../style.css"></head>
-<body><main class="pattern-file"><nav><a href="../#{name}">Open {title}</a> · <a href="../plans/{name}.json">Compiled row plan</a></nav>
+<body><main class="pattern-file"><nav><a href="../#{name}">Open {title}</a> · <a href="../plans/{name}.json">Compiled row plan</a>{session_link}</nav>
 <h1>{title} pattern source</h1><p><code>{file}</code></p>
 <details><summary>Plan SHA-256</summary><code>{digest}</code></details>{links}
 <pre tabindex="0" aria-label="TypeScript pattern source"><code>{}</code></pre>{bundle}</main></body></html>"#,

@@ -1013,9 +1013,41 @@ describe("compilePattern", () => {
         const line =
           Deno.readTextFileSync(path).split("\n")[diagnostic.line - 1];
         assertEquals(line.slice(diagnostic.column - 1), "Date.now(),");
-        assertEquals(diagnostic.code, "Unsupported");
+        assertEquals(diagnostic.code, "ClockOrRandomness");
       },
     );
+  });
+
+  it("reports all excluded operations with their declaration even beside a type error", async () => {
+    const extra = [
+      "const clock = Date.now;",
+      "const local = { random: () => 5 };",
+      "function checkInputs(value: string) {",
+      "  const unrelated: number = value;",
+      "  local.random();",
+      '  try { clock(); Math.random(); value.localeCompare("x"); } catch {}',
+      "  setTimeout(() => new Date(), 1);",
+      "  return unrelated;",
+      "}",
+    ];
+    await withSource((source) => extra.join("\n") + "\n" + source, (path) => {
+      const result = compilePattern(path);
+      assert(!result.ok);
+      assert(result.diagnostics.some(({ code }) => code === "TS2322"));
+      assertEquals(
+        result.diagnostics.filter((d) => d.construct).map((
+          d,
+        ) => [d.line, d.code, d.construct]),
+        [
+          [6, "OutsideLanguage", "try"],
+          [6, "ClockOrRandomness", "Date.now"],
+          [6, "ClockOrRandomness", "Math.random"],
+          [6, "UnsupportedMethod", "String.localeCompare"],
+          [7, "ClockOrRandomness", "setTimeout"],
+          [7, "ClockOrRandomness", "Date()"],
+        ],
+      );
+    });
   });
 
   it("captures stock before its write and reads the staged row in a later slot", () => {

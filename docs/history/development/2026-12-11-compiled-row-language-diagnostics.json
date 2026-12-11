@@ -1,0 +1,5760 @@
+{
+  "directories": [
+    "patterns",
+    "connectors/agents/debug-view",
+    "connectors/github/activity-view"
+  ],
+  "modules": [
+    {
+      "path": "connectors/agents/debug-view/logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "UnsupportedMethod": 2,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 2,
+        "try": 1
+      }
+    },
+    {
+      "path": "connectors/agents/debug-view/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 148,
+      "bodiesWithDiagnostics": 29,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 15,
+        "TS2339": 1,
+        "TS2700": 1,
+        "TS18046": 1,
+        "TS7031": 65,
+        "UnsupportedMethod": 2,
+        "OutsideLanguage": 2,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 2,
+        "try": 2,
+        "Date()": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "connectors/agents/debug-view/presentation.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "UnsupportedMethod": 2
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 2
+      }
+    },
+    {
+      "path": "connectors/agents/debug-view/provenance.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "connectors/agents/debug-view/test/fixture.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 44,
+      "bodiesWithDiagnostics": 15,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 8,
+        "TS7031": 27
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "connectors/github/activity-view/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 37,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/activity-log/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 16,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 5,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/agent/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS7031": 11,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date()": 2
+      }
+    },
+    {
+      "path": "patterns/apps/agent/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/annotation-manager/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 7,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/annotation/annotation.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 29,
+      "bodiesWithDiagnostics": 13,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 12,
+        "TS7031": 19
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/assumption-surfacer/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 93,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 6,
+        "TS7031": 5,
+        "TS2345": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/base/contact-types.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/base/contacts.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 16,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 8,
+        "TS7031": 13
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/base/family-member.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 24,
+      "bodiesWithDiagnostics": 9,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 16,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/base/person.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 31,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 16,
+        "TS7006": 11
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/book-recommendations/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/book-recommendations/seeded-live-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/book-recommendations/view.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/bookmarks/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/budget-tracker/confidential.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/budget-tracker/data-view.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/budget-tracker/expense-form.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 12,
+        "TS7006": 7,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 2
+      }
+    },
+    {
+      "path": "patterns/apps/budget-tracker/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/budget-tracker/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/calendar/event-detail.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/calendar/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/cheeseboard/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/codenames-helper/board.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 46,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/codenames-helper/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 57,
+      "bodiesWithDiagnostics": 16,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 25,
+        "TS7006": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/contacts/contact-detail.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/contacts/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 20,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2,
+        "TS7006": 6,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/apps/cozy-poll/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 62,
+      "bodiesWithDiagnostics": 15,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 33,
+        "TS7006": 8,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/cozy-poll/view-text.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/deep-research/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/deep-research/research-result.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/file-share/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 10,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/food-recipe/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 117,
+      "bodiesWithDiagnostics": 26,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS7031": 22,
+        "TS7006": 25,
+        "ClockOrRandomness": 6
+      },
+      "reportedConstructs": {
+        "Date.now": 4,
+        "Math.random": 2
+      }
+    },
+    {
+      "path": "patterns/apps/food-recipe/prepared-food.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 14,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/food-recipe/recipe-analyzer.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 25,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 4,
+        "TS7006": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/apps/food-recipe/recipe-logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 85,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/food-recipe/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/food-recipe/viewer.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 39,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 18,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/habit-tracker/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 23,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 6,
+        "TS7006": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/habit-tracker/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/image-analysis/content-parts.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/image-analysis/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/lunch-poll/generated-art.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/apps/lunch-poll/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 106,
+      "bodiesWithDiagnostics": 27,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 19,
+        "TS7031": 58,
+        "TS2345": 1,
+        "TS7053": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/lunch-poll/participant-identity-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 6,
+        "TS7031": 13
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/lunch-poll/poll-option-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/lunch-poll/voter-index.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/meal-orchestrator/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 144,
+      "bodiesWithDiagnostics": 61,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7031": 18,
+        "TS7006": 73,
+        "TS2339": 10,
+        "TS2322": 1,
+        "UnsupportedMethod": 1,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 1,
+        "Date.now": 2
+      }
+    },
+    {
+      "path": "patterns/apps/meal-orchestrator/meal-logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 105,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 7,
+        "UnsupportedMethod": 1
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 1
+      }
+    },
+    {
+      "path": "patterns/apps/person-workbench/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 55,
+      "bodiesWithDiagnostics": 19,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 19,
+        "TS7031": 21,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/apps/project-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 6,
+        "TS7031": 5,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/agents.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/invitation.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 21,
+      "bodiesWithDiagnostics": 10,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 6,
+        "TS7031": 17
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/library/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7031": 8,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/privacy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/shared-invitation.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 15,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/recommend-a-book/views.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 12,
+        "TS7031": 21
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/redactor/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS7031": 4,
+        "TS7053": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/redactor/policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/redactor/redaction.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 63,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/redactor/redactor.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 6,
+        "TS7031": 11,
+        "TS7053": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/reward-spinner/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 48,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2,
+        "TS7006": 3,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 2
+      }
+    },
+    {
+      "path": "patterns/apps/self-improving-classifier/classifier-logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 44,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "OutsideLanguage": 1,
+        "ClockOrRandomness": 4
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "Math.random": 1,
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/apps/self-improving-classifier/classifier-test-fixture.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "OutsideLanguage": 1,
+        "ClockOrRandomness": 4
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "Math.random": 1,
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/apps/self-improving-classifier/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 110,
+      "bodiesWithDiagnostics": 42,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 36,
+        "TS7031": 80,
+        "OutsideLanguage": 1,
+        "ClockOrRandomness": 9
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "Math.random": 1,
+        "Date.now": 8
+      }
+    },
+    {
+      "path": "patterns/apps/shared-note/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 71,
+      "bodiesWithDiagnostics": 36,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 44,
+        "TS7006": 39,
+        "ClockOrRandomness": 6
+      },
+      "reportedConstructs": {
+        "Date.now": 5,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/shared-note/participant-name.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/shared-note/test-profile.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/shopping-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 18,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 20,
+        "TS7006": 13
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/smart-rubric/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 120,
+      "bodiesWithDiagnostics": 19,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS7006": 18
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/star-chart/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 64,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 6,
+        "TS7006": 5,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/store-mapper/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 87,
+      "bodiesWithDiagnostics": 54,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 48,
+        "TS7006": 44,
+        "UnsupportedMethod": 1,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 1,
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/apps/story-weaver/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 66,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5,
+        "TS7006": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/story-weaver/story-logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 56,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/topic-workbench/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 30,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 13,
+        "TS7031": 25,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/apps/topics/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 16,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 4,
+        "TS7031": 20,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 2
+      }
+    },
+    {
+      "path": "patterns/apps/topics/topic.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 76,
+      "bodiesWithDiagnostics": 41,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 28,
+        "TS7031": 107,
+        "TS2339": 1,
+        "TS2538": 1,
+        "ClockOrRandomness": 10
+      },
+      "reportedConstructs": {
+        "Date.now": 10
+      }
+    },
+    {
+      "path": "patterns/apps/weekly-calendar/event.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 29,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 7,
+        "TS7031": 28,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/apps/weekly-calendar/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 72,
+      "bodiesWithDiagnostics": 16,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 16,
+        "TS7031": 33
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/weekly-calendar/view-walk.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 36,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/apps/work-snapshot/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 29,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 7,
+        "TS7006": 9,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 2
+      }
+    },
+    {
+      "path": "patterns/dev/catalog/catalog.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-alert-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-autocomplete-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-avatar-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-badge-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-button-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-calendar-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-card-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-chart-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-chat-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-checkbox-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-chip-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-code-editor-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-collapsible-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-copy-button-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-empty-state-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-field-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-grid-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-heading-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-hgroup-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-hover-card-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-hover-reveal-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-hscroll-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-hstack-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-input-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-kbd-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-label-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-list-item-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-loader-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-markdown-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-message-input-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-modal-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-picker-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-profile-badge-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-progress-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-radio-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-render-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-select-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-separator-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-skeleton-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-slider-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-submit-input-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-svg-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-switch-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-tab-bar-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-tab-list-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-table-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-tabs-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-tags-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-text-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-textarea-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-toast-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-toggle-group-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-toggle-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-toolbar-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-vgroup-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-vscroll-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/cf-vstack-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/kitchen-sink-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 31
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/note-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/style-tokens-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/theme-sampler-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/vignette-finance-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/vignette-mobile-app-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/stories/vignette-recipe-story.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/controls/controls.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/controls/index.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/controls/select-control.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/controls/switch-control.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/controls/text-control.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/sidebar/sidebar.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 4,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/catalog/ui/story-renderer.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 65,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/cell-link/cell-link.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/collaborative-note/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/default-app-ben/default-app-ben.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 24,
+      "bodiesWithDiagnostics": 17,
+      "diagnosticCounts": {
+        "TS2307": 12,
+        "TS7006": 15,
+        "TS7031": 17
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/experimental/chat-note.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 24,
+      "bodiesWithDiagnostics": 13,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 21,
+        "TS7006": 11,
+        "TS2538": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/experimental/folksonomy-aggregator.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/dev/experimental/folksonomy-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/experimental/folksonomy-stress-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 2,
+        "TS7031": 15,
+        "ClockOrRandomness": 6
+      },
+      "reportedConstructs": {
+        "Math.random": 2,
+        "Date.now": 4
+      }
+    },
+    {
+      "path": "patterns/dev/experimental/folksonomy-tags.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5,
+        "TS7031": 15,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 2
+      }
+    },
+    {
+      "path": "patterns/dev/factory-outputs/lot-watch/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 146,
+      "bodiesWithDiagnostics": 45,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 33,
+        "TS7006": 33,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/factory-outputs/lot-with-coordinator-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/factory-outputs/parking-coordinator/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 214,
+      "bodiesWithDiagnostics": 87,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 71,
+        "TS7031": 35,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/factory-outputs/vehicles.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/array-length-repro.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/computed-array-repro.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/notebook-nest-bug/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/proxy-length-repro.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-30-fetchjson-dynamic-instantiation.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-33-computed-projection-writability.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 4,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-cell-equals-diagnostic.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 7,
+        "TS7031": 12,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-cell-equals.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 7,
+        "TS7031": 8,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-checkbox-computed.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-cross-piece-client.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-cross-piece-server.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 4,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-generateobject-error-handling.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-handler-capture-key-equals.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 8,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-idempotent-side-effects.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-llm-dumb-map-generateobject.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 10,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5,
+        "TS7006": 9,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-onclick-ifelse-simple-cell-working.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-onclick-toplevel-disabled-working.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-pattern-composition-shared-cells.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 6,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-reactive.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-reactivity-jsx-automatic.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/gideon-tests/test-record-key-set-56.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 11
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/loom-chat-room-fixture/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/loom-overlay-fixture/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 2,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/map-captured-object-spread/map-captured-object-spread.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/nested-map-ifelse-test/nested-map-ifelse-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 17,
+      "bodiesWithDiagnostics": 13,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 15,
+        "TS7031": 6,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/dev/plain-array-callback-locals/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/render-test/render-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 10,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 9,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/scope-bug-computed-vnode-blank/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/scope-bug-ct1597-forward/MINIMAL-REPRO.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/scope-bug-ct1597-reduce/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 35,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 33,
+        "TS7006": 7,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/self-reference-test/self-reference-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS2538": 1,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/autosave-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/dev/test/cfc-trusted-write/frozen.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/cfc-trusted-write/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/cfc-trusted-write/other-writer.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/data-model-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 10,
+        "ClockOrRandomness": 1,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1,
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/dev/test/inferred-result-scope/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/input-self/subjects.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 17,
+      "bodiesWithDiagnostics": 15,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS2538": 1,
+        "TS7006": 13
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/non-idempotent/accumulator.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/non-idempotent/set-to-array.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/non-idempotent/shuffle.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 2,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/dev/test/non-idempotent/timestamp.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/share-live.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/share-owner.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 2,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/share-policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/share-readers.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/share.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/share-space-declassify/sqlite-source.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/silent-computed-crash.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/static-key-reads/subjects.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/webhook-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/dev/test/writer-policy/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/arbitrary-wish-example/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/array-in-cell-with-remove-editable/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/aside/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-chart-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-checkbox-cell/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-code-editor-cell/cf-code-editor-cell.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-picker/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-render-subpath/cf-render-subpath.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-render/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cf-tags/cf-tags.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-agent-prompt-injection-demo/cfc-agent-prompt-injection-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 10,
+        "TS7006": 1,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-authorized-save/cfc-authorized-save.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-authorship-chat/cfc-authorship-chat.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/blessed-computation.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/blessed-object.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 2,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/custody-answer-room.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 6,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/custody-projector.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 6,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/direct-release.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/imported-policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-exchange-rules/witnessed-chain.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 6,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-group-chat-demo/logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "ClockOrRandomness": 2,
+        "UnsupportedMethod": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "String.localeCompare": 3
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-group-chat-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 20,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 2,
+        "TS2345": 1,
+        "ClockOrRandomness": 2,
+        "UnsupportedMethod": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "String.localeCompare": 3
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-group-chat-demo/trusted.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 59,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 5,
+        "TS7031": 12,
+        "ClockOrRandomness": 2,
+        "UnsupportedMethod": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 2,
+        "String.localeCompare": 3
+      }
+    },
+    {
+      "path": "patterns/examples/cfc-input-cell-demo/briefing.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-input-cell-demo/seed.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-render-policy-demo/cfc-render-policy-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-row-label-mailbox/cfc-row-label-mailbox.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-row-label-records/cfc-row-label-records.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-spec-gallery/cfc-spec-gallery.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 13,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 13,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-staged-publish/cfc-staged-publish.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-component-examples/cfc-trusted-component-examples.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-component-examples/confirmation-release-examples.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-component-examples/disclaimer-examples.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 42,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 26
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-component-examples/process-examples.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-component-examples/send-publish-examples.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 65,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/cfc-trusted-surfaces/cfc-trusted-surfaces.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/clock/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/compiler/compile-failure.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/compiler/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/counter/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/do-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 48,
+      "bodiesWithDiagnostics": 23,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 33,
+        "TS7006": 13
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/drag-drop-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 5,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/fair-share/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 62,
+      "bodiesWithDiagnostics": 24,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 22,
+        "TS7031": 7,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/examples/fetch-json/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/fetch-program-test/fetch-program-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/form-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 17,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5,
+        "TS7031": 15
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/group-chat-lobby/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 5,
+        "TS7031": 12,
+        "ClockOrRandomness": 8
+      },
+      "reportedConstructs": {
+        "Date.now": 5,
+        "Math.random": 3
+      }
+    },
+    {
+      "path": "patterns/examples/group-chat-room/group-chat-room.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 53,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 9,
+        "TS7031": 25,
+        "ClockOrRandomness": 6
+      },
+      "reportedConstructs": {
+        "Date.now": 4,
+        "Math.random": 2
+      }
+    },
+    {
+      "path": "patterns/examples/iframe-cursor-canvas/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/iframe-cursor-canvas/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 16,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/iframe-donut-menu/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/iframe-verb-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/image/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/indexed-topics/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 9,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 13,
+        "TS2538": 1,
+        "TS2347": 1,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/instantiate-pattern/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 7,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/examples/link-preview/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/llm/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/map-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 43,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 26,
+        "TS7006": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/math-note/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/mobile-app-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/multi-option-selection/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/nested-counter/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/nested-mentionables/nested-mentionables.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/output_schema/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/pattern-index/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/phonetic-speller/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/profile-aware-writer/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/profile-group-chat/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 6,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/profile-roster-live-demo/profile-roster-live-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 6,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/queue-test/queue-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/reactive-now/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/reading-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1,
+        "TS2339": 1,
+        "TS18046": 2,
+        "TS7006": 1,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/reading-list/reading-item-detail.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/router/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/router/router.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/scoped-group-chat/plain-inputs/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 15,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/scoped-group-chat/writable-inputs/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 17,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/scoped-user-directory/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/shared-profile-demo/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/shared-profile-roster/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS7031": 6,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/examples/simple-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/budget-planner.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/checklist.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/diagram.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/event-list.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/people-list.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/question.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/suggestion.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/summary.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestable/svg-diagram.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/suggestion-test/suggestion-test.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 9,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/summary-index-tester/summary-index-tester.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/text-swapper/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 5,
+        "TS7031": 20
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/todo-list/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/ui-variants/ui-variants-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/ui-variants/ui-variants-host.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/wish-note-example/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/examples/write-and-run/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 2,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/collection-naming/allocator.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/collection-naming/board.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7031": 6,
+        "TS7006": 2,
+        "TS2322": 2,
+        "TS2345": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/product/collection-naming/item.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/collection-naming/mentionable.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/collection-naming/naming.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/lobby/lobby.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 42,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 4,
+        "TS7031": 21
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/amount-ledger.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS7006": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/bills-this-month.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 36,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/budget-vs-actual.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 31,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/check-list.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS7006": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/counter.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 8,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/demo/atoms-demo.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 7,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/dice-roller.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/product/primitives/ledger-month-transactions.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2,
+        "TS2347": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/mailbox-month-headers.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS2347": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/option-picker.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/sortable-table.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/source-row-count.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 3,
+        "TS2347": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/primitives/spend-by-category.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/workbench/session-key.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/product/workbench/sessions.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 35,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 6,
+        "UnsupportedMethod": 1
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 1
+      }
+    },
+    {
+      "path": "patterns/product/workbench/start.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 23,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 9,
+        "UnsupportedMethod": 1,
+        "ClockOrRandomness": 2,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "String.localeCompare": 1,
+        "Math.random": 1,
+        "Date()": 1,
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/battleship/multiplayer/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 26,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 3,
+        "TS7031": 43,
+        "TS2345": 2,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/battleship/multiplayer/room-view.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/multiplayer/room.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 25,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 13,
+        "TS7006": 16
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/multiplayer/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/pass-and-play/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 25,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 13,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/pass-and-play/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/shared/board-view.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/shared/constants.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/battleship/shared/game-logic.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 17,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Math.random": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/battleship/shared/types.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/card-piles/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 4,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/dice/dice-handlers.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/dice/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 5,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-firebreak-commons/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-firebreak-commons/simulation.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 35,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "OutsideLanguage": 1,
+        "UnsupportedMethod": 6
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "String.localeCompare": 6
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-impossible-machine/flow-lifecycle.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-impossible-machine/interaction.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 20,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "OutsideLanguage": 9
+      },
+      "reportedConstructs": {
+        "async": 3,
+        "await": 4,
+        "try": 2
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-impossible-machine/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-impossible-machine/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "OutsideLanguage": 9
+      },
+      "reportedConstructs": {
+        "async": 3,
+        "await": 4,
+        "try": 2
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-orbital-salvage-yard/geometry.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-orbital-salvage-yard/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-orbital-salvage-yard/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 41,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS2339": 12,
+        "OutsideLanguage": 6,
+        "UnsupportedMethod": 3
+      },
+      "reportedConstructs": {
+        "async": 1,
+        "await": 4,
+        "try": 1,
+        "String.localeCompare": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-ring-loops/frame.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-ring-loops/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 8,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 7,
+        "TS7031": 16,
+        "OutsideLanguage": 1,
+        "UnsupportedMethod": 1
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "String.localeCompare": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-ring-loops/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 74,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "OutsideLanguage": 1,
+        "UnsupportedMethod": 1
+      },
+      "reportedConstructs": {
+        "try": 1,
+        "String.localeCompare": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-shared-tape-lab/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-shared-tape-lab/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 20,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "OutsideLanguage": 2
+      },
+      "reportedConstructs": {
+        "async": 1,
+        "await": 1
+      }
+    },
+    {
+      "path": "patterns/showcase/iframe-signal-atlas/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/iframe-signal-atlas/model.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 17,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "OutsideLanguage": 5
+      },
+      "reportedConstructs": {
+        "async": 2,
+        "await": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/history-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 6,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS7031": 1,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/induction.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 66,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/items-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7006": 3,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/lofi-inductor-test-fixture.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 42,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 13,
+        "TS7006": 7,
+        "TS2322": 1,
+        "TS7031": 12,
+        "ClockOrRandomness": 5
+      },
+      "reportedConstructs": {
+        "Math.random": 2,
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/pool-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS7006": 6,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/rules-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS7006": 4,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/lofi/settings-card.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/pool/consensus.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 21,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/pool/inductor-pool-test-fixture.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 7,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7006": 6,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/pool/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS7031": 4,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/pool/pool-policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/inductor/shared/rule-grammar.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 65,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "OutsideLanguage": 3
+      },
+      "reportedConstructs": {
+        "try": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/scrabble/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 97,
+      "bodiesWithDiagnostics": 38,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 37,
+        "TS7031": 65,
+        "ClockOrRandomness": 9
+      },
+      "reportedConstructs": {
+        "Date.now": 6,
+        "Math.random": 3
+      }
+    },
+    {
+      "path": "patterns/showcase/wordsearch/generator.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 50,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/wordsearch/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/wordsearch/pdf.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 33,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/wordsearch/play.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 28,
+      "bodiesWithDiagnostics": 9,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 4,
+        "TS7006": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/wordsearch/view.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/showcase/wordsearch/wordsearch.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 20,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 9,
+        "TS7031": 8,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/system/agent-queue/agent-queue.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 9,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 3,
+        "TS2339": 4,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/agent-run/agent-run.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date()": 1
+      }
+    },
+    {
+      "path": "patterns/system/backlinks-index/backlinks-index.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 15,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 5,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/admin/mod.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/atoms.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/mod.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 9,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/prompt.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/result-schema.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/schemas.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/sub-agent.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 13,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/system/cfc/prompt-injection/tools.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/audience-publish.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 11
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/conversation-send.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/direct-command.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/disclaimer-ack.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/fact-check-gate.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/forward.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/long-running-job.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/mod.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 17
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/provenance-review.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/publish.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/recipient-confirm.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/redacted-release.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/review.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/safe-link.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2,
+        "TS7031": 7
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/save-draft.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/save.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/share-policy.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/cfc/trusted-surfaces/song-id-recording.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 1,
+        "TS7031": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/chatbot/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 3,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/common-fabric/common-fabric.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 25,
+      "bodiesWithDiagnostics": 14,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 16,
+        "TS7006": 4,
+        "OutsideLanguage": 2
+      },
+      "reportedConstructs": {
+        "try": 2
+      }
+    },
+    {
+      "path": "patterns/system/default-app/default-app.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 23,
+      "bodiesWithDiagnostics": 13,
+      "diagnosticCounts": {
+        "TS2307": 8,
+        "TS7006": 14,
+        "TS7031": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/adapter.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/logic.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/manager.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 139,
+      "bodiesWithDiagnostics": 60,
+      "diagnosticCounts": {
+        "TS2307": 8,
+        "TS2339": 37,
+        "TS7006": 39,
+        "TS2345": 1,
+        "TS7031": 19,
+        "TS2353": 1,
+        "TS2322": 1,
+        "TS18046": 9,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/system/fabrichat/message-row.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 33,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 8,
+        "TS7006": 8
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/placement.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 1,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/room-records.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 82,
+      "bodiesWithDiagnostics": 24,
+      "diagnosticCounts": {
+        "TS2307": 6,
+        "TS18046": 6,
+        "TS7006": 21,
+        "TS7031": 76,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/fabrichat/room-test-fixture.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 1,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrichat/room.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 116,
+      "bodiesWithDiagnostics": 33,
+      "diagnosticCounts": {
+        "TS2307": 9,
+        "TS7031": 51,
+        "TS7006": 27,
+        "TS18046": 1,
+        "TS2538": 1,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/system/fabrichat/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 16,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS18046": 1,
+        "TS2345": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrifile/names.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrifile/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/fabrifile/store.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 31,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 14,
+        "TS7031": 15,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/fabrifile/view.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 29,
+      "bodiesWithDiagnostics": 11,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 6,
+        "TS7031": 21,
+        "ClockOrRandomness": 2
+      },
+      "reportedConstructs": {
+        "Date.now": 1,
+        "Math.random": 1
+      }
+    },
+    {
+      "path": "patterns/system/favorites-manager/favorites-manager.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 5,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 4,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/home/home.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 9,
+      "diagnosticCounts": {
+        "TS2307": 13,
+        "TS7031": 20,
+        "TS7006": 4
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/journal/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/knowledge-graph/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 43,
+      "bodiesWithDiagnostics": 15,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 11,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/loom/admission.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 18,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS2741": 2,
+        "TS2739": 1,
+        "TS7006": 3,
+        "TS7031": 2,
+        "OutsideLanguage": 1
+      },
+      "reportedConstructs": {
+        "try": 1
+      }
+    },
+    {
+      "path": "patterns/system/loom/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 92,
+      "bodiesWithDiagnostics": 42,
+      "diagnosticCounts": {
+        "TS2307": 7,
+        "TS7031": 56,
+        "TS7006": 29
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/loom/participants.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 4,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/loom/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 6
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/mentionables-inspector/mentionables-inspector.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 2,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/daily-journal.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 33,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7031": 14,
+        "TS7006": 4,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/notes/note-md.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 5,
+        "TS7031": 5
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/note-test-fixtures.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 3,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 4,
+        "TS7006": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/note.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 54,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7031": 16,
+        "TS7006": 8,
+        "TS2538": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/notebook.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 85,
+      "bodiesWithDiagnostics": 35,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 37,
+        "TS7031": 36,
+        "TS2538": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/reference-address.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 2,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/reference-block.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 3,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/schemas.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 0,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/notes/voice-note.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 10,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/omnibox-fab/omnibox-fab.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 21,
+      "bodiesWithDiagnostics": 9,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7006": 7,
+        "TS7031": 12
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/pattern-catalog/fake-catalog.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 5,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/pattern-catalog/pattern-catalog.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 19,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7006": 3,
+        "TS7031": 11,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/piece-grid/piece-grid.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 4,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 1,
+        "TS2538": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/private-inbox/private-inbox-refusal-text.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "Unsupported": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/private-inbox/private-inbox.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 51,
+      "bodiesWithDiagnostics": 24,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 22,
+        "TS7031": 23,
+        "OutsideLanguage": 2,
+        "ClockOrRandomness": 3
+      },
+      "reportedConstructs": {
+        "try": 2,
+        "Date.now": 3
+      }
+    },
+    {
+      "path": "patterns/system/profile-create/profile-create.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 30,
+      "bodiesWithDiagnostics": 16,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 15,
+        "TS7031": 17
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/profile-embed/profile-embed.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7006": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/profile-face/profile-face.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/profile-home/profile-home.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 63,
+      "bodiesWithDiagnostics": 37,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 15,
+        "TS7006": 37,
+        "TS2538": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/profile-picker/profile-picker.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 23,
+      "bodiesWithDiagnostics": 7,
+      "diagnosticCounts": {
+        "TS2307": 3,
+        "TS7006": 10,
+        "TS7031": 9
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/quick-capture/quick-capture.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 7,
+        "TS7006": 2,
+        "TS7031": 10
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/self/self.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 31,
+      "bodiesWithDiagnostics": 17,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 35,
+        "TS7006": 13,
+        "ClockOrRandomness": 4
+      },
+      "reportedConstructs": {
+        "Date.now": 4
+      }
+    },
+    {
+      "path": "patterns/system/shared-space/shared-space-catalog.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 40,
+      "bodiesWithDiagnostics": 12,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS2345": 1,
+        "TS7006": 7,
+        "TS7031": 8,
+        "OutsideLanguage": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "try": 3,
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/shared-space/shared-space-collection.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 13,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS2345": 2,
+        "TS7006": 10,
+        "TS7031": 13,
+        "TS18046": 3,
+        "TS18047": 1,
+        "TS7053": 1,
+        "OutsideLanguage": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "try": 3,
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/shared-space/shared-space-interface.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS2345": 1,
+        "TS7006": 7,
+        "TS7031": 8,
+        "OutsideLanguage": 3,
+        "ClockOrRandomness": 1
+      },
+      "reportedConstructs": {
+        "try": 3,
+        "Date.now": 1
+      }
+    },
+    {
+      "path": "patterns/system/social-space/member-set.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/social-space/short-did.ts",
+      "checkerAcceptedModule": false,
+      "bodies": 1,
+      "bodiesWithDiagnostics": 0,
+      "diagnosticCounts": {
+        "TS2307": 1
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/space-overview/main.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 12,
+      "bodiesWithDiagnostics": 5,
+      "diagnosticCounts": {
+        "TS2307": 4,
+        "TS7006": 4,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/suggestion-history/suggestion-history.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 14,
+      "bodiesWithDiagnostics": 1,
+      "diagnosticCounts": {
+        "TS2307": 1,
+        "TS7031": 2
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/suggestion/suggestion.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 22,
+      "bodiesWithDiagnostics": 6,
+      "diagnosticCounts": {
+        "TS2307": 5,
+        "TS7006": 3,
+        "TS7031": 14
+      },
+      "reportedConstructs": {}
+    },
+    {
+      "path": "patterns/system/summary-index/summary-index.tsx",
+      "checkerAcceptedModule": false,
+      "bodies": 11,
+      "bodiesWithDiagnostics": 4,
+      "diagnosticCounts": {
+        "TS2307": 2,
+        "TS7031": 2,
+        "TS7006": 3
+      },
+      "reportedConstructs": {}
+    }
+  ],
+  "totals": {
+    "modules": 477,
+    "checkerAcceptedModules": 0,
+    "bodies": 7438,
+    "bodiesWithDiagnostics": 2237
+  }
+}

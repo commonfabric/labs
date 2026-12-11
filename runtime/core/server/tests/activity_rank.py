@@ -15,6 +15,9 @@ from uuid import uuid4
 
 from http_acceptance import Actor, call
 from installed_pattern import ROOT, host, loader
+from topics_history_floor import trim
+from view_demand import Stream
+from view_parking import metrics, observe
 from view_subscription import subscribe
 
 NAMES = "service-history", "backup-cabinet"
@@ -42,6 +45,34 @@ def verify(actor, workload, keys):
         "maintenance": {"lastActivityAt": row["serviced"]},
     } for row in expect]
     return board
+
+
+def verify_retained_floor(database, operator, writer, viewer):
+    def idle():
+        return observe(operator, lambda state: state["consumers"] == 0, 5)
+
+    first = Stream(viewer.port, viewer.cookie, NAMES[0])
+    saved = first.snapshot
+    first.disconnect()
+    before = idle()
+    writer.event(NAMES[1], "service", {"key": "floor-probe", "label": "Other cabinet", "serial": 0})
+    reused = Stream(viewer.port, viewer.cookie, NAMES[0])
+    assert reused.snapshot == saved
+    reused.disconnect()
+    control = idle()
+    assert control["preparations"] == before["preparations"]
+    assert control["parkedRestores"] == before["parkedRestores"] + 1
+
+    trim(database, NAMES[0])
+    cold = Stream(viewer.port, viewer.cookie, NAMES[0])
+    try:
+        assert cold.snapshot == saved
+        after = metrics(operator)
+        assert after["preparations"] == control["preparations"] + 1, (control, after)
+        assert after["parkedRestores"] == control["parkedRestores"]
+        assert after["historyFloorDrops"] == control["historyFloorDrops"] + 1
+    finally:
+        cold.disconnect()
 
 
 def check(binary, browser=False):
@@ -136,6 +167,7 @@ def check(binary, browser=False):
             assert first["$key"] == candidate
             assert first["maintenance"]["lastActivityAt"] > prior["serviced"]
             assert record(viewer, NAMES[0], candidate) == prior
+            verify_retained_floor(database, operator, writer, viewer)
     print("Two authored aliases maintain exact host-clock ordering and isolation across edits, deletes, receipts and reopen")
 
 

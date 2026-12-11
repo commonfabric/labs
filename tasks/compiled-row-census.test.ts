@@ -14,6 +14,7 @@ test("row census counts nested pattern bodies and excludes type signatures", () 
     bodies: 11,
     bodiesWithDiagnostics: 0,
     diagnosticCounts: {},
+    reportedConstructs: {},
   });
   assertThrows(() => measure([], [dir]), Error, "at least one source module");
 });

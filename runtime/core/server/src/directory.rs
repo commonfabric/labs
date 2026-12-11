@@ -113,6 +113,26 @@ impl Space {
         self.programs.contains_key(id)
     }
 
+    /// Resolves the same numeric item alias published in the shell navigation.
+    pub(crate) fn first_document_target(&self, path: &str) -> Option<(String, Option<String>)> {
+        if let Some((alias, member)) = path.split_once('/') {
+            if member.len() > 16 {
+                return None;
+            }
+            let key = format!("[{member}]");
+            if !crate::store::ItemKey::Number.valid(&key) {
+                return None;
+            }
+            let (workload, _) = self
+                .programs
+                .iter()
+                .find(|(_, program)| program.numeric_item_path.as_deref() == Some(alias))?;
+            Some((workload.clone(), Some(key)))
+        } else {
+            crate::first_document_workload(path).map(|name| (name, None))
+        }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

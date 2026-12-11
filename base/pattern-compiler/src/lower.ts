@@ -102,6 +102,9 @@ const scalarProjectionOps = new Set([
   "stringMatch",
   "stringSlice",
   "stringSubstring",
+  "stringAccess",
+  "trimStart",
+  "trimEnd",
   "item",
   "add",
   "sub",
@@ -317,6 +320,11 @@ export class Lowering {
   #program: ts.Program;
   #tables: Record<string, Table> = {};
   #ownedValues = new Set<string>();
+  #sessionScalars = new Map<string, Scalar>();
+
+  get sessionOnly(): boolean {
+    return this.#sessionScalars.size > 0;
+  }
   #arrayCallbackDepth = 0;
   #capturesArrayPredicates = false;
   readonly verbInputs: Record<
@@ -383,7 +391,12 @@ export class Lowering {
     fields: string[];
     summary?: { window: string; fields: string[] };
   };
-  publicRecordLookup?: { window: string; fields: string[] };
+  publicRecordLookup?: {
+    window: string;
+    fields: string[];
+    ownership?: "issuer";
+    activity?: string;
+  };
   publicSearchLookup?: {
     window: string;
     position: string;
@@ -865,12 +878,53 @@ export class Lowering {
               "publicRecordLookup",
               prototype,
               2,
+            ) || this.#isCall(
+              declaration.initializer,
+              "publicRecordLookup",
+              prototype,
+              3,
             )
           ) {
             if (this.publicRecordLookup) {
               refuse(declaration, "Declare one public record lookup");
             }
-            const [window, projection] = declaration.initializer.arguments;
+            const [window, projection, detail] =
+              declaration.initializer.arguments;
+            const details: { ownership?: "issuer"; activity?: string } = {};
+            if (detail) {
+              if (
+                !ts.isObjectLiteralExpression(detail) ||
+                !detail.properties.length
+              ) {
+                refuse(detail, "Use literal public record detail options");
+              }
+              for (const option of detail.properties) {
+                if (
+                  !ts.isPropertyAssignment(option) ||
+                  !ts.isIdentifier(option.name)
+                ) {
+                  refuse(option, "Use named public record detail options");
+                }
+                if (
+                  option.name.text === "ownership" &&
+                  details.ownership === undefined &&
+                  ts.isStringLiteral(option.initializer) &&
+                  option.initializer.text === "issuer"
+                ) {
+                  details.ownership = "issuer";
+                } else if (
+                  option.name.text === "activity" &&
+                  details.activity === undefined
+                ) {
+                  details.activity = this.#referenceName(option.initializer);
+                } else {
+                  refuse(
+                    option,
+                    "Use one issuer ownership option and one activity projection",
+                  );
+                }
+              }
+            }
             if (
               !ts.isArrayLiteralExpression(projection) ||
               !projection.elements.length || projection.elements.length > 8
@@ -892,6 +946,7 @@ export class Lowering {
             this.publicRecordLookup = {
               window: this.#referenceName(window),
               fields,
+              ...details,
             };
             continue;
           }
@@ -1617,6 +1672,7 @@ export class Lowering {
         this.publicActivityWindow !== undefined,
         this.publicItemRoute !== undefined,
         this.publicItemRoute ? this.publicRecordLookup?.fields : undefined,
+        this.publicRecordLookup?.activity,
         this.publicItemArchive &&
           {
             output: this.publicItemArchive.output,
@@ -1917,6 +1973,76 @@ export class Lowering {
     }));
   }
 
+  #sessionScalar(
+    member: ts.PropertySignature,
+    scope: ts.TypeReferenceNode,
+  ): Table {
+    const writable = scope.typeArguments?.[0];
+    const defaulted = writable && ts.isTypeReferenceNode(writable) &&
+        this.#intrinsic(writable.typeName, "Writable")
+      ? writable.typeArguments?.[0]
+      : undefined;
+    if (
+      !defaulted || !ts.isTypeReferenceNode(defaulted) ||
+      !this.#intrinsic(defaulted.typeName, "Default") ||
+      defaulted.typeArguments?.length !== 2
+    ) {
+      return refuse(
+        member,
+        "Declare PerSession<Writable<Default<Scalar, value>>>",
+      );
+    }
+    const [valueType, initializer] = defaulted.typeArguments;
+    const scalar = valueType.kind === ts.SyntaxKind.StringKeyword
+      ? "string"
+      : valueType.kind === ts.SyntaxKind.BooleanKeyword
+      ? "boolean"
+      : ts.isTypeReferenceNode(valueType) &&
+          this.#intrinsic(valueType.typeName, "Integer", prototype)
+      ? "integer"
+      : undefined;
+    if (!scalar || !ts.isLiteralTypeNode(initializer)) {
+      return refuse(
+        defaulted,
+        "Use a required String, Integer, or Boolean literal default",
+      );
+    }
+    const literal = initializer.literal;
+    const value = ts.isStringLiteral(literal)
+      ? literal.text
+      : ts.isNumericLiteral(literal)
+      ? Number(literal.text)
+      : ts.isPrefixUnaryExpression(literal) &&
+          literal.operator === ts.SyntaxKind.MinusToken &&
+          ts.isNumericLiteral(literal.operand)
+      ? -Number(literal.operand.text)
+      : literal.kind === ts.SyntaxKind.TrueKeyword
+      ? true
+      : literal.kind === ts.SyntaxKind.FalseKeyword
+      ? false
+      : null;
+    if (
+      scalar === "integer"
+        ? !Number.isSafeInteger(value)
+        : scalar === "string"
+        ? typeof value !== "string"
+        : typeof value !== "boolean"
+    ) {
+      return refuse(
+        initializer,
+        "Give the session scalar a default of its declared type",
+      );
+    }
+    if (typeof value === "string" && !value.isWellFormed()) {
+      return refuse(
+        initializer,
+        "The installed row format requires well-formed Unicode literals",
+      );
+    }
+    this.#sessionScalars.set(propertyName(member.name), value as Scalar);
+    return { fields: { value: scalar }, write: "self", read: "self" };
+  }
+
   #declarations(input: ts.TypeNode) {
     const type = this.#checker.getTypeFromTypeNode(input);
     if (
@@ -1932,12 +2058,20 @@ export class Lowering {
         !member || !ts.isPropertySignature(member) || member.questionToken ||
         !member.type || !ts.isTypeReferenceNode(member.type) ||
         !(this.#intrinsic(member.type.typeName, "PerSpace") ||
-          this.#intrinsic(member.type.typeName, "PerUser"))
+          this.#intrinsic(member.type.typeName, "PerUser") ||
+          this.#intrinsic(member.type.typeName, "PerSession"))
       ) {
         return refuse(
           member ?? input,
           "Declare a required PerSpace<Row[]> or PerUser<Row[]> table",
         );
+      }
+      if (this.#intrinsic(member.type.typeName, "PerSession")) {
+        tables.push([
+          propertyName(member.name),
+          this.#sessionScalar(member, member.type),
+        ]);
+        continue;
       }
       const collection = member.type.typeArguments?.[0];
       const value = collection && ts.isTypeReferenceNode(collection) &&
@@ -2087,6 +2221,9 @@ export class Lowering {
         read,
       }]);
     }
+    if (this.sessionOnly && this.#sessionScalars.size !== tables.length) {
+      return refuse(input, "Use only session scalars in a tab-local pattern");
+    }
     this.#tables = Object.fromEntries(tables.sort(byName));
   }
 
@@ -2179,7 +2316,9 @@ export class Lowering {
       return undefined;
     }
     const binding = this.#binding(node.expression.expression, bindings);
-    return binding?.kind === "table" && this.#ownedValues.has(binding.name)
+    return binding?.kind === "table" &&
+        (this.#ownedValues.has(binding.name) ||
+          this.#sessionScalars.has(binding.name))
       ? binding.name
       : undefined;
   }
@@ -2852,6 +2991,43 @@ export class Lowering {
       all,
       unequal,
     }, predicate.body);
+  }
+
+  #stringAccess(
+    call: ts.CallExpression,
+    bindings: Bindings,
+    event: ts.Symbol | undefined,
+    fallback?: ts.Expression,
+    testUnit = false,
+  ): Expr | undefined {
+    if (!ts.isPropertyAccessExpression(call.expression)) return undefined;
+    const method = call.expression.name.text;
+    if (
+      (method !== "charAt" && method !== "charCodeAt" &&
+        method !== "codePointAt") ||
+      !this.#libraryMethod(call, method)
+    ) return undefined;
+    const [position] = call.arguments;
+    if (
+      call.questionDotToken || call.expression.questionDotToken ||
+      call.arguments.length !== 1 ||
+      !this.#checker.isTypeAssignableTo(
+        this.#checker.getTypeAtLocation(position),
+        this.#checker.getNumberType(),
+      )
+    ) {
+      return refuse(call, "Use a numeric UTF-16 position");
+    }
+    if (method === "codePointAt" && !fallback) {
+      return refuse(call, "Use ?? to handle a missing code point explicitly");
+    }
+    return {
+      $: "stringAccess",
+      method: testUnit ? "isNaNCharCodeAt" : method,
+      value: this.#expr(call.expression.expression, bindings, event),
+      position: this.#expr(position, bindings, event),
+      ...(fallback ? { fallback: this.#expr(fallback, bindings, event) } : {}),
+    };
   }
 
   #arrayPredicate(
@@ -4384,6 +4560,19 @@ export class Lowering {
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken
     ) {
+      const candidate = stripParens(node.left);
+      if (
+        ts.isCallExpression(candidate) &&
+        this.#libraryMethod(candidate, "codePointAt")
+      ) {
+        const access = this.#stringAccess(
+          candidate,
+          bindings,
+          event,
+          node.right,
+        );
+        if (access) return access;
+      }
       const projection = node.left;
       if (
         !event && ts.isPropertyAccessExpression(projection) &&
@@ -4478,6 +4667,14 @@ export class Lowering {
     const owned = this.#ownedMethod(node, bindings, "get");
     if (owned) {
       const key = { $: "actor" };
+      if (this.#sessionScalars.has(owned)) {
+        return {
+          $: "if",
+          test: { $: "exists", table: owned, key },
+          then: { $: "get", table: owned, key, field: "value" },
+          else: this.#sessionScalars.get(owned)!,
+        };
+      }
       return {
         $: "if",
         test: { $: "exists", table: owned, key },
@@ -4765,6 +4962,33 @@ export class Lowering {
               : {}),
           };
         }
+        if (
+          method === "isNaN" && node.arguments.length === 1 &&
+          !node.questionDotToken && !node.expression.questionDotToken &&
+          ts.isIdentifier(receiver) && receiver.text === "Number" &&
+          this.#libraryMethod(node, method) &&
+          this.#symbol(receiver).declarations?.some((declaration) =>
+            this.#program.isSourceFileDefaultLibrary(
+              declaration.getSourceFile(),
+            )
+          )
+        ) {
+          const call = stripParens(node.arguments[0]);
+          if (
+            ts.isCallExpression(call) && this.#libraryMethod(call, "charCodeAt")
+          ) {
+            const test = this.#stringAccess(
+              call,
+              bindings,
+              event,
+              undefined,
+              true,
+            );
+            if (test) return test;
+          }
+        }
+        const access = this.#stringAccess(node, bindings, event);
+        if (access) return access;
         const range = method === "slice" || method === "substring";
         if (
           (range || stringMatchMethods.has(method)) &&
@@ -4820,14 +5044,19 @@ export class Lowering {
             };
         }
       }
-      if (
-        this.#libraryMethod(node, "trim") && !node.arguments.length &&
-        ts.isPropertyAccessExpression(node.expression)
-      ) {
-        return {
-          $: "trim",
-          value: this.#expr(node.expression.expression, bindings, event),
-        };
+      if (ts.isPropertyAccessExpression(node.expression)) {
+        const method = node.expression.name.text;
+        if (
+          (method === "trim" || method === "trimStart" ||
+            method === "trimEnd") &&
+          this.#libraryMethod(node, method) && !node.arguments.length &&
+          !node.questionDotToken && !node.expression.questionDotToken
+        ) {
+          return {
+            $: method,
+            value: this.#expr(node.expression.expression, bindings, event),
+          };
+        }
       }
     }
     if (ts.isPropertyAccessExpression(node) && !node.questionDotToken) {
@@ -6071,12 +6300,14 @@ export class Lowering {
           op: "put",
           table: owned,
           key: { $: "actor" },
-          fields: this.#writeFields(
-            call.arguments[0],
-            this.#tables[owned],
-            state,
-            event,
-          ),
+          fields: this.#sessionScalars.has(owned)
+            ? { value: this.#expr(call.arguments[0], state, event) }
+            : this.#writeFields(
+              call.arguments[0],
+              this.#tables[owned],
+              state,
+              event,
+            ),
         }, call)];
       }
       const target = this.#relationMethod(call, state);

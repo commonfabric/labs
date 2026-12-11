@@ -210,28 +210,20 @@ pub(super) fn detail(
     if let Some(window) = &program.public_item_window {
         window.attach(connection, "topics", key, actor.role, &mut topic)?;
     }
-    enrich_detail(connection, program, key, actor, &row, &mut topic, None)?;
+    if let Some(lookup) = &program.public_record {
+        lookup.project_detail_context(connection, "topics", program, actor, &row, &mut topic)?;
+    }
+    if !program.has_authored_item_context() {
+        enrich_detail(connection, program, key, actor, &row, &mut topic, None)?;
+    }
     if let Some(window) = &program.public_edited_window {
         window.attach(connection, "topics", key, None, &mut topic)?;
-        if window.supplies("discussion", "comments") {
-            bridge_edited_count(&mut topic)?;
-        }
     }
     if let Some(prose) = &program.public_prose_references {
         prose.attach(connection, "topics", &mut topic)?;
     }
     let stamp = super::hash(topic.to_string().as_bytes());
     Ok(json!({"ok":true,"topic":topic,"stamp":stamp}))
-}
-
-pub(super) fn bridge_edited_count(item: &mut Value) -> Result<()> {
-    let detail = item["discussion"]
-        .as_object_mut()
-        .ok_or_else(|| Failure::internal("Missing indexed discussion"))?;
-    if let Some(count) = detail.remove("count") {
-        detail.insert("commentCount".into(), count);
-    }
-    Ok(())
 }
 
 pub(super) fn enrich_detail(
@@ -244,6 +236,7 @@ pub(super) fn enrich_detail(
     discussion_slice: Option<super::item_children::Slice>,
 ) -> Result<()> {
     if topic.get("archive").is_none()
+        && topic.get("authorship").is_none()
         && matches!(
             program.digest.as_str(),
             topics_activity::TOPICS_V5 | topics_activity::TOPICS_V6 | topics_activity::TOPICS_V7

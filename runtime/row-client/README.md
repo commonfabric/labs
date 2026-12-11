@@ -229,7 +229,10 @@ A named shell can preload the first response for an existing session on a simple
 startup pattern path. The first endpoint still authenticates the scoped cookie.
 A new or expired session uses the ordinary serialized bootstrap, and navigation
 or reconnect drops an unused preload. The focused browser and API check covers
-those fallbacks and canonical encoded addresses.
+those fallbacks and canonical encoded addresses. On an authenticated numeric
+item address in the session cookie’s scope, the initial document also includes
+the selected item and first discussion page. A short alias outside that cookie
+scope loads the same data from the scoped API.
 
 ```sh
 python3 -B runtime/core/server/tests/cold_room_preload.py /path/to/release

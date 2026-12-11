@@ -1,0 +1,97 @@
+{
+  "format": 1,
+  "lineage": "row-server-test/repair-cards",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "2299e86940a32622e7fc43c58ccec8f26aa81a79f2d065cca876a0b21005fa22",
+      "name": "cards",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "9413fc1012bdcd3bde3c7450df27d84c455e5dc17b905e8a918c7ba3c9fa6dbe",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "569153bfcdb4ec06fb1fa0b5b9bf20852111dd72e6f6093c2e02c87c38d0225f",
+          "name": "label",
+          "storage": "label",
+          "type": "string"
+        },
+        {
+          "id": "c2600803f1f9d5652cf53819360b976629ce6d64efbe3f4aa72c6b30e544c621",
+          "name": "priority",
+          "storage": "priority",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "37780fb3b451e99fe9e6430eb9a906f9e80cd10a62357c97f37e8751df6525f8",
+      "name": "inspections",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "8c458db2ccf2dbbab74d9a03a6efb35e09bbfb54654b8c4129f2c7c7f2dc8370",
+          "name": "entries",
+          "storage": "entries",
+          "type": "integer"
+        },
+        {
+          "id": "9245cab56fff02c9239c45f3706aa87568756898a8baa1d45169080e50ad330a",
+          "name": "latest",
+          "storage": "latest",
+          "type": "integer"
+        },
+        {
+          "id": "f32e6d1820decbf4afdaa91b956e2192053d666c7d86807dc050986be7ac7c06",
+          "name": "opened",
+          "storage": "opened",
+          "type": "integer"
+        },
+        {
+          "id": "9007c8b8d58ee208ad40f40541ba2d9e8fbaba2c4b10d12c8c2101b6c880f674",
+          "name": "revision",
+          "storage": "revision",
+          "type": "integer"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "a838fc29c2e34dffa95ca66edec851d74ec087a9b547c705186ee180a15b6b11",
+      "path": [
+        "output",
+        "repairs"
+      ]
+    },
+    {
+      "id": "aae35d1c623e028cd1acab0cdf1d456f3d0327785eeb54093b9dd2102751fc3e",
+      "path": [
+        "verb",
+        "rename"
+      ]
+    },
+    {
+      "id": "30ce3c5ce1f3625c261af773243f89537894fe2cbe4ee8069b557428ffbe448a",
+      "path": [
+        "write",
+        "rename",
+        "cards"
+      ]
+    },
+    {
+      "id": "ca33d6013bed65b80b7e622be4be401101fb4b8025119b8402c380660369f19c",
+      "path": [
+        "write",
+        "rename",
+        "inspections"
+      ]
+    }
+  ]
+}

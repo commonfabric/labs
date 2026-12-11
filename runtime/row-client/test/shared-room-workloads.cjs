@@ -69,11 +69,35 @@ async function run(origin) {
     });
     const address = await notebookLink.getAttribute("href");
     assert.equal(address, "/default/room-notebook/" + room.replace(":", "-"));
+    const scoped = member.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname.endsWith("/api/subscribe") &&
+        url.searchParams.get("workload") === "room-notebook" &&
+        url.searchParams.get("instance") === room;
+    });
     await notebookLink.click();
     assert.equal(new URL(member.url()).pathname, address);
-    const record = member.getByRole("form", { name: "Record", exact: true });
+    assert.equal((await scoped).status(), 200);
+    const record = member.locator('#content[data-view-source="authoritative"]')
+      .getByRole("form", { name: "Record", exact: true });
     await record.getByLabel("Label").fill("Notebook entry");
+    const posted = member.waitForResponse((response) => {
+      const request = response.request();
+      if (
+        request.method() !== "POST" ||
+        new URL(response.url()).pathname !== "/api/event"
+      ) return false;
+      const submitted = request.postDataJSON();
+      return submitted.workload === "room-notebook" &&
+        submitted.instance === room && submitted.action === "record";
+    });
     await record.getByRole("button", { name: "Record", exact: true }).click();
+    const admitted = await posted;
+    assert.equal(admitted.status(), 200);
+    assert.equal(
+      admitted.request().postDataJSON().args.label,
+      "Notebook entry",
+    );
     await member.getByText("Notebook entry", { exact: true }).waitFor();
     assert.equal(
       await member.getByText("Chat remains a separate partition", {

@@ -1046,6 +1046,56 @@ fn utf16_ranges_keep_boundaries_and_backward_search_keeps_the_start_inclusive() 
 }
 
 #[test]
+fn text_access_preserves_code_units_and_explicit_absence() {
+    let access = |method, position| {
+        json!({
+            "$":"stringAccess","method":method,"value":"A🙂B","position":position
+        })
+    };
+    let point = |position, fallback| {
+        let mut operation = access("codePointAt", position);
+        operation["fallback"] = fallback;
+        operation
+    };
+    let mut source = plan();
+    source["view"] = json!({
+        "character": access("charAt", json!(3)),
+        "empty": access("charAt", json!(-1)),
+        "high": access("charCodeAt", json!(1.9)),
+        "low": access("charCodeAt", json!(2)),
+        "point": point(json!(1), json!({"$":"rem","left":1,"right":0})),
+        "lowPoint": point(json!(2), json!(-1)),
+        "missing": point(json!(4), json!(-1)),
+        "nan": access("isNaNCharCodeAt", json!(4)),
+        "notNan": access("isNaNCharCodeAt", json!(2)),
+        "first": {"$":"trimStart","value":"\u{feff}\u{85}B "},
+        "last": {"$":"trimEnd","value":" \u{85}B\u{2029}"}
+    });
+    let read = |plan| evaluate(request("read", plan, json!({}), "ada", "reader"));
+    assert_eq!(
+        read(source.clone())["view"],
+        json!({
+            "character":"B","empty":"","high":0xd83d,"low":0xde42,"point":0x1f642,
+            "lowPoint":0xde42,"missing":-1,"nan":true,"notNan":false,
+            "first":"\u{85}B ","last":" \u{85}B"
+        })
+    );
+    for (operation, error) in [
+        (access("charAt", json!(2)), "invalid_value"),
+        (access("charCodeAt", json!(4)), "invalid_value"),
+        (access("charCodeAt", json!("1")), "invalid_value"),
+        (access("codePointAt", json!(1)), "invalid_plan"),
+        (
+            point(json!(4), json!({"$":"rem","left":1,"right":0})),
+            "invalid_value",
+        ),
+    ] {
+        source["view"] = json!({"output": operation});
+        assert_eq!(read(source.clone())["error"]["code"], error);
+    }
+}
+
+#[test]
 fn array_membership_distinguishes_missing_null_and_signed_zero() {
     let candidate = json!({"$":"input","arg":"candidate","path":[]});
     let plan = json!({

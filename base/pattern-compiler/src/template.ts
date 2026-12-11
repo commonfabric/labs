@@ -305,6 +305,7 @@ export function lowerTemplate(
   activityPaging: boolean,
   itemRoute: boolean,
   itemFields: readonly string[] | undefined,
+  detailActivity: string | undefined,
   itemArchive: { output: string; fields: string[] } | undefined,
   searchArchive: { output: string; fields: string[] } | undefined,
   discussionActivity: string | undefined,
@@ -764,8 +765,12 @@ export function lowerTemplate(
             : searchArchive?.output === source &&
               searchArchive.fields.includes(field)
         );
+        const activity = detailActivity !== undefined &&
+          source === detailActivity &&
+          (field === "createdAt" && type === "dateTime" ||
+            field === "$projection" && type === "present");
         if (
-          !retained && !archived &&
+          !retained && !archived && !activity &&
           (source !== undefined || type === "dateTime" || type === "present" ||
             !itemFields.includes(field))
         ) {

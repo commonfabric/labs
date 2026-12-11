@@ -132,6 +132,19 @@ verified record projection. On direct entry, the browser requests the record
 with the board's first frame. Its session, workload, descriptor and row key must
 match before the browser can display it.
 
+Pass `{ ownership: "issuer" }` as the third argument to `publicRecordLookup` to
+display authorship and edit affordances for an issuer-owned public record. The
+selected response includes the relative authorship label and edit flag without
+returning the issuer principal. Captured records omit these fields. Event
+authority still comes from the checked handler and row policy. Stores with
+contextual-flow metadata refuse the ownership projection.
+
+The same argument may name an `activity` projection over a checked activity
+window on the same relation. That named object includes the creation and
+activity timestamps, visible count, and revision. If a checked edited child
+window shares the object, it updates its visible count and attaches the declared
+child rows.
+
 An optional `publicItemArchive(output, fields)` projects named fields from
 captured public metadata under an item output of the author's choice. The host
 reads the archive by workload and exact key after checking the current public

@@ -66,6 +66,11 @@ async function check(browser) {
     }
   }
   const observer = await profile(browser, reader);
+  await observer.open("top/1");
+  await observer.page.getByRole("region", { name: "Topic detail" }).getByRole(
+    "heading",
+    { name: /First document topic/ },
+  ).waitFor();
   await observer.open("fabrichat");
   await observer.page.getByText(markup, { exact: true }).waitFor();
   assert.equal(await observer.page.locator("#untrusted-document").count(), 0);

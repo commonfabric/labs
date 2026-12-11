@@ -121,15 +121,16 @@ impl ViewInputs {
                         needle, position, ..
                     } => (needle, position),
                     TextOperation::Range { start, end, .. } => (start, end),
-                    TextOperation::Length | TextOperation::Trim => return,
+                    TextOperation::Access {
+                        position, fallback, ..
+                    } => (position, fallback),
+                    TextOperation::Length | TextOperation::Trim(_) => return,
                 };
                 self.visit(tables, argument);
                 if let Some(end) = end {
                     self.visit(tables, end);
                 }
             }
-            #[cfg(feature = "flat-map")]
-            Expr::CallbackTrim(value) => self.visit(tables, value),
             Expr::Aggregate { source, .. } | Expr::Sort { source, .. } => {
                 self.visit(tables, source)
             }

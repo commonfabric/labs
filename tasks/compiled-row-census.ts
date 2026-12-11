@@ -36,9 +36,14 @@ export function assessModule(path: string) {
   visit(source);
   const result = compilePattern(file);
   const codes: Record<string, number> = {};
+  const constructs: Record<string, number> = {};
   if (!result.ok) {
     for (const diagnostic of result.diagnostics) {
       codes[diagnostic.code] = (codes[diagnostic.code] ?? 0) + 1;
+      if (diagnostic.construct) {
+        const name = diagnostic.construct;
+        constructs[name] = (constructs[name] ?? 0) + 1;
+      }
       if (resolve(diagnostic.file) !== file) continue;
       const offset = source.getPositionOfLineAndCharacter(
         diagnostic.line - 1,
@@ -57,6 +62,7 @@ export function assessModule(path: string) {
     bodies: bodies.length,
     bodiesWithDiagnostics: bodies.filter((body) => body.codes.size > 0).length,
     diagnosticCounts: codes,
+    reportedConstructs: constructs,
   };
 }
 

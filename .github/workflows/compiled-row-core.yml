@@ -254,8 +254,8 @@ jobs:
           python3 -B server/tests/topics_links.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/topics_clock_upgrade.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/item_ownership.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/activity_rank.py target/debug/commonfabric-row-server --browser
-          python3 -B server/tests/topics_clock_upgrade.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
           python3 -B server/tests/first_document.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
@@ -266,6 +266,7 @@ jobs:
           python3 -B server/tests/home_shared_directory.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/tab_draft.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/descriptor_offline.py target/debug/commonfabric-row-server
           python3 -B server/tests/item_route.py target/debug/commonfabric-row-server
           python3 -B server/tests/related_collection.py target/debug/commonfabric-row-server

@@ -348,6 +348,9 @@ export function flowReport(
         case "arrayEvery":
         case "stringSlice":
         case "stringSubstring":
+        case "stringAccess":
+        case "trimStart":
+        case "trimEnd":
         case "textJoin":
         case "trim":
           break;

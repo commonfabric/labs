@@ -170,6 +170,10 @@ impl Window {
         self.clock_fields.is_some()
     }
 
+    pub(super) fn supplies_detail_for(&self, relation: &str) -> bool {
+        self.relation == relation && self.authored_metadata()
+    }
+
     pub(super) fn item_metadata(
         &self,
         db: &Connection,

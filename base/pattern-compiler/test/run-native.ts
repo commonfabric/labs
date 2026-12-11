@@ -139,7 +139,7 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
     fields: string[];
     summary?: { window: string; fields: string[] };
   } | undefined;
-  let recordLookup: { window: string; fields: string[] } | undefined;
+  let recordLookup: Lowering["publicRecordLookup"];
   let textIndex: { relation: string; referenceField: string } | undefined;
   let mixedLayout:
     | { relation: string; columns: Record<string, string> }
@@ -291,9 +291,13 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
         itemArchive.summary = { window, fields: summaryFields };
       }
     },
-    publicRecordLookup: (window: string, fields: string[]) => {
+    publicRecordLookup: (
+      window: string,
+      fields: string[],
+      details?: { ownership?: "issuer"; activity?: string },
+    ) => {
       assert(recordLookup === undefined);
-      recordLookup = { window, fields };
+      recordLookup = { window, fields, ...details };
     },
     publicReferenceLookup: (
       window: string,
@@ -863,6 +867,20 @@ const fixtures: Fixture[] = [
         units: -1,
         tentative: false,
       }],
+    ],
+  },
+  {
+    source: new URL("./fixtures/label-glyph.ts", import.meta.url),
+    tables: { entries: "public" },
+    events: [
+      ["ada", "mark", {
+        key: "leading",
+        label: "\uFEFFA🙂B\u2029",
+        position: 1,
+      }],
+      ["bea", "mark", { key: "trailing", label: " A🙂B ", position: 2 }],
+      ["ada", "mark", { key: "space", label: " A\u0085", position: 1 }],
+      ["bea", "mark", { key: "missing", label: " A ", position: 5 }],
     ],
   },
   {

@@ -6,7 +6,10 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::{Failure, Result};
+use crate::{
+    Failure, Result,
+    session_role::{Role, Session},
+};
 
 use super::{Program, locked_primitive::Kind, row_storage};
 
@@ -15,12 +18,16 @@ use super::{Program, locked_primitive::Kind, row_storage};
 struct Declaration {
     window: String,
     fields: Vec<String>,
+    ownership: Option<String>,
+    activity: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub(super) struct Lookup {
     relation: String,
     fields: Vec<Column>,
+    issuer_ownership: bool,
+    activity: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -71,7 +78,7 @@ impl ItemKey {
         }
     }
 
-    pub(super) fn valid(self, key: &str) -> bool {
+    pub(crate) fn valid(self, key: &str) -> bool {
         match self {
             Self::Key => !key.is_empty() && key.len() <= 4096 && !key.chars().any(char::is_control),
             Self::Number => item_number(key).is_some(),
@@ -107,7 +114,46 @@ impl Lookup {
             .find(|item| item.output == declaration.window && item.limit.is_some())
             .ok_or_else(invalid)?;
         let projected = window.projection.as_ref().ok_or_else(invalid)?;
-        let source_fields = &program.plan["tables"][&window.table]["fields"];
+        let table = &program.plan["tables"][&window.table];
+        let source_fields = &table["fields"];
+        let issuer_ownership = match declaration.ownership.as_deref() {
+            None => false,
+            Some("issuer")
+                if program.compiled.all_rows_visible()
+                    && table["read"] == "all"
+                    && table["write"] == "issuer"
+                    && source_fields["issuer"] == "string"
+                    && declaration
+                        .fields
+                        .iter()
+                        .all(|name| !matches!(name.as_str(), "authorship" | "canEdit")) =>
+            {
+                true
+            }
+            _ => return Err(invalid()),
+        };
+        if let Some(name) = &declaration.activity
+            && (!super::public_item_window::identifier(name)
+                || declaration.fields.contains(name)
+                || matches!(
+                    name.as_str(),
+                    "key"
+                        | "issuer"
+                        | "authorship"
+                        | "canEdit"
+                        | "mentions"
+                        | "backlinks"
+                        | "bodyParts"
+                        | "moreMentions"
+                        | "moreBacklinks"
+                )
+                || !program
+                    .activity_window
+                    .as_ref()
+                    .is_some_and(|activity| activity.supplies_detail_for(&window.table)))
+        {
+            return Err(invalid());
+        }
         if projected.get("$key").map(String::as_str) != Some("$key")
             || !(1..=8).contains(&declaration.fields.len())
             || declaration.fields.iter().collect::<BTreeSet<_>>().len() != declaration.fields.len()
@@ -136,6 +182,8 @@ impl Lookup {
         Ok(Self {
             relation: window.table.clone(),
             fields,
+            issuer_ownership,
+            activity: declaration.activity,
         })
     }
 
@@ -145,6 +193,60 @@ impl Lookup {
 
     pub(super) fn includes(&self, name: &str) -> bool {
         self.fields.iter().any(|column| column.name == name)
+            || (self.issuer_ownership && matches!(name, "authorship" | "canEdit"))
+    }
+
+    pub(super) fn supplies_detail_context(&self) -> bool {
+        self.issuer_ownership && self.activity.is_some()
+    }
+
+    pub(super) fn activity_projection(&self) -> Option<&str> {
+        self.activity.as_deref()
+    }
+
+    pub(super) fn same_fields(&self, expected: &Self) -> bool {
+        self.relation == expected.relation && self.fields == expected.fields
+    }
+
+    pub(super) fn project_detail_context(
+        &self,
+        db: &Connection,
+        workload: &str,
+        program: &Program,
+        actor: &Session,
+        source: &Map<String, Value>,
+        item: &mut Value,
+    ) -> Result<()> {
+        let captured = program
+            .item_archive
+            .as_ref()
+            .is_some_and(|archive| archive.present(item));
+        if self.issuer_ownership && !captured {
+            if super::has_cfc_metadata(db)? {
+                return Err(Failure::new(
+                    409,
+                    "Item ownership requires an unlabeled store",
+                ));
+            }
+            let issuer = source
+                .get("issuer")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Failure::internal("Public record issuer is missing"))?;
+            let own = issuer == actor.id;
+            item["authorship"] = json!(if own { "you" } else { "a local member" });
+            item["canEdit"] = json!(own && actor.role == Role::Writer);
+        }
+        if let Some(output) = &self.activity {
+            let activity = program
+                .activity_window
+                .as_ref()
+                .ok_or_else(|| Failure::internal("Missing checked activity window"))?;
+            let key = item["key"].as_str().ok_or_else(unknown)?;
+            item[output] = activity
+                .item_metadata(db, workload, key)?
+                .ok_or_else(unknown)?;
+        }
+        Ok(())
     }
 
     pub(super) fn projects(&self, relation: &str, fields: &[&str]) -> bool {
