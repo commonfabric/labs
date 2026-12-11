@@ -5,12 +5,15 @@ pattern use another: instances and bindings, a sub-pattern per row, state
 owned by a row, collections of instances, values that come from elsewhere,
 and writes through references.
 
-Workloads: "A room" and "A Home" in
+Workloads: "A room", "A Home", "A mixed list", and "A mixed board" in
 [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#workloads).
 The room is a FabriChat room opened and sent to, at 30 and 120 messages,
 where message rows own state and embed sub-patterns, and one message is of
 a pattern the room's plan does not name. The Home is created for the first
-time and opened cold, with values from other spaces.
+time and opened cold, with values from other spaces. The mixed list and
+the mixed board are collections whose members are of plans their reader
+does not name, up to one plan per member, held to
+[the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets).
 
 Specification:
 [Data model](../../specs/compiled-row-runtime/05-data-model.md), from
@@ -34,7 +37,8 @@ the same number of rows to open as a room with 120.
 1. M5.1 writes the tests.
 2. M5.2 to M5.5 run at the same time.
 3. M5.6 runs with them. Its ruling is in.
-4. M5.7 and M5.8 take the figures.
+4. M5.9 needs M5.4 and M5.5.
+5. M5.7, M5.8, and M5.10 take the figures.
 
 ## Work packages
 
@@ -125,11 +129,10 @@ the same number of rows to open as a room with 120.
 - **Read first.** Data model: "Collections of instances".
 - **Files owned.** The grouped-read operator in `runtime/core/exec/`.
 - **Tests.** T-DATA-6, T-DATA-12. Queries run for a list of 50 elements of
-  three plans number three and not fifty. The "A mixed list" and "A mixed
-  board" workloads run here at each number of plans, with their counts
-  printed, and are held to the mixed-kind targets. The interface relation
-  (VIEW-77, VIEW-78) and loading a member's plan on demand (DATA-71) are
-  part of this package.
+  three plans number three and not fifty. A member whose plan's shape
+  does not match the interface is refused when it is added (DATA-69), and
+  a member the viewer may not read is shown as unavailable while the
+  others are read (DATA-70).
 
 ### M5.5 Where a value comes from
 
@@ -160,6 +163,51 @@ the same number of rows to open as a room with 120.
   under the correspondence gate, and the declaration check in
   `runtime/core/verify/`.
 - **Tests.** T-LABEL-14, T-DATA-17.
+
+### M5.9 Collections of any kind at size
+
+- [ ] **Goal.** A listing of a collection of instances costs what it costs
+      with one plan, whatever the number of plans: the interface relation
+      with one row per member, written in the batch's transaction by
+      running the changed member's plan alone, with its indexes; windows,
+      filters, orders, and searches over interface fields that read that
+      relation and no member; a view's input set that takes in a member
+      plan's relations when the plan joins; and a member's plan loaded
+      only for an event, a commit, or a mount.
+- **Needs.** M5.4 and M5.5, and M4's derived relations and text and
+  vector indexes.
+- **Read first.** Queries, views, and rules: VIEW-76 to VIEW-78. Data
+  model: DATA-44, DATA-69 to DATA-71.
+- **Files owned.** `runtime/core/exec/src/members/` for the interface
+  relation and its maintenance, the `Members` operator's planning in
+  `runtime/core/exec/`, and the load of a member's plan on demand in
+  `runtime/core/server/src/plans/`.
+- **Rules.** The compiler is not needed: the interface relation is
+  declared in hand-written plans here, and M7 emits it. No listing loads
+  or evaluates a member plan, and a test counts plans loaded to show it.
+  The interface relation is rebuilt from its members and compared after
+  every event of a generated sequence, as VIEW-22 says for any derived
+  relation.
+- **Tests.** T-DATA-12's cases at size: with 10,000 members of 10,000
+  plans, a window ordered by an interface field loads and evaluates no
+  member plan, on a maintained view and after a wake from disk; a change
+  to one member's title runs one member plan; a write to a member's
+  relation changes the reader's view. M4.1's harness runs for every view
+  over the interface relation (T-VIEW-1).
+
+### M5.10 The mixed list, the mixed board, and their figures
+
+- [ ] **Goal.** The two workloads as plans written by hand, with member
+      plans generated for 1, 10, and 100 plans and for one plan per
+      member, at 1,000 and 10,000 members, and the server rows of the
+      mixed-kind targets reported beside the same collection with one
+      plan.
+- **Needs.** M5.9.
+- **Files owned.** `runtime/core/workloads/mixed/`.
+- **Rules.** Each figure is printed with its plan evaluations, plans
+  loaded, and rows read. The three end-to-end rows of the mixed-kind
+  targets need the client and are taken in [M8](m8-client.md).
+- **Role.** One implementer and the measurer.
 
 ### M5.7 The room's plan and figures
 
@@ -207,4 +255,6 @@ the same number of rows to open as a room with 120.
   messages.
 - The first-screen option is chosen and recorded.
 - A relation with no overrides and no bindings costs what it cost in M4.
+- The server rows of the mixed-kind targets hold at each number of plans,
+  and a listing of 10,000 members of 10,000 plans loads no member plan.
 - M5.6 is merged.
