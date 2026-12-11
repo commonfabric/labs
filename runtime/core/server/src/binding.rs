@@ -133,22 +133,18 @@ impl Spec {
 pub(crate) struct Selection(pub(crate) u32, pub(crate) Value, pub(crate) Vec<u32>);
 
 impl Binding {
-    pub(super) fn observe_source_commits(&self) -> tokio::sync::broadcast::Receiver<String> {
-        self.source.observe_commits()
+    pub(super) fn observe_source_commits(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.source.observe_commits(&self.workload)
     }
 
     pub(super) async fn source_changed(
         &self,
-        commits: &mut tokio::sync::broadcast::Receiver<String>,
+        commits: &mut tokio::sync::broadcast::Receiver<()>,
     ) -> bool {
-        use tokio::sync::broadcast::error::RecvError;
-        loop {
-            match commits.recv().await {
-                Ok(workload) if workload == self.workload => return true,
-                Ok(_) | Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return false,
-            }
-        }
+        !matches!(
+            commits.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        )
     }
 
     pub(super) fn source_name(&self) -> &str {

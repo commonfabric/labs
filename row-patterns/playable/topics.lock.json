@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/topics",
-  "revision": 2,
+  "revision": 3,
   "relations": [
     {
       "id": "3bc29bb32d1243982d80ff147e1ef38ececacb18b33315399ba46fa292a794f5",
@@ -74,6 +74,38 @@
           "type": "string"
         }
       ]
+    },
+    {
+      "id": "243cd17b986b631b43361c99e9a6adce9f02cf53c3bf164f7ae04dcdb011c54e",
+      "name": "comments",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "ba3c51b5ca99af2c0bc3fe2991978ca0afe43075cfa5438743ed8b88c12328bd",
+          "name": "body",
+          "storage": "body",
+          "type": "string"
+        },
+        {
+          "id": "0efc6e6d09cbe9977d6a4d5838364f7791b37e0d6239222e54d8425cc1f139dc",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "37b8f055605eec7206fa0f7766707375ee745485f62b478fa67f3f0ff40b7bd6",
+          "name": "postedAt",
+          "storage": "postedAt",
+          "type": "integer"
+        },
+        {
+          "id": "5b4fa222684bbddd680dd021214895e4f47836e9d07ca1a71ffb171096c3ee09",
+          "name": "topicId",
+          "storage": "topicId",
+          "type": "string"
+        }
+      ]
     }
   ],
   "declarations": [
@@ -127,6 +159,21 @@
         "write",
         "file",
         "topics"
+      ]
+    },
+    {
+      "id": "ecf18f80823b535651cb345c81792ba9dc73df8cad80e55aa55827b7ea10bad0",
+      "path": [
+        "verb",
+        "addComment"
+      ]
+    },
+    {
+      "id": "cec7dbeb3ae0d7334ad7056ba8538c7a0c586b15d6a17e2745930f5432583360",
+      "path": [
+        "write",
+        "addComment",
+        "comments"
       ]
     }
   ]

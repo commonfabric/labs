@@ -19,11 +19,13 @@ of the saved copy and source policy.
 ## M11.2 Atomic upgrade
 
 The [Lunch Poll rehearsal](../runtime/core/server/tests/lunch_poll_upgrade.py)
-runs the predecessor through the normal HTTP server, reopens it using the new
-binary, and applies the packaged v3 candidate to a disposable copy. The
-transaction upgrades every scope of the target workload, leaves active rows
-unchanged for the additive event, and preserves historical receipts. The
-predecessor remains available for decoding metadata after cutover.
+runs the retained plans through the normal HTTP server, reopens them using the
+new binary, and applies v2 to v3 and v3 to v4 in order on disposable databases.
+Both cutovers preserve active rows and historical receipts. An injected SQLite
+failure rolls back the v4 plan and its cutover record. The successful retry
+starts with an unclaimed host, and the rehearsal checks host takeover and option
+edits across two sessions with the same name. Retained predecessor artifacts
+stay available for decoding metadata after cutover.
 
 The [native cutover suite](../runtime/core/server/src/store/upgrade_tests.rs)
 rewrites 100,000 rows across two scopes, preserves issuer attribution with
@@ -33,9 +35,8 @@ the upgrade transaction. That overlap is not an online migration of the target
 store. The target requires exclusive writer ownership.
 
 The operator accepts a typed default, a stable field rename and retirement for
-its verified subset. A narrow additive verb may only delete a single actor-owned
-row in an unlabeled database. The verifier refuses a replacement of an existing
-event body, relation authority, template layout affecting row shape, or a change
-that would renumber a stable declaration. General labeled migration, arbitrary
-site replacement and simultaneous old/new writes in the same target store remain
-outside this path.
+its verified subset. It admits additive verbs under narrow ownership rules on
+unlabeled databases. The Lunch Poll host transition pins the exact predecessor
+and successor plans and validates historical storage and allocation identities.
+General labeled migration, arbitrary site replacement and simultaneous old/new
+writes in the same target store remain outside this path.

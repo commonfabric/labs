@@ -48,21 +48,34 @@ The library stores strings in extended UTF-8, with ASCII paths for length,
 indexing, slicing, and searching. Comparison uses the storage bytes, which are
 also the binary index key. Operations use UTF-16 offsets and preserve unpaired
 surrogates. The implementation covers basic construction, access, search,
-concatenation, repetition, code-point iteration, and ECMAScript whitespace
-trimming. Numeric support includes basic binary64 and bounded-bigint arithmetic
-and comparison, binary64 predicates and exact rounding, min/max, square root,
-and bigint text conversion.
+concatenation, repetition, code-point iteration, ECMAScript whitespace trimming,
+padding, literal splitting and replacement, and default casing using the pinned
+Rust Unicode tables. Numeric support includes basic binary64 and bounded-bigint
+arithmetic and comparison, binary64 predicates and exact rounding, min/max,
+square root, bigint text conversion, shortest decimal formatting and exact
+fixed-decimal rounding, and numeric-string conversion through `Number`,
+`parseFloat`, and `parseInt`. Radix accumulation rounds the exact integer to
+binary64. ECMAScript allows approximation choices for some radices, so the
+checked vectors do not establish exhaustive equality with every JavaScript host.
+Deno rounds some large values in radices 3, 7, 35, and 36 differently. Comparing
+each standalone Unicode scalar found 56 case mappings in the pinned Rust build
+that Deno 2.9.8 did not yet apply. Exact case mapping parity requires both
+implementations to use the same Unicode data version.
 
 Operations take an explicit fuel budget. A fixed-width operation charges its
 operand bytes. String operations charge input byte lengths with a minimum of one
-per input, and repetition also charges its maximum output byte length before
-allocation, with a shared 32 MiB upper bound. Search uses a linear prefix-table
-algorithm over ASCII bytes or decoded code units.
+per input. Expansion charges work before allocation and uses a 32 MiB upper
+bound. Literal search, split, and replacement use a linear prefix table. Search
+keeps an ASCII byte fast path and the transforms use decoded code units.
+Replacement also charges each substitution and emitted range because prefix and
+suffix tokens can multiply the output.
 
-The Rust suite uses all 55 bigint vectors, 225 of 287 number and math vectors,
-and 237 of 273 string vectors. It also checks fuel exhaustion, signed-zero and
+The Rust suite uses all 55 bigint vectors, 279 of 287 number and math vectors,
+and 265 of 273 string vectors. It also checks fuel exhaustion, signed-zero and
 NaN ordering, and storage index order. M1.3 still needs the rest of the language
-table, including number conversions and formatting, pinned approximations,
-Unicode case and normalization tables, and the regular-expression verifier and
-evaluator. The existing workload evaluator keeps its original value
-representation while the typed operation library is built out.
+table, including nondecimal number formatting, pinned math approximations,
+Unicode normalization, and the regular-expression verifier and evaluator. String
+replacement is exercised through canonical typed scalar installation and the
+reference interpreter with a labeled result and fuel fault. The existing
+workload evaluator keeps its original value representation; these operations add
+no host access or authority.

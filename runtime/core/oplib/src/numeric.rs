@@ -2,9 +2,20 @@
 
 use std::cmp::Ordering;
 
+mod format;
+mod parse;
+pub use format::{to_decimal, to_fixed};
+pub use parse::{number_from_text, parse_float, parse_int};
+
 use super::{Fault, Fuel, text::is_whitespace};
 
 const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
+
+/// Converts an existing binary64 operand, preserving signed zero.
+pub fn number_from_number(number: f64, fuel: &mut Fuel) -> Result<f64, Fault> {
+    fuel.charge(8)?;
+    Ok(canonical(number))
+}
 
 /// Binary arithmetic with IEEE binary64 operands.
 #[derive(Clone, Copy)]

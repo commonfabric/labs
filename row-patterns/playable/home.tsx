@@ -34,6 +34,8 @@ interface Activation {
   roomId: string;
 }
 
+type RoomTitle = Activation & Room;
+
 interface PersonalRoom extends Statement {
   title: string;
   id: string;
@@ -62,6 +64,7 @@ interface Verbs {
   editProfile: Verb<Profile>;
   activateRoom: Verb<Activation>;
   addRoom: Verb<Room>;
+  renameRoom: Verb<RoomTitle>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -101,6 +104,16 @@ const add = handler<Room, Pick<Home, "rooms" | "privateRooms">>(
   },
 );
 
+const rename = handler<RoomTitle, Pick<Home, "privateRooms">>(
+  (event, { privateRooms }, { issuer }) => {
+    const key = compositeKey(issuer, event.roomId);
+    require(privateRooms.hasKey(key));
+    const title = event.title.trim();
+    require(title !== "");
+    privateRooms.putKey(key, { title: title, id: event.roomId });
+  },
+);
+
 export default pattern<Home, Output>((
   { rooms, profiles, activations, privateRooms },
 ) => ({
@@ -117,6 +130,7 @@ export default pattern<Home, Output>((
   editProfile: edit({ profiles }),
   activateRoom: activate({ rooms, privateRooms, activations }),
   addRoom: add({ rooms, privateRooms }),
+  renameRoom: rename({ privateRooms }),
   [UI]: template((view: Visible, verbs: Verbs) => (
     <div className="columns home-columns">
       <section className="panel">
@@ -158,6 +172,15 @@ export default pattern<Home, Output>((
                 Open room
               </a>
             </div>
+            <form
+              className="form"
+              onSubmit={submit(verbs.renameRoom, { roomId: room.$key })}
+            >
+              <label className="field">
+                New room name<input name="title" maxLength={80} required />
+              </label>
+              <button type="submit">Rename private room</button>
+            </form>
           </div>
         ))}
         <form className="form" onSubmit={submit(verbs.addRoom)}>

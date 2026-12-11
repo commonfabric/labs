@@ -76,21 +76,30 @@ export function compilePattern(
   };
   const host = ts.createCompilerHost(options);
   const sourcePath = ts.sys.resolvePath(path);
+  const canonical = (file: string) =>
+    host.getCanonicalFileName(ts.sys.resolvePath(file));
   host.resolveModuleNames = (names, containingFile) =>
     names.map((name) => {
-      if (containingFile === sourcePath && childImport.test(name)) {
+      if (
+        canonical(containingFile) === canonical(sourcePath) &&
+        childImport.test(name)
+      ) {
         const directory = dirname(containingFile);
         const file = join(directory, name);
         if (!host.fileExists(file)) return undefined;
         const actual = ts.sys.realpath?.(file) ?? file;
-        if (dirname(actual) !== (ts.sys.realpath?.(directory) ?? directory)) {
+        if (
+          canonical(dirname(actual)) !==
+            canonical(ts.sys.realpath?.(directory) ?? directory)
+        ) {
           return undefined;
         }
         return { resolvedFileName: file, extension: ts.Extension.Tsx };
       }
       const target = permitted.get(name);
       return target &&
-          (name !== "./authoring.ts" || containingFile === prototype)
+          (name !== "./authoring.ts" ||
+            canonical(containingFile) === canonical(prototype))
         ? { resolvedFileName: target, extension: ts.Extension.Ts }
         : undefined;
     });
@@ -99,7 +108,7 @@ export function compilePattern(
   );
   const readSource = host.getSourceFile;
   host.getSourceFile = (file, target, onError, fresh) =>
-    file === templateTypes
+    canonical(file) === canonical(templateTypes)
       ? ts.createSourceFile(file, templateDeclaration, target)
       : readSource(file, target, onError, fresh);
   const program = ts.createProgram([sourcePath, templateTypes], options, host);

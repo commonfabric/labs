@@ -39,6 +39,55 @@ describe("compilePattern", () => {
     assert(!Object.hasOwn(queue.plan.events, "setDone"));
   });
 
+  it("refuses an imported child left out of the template", async () => {
+    const samples = new URL("../../../row-patterns/samples/", import.meta.url);
+    const directory = await Deno.makeTempDir();
+    try {
+      await Deno.copyFile(
+        new URL("owned-item.child.tsx", samples),
+        `${directory}/owned-item.child.tsx`,
+      );
+      const source = await Deno.readTextFile(
+        new URL("owned-items.tsx", samples),
+      );
+      const path = `${directory}/parent.tsx`;
+      await Deno.writeTextFile(
+        path,
+        source.replace(
+          "<Item key={item.$key} item={item} />",
+          "<span key={item.$key}>{item.title}</span>",
+        ),
+      );
+      const result = compilePattern(path);
+      assert(!result.ok);
+      assert(
+        result.diagnostics.some(({ message }) =>
+          message.includes("unused child")
+        ),
+      );
+    } finally {
+      await Deno.remove(directory, { recursive: true });
+    }
+  });
+
+  it("refuses a host adapter's incompatible backing projection", async () => {
+    await withSource(
+      (source) =>
+        source.replace("issuer: row.issuer,", "issuer: row.text,")
+          .replace('issuer: Message["issuer"];', "issuer: string;"),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          result.diagnostics.some(({ message }) =>
+            message.includes("projected messages rows with issuer")
+          ),
+        );
+      },
+      new URL("../../../row-patterns/playable/fabrichat.tsx", import.meta.url),
+    );
+  });
+
   it("lowers authored collection and event behavior", () => {
     const result = compilePattern(fromFileUrl(fixture));
     assert(result.ok, JSON.stringify(result));

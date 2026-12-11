@@ -11,6 +11,8 @@ mod ingress;
 mod installed;
 mod peer_generation;
 mod public_rules;
+pub(crate) mod room_access;
+mod topics_activity;
 mod topics_search;
 pub(crate) use topics_search::TopicSearch;
 pub(crate) mod upgrade;
@@ -402,6 +404,7 @@ impl Store {
             tx.commit()?;
         }
         session_role::install(&db)?;
+        room_access::install(&db)?;
         upgrade::install(&db)?;
         peer_generation::install(&db)?;
         public_rules::install(&db)?;
@@ -627,6 +630,9 @@ fn instance_scope(
     if name != "fabrichat" {
         return Err(Failure::new(404, "Unknown instance"));
     }
+    if let InstanceId::Shared(room) = id {
+        return room_access::admitted(tx, actor, room).map(Some);
+    }
     let (_, directory) = read_view(tx, programs, "home", actor, None, None)?;
     let key = id.to_string();
     let title = directory.reply["view"]["privateRooms"]
@@ -694,6 +700,9 @@ fn read_view(
     let mut view = output["view"].take();
     attach_child_bindings(tx, name, scope, actor, program, &mut view)?;
     if name == "topics" && scope.is_empty() && topics_search::supported(program) {
+        if topics_activity::supported(program) {
+            view["topics"] = json!(topics_activity::board(tx)?);
+        }
         topics_search::reference_titles(tx, &mut view)?;
     }
     let mut reply = json!({"ok":true,"revision":revision,"view":view,"actor":context});
@@ -879,7 +888,11 @@ fn apply_event(
     crash_tests::point("assigned");
     let allocation = allocation_id(tx, name, scope, &event.action, ingress)?;
     log.image.get_mut().at(name, scope, revision);
-    let time = if program.compiled.event_uses_admission_time(&event.action) {
+    let has_topic_activity =
+        name == "topics" && scope.is_empty() && topics_activity::supported(program);
+    let time = if program.compiled.event_uses_admission_time(&event.action)
+        || has_topic_activity && event.action == "file"
+    {
         Some(writer.admission_time(
             &json!([name, scope, actor.id, event.action, event.id]).to_string(),
             &hash(request.as_bytes()),
@@ -933,6 +946,9 @@ fn apply_event(
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if name == "topics" && scope.is_empty() && topics_search::supported(program) {
             topics_search::apply(tx, &output["patches"])?;
+            if has_topic_activity {
+                topics_activity::apply(tx, &output["patches"], time)?;
+            }
         }
 
         #[cfg(test)]
@@ -1148,26 +1164,14 @@ fn apply(
 #[test]
 fn compiled_workload_digests_match_their_release() {
     for (source, digest, private) in [
-        (
-            crate::FABRICHAT_PLAN,
-            "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b",
-            false,
-        ),
-        (
-            crate::HOME_PLAN,
-            "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286",
-            true,
-        ),
+        (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V3, false),
+        (crate::HOME_PLAN, upgrade::HOME_V3, true),
         (
             crate::TOPICS_PLAN,
-            "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db",
+            "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645",
             false,
         ),
-        (
-            crate::LUNCH_POLL_PLAN,
-            "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0",
-            false,
-        ),
+        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V4, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();
         let program = Program::load(plan, private, false).unwrap();

@@ -205,7 +205,7 @@ fn hundred_votes_in_one_commit_match_serial_votes_and_survive_reopen() {
     assert_eq!(batched_commits.load(Ordering::Relaxed), 1);
 
     let state = durable_state(&batched.lock().unwrap());
-    assert_eq!(state.0.len(), 10 + 10 + 95); // Options, roster and surviving votes.
+    assert_eq!(state.0.len(), 10 + 10 + 95 + 1); // Options, roster, surviving votes, and the first host claim.
     assert_eq!(state.1.len(), 109); // Joins and distinct vote attempts.
     assert_eq!(state, durable_state(&serial.lock().unwrap()));
     let projected = views(&mut batched.lock().unwrap());

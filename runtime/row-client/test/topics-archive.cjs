@@ -60,6 +60,29 @@ async function run(origin) {
     await page.goBack();
     await page.getByText("Please include a ramp.", { exact: true }).waitFor();
 
+    const observer = await browser.newPage();
+    await observer.goto(origin + "?role=reader#topics?number=1");
+    await observer.getByText("Please include a ramp.", { exact: true })
+      .waitFor();
+    assert.equal(
+      await observer.getByRole("button", { name: "Post comment" }).count(),
+      0,
+    );
+
+    const discussion = page.getByRole("textbox", { name: "Comment" });
+    await discussion.fill("A new writer comment");
+    await page.getByRole("button", { name: "Post comment" }).click();
+    await page.getByText("A new writer comment", { exact: true }).waitFor();
+    await observer.getByText("A new writer comment", { exact: true }).waitFor();
+    await page.getByText("Please include a ramp.", { exact: true }).waitFor();
+    assert.match(
+      await oldCard.locator(".topic-caption").innerText(),
+      /2 comments · by Ada Example/,
+    );
+    assert.match(await page.locator(".topic-card").first().innerText(), /#1/);
+    await page.reload();
+    await page.getByText("A new writer comment", { exact: true }).waitFor();
+
     await page.setViewportSize({ width: 390, height: 844 });
     await oldCard.getByRole("button", { name: "#1 Neighborhood plan" }).click();
     await page.getByRole("heading", { name: "#1 Neighborhood plan" }).waitFor();

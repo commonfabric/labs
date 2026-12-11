@@ -3,7 +3,7 @@
 use super::CHUNK_ROWS;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Scalar {
     #[default]
     Absent,
@@ -113,6 +113,29 @@ impl Chunk {
             Self::Fixed { tags, values } => tags[index].decode(values[index]),
             Self::Strings(chunk) => chunk.read(index),
             Self::Mixed(cells) => cells[index].as_deref().cloned(),
+        }
+    }
+
+    pub(super) fn present(&self, index: usize) -> bool {
+        match self {
+            Self::Fixed { tags, .. } => tags[index] != Scalar::Absent,
+            Self::Strings(strings) => strings.present[index],
+            Self::Mixed(cells) => cells[index].is_some(),
+        }
+    }
+
+    pub(super) fn matches(&self, index: usize, value: &Value) -> bool {
+        match self {
+            Self::Fixed { tags, values } => {
+                Scalar::encode(Some(value)) == Some((tags[index], values[index]))
+            }
+            Self::Strings(strings) => {
+                strings.present[index]
+                    && value
+                        .as_str()
+                        .is_some_and(|text| strings.bytes[strings.range(index)] == *text.as_bytes())
+            }
+            Self::Mixed(cells) => cells[index].as_deref() == Some(value),
         }
     }
 

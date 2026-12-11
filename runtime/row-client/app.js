@@ -1,3 +1,4 @@
+import { sharedChatPanel } from "./src/shared-chat.js";
 import { mountTemplate } from "./src/render/template.js";
 
 const pages = {
@@ -131,6 +132,11 @@ async function request(path, init) {
   return result;
 }
 
+const showSharedChat = sharedChatPanel(
+  document.querySelector("#shared-chat"),
+  request,
+);
+
 function scope(name, room) {
   const params = new URLSearchParams({ workload: name });
   if (room) params.set("instance", room);
@@ -145,6 +151,11 @@ function acceptView(name, room, revision, { view, prediction }, fresh = false) {
     state.view = view;
     state.prediction = prediction;
     if (isCurrent(name, room) || (name === "home" && instance)) render();
+    if (
+      name === "topics" && workload === name && topicDiscussionBehind(state)
+    ) {
+      void openTopic(selectedTopic, false);
+    }
   }
 }
 
@@ -172,6 +183,9 @@ function scopedError(name, room, error) {
   const state = record(name, room);
   state.fresh = false;
   if (error.refused) {
+    if (name === "fabrichat" && room?.startsWith("shared:")) {
+      showSharedChat(true);
+    }
     state.view = undefined;
     state.prediction = undefined;
     state.revision = -1;
@@ -596,6 +610,14 @@ function searchTopics(query, resume = false) {
   };
 }
 
+// A comment can bring an off-window topic back into the first 50.
+function topicDiscussionBehind(state) {
+  const opened = state.topicDetail?.topic;
+  if (!opened?.discussion || opened.key !== selectedTopic) return false;
+  const visible = state.view?.topics.find((row) => row.$key === opened.key);
+  return visible?.activity?.commentCount > opened.discussion.commentCount;
+}
+
 async function openTopic(key, navigate = true) {
   if (navigate) rememberTopic(key);
   const state = record("topics");
@@ -607,6 +629,10 @@ async function openTopic(key, navigate = true) {
     const result = await request(`api/topic?${new URLSearchParams({ key })}`);
     if (state.topicDetail === pending) {
       state.topicDetail = { topic: result.topic };
+      if (topicDiscussionBehind(state)) {
+        void openTopic(key, false);
+        return;
+      }
     }
   } catch (error) {
     if (state.topicDetail === pending) {
@@ -663,7 +689,6 @@ const templateHost = {
 };
 
 function invokePresentationAction(verb, args) {
-  if (!record(workload, instance).fresh) return;
   if (
     workload === "fabrichat" && verb === "toggleReply" &&
     typeof args.row === "string"
@@ -674,7 +699,10 @@ function invokePresentationAction(verb, args) {
       searchTopics(args.query);
     } else if (verb === "clearTopicSearch") {
       clearTopicSearch();
-    } else if (verb === "openTopic" && typeof args.row === "string") {
+    } else if (
+      verb === "openTopic" && typeof args.row === "string" &&
+      record("topics").fresh
+    ) {
       void openTopic(args.row);
     }
   }
@@ -805,6 +833,7 @@ function route() {
     ? "lunch_poll"
     : startupPatterns.values().next().value;
   workload = validPatternId(requested) ? requested : preferred;
+  showSharedChat(workload === "fabrichat");
   if (!workload) {
     clearTemplate();
     closeTopicSearch();

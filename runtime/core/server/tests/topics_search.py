@@ -113,7 +113,17 @@ def main(binary):
         for path in (db, legacy):
             with server(binary, path) as origin:
                 visitor = session(origin, reader=True)
-                assert search(origin, "cafe agen", visitor, prefix=True)[2] == reply
+                result = search(origin, "cafe agen", visitor, prefix=True)[2]
+                if path == legacy:
+                    # This rows-only fixture omitted the committed activity index.
+                    # Backfill cannot infer original filing time from a topic row.
+                    assert result["hits"][0]["activity"] == {"commentCount": 0}
+                    assert result["revision"] == reply["revision"]
+                    assert {k: v for k, v in result["hits"][0].items() if k != "activity"} == {
+                        k: v for k, v in reply["hits"][0].items() if k != "activity"
+                    }
+                else:
+                    assert result == reply
                 writer = session(origin)
                 assert file(origin, writer, "Later topic", "Side observation")[0] == 200
                 assert search(origin, "observation", visitor)[2]["hits"][0]["key"] == "[3]"

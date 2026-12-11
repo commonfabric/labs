@@ -97,7 +97,8 @@ def check(server, mount):
         assert summary["batches"]["count"] == 3
         assert summary["receipts"] == [{"count": 3, "status": 200}]
         poll = next(row for row in summary["instances"] if row["workload"] == "lunch_poll")
-        assert poll["revision"] == committed["revision"] and poll["rows"] == 12
+        # Ten options, one participant, their host claim, and their vote.
+        assert poll["revision"] == committed["revision"] and poll["rows"] == 13
         standalone = subprocess.check_output(
             ["deno", "task", "--cwd", str(ROOT / "runtime/state-inspector"), "inspect",
              "summary", database, "--json"],

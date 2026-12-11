@@ -13,6 +13,7 @@ import {
   countBy,
   type Integer,
   type LocalRelation,
+  requestId,
   require,
   rowKey,
   seedRows,
@@ -34,8 +35,13 @@ interface Vote extends Statement {
   color: string;
 }
 
+interface HostClaim {
+  epoch: Integer;
+}
+
 interface Poll {
-  options: PerSpace<LocalRelation<Option, "owner">>;
+  options: PerSpace<LocalRelation<Option, "writer">>;
+  hosts: PerSpace<LocalRelation<HostClaim, "self">>;
   roster: PerSpace<LocalRelation<Participant, "self">>;
   votes: PerSpace<LocalRelation<Vote, "issuer">>;
 }
@@ -65,6 +71,7 @@ interface RankedOption extends OptionCard {
 interface Visible {
   options: OptionCard[];
   joined: boolean;
+  canManage: boolean;
   tallies: { red: Tally[]; green: Tally[]; yellow: Tally[] };
   ownVotes: Cast[];
   participants: Participant[];
@@ -75,6 +82,9 @@ interface Verbs {
   join: Verb<Participant>;
   cast: Verb<Cast>;
   clearMyVote: Verb<Pick<Cast, "optionId">>;
+  claimHost: Verb<Record<string, never>>;
+  addOption: Verb<{ title: string }>;
+  editOption: Verb<{ optionId: string; title: string }>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -94,15 +104,16 @@ export const initial = seedRows({
   },
 });
 
-const join = handler<Participant, Pick<Poll, "roster">>(
-  (event, { roster }, { issuer }) => {
+const join = handler<Participant, Pick<Poll, "roster" | "hosts">>(
+  (event, { roster, hosts }, { issuer }) => {
     const name = event.name.trim();
     require(name !== "");
+    hosts.putKey(issuer, { epoch: 1 }, roster.length === 0);
     roster.putKey(issuer, { name: name }, roster.hasKey(issuer) === false);
   },
 );
 
-const cast = handler<Cast, Poll>(
+const cast = handler<Cast, Pick<Poll, "roster" | "options" | "votes">>(
   (event, { roster, options, votes }, { issuer }) => {
     require(roster.hasKey(issuer));
     require(options.hasKey(event.optionId));
@@ -128,8 +139,64 @@ const clearMyVote = handler<Pick<Cast, "optionId">, Pick<Poll, "votes">>(
   },
 );
 
+const claimHost = handler<
+  Record<string, never>,
+  Pick<Poll, "roster" | "hosts">
+>(
+  (_, { roster, hosts }, { issuer }) => {
+    require(roster.hasKey(issuer));
+    hosts.putKey(issuer, {
+      epoch: hosts.reduce((latest, claim) =>
+        Math.max(latest, claim.epoch), hosts[0]?.epoch ?? 0) + 1,
+    });
+  },
+);
+
+const addOption = handler<{ title: string }, Pick<Poll, "options" | "hosts">>(
+  (event, { options, hosts }, { issuer }) => {
+    require(hosts.hasKey(issuer));
+    require(
+      hosts.field(issuer, "epoch") ===
+        hosts.reduce(
+          (latest, claim) => Math.max(latest, claim.epoch),
+          hosts[0]?.epoch ?? 0,
+        ),
+    );
+    const title = event.title.trim();
+    require(title !== "");
+    options.putKey(requestId(), {
+      title: title,
+      ordinal: options.reduce((latest, option) =>
+        Math.max(latest, option.ordinal), options[0]?.ordinal ?? 0) + 1,
+    });
+  },
+);
+
+const editOption = handler<
+  { optionId: string; title: string },
+  Pick<Poll, "options" | "hosts">
+>(
+  (event, { options, hosts }, { issuer }) => {
+    require(hosts.hasKey(issuer));
+    require(
+      hosts.field(issuer, "epoch") ===
+        hosts.reduce(
+          (latest, claim) => Math.max(latest, claim.epoch),
+          hosts[0]?.epoch ?? 0,
+        ),
+    );
+    require(options.hasKey(event.optionId));
+    const title = event.title.trim();
+    require(title !== "");
+    options.putKey(event.optionId, {
+      title: title,
+      ordinal: options.field(event.optionId, "ordinal")!,
+    });
+  },
+);
+
 export default pattern<Poll, Output>((
-  { options, roster, votes },
+  { options, roster, votes, hosts },
   { viewer },
 ) => ({
   options: options.toSorted((a, b) =>
@@ -137,6 +204,11 @@ export default pattern<Poll, Output>((
   )
     .map((row) => ({ $key: rowKey(row), title: row.title })),
   joined: roster.hasKey(viewer),
+  canManage: hosts.field(viewer, "epoch") ===
+    hosts.reduce(
+      (latest, claim) => Math.max(latest, claim.epoch),
+      hosts[0]?.epoch ?? 0,
+    ),
   tallies: {
     red: countBy(votes.filter((vote) => vote.color === "red"), "optionId"),
     green: countBy(votes.filter((vote) => vote.color === "green"), "optionId"),
@@ -172,7 +244,10 @@ export default pattern<Poll, Output>((
   })).toSorted((a, b) =>
     (a.red - b.red) || (b.green - a.green) || (a.ordinal - b.ordinal)
   ),
-  join: join({ roster }),
+  join: join({ roster, hosts }),
+  claimHost: claimHost({ roster, hosts }),
+  addOption: addOption({ options, hosts }),
+  editOption: editOption({ options, hosts }),
   cast: cast({ options, roster, votes }),
   clearMyVote: clearMyVote({ votes }),
   [UI]: template((view: Visible, verbs: Verbs) => (
@@ -279,39 +354,21 @@ export default pattern<Poll, Output>((
                   Rule out
                 </button>
                 {view.ownVotes.some((v) =>
-                  v.optionId === item.$key && v.color === "green"
+                  v.optionId === item.$key
                 ) && (
                   <button
                     type="button"
                     className="text-button"
                     data-readonly="disabled"
-                    aria-label="Clear my green vote"
-                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}
-                  >
-                    Clear my vote
-                  </button>
-                )}
-                {view.ownVotes.some((v) =>
-                  v.optionId === item.$key && v.color === "yellow"
-                ) && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    data-readonly="disabled"
-                    aria-label="Clear my yellow vote"
-                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}
-                  >
-                    Clear my vote
-                  </button>
-                )}
-                {view.ownVotes.some((v) =>
-                  v.optionId === item.$key && v.color === "red"
-                ) && (
-                  <button
-                    type="button"
-                    className="text-button"
-                    data-readonly="disabled"
-                    aria-label="Clear my red vote"
+                    aria-label={view.ownVotes.some((v) =>
+                        v.optionId === item.$key && v.color === "green"
+                      )
+                      ? "Clear my green vote"
+                      : view.ownVotes.some((v) =>
+                          v.optionId === item.$key && v.color === "yellow"
+                        )
+                      ? "Clear my yellow vote"
+                      : "Clear my red vote"}
                     onClick={() => verbs.clearMyVote({ optionId: item.$key })}
                   >
                     Clear my vote
@@ -322,6 +379,56 @@ export default pattern<Poll, Output>((
           ))}
         </ol>
       </section>
+      {view.joined && (
+        <section className="panel" data-writer-only="" aria-label="Poll host">
+          <h2>Poll host</h2>
+          {view.canManage
+            ? (
+              <div className="stack">
+                <form className="form" onSubmit={submit(verbs.addOption)}>
+                  <label className="field">
+                    New option<input name="title" maxLength={120} required />
+                  </label>
+                  <button type="submit" className="primary">Add option</button>
+                </form>
+                <form className="form" onSubmit={submit(verbs.editOption)}>
+                  <label className="field">
+                    Option to edit<select name="optionId">
+                      {view.options.map((option) => (
+                        <option key={option.$key} value={option.$key}>
+                          {option.title}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="field">
+                    Updated option title<input
+                      name="title"
+                      maxLength={120}
+                      required
+                    />
+                  </label>
+                  <button type="submit" className="primary">
+                    Save option title
+                  </button>
+                </form>
+              </div>
+            )
+            : (
+              <div>
+                <p className="meta">
+                  Joined participants can take over as host.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => verbs.claimHost({})}
+                >
+                  Claim host
+                </button>
+              </div>
+            )}
+        </section>
+      )}
     </div>
   )),
 }));

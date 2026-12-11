@@ -45,10 +45,27 @@ type Input = { type: string; required: boolean };
 const textInput = { type: "string", required: true };
 const presentations = {
   fabrichat: {
+    rows: {
+      messages: {
+        $key: "string",
+        issuer: "principal",
+        text: "string",
+        replyTo: "string",
+      },
+    },
     fields: ["room", "hasMessages", "threads", "messageLabel", "threadPanel"],
     actions: { toggleReply: { args: { row: textInput } } },
   },
   topics: {
+    rows: {
+      topics: {
+        $key: "string",
+        title: "string",
+        body: "string",
+        number: "number",
+      },
+      references: { sourceId: "string", targetId: "string" },
+    },
     fields: [
       "searching",
       "searchNotice",
@@ -100,6 +117,7 @@ export function lowerTemplate(
   symbol: (node: ts.Node) => ts.Symbol,
   refuse: Refuse,
   eventSymbols: ReadonlyMap<ts.Symbol, string>,
+  useChild: (child: ts.Symbol) => void,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -135,6 +153,41 @@ export function lowerTemplate(
     );
   }
   const parameters = checker.getTypeAtLocation(callback.parameters[0]);
+  if (parameters.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) {
+    return refuse(
+      callback.parameters[0],
+      "Declare the template projection type",
+    );
+  }
+  if (adapter) {
+    for (const [name, fields] of Object.entries(adapter.rows)) {
+      const actual = outputs.get(name);
+      const row = actual && checker.isArrayType(actual)
+        ? checker.getTypeArguments(actual as ts.TypeReference)[0]
+        : undefined;
+      for (const [field, kind] of Object.entries(fields)) {
+        const property = row && checker.getPropertyOfType(row, field);
+        const type = property &&
+          checker.getTypeOfSymbolAtLocation(property, callback.parameters[0]);
+        const branded = type?.aliasSymbol?.declarations?.[0];
+        const expected = kind === "number"
+          ? checker.getNumberType()
+          : checker.getStringType();
+        if (
+          !type || (type.flags & ts.TypeFlags.Any) ||
+          !(kind === "principal"
+            ? branded && ts.isTypeAliasDeclaration(branded) &&
+              intrinsic(branded.name, "Principal")
+            : checker.isTypeAssignableTo(type, expected))
+        ) {
+          return refuse(
+            input,
+            `The presentation requires projected ${name} rows with ${field}: ${kind}`,
+          );
+        }
+      }
+    }
+  }
   for (const property of checker.getPropertiesOfType(parameters)) {
     const actual = outputs.get(property.getName());
     const declared = checker.getTypeOfSymbolAtLocation(
@@ -327,7 +380,8 @@ export function lowerTemplate(
     if (!ts.isIdentifier(name) || adapter || scope.child) {
       return refuse(opening, "Apply a child pattern directly to one kept row");
     }
-    const declaration = symbol(name).valueDeclaration;
+    const child = symbol(name);
+    const declaration = child.valueDeclaration;
     const call = declaration && ts.isVariableDeclaration(declaration)
       ? declaration.initializer
       : undefined;
@@ -401,6 +455,7 @@ export function lowerTemplate(
     if (bindings.size !== 2) {
       return refuse(opening, "Supply the kept item and its key");
     }
+    useChild(child);
     return {
       child: {
         site: name.text,

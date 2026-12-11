@@ -7,6 +7,10 @@
     "predict": true,
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/lunch_poll-v3.json",
+        "digest": "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0"
+      },
+      {
         "path": "row-patterns/playable/history/lunch_poll-v2.json",
         "digest": "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d"
       }
@@ -17,20 +21,38 @@
     "title": "FabriChat",
     "private": false,
     "predict": false,
-    "source": "row-patterns/playable/fabrichat.tsx"
+    "source": "row-patterns/playable/fabrichat.tsx",
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/fabrichat-v2.json",
+        "digest": "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b"
+      }
+    ]
   },
   {
     "id": "topics",
     "title": "Topics",
     "private": false,
     "predict": false,
-    "source": "row-patterns/playable/topics.tsx"
+    "source": "row-patterns/playable/topics.tsx",
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/topics-v2.json",
+        "digest": "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
+      }
+    ]
   },
   {
     "id": "home",
     "title": "Home",
     "source": "row-patterns/playable/home.tsx",
     "private": true,
-    "predict": false
+    "predict": false,
+    "predecessors": [
+      {
+        "path": "row-patterns/playable/history/home-v2.json",
+        "digest": "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286"
+      }
+    ]
   }
 ]

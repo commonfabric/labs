@@ -35,7 +35,14 @@ def check(binary):
         a["comments"] = [comment, {**comment, "id": "removed", "removedAt": a["lastActivityAt"]}]
         snapshot = {"topics": [a,b], "maxNumericId": 12, "topicCount": 2, "capturedAt": a["createdAt"]}
         source.write_text(json.dumps(snapshot))
-        report = loader.build(source, output, binary)
+        try:
+            loader.build(source, output, binary)
+        except ValueError:
+            assert not output.exists()
+        else:
+            raise AssertionError("Unclassified comment admitted in explicit-label mode")
+        report = loader.build(source, output, binary, inherit_topic_classification=True)
+        assert report["nestedClassification"] == "topic"
         assert (report["comments"], report["mentions"], report["topics"]) == (1, 1, 2)
         try:
             loader.build(source, output, binary)
@@ -59,7 +66,7 @@ def check(binary):
             source.write_text(json.dumps(snapshot))
             denied = location/"denied"
             try:
-                loader.build(source,denied,binary)
+                loader.build(source,denied,binary,inherit_topic_classification=True)
             except ValueError:
                 assert not denied.exists()
             else:

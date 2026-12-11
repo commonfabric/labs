@@ -128,7 +128,7 @@ impl Writer {
     }
 
     fn block(&mut self, block: &Block, depth: usize) -> Result<()> {
-        if depth >= MAX_DEPTH {
+        if depth > MAX_DEPTH {
             return Err(Error::Size);
         }
         self.list(&block.parameters, Writer::ty)?;
@@ -321,7 +321,7 @@ impl<'a> Reader<'a> {
     }
 
     fn block(&mut self, depth: usize) -> Result<Block> {
-        if depth >= MAX_DEPTH {
+        if depth > MAX_DEPTH {
             return Err(Error::Size);
         }
         let parameters = self.list(Reader::ty)?;

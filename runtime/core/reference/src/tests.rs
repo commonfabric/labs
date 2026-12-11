@@ -546,3 +546,56 @@ fn an_unconditional_loop_still_charges_each_iteration() {
         })
     );
 }
+
+#[test]
+fn installed_string_replace_validates_types_and_labels_result_and_fuel_fault() {
+    use commonfabric_core_ir::function::{FunctionId, Program, codec};
+    use commonfabric_core_verify::InstalledProgram;
+
+    let mut program = Program {
+        functions: vec![function(
+            vec![Type::String; 3],
+            Type::String,
+            vec![instruction(
+                Type::String,
+                Operation::StringReplace {
+                    source: ValueId(0),
+                    needle: ValueId(1),
+                    replacement: ValueId(2),
+                    all: true,
+                },
+            )],
+            Exit::Return(ValueId(3)),
+        )],
+    };
+    let image = codec::encode(&program).unwrap();
+    let installed = InstalledProgram::install(&image).unwrap();
+    let verified = installed.entry(FunctionId(0)).unwrap();
+    let input = [
+        labeled(Value::String(vec![0xd800, 0, 0xd800]), 1),
+        labeled(Value::String(vec![0xd800]), 2),
+        labeled(Value::String("[$&]".encode_utf16().collect()), 4),
+    ];
+    let result = interpret(&verified, &input, 100, &TestLabels).unwrap();
+    assert_eq!(
+        result.result,
+        Ok(labeled(
+            Value::String(vec![91, 0xd800, 93, 0, 91, 0xd800, 93]),
+            7,
+        )),
+    );
+    assert_eq!(result.fuel.label, 7);
+    let exhausted = interpret(&verified, &input, 12, &TestLabels).unwrap();
+    assert_eq!(
+        exhausted.result,
+        Err(Labeled {
+            value: RunFault::FuelExhausted,
+            label: 7
+        })
+    );
+    assert_eq!(exhausted.fuel.label, 7);
+
+    program.functions[0].parameters[2] = Type::Bool;
+    program.functions[0].body.parameters[2] = Type::Bool;
+    assert!(InstalledProgram::install(&codec::encode(&program).unwrap()).is_err());
+}

@@ -80,7 +80,8 @@ pub(crate) struct Space {
     programs: Arc<BTreeMap<String, Program>>,
     effect_fixture: Option<Arc<crate::effects::Fixture>>,
     rules: Arc<[crate::rules::Rule]>,
-    changes: tokio::sync::broadcast::Sender<String>,
+    public_changes: tokio::sync::broadcast::Sender<()>,
+    changes: Mutex<BTreeMap<String, tokio::sync::broadcast::Sender<()>>>,
     slot: Mutex<Slot>,
 }
 
@@ -103,7 +104,8 @@ impl Space {
             programs,
             effect_fixture,
             rules: Arc::new([]),
-            changes: tokio::sync::broadcast::channel(64).0,
+            public_changes: tokio::sync::broadcast::channel(64).0,
+            changes: Mutex::new(BTreeMap::new()),
             slot: Mutex::new(Slot {
                 open: None,
                 touched: Instant::now(),
@@ -116,13 +118,31 @@ impl Space {
         self
     }
 
-    pub(crate) fn observe_commits(&self) -> tokio::sync::broadcast::Receiver<String> {
-        self.changes.subscribe()
+    pub(crate) fn observe_public_commits(&self) -> tokio::sync::broadcast::Receiver<()> {
+        self.public_changes.subscribe()
+    }
+
+    pub(crate) fn observe_commits(&self, workload: &str) -> tokio::sync::broadcast::Receiver<()> {
+        let mut sources = self.changes.lock().unwrap_or_else(|p| p.into_inner());
+        sources.retain(|_, channel| channel.receiver_count() != 0);
+        sources
+            .entry(workload.to_owned())
+            .or_insert_with(|| tokio::sync::broadcast::channel(64).0)
+            .subscribe()
     }
 
     pub(crate) fn publish_durable_change(&self, change: &crate::store::Change) {
-        if change.scope.is_empty() {
-            let _ = self.changes.send(change.workload.clone());
+        if !change.scope.is_empty() {
+            return;
+        }
+        let _ = self.public_changes.send(());
+        if let Some(channel) = self
+            .changes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&change.workload)
+        {
+            let _ = channel.send(());
         }
     }
 
@@ -166,5 +186,36 @@ pub(crate) async fn sweep(spaces: Vec<Arc<Space>>, idle: Duration) {
         if let Err(e) = result {
             Failure::internal(e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Change;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[test]
+    fn lag_is_specific_to_the_public_workload() {
+        let space = Space::parked(PathBuf::from("unused"), Arc::new(BTreeMap::new()));
+        let mut first = space.observe_commits("first");
+        let mut second = space.observe_commits("second");
+        for _ in 0..65 {
+            space.publish_durable_change(&Change {
+                workload: "first".into(),
+                scope: "".into(),
+            });
+            space.publish_durable_change(&Change {
+                workload: "second".into(),
+                scope: "private".into(),
+            });
+        }
+        assert_eq!(first.try_recv(), Err(TryRecvError::Lagged(1)));
+        assert_eq!(second.try_recv(), Err(TryRecvError::Empty));
+        space.publish_durable_change(&Change {
+            workload: "second".into(),
+            scope: "".into(),
+        });
+        assert_eq!(second.try_recv(), Ok(()));
     }
 }

@@ -9,6 +9,13 @@ use serde_json::{Map, Value, json};
 use super::{Program, Store};
 use crate::{Failure, Result};
 
+const LUNCH_V2: &str = "f4382c689b4b59488a62304a1f1525a978a8908323b779634de0a91911fa7f5d";
+const LUNCH_V3: &str = "90083d2854ac5faac23d1493e54ed72ce5675ac5307af363e9b9cbb477dbbad0";
+pub(super) const LUNCH_V4: &str =
+    "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e191436a70fb34";
+const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
+pub(super) const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Lock {
@@ -268,7 +275,7 @@ fn active(fields: &[Field]) -> BTreeMap<String, Field> {
 fn compare(previous: &Lock, next: &Lock) -> Result<Vec<Change>> {
     if previous.lineage != next.lineage
         || next.revision <= previous.revision
-        || next.relations.len() != previous.relations.len()
+        || next.relations.len() < previous.relations.len()
     {
         return Err(refused(
             "The candidate lock does not extend the installed version",
@@ -440,6 +447,58 @@ fn owned_delete_only(event: &Value, plan: &Value) -> bool {
     }
 }
 
+fn owned_append_to_new_relation<'a>(event: &'a Value, plan: &Value) -> Option<&'a str> {
+    fn admitted_value(value: &Value) -> bool {
+        match value["$"].as_str() {
+            Some("arg") => value["name"].as_str().is_some(),
+            Some("time") => true,
+            Some("trim") => admitted_value(&value["value"]),
+            _ => value.is_string() || value.is_number() || value.is_boolean(),
+        }
+    }
+    let (put, guards) = event.as_array()?.split_last()?;
+    if put["op"] != "put"
+        || put.get("when").is_some()
+        || guards.iter().any(|guard| guard["op"] != "require")
+        || put["key"] != json!({"$":"key","parts":[{"$":"actor"},{"$":"eventId"}]})
+    {
+        return None;
+    }
+    let name = put["table"].as_str()?;
+    let table = &plan["tables"][name];
+    let fields = put["fields"].as_object()?;
+    let schema = table["fields"].as_object()?;
+    (table["write"] == "issuer"
+        && table["read"] == "all"
+        && fields.len() + 1 == schema.len()
+        && fields.iter().all(|(name, value)| {
+            name != "issuer" && schema.contains_key(name) && admitted_value(value)
+        }))
+    .then_some(name)
+}
+
+const FABRICHAT_V2: &str = "163d94bf4ae9d61ab21ec49c7e66fb6df06bc341b13f0017aa7f501eebf1010b";
+pub(super) const FABRICHAT_V3: &str =
+    "83db01490072af8b2bfac683308ea51de1fa7e63da86326bae0a3a05dc66658e";
+
+fn normalize_original_message_body(old: &Program, new: &Program, events: &mut Value) -> Result<()> {
+    if old.digest != FABRICHAT_V2 || new.digest != FABRICHAT_V3 {
+        return Ok(());
+    }
+    // Compare the reviewed presentation of message content with the parent
+    // executable after restoring the sole difference in both append verbs.
+    for verb in ["send", "reply"] {
+        let body = events[verb]
+            .as_array_mut()
+            .and_then(|steps| steps.last_mut())
+            .and_then(|append| append["fields"].as_object_mut())
+            .and_then(|fields| fields.get_mut("text"))
+            .ok_or_else(|| refused("The message body assignment is unavailable"))?;
+        *body = json!({"$":"trim","value":body});
+    }
+    Ok(())
+}
+
 fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<Vec<String>> {
     if old.plan["view"] != new.plan["view"]
         || old.predict != new.predict
@@ -487,6 +546,7 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
     }
     let mut old_events = old.plan["events"].clone();
     let mut new_events = new.plan["events"].clone();
+    normalize_original_message_body(old, new, &mut new_events)?;
     strip_changed_fields(&mut old_events, &from)?;
     strip_changed_fields(&mut new_events, &to)?;
     let old_events = old_events
@@ -503,16 +563,38 @@ fn check_interfaces(old: &Program, new: &Program, changes: &[Change]) -> Result<
             "The upgrade changes an exported event or allocation site",
         ));
     }
+    let old_tables = old.plan["tables"]
+        .as_object()
+        .ok_or_else(|| refused("The installed relations are invalid"))?;
+    let new_tables = new.plan["tables"]
+        .as_object()
+        .ok_or_else(|| refused("The candidate relations are invalid"))?;
+    let mut unbound: BTreeSet<_> = new_tables
+        .keys()
+        .filter(|name| !old_tables.contains_key(*name))
+        .map(String::as_str)
+        .collect();
     let mut added = Vec::new();
     for (name, event) in new_events {
         if !old_events.contains_key(name) {
-            if !changes.is_empty() || !owned_delete_only(event, &new.plan) {
+            let home_rename =
+                old.digest == HOME_V2 && new.digest == HOME_V3 && name == "renameRoom";
+            let reviewed = home_rename
+                || owned_delete_only(event, &new.plan)
+                || owned_append_to_new_relation(event, &new.plan)
+                    .is_some_and(|relation| unbound.remove(relation));
+            if !changes.is_empty() || !reviewed {
                 return Err(refused(
-                    "An added event must only delete one actor-owned row",
+                    "An added event must only delete one actor-owned row or append to a new issuer relation",
                 ));
             }
             added.push(name.clone());
         }
+    }
+    if !unbound.is_empty() {
+        return Err(refused(
+            "An added relation must be empty and have its own issuer append event",
+        ));
     }
     if old.plan["initial"] != new.plan["initial"] {
         return Err(refused("The upgrade changes a fixture seed"));
@@ -579,8 +661,15 @@ impl Artifact {
 }
 
 impl Program {
-    pub(crate) fn packaged_upgrade(&self) -> Result<Artifact> {
-        Ok(serde_json::from_str(&serialized(self)?)?)
+    pub(crate) fn packaged_upgrade(&self, from: &str) -> Result<Artifact> {
+        let next = if from == LUNCH_V2 && self.digest == LUNCH_V4 {
+            self.predecessors
+                .get(LUNCH_V3)
+                .ok_or_else(|| refused("The v3 Lunch Poll plan is unavailable"))?
+        } else {
+            self
+        };
+        Ok(serde_json::from_str(&serialized(next)?)?)
     }
 
     pub(crate) fn add_predecessor(&mut self, digest: &str, prior: Program) -> Result<()> {
@@ -596,14 +685,22 @@ impl Program {
                 .ok_or_else(|| refused("The predecessor has no field lock"))?,
             &prior,
         )?;
+        // Retained plans advance one approved version at a time.
+        let successor = if prior.digest == LUNCH_V2 && self.digest == LUNCH_V4 {
+            self.predecessors
+                .get(LUNCH_V3)
+                .ok_or_else(|| refused("Register v3 before v2"))?
+        } else {
+            &*self
+        };
         let new = check_lock(
-            self.field_lock
+            successor
+                .field_lock
                 .as_ref()
                 .ok_or_else(|| refused("The current plan has no field lock"))?,
-            self,
+            successor,
         )?;
-        let changes = compare(&old, &new)?;
-        check_interfaces(&prior, self, &changes)?;
+        classify_upgrade(&prior, successor, &old, &new)?;
         if self
             .predecessors
             .insert(prior.digest.clone(), prior)
@@ -613,6 +710,42 @@ impl Program {
         }
         Ok(())
     }
+}
+
+fn classify_upgrade(
+    before: &Program,
+    after: &Program,
+    old: &Lock,
+    next: &Lock,
+) -> Result<(Vec<Change>, Vec<String>)> {
+    if before.digest == LUNCH_V3 && after.digest == LUNCH_V4 {
+        // Only this reviewed executable gains host claims and host-gated writes.
+        // The new relation starts empty; a populated roster grants nobody a role.
+        let mut schema = old.clone();
+        let options = schema
+            .relations
+            .iter_mut()
+            .find(|relation| relation.name == "options")
+            .ok_or_else(|| refused("The poll options relation is missing"))?;
+        options.write = "writer".into();
+        schema.relations.push(
+            next.relations
+                .iter()
+                .find(|relation| relation.name == "hosts")
+                .ok_or_else(|| refused("The host claims relation is missing"))?
+                .clone(),
+        );
+        if !compare(&schema, next)?.is_empty() {
+            return Err(refused("The host upgrade changes existing field storage"));
+        }
+        return Ok((
+            Vec::new(),
+            vec!["addOption".into(), "claimHost".into(), "editOption".into()],
+        ));
+    }
+    let changes = compare(old, next)?;
+    let events = check_interfaces(before, after, &changes)?;
+    Ok((changes, events))
 }
 
 fn serialized(program: &Program) -> Result<String> {
@@ -783,6 +916,13 @@ fn migrate_relation(
 }
 
 impl Store {
+    pub(crate) fn installed_digest(&self, workload: &str) -> Result<&str> {
+        self.programs
+            .get(workload)
+            .map(|program| program.digest.as_str())
+            .ok_or_else(|| refused("Unknown installed workload"))
+    }
+
     /// Upgrades all populated instances of one workload in this locked database.
     pub(crate) fn upgrade_workload(
         &mut self,
@@ -820,9 +960,24 @@ impl Store {
             old,
         )?;
         let mut next = artifact.program(old)?;
+        if old.digest == LUNCH_V3
+            && next.digest == LUNCH_V4
+            && (workload != "lunch_poll" || !defaults.is_empty())
+        {
+            return Err(refused(
+                "The host-claim transition applies only to Lunch Poll without migration defaults",
+            ));
+        }
+        if old.digest == HOME_V2
+            && next.digest == HOME_V3
+            && (workload != "home" || !defaults.is_empty())
+        {
+            return Err(refused(
+                "The room-rename transition applies only to Home without migration defaults",
+            ));
+        }
         let next_lock = check_lock(&artifact.field_lock, &next)?;
-        let changes = compare(&old_lock, &next_lock)?;
-        let added_events = check_interfaces(old, &next, &changes)?;
+        let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
         next.windows = old.windows.clone();
         let tx = self
             .db
@@ -888,6 +1043,9 @@ impl Store {
                 "UPDATE spaces SET plan_hash=?2,revision=revision+1 WHERE workload=?1",
                 params![workload, next.digest],
             )?;
+        }
+        if workload == "topics" && super::topics_activity::supported(&next) {
+            super::topics_activity::install(&tx)?;
         }
         let report = json!({
             "workload": workload,

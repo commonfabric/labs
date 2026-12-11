@@ -114,6 +114,8 @@ jobs:
         run: |
           python3 -B server/tests/http_acceptance.py target/debug/commonfabric-row-server
           python3 -B server/tests/lunch_poll_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/fabrichat_upgrade.py target/debug/commonfabric-row-server
+          python3 -B server/tests/topics_activity.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/topics_snapshot.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/rehearsal.py target/debug/commonfabric-row-server
           python3 -B ../transition/test/cutover.py target/debug/commonfabric-row-server
@@ -137,6 +139,7 @@ jobs:
           npm ci --prefix ../row-client/test --no-audit --no-fund
           ../row-client/test/node_modules/.bin/playwright install --with-deps --only-shell chromium
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
+          python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)

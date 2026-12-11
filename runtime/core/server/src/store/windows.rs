@@ -128,9 +128,12 @@ mod tests {
     use serde_json::json;
     use std::path::Path;
 
-    fn board(path: &Path, limit: u32) -> Store {
-        let mut plan: Value = serde_json::from_str(crate::TOPICS_PLAN).unwrap();
-        plan["view"]["topics"]["limit"] = json!(limit);
+    fn historical_board(path: &Path) -> Store {
+        let artifact: Value = serde_json::from_str(include_str!(
+            "../../../../../row-patterns/playable/history/topics-v2.json"
+        ))
+        .unwrap();
+        let plan = artifact["plan"].clone();
         Store::open(
             path,
             [("topics".into(), Program::load(plan, false, false).unwrap())].into(),
@@ -141,12 +144,23 @@ mod tests {
     #[test]
     fn bound_export_refuses_a_different_installed_plan_digest() {
         let temporary = TempDirectory::new();
-        let mut store = board(&temporary.0.join("bound.sqlite"), 50);
+        let plan = serde_json::from_str(crate::TOPICS_PLAN).unwrap();
+        let program = Program::load(plan, false, false).unwrap();
+        let mut store = Store::open(
+            &temporary.0.join("bound.sqlite"),
+            [("topics".into(), program)].into(),
+        )
+        .unwrap();
         let digest = store.programs["topics"].digest.clone();
         assert!(
             store
                 .public_export("topics", "topics", &digest, "reader", false)
                 .is_ok()
+        );
+        assert!(
+            store
+                .public_export("topics", "comments", &digest, "reader", false)
+                .is_err()
         );
         assert!(
             store
@@ -161,7 +175,7 @@ mod tests {
         for size in [100, 1_000, 10_000] {
             let temp = TempDirectory::new();
             let path = temp.0.join("window.sqlite");
-            let mut store = board(&path, 50);
+            let mut store = historical_board(&path);
             store.read("topics", "reader", None).unwrap();
             let tx = store.db.transaction().unwrap();
             {
@@ -179,7 +193,7 @@ mod tests {
                 .unwrap();
             tx.commit().unwrap();
             drop(store);
-            let mut store = board(&path, 50);
+            let mut store = historical_board(&path);
             let expected = {
                 let tx = store.db.transaction().unwrap();
                 let rows = snapshot(&tx, "topics", "").unwrap();

@@ -138,6 +138,7 @@ export class Lowering {
   #childHandlers(
     entry: ts.ImportDeclaration,
     handlers: Map<ts.Symbol, ts.ArrowFunction>,
+    children: Map<ts.Symbol, ts.VariableDeclaration>,
   ) {
     const named = entry.importClause?.namedBindings;
     if (!named || !ts.isNamedImports(named) || entry.importClause?.name) {
@@ -181,9 +182,12 @@ export class Lowering {
           if (!value || !ts.isIdentifier(declaration.name)) {
             return refuse(declaration, "Declare a named child or handler");
           }
-          if (this.#isCall(value, "childPattern", prototype, 3)) continue;
-          const handler = callback(this.#call(value, "handler").arguments[0]);
           const name = this.#symbol(declaration.name);
+          if (this.#isCall(value, "childPattern", prototype, 3)) {
+            if (imported.has(name)) children.set(name, declaration);
+            continue;
+          }
+          const handler = callback(this.#call(value, "handler").arguments[0]);
           if (imported.has(name)) handlers.set(name, handler);
         }
       } else {return refuse(
@@ -200,7 +204,8 @@ export class Lowering {
     }
     return symbol.name === name &&
       (symbol.declarations ?? []).some((declaration) =>
-        declaration.getSourceFile().fileName === file
+        ts.sys.resolvePath(declaration.getSourceFile().fileName) ===
+          ts.sys.resolvePath(file)
       );
   }
 
@@ -221,13 +226,14 @@ export class Lowering {
     let root: ts.ExportAssignment | undefined;
     let seed: ts.Expression | undefined;
     const handlers = new Map<ts.Symbol, ts.ArrowFunction>();
+    const children = new Map<ts.Symbol, ts.VariableDeclaration>();
     for (const statement of source.statements) {
       if (ts.isImportDeclaration(statement)) {
         if (
           ts.isStringLiteral(statement.moduleSpecifier) &&
           childImport.test(statement.moduleSpecifier.text)
         ) {
-          this.#childHandlers(statement, handlers);
+          this.#childHandlers(statement, handlers, children);
           continue;
         }
         if (
@@ -287,7 +293,10 @@ export class Lowering {
               "childPattern",
               prototype,
             )
-          ) continue;
+          ) {
+            children.set(this.#symbol(declaration.name), declaration);
+            continue;
+          }
           const call = this.#call(declaration.initializer, "handler");
           handlers.set(
             this.#symbol(declaration.name),
@@ -416,10 +425,21 @@ export class Lowering {
         this.#checker,
         this.verbInputs,
         (node, name) =>
-          this.#intrinsic(node, name, name === "Kept" ? authoring : prototype),
+          this.#intrinsic(
+            node,
+            name,
+            name === "Kept" || name === "Principal" ? authoring : prototype,
+          ),
         (node) => this.#definition(node),
         refuse,
         eventSymbols,
+        (child) => children.delete(child),
+      );
+    }
+    for (const declaration of children.values()) {
+      refuse(
+        declaration,
+        "Remove this unused child or render it in the template",
       );
     }
     return {

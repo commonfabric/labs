@@ -383,6 +383,28 @@ export async function createFieldLock(
   return { ...lock, revision: 1 };
 }
 
+/** Adds one explicitly chosen, previously undeclared relation to the lock. */
+export async function addRelationLock(
+  plan: Plan,
+  previous: FieldLock,
+  relation: string,
+): Promise<FieldLock> {
+  const lock = parseFieldLock(previous);
+  const schema = plan.tables[relation];
+  if (!schema || lock.relations.some(({ name }) => name === relation)) {
+    return reject("Choose a newly declared relation");
+  }
+  const proposed = await createFieldLock(
+    { ...plan, tables: { [relation]: schema } },
+    lock.lineage,
+  );
+  lock.relations.push(proposed.relations[0]);
+  const next = await lockDeclarations(plan, lock);
+  next.revision = lock.revision + 1;
+  bindFieldLock(plan, next);
+  return parseFieldLock(next);
+}
+
 export type FieldChange =
   | { kind: "rename"; relation: string; from: string; to: string }
   | { kind: "retire"; relation: string; field: string }

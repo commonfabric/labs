@@ -33,9 +33,9 @@ async function run() {
     await page.locator('#content[data-view-source="authoritative"]').waitFor();
     const source = page.getByRole("link", { name: "Pattern source" });
     assert.equal(await source.getAttribute("href"), "./source/lab-list");
-    await page.getByLabel("Item", { exact: true }).fill(
-      "From the startup screen",
-    );
+    const field = page.getByRole("textbox", { name: "Item", exact: true });
+    await field.click();
+    await page.keyboard.type("From the startup screen");
     await page.getByRole("button", { name: "Add", exact: true }).click();
     await page.getByText("From the startup screen", { exact: true }).waitFor();
     await page.reload();

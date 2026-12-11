@@ -13,7 +13,10 @@ Open [Lunch Poll](http://127.0.0.1:17363/#lunch_poll). Enter a name, choose
 Selecting the same mark again clears it. Scores and the order update in other
 open browsers. Use a separate browser profile to try a second voter.
 
-- **FabriChat** opens General. Send a message and reply to a root message.
+- **FabriChat** opens General. Send a message and reply to a root message. Open
+  **Shared rooms** to create a room or find rooms you can open. A room owner can
+  enter another local session's member address to add them and can remove them
+  later.
 - **Home** lets you edit your profile or create a personal room. Open it to
   switch to that room's conversation.
 - **Topics** lets you file a numbered topic and reference another topic from one
@@ -24,11 +27,15 @@ session by default. To open a read-only fixture session, start with a fresh
 profile and open the server URL with `?role=reader` before its workload hash. A
 previously assigned cookie keeps its role. Readers receive authorized views,
 including public updates, without mutation controls or prediction inputs. These
-local roles do not provision production space grants. The port-specific cookie
-identifies the actor, including after a process restart. Restart on the same
-port with the same database to reopen the data. Each space records its plan
-digest. If you change its plan, use a different trial database or implement a
-migration for that space.
+local roles do not provision production space grants. Shared-room membership is
+local to this database. Members see their own directory entries and can send
+only with a writer session. Each room owner sees its roster. Restoring a backup
+invalidates shared-room member grants. Owners can add members again from the
+restored room directory. The port-specific cookie identifies the actor,
+including after a process restart. Restart on the same port with the same
+database to reopen the data. Each space records its plan digest. If you change
+its plan, use a different trial database or implement a migration for that
+space.
 
 The build packages the four
 [authored row workloads](../../../row-patterns/README.md) in a separate JSON
@@ -215,24 +222,40 @@ eight hops with a retained outcome. The [live rule test](tests/public_rules.py)
 exercises lock refusal, restart, restore, and the hop bound. Cross-server
 writes, label and integrity translation, and authority spending remain open.
 
-## Upgrade Lunch Poll from v2 to v3
+## Upgrade a retained Lunch Poll
 
-A database holding the v2 Lunch Poll plan opens with that retained plan. A new
-database starts with v3 and its separate **Clear my vote** control. For an
-existing database, stop its server and rehearse the packaged upgrade against a
-copy:
+A database holding the v2 or v3 Lunch Poll plan opens with its retained plan. A
+new database starts with v4. For an existing database, stop its server and run
+the packaged upgrade against a copy once for each retained transition.
 
 ```sh
-runtime/core/target/debug/commonfabric-row-server   --upgrade-workload rehearsal.sqlite lunch_poll
+runtime/core/target/debug/commonfabric-row-server --upgrade-workload rehearsal.sqlite lunch_poll
 ```
 
-The command verifies the predecessor digest and stable field identities. It adds
-the actor-owned clear verb across all Lunch Poll instances in the target
-database without rewriting rows. It retains previous receipts, so replaying a
-committed cast after clearing a mark does not cast again. The compiled
-[Lunch Poll upgrade acceptance](tests/lunch_poll_upgrade.py) exercises both
-versions, cross-actor ownership, replay and restart. The target database must be
-off line during cutover.
+The v2 to v3 transition adds **Clear my vote**. The v3 to v4 transition adds
+host claims and host-managed option creation and titles. A populated roster
+starts with the host position open for an explicitly claiming participant. The
+first join hosts a fresh poll. Joined participants can take over during the
+poll. Authority follows the authenticated session identity, including when
+participants use the same display name. Updating a title keeps its option key
+and votes. The authored original has option removal and artwork, which remain
+outside this local control.
+
+The command verifies the predecessor digest and stable field identities. These
+transitions retain existing rows and receipts. The
+[Lunch Poll upgrade acceptance](tests/lunch_poll_upgrade.py) covers retained
+versions, interrupted cutover, actor authority, receipt replay and restart. Keep
+the target database offline during cutover.
+
+## Upgrade a retained Home
+
+Existing Home v2 databases keep their installed plan. Run the packaged upgrade
+against a stopped disposable copy with
+`--upgrade-workload rehearsal.sqlite home`. Home v3 adds an owner-scoped rename
+to personal rooms. The room key, selection, messages and profiles retain their
+existing storage. The stable room URL uses the new label on reopening. The
+[Home HTTP rehearsal](tests/http_acceptance.py) checks rollback and preserves
+earlier receipts.
 
 ## Upgrade a stored workload
 

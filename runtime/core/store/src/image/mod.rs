@@ -26,10 +26,14 @@ impl Relation {
 
     /// Returns a field by slot, including an explicit JSON null.
     pub fn field(&self, slot: usize, field: &str) -> Option<Value> {
+        self.chunk(slot, field)?.read(slot % CHUNK_ROWS)
+    }
+
+    fn chunk(&self, slot: usize, field: &str) -> Option<&Chunk> {
         self.fields
             .get(field)?
-            .get(&(slot / CHUNK_ROWS))?
-            .read(slot % CHUNK_ROWS)
+            .get(&(slot / CHUNK_ROWS))
+            .map(Arc::as_ref)
     }
 
     /// Materializes a row at the boundary of an evaluator that accepts JSON.
@@ -64,7 +68,10 @@ impl Relation {
             .fields
             .iter()
             .filter(|(name, _)| {
-                row.is_none_or(|row| !row.contains_key(*name)) && self.field(slot, name).is_some()
+                row.is_none_or(|row| !row.contains_key(*name))
+                    && self
+                        .chunk(slot, name)
+                        .is_some_and(|chunk| chunk.present(slot % CHUNK_ROWS))
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -73,7 +80,10 @@ impl Relation {
         }
         if let Some(row) = row {
             for (name, value) in row {
-                if self.field(slot, name).as_ref() != Some(value) {
+                if !self
+                    .chunk(slot, name)
+                    .is_some_and(|chunk| chunk.matches(slot % CHUNK_ROWS, value))
+                {
                     self.set(slot, name, Some(value));
                 }
             }

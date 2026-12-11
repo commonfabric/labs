@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{Failure, Result};
 
-use super::Program;
+use super::{Program, topics_activity};
 
 const PUBLIC: u32 = 0;
 
@@ -20,7 +20,11 @@ pub(super) fn supported(program: &Program) -> bool {
         && table["fields"]["number"] == "integer"
         && table["fields"]["title"] == "string"
         && table["fields"]["body"] == "string"
-        && program.digest == "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
+        && matches!(
+            program.digest.as_str(),
+            "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
+                | topics_activity::PLAN_DIGEST
+        )
 }
 
 fn document<'a>(key: &'a str, row: &'a Value) -> Result<Document<'a>> {
@@ -74,6 +78,9 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
            row_key TEXT PRIMARY KEY, summary TEXT NOT NULL, detail TEXT NOT NULL
          ) WITHOUT ROWID;",
     )?;
+    if topics_activity::supported(program) {
+        topics_activity::install(&tx)?;
+    }
     let version: Option<i64> = tx
         .query_row(
             "SELECT version FROM row_topic_fts_version WHERE singleton=1",
@@ -140,11 +147,12 @@ pub(super) fn read(
     };
 
     let hits = search::ranks(connection, &BTreeSet::from([PUBLIC]), &query, false, 20)?;
-    response(connection, &query, revision, &hits)
+    response(connection, program, &query, revision, &hits)
 }
 
 fn response(
     connection: &Connection,
+    program: &Program,
     query: &Query,
     revision: i64,
     hits: &[search::Hit],
@@ -162,10 +170,14 @@ fn response(
             .into_iter()
             .map(|span| json!({"field":span.field,"start":span.start,"end":span.end}))
             .collect::<Vec<_>>();
-        results.push(json!({
+        let mut result = json!({
             "key":hit.key,"number":document.position,"title":document.title,"body":document.body,
             "score":hit.score,"spans":spans
-        }));
+        });
+        if topics_activity::supported(program) {
+            result["activity"] = json!(topics_activity::summary(connection, &hit.key)?);
+        }
+        results.push(result);
     }
     archive_summaries(connection, &mut results, "key")?;
     Ok(json!({"ok":true,"revision":revision,"hits":results}))
@@ -194,7 +206,13 @@ impl TopicSearch {
         }
         let revision = installed_revision(connection, program)?.unwrap_or(0);
         self.maintained.update(connection)?;
-        response(connection, &self.query, revision, self.maintained.rows())
+        response(
+            connection,
+            program,
+            &self.query,
+            revision,
+            self.maintained.rows(),
+        )
     }
 }
 
@@ -227,6 +245,9 @@ pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> R
         .optional()?;
     if let Some(archived) = archived {
         topic["archive"] = serde_json::from_str(&archived)?;
+    }
+    if topics_activity::supported(program) {
+        topic["discussion"] = topics_activity::discussion(connection, key)?;
     }
     Ok(json!({"ok":true,"topic":topic}))
 }

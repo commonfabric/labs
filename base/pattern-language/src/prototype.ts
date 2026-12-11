@@ -1,6 +1,6 @@
 /** Compatibility primitives for compiling the existing local row workload wire shape. */
 
-import type { Principal, Statement } from "./authoring.ts";
+import type { Principal, Statement, Verb } from "./authoring.ts";
 
 /** Integer validated by the prototype row engine at the storage boundary. */
 export type Integer = number;
@@ -58,13 +58,97 @@ export declare function countBy<Row extends object, Field extends keyof Row>(
 /** An existing same-relation wire link. The empty string denotes no parent. */
 export type LocalRowLink = string;
 
+interface MessageView {
+  $key: string;
+  author: string;
+  shortAuthor: string;
+  ownMessage: boolean;
+  text: string;
+}
+interface ThreadView extends MessageView {
+  opened: boolean;
+  replyLabel: string;
+  threadPreview: string;
+  replies: MessageView[];
+}
+export interface FabriChatPresentation {
+  room: string;
+  hasMessages: boolean;
+  messageLabel: string;
+  threads: ThreadView[];
+  threadPanel: ThreadView[];
+}
+interface TopicLink {
+  $key: string;
+  label: string;
+}
+interface TopicCard extends TopicLink {
+  selected: boolean;
+  badge: string;
+  cardTitle: string;
+  snippet: string;
+  cardMeta: string;
+}
+
+interface ArchiveComment {
+  $key: string;
+  commentBody: string;
+  commentAuthor: string;
+  commentTime: string;
+}
+
+interface ArchiveLink {
+  $key: string;
+  linkLabel: string;
+  kind: string;
+  safeUrl?: string;
+  hasWebUrl: boolean;
+  linkByline: string;
+}
+
+interface TopicView {
+  $key: string;
+  title: string;
+  body: string;
+  heading: string;
+  badge: string;
+  byline: string;
+  hasDiscussion: boolean;
+  canComment: boolean;
+  comments: ArchiveComment[];
+  archiveLinks: ArchiveLink[];
+  backlinks: TopicLink[];
+  hasBacklinks: boolean;
+  references: TopicLink[];
+  choices: TopicLink[];
+  hasReferences: boolean;
+  canReference: boolean;
+}
+export interface TopicsPresentation {
+  searching: boolean;
+  searchNotice: string;
+  topicNotice: string;
+  emptyNotice: string;
+  hasTopics: boolean;
+  rows: TopicCard[];
+  detail: TopicView[];
+}
+type PresentationModels = {
+  fabrichat: FabriChatPresentation;
+  topics: TopicsPresentation;
+};
+
 /** Describes a template over the pattern's authorized output and exported verbs. */
 export declare function template<Model, Verbs, Element>(
   render: (values: Model, verbs: Verbs) => Element,
 ): Element;
-export declare function template<Model, Verbs, Element>(
-  presentation: "fabrichat" | "topics",
-  render: (values: Model, verbs: Verbs) => Element,
+export declare function template<
+  Kind extends keyof PresentationModels,
+  Verbs,
+  Element,
+>(
+  presentation: Kind,
+  render: (values: PresentationModels[Kind], verbs: Verbs) => Element,
 ): Element;
 
 /** Binds a template form's named string fields to an exported verb. */
@@ -73,9 +157,11 @@ export declare function submit<Event>(
   bindings?: Partial<Event>,
 ): () => void;
 
-/** Applies a row-owned child at a keyed occurrence of a kept projection. */
+/** Applies a row-owned child at a keyed occurrence of a kept projection.
+ *  Use a local parent verb name or bind the handler declared in the child module.
+ */
 export declare function childPattern<Row, Verbs, Element>(
-  verb: string | ((...args: never[]) => unknown),
+  verb: string | ((state: never) => Verb<never>),
   ownerArgument: string,
   render: (item: Row, verbs: Verbs) => Element,
 ): (input: { item: Row; key?: string }) => Element;

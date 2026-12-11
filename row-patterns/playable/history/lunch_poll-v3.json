@@ -1,0 +1,1416 @@
+{
+  "plan": {
+    "tables": {
+      "options": {
+        "fields": {
+          "ordinal": "integer",
+          "title": "string"
+        },
+        "write": "owner",
+        "read": "all"
+      },
+      "roster": {
+        "fields": {
+          "name": "string"
+        },
+        "write": "self",
+        "read": "all"
+      },
+      "votes": {
+        "fields": {
+          "color": "string",
+          "issuer": "string",
+          "optionId": "string"
+        },
+        "write": "issuer",
+        "read": "all"
+      }
+    },
+    "initial": {
+      "options": {
+        "noodles": {
+          "title": "Noodles",
+          "ordinal": 0
+        },
+        "salad": {
+          "title": "Salad",
+          "ordinal": 1
+        },
+        "tacos": {
+          "title": "Tacos",
+          "ordinal": 2
+        },
+        "pizza": {
+          "title": "Pizza",
+          "ordinal": 3
+        },
+        "sushi": {
+          "title": "Sushi",
+          "ordinal": 4
+        },
+        "dumplings": {
+          "title": "Dumplings",
+          "ordinal": 5
+        },
+        "soup": {
+          "title": "Soup",
+          "ordinal": 6
+        },
+        "curry": {
+          "title": "Curry",
+          "ordinal": 7
+        },
+        "sandwiches": {
+          "title": "Sandwiches",
+          "ordinal": 8
+        },
+        "falafel": {
+          "title": "Falafel",
+          "ordinal": 9
+        }
+      }
+    },
+    "events": {
+      "join": [
+        {
+          "op": "require",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "eq",
+              "left": {
+                "$": "trim",
+                "value": {
+                  "$": "arg",
+                  "name": "name"
+                }
+              },
+              "right": ""
+            },
+            "right": false
+          }
+        },
+        {
+          "op": "put",
+          "table": "roster",
+          "key": {
+            "$": "actor"
+          },
+          "fields": {
+            "name": {
+              "$": "trim",
+              "value": {
+                "$": "arg",
+                "name": "name"
+              }
+            }
+          },
+          "when": {
+            "$": "eq",
+            "left": {
+              "$": "exists",
+              "table": "roster",
+              "key": {
+                "$": "actor"
+              }
+            },
+            "right": false
+          }
+        }
+      ],
+      "cast": [
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "roster",
+            "key": {
+              "$": "actor"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "exists",
+            "table": "options",
+            "key": {
+              "$": "arg",
+              "name": "optionId"
+            }
+          }
+        },
+        {
+          "op": "require",
+          "test": {
+            "$": "if",
+            "test": {
+              "$": "eq",
+              "left": {
+                "$": "arg",
+                "name": "color"
+              },
+              "right": "red"
+            },
+            "then": true,
+            "else": {
+              "$": "if",
+              "test": {
+                "$": "eq",
+                "left": {
+                  "$": "arg",
+                  "name": "color"
+                },
+                "right": "green"
+              },
+              "then": true,
+              "else": {
+                "$": "eq",
+                "left": {
+                  "$": "arg",
+                  "name": "color"
+                },
+                "right": "yellow"
+              }
+            }
+          }
+        },
+        {
+          "op": "if",
+          "test": {
+            "$": "eq",
+            "left": {
+              "$": "get",
+              "table": "votes",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "optionId"
+                  }
+                ]
+              },
+              "field": "color"
+            },
+            "right": {
+              "$": "arg",
+              "name": "color"
+            }
+          },
+          "then": [
+            {
+              "op": "delete",
+              "table": "votes",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "optionId"
+                  }
+                ]
+              }
+            }
+          ],
+          "else": [
+            {
+              "op": "put",
+              "table": "votes",
+              "key": {
+                "$": "key",
+                "parts": [
+                  {
+                    "$": "actor"
+                  },
+                  {
+                    "$": "arg",
+                    "name": "optionId"
+                  }
+                ]
+              },
+              "fields": {
+                "color": {
+                  "$": "arg",
+                  "name": "color"
+                },
+                "optionId": {
+                  "$": "arg",
+                  "name": "optionId"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "clearMyVote": [
+        {
+          "op": "delete",
+          "table": "votes",
+          "key": {
+            "$": "key",
+            "parts": [
+              {
+                "$": "actor"
+              },
+              {
+                "$": "arg",
+                "name": "optionId"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "view": {
+      "options": {
+        "$": "rows",
+        "table": "options",
+        "project": [
+          "$key",
+          "title"
+        ],
+        "sort": [
+          {
+            "field": "ordinal"
+          }
+        ]
+      },
+      "joined": {
+        "$": "exists",
+        "table": "roster",
+        "key": {
+          "$": "actor"
+        }
+      },
+      "tallies": {
+        "red": {
+          "$": "groupCount",
+          "rows": {
+            "$": "rows",
+            "table": "votes",
+            "where": {
+              "color": "red"
+            }
+          },
+          "field": "optionId"
+        },
+        "green": {
+          "$": "groupCount",
+          "rows": {
+            "$": "rows",
+            "table": "votes",
+            "where": {
+              "color": "green"
+            }
+          },
+          "field": "optionId"
+        },
+        "yellow": {
+          "$": "groupCount",
+          "rows": {
+            "$": "rows",
+            "table": "votes",
+            "where": {
+              "color": "yellow"
+            }
+          },
+          "field": "optionId"
+        }
+      },
+      "ownVotes": {
+        "$": "rows",
+        "table": "votes",
+        "where": {
+          "issuer": {
+            "$": "actor"
+          }
+        },
+        "project": [
+          "optionId",
+          "color"
+        ],
+        "sort": [
+          {
+            "field": "optionId"
+          }
+        ]
+      },
+      "participants": {
+        "$": "rows",
+        "table": "roster",
+        "project": [
+          "name"
+        ],
+        "sort": [
+          {
+            "field": "$key"
+          }
+        ]
+      },
+      "ranking": {
+        "$": "sort",
+        "rows": {
+          "$": "map",
+          "rows": {
+            "$": "rows",
+            "table": "options",
+            "project": [
+              "$key",
+              "title",
+              "ordinal"
+            ]
+          },
+          "value": {
+            "$key": {
+              "$": "item",
+              "field": "$key"
+            },
+            "title": {
+              "$": "item",
+              "field": "title"
+            },
+            "ordinal": {
+              "$": "item",
+              "field": "ordinal"
+            },
+            "red": {
+              "$": "count",
+              "rows": {
+                "$": "rows",
+                "table": "votes",
+                "where": {
+                  "optionId": {
+                    "$": "item",
+                    "field": "$key"
+                  },
+                  "color": "red"
+                }
+              }
+            },
+            "green": {
+              "$": "count",
+              "rows": {
+                "$": "rows",
+                "table": "votes",
+                "where": {
+                  "optionId": {
+                    "$": "item",
+                    "field": "$key"
+                  },
+                  "color": "green"
+                }
+              }
+            },
+            "yellow": {
+              "$": "count",
+              "rows": {
+                "$": "rows",
+                "table": "votes",
+                "where": {
+                  "optionId": {
+                    "$": "item",
+                    "field": "$key"
+                  },
+                  "color": "yellow"
+                }
+              }
+            }
+          }
+        },
+        "sort": [
+          {
+            "field": "red"
+          },
+          {
+            "field": "green",
+            "desc": true
+          },
+          {
+            "field": "ordinal"
+          }
+        ]
+      }
+    }
+  },
+  "collections": {},
+  "fieldLock": {
+    "format": 1,
+    "lineage": "compiled-row-local/lunch_poll",
+    "revision": 3,
+    "relations": [
+      {
+        "id": "709caf62ca87afb4a3c202e3d2706059c91b3056c23cbdeb6129764b10e38bf7",
+        "name": "options",
+        "write": "owner",
+        "read": "all",
+        "fields": [
+          {
+            "id": "61e11a910b32082046fad4daf862623bb63c9daaff5eca72cd5b7c00e8512016",
+            "name": "ordinal",
+            "storage": "ordinal",
+            "type": "integer"
+          },
+          {
+            "id": "c54eb5cc588b069f1c255965435fc44c95ad70f5c26af47c86213737ef602766",
+            "name": "title",
+            "storage": "title",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "c91a95db4f5fa8c9fcf67e82d2f6ae6d75782698f2c7f4ed199f751e3ccaf98e",
+        "name": "roster",
+        "write": "self",
+        "read": "all",
+        "fields": [
+          {
+            "id": "e8161ca94cd6c7e014e2bf8eb6d3b4058b8c6d11ab91b44aec2ef8ddaf759986",
+            "name": "name",
+            "storage": "name",
+            "type": "string"
+          }
+        ]
+      },
+      {
+        "id": "d7a893232a360c6b2556614de8a066c2d8eeb618f288caa6fea51d7c64493757",
+        "name": "votes",
+        "write": "issuer",
+        "read": "all",
+        "fields": [
+          {
+            "id": "2911236c6a9e3448429a9d361d3a70312021795075858c797b6239ef64724303",
+            "name": "color",
+            "storage": "color",
+            "type": "string"
+          },
+          {
+            "id": "5e5f5b350cdc741fdb226e934dbc8ef8d406aec495cb6971fabb33f76398e92a",
+            "name": "issuer",
+            "storage": "issuer",
+            "type": "string"
+          },
+          {
+            "id": "033c5147e6e192d55e4c8ced50f4eaf3374496e42eccf51636e8639c9724cb6d",
+            "name": "optionId",
+            "storage": "optionId",
+            "type": "string"
+          }
+        ]
+      }
+    ],
+    "declarations": [
+      {
+        "id": "a63ecd23904a2070dd804f0abe6231b317307405e36caf44b0b24809b61aba27",
+        "path": [
+          "output",
+          "joined"
+        ]
+      },
+      {
+        "id": "4b89b50fed44c0082e5321e35590b5f79551cd29bbe3d409a39389907d465b3f",
+        "path": [
+          "output",
+          "options"
+        ]
+      },
+      {
+        "id": "0169a05f61dbd796e4152c27f0290f6cbf87533685aeec75365ec8341654b6b6",
+        "path": [
+          "output",
+          "ownVotes"
+        ]
+      },
+      {
+        "id": "c6b899ad33070b1c2616a98ad78ae26c0fe0c8ad6ecd7f382d89933d5538b0b2",
+        "path": [
+          "output",
+          "participants"
+        ]
+      },
+      {
+        "id": "d67d5cc49e86894e26015c29fde7d5a120b9ae8d020fd284becd8807c590efaa",
+        "path": [
+          "output",
+          "ranking"
+        ]
+      },
+      {
+        "id": "b0086f62008b21155b1a553504c3def0c31625cefc7edfdf0e273bf10a38f4d2",
+        "path": [
+          "output",
+          "tallies"
+        ]
+      },
+      {
+        "id": "2a679e0997a8d69059393dc327bd444075ab7df512239b2fde83f2b52c9a3902",
+        "path": [
+          "verb",
+          "cast"
+        ]
+      },
+      {
+        "id": "e2c2e0706504f9927389486d7cc892079454ffe4c6dc8310e670b037728dde69",
+        "path": [
+          "verb",
+          "join"
+        ]
+      },
+      {
+        "id": "9c61d745d7f99bdcc3abbad23e296d16ad2897a143d3ad8eaa82126dacac1870",
+        "path": [
+          "write",
+          "cast",
+          "votes"
+        ]
+      },
+      {
+        "id": "0d473ae349030302d0e4212f5becc20327b4da5f8be314d3a27aae6413ea9a0c",
+        "path": [
+          "write",
+          "join",
+          "roster"
+        ]
+      },
+      {
+        "id": "f54118ea87aa50533f2e93608a9a3401121aeb517e305851529fb580414963b6",
+        "path": [
+          "verb",
+          "clearMyVote"
+        ]
+      }
+    ]
+  },
+  "source": "import {\n  handler,\n  pattern,\n  type PerSpace,\n  type Statement,\n  UI,\n  type Verb,\n} from \"@commonfabric/pattern-language\";\nimport {\n  compareRowKeys,\n  compareText,\n  compositeKey,\n  countBy,\n  type Integer,\n  type LocalRelation,\n  require,\n  rowKey,\n  seedRows,\n  submit,\n  template,\n} from \"@commonfabric/pattern-language/prototype\";\n\ninterface Option {\n  title: string;\n  ordinal: Integer;\n}\n\ninterface Participant {\n  name: string;\n}\n\ninterface Vote extends Statement {\n  optionId: string;\n  color: string;\n}\n\ninterface Poll {\n  options: PerSpace<LocalRelation<Option, \"owner\">>;\n  roster: PerSpace<LocalRelation<Participant, \"self\">>;\n  votes: PerSpace<LocalRelation<Vote, \"issuer\">>;\n}\n\ninterface Cast {\n  optionId: string;\n  color: string;\n}\n\ninterface OptionCard {\n  $key: string;\n  title: string;\n}\n\ninterface Tally {\n  key: string;\n  count: Integer;\n}\n\ninterface RankedOption extends OptionCard {\n  ordinal: Integer;\n  red: Integer;\n  green: Integer;\n  yellow: Integer;\n}\n\ninterface Visible {\n  options: OptionCard[];\n  joined: boolean;\n  tallies: { red: Tally[]; green: Tally[]; yellow: Tally[] };\n  ownVotes: Cast[];\n  participants: Participant[];\n  ranking: RankedOption[];\n}\n\ninterface Verbs {\n  join: Verb<Participant>;\n  cast: Verb<Cast>;\n  clearMyVote: Verb<Pick<Cast, \"optionId\">>;\n}\n\ntype Output = Visible & Verbs & { [UI]: unknown };\n\nexport const initial = seedRows({\n  options: {\n    noodles: { title: \"Noodles\", ordinal: 0 },\n    salad: { title: \"Salad\", ordinal: 1 },\n    tacos: { title: \"Tacos\", ordinal: 2 },\n    pizza: { title: \"Pizza\", ordinal: 3 },\n    sushi: { title: \"Sushi\", ordinal: 4 },\n    dumplings: { title: \"Dumplings\", ordinal: 5 },\n    soup: { title: \"Soup\", ordinal: 6 },\n    curry: { title: \"Curry\", ordinal: 7 },\n    sandwiches: { title: \"Sandwiches\", ordinal: 8 },\n    falafel: { title: \"Falafel\", ordinal: 9 },\n  },\n});\n\nconst join = handler<Participant, Pick<Poll, \"roster\">>(\n  (event, { roster }, { issuer }) => {\n    const name = event.name.trim();\n    require(name !== \"\");\n    roster.putKey(issuer, { name: name }, roster.hasKey(issuer) === false);\n  },\n);\n\nconst cast = handler<Cast, Poll>(\n  (event, { roster, options, votes }, { issuer }) => {\n    require(roster.hasKey(issuer));\n    require(options.hasKey(event.optionId));\n    require(\n      event.color === \"red\"\n        ? true\n        : event.color === \"green\"\n        ? true\n        : event.color === \"yellow\",\n    );\n    const key = compositeKey(issuer, event.optionId);\n    if (votes.field(key, \"color\") === event.color) {\n      votes.deleteKey(key);\n    } else {\n      votes.putKey(key, { optionId: event.optionId, color: event.color });\n    }\n  },\n);\n\nconst clearMyVote = handler<Pick<Cast, \"optionId\">, Pick<Poll, \"votes\">>(\n  (event, { votes }, { issuer }) => {\n    votes.deleteKey(compositeKey(issuer, event.optionId));\n  },\n);\n\nexport default pattern<Poll, Output>((\n  { options, roster, votes },\n  { viewer },\n) => ({\n  options: options.toSorted((a, b) =>\n    (a.ordinal - b.ordinal) || compareRowKeys(a, b)\n  )\n    .map((row) => ({ $key: rowKey(row), title: row.title })),\n  joined: roster.hasKey(viewer),\n  tallies: {\n    red: countBy(votes.filter((vote) => vote.color === \"red\"), \"optionId\"),\n    green: countBy(votes.filter((vote) => vote.color === \"green\"), \"optionId\"),\n    yellow: countBy(\n      votes.filter((vote) => vote.color === \"yellow\"),\n      \"optionId\",\n    ),\n  },\n  ownVotes: votes.filter((vote) => vote.issuer === viewer)\n    .toSorted((a, b) =>\n      compareText(a.optionId, b.optionId) || compareRowKeys(a, b)\n    )\n    .map((vote) => ({ optionId: vote.optionId, color: vote.color })),\n  participants: roster.toSorted(compareRowKeys).map((row) => ({\n    name: row.name,\n  })),\n  ranking: options.map((row) => ({\n    $key: rowKey(row),\n    title: row.title,\n    ordinal: row.ordinal,\n    red:\n      votes.filter((vote) =>\n        vote.optionId === rowKey(row) && vote.color === \"red\"\n      ).length,\n    green:\n      votes.filter((vote) =>\n        vote.optionId === rowKey(row) && vote.color === \"green\"\n      ).length,\n    yellow:\n      votes.filter((vote) =>\n        vote.optionId === rowKey(row) && vote.color === \"yellow\"\n      ).length,\n  })).toSorted((a, b) =>\n    (a.red - b.red) || (b.green - a.green) || (a.ordinal - b.ordinal)\n  ),\n  join: join({ roster }),\n  cast: cast({ options, roster, votes }),\n  clearMyVote: clearMyVote({ votes }),\n  [UI]: template((view: Visible, verbs: Verbs) => (\n    <div className=\"stack\">\n      <section className=\"panel poll-intro\" aria-label=\"Poll details\">\n        <h2>Where should we eat?</h2>\n        <p className=\"meta\">\n          {view.participants.length}\n          {\" joined · \"}\n          {view.options.length}\n          {\" options\"}\n        </p>\n        {view.ranking.some((tally) => tally.red + tally.green + tally.yellow) &&\n          (\n            <section className=\"poll-leader\" aria-label=\"Top choice\">\n              <p className=\"poll-label\">Top choice</p>\n              <h3>{view.ranking[0]?.title ?? \"\"}</h3>\n              <p className=\"meta\">\n                {view.ranking[0]?.green ?? 0}\n                {\" liked · \"}\n                {view.ranking[0]?.yellow ?? 0}\n                {\" neutral · \"}\n                {view.ranking[0]?.red ?? 0}\n                {\" ruled out\"}\n              </p>\n            </section>\n          )}\n      </section>\n      {view.joined ? null : (\n        <section className=\"panel join\" data-writer-only=\"\">\n          <h2>Join the poll</h2>\n          <form className=\"form\" onSubmit={submit(verbs.join)}>\n            <label className=\"field\">\n              Your name<input name=\"name\" maxLength={80} required />\n            </label>\n            <button type=\"submit\" className=\"primary\">Join</button>\n          </form>\n        </section>\n      )}\n      <section className=\"panel\">\n        <h2>Ranked lunch options</h2>\n        <p className=\"meta\">Fewer rule-outs rank first. Likes break ties.</p>\n        <ol className=\"ranking\">\n          {view.ranking.map((item, index) => (\n            <li key={item.$key} className=\"option\" data-option={item.$key}>\n              <span className=\"rank\" aria-label={\"Rank \" + (index + 1)}>\n                {index + 1}\n              </span>\n              <div>\n                <h3>{item.title}</h3>\n                <p className=\"meta\">\n                  {item.green}\n                  {\" liked · \"}\n                  {item.yellow}\n                  {\" neutral · \"}\n                  {item.red}\n                  {\" ruled out\"}\n                </p>\n              </div>\n              <div className=\"votes\">\n                <button\n                  type=\"button\"\n                  id={\"vote-green-\" + item.$key}\n                  className=\"vote green\"\n                  data-readonly=\"disabled\"\n                  aria-label={\"Like \" + item.title}\n                  aria-pressed={view.ownVotes.some((v) =>\n                    v.optionId === item.$key && v.color === \"green\"\n                  )}\n                  disabled={!view.joined}\n                  onClick={() =>\n                    verbs.cast({ optionId: item.$key, color: \"green\" })}\n                >\n                  Like\n                </button>\n                <button\n                  type=\"button\"\n                  id={\"vote-yellow-\" + item.$key}\n                  className=\"vote yellow\"\n                  data-readonly=\"disabled\"\n                  aria-label={\"Neutral \" + item.title}\n                  aria-pressed={view.ownVotes.some((v) =>\n                    v.optionId === item.$key && v.color === \"yellow\"\n                  )}\n                  disabled={!view.joined}\n                  onClick={() =>\n                    verbs.cast({ optionId: item.$key, color: \"yellow\" })}\n                >\n                  Neutral\n                </button>\n                <button\n                  type=\"button\"\n                  id={\"vote-red-\" + item.$key}\n                  className=\"vote red\"\n                  data-readonly=\"disabled\"\n                  aria-label={\"Rule out \" + item.title}\n                  aria-pressed={view.ownVotes.some((v) =>\n                    v.optionId === item.$key && v.color === \"red\"\n                  )}\n                  disabled={!view.joined}\n                  onClick={() =>\n                    verbs.cast({ optionId: item.$key, color: \"red\" })}\n                >\n                  Rule out\n                </button>\n                {view.ownVotes.some((v) =>\n                  v.optionId === item.$key && v.color === \"green\"\n                ) && (\n                  <button\n                    type=\"button\"\n                    className=\"text-button\"\n                    data-readonly=\"disabled\"\n                    aria-label=\"Clear my green vote\"\n                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}\n                  >\n                    Clear my vote\n                  </button>\n                )}\n                {view.ownVotes.some((v) =>\n                  v.optionId === item.$key && v.color === \"yellow\"\n                ) && (\n                  <button\n                    type=\"button\"\n                    className=\"text-button\"\n                    data-readonly=\"disabled\"\n                    aria-label=\"Clear my yellow vote\"\n                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}\n                  >\n                    Clear my vote\n                  </button>\n                )}\n                {view.ownVotes.some((v) =>\n                  v.optionId === item.$key && v.color === \"red\"\n                ) && (\n                  <button\n                    type=\"button\"\n                    className=\"text-button\"\n                    data-readonly=\"disabled\"\n                    aria-label=\"Clear my red vote\"\n                    onClick={() => verbs.clearMyVote({ optionId: item.$key })}\n                  >\n                    Clear my vote\n                  </button>\n                )}\n              </div>\n            </li>\n          ))}\n        </ol>\n      </section>\n    </div>\n  )),\n}));\n",
+  "display": {
+    "title": "Lunch Poll",
+    "verbs": {
+      "join": {
+        "args": {
+          "name": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "cast": {
+        "args": {
+          "optionId": {
+            "type": "string",
+            "required": true
+          },
+          "color": {
+            "type": "string",
+            "required": true
+          }
+        }
+      },
+      "clearMyVote": {
+        "args": {
+          "optionId": {
+            "type": "string",
+            "required": true
+          }
+        }
+      }
+    },
+    "template": [
+      {
+        "tag": "div",
+        "attrs": {
+          "class": "stack"
+        },
+        "children": [
+          {
+            "tag": "section",
+            "attrs": {
+              "class": "panel poll-intro",
+              "aria-label": "Poll details"
+            },
+            "children": [
+              {
+                "tag": "h2",
+                "attrs": {},
+                "children": [
+                  "Where should we eat?"
+                ]
+              },
+              {
+                "tag": "p",
+                "attrs": {
+                  "class": "meta"
+                },
+                "children": [
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "slot": "participants"
+                      },
+                      "length"
+                    ]
+                  },
+                  " joined · ",
+                  {
+                    "op": "get",
+                    "args": [
+                      {
+                        "slot": "options"
+                      },
+                      "length"
+                    ]
+                  },
+                  " options"
+                ]
+              },
+              {
+                "test": {
+                  "op": "some",
+                  "array": {
+                    "slot": "ranking"
+                  },
+                  "test": {
+                    "op": "add",
+                    "args": [
+                      {
+                        "op": "add",
+                        "args": [
+                          {
+                            "match": "red"
+                          },
+                          {
+                            "match": "green"
+                          }
+                        ]
+                      },
+                      {
+                        "match": "yellow"
+                      }
+                    ]
+                  }
+                },
+                "yes": [
+                  {
+                    "tag": "section",
+                    "attrs": {
+                      "class": "poll-leader",
+                      "aria-label": "Top choice"
+                    },
+                    "children": [
+                      {
+                        "tag": "p",
+                        "attrs": {
+                          "class": "poll-label"
+                        },
+                        "children": [
+                          "Top choice"
+                        ]
+                      },
+                      {
+                        "tag": "h3",
+                        "attrs": {},
+                        "children": [
+                          {
+                            "op": "coalesce",
+                            "args": [
+                              {
+                                "op": "get",
+                                "args": [
+                                  {
+                                    "op": "get",
+                                    "args": [
+                                      {
+                                        "slot": "ranking"
+                                      },
+                                      "0"
+                                    ]
+                                  },
+                                  "title"
+                                ]
+                              },
+                              ""
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "p",
+                        "attrs": {
+                          "class": "meta"
+                        },
+                        "children": [
+                          {
+                            "op": "coalesce",
+                            "args": [
+                              {
+                                "op": "get",
+                                "args": [
+                                  {
+                                    "op": "get",
+                                    "args": [
+                                      {
+                                        "slot": "ranking"
+                                      },
+                                      "0"
+                                    ]
+                                  },
+                                  "green"
+                                ]
+                              },
+                              0
+                            ]
+                          },
+                          " liked · ",
+                          {
+                            "op": "coalesce",
+                            "args": [
+                              {
+                                "op": "get",
+                                "args": [
+                                  {
+                                    "op": "get",
+                                    "args": [
+                                      {
+                                        "slot": "ranking"
+                                      },
+                                      "0"
+                                    ]
+                                  },
+                                  "yellow"
+                                ]
+                              },
+                              0
+                            ]
+                          },
+                          " neutral · ",
+                          {
+                            "op": "coalesce",
+                            "args": [
+                              {
+                                "op": "get",
+                                "args": [
+                                  {
+                                    "op": "get",
+                                    "args": [
+                                      {
+                                        "slot": "ranking"
+                                      },
+                                      "0"
+                                    ]
+                                  },
+                                  "red"
+                                ]
+                              },
+                              0
+                            ]
+                          },
+                          " ruled out"
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "no": []
+              }
+            ]
+          },
+          {
+            "test": {
+              "slot": "joined"
+            },
+            "yes": [],
+            "no": [
+              {
+                "tag": "section",
+                "attrs": {
+                  "class": "panel join",
+                  "data-writer-only": ""
+                },
+                "children": [
+                  {
+                    "tag": "h2",
+                    "attrs": {},
+                    "children": [
+                      "Join the poll"
+                    ]
+                  },
+                  {
+                    "tag": "form",
+                    "attrs": {
+                      "class": "form"
+                    },
+                    "children": [
+                      {
+                        "tag": "label",
+                        "attrs": {
+                          "class": "field"
+                        },
+                        "children": [
+                          " Your name",
+                          {
+                            "tag": "input",
+                            "attrs": {
+                              "name": "name",
+                              "maxlength": 80,
+                              "required": true
+                            },
+                            "children": [],
+                            "field": "name"
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "button",
+                        "attrs": {
+                          "type": "submit",
+                          "class": "primary"
+                        },
+                        "children": [
+                          "Join"
+                        ]
+                      }
+                    ],
+                    "action": {
+                      "verb": "join",
+                      "args": {}
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "tag": "section",
+            "attrs": {
+              "class": "panel"
+            },
+            "children": [
+              {
+                "tag": "h2",
+                "attrs": {},
+                "children": [
+                  "Ranked lunch options"
+                ]
+              },
+              {
+                "tag": "p",
+                "attrs": {
+                  "class": "meta"
+                },
+                "children": [
+                  "Fewer rule-outs rank first. Likes break ties."
+                ]
+              },
+              {
+                "tag": "ol",
+                "attrs": {
+                  "class": "ranking"
+                },
+                "children": [
+                  {
+                    "rows": {
+                      "slot": "ranking"
+                    },
+                    "key": "$key",
+                    "item": {
+                      "tag": "li",
+                      "attrs": {
+                        "class": "option",
+                        "data-option": {
+                          "slot": "$key"
+                        }
+                      },
+                      "children": [
+                        {
+                          "tag": "span",
+                          "attrs": {
+                            "class": "rank",
+                            "aria-label": {
+                              "op": "add",
+                              "args": [
+                                "Rank ",
+                                {
+                                  "op": "add",
+                                  "args": [
+                                    {
+                                      "index": true
+                                    },
+                                    1
+                                  ]
+                                }
+                              ]
+                            }
+                          },
+                          "children": [
+                            {
+                              "op": "add",
+                              "args": [
+                                {
+                                  "index": true
+                                },
+                                1
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "tag": "div",
+                          "attrs": {},
+                          "children": [
+                            {
+                              "tag": "h3",
+                              "attrs": {},
+                              "children": [
+                                {
+                                  "slot": "title"
+                                }
+                              ]
+                            },
+                            {
+                              "tag": "p",
+                              "attrs": {
+                                "class": "meta"
+                              },
+                              "children": [
+                                {
+                                  "slot": "green"
+                                },
+                                " liked · ",
+                                {
+                                  "slot": "yellow"
+                                },
+                                " neutral · ",
+                                {
+                                  "slot": "red"
+                                },
+                                " ruled out"
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          "tag": "div",
+                          "attrs": {
+                            "class": "votes"
+                          },
+                          "children": [
+                            {
+                              "tag": "button",
+                              "attrs": {
+                                "type": "button",
+                                "id": {
+                                  "op": "add",
+                                  "args": [
+                                    "vote-green-",
+                                    {
+                                      "slot": "$key"
+                                    }
+                                  ]
+                                },
+                                "class": "vote green",
+                                "data-readonly": "disabled",
+                                "aria-label": {
+                                  "op": "add",
+                                  "args": [
+                                    "Like ",
+                                    {
+                                      "slot": "title"
+                                    }
+                                  ]
+                                },
+                                "aria-pressed": {
+                                  "op": "some",
+                                  "array": {
+                                    "root": "ownVotes"
+                                  },
+                                  "test": {
+                                    "op": "and",
+                                    "args": [
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "optionId"
+                                          },
+                                          {
+                                            "slot": "$key"
+                                          }
+                                        ]
+                                      },
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "color"
+                                          },
+                                          "green"
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                },
+                                "disabled": {
+                                  "op": "not",
+                                  "args": [
+                                    {
+                                      "root": "joined"
+                                    }
+                                  ]
+                                }
+                              },
+                              "children": [
+                                " Like "
+                              ],
+                              "action": {
+                                "verb": "cast",
+                                "args": {
+                                  "optionId": {
+                                    "slot": "$key"
+                                  },
+                                  "color": "green"
+                                }
+                              }
+                            },
+                            {
+                              "tag": "button",
+                              "attrs": {
+                                "type": "button",
+                                "id": {
+                                  "op": "add",
+                                  "args": [
+                                    "vote-yellow-",
+                                    {
+                                      "slot": "$key"
+                                    }
+                                  ]
+                                },
+                                "class": "vote yellow",
+                                "data-readonly": "disabled",
+                                "aria-label": {
+                                  "op": "add",
+                                  "args": [
+                                    "Neutral ",
+                                    {
+                                      "slot": "title"
+                                    }
+                                  ]
+                                },
+                                "aria-pressed": {
+                                  "op": "some",
+                                  "array": {
+                                    "root": "ownVotes"
+                                  },
+                                  "test": {
+                                    "op": "and",
+                                    "args": [
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "optionId"
+                                          },
+                                          {
+                                            "slot": "$key"
+                                          }
+                                        ]
+                                      },
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "color"
+                                          },
+                                          "yellow"
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                },
+                                "disabled": {
+                                  "op": "not",
+                                  "args": [
+                                    {
+                                      "root": "joined"
+                                    }
+                                  ]
+                                }
+                              },
+                              "children": [
+                                " Neutral "
+                              ],
+                              "action": {
+                                "verb": "cast",
+                                "args": {
+                                  "optionId": {
+                                    "slot": "$key"
+                                  },
+                                  "color": "yellow"
+                                }
+                              }
+                            },
+                            {
+                              "tag": "button",
+                              "attrs": {
+                                "type": "button",
+                                "id": {
+                                  "op": "add",
+                                  "args": [
+                                    "vote-red-",
+                                    {
+                                      "slot": "$key"
+                                    }
+                                  ]
+                                },
+                                "class": "vote red",
+                                "data-readonly": "disabled",
+                                "aria-label": {
+                                  "op": "add",
+                                  "args": [
+                                    "Rule out ",
+                                    {
+                                      "slot": "title"
+                                    }
+                                  ]
+                                },
+                                "aria-pressed": {
+                                  "op": "some",
+                                  "array": {
+                                    "root": "ownVotes"
+                                  },
+                                  "test": {
+                                    "op": "and",
+                                    "args": [
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "optionId"
+                                          },
+                                          {
+                                            "slot": "$key"
+                                          }
+                                        ]
+                                      },
+                                      {
+                                        "op": "eq",
+                                        "args": [
+                                          {
+                                            "match": "color"
+                                          },
+                                          "red"
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                },
+                                "disabled": {
+                                  "op": "not",
+                                  "args": [
+                                    {
+                                      "root": "joined"
+                                    }
+                                  ]
+                                }
+                              },
+                              "children": [
+                                " Rule out "
+                              ],
+                              "action": {
+                                "verb": "cast",
+                                "args": {
+                                  "optionId": {
+                                    "slot": "$key"
+                                  },
+                                  "color": "red"
+                                }
+                              }
+                            },
+                            {
+                              "test": {
+                                "op": "some",
+                                "array": {
+                                  "root": "ownVotes"
+                                },
+                                "test": {
+                                  "op": "and",
+                                  "args": [
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "optionId"
+                                        },
+                                        {
+                                          "slot": "$key"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "color"
+                                        },
+                                        "green"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              },
+                              "yes": [
+                                {
+                                  "tag": "button",
+                                  "attrs": {
+                                    "type": "button",
+                                    "class": "text-button",
+                                    "data-readonly": "disabled",
+                                    "aria-label": "Clear my green vote"
+                                  },
+                                  "children": [
+                                    " Clear my vote "
+                                  ],
+                                  "action": {
+                                    "verb": "clearMyVote",
+                                    "args": {
+                                      "optionId": {
+                                        "slot": "$key"
+                                      }
+                                    }
+                                  }
+                                }
+                              ],
+                              "no": []
+                            },
+                            {
+                              "test": {
+                                "op": "some",
+                                "array": {
+                                  "root": "ownVotes"
+                                },
+                                "test": {
+                                  "op": "and",
+                                  "args": [
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "optionId"
+                                        },
+                                        {
+                                          "slot": "$key"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "color"
+                                        },
+                                        "yellow"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              },
+                              "yes": [
+                                {
+                                  "tag": "button",
+                                  "attrs": {
+                                    "type": "button",
+                                    "class": "text-button",
+                                    "data-readonly": "disabled",
+                                    "aria-label": "Clear my yellow vote"
+                                  },
+                                  "children": [
+                                    " Clear my vote "
+                                  ],
+                                  "action": {
+                                    "verb": "clearMyVote",
+                                    "args": {
+                                      "optionId": {
+                                        "slot": "$key"
+                                      }
+                                    }
+                                  }
+                                }
+                              ],
+                              "no": []
+                            },
+                            {
+                              "test": {
+                                "op": "some",
+                                "array": {
+                                  "root": "ownVotes"
+                                },
+                                "test": {
+                                  "op": "and",
+                                  "args": [
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "optionId"
+                                        },
+                                        {
+                                          "slot": "$key"
+                                        }
+                                      ]
+                                    },
+                                    {
+                                      "op": "eq",
+                                      "args": [
+                                        {
+                                          "match": "color"
+                                        },
+                                        "red"
+                                      ]
+                                    }
+                                  ]
+                                }
+                              },
+                              "yes": [
+                                {
+                                  "tag": "button",
+                                  "attrs": {
+                                    "type": "button",
+                                    "class": "text-button",
+                                    "data-readonly": "disabled",
+                                    "aria-label": "Clear my red vote"
+                                  },
+                                  "children": [
+                                    " Clear my vote "
+                                  ],
+                                  "action": {
+                                    "verb": "clearMyVote",
+                                    "args": {
+                                      "optionId": {
+                                        "slot": "$key"
+                                      }
+                                    }
+                                  }
+                                }
+                              ],
+                              "no": []
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

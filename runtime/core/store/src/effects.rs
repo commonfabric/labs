@@ -86,6 +86,7 @@ pub enum Dispatch {
 }
 
 /// Outcome from decoding the sink's typed response.
+#[derive(Clone)]
 pub enum Outcome {
     Text(String),
     Error,

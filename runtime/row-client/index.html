@@ -12,7 +12,7 @@
     <div class="shell">
       <aside class="sidebar">
         <a class="brand"
-          href="#"><span class="mark" aria-hidden="true">cf</span><span>Common Fabric</span></a>
+          href="./"><span class="mark" aria-hidden="true">cf</span><span>Common Fabric</span></a>
         <nav aria-label="Workspace">
           <!-- startup patterns -->
         </nav>
@@ -34,6 +34,11 @@
           <p id="notice" role="status" aria-atomic="true"></p>
           <button id="notice-retry" type="button" hidden>Retry</button>
         </div>
+        <details id="shared-chat" hidden>
+          <summary>Shared rooms</summary>
+          <p id="shared-chat-status" role="status"></p>
+          <div id="shared-chat-rooms"></div>
+        </details>
         <div id="content" aria-busy="true">
           <p>Loading…</p>
         </div>

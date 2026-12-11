@@ -547,6 +547,15 @@ mod tests {
             body: nested(depth),
         };
         assert!(verify(&fixture(MAX_DEPTH)).is_ok());
+        let deepest = Program {
+            functions: vec![fixture(MAX_DEPTH)],
+        };
+        let image = commonfabric_core_ir::function::codec::encode(&deepest).unwrap();
+        assert!(InstalledProgram::install(&image).is_ok());
+        let too_deep = Program {
+            functions: vec![fixture(MAX_DEPTH + 1)],
+        };
+        assert!(commonfabric_core_ir::function::codec::encode(&too_deep).is_err());
         assert_eq!(
             verify(&fixture(MAX_DEPTH + 1)).err(),
             Some(Rejection::BlockDepth)

@@ -104,9 +104,9 @@ function archivalLink(link) {
 
 export function topicModel(
   view,
-  { saving, selectedTopic, canWrite, search, topicDetail },
+  { actor, saving, selectedTopic, canWrite, search, topicDetail },
 ) {
-  const all = view.topics.toSorted((left, right) => right.number - left.number);
+  const all = view.topics;
   const matches = search?.hits?.map(({ key, ...hit }) => ({
     ...hit,
     $key: key,
@@ -146,7 +146,11 @@ export function topicModel(
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
     rows: displayed.map((topic) => {
-      const count = topic.archive?.commentCount;
+      const archived = topic.archive?.commentCount;
+      const local = topic.activity?.commentCount;
+      const count = archived === undefined && local === undefined
+        ? undefined
+        : (archived ?? 0) + (local ?? 0);
       const comments = Number.isSafeInteger(count) && count >= 0
         ? `${count} ${count === 1 ? "comment" : "comments"}`
         : "";
@@ -159,7 +163,9 @@ export function topicModel(
         cardMeta: [
           comments,
           author ? "by " + author : "",
-          dateLabel(topic.archive?.lastActivityAt),
+          dateLabel(
+            topic.activity?.lastActivityAt ?? topic.archive?.lastActivityAt,
+          ),
         ]
           .filter(Boolean).join(" · "),
         selected: topic.$key === current?.$key,
@@ -196,15 +202,25 @@ export function topicModel(
         current.archive?.authorName
           ? "Started by " + current.archive.authorName
           : "",
-        dateLabel(current.archive?.createdAt),
+        dateLabel(current.archive?.createdAt ?? current.discussion?.createdAt),
       ].filter(Boolean).join(" · "),
-      hasDiscussion: Array.isArray(current.archive?.comments),
-      comments: (current.archive?.comments ?? []).map((comment) => ({
-        $key: comment.id,
-        commentBody: comment.body,
-        commentAuthor: comment.authorName || "",
-        commentTime: dateLabel(comment.createdAt),
-      })),
+      hasDiscussion: Boolean(current.discussion) ||
+        Array.isArray(current.archive?.comments),
+      canComment: canWrite && Boolean(current.discussion),
+      comments: [
+        ...(current.archive?.comments ?? []).map((comment) => ({
+          $key: "archive:" + comment.id,
+          commentBody: comment.body,
+          commentAuthor: comment.authorName || "",
+          commentTime: dateLabel(comment.createdAt),
+        })),
+        ...(current.discussion?.comments ?? []).map((comment) => ({
+          $key: "local:" + comment.id,
+          commentBody: comment.body,
+          commentAuthor: comment.issuer === actor ? "You" : "Local member",
+          commentTime: dateLabel(comment.createdAt),
+        })),
+      ],
       archiveLinks: (current.archive?.links ?? []).map(archivalLink),
       backlinks,
       hasBacklinks: backlinks.length > 0,
@@ -262,6 +278,7 @@ export const authoredModels = {
       badge: row.badge,
       byline: row.byline,
       hasDiscussion: row.hasDiscussion,
+      canComment: row.canComment,
       comments: row.comments,
       archiveLinks: row.archiveLinks,
       backlinks: row.backlinks.map(projected),

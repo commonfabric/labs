@@ -62,6 +62,7 @@ type Result<T> = std::result::Result<T, Failure>;
 struct Failure {
     status: StatusCode,
     message: &'static str,
+    store_contention: bool,
 }
 
 impl Failure {
@@ -69,6 +70,7 @@ impl Failure {
         Self {
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             message,
+            store_contention: false,
         }
     }
     fn internal(error: impl std::fmt::Display) -> Self {
@@ -79,7 +81,14 @@ impl Failure {
 
 impl From<rusqlite::Error> for Failure {
     fn from(e: rusqlite::Error) -> Self {
-        Self::internal(e)
+        let store_contention = matches!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        );
+        Self {
+            store_contention,
+            ..Self::internal(e)
+        }
     }
 }
 impl From<serde_json::Error> for Failure {
@@ -245,10 +254,41 @@ async fn session(
     session_response(&app, json!({"actor":actor}), cookie)
 }
 
+async fn shared_chat_rooms(State(app): State<App>, headers: HeaderMap) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let rooms = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            db.chat_rooms(&actor)
+        })
+        .await?;
+    session_response(&app, rooms, None)
+}
+
+async fn change_shared_chat_room(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(command): Json<store::room_access::Command>,
+) -> Result<Response> {
+    let token = cookie(&headers, &app.cookie_name);
+    let (rooms, change) = app
+        .with_store(move |db| {
+            let actor = authenticated(db, token.as_deref())?;
+            let change = db.change_chat_room(&actor, command)?;
+            Ok((db.chat_rooms(&actor), change))
+        })
+        .await?;
+    if let Some(change) = change {
+        app.changes.publish(change);
+    }
+    session_response(&app, rooms?, None)
+}
+
 /// Preserves links to rooms from before the host minted allocation identities.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
 #[serde(try_from = "String")]
 enum InstanceId {
+    Shared(Uuid),
     Legacy(Uuid),
     Row(commonfabric_core_ir::identity::Id),
 }
@@ -257,6 +297,12 @@ impl TryFrom<String> for InstanceId {
     type Error = &'static str;
 
     fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if let Some(room) = value.strip_prefix("shared:") {
+            return room
+                .parse()
+                .map(Self::Shared)
+                .map_err(|_| "Invalid room identity");
+        }
         if let Ok(id) = value.parse() {
             return Ok(Self::Row(id));
         }
@@ -270,6 +316,7 @@ impl TryFrom<String> for InstanceId {
 impl std::fmt::Display for InstanceId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Shared(id) => write!(f, "shared:{id}"),
             Self::Legacy(id) => id.fmt(f),
             Self::Row(id) => id.fmt(f),
         }
@@ -627,16 +674,33 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if args.next().is_some() || !database.is_file() {
             return Err("Usage: commonfabric-row-server --upgrade-workload DATABASE WORKLOAD [ARTIFACT [DEFAULTS]]".into());
         }
-        let programs = load_workloads()?;
         let artifact = match source {
-            Some(source) => serde_json::from_slice(&std::fs::read(source)?)?,
-            None => programs
-                .get(&workload)
-                .ok_or("Unknown packaged workload")?
-                .packaged_upgrade()
-                .map_err(|error| error.message)?,
+            Some(path) => Some(serde_json::from_slice(&std::fs::read(path)?)?),
+            None => None,
+        };
+        let programs = load_workloads()?;
+        let packaged = if artifact.is_none() {
+            Some(
+                programs
+                    .get(&workload)
+                    .ok_or("Unknown packaged workload")?
+                    .clone(),
+            )
+        } else {
+            None
         };
         let mut store = Store::open(&database, programs).map_err(|error| error.message)?;
+        let artifact = match artifact {
+            Some(artifact) => artifact,
+            None => packaged
+                .ok_or("Unknown packaged workload")?
+                .packaged_upgrade(
+                    store
+                        .installed_digest(&workload)
+                        .map_err(|error| error.message)?,
+                )
+                .map_err(|error| error.message)?,
+        };
         let report = store
             .upgrade_workload(&workload, artifact, defaults)
             .map_err(|error| error.message)?;
@@ -691,6 +755,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut assets = BTreeMap::new();
     for (route, file, mime) in [
         ("/app.js", "app.js", "text/javascript"),
+        (
+            "/src/shared-chat.js",
+            "src/shared-chat.js",
+            "text/javascript",
+        ),
         (
             "/src/render/template.js",
             "src/render/template.js",
@@ -873,6 +942,10 @@ fn routes(app: App) -> Router {
         .route("/api/view", get(view))
         .route("/api/collection-thread", get(collection_thread))
         .route("/api/first", get(first))
+        .route(
+            "/api/chat-rooms",
+            get(shared_chat_rooms).post(change_shared_chat_room),
+        )
         .route("/api/topic", get(topic_detail))
         .route("/api/search", get(search_topics))
         .route("/api/search/subscribe", get(subscription::search))

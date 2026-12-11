@@ -7,14 +7,17 @@ import hashlib
 import html
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import selectors
+import sqlite3
 import subprocess
 import tempfile
 import threading
 from urllib.parse import urlencode
 import uuid
+from unittest.mock import patch
 
 
 @contextmanager
@@ -257,6 +260,106 @@ def check(binary):
     print("Passed HTTP and SQLite restart checks for Lunch Poll, FabriChat, Home, and Topics")
 
 
+def check_home_upgrade(binary):
+    with tempfile.TemporaryDirectory(prefix="row-home-upgrade-") as root:
+        directory = Path(root)
+        database = directory / "home.sqlite"
+        repository = Path(__file__).resolve().parents[4]
+        sources = repository / "row-patterns/playable"
+        previous = json.loads((sources / "history/home-v2.json").read_bytes())
+        chat_source = sources / "fabrichat.tsx"
+        chat_artifact = json.loads(subprocess.check_output([
+            "deno", "run", "--frozen", "--allow-read", "--allow-env",
+            repository / "base/pattern-compiler/src/cli.ts", "--artifact",
+            chat_source, chat_source.with_suffix(".lock.json"), "FabriChat",
+        ], text=True, cwd=repository))
+        catalog = directory / "catalog.json"
+        catalog.write_text(json.dumps([
+            {"id": "home", "private": True, "predict": False,
+             "file": str(sources / "home.tsx"), "artifact": previous},
+            {"id": "fabrichat", "private": False, "predict": False,
+             "file": str(chat_source), "artifact": chat_artifact},
+        ]))
+        with patch.dict(os.environ, {"CF_ROW_CATALOG": str(catalog)}):
+            with running_server(binary, database) as port:
+                owner, other = Actor(port), Actor(port)
+                for actor, name in ((owner, "Owner profile"), (other, "Other profile")):
+                    actor.event("home", "editProfile", {"name": name, "bio": name})
+                    actor.event("home", "addRoom", {"title": "Team"})
+                original_event_id = str(uuid.uuid4())
+                original_receipt = owner.event(
+                    "home", "addRoom", {"title": "Team"}, event_id=original_event_id,
+                )
+                target, sibling = [
+                    row["$key"] for row in owner.view("home")["privateRooms"]
+                ]
+                other_room, = other.view("home")["privateRooms"]
+                owner.event("home", "activateRoom", {"roomId": target})
+                owner.event(
+                    "fabrichat", "send", {"text": "Stored before upgrade"}, instance=target,
+                )
+                before = owner.view("home")
+                messages = owner.view("fabrichat", instance=target)["messages"]
+
+        rename = {"roomId": target, "title": "  Lunch  "}
+        with running_server(binary, database, port):
+            assert owner.view("home") == before
+            owner.event("home", "renameRoom", rename, status=422)
+            assert owner.view("fabrichat", instance=target)["messages"] == messages
+
+        def durable():
+            with closing(sqlite3.connect(database)) as db:
+                return [
+                    db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
+                    for table in ("rows", "receipts", "spaces", "crr_plan_cutovers")
+                ]
+
+        old_state = durable()
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("""
+                CREATE TRIGGER fail_home_cutover BEFORE UPDATE OF plan_hash ON spaces
+                WHEN OLD.workload='home'
+                BEGIN SELECT RAISE(ABORT,'home fixture rollback'); END
+            """)
+        command = [binary, "--upgrade-workload", database, "home"]
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert failed.returncode and "home fixture rollback" in failed.stderr
+        assert durable() == old_state
+        with closing(sqlite3.connect(database)) as db:
+            db.execute("DROP TRIGGER fail_home_cutover")
+
+        report = json.loads(subprocess.check_output(command, text=True, timeout=10))
+        assert report["rewrittenRows"] == 0 and report["addedEvents"] == ["renameRoom"]
+        assert durable()[:2] == old_state[:2]
+
+        with running_server(binary, database, port):
+            assert owner.view("home") == before
+            other.event("home", "renameRoom", rename, status=422)
+            other.view("fabrichat", instance=target, status=404)
+            owner.event(
+                "home", "renameRoom", {"roomId": "general", "title": "Denied"}, status=422,
+            )
+            owner.event("home", "renameRoom", {**rename, "title": "  "}, status=422)
+            owner.event("home", "renameRoom", rename)
+            assert owner.event(
+                "home", "addRoom", {"title": "Team"}, event_id=original_event_id,
+            ) == original_receipt
+
+        with running_server(binary, database, port):
+            current = owner.view("home")
+            assert current["activeRoom"] == target and current["profile"] == before["profile"]
+            assert {row["$key"]: row["title"] for row in current["privateRooms"]} == {
+                target: "Lunch", sibling: "Team",
+            }
+            assert other.view("home")["privateRooms"] == [other_room]
+            assert other.view("home")["profile"]["name"] == "Other profile"
+            chat = owner.view("fabrichat", instance=target)
+            assert chat["roomTitle"] == "Lunch" and chat["messages"] == messages
+            other.view("fabrichat", instance=target, status=404)
+
+    print("Home cutover preserves scope, profile, selected room and old messages; renaming changes only the authorized room label")
+
+
 if __name__ == "__main__":
     core = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -266,4 +369,6 @@ if __name__ == "__main__":
         nargs="?",
         default=core / "target/release/commonfabric-row-server",
     )
-    check(parser.parse_args().executable.resolve())
+    executable = parser.parse_args().executable.resolve()
+    check(executable)
+    check_home_upgrade(executable)

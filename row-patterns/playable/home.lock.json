@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/home",
-  "revision": 2,
+  "revision": 3,
   "relations": [
     {
       "id": "88f860909c5c8953316cec43c7bba96f824deb72775411d4e6d93b9785733d46",
@@ -129,6 +129,13 @@
       ]
     },
     {
+      "id": "4622667482d5a99fda855a41110c94d4d708cfba8918b3872ff65b1c2d7dfd96",
+      "path": [
+        "verb",
+        "renameRoom"
+      ]
+    },
+    {
       "id": "233d2247caa7f5b0a765ba093096e89f3fd48e0b32b39675b2d1e97540b3e736",
       "path": [
         "write",
@@ -150,6 +157,14 @@
         "write",
         "editProfile",
         "profiles"
+      ]
+    },
+    {
+      "id": "71b4907ba51767193fdef4a3d55f229a7afbc7ab4efcf2c1efe9a204e70ac42c",
+      "path": [
+        "write",
+        "renameRoom",
+        "privateRooms"
       ]
     }
   ]

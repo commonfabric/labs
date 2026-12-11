@@ -107,6 +107,7 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "heading",
             "byline",
             "hasDiscussion",
+            "canComment",
             "comments",
             "commentBody",
             "commentAuthor",
@@ -408,7 +409,8 @@ impl<'a> Validator<'a> {
                 {
                     return Err(invalid());
                 }
-                return self.node(&node["item"]["item"], depth + 1, row_depth + 1);
+                let content = node["item"].get("item").ok_or_else(invalid)?;
+                return self.node(content, depth + 1, row_depth + 1);
             }
             return self.node(&node["item"], depth + 1, row_depth + 1);
         }
@@ -742,6 +744,12 @@ mod tests {
             check_display(&template, &plan, None).unwrap()["complete"].site,
             "Item"
         );
+        let mut missing_item = template.clone();
+        missing_item["template"][0]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("item");
+        assert!(check_display(&missing_item, &plan, None).is_err());
         let mut other_write = plan.clone();
         other_write["events"]["complete"][0]["key"] = json!("neighbor");
         assert!(check_display(&template, &other_write, None).is_err());

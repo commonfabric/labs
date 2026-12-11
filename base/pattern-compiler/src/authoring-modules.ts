@@ -1,4 +1,4 @@
-/** The only modules the local workload compiler resolves. */
+/** Common authoring imports and the name grammar for sibling child modules. */
 
 import { fromFileUrl } from "@std/path";
 

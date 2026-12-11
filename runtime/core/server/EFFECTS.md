@@ -64,9 +64,14 @@ The handler's ordinary event commit stages its row changes, receipt, and effect
 intent in one SQLite transaction. The receipt returns the opaque effect ID. The
 automatic worker wakes after that transaction commits or on host startup. It
 checks the current writer role, installed plan digest, sink binding, deadline,
-and current ceiling again before reserving a send. The existing authenticated
-status endpoint returns the final outcome. Scheduled effects use durable status
-delivery, while the direct fixture route also offers a live stream.
+cancellation, payload digest and current ceiling again before reserving a send.
+The worker releases its single-attempt gate between items. SQLite lock
+contention triggers a delayed reservation retry. If the connector has already
+returned an outcome, the worker retains it and retries the database write
+without opening the connection again. Other worker failures wait for a new
+enqueue notification. The existing authenticated status endpoint returns the
+final outcome. Scheduled effects use durable status delivery, while the direct
+fixture route also offers a live stream.
 
 The fixture tests kill the writer before commit, after durable enqueue, around
 reservation and egress journaling, and around final delivery. The socket test

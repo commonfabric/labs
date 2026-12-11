@@ -157,6 +157,7 @@ impl Store {
 
 fn failure(error: db_effects::Error) -> Failure {
     match error {
+        db_effects::Error::Database(error) => error.into(),
         db_effects::Error::Missing => Failure::new(404, "Effect unavailable"),
         db_effects::Error::Refused => Failure::new(422, "Effect refused"),
         db_effects::Error::Conflict => Failure::new(409, "Effect request conflicts"),

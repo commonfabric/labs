@@ -419,6 +419,31 @@ def scheduled_rechecks(binary, root):
                 assert server.calls.empty() and other.calls.empty()
 
 
+
+def scheduled_egress_contention(binary, root):
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
+    database = root / "scheduled-contention.sqlite"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-effect-op-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator) as (port, _):
+            loader.install(operator, "default", "loopback-effect", artifact)
+            _, cookie = actor(port)
+            receipt = action(port, "/api/event", cookie, {
+                "id": str(uuid.uuid4()), "workload": "loopback-effect", "action": "send",
+                "args": {"text": "held"},
+            })
+            effect_id = receipt["effectId"]
+            assert server.calls.get(timeout=6) == {"key":effect_id, "text":"held"}
+            with connect(database, "rw") as db:
+                db.execute("BEGIN IMMEDIATE")
+                server.release.set()
+                # Hold the primary write lock beyond the server's busy timeout.
+                time.sleep(5.8)
+                db.rollback()
+            assert terminal(port, cookie, effect_id) == {"kind":"text", "text":"firstsecond"}
+            assert server.calls.empty(), "Persisting the connector response sent it twice"
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
         root = Path(directory)
@@ -430,6 +455,7 @@ def check(binary):
         scheduled(binary, root, True)
         scheduled(binary, root, False)
         scheduled_rechecks(binary, root)
+        scheduled_egress_contention(binary, root)
     print("Passed authored and direct loopback commits, live chunks, cancellation, rechecks, crash and restore")
 
 

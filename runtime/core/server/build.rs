@@ -1,5 +1,6 @@
 //! Packages the default demo catalog as an external compiler artifact.
 
+use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
@@ -38,7 +39,10 @@ fn main() {
         serde_json::from_slice(&fs::read(catalog_path).expect("Read demo catalog"))
             .expect("Parse demo catalog");
     for entry in &mut catalog {
-        let workload = entry["id"].as_str().expect("Read demo pattern ID");
+        let workload = entry["id"]
+            .as_str()
+            .expect("Read demo pattern ID")
+            .to_owned();
         let title = entry["title"].as_str().expect("Read demo title");
         let source = entry["source"]
             .as_str()
@@ -109,9 +113,18 @@ fn main() {
                 let path =
                     repository.join(predecessor["path"].as_str().expect("Read predecessor path"));
                 println!("cargo:rerun-if-changed={}", path.display());
-                predecessor["artifact"] =
-                    serde_json::from_slice(&fs::read(path).expect("Read retained predecessor"))
+                let artifact: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).expect("Read retained predecessor"))
                         .expect("Parse retained predecessor");
+                let plan = artifact.get("plan").expect("Read retained plan");
+                let digest = format!("{:x}", Sha256::digest(plan.to_string().as_bytes()));
+                assert_eq!(
+                    predecessor["digest"].as_str(),
+                    Some(digest.as_str()),
+                    "Predecessor digest does not match its retained plan at {}",
+                    path.display()
+                );
+                predecessor["artifact"] = artifact;
             }
         }
         entry["file"] = source.into();

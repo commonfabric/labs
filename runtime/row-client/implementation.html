@@ -177,62 +177,61 @@
         <div class="play">
           <article>
             <h3>
-              <a href="http://127.0.0.1:17363/#lunch_poll">Lunch Poll</a>
+              <a href="/#lunch_poll">Lunch Poll</a>
             </h3>
             <p>Join, cast a vote, then change or clear your own mark. Open a second browser profile to watch its tally update.</p>
-            <a href="http://127.0.0.1:17363/source/lunch_poll">View source</a>
+            <a href="/source/lunch_poll">View source</a>
           </article>
           <article>
             <h3>
-              <a href="http://127.0.0.1:17363/#fabrichat">FabriChat</a>
+              <a href="/#fabrichat">FabriChat</a>
             </h3>
-            <p>Send a message, open its thread and reply.</p>
-            <a href="http://127.0.0.1:17363/source/fabrichat">View source</a>
+            <p>Open Shared rooms, create a room and add the member address from a second browser profile. Send a message and reply in its thread.</p>
+            <a href="/source/fabrichat">View source</a>
           </article>
           <article>
             <h3>
-              <a href="http://127.0.0.1:17363/#topics">Topics</a>
+              <a href="/#topics">Topics</a>
             </h3>
             <p>File a topic, find an older one and add a public reference.</p>
-            <a href="http://127.0.0.1:17363/source/topics">View source</a>
-            <p><a href="http://127.0.0.1:17364/#topics">Open the 4,222-topic snapshot board</a></p>
+            <a href="/source/topics">View source</a>
+            <p><a href="/#topics?number=2884">Open topic #2884 from the capture</a></p>
           </article>
           <article>
             <h3>
-              <a href="http://127.0.0.1:17363/#home">Home</a>
+              <a href="/#home">Home</a>
             </h3>
-            <p>Save your profile, create a personal room and open its chat.</p>
-            <a href="http://127.0.0.1:17363/source/home">View source</a>
+            <p>Save your profile, create a personal room, then rename it. Its original chat link still opens its messages.</p>
+            <a href="/source/home">View source</a>
           </article>
           <article>
             <h3>
-              <a href="http://127.0.0.1:17363/#checklist">Checklist</a>
+              <a href="/#checklist">Checklist</a>
             </h3>
             <p>Add an item and check it. This separately installed pattern uses the registered cf-input.</p>
-            <a href="http://127.0.0.1:17363/source/checklist">View source</a>
+            <a href="/source/checklist">View source</a>
           </article>
           <article>
-            <h3><a href="http://127.0.0.1:17363/#owned-items">Owned items</a></h3>
+            <h3><a href="/#owned-items">Owned items</a></h3>
             <p>Add two items, reorder them, then complete one. View source shows both the parent and the imported Item module with its handler.</p>
-            <a href="http://127.0.0.1:17363/source/owned-items">View source</a>
+            <a href="/source/owned-items">View source</a>
           </article>
         </div>
       </section>
       <section id="parity">
         <h2>Feature and design parity</h2>
         <p>The four demos are compared with their original pattern sources and tests.
-        The imported board below uses the December 9 snapshot on its own local port.</p>
+        The workspace Topics link opens the December 9 capture.</p>
         <ul>
           <li><strong>Topics.</strong> The snapshot board contains 4,222 topics, 13,156 visible comments,
           3,840 visible links and 2,075 internal mentions. Cards show the author and comment count.
-          Open a card to read its discussion and follow references. Imported discussion is read-only.
-          The board currently orders by filing number. Original activity ordering, editing, retract and restore are open.
-          <a href="http://127.0.0.1:17364/#topics">Open snapshot board</a></li>
-          <li><strong>FabriChat.</strong> Threads, replies and per-room drafts work. Group membership,
-          attachments, reactions and the full original room presentation remain open.</li>
+          Open a card to read its discussion and follow references. Writers can post a new comment beneath the archive.
+          Commenting moves a topic up by activity; the imported board’s first 50 matched the original order. Editing, retract and restore remain open.
+          <a href="/#topics">Open snapshot board</a></li>
+          <li><strong>FabriChat.</strong> A local room owner can add or remove a member by address. Members can send and reply. Removing a member closes the live feed. Profile invitations, attachments, reactions and the original room presentation remain open.</li>
           <li><strong>Lunch Poll.</strong> Voting, recasting and clearing a mark work for independent voters.
-          Host controls, option editing and day rollover remain open.</li>
-          <li><strong>Home.</strong> Profile edits and personal rooms work.
+          A participant can claim host and add or rename an option. Option removal, day rollover and profile-based badges remain open.</li>
+          <li><strong>Home.</strong> Profile edits and personal room renames work. A rename keeps the room link and its messages.
           Profile provisioning, invitations and a shared catalog remain open.</li>
         </ul>
         <nav aria-label="Original workload comparisons">
@@ -265,7 +264,7 @@
           <summary><span>M1</span> Run the same program twice</summary>
           <p
             class="story">As an author, I can check that my calculation agrees in the browser and on the server.</p>
-          <p><strong>Verified.</strong> Native and Wasm agree byte for byte on 91 cases. The operation suite covers 517 of 787 vectors.</p>
+          <p><strong>Verified.</strong> Native and Wasm agree byte for byte on 91 cases. The operation suite covers 599 of 787 vectors.</p>
           <p
             class="gap"><strong>Remaining.</strong> The remaining operations, full resource bounds and formal correspondence are open.</p>
           <a
@@ -289,7 +288,7 @@
             class="story">I can join Lunch Poll, vote, change my mind and watch two other browsers converge.</p>
           <p><strong>Verified.</strong> Three Chromium profiles exercised 300 casts and 300 recasts through a 50 ms relay. Local feedback p95 was 9.1 ms on a cast.</p>
           <p
-            class="gap"><strong>Remaining.</strong> The trial uses local roles. Production information-flow rules, rollover, host controls and full original-pattern parity remain open.</p>
+            class="gap"><strong>Remaining.</strong> The trial uses local roles. Production information-flow rules, rollover and full original-pattern parity remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m3-one-vote.md">Milestone acceptance criteria</a>
         </details>
@@ -311,7 +310,7 @@
             class="story">I want an Item pattern to receive one row, show its own button and keep acting on that row after a reorder.</p>
           <p><strong>Verified.</strong> Owned items passes each kept row into an Item component. Its Complete button stays bound to that row across a reorder. Chromium verified that another actor or a substituted row could not use the binding.</p>
           <p
-            class="gap"><strong>Remaining.</strong> Two independent parents now pass a row into the same imported child module in Chromium tests. Separate deployment of child plans, nested child lifetimes and shared-room membership remain open.</p>
+            class="gap"><strong>Remaining.</strong> Two independent parents now pass a row into the same imported child module in Chromium tests. Local shared-room membership uses a host service. Separate deployment of child plans, nested child lifetimes and production profile grants remain open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m5-rows-and-composition.md">Milestone acceptance criteria</a>
         </details>
@@ -355,7 +354,7 @@
             class="story">I can open pattern source, find the button I clicked and see which verb it calls.</p>
           <p><strong>Verified.</strong> All four workload screens passed Chromium checks using authored TSX. Checklist uses the same renderer. Lunch predicts votes in Wasm.</p>
           <p
-            class="gap"><strong>Remaining.</strong> M8.3 calls for the real registered cf-* components, including IME-safe text fields. Checklist now uses the real Lit cf-input. Chromium checked composition, reset, and one POST per Enter; the optional bundle is 20,374 bytes gzip. The four starter screens still use native controls. Full offline event replay and the complete worker protocol remain open. Chat and Topics still use specialized adapters.</p>
+            class="gap"><strong>Remaining.</strong> M8.3 calls for the real registered cf-* components, including IME-safe text fields. Checklist now uses the real Lit cf-input. Chromium checked composition, reset, and one POST per Enter; the whole form loaded about 21 KB more compressed JavaScript, with local median time to a usable field rising from 27.8 to 33.1 ms. The four starter screens still use native controls. <a href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/runtime/row-client/README.md#components-in-the-original-screens">Original component inventory</a>. Full offline event replay and the complete worker protocol remain open. Chat asks the host who can open a room and loads the chosen thread. Topics asks its search index for matches and fetches the selected discussion by key.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m8-client.md">Milestone acceptance criteria</a>
         </details>
@@ -408,7 +407,7 @@
         <h2>Decisions &amp; substantial skips</h2>
         <ul>
           <li><strong>Continued past Gate A.</strong> The local measurements exposed a durable-write target miss. The compiler and client work proceeded in parallel so users could try the system. Qualifying hardware, stable media and owner review are still required.</li>
-          <li><strong>Built narrow workload slices.</strong> Lunch uses local session identities. Chat covers public and personal rooms. Topics covers public references and search. Home covers profile and room actions. Each original has additional behavior and authority rules.</li>
+          <li><strong>Built narrow workload slices.</strong> Lunch uses local session identities. Chat covers public, personal and locally shared rooms. Topics covers public references and search. Home covers profile and room actions. Each original has additional behavior and authority rules.</li>
           <li><strong>Moved pattern loading forward.</strong> Baking the demos into the build made it hard to tell whether another author could use the engine. A private operator socket now accepts independently compiled patterns. Chat uses a room-scoped service for membership checks and replies. Topics uses indexed search, a subscription for new matches, and keyed detail reads outside the latest 50 cards.</li>
           <li><strong>Limited authority while policy is unresolved.</strong> Cross-host trials use public projections and connector trials use loopback. Protected mirrors, general sink authorization and private-data carry need approved semantics.</li>
           <li><strong>Rehearsed cutover on copies.</strong> The owner selects real data and patterns, accepts the comparison and authorizes the production switch and retirement.</li>

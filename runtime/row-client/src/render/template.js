@@ -11,6 +11,7 @@ export const each = (rows, item) => ({ rows, item });
 export const within = (model, item) => ({ model, item });
 
 const factories = new WeakMap();
+const actionForms = new WeakSet();
 const nodes = new Set([
   "a",
   "article",
@@ -192,12 +193,15 @@ function compileElement(template) {
             event.key !== "Enter" || event.shiftKey || event.altKey ||
             event.ctrlKey || event.metaKey || event.isComposing || composing
           ) return;
+          const form = element.form;
+          if (!form || !actionForms.has(form)) return;
           event.preventDefault();
-          element.form?.requestSubmit();
+          form.requestSubmit();
         });
       }
     }
     if (action) {
+      if (tag === "form") actionForms.add(element);
       if (tag === "form" && host.permitsAction) {
         element.addEventListener("compositionstart", () => composing = true);
         element.addEventListener("compositionend", () => composing = false);
@@ -431,10 +435,12 @@ function compileChild({ child, item }) {
     const token = () => own(scope.$childBindings, child.site);
     const element = mount(parent, before, initial, {
       ...host,
-      permitsAction: () =>
-        typeof token() === "string" && host.permitsAction?.(false),
-      action(verb, args, key, reset) {
-        if (verb === child.verb && typeof token() === "string") {
+      permitsAction: (local) =>
+        (local || typeof token() === "string") && host.permitsAction?.(local),
+      action(verb, args, key, reset, local) {
+        if (local) {
+          host.action(verb, args, key, reset, true);
+        } else if (verb === child.verb && typeof token() === "string") {
           host.action(verb, args, key, reset, false, {
             site: child.site,
             key: scope.$key,

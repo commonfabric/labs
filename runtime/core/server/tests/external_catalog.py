@@ -50,7 +50,7 @@ def check(binary, browser=False):
             assert actor.view("lab-list")["items"][0]["title"] == "Externally compiled"
             if browser:
                 browser_check(port, "seeded")
-        for changed in ([{**entry,"private":True}], []):
+        for changed in ([{**entry,"private":True}], [{**entry,"predict":True}], []):
             catalog.write_text(json.dumps(changed))
             attempted = subprocess.run([binary,database,"0"], env={**os.environ,"CF_ROW_CATALOG":str(catalog)},
                                        capture_output=True,timeout=10)

@@ -76,20 +76,26 @@ the staged database on TCP while the original file stays byte-identical.
 The public snapshot importer creates a new owner-only directory. It checks every
 topic's classification and original number, initializes the compiled Topics
 plan, loads its baseline and rebuilds the native text index. Existing
-directories are refused. Supply the startup catalog used by the executable if it
-is outside the build tree.
+directories are refused. Set `CF_ROW_CATALOG` before running the importer to
+select a startup catalog outside the build tree. By default, every comment and
+link must have its own public classification. The December 9 capture records
+classification only on the enclosing topic. For that format, the explicit option
+below applies each topic’s classification to its unlabeled children. An explicit
+nonpublic child is always refused.
 
 ```sh
-python3 runtime/transition/import-topics-snapshot.py "$HOME/cf-snapshots/topics-board-snapshot.json" ./topics-parity --server runtime/core/target/release/commonfabric-row-server
+python3 runtime/transition/import-topics-snapshot.py "$HOME/cf-snapshots/topics-board-snapshot.json" ./topics-parity --inherit-topic-classification --server runtime/core/target/release/commonfabric-row-server
 CF_ROW_CATALOG=./topics-parity/catalog.json runtime/core/target/release/commonfabric-row-server ./topics-parity/topics.sqlite 17364
 ```
 
 Open the board, search for an older title and open its card to read the archived
-discussion. The newest 50 filings form the initial window. Archived topics keep
-their original numbers, titles, bodies, author display names and timestamps.
-Visible comments and links exclude removed entries. Captured mentions and their
-backlinks navigate within this copy. New topics use the next number and the
-local writer's ordinary authority. Archived authorship grants no local write
-permission. The original file remains the record for removed entries, source
-principals and editing history. The import report contains counts and a digest
-of the input. This tool does not perform a production space migration.
+discussion. The initial window shows up to 50 topics. The activity-aware plan
+orders them by recent activity. Archived topics keep their original numbers,
+titles, bodies, author display names and timestamps. Visible comments and links
+exclude removed entries. Captured mentions and their backlinks navigate within
+this copy. Writers can post new comments on the activity-aware plan. New topics
+use the next number and the local writer's ordinary authority. Archived
+authorship grants no local write permission. The original file remains the
+record for removed entries, source principals and editing history. The import
+report contains counts and a digest of the input. This tool does not perform a
+production space migration.

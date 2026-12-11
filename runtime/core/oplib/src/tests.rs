@@ -155,6 +155,24 @@ fn binary64_subset_matches_number_and_math_vectors() {
             } else if matches!(name, "min" | "max") {
                 let args: Vec<_> = input.as_array().unwrap().iter().map(number).collect();
                 number_out(numeric::extremum(&args, name == "max", &mut fuel).unwrap())
+            } else if name == "Number(x)" {
+                if input[0].get("f64").is_some() {
+                    number_out(numeric::number_from_number(number(&input[0]), &mut fuel).unwrap())
+                } else {
+                    number_out(numeric::number_from_text(&text(&input[0]), &mut fuel).unwrap())
+                }
+            } else if name == "parseFloat" {
+                number_out(numeric::parse_float(&text(&input[0]), &mut fuel).unwrap())
+            } else if name == "parseInt" {
+                number_out(
+                    numeric::parse_int(&text(&input[0]), number(&input[1]), &mut fuel).unwrap(),
+                )
+            } else if name == "String" || name == "toString" && input[1].is_null() {
+                text_out(numeric::to_decimal(number(&input[0]), &mut fuel).unwrap())
+            } else if name == "toFixed" {
+                numeric::to_fixed(number(&input[0]), number(&input[1]), &mut fuel)
+                    .map(text_out)
+                    .unwrap_or_else(fault)
             } else {
                 let predicate = match name {
                     "isFinite" => Predicate::Finite,
@@ -162,8 +180,9 @@ fn binary64_subset_matches_number_and_math_vectors() {
                     "isNaN" => Predicate::Nan,
                     "isSafeInteger" => Predicate::SafeInteger,
                     // Conversion, formatting, and approximated math are separate work.
-                    "Number(x)" | "String" | "parseFloat" | "parseInt" | "toFixed" | "toString"
-                    | "**" | "pow" | "hypot" | "exp" | "log" | "log2" | "log10" => continue,
+                    "toString" | "**" | "pow" | "hypot" | "exp" | "log" | "log2" | "log10" => {
+                        continue;
+                    }
                     _ => panic!("unexpected binary64 operation {name}"),
                 };
                 json!(predicate.test(number(&input[0]), &mut fuel).unwrap())
@@ -173,7 +192,7 @@ fn binary64_subset_matches_number_and_math_vectors() {
             count += 1;
         }
     }
-    assert_eq!(count, 225);
+    assert_eq!(count, 279);
 }
 
 #[test]
@@ -296,14 +315,17 @@ fn text_operations_match_code_unit_and_code_point_vectors() {
                     )
                     .unwrap(),
             ),
-            "normalize" | "sort" | "toLowerCase" | "toUpperCase" => continue,
+            "toLowerCase" | "toUpperCase" => {
+                text_out(value.case(name == "toUpperCase", &mut fuel).unwrap())
+            }
+            "normalize" | "sort" => continue,
             _ => panic!("unexpected text operation {name}"),
         };
         assert_eq!(output, case["output"], "{name} {input}");
         assert!(fuel.remaining() < 10_000);
         count += 1;
     }
-    assert_eq!(count, 257);
+    assert_eq!(count, 265);
 }
 
 #[test]
@@ -584,4 +606,155 @@ fn empty_vectors_and_skipped_distances_consume_fuel() {
             Err(Fault::Fuel),
         );
     }
+}
+
+#[test]
+fn literal_string_transforms_preserve_units_and_bound_expansion() {
+    let mut fuel = Fuel::new(1024);
+    let astral = Text::from("🙂");
+    assert_eq!(
+        astral
+            .split(Some(&Text::from("")), Some(1), &mut fuel)
+            .unwrap(),
+        vec![Text::from_utf16(&[0xd83d])],
+    );
+    assert_eq!(
+        Text::from("aaaa")
+            .split(Some(&Text::from("aa")), None, &mut fuel)
+            .unwrap(),
+        vec![Text::from(""); 3],
+    );
+    assert_eq!(
+        Text::from("aba")
+            .replace(
+                &Text::from("b"),
+                &Text::from("$$/$&/$`/$'/$1"),
+                true,
+                &mut fuel
+            )
+            .unwrap(),
+        Text::from("a$/b/a/a/$1a"),
+    );
+    assert_eq!(
+        Text::from("xy")
+            .replace(&Text::from(""), &Text::from("-"), true, &mut fuel)
+            .unwrap(),
+        Text::from("-x-y-"),
+    );
+    assert_eq!(
+        Text::from("").pad(f64::INFINITY, None, true, &mut fuel),
+        Err(Fault::Range),
+    );
+    assert_eq!(
+        Text::from("a".repeat(100).as_str()).replace(
+            &Text::from("a"),
+            &Text::from("$'"),
+            true,
+            &mut Fuel::new(250),
+        ),
+        Err(Fault::Fuel),
+    );
+}
+
+#[test]
+fn number_text_grammar_and_radix_rounding_match_binary64_boundaries() {
+    let mut fuel = Fuel::new(200_000);
+    let mut number =
+        |input: &str| numeric::number_from_text(&Text::from(input), &mut fuel).unwrap();
+    assert!(number("-0xF").is_nan());
+    assert!(number("infinity").is_nan());
+    assert!(number("1\u{0085}").is_nan());
+    assert_eq!(
+        number("\u{feff}-0e+10\u{2028}").to_bits(),
+        (-0.0f64).to_bits()
+    );
+    assert_eq!(number("0x20000000000001"), 9_007_199_254_740_992.0);
+    assert_eq!(number("0x20000000000003"), 9_007_199_254_740_996.0);
+    // The largest finite magnitude consists of 53 ones followed by 971 zeros.
+    assert_eq!(
+        number(&format!(
+            "0x{:x}{}",
+            ((1u64 << 53) - 1) << 3,
+            "0".repeat(242)
+        )),
+        f64::MAX
+    );
+
+    let mut float = |input: &str| numeric::parse_float(&Text::from(input), &mut fuel).unwrap();
+    assert_eq!(float("1.25e+oops"), 1.25);
+    assert_eq!(float("+Infinity?"), f64::INFINITY);
+    assert!(float(".e1").is_nan());
+    assert_eq!(float("-.0e99slash").to_bits(), (-0.0f64).to_bits());
+
+    let mut int =
+        |input: &str, radix| numeric::parse_int(&Text::from(input), radix, &mut fuel).unwrap();
+    assert_eq!(int(" -0Xaf!", 4_294_967_296.0), -175.0);
+    assert_eq!(int("0xbb", 8.0), 0.0);
+    assert_eq!(int("z!", 36.9), 35.0);
+    assert!(int("10", -1.0).is_nan());
+    assert_eq!(int(&"f".repeat(257), 16.0), f64::INFINITY);
+}
+
+#[test]
+fn unicode_case_preserves_lone_surrogates_and_context_sensitive_sigma() {
+    let mut fuel = Fuel::new(1000);
+    let text = Text::from_utf16(&[0x391, 0x3a3, 0xd800, 0x3a3, 0x301, 0x391]);
+    let lower = text.case(false, &mut fuel).unwrap();
+    assert_eq!(
+        lower.to_utf16(),
+        [0x3b1, 0x3c2, 0xd800, 0x3c3, 0x301, 0x3b1]
+    );
+    assert_eq!(
+        Text::from("İßﬃ").case(true, &mut fuel).unwrap(),
+        Text::from("İSSFFI"),
+    );
+    assert_eq!(
+        Text::from("İ").case(false, &mut fuel).unwrap(),
+        Text::from("i\u{307}"),
+    );
+}
+
+#[test]
+fn decimal_format_uses_even_shortest_ties_and_half_up_fixed_ties() {
+    let mut fuel = Fuel::new(20_000);
+    for (value, expected) in [
+        (f64::from_bits(0xc2e7_31bc_dae9_d854), "-204019114397378.62"),
+        (1e-6, "0.000001"),
+        (1e-7, "1e-7"),
+        (1e20, "100000000000000000000"),
+        (1e21, "1e+21"),
+        (f64::from_bits(1), "5e-324"),
+        (f64::MAX, "1.7976931348623157e+308"),
+    ] {
+        assert_eq!(
+            numeric::to_decimal(value, &mut fuel).unwrap(),
+            Text::from(expected)
+        );
+    }
+    for (value, digits, expected) in [
+        (2.5, 0.0, "3"),
+        (-2.5, 0.0, "-3"),
+        (0.125, 2.0, "0.13"),
+        (1.005, 2.0, "1.00"),
+        (-f64::from_bits(1), 2.0, "-0.00"),
+        (-0.0, 2.0, "0.00"),
+        (1e21, 3.0, "1e+21"),
+    ] {
+        assert_eq!(
+            numeric::to_fixed(value, digits, &mut fuel).unwrap(),
+            Text::from(expected)
+        );
+    }
+    assert_eq!(
+        numeric::to_fixed(f64::NAN, 101.0, &mut fuel),
+        Err(Fault::Range)
+    );
+    assert_eq!(
+        numeric::to_fixed(0.125, 100.0, &mut fuel).unwrap(),
+        Text::from(format!("0.125{}", "0".repeat(97)).as_str()),
+    );
+    assert_eq!(
+        numeric::to_fixed(0.125, 100.0, &mut Fuel::new(16)),
+        Err(Fault::Fuel)
+    );
 }

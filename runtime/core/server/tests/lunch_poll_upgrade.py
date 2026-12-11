@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 from uuid import uuid4
@@ -14,21 +15,10 @@ from http_acceptance import Actor, running_server
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "row-patterns/playable/lunch_poll.tsx"
-COMPILER = ROOT / "base/pattern-compiler/src/cli.ts"
-
-
-def compiler(*args):
-    return subprocess.check_output(
-        ["deno", "run", "--frozen", "--no-prompt", "--allow-read", "--allow-env",
-         COMPILER, *args], cwd=ROOT,
-    )
-
 
 def compile_candidate(directory):
     artifact = directory / "candidate.json"
-    artifact.write_bytes(compiler(
-        "--artifact", SOURCE, SOURCE.with_suffix(".lock.json"), "Lunch Poll"
-    ))
+    artifact.write_bytes((SOURCE.parent / "history/lunch_poll-v3.json").read_bytes())
     return artifact
 
 
@@ -122,10 +112,116 @@ def check(binary):
         with running_server(binary, database, port):
             assert first.view("lunch_poll")["ownVotes"] == [other_option]
             assert first.event("lunch_poll", "clearMyVote", args, event_id=event_id) == first_clear
+
+        next_report = json.loads(subprocess.check_output(
+            [binary, "--upgrade-workload", database, "lunch_poll"],
+            text=True,
+        ))
+        assert next_report["from"] == report["to"]
+        assert next_report["addedEvents"] == ["addOption", "claimHost", "editOption"]
+        with running_server(binary, database, port):
+            assert first.view("lunch_poll")["ownVotes"] == [other_option]
+            assert not first.view("lunch_poll")["canManage"]
     print("Compiled Lunch Poll additive upgrade kept both actors and old receipts, then cleared only one mark")
+
+
+def check_host(binary):
+    workload = "lunch_poll"
+    with tempfile.TemporaryDirectory(prefix="row-lunch-host-") as root:
+        directory = Path(root)
+        database = directory / "poll.sqlite"
+        catalog = directory / "catalog.json"
+        historical = json.loads((SOURCE.parent / "history/lunch_poll-v3.json").read_bytes())
+        catalog.write_text(json.dumps([{
+            "id": workload, "private": False, "predict": True,
+            "file": str(SOURCE), "artifact": historical,
+        }]))
+        old_vote = {"optionId": "noodles", "color": "green"}
+        old_id = str(uuid4())
+        with patch.dict(os.environ, {"CF_ROW_CATALOG": str(catalog)}):
+            with running_server(binary, database) as port:
+                first, second = Actor(port), Actor(port)
+                for actor in (first, second):
+                    actor.event(workload, "join", {"name": "Same name"})
+                old_receipt = first.event(workload, "cast", old_vote, event_id=old_id)
+
+        with running_server(binary, database, port):
+            assert "canManage" not in first.view(workload)
+            first.event(workload, "claimHost", {}, status=422)
+
+        def database_state():
+            with sqlite3.connect(database) as db:
+                return [
+                    db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
+                    for table in ("spaces", "rows", "receipts", "crr_plan_cutovers", "crr_plan_versions")
+                ]
+
+        original = database_state()
+        with sqlite3.connect(database) as db:
+            db.execute("""
+                CREATE TRIGGER fixture_cutover_stop BEFORE UPDATE OF plan_hash ON spaces
+                WHEN OLD.workload='lunch_poll'
+                BEGIN SELECT RAISE(ABORT,'fixture cutover rollback'); END
+            """)
+        upgrade = [binary, "--upgrade-workload", database, workload]
+        failed = subprocess.run(upgrade, capture_output=True, text=True, timeout=10)
+        assert failed.returncode != 0 and "fixture cutover rollback" in failed.stderr
+        assert database_state() == original
+        with sqlite3.connect(database) as db:
+            db.execute("DROP TRIGGER fixture_cutover_stop")
+
+        report = json.loads(subprocess.check_output(upgrade, text=True, timeout=10))
+        assert report["rewrittenRows"] == 0
+        assert report["addedEvents"] == ["addOption", "claimHost", "editOption"]
+        assert database_state()[1:3] == original[1:3]
+        with running_server(binary, database, port):
+            outsider = Actor(port)
+            assert not first.view(workload)["canManage"]
+            assert not second.view(workload)["canManage"]
+            outsider.event(workload, "claimHost", {}, status=422)
+            outsider.event(workload, "join", {"name": "Same name"})
+            assert not outsider.view(workload)["canManage"]
+            outsider.event(workload, "addOption", {"title": "Denied"}, status=422)
+            first.event(workload, "claimHost", {})
+            assert first.view(workload)["canManage"]
+            first.event(workload, "addOption", {"title": "   "}, status=422)
+            first.event(workload, "addOption", {"title": "  Rice bowl  "})
+            item = next(option for option in second.view(workload)["options"]
+                        if option["title"] == "Rice bowl")
+            key = item["$key"]
+            amendment = {"optionId": key, "title": "Noodle bowl"}
+            second.event(workload, "editOption", amendment, status=422)
+            mark = {"optionId": key, "color": "yellow"}
+            second.event(workload, "cast", mark)
+            first.event(workload, "editOption", amendment)
+            second.event(workload, "claimHost", {})
+            assert second.view(workload)["canManage"]
+            assert not first.view(workload)["canManage"]
+            first.event(workload, "editOption", amendment, status=422)
+            assert first.event(workload, "cast", old_vote, event_id=old_id) == old_receipt
+
+        with running_server(binary, database, port):
+            display = second.view(workload)
+            assert display["canManage"] and not first.view(workload)["canManage"]
+            assert next(option["title"] for option in display["options"]
+                        if option["$key"] == key) == "Noodle bowl"
+            assert display["ownVotes"] == [mark]
+            assert display["tallies"]["yellow"] == [{"key": key, "count": 1}]
+            assert first.view(workload)["ownVotes"] == [old_vote]
+
+        with running_server(binary, directory / "fresh.sqlite") as fresh:
+            first, second = Actor(fresh), Actor(fresh)
+            for actor in (first, second):
+                actor.event(workload, "join", {"name": "Same name"})
+            assert first.view(workload)["canManage"]
+            assert not second.view(workload)["canManage"]
+
+    print("Lunch host migration rolled back on SQLite failure, preserved rows and receipts, and enforced actor-bound ownership after restart")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("server", type=Path)
-    check(parser.parse_args().server.resolve())
+    binary = parser.parse_args().server.resolve()
+    check(binary)
+    check_host(binary)

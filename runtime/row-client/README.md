@@ -5,6 +5,19 @@ opens by default. The workspace navigation links to FabriChat, Home, and Topics.
 Browser storage isolates local sessions, so use a new browser profile to try
 another identity.
 
+In the current Lunch Poll, the first participant to join hosts the poll. Joined
+participants can use **Claim host** to take over. The host can add options and
+update their titles from **Poll host**. Existing votes stay with the option
+after a title change. Older polls gain these controls after the
+[packaged Lunch Poll upgrade](../core/server/README.md#upgrade-a-retained-lunch-poll).
+
+In Home, create a private room, **Select** it, and follow **Open room**.
+**Rename private room** updates the label while keeping the room's address,
+selection, and messages. **Create profile** appends a second local profile.
+Select its card to edit it, and use **Select original profile** to return. The
+signed-in actor owns the saved profiles and rooms. Profile selection controls
+the Home editor.
+
 Open **Installed patterns** in the sidebar to find operator-installed patterns.
 They also open directly with `?plan=<id>`. The generic view displays the
 session's projected rows. Writers can submit actions using the arguments
@@ -119,8 +132,8 @@ selection and its existing authenticated public search and older-topic detail
 endpoints. These capabilities are limited to the corresponding built-in catalog
 entries. Installed templates can bind their verified projections and verbs. The
 adapter verifier bounds template nesting. A large open FabriChat thread still
-shows its full authorized reply list. Existing `cf-*` component bindings remain
-separate milestone work.
+shows its full authorized reply list. Checklist binds the original `cf-input`
+for an exported form argument. The other component bindings remain open.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can
 view chat threads and navigate rooms available to the session. Topics search is
@@ -170,3 +183,28 @@ a matched current-runtime control outside the run.
 Opening a Topics card updates the local fragment to `#topics?number=N`.
 Reloading the page, following that link from another local browser, or using
 Back reopens the topic through the ordinary authorized detail read.
+
+## Components in the original screens
+
+M8.3 calls for bindings to the registered elements. A local inventory starts at
+the original Lunch Poll main, FabriChat room, Home and Topics main modules. It
+counts static JSX tags in each entry and its same-directory imports. Components
+behind cross-directory children such as the Home profile picker and FabriFile,
+dynamically selected views and the surrounding shell need their own inventories.
+Counts refer to tag names, not rendered instances.
+
+| Original screen | Distinct tags | Registered JSX tags in this slice                                                                                                                                                                                                                                                                                                  |
+| --------------- | ------------: | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lunch Poll      |             7 | `cf-button`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-theme`, `cf-vscroll`                                                                                                                                                                                                                                     |
+| FabriChat room  |            21 | `cf-alert`, `cf-blob-link`, `cf-button`, `cf-cell-link`, `cf-cfc-authorship`, `cf-checkbox`, `cf-copy-button`, `cf-empty-state`, `cf-file-input`, `cf-heading`, `cf-hover-card`, `cf-hover-reveal`, `cf-hstack`, `cf-image`, `cf-input`, `cf-profile-badge`, `cf-screen`, `cf-submit-input`, `cf-text`, `cf-textarea`, `cf-vstack` |
+| Home            |            12 | `cf-alert`, `cf-button`, `cf-hstack`, `cf-input`, `cf-screen`, `cf-space-create`, `cf-space-link`, `cf-tab`, `cf-tab-list`, `cf-tab-panel`, `cf-tabs`, `cf-vstack`                                                                                                                                                                 |
+| Topics          |            20 | `cf-alert`, `cf-avatar`, `cf-badge`, `cf-button`, `cf-card`, `cf-cell-link`, `cf-code-editor`, `cf-empty-state`, `cf-field`, `cf-heading`, `cf-hstack`, `cf-input`, `cf-markdown`, `cf-profile-badge`, `cf-screen`, `cf-select`, `cf-submit-input`, `cf-text`, `cf-theme`, `cf-vstack`                                             |
+
+All four originals use cf-button, cf-input and cf-screen. The compiled Checklist
+binds cf-input on demand. Its host handle supports draft writes, reset, IME
+composition and one submit per gesture. Its authored accessible name belongs on
+the registered element. The four workload demos currently use native controls.
+Matching the original card layout can proceed independently of components that
+need host services, such as profile badges, cell links, space creation and
+authorship displays. Their binding needs the corresponding host identity,
+navigation or authorization contract.

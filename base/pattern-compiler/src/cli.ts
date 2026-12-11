@@ -1,5 +1,6 @@
 import { compilePattern, type CompileResult } from "./compile.ts";
 import {
+  addRelationLock,
   createFieldLock,
   evolveFieldLock,
   lockDeclarations,
@@ -59,6 +60,12 @@ if (
     },
   );
 } else if (
+  source === "--add-relation" && option && value && extra.length === 1
+) {
+  const lock = await readLock(value);
+  const { plan } = checked(compilePattern(option, undefined, true));
+  emit(await addRelationLock(plan, lock, extra[0]));
+} else if (
   source === "--lock-declarations" && option && value && !extra.length
 ) {
   const lock = await readLock(value);
@@ -99,6 +106,7 @@ if (
         "       compile --collections|--artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
         "       compile --rename-field LOCK RELATION FROM TO\n" +
         "       compile --lock-declarations SOURCE.ts LOCK\n" +
+        "       compile --add-relation SOURCE.ts LOCK RELATION\n" +
         "       compile --migrate-rows OLD_LOCK NEW_LOCK SNAPSHOT DEFAULTS",
     );
     Deno.exit(2);

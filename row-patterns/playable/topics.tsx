@@ -12,11 +12,13 @@ import {
   compositeKey,
   type Integer,
   type LocalRelation,
+  requestId,
   require,
   rowKey,
   seedRows,
   submit,
   template,
+  type TopicsPresentation,
 } from "@commonfabric/pattern-language/prototype";
 
 interface NumberSlot {
@@ -34,10 +36,22 @@ interface Reference extends Statement {
   targetId: string;
 }
 
+interface Comment extends Statement {
+  topicId: string;
+  body: string;
+  postedAt: Integer;
+}
+
+interface AddComment {
+  topicId: string;
+  body: string;
+}
+
 interface Board {
   numbers: PerSpace<LocalRelation<NumberSlot, "writer">>;
   topics: PerSpace<LocalRelation<Topic, "issuer">>;
   references: PerSpace<LocalRelation<Reference, "issuer">>;
+  comments: PerSpace<LocalRelation<Comment, "issuer">>;
 }
 
 interface FileTopic {
@@ -57,63 +71,10 @@ interface Visible {
 
 interface Verbs {
   file: Verb<FileTopic>;
+  addComment: Verb<AddComment>;
   addReference: Verb<AddReference>;
 }
 
-interface TopicLink {
-  $key: string;
-  label: string;
-}
-interface TopicCard extends TopicLink {
-  selected: boolean;
-  badge: string;
-  cardTitle: string;
-  snippet: string;
-  cardMeta: string;
-}
-
-interface ArchiveComment {
-  $key: string;
-  commentBody: string;
-  commentAuthor: string;
-  commentTime: string;
-}
-
-interface ArchiveLink {
-  $key: string;
-  linkLabel: string;
-  kind: string;
-  safeUrl?: string;
-  hasWebUrl: boolean;
-  linkByline: string;
-}
-
-interface TopicView {
-  $key: string;
-  title: string;
-  body: string;
-  heading: string;
-  badge: string;
-  byline: string;
-  hasDiscussion: boolean;
-  comments: ArchiveComment[];
-  archiveLinks: ArchiveLink[];
-  backlinks: TopicLink[];
-  hasBacklinks: boolean;
-  references: TopicLink[];
-  choices: TopicLink[];
-  hasReferences: boolean;
-  canReference: boolean;
-}
-interface BoardView {
-  searching: boolean;
-  searchNotice: string;
-  topicNotice: string;
-  emptyNotice: string;
-  hasTopics: boolean;
-  rows: TopicCard[];
-  detail: TopicView[];
-}
 type BoardActions = Verbs & {
   searchTopics: Verb<{ query: string }>;
   clearTopicSearch: Verb<Record<string, never>>;
@@ -150,7 +111,22 @@ const linkTopic = handler<AddReference, Pick<Board, "topics" | "references">>(
   },
 );
 
-export default pattern<Board, Output>(({ numbers, topics, references }) => ({
+const addComment = handler<AddComment, Pick<Board, "topics" | "comments">>(
+  (event, { topics, comments }, { issuer, time }) => {
+    const body = event.body.trim();
+    require(body !== "");
+    require(topics.hasKey(event.topicId));
+    comments.putKey(compositeKey(issuer, requestId()), {
+      topicId: event.topicId,
+      body: body,
+      postedAt: time,
+    });
+  },
+);
+
+export default pattern<Board, Output>((
+  { numbers, topics, references, comments },
+) => ({
   topics: topics.toSorted((a, b) =>
     (b.number - a.number) || compareRowKeys(a, b)
   ).slice(0, 50)
@@ -166,10 +142,11 @@ export default pattern<Board, Output>(({ numbers, topics, references }) => ({
     compareRowKeys(a, b)
   ).map((row) => ({ sourceId: row.sourceId, targetId: row.targetId })),
   file: fileTopic({ numbers, topics }),
+  addComment: addComment({ topics, comments }),
   addReference: linkTopic({ topics, references }),
   [UI]: template(
     "topics",
-    (view: BoardView, verbs: BoardActions) => (
+    (view: TopicsPresentation, verbs: BoardActions) => (
       <div className="topics topics-editorial">
         <section className="topic-board" aria-label="Topic board">
           <div className="topic-board-header">
@@ -347,6 +324,21 @@ export default pattern<Board, Output>(({ numbers, topics, references }) => ({
                       </div>
                     )
                     : <p className="empty">No comments yet.</p>}
+                  {topic.canComment && (
+                    <form
+                      className="form"
+                      onSubmit={submit(verbs.addComment, {
+                        topicId: topic.$key,
+                      })}
+                    >
+                      <label className="field">
+                        Comment<textarea name="body" required />
+                      </label>
+                      <button type="submit" className="primary">
+                        Post comment
+                      </button>
+                    </form>
+                  )}
                 </section>
               )}
               {topic.hasBacklinks && (

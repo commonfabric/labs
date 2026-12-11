@@ -74,7 +74,12 @@ impl Writer {
             CREATE TABLE IF NOT EXISTS reservations(
                 store_id TEXT NOT NULL, bound BLOB NOT NULL CHECK(length(bound)=8),
                 PRIMARY KEY(store_id,bound)
-            ) WITHOUT ROWID;",
+            ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS admitted_times(
+                store_id TEXT NOT NULL, event_key TEXT NOT NULL, request TEXT NOT NULL,
+                time_millis INTEGER NOT NULL CHECK(time_millis>=0),
+                PRIMARY KEY(store_id,event_key)
+            ) STRICT, WITHOUT ROWID;",
         )?;
         let initialized = existing.is_some();
         let id = existing.unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -114,7 +119,10 @@ impl Writer {
             &self.id,
             request,
         )
-        .map_err(Failure::internal)
+        .map_err(|error| match error {
+            commonfabric_core_store::effects::Error::Database(error) => error.into(),
+            other => Failure::internal(other),
+        })
     }
 
     fn reserve(&mut self, db: &mut Connection) -> Result<()> {

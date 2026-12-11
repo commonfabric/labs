@@ -264,37 +264,62 @@ pub(crate) fn start_scheduled(app: &App) {
     };
     let app = app.clone();
     tokio::spawn(async move {
-        loop {
-            if let Err(error) = drain_scheduled(&app, &fixture).await {
-                eprintln!("Scheduled effect stopped safely: {}", error.message);
-            }
-            fixture.scheduled.notified().await;
-        }
+        run_scheduled(&fixture.scheduled, || {
+            let app = &app;
+            let fixture = &fixture;
+            async move { dispatch_scheduled(app, fixture).await }
+        })
+        .await;
     });
 }
 
-async fn drain_scheduled(app: &App, fixture: &Arc<Fixture>) -> Result<()> {
+const CONTENTION_DELAY: Duration = Duration::from_millis(250);
+
+async fn run_scheduled<Fut>(wake: &Notify, mut dispatch: impl FnMut() -> Fut)
+where
+    Fut: Future<Output = Result<bool>>,
+{
     loop {
-        let _gate = fixture.gate.lock().await;
-        let spec = fixture.clone();
-        let Some(dispatch) = app
-            .with_store(move |store| store.reserve_scheduled(&spec, now()))
-            .await?
-        else {
-            return Ok(());
-        };
-        let id = dispatch.id;
-        match dispatch.outcome {
-            db_effects::Dispatch::Refused => {}
-            db_effects::Dispatch::Finish { .. } => {
-                app.with_store(move |store| store.finish_effect(&id))
-                    .await?;
+        match dispatch().await {
+            // The item has released its dispatch gate. Let ready interactive
+            // requests compete for the gate before starting another item.
+            Ok(true) => tokio::task::yield_now().await,
+            Ok(false) => wake.notified().await,
+            Err(error) if error.store_contention => {
+                // Always reenter through durable reservation. An outcome
+                // already saved is only finalized; an ambiguous prior
+                // non-idempotent attempt is never sent again.
+                tokio::time::sleep(CONTENTION_DELAY).await;
             }
-            db_effects::Dispatch::Send(attempt) => {
-                execute_attempt(app, fixture, id, dispatch.actor, &attempt, None).await?;
+            Err(error) => {
+                eprintln!("Scheduled effect stopped safely: {}", error.message);
+                wake.notified().await;
             }
         }
     }
+}
+
+async fn dispatch_scheduled(app: &App, fixture: &Arc<Fixture>) -> Result<bool> {
+    let _gate = fixture.gate.lock().await;
+    let spec = fixture.clone();
+    let Some(dispatch) = app
+        .with_store(move |store| store.reserve_scheduled(&spec, now()))
+        .await?
+    else {
+        return Ok(false);
+    };
+    let id = dispatch.id;
+    match dispatch.outcome {
+        db_effects::Dispatch::Refused => {}
+        db_effects::Dispatch::Finish { .. } => {
+            app.with_store(move |store| store.finish_effect(&id))
+                .await?;
+        }
+        db_effects::Dispatch::Send(attempt) => {
+            execute_attempt(app, fixture, id, dispatch.actor, &attempt, None).await?;
+        }
+    }
+    Ok(true)
 }
 
 async fn execute_attempt(
@@ -332,9 +357,17 @@ async fn execute_attempt(
                 other => other,
             }
         };
-        let spec = fixture.clone();
-        let current = id.clone();
-        app.with_store(move |store| store.record_effect(&spec, &current, outcome)).await?;
+        // Retain the terminal observation across database contention.
+        // Retrying its persistence must not open the connector again.
+        loop {
+            let spec = fixture.clone();
+            let current = id.clone();
+            let observed = outcome.clone();
+            match app.with_store(move |store| store.record_effect(&spec, &current, observed)).await {
+                Err(error) if error.store_contention => tokio::time::sleep(CONTENTION_DELAY).await,
+                other => break other?,
+            }
+        }
         app.with_store(move |store| store.finish_effect(&id)).await
     }.await;
     fixture
@@ -386,4 +419,50 @@ async fn connect(
         }
     }
     Ok(db_effects::Outcome::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scheduled_contention_retries_but_terminal_failure_waits_for_signal() {
+        let wake = Arc::new(Notify::new());
+        let (seen, mut calls) = mpsc::unbounded_channel();
+        let watcher = wake.clone();
+        let task = tokio::spawn(async move {
+            let mut count = 0;
+            run_scheduled(&watcher, || {
+                count += 1;
+                seen.send(count).unwrap();
+                let result = match count {
+                    1 => Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                        None,
+                    )
+                    .into()),
+                    2 => Err(Failure::new(409, "Effect request conflicts")),
+                    _ => Ok(false),
+                };
+                std::future::ready(result)
+            })
+            .await;
+        });
+        assert_eq!(calls.recv().await, Some(1));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), calls.recv())
+                .await
+                .unwrap(),
+            Some(2),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), calls.recv())
+                .await
+                .is_err()
+        );
+        wake.notify_one();
+        assert_eq!(calls.recv().await, Some(3));
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
 }

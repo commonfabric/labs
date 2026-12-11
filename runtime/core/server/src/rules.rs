@@ -97,7 +97,7 @@ pub(crate) fn start(apps: &BTreeMap<String, App>, rules: &[Rule]) -> Result<()> 
             .clone();
         let targets = targets.clone();
         tokio::spawn(async move {
-            let mut notice = source.db.observe_commits();
+            let mut notice = source.db.observe_public_commits();
             loop {
                 if let Err(error) = drain(&source, &targets, &rules).await {
                     eprintln!("Public rule delivery deferred: {}", error.message);

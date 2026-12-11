@@ -576,17 +576,49 @@ async function verifyOfflineRoleChange(browser) {
     console.log(
       "Three joined profiles cast, recast and removed a mark through the authored Lunch Poll",
     );
-    await Promise.all(pages.map((p) => open(p, "fabrichat")));
-    await Promise.all(pages.map(scoped));
-    for (const page of pages) {
+    if (process.env.ROW_ALLOW_LEGACY_LUNCH !== "1") {
+      const host = (page) => page.getByRole("region", { name: "Poll host" });
+      const firstHost = host(a);
+      const nextHost = host(b);
+      await nextHost.getByRole("button", { name: "Claim host" }).waitFor();
       assert.equal(
-        await page.locator("#content").getAttribute("data-template"),
-        "authored",
+        await nextHost.getByRole("button", { name: "Add option" }).count(),
+        0,
+      );
+      await firstHost.getByLabel("New option").fill("Rice bowl");
+      await firstHost.getByRole("button", { name: "Add option" }).click();
+      await Promise.all(
+        pages.map((page) => btn(page, "Like Rice bowl").waitFor()),
+      );
+      await nextHost.getByRole("button", { name: "Claim host" }).click();
+      await firstHost.getByRole("button", { name: "Claim host" }).waitFor();
+      await nextHost.getByLabel("Option to edit").selectOption({
+        label: "Rice bowl",
+      });
+      await nextHost.getByLabel("Updated option title").fill("Noodle bowl");
+      await nextHost.getByRole("button", { name: "Save option title" }).click();
+      await Promise.all(
+        pages.map((page) => btn(page, "Like Noodle bowl").waitFor()),
+      );
+      await b.reload();
+      await scoped(b);
+      await btn(b, "Like Noodle bowl").waitFor();
+      await host(b).getByRole("button", { name: "Add option" }).waitFor();
+      console.log(
+        "Authored Lunch Poll added and renamed an option across three browsers after host takeover",
       );
     }
+    await Promise.all(pages.map((p) => open(p, "fabrichat")));
+    await Promise.all(pages.map(scoped));
+    await Promise.all(
+      pages.map((page) =>
+        page.locator('#content[data-template="authored"]').waitFor()
+      ),
+    );
     const chatReads = viewRequests.get(c).length;
     const chatFrameOffset = (await frames(c)).length;
     const message = a.getByLabel("Message General");
+    assert.equal(await message.getAttribute("maxlength"), null);
     await message.fill("Text with another line");
     await message.press("Shift+Enter");
     assert.equal(await message.inputValue(), "Text with another line\n");
@@ -619,6 +651,10 @@ async function verifyOfflineRoleChange(browser) {
     b.on("request", observeReply);
     await btn(b, "Reply").click();
     await b.getByLabel("Your reply").waitFor();
+    assert.equal(
+      await b.getByLabel("Your reply").getAttribute("maxlength"),
+      null,
+    );
     b.off("request", observeReply);
     assert.equal(localReplyRequests.length, 0);
     await b.getByLabel("Your reply").fill("Yes, see you there.");
@@ -717,9 +753,26 @@ async function verifyOfflineRoleChange(browser) {
     await a.getByLabel("Message Rina room").fill("Private hello");
     await btn(a, "Send message").click();
     await a.getByText("Private hello", { exact: true }).waitFor();
+    let roomLabel = "Rina room";
+    if (process.env.ROW_ALLOW_LEGACY_HOME !== "1") {
+      await open(a, "home");
+      await room.getByLabel("New room name").fill("Rina renamed room");
+      await btn(room, "Rename private room").click();
+      roomLabel = "Rina renamed room";
+      const renamed = a.locator(".room").filter({ hasText: roomLabel });
+      await btn(renamed, "Selected").waitFor();
+      assert.equal(
+        await renamed.getByRole("link", { name: "Open room" }).getAttribute(
+          "href",
+        ),
+        hash,
+      );
+      assert.equal(await b.getByText(roomLabel, { exact: true }).count(), 0);
+      await a.goto(url + hash);
+    }
     await a.reload();
-    await a.getByRole("heading", { name: "Rina room", exact: true }).waitFor();
-    await a.getByLabel("Message Rina room").waitFor();
+    await a.getByRole("heading", { name: roomLabel, exact: true }).waitFor();
+    await a.getByLabel("Message " + roomLabel).waitFor();
     await a.getByText("Private hello", { exact: true }).waitFor();
     await b.goto(url + hash);
     await b.locator("#notice.error").waitFor();
@@ -734,6 +787,7 @@ async function verifyOfflineRoleChange(browser) {
     const outsiderFrames = JSON.stringify(await frames(b));
     assert.equal(outsiderFrames.includes("Private hello"), false);
     assert.equal(outsiderFrames.includes("Rina room"), false);
+    assert.equal(outsiderFrames.includes("Rina renamed room"), false);
     console.log(
       "Home profile/room private, private Chat works for owner and is denied to outsider",
     );

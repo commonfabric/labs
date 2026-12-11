@@ -496,6 +496,58 @@ impl Text {
         Ok(Self::from_utf16(&output))
     }
 
+    /// Applies default Unicode casing, preserving unpaired surrogates.
+    pub fn case(&self, upper: bool, fuel: &mut Fuel) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        if self.ascii {
+            return Ok(Self {
+                bytes: if upper {
+                    self.bytes.to_ascii_uppercase()
+                } else {
+                    self.bytes.to_ascii_lowercase()
+                },
+                ascii: true,
+            });
+        }
+        // The pinned Rust Unicode tables expand one scalar to at most three.
+        // Reserve three times the input bytes before materializing any expansion.
+        let bound = self.bytes.len().checked_mul(3).ok_or(Fault::Range)?;
+        if bound > MAX_OUTPUT {
+            return Err(Fault::Range);
+        }
+        fuel.charge(bound as u64)?;
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut remaining = self.bytes.as_slice();
+        loop {
+            let (prefix, suffix) = match std::str::from_utf8(remaining) {
+                Ok(text) => (text, &[][..]),
+                Err(invalid) => {
+                    let (prefix, suffix) = remaining.split_at(invalid.valid_up_to());
+                    (
+                        std::str::from_utf8(prefix).expect("valid UTF-8 prefix"),
+                        suffix,
+                    )
+                }
+            };
+            let converted = if upper {
+                prefix.to_uppercase()
+            } else {
+                prefix.to_lowercase()
+            };
+            bytes.extend_from_slice(converted.as_bytes());
+            if suffix.is_empty() {
+                break;
+            }
+            // An unpaired surrogate interrupts the neighboring casing context.
+            bytes.extend_from_slice(&suffix[..3]);
+            remaining = &suffix[3..];
+        }
+        Ok(Self {
+            ascii: bytes.is_ascii(),
+            bytes,
+        })
+    }
+
     /// Strips ECMAScript white space from the chosen ends.
     pub fn trim(&self, start: bool, end: bool, fuel: &mut Fuel) -> Result<Self, Fault> {
         self.charge(fuel)?;

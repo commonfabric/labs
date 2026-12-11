@@ -23,14 +23,41 @@ original renderer and optional reply surface.
 
 ## Drafts and held reads
 
-Browser checks a reply draft survives a remote message, an own accepted send
-clears it, and an all-whitespace send refused by the engine leaves the draft
-ready for an Enter retry. Shift+Enter adds a newline. These tests do not cover
-legacy held-session release, the deleted-quote rejection, or the original's
-durable storage of the exact untrimmed accepted body.
+The [compiled browser smoke](../runtime/row-client/test/smoke.cjs) checks that
+Shift+Enter inserts a newline, a whitespace-only main send preserves the refused
+draft, and Enter retries with a replacement body. It also checks that a remote
+message preserves a reply draft and an accepted send clears it.
 
-- [fabrichat-composer-drafts.test.ts](../patterns/integration/fabrichat-composer-drafts.test.ts)
+The original
+[composer draft integration test](../patterns/integration/fabrichat-composer-drafts.test.ts)
+checks that a deleted-quote refusal preserves the padded draft and the retry
+stores the body with its spaces intact. The
+[stopped upgrade test](../runtime/core/server/tests/fabrichat_upgrade.py) checks
+that new sends and replies preserve exact Unicode whitespace in durable storage,
+including bodies exceeding 2,000 characters. Existing General and personal-room
+rows and receipts remain readable with their original content. Deleted quotes
+and legacy held-session release remain open.
+
 - [fabrichat-held-tab-release.test.ts](../patterns/integration/fabrichat-held-tab-release.test.ts)
+
+## Local shared rooms
+
+The owner of a local shared room admits a second session by its member address.
+Admitted writers send and reply through the same compiled message plan as
+General. A reader can receive the room without write access. Outsiders cannot
+discover it in their directory, read, subscribe, load a thread, or write.
+Revoking a member ends their live stream. A restored backup keeps owners and
+room data and requires owners to add members again. The
+[HTTP and Chromium rehearsal](../runtime/core/server/tests/shared_chat.py)
+exercises these boundaries and checks that General remains separate.
+
+This is the addressed membership slice of
+[add-member offers](../patterns/system/fabrichat/add-member-offers.test.tsx).
+Original authority relies on an attested chat address and access to the owning
+space. Profile verification, owner grants from that space, offer delivery
+through manager and inbox pieces, roster deduplication across multiple profiles,
+and an invitation acceptance workflow remain open. A session address is scoped
+to the local host and database.
 
 ## Actor and viewer authority
 

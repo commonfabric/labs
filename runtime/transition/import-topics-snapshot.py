@@ -34,8 +34,9 @@ def get(origin, route):
         return json.load(response)
 
 
-def public(entry):
-    if entry.get("confidentiality", "public") != "public":
+def public(entry, topic, inherit):
+    classification = entry.get("confidentiality", topic["confidentiality"] if inherit else None)
+    if classification != "public":
         raise ValueError("The snapshot contains a nonpublic nested entry")
     return not entry.get("removedAt")
 
@@ -60,7 +61,7 @@ def cards(snapshot):
     return result
 
 
-def import_data(path, source_bytes):
+def import_data(path, source_bytes, inherit_topic_classification=False):
     snapshot = json.loads(source_bytes)
     topics = cards(snapshot)
     ids = {t["id"]: n for n, t in topics.items()}
@@ -77,20 +78,22 @@ def import_data(path, source_bytes):
     with sqlite3.connect(path) as db:
         if db.execute("SELECT count(*) FROM rows WHERE workload='topics' AND relation='topics'").fetchone()[0]:
             raise ValueError("Snapshot import requires a new board")
-        if db.execute("SELECT plan_hash FROM spaces WHERE workload='topics' AND scope=''").fetchone() != (
-                "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db",):
-            raise ValueError("The startup catalog does not contain the supported public Topics layout")
+        (digest,) = db.execute("SELECT plan_hash FROM spaces WHERE workload='topics' AND scope=''").fetchone()
+        baseline = "7be529e239ba4a5e804b6204873068131003b32e4d339580df60cfb4680128db"
+        activity_plan = "5ba1d7210a106ec01e7e579b77407743a4d76649e1910d788f4467b73a7bf645"
+        if digest not in (baseline, activity_plan):
+            raise ValueError("The startup catalog does not contain a supported public Topics layout")
         for n, topic in topics.items():
             key = f"[{n}]"
             comments = [
                 {"id": c["id"], "body": c["body"], "createdAt": c["createdAt"], "authorName": author_name(c["author"]),
                  **({"editedAt": c["editedAt"]} if c.get("editedAt") else {})}
-                for c in topic["comments"] if public(c)
+                for c in topic["comments"] if public(c, topic, inherit_topic_classification)
             ]
             links = [
                 {"id": l["id"], "kind": l["kind"], "url": l["url"], "label": l["label"],
                  "addedAt": l["addedAt"], "addedByName": author_name(l["addedBy"])}
-                for l in topic["links"] if public(l)
+                for l in topic["links"] if public(l, topic, inherit_topic_classification)
             ]
             summary = {"authorName": author_name(topic["author"]), "createdAt": topic["createdAt"],
                        "lastActivityAt": topic["lastActivityAt"], "commentCount": len(comments)}
@@ -108,11 +111,13 @@ def import_data(path, source_bytes):
                    (encode({"number": max(topics)}),))
         # The rows form the imported baseline. Native startup builds its Unicode FTS index from it.
         db.execute("DELETE FROM row_topic_fts_version")
-    return {**totals, "maxNumericId": max(topics), "capturedAt": snapshot["capturedAt"],
+        if digest == activity_plan:
+            db.execute("DELETE FROM row_topic_activity_init")
+    return {**totals, "nestedClassification": "topic" if inherit_topic_classification else "explicit", "maxNumericId": max(topics), "capturedAt": snapshot["capturedAt"],
             "sha256": hashlib.sha256(source_bytes).hexdigest()}
 
 
-def build(snapshot, directory, binary):
+def build(snapshot, directory, binary, *, inherit_topic_classification=False):
     directory.mkdir(mode=0o700, exist_ok=False)
     try:
         database = directory / "topics.sqlite"
@@ -122,20 +127,22 @@ def build(snapshot, directory, binary):
         entries = [entry for entry in json.loads(selected.read_bytes()) if entry["id"] == "topics"]
         if len(entries) != 1:
             raise ValueError("Provide a catalog containing one Topics entry")
-        catalog.write_text(encode(entries))
+        catalog.write_text(encode(entries), encoding="utf-8")
         existing = os.environ.get("CF_ROW_CATALOG")
         os.environ["CF_ROW_CATALOG"] = str(catalog)
         try:
             with server(binary, database) as origin:
                 get(origin, "/api/first?workload=topics&role=reader")
-            report = import_data(database, snapshot.read_bytes())
+            report = import_data(database, snapshot.read_bytes(), inherit_topic_classification)
             with server(binary, database) as origin:
                 first = get(origin, "/api/first?workload=topics&role=reader")
                 view = first["view"]["topics"]
-                assert len(view) == min(50, report["topics"]) and view[0]["number"] == report["maxNumericId"]
-                assert all("archive" in row for row in view)
+                if len(view) != min(50, report["topics"]) or len({row["number"] for row in view}) != len(view):
+                    raise ValueError("The imported first page has missing or duplicate topics")
+                if not all("archive" in row for row in view):
+                    raise ValueError("The imported first page has missing archive records")
             subprocess.run([binary, "--verify-database", database], check=True, stdout=subprocess.DEVNULL)
-            (directory/"import-report.json").write_text(encode(report)+"\n")
+            (directory/"import-report.json").write_text(encode(report)+"\n", encoding="utf-8")
         finally:
             if existing is None:
                 del os.environ["CF_ROW_CATALOG"]
@@ -152,6 +159,9 @@ if __name__ == "__main__":
     parser.add_argument("snapshot", type=Path)
     parser.add_argument("new_directory", type=Path)
     parser.add_argument("--server", required=True, type=Path)
+    parser.add_argument("--inherit-topic-classification", action="store_true",
+                        help="For captures with topic-level labels, apply the topic label to unlabeled comments and links")
     args = parser.parse_args()
     os.umask(0o077)
-    print(encode(build(args.snapshot, args.new_directory.resolve(), args.server.resolve())))
+    print(encode(build(args.snapshot, args.new_directory.resolve(), args.server.resolve(),
+                       inherit_topic_classification=args.inherit_topic_classification)))

@@ -73,7 +73,7 @@ export default pattern<State, View>(({ items }) => ({
       <h2>Shared checklist</h2>
       <form onSubmit={submit(verbs.add)}>
         <label>
-          Item<cf-input name="title" required />
+          Item<cf-input name="title" aria-label="Item" required />
         </label>
         <button type="submit">Add</button>
       </form>
