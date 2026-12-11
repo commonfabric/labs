@@ -278,6 +278,7 @@ describe("CompiledRuntimeDemoApp", () => {
         "cf-chip",
         "cf-avatar",
         "cf-profile-badge",
+        "cf-markdown",
       ]
     ) {
       expect(bundleText).toContain(tag);

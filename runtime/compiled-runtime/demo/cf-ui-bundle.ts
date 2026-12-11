@@ -52,6 +52,7 @@ const CF_UI_V2_COMPONENT_MODULES: readonly string[] = [
   "v2/components/cf-label/index.ts",
   "v2/components/cf-list-item/index.ts",
   "v2/components/cf-loader/index.ts",
+  "v2/components/cf-markdown/index.ts",
   "v2/components/cf-message-input/index.ts",
   "v2/components/cf-modal/index.ts",
   "v2/components/cf-profile-badge/index.ts",
@@ -166,9 +167,9 @@ const FALLBACK_CF_UI_SCRIPT = `
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
         "<style>:host{display:flex;flex-direction:column;gap:0.85rem;width:100%;min-height:0;box-sizing:border-box;}header,footer{flex-shrink:0;}.main{display:flex;flex-direction:column;gap:0.85rem;flex:1 1 auto;min-width:0;}</style>" +
-        '<header><slot name="header"></slot></header>' +
-        '<div class="main"><slot></slot></div>' +
-        '<footer><slot name="footer"></slot></footer>';
+        '<header part="header"><slot name="header"></slot></header>' +
+        '<div class="main" part="main"><slot></slot></div>' +
+        '<footer part="footer"><slot name="footer"></slot></footer>';
     }
   }
 
@@ -183,7 +184,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
         "<style>:host{display:block;box-sizing:border-box;min-width:0;}.stack{display:flex;box-sizing:border-box;min-width:0;width:100%;}</style>" +
-        '<div class="stack"><slot></slot></div>';
+        '<div class="stack" part="stack"><slot></slot></div>';
     }
     connectedCallback() {
       this._sync();
@@ -229,10 +230,10 @@ const FALLBACK_CF_UI_SCRIPT = `
       super();
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
-        "<style>:host{display:block;box-sizing:border-box;background:var(--cf-theme-color-surface,#ffffff);border:1px solid var(--cf-theme-color-border,#e2e8f0);border-radius:var(--cf-theme-border-radius,10px);padding:0.9rem 1rem;box-shadow:0 1px 2px rgba(15,23,42,0.04);}:host([variant=subtle]),:host([accent]){background:var(--cf-theme-color-surface-subtle,#f8fafc);}.body{display:flex;flex-direction:column;gap:0.55rem;min-width:0;}header:empty,footer:empty{display:none;}</style>" +
-        '<header><slot name="header"></slot><slot name="title"></slot></header>' +
-        '<div class="body"><slot></slot><slot name="content"></slot></div>' +
-        '<footer><slot name="footer"></slot></footer>';
+        "<style>:host{display:block;box-sizing:border-box;background:var(--cf-theme-color-surface,#ffffff);border:1px solid var(--cf-theme-color-border,#cbd5e1);border-radius:var(--cf-theme-border-radius,0.5rem);padding:1rem;box-shadow:0 1px 2px rgba(15,23,42,0.04);}:host([variant=subtle]),:host([accent]){background:var(--cf-theme-color-surface-subtle,#f8fafc);}.body{display:block;min-width:0;}header:empty,footer:empty{display:none;}</style>" +
+        '<header part="header"><slot name="header"></slot><slot name="title"></slot></header>' +
+        '<div class="body" part="content"><slot></slot><slot name="content"></slot></div>' +
+        '<footer part="footer"><slot name="footer"></slot></footer>';
     }
   }
 
@@ -244,8 +245,8 @@ const FALLBACK_CF_UI_SCRIPT = `
       super();
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
-        "<style>:host{display:inline-block;vertical-align:middle;}button{font:inherit;font-size:0.82rem;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:0.35rem;padding:0.4rem 0.78rem;border-radius:var(--cf-theme-border-radius-sm,7px);border:1px solid var(--cf-theme-color-border,#cbd5e1);background:var(--cf-theme-color-primary,#2563eb);color:#ffffff;cursor:pointer;white-space:nowrap;transition:background-color 100ms ease,border-color 100ms ease,opacity 100ms ease;}button[data-size=sm],button[data-size=xs]{padding:0.24rem 0.54rem;font-size:0.76rem;}button[data-size=lg]{padding:0.52rem 1rem;font-size:0.9rem;}button[data-tone=neutral]{background:var(--cf-theme-color-secondary,#f1f5f9);color:var(--cf-theme-color-text,#0f172a);border-color:var(--cf-theme-color-border,#cbd5e1);}button[data-tone=danger]{background:#dc2626;color:#ffffff;border-color:#dc2626;}button[data-variant=outline]{background:transparent;color:var(--cf-theme-color-text,#0f172a);border-color:var(--cf-theme-color-border,#cbd5e1);}button[data-variant=outline][data-tone=primary]{color:var(--cf-theme-color-primary,#2563eb);border-color:var(--cf-theme-color-primary,#2563eb);}button[data-variant=outline][data-tone=danger]{color:#dc2626;border-color:#fca5a5;}button[data-variant=ghost]{background:transparent;border-color:transparent;color:var(--cf-theme-color-text-muted,#475569);}button:hover:not(:disabled){filter:brightness(0.96);}button:disabled{opacity:0.5;cursor:not-allowed;}</style>" +
-        '<button type="button" part="button"><slot></slot></button>';
+        "<style>:host{display:inline-block;vertical-align:middle;outline:none;box-sizing:border-box;}:host(:focus-visible) button{outline:2px solid var(--cf-theme-color-primary,#2563eb);outline-offset:2px;}button{width:100%;box-sizing:border-box;font:inherit;font-size:0.78rem;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:0.35rem;min-height:2rem;padding:0.38rem 0.72rem;border-radius:var(--cf-theme-border-radius-sm,7px);border:1px solid var(--cf-theme-color-border,#cbd5e1);background:var(--cf-theme-color-primary,#2563eb);color:#ffffff;cursor:pointer;white-space:nowrap;transition:background-color 100ms ease,border-color 100ms ease,opacity 100ms ease;}button[data-size=xs]{min-height:1.35rem;padding:0.14rem 0.42rem;font-size:0.7rem;}button[data-size=sm]{min-height:1.6rem;padding:0.22rem 0.56rem;font-size:0.74rem;}button[data-size=lg]{min-height:2.45rem;padding:0.52rem 1rem;font-size:0.9rem;}button[data-tone=neutral]{background:var(--cf-theme-color-secondary,#f1f5f9);color:var(--cf-theme-color-text,#0f172a);border-color:var(--cf-theme-color-border,#cbd5e1);}button[data-tone=accent]{background:var(--cf-theme-color-accent,#4f46e5);color:#ffffff;border-color:var(--cf-theme-color-accent,#4f46e5);}button[data-tone=danger]{background:var(--cf-theme-color-error,#dc2626);color:#ffffff;border-color:var(--cf-theme-color-error,#dc2626);}button[data-variant=outline]{background:transparent;color:var(--cf-theme-color-text,#0f172a);border-color:var(--cf-theme-color-border,#cbd5e1);}button[data-variant=outline][data-tone=primary]{color:var(--cf-theme-color-primary,#2563eb);border-color:var(--cf-theme-color-primary,#2563eb);}button[data-variant=outline][data-tone=accent]{color:var(--cf-theme-color-accent,#4f46e5);border-color:var(--cf-theme-color-accent,#4f46e5);}button[data-variant=outline][data-tone=danger]{color:var(--cf-theme-color-error,#dc2626);border-color:var(--cf-theme-color-error,#dc2626);}button[data-variant=ghost]{background:transparent;border-color:transparent;color:var(--cf-theme-color-text-muted,#475569);}button[data-variant=ghost][data-tone=primary]{color:var(--cf-theme-color-primary,#2563eb);}button[data-variant=ghost][data-tone=accent]{color:var(--cf-theme-color-accent,#4f46e5);}button[data-variant=ghost][data-tone=danger]{color:var(--cf-theme-color-error,#dc2626);}button:hover:not(:disabled){filter:brightness(0.96);}button[data-variant=outline]:hover:not(:disabled),button[data-variant=ghost]:hover:not(:disabled){filter:none;background:var(--cf-theme-color-surface-hover,#f1f5f9);}button[data-variant=outline][data-tone=danger]:hover:not(:disabled),button[data-variant=ghost][data-tone=danger]:hover:not(:disabled){background:var(--cf-theme-color-danger-subtle,rgba(220,38,38,0.08));}button:disabled{opacity:0.5;cursor:not-allowed;}</style>" +
+        '<button type="button" part="button" tabindex="-1" aria-hidden="true"><slot></slot></button>';
       this.addEventListener(
         "click",
         (ev) => {
@@ -256,6 +257,13 @@ const FALLBACK_CF_UI_SCRIPT = `
         },
         true,
       );
+      this.addEventListener("keydown", (ev) => {
+        if (this.disabled) return;
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          this.click();
+        }
+      });
     }
     get disabled() {
       return this.hasAttribute("disabled");
@@ -265,12 +273,15 @@ const FALLBACK_CF_UI_SCRIPT = `
       else this.removeAttribute("disabled");
     }
     connectedCallback() {
+      if (!this.hasAttribute("role")) this.setAttribute("role", "button");
       this._sync();
     }
     attributeChangedCallback() {
       this._sync();
     }
     _sync() {
+      this.tabIndex = this.disabled ? -1 : 0;
+      this.setAttribute("aria-disabled", String(this.disabled));
       const btn = this.shadowRoot && this.shadowRoot.querySelector("button");
       if (!btn) return;
       const rawVar = (this.getAttribute("variant") || "solid").toLowerCase();
@@ -352,6 +363,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       else this.removeAttribute("readonly");
     }
     connectedCallback() {
+      if (!this.hasAttribute("role")) this.setAttribute("role", "textbox");
       if (!this._value && this.hasAttribute("value")) {
         this._value = this.getAttribute("value") || "";
       }
@@ -364,6 +376,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       this._sync();
     }
     _sync() {
+      this.tabIndex = this.disabled ? -1 : 0;
       const inp = this.shadowRoot && this.shadowRoot.querySelector("input");
       if (!inp) return;
       inp.type = this.getAttribute("type") || "text";
@@ -432,6 +445,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       else this.removeAttribute("readonly");
     }
     connectedCallback() {
+      if (!this.hasAttribute("role")) this.setAttribute("role", "textbox");
       if (!this._value && this.hasAttribute("value")) {
         this._value = this.getAttribute("value") || "";
       }
@@ -444,6 +458,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       this._sync();
     }
     _sync() {
+      this.tabIndex = this.disabled ? -1 : 0;
       const ta = this.shadowRoot && this.shadowRoot.querySelector("textarea");
       if (!ta) return;
       ta.placeholder = this.getAttribute("placeholder") || "";
@@ -585,7 +600,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       super();
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
-        "<style>:host{display:inline-flex;align-items:center;gap:0.25rem;padding:0.14rem 0.5rem;border-radius:999px;font-size:0.74rem;font-weight:600;border:1px solid var(--cf-theme-color-border,#cbd5e1);background:var(--cf-theme-color-surface-subtle,#f1f5f9);color:var(--cf-theme-color-text,#0f172a);}:host([color=primary]),:host([variant=primary]){background:#dbeafe;border-color:#93c5fd;color:#1d4ed8;}:host([color=accent]),:host([variant=accent]){background:#dcfce7;border-color:#86efac;color:#15803d;}:host([color=danger]),:host([variant=danger]){background:#fee2e2;border-color:#fca5a5;color:#b91c1c;}</style><slot></slot>";
+        "<style>:host{display:inline-flex;align-items:center;gap:0.25rem;padding:0.14rem 0.52rem;border-radius:999px;font-size:0.72rem;font-weight:600;border:1px solid transparent;background:var(--cf-theme-color-secondary,#f1f5f9);color:var(--cf-theme-color-text,#0f172a);box-sizing:border-box;}:host([size=xs]){padding:0.08rem 0.4rem;font-size:0.66rem;}:host([color=primary]),:host([variant=primary]){background:#dbeafe;border-color:#93c5fd;color:#1d4ed8;}:host([color=accent]),:host([variant=accent]){background:#e0e7ff;border-color:#a5b4fc;color:#4338ca;}:host([color=danger]),:host([variant=danger]){background:#fee2e2;border-color:#fca5a5;color:#b91c1c;}:host([variant=outline]){background:transparent;border-color:var(--cf-theme-color-border,#cbd5e1);color:var(--cf-theme-color-text,#0f172a);}:host([variant=outline][color=primary]){background:transparent;border-color:var(--cf-theme-color-primary,#2563eb);color:var(--cf-theme-color-primary,#2563eb);}:host([variant=outline][color=accent]){background:transparent;border-color:var(--cf-theme-color-accent,#4f46e5);color:var(--cf-theme-color-accent,#4f46e5);}:host([variant=outline][color=danger]){background:transparent;border-color:var(--cf-theme-color-error,#dc2626);color:var(--cf-theme-color-error,#dc2626);}</style><slot></slot>";
     }
   }
 
@@ -594,7 +609,7 @@ const FALLBACK_CF_UI_SCRIPT = `
       super();
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
-        "<style>:host{display:inline-flex;align-items:center;gap:0.3rem;padding:0.2rem 0.6rem;border-radius:999px;font-size:0.78rem;font-weight:600;border:1px solid var(--cf-theme-color-border,#cbd5e1);background:var(--cf-theme-color-surface-subtle,#f8fafc);color:var(--cf-theme-color-text,#0f172a);}:host([interactive]){cursor:pointer;}:host([selected]),:host([color=primary]){background:#eff6ff;border-color:#60a5fa;color:#1d4ed8;}</style><slot></slot>";
+        "<style>:host{display:inline-flex;align-items:center;gap:0.3rem;padding:0.18rem 0.58rem;border-radius:999px;font-size:0.75rem;font-weight:600;border:1px solid var(--cf-theme-color-border,#cbd5e1);background:var(--cf-theme-color-surface,#ffffff);color:var(--cf-theme-color-text,#0f172a);box-sizing:border-box;}:host([size=xs]){padding:0.1rem 0.44rem;font-size:0.68rem;}:host([interactive]){cursor:pointer;}:host([selected]),:host([color=primary]){background:#eff6ff;border-color:#93c5fd;color:#1d4ed8;}</style><slot></slot>";
       this.addEventListener("click", () => {
         if (this.hasAttribute("interactive") && !this.hasAttribute("disabled")) {
           this.dispatchEvent(
@@ -607,13 +622,13 @@ const FALLBACK_CF_UI_SCRIPT = `
 
   class CfAvatarElement extends HTMLElement {
     static get observedAttributes() {
-      return ["name", "fallback", "src"];
+      return ["name", "fallback", "src", "size", "shape"];
     }
     constructor() {
       super();
       const root = this.attachShadow({ mode: "open" });
       root.innerHTML =
-        "<style>:host{display:inline-flex;align-items:center;justify-content:center;width:2rem;height:2rem;border-radius:999px;background:#dbeafe;color:#1e40af;font-size:0.85rem;font-weight:700;overflow:hidden;flex-shrink:0;}img{width:100%;height:100%;object-fit:cover;}</style><span class='txt'></span>";
+        "<style>:host{display:inline-flex;align-items:center;justify-content:center;width:2rem;height:2rem;border-radius:999px;background:var(--cf-theme-color-secondary,#f1f5f9);color:var(--cf-theme-color-secondary-foreground,#0f172a);font-size:0.95rem;font-weight:700;overflow:hidden;flex-shrink:0;box-sizing:border-box;}:host([size=xs]){width:1.25rem;height:1.25rem;font-size:0.65rem;}:host([size=sm]){width:1.5rem;height:1.5rem;font-size:0.78rem;}:host([size=lg]){width:2.75rem;height:2.75rem;font-size:1.3rem;}:host([size=xl]){width:4rem;height:4rem;font-size:1.75rem;}:host([shape=square]){border-radius:6px;}img{width:100%;height:100%;object-fit:cover;}</style><span class='txt' part='avatar'></span>";
     }
     connectedCallback() {
       this._sync();
@@ -662,6 +677,243 @@ const FALLBACK_CF_UI_SCRIPT = `
     }
   }
 
+  function isSafeHref(raw) {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return false;
+    return /^(https?:\\/\\/|mailto:|\\/|#)/i.test(trimmed);
+  }
+
+  function appendInlineMarkdown(parent, text) {
+    const src = String(text || "");
+    const tokenRe = /\\\`([^\\\`]+)\\\`|\\*\\*([^*]+)\\*\\*|\\[([^\\]]+)\\]\\(([^)]+)\\)|(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(src)) !== null) {
+      if (match.index > last) {
+        parent.appendChild(document.createTextNode(src.slice(last, match.index)));
+      }
+      if (match[1] !== undefined) {
+        const code = document.createElement("code");
+        code.textContent = match[1];
+        parent.appendChild(code);
+      } else if (match[2] !== undefined) {
+        const strong = document.createElement("strong");
+        appendInlineMarkdown(strong, match[2]);
+        parent.appendChild(strong);
+      } else if (match[3] !== undefined && match[4] !== undefined) {
+        if (isSafeHref(match[4])) {
+          const a = document.createElement("a");
+          a.href = match[4].trim();
+          appendInlineMarkdown(a, match[3]);
+          parent.appendChild(a);
+        } else {
+          appendInlineMarkdown(parent, match[3]);
+        }
+      } else if (match[5] !== undefined) {
+        const em = document.createElement("em");
+        appendInlineMarkdown(em, match[5]);
+        parent.appendChild(em);
+      }
+      last = tokenRe.lastIndex;
+    }
+    if (last < src.length) {
+      parent.appendChild(document.createTextNode(src.slice(last)));
+    }
+  }
+
+  function splitPipeRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+    return trimmed.split("|").map((cell) => cell.trim());
+  }
+
+  function isTableDelimiterLine(line) {
+    const t = line.trim();
+    if (t.indexOf("|") < 0) return false;
+    const cells = splitPipeRow(t);
+    return cells.length > 0 &&
+      cells.every((cell) => /^:?-{3,}:?$/.test(cell));
+  }
+
+  function renderFallbackMarkdownInto(container, rawSource) {
+    container.textContent = "";
+    const text = String(rawSource || "").replace(/\\r\\n/g, "\\n");
+    if (!text) return;
+    const lines = text.split("\\n");
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+      if (trimmed.startsWith("\`\`\`")) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith("\`\`\`")) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        const pre = document.createElement("pre");
+        const code = document.createElement("code");
+        code.textContent = codeLines.join("\\n");
+        pre.appendChild(code);
+        container.appendChild(pre);
+        continue;
+      }
+      if (
+        line.indexOf("|") >= 0 &&
+        i + 1 < lines.length &&
+        isTableDelimiterLine(lines[i + 1])
+      ) {
+        const headers = splitPipeRow(line);
+        i += 2;
+        const wrap = document.createElement("div");
+        wrap.className = "table-scroll";
+        const table = document.createElement("table");
+        const thead = document.createElement("thead");
+        const headTr = document.createElement("tr");
+        for (let h = 0; h < headers.length; h++) {
+          const th = document.createElement("th");
+          appendInlineMarkdown(th, headers[h]);
+          headTr.appendChild(th);
+        }
+        thead.appendChild(headTr);
+        table.appendChild(thead);
+        const tbody = document.createElement("tbody");
+        while (
+          i < lines.length &&
+          lines[i].trim().length > 0 &&
+          lines[i].indexOf("|") >= 0
+        ) {
+          const cells = splitPipeRow(lines[i]);
+          const tr = document.createElement("tr");
+          for (let c = 0; c < headers.length; c++) {
+            const td = document.createElement("td");
+            appendInlineMarkdown(td, cells[c] || "");
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+          i++;
+        }
+        table.appendChild(tbody);
+        wrap.appendChild(table);
+        container.appendChild(wrap);
+        continue;
+      }
+      const headingMatch = /^(#{1,6})\\s+(.+)$/.exec(trimmed);
+      if (headingMatch) {
+        const level = headingMatch[1].length;
+        const hEl = document.createElement("h" + level);
+        appendInlineMarkdown(hEl, headingMatch[2]);
+        container.appendChild(hEl);
+        i++;
+        continue;
+      }
+      if (/^(-{3,}|\\*{3,})$/.test(trimmed)) {
+        container.appendChild(document.createElement("hr"));
+        i++;
+        continue;
+      }
+      if (trimmed.startsWith(">")) {
+        const quoteLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          quoteLines.push(lines[i].trim().replace(/^>\\s?/, ""));
+          i++;
+        }
+        const bq = document.createElement("blockquote");
+        appendInlineMarkdown(bq, quoteLines.join("\\n"));
+        container.appendChild(bq);
+        continue;
+      }
+      if (/^([-*+]\\s+|\\d+\\.\\s+)/.test(trimmed)) {
+        const ordered = /^\\d+\\.\\s+/.test(trimmed);
+        const listEl = document.createElement(ordered ? "ol" : "ul");
+        while (
+          i < lines.length &&
+          (ordered
+            ? /^\\d+\\.\\s+/.test(lines[i].trim())
+            : /^[-*+]\\s+/.test(lines[i].trim()))
+        ) {
+          const li = document.createElement("li");
+          const itemText = lines[i].trim().replace(/^([-*+]|\\d+\\.)\\s+/, "");
+          appendInlineMarkdown(li, itemText);
+          listEl.appendChild(li);
+          i++;
+        }
+        container.appendChild(listEl);
+        continue;
+      }
+      const paraLines = [];
+      while (
+        i < lines.length &&
+        lines[i].trim().length > 0 &&
+        !lines[i].trim().startsWith("\`\`\`") &&
+        !/^(#{1,6})\\s+/.test(lines[i].trim()) &&
+        !lines[i].trim().startsWith(">") &&
+        !/^([-*+]\\s+|\\d+\\.\\s+)/.test(lines[i].trim()) &&
+        !(
+          lines[i].indexOf("|") >= 0 &&
+          i + 1 < lines.length &&
+          isTableDelimiterLine(lines[i + 1])
+        )
+      ) {
+        paraLines.push(lines[i]);
+        i++;
+      }
+      const p = document.createElement("p");
+      appendInlineMarkdown(p, paraLines.join("\\n"));
+      container.appendChild(p);
+    }
+  }
+
+  class CfMarkdownElement extends HTMLElement {
+    static get observedAttributes() {
+      return ["content", "compact", "variant", "streaming"];
+    }
+    constructor() {
+      super();
+      this._content = undefined;
+      const root = this.attachShadow({ mode: "open" });
+      root.innerHTML =
+        "<style>:host{display:block;box-sizing:border-box;min-width:0;max-width:100%;line-height:1.6;color:var(--cf-theme-color-text,#0f172a);font-family:var(--cf-theme-font-family,system-ui,sans-serif);}.markdown-content{word-wrap:break-word;}.markdown-content.inverse{color:#ffffff;}.markdown-content h1,.markdown-content h2,.markdown-content h3,.markdown-content h4,.markdown-content h5,.markdown-content h6{margin:1.1em 0 0.45em;font-weight:600;line-height:1.25;}.markdown-content :is(h1,h2,h3,h4,h5,h6):first-child{margin-top:0;}.markdown-content p{margin:0;white-space:pre-wrap;}.markdown-content p:not(:last-child){margin-bottom:0.75rem;}.markdown-content.compact p:not(:last-child){margin-bottom:0.25rem;}.markdown-content a{color:var(--cf-theme-color-primary,#2563eb);text-decoration:none;}.markdown-content a:hover{text-decoration:underline;}.markdown-content code{background:var(--cf-theme-color-surface,#f1f5f9);padding:0.16em 0.38em;border-radius:0.35rem;font-family:var(--cf-theme-mono-font-family,ui-monospace,monospace);font-size:0.875em;}.markdown-content pre{background:var(--cf-theme-color-surface,#f1f5f9);padding:0.7rem;border-radius:0.5rem;border:1px solid var(--cf-theme-color-border,#cbd5e1);overflow-x:auto;margin:0.65rem 0;white-space:pre;}.markdown-content pre code{background:transparent;padding:0;}.markdown-content blockquote{border-left:4px solid var(--cf-theme-color-border,#cbd5e1);margin:0.65rem 0;padding-left:0.75rem;color:var(--cf-theme-color-text-muted,#64748b);white-space:pre-wrap;}.markdown-content ul,.markdown-content ol{margin:0.6rem 0;padding-left:1.6rem;}.markdown-content li{margin-bottom:0.2rem;}.markdown-content hr{border:none;border-top:1px solid var(--cf-theme-color-border,#cbd5e1);margin:1rem 0;}.markdown-content .table-scroll{overflow-x:auto;max-width:100%;margin:0.65rem 0;}.markdown-content table{border-collapse:collapse;width:auto;min-width:100%;margin:0;font-size:0.86rem;}.markdown-content th,.markdown-content td{border:1px solid var(--cf-theme-color-border,#cbd5e1);padding:0.45em 0.85em;text-align:left;min-width:var(--cf-markdown-table-col-min-width,6.5rem);}.markdown-content th{background:var(--cf-theme-color-surface,#f1f5f9);font-weight:600;}</style>" +
+        '<div class="markdown-content" part="content"></div>';
+    }
+    get content() {
+      return this._content !== undefined
+        ? this._content
+        : (this.getAttribute("content") || "");
+    }
+    set content(next) {
+      this._content = next === null || next === undefined ? "" : String(next);
+      this._sync();
+    }
+    connectedCallback() {
+      this._sync();
+    }
+    attributeChangedCallback() {
+      this._sync();
+    }
+    _sync() {
+      const box = this.shadowRoot &&
+        this.shadowRoot.querySelector(".markdown-content");
+      if (!box) return;
+      const cls = ["markdown-content"];
+      if (this.hasAttribute("compact")) cls.push("compact");
+      if ((this.getAttribute("variant") || "") === "inverse") cls.push("inverse");
+      box.className = cls.join(" ");
+      const raw = this._content !== undefined
+        ? this._content
+        : (this.getAttribute("content") || "");
+      if (box.__lastRendered === raw) return;
+      box.__lastRendered = raw;
+      renderFallbackMarkdownInto(box, raw);
+    }
+  }
+
   defineOnce("cf-theme", CfThemeElement);
   defineOnce("cf-screen", CfScreenElement);
   defineOnce("cf-vstack", CfVStackElement);
@@ -680,6 +932,7 @@ const FALLBACK_CF_UI_SCRIPT = `
   defineOnce("cf-chip", CfChipElement);
   defineOnce("cf-avatar", CfAvatarElement);
   defineOnce("cf-profile-badge", CfProfileBadgeElement);
+  defineOnce("cf-markdown", CfMarkdownElement);
 })();
 `;
 

@@ -2562,13 +2562,20 @@ export default pattern(() => {
       <cf-theme>
         <div className="fabrichat-shell">
           <aside className="fabrichat-sidebar">
-            <cf-hstack>
+            <cf-hstack justify="between" align="center" gap="2">
               <strong>FabriChat</strong>
               <cf-profile-badge $profile={profileWish.result} />
             </cf-hstack>
 
-            <cf-hstack>
+            <cf-hstack gap="2" align="center">
               <cf-button
+                size="sm"
+                color={uiState("catalogFilter", "saved") === "saved"
+                  ? "primary"
+                  : "neutral"}
+                variant={uiState("catalogFilter", "saved") === "saved"
+                  ? "solid"
+                  : "outline"}
                 onClick={setUiState({ catalogFilter: "saved" })}
               >
                 {uiState("catalogFilter", "saved") === "saved"
@@ -2576,6 +2583,13 @@ export default pattern(() => {
                   : "Saved"}
               </cf-button>
               <cf-button
+                size="sm"
+                color={uiState("catalogFilter", "saved") === "archived"
+                  ? "primary"
+                  : "neutral"}
+                variant={uiState("catalogFilter", "saved") === "archived"
+                  ? "solid"
+                  : "outline"}
                 onClick={setUiState({ catalogFilter: "archived" })}
               >
                 {uiState("catalogFilter", "saved") === "archived"
@@ -2584,95 +2598,128 @@ export default pattern(() => {
               </cf-button>
             </cf-hstack>
 
-            <cf-each
-              view={visibleRoomsView}
-              params={{ catalogFilter: uiState("catalogFilter", "saved") }}
-              key="roomId"
-              empty={<p>No rooms in this catalog view.</p>}
-            >
-              {(r: ViewRow<typeof visibleRoomsView>) => (
-                <cf-card>
-                  <cf-hstack>
-                    <cf-button
-                      onClick={setUiState({
-                        roomId: r.roomId,
-                        activeThreadRootId: "",
-                        replyToMsgId: "",
-                        editingMsgId: "",
-                      })}
-                    >
-                      {(r.kind === "direct" ? "👤 " : "# ") + r.title}
-                    </cf-button>
-                    {r.requiresTeamOnly && <span>TeamEng</span>}
-                  </cf-hstack>
-                </cf-card>
-              )}
-            </cf-each>
+            <cf-vstack gap="2">
+              <cf-each
+                view={visibleRoomsView}
+                params={{ catalogFilter: uiState("catalogFilter", "saved") }}
+                key="roomId"
+                empty={
+                  <p className="cf-muted">No rooms in this catalog view.</p>
+                }
+              >
+                {(r: ViewRow<typeof visibleRoomsView>) => (
+                  <cf-card>
+                    <cf-hstack justify="between" align="center" gap="2">
+                      <cf-button
+                        size="sm"
+                        color={uiState("roomId", "fabrichat-general") ===
+                            r.roomId
+                          ? "primary"
+                          : "neutral"}
+                        variant={uiState("roomId", "fabrichat-general") ===
+                            r.roomId
+                          ? "solid"
+                          : "ghost"}
+                        onClick={setUiState({
+                          roomId: r.roomId,
+                          activeThreadRootId: "",
+                          replyToMsgId: "",
+                          editingMsgId: "",
+                        })}
+                      >
+                        {(r.kind === "direct" ? "👤 " : "# ") + r.title}
+                      </cf-button>
+                      {r.requiresTeamOnly && (
+                        <cf-badge variant="outline" color="primary" size="xs">
+                          TeamEng
+                        </cf-badge>
+                      )}
+                    </cf-hstack>
+                  </cf-card>
+                )}
+              </cf-each>
+            </cf-vstack>
 
             <section
               data-ui-pattern={CHAT_START_SURFACE}
               data-ui-event-integrity={CHAT_START_SURFACE}
               data-ui-action={CHAT_START_ACTION}
             >
-              <h4>Start Group Room</h4>
-              <cf-vstack>
-                <cf-input
-                  placeholder="Group room title"
-                  value={uiState("newRoomTitle", "")}
-                  oncf-input={bindUiState("newRoomTitle")}
-                />
-                <cf-hstack>
-                  <cf-button
-                    onClick={setUiState({
-                      newRoomTeamOnly: uiState("newRoomTeamOnly", "") === "true"
-                        ? ""
-                        : "true",
-                    })}
-                  >
-                    {uiState("newRoomTeamOnly", "") === "true"
-                      ? "🔒 Team-only"
-                      : "🌐 Public"}
-                  </cf-button>
-                  <cf-button
-                    onClick={createRoom(
-                      {
-                        title: uiState("newRoomTitle", ""),
-                        joinable: true,
-                        requiresTeamOnly:
-                          uiState("newRoomTeamOnly", "") === "true",
-                        ownersMayObliterate: true,
-                      },
-                      { clearUiState: ["newRoomTitle", "newRoomTeamOnly"] },
-                    )}
-                  >
-                    Create Room
-                  </cf-button>
-                </cf-hstack>
-              </cf-vstack>
+              <cf-vstack gap="3">
+                <cf-vstack gap="2">
+                  <h4>Start Group Room</h4>
+                  <cf-input
+                    placeholder="Group room title"
+                    value={uiState("newRoomTitle", "")}
+                    oncf-input={bindUiState("newRoomTitle")}
+                  />
+                  <cf-hstack justify="between" align="center" gap="2">
+                    <cf-button
+                      size="sm"
+                      color={uiState("newRoomTeamOnly", "") === "true"
+                        ? "accent"
+                        : "neutral"}
+                      variant="outline"
+                      onClick={setUiState({
+                        newRoomTeamOnly:
+                          uiState("newRoomTeamOnly", "") === "true"
+                            ? ""
+                            : "true",
+                      })}
+                    >
+                      {uiState("newRoomTeamOnly", "") === "true"
+                        ? "🔒 Team-only"
+                        : "🌐 Public"}
+                    </cf-button>
+                    <cf-button
+                      size="sm"
+                      color="primary"
+                      variant="solid"
+                      onClick={createRoom(
+                        {
+                          title: uiState("newRoomTitle", ""),
+                          joinable: true,
+                          requiresTeamOnly:
+                            uiState("newRoomTeamOnly", "") === "true",
+                          ownersMayObliterate: true,
+                        },
+                        { clearUiState: ["newRoomTitle", "newRoomTeamOnly"] },
+                      )}
+                    >
+                      Create Room
+                    </cf-button>
+                  </cf-hstack>
+                </cf-vstack>
 
-              <h4>Open 1:1 Direct Chat</h4>
-              <cf-vstack>
-                <cf-input
-                  placeholder="Counterpart DID (did:key:...)"
-                  value={uiState("dmPeerDid", "")}
-                  oncf-input={bindUiState("dmPeerDid")}
-                />
-                <cf-input
-                  placeholder="Optional DM label"
-                  value={uiState("dmTitle", "")}
-                  oncf-input={bindUiState("dmTitle")}
-                />
-                <cf-button
-                  onClick={openDirectRoom(
-                    {
-                      counterpartDid: uiState("dmPeerDid", ""),
-                      title: uiState("dmTitle", ""),
-                    },
-                    { clearUiState: ["dmPeerDid", "dmTitle"] },
-                  )}
-                >
-                  Open DM
-                </cf-button>
+                <cf-vstack gap="2">
+                  <h4>Open 1:1 Direct Chat</h4>
+                  <cf-input
+                    placeholder="Counterpart DID (did:key:...)"
+                    value={uiState("dmPeerDid", "")}
+                    oncf-input={bindUiState("dmPeerDid")}
+                  />
+                  <cf-input
+                    placeholder="Optional DM label"
+                    value={uiState("dmTitle", "")}
+                    oncf-input={bindUiState("dmTitle")}
+                  />
+                  <cf-hstack justify="end" align="center">
+                    <cf-button
+                      size="sm"
+                      color="primary"
+                      variant="solid"
+                      onClick={openDirectRoom(
+                        {
+                          counterpartDid: uiState("dmPeerDid", ""),
+                          title: uiState("dmTitle", ""),
+                        },
+                        { clearUiState: ["dmPeerDid", "dmTitle"] },
+                      )}
+                    >
+                      Open DM
+                    </cf-button>
+                  </cf-hstack>
+                </cf-vstack>
               </cf-vstack>
             </section>
           </aside>
@@ -2682,36 +2729,58 @@ export default pattern(() => {
               view={selectedRoomView}
               params={{ roomId: uiState("roomId", "fabrichat-general") }}
               key="roomId"
-              empty={<p>Select or create a room from the sidebar.</p>}
+              empty={
+                <p className="cf-muted">
+                  Select or create a room from the sidebar.
+                </p>
+              }
             >
               {(room: ViewRow<typeof selectedRoomView>) => (
-                <cf-vstack>
-                  <header className="fabrichat-room-header">
-                    <cf-hstack>
-                      <h2>
-                        {(room.kind === "direct" ? "👤 " : "# ") + room.title}
-                      </h2>
-                      {room.requiresTeamOnly && <span>TeamEng</span>}
-                      <span>{"Role: " + room.accessLevel}</span>
-                      {room.canJoin && (
+                <header className="fabrichat-room-header">
+                  <cf-vstack gap="2">
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-hstack gap="2" align="center" wrap>
+                        <h2>
+                          {(room.kind === "direct" ? "👤 " : "# ") + room.title}
+                        </h2>
+                        {room.requiresTeamOnly && (
+                          <cf-badge variant="solid" color="primary" size="sm">
+                            TeamEng
+                          </cf-badge>
+                        )}
+                        <cf-badge variant="outline" color="neutral" size="sm">
+                          {"Role: " + room.accessLevel}
+                        </cf-badge>
+                      </cf-hstack>
+                      <cf-hstack gap="2" align="center">
+                        {room.canJoin && (
+                          <cf-button
+                            color="primary"
+                            variant="solid"
+                            size="sm"
+                            onClick={joinJoinableRoom({ roomId: room.roomId })}
+                          >
+                            Join Room
+                          </cf-button>
+                        )}
                         <cf-button
-                          onClick={joinJoinableRoom({ roomId: room.roomId })}
+                          color={room.catalogState === "archived"
+                            ? "neutral"
+                            : "danger"}
+                          variant="outline"
+                          size="sm"
+                          onClick={setCatalogState({
+                            roomId: room.roomId,
+                            state: room.catalogState === "archived"
+                              ? "saved"
+                              : "archived",
+                          })}
                         >
-                          Join Room
+                          {room.catalogState === "archived"
+                            ? "Unarchive"
+                            : "Archive"}
                         </cf-button>
-                      )}
-                      <cf-button
-                        onClick={setCatalogState({
-                          roomId: room.roomId,
-                          state: room.catalogState === "archived"
-                            ? "saved"
-                            : "archived",
-                        })}
-                      >
-                        {room.catalogState === "archived"
-                          ? "Unarchive"
-                          : "Archive"}
-                      </cf-button>
+                      </cf-hstack>
                     </cf-hstack>
 
                     {room.canSend && (
@@ -2720,13 +2789,16 @@ export default pattern(() => {
                         data-ui-event-integrity={CHAT_RETITLE_SURFACE}
                         data-ui-action={CHAT_RETITLE_ACTION}
                       >
-                        <cf-hstack>
+                        <cf-hstack gap="2" align="center">
                           <cf-input
                             placeholder="Rename room..."
                             value={uiState("renameRoomTitle", "")}
                             oncf-input={bindUiState("renameRoomTitle")}
                           />
                           <cf-button
+                            color="neutral"
+                            variant="outline"
+                            size="md"
                             onClick={retitleRoom(
                               {
                                 roomId: room.roomId,
@@ -2747,13 +2819,16 @@ export default pattern(() => {
                         data-ui-event-integrity={CHAT_ADD_MEMBER_SURFACE}
                         data-ui-action={CHAT_ADD_MEMBER_ACTION}
                       >
-                        <cf-hstack>
+                        <cf-hstack gap="2" align="center">
                           <cf-input
                             placeholder="Add member DID (did:key:...)"
                             value={uiState("newMemberDid", "")}
                             oncf-input={bindUiState("newMemberDid")}
                           />
                           <cf-button
+                            color="neutral"
+                            variant="outline"
+                            size="md"
                             onClick={addMember(
                               {
                                 roomId: room.roomId,
@@ -2768,231 +2843,300 @@ export default pattern(() => {
                         </cf-hstack>
                       </div>
                     )}
-                  </header>
-                </cf-vstack>
+                  </cf-vstack>
+                </header>
               )}
             </cf-each>
 
             <section aria-label="Participants">
-              <cf-hstack>
+              <cf-hstack gap="2" align="center" wrap>
                 <cf-each
                   view={roomParticipantsView}
                   params={{ roomId: uiState("roomId", "fabrichat-general") }}
                   key="memberKey"
-                  empty={<span>No explicit members yet.</span>}
+                  empty={
+                    <span className="cf-muted">No explicit members yet.</span>
+                  }
                 >
                   {(p: ViewRow<typeof roomParticipantsView>) => (
-                    <span className="participant-chip">
+                    <cf-chip
+                      size="sm"
+                      color={p.isOwner ? "primary" : "neutral"}
+                    >
                       {p.avatar +
                         " " +
                         p.displayName +
                         (p.isOwner ? " ★" : "")}
-                    </span>
+                    </cf-chip>
                   )}
                 </cf-each>
               </cf-hstack>
             </section>
 
             <section aria-label="Messages">
-              <cf-each
-                view={roomMainMessagesView}
-                params={{ roomId: uiState("roomId", "fabrichat-general") }}
-                key="msgId"
-                empty={<p>No messages yet. Say hello!</p>}
-              >
-                {(m: ViewRow<typeof roomMainMessagesView>) => (
-                  <cf-card>
-                    <cf-vstack>
-                      <cf-hstack>
-                        <strong>{m.authorAvatar + " " + m.authorName}</strong>
-                        <span>{m.sentAtIso}</span>
-                        {m.editedAtNsec > 0 && !m.isDeleted && (
-                          <span>(edited)</span>
+              <cf-vstack gap="3">
+                <cf-each
+                  view={roomMainMessagesView}
+                  params={{ roomId: uiState("roomId", "fabrichat-general") }}
+                  key="msgId"
+                  empty={
+                    <p className="cf-muted">No messages yet. Say hello!</p>
+                  }
+                >
+                  {(m: ViewRow<typeof roomMainMessagesView>) => (
+                    <cf-card>
+                      <cf-vstack gap="2">
+                        <cf-hstack justify="between" align="center" gap="2">
+                          <strong>{m.authorAvatar + " " + m.authorName}</strong>
+                          <cf-hstack gap="2" align="center">
+                            <span className="cf-muted">{m.sentAtIso}</span>
+                            {m.editedAtNsec > 0 && !m.isDeleted && (
+                              <cf-badge
+                                variant="outline"
+                                color="neutral"
+                                size="xs"
+                              >
+                                edited
+                              </cf-badge>
+                            )}
+                          </cf-hstack>
+                        </cf-hstack>
+
+                        {m.quotedBody.length > 0 && (
+                          <blockquote>
+                            <strong>{m.quotedAuthorName + ": "}</strong>
+                            <span>{m.quotedBody}</span>
+                          </blockquote>
                         )}
-                      </cf-hstack>
 
-                      {m.quotedBody.length > 0 && (
-                        <blockquote>
-                          <strong>{m.quotedAuthorName + ": "}</strong>
-                          <span>{m.quotedBody}</span>
-                        </blockquote>
-                      )}
+                        <p>{m.body}</p>
 
-                      <p>{m.body}</p>
+                        {m.reactionsSummary.length > 0 && (
+                          <cf-hstack gap="2" align="center" wrap>
+                            <cf-badge
+                              variant="outline"
+                              color="primary"
+                              size="sm"
+                            >
+                              {m.reactionsSummary}
+                            </cf-badge>
+                          </cf-hstack>
+                        )}
 
-                      {m.reactionsSummary.length > 0 && (
-                        <div className="reaction-badges">
-                          <span>{m.reactionsSummary}</span>
-                        </div>
-                      )}
+                        <cf-hstack
+                          justify="between"
+                          align="center"
+                          gap="2"
+                          wrap
+                        >
+                          {m.canReact
+                            ? (
+                              <div
+                                data-ui-pattern={CHAT_REACT_SURFACE}
+                                data-ui-event-integrity={CHAT_REACT_SURFACE}
+                                data-ui-action={CHAT_REACT_ACTION}
+                              >
+                                <cf-hstack gap="1" align="center">
+                                  <cf-button
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={toggleReaction({
+                                      roomId: m.roomId,
+                                      messageId: m.msgId,
+                                      emoji: "👍",
+                                    })}
+                                  >
+                                    👍
+                                  </cf-button>
+                                  <cf-button
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={toggleReaction({
+                                      roomId: m.roomId,
+                                      messageId: m.msgId,
+                                      emoji: "❤️",
+                                    })}
+                                  >
+                                    ❤️
+                                  </cf-button>
+                                  <cf-button
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={toggleReaction({
+                                      roomId: m.roomId,
+                                      messageId: m.msgId,
+                                      emoji: "🎉",
+                                    })}
+                                  >
+                                    🎉
+                                  </cf-button>
+                                  <cf-button
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={toggleReaction({
+                                      roomId: m.roomId,
+                                      messageId: m.msgId,
+                                      emoji: "😂",
+                                    })}
+                                  >
+                                    😂
+                                  </cf-button>
+                                  <cf-button
+                                    color="neutral"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={toggleReaction({
+                                      roomId: m.roomId,
+                                      messageId: m.msgId,
+                                      emoji: "👀",
+                                    })}
+                                  >
+                                    👀
+                                  </cf-button>
+                                </cf-hstack>
+                              </div>
+                            )
+                            : <span />}
 
-                      <cf-hstack>
-                        {m.canReact && (
+                          <cf-hstack gap="1" align="center" wrap>
+                            <cf-button
+                              color="neutral"
+                              variant="outline"
+                              size="sm"
+                              onClick={setUiState({ replyToMsgId: m.msgId })}
+                            >
+                              Reply
+                            </cf-button>
+
+                            <cf-button
+                              color={m.replyCount > 0 ? "primary" : "neutral"}
+                              variant="outline"
+                              size="sm"
+                              onClick={setUiState({
+                                activeThreadRootId: m.msgId,
+                                activeThreadTitle: m.threadTitle,
+                              })}
+                            >
+                              {m.replyCount > 0
+                                ? "Thread (" +
+                                  m.replyCount +
+                                  ") " +
+                                  m.threadTitle
+                                : "Start Thread"}
+                            </cf-button>
+
+                            {m.canEdit && (
+                              <cf-button
+                                color="neutral"
+                                variant="ghost"
+                                size="sm"
+                                onClick={setUiState({
+                                  editingMsgId: m.msgId,
+                                  editDraftBody: m.rawBody,
+                                })}
+                              >
+                                Edit
+                              </cf-button>
+                            )}
+
+                            {m.canDelete && (
+                              <span
+                                data-ui-pattern={CHAT_DELETE_SURFACE}
+                                data-ui-event-integrity={CHAT_DELETE_SURFACE}
+                                data-ui-action={CHAT_DELETE_ACTION}
+                              >
+                                <cf-button
+                                  color="danger"
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={deleteMessage({
+                                    roomId: m.roomId,
+                                    messageId: m.msgId,
+                                  })}
+                                >
+                                  Delete
+                                </cf-button>
+                              </span>
+                            )}
+
+                            {m.canObliterate && (
+                              <span
+                                data-ui-pattern={CHAT_OBLITERATE_SURFACE}
+                                data-ui-event-integrity={CHAT_OBLITERATE_SURFACE}
+                                data-ui-action={CHAT_OBLITERATE_ACTION}
+                              >
+                                <cf-button
+                                  color="danger"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={obliterateMessage({
+                                    roomId: m.roomId,
+                                    messageId: m.msgId,
+                                  })}
+                                >
+                                  Obliterate
+                                </cf-button>
+                              </span>
+                            )}
+                          </cf-hstack>
+                        </cf-hstack>
+
+                        {m.canEdit &&
+                          uiState("editingMsgId", "") === m.msgId && (
                           <div
-                            data-ui-pattern={CHAT_REACT_SURFACE}
-                            data-ui-event-integrity={CHAT_REACT_SURFACE}
-                            data-ui-action={CHAT_REACT_ACTION}
+                            data-ui-pattern={CHAT_EDIT_SURFACE}
+                            data-ui-event-integrity={CHAT_EDIT_SURFACE}
+                            data-ui-action={CHAT_EDIT_ACTION}
                           >
-                            <cf-hstack>
+                            <cf-hstack gap="2" align="center">
+                              <cf-input
+                                placeholder="Edit message..."
+                                value={uiState("editDraftBody", "")}
+                                oncf-input={bindUiState("editDraftBody")}
+                              />
                               <cf-button
-                                onClick={toggleReaction({
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  emoji: "👍",
-                                })}
+                                color="primary"
+                                variant="solid"
+                                size="md"
+                                onClick={editMessage(
+                                  {
+                                    roomId: m.roomId,
+                                    messageId: m.msgId,
+                                    newBody: uiState("editDraftBody", ""),
+                                  },
+                                  {
+                                    clearUiState: [
+                                      "editingMsgId",
+                                      "editDraftBody",
+                                    ],
+                                  },
+                                )}
                               >
-                                👍
+                                Save Edit
                               </cf-button>
                               <cf-button
-                                onClick={toggleReaction({
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  emoji: "❤️",
+                                color="neutral"
+                                variant="outline"
+                                size="md"
+                                onClick={setUiState({
+                                  editingMsgId: "",
+                                  editDraftBody: "",
                                 })}
                               >
-                                ❤️
-                              </cf-button>
-                              <cf-button
-                                onClick={toggleReaction({
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  emoji: "🎉",
-                                })}
-                              >
-                                🎉
-                              </cf-button>
-                              <cf-button
-                                onClick={toggleReaction({
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  emoji: "😂",
-                                })}
-                              >
-                                😂
-                              </cf-button>
-                              <cf-button
-                                onClick={toggleReaction({
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  emoji: "👀",
-                                })}
-                              >
-                                👀
+                                Cancel
                               </cf-button>
                             </cf-hstack>
                           </div>
                         )}
-
-                        <cf-button
-                          onClick={setUiState({ replyToMsgId: m.msgId })}
-                        >
-                          Reply
-                        </cf-button>
-
-                        <cf-button
-                          onClick={setUiState({
-                            activeThreadRootId: m.msgId,
-                            activeThreadTitle: m.threadTitle,
-                          })}
-                        >
-                          {m.replyCount > 0
-                            ? "Thread (" +
-                              m.replyCount +
-                              ") " +
-                              m.threadTitle
-                            : "Start Thread"}
-                        </cf-button>
-
-                        {m.canEdit && (
-                          <cf-button
-                            onClick={setUiState({
-                              editingMsgId: m.msgId,
-                              editDraftBody: m.rawBody,
-                            })}
-                          >
-                            Edit
-                          </cf-button>
-                        )}
-
-                        {m.canDelete && (
-                          <span
-                            data-ui-pattern={CHAT_DELETE_SURFACE}
-                            data-ui-event-integrity={CHAT_DELETE_SURFACE}
-                            data-ui-action={CHAT_DELETE_ACTION}
-                          >
-                            <cf-button
-                              onClick={deleteMessage({
-                                roomId: m.roomId,
-                                messageId: m.msgId,
-                              })}
-                            >
-                              Delete
-                            </cf-button>
-                          </span>
-                        )}
-
-                        {m.canObliterate && (
-                          <span
-                            data-ui-pattern={CHAT_OBLITERATE_SURFACE}
-                            data-ui-event-integrity={CHAT_OBLITERATE_SURFACE}
-                            data-ui-action={CHAT_OBLITERATE_ACTION}
-                          >
-                            <cf-button
-                              onClick={obliterateMessage({
-                                roomId: m.roomId,
-                                messageId: m.msgId,
-                              })}
-                            >
-                              Obliterate
-                            </cf-button>
-                          </span>
-                        )}
-                      </cf-hstack>
-
-                      {m.canEdit && uiState("editingMsgId", "") === m.msgId && (
-                        <div
-                          data-ui-pattern={CHAT_EDIT_SURFACE}
-                          data-ui-event-integrity={CHAT_EDIT_SURFACE}
-                          data-ui-action={CHAT_EDIT_ACTION}
-                        >
-                          <cf-hstack>
-                            <cf-input
-                              placeholder="Edit message..."
-                              value={uiState("editDraftBody", "")}
-                              oncf-input={bindUiState("editDraftBody")}
-                            />
-                            <cf-button
-                              onClick={editMessage(
-                                {
-                                  roomId: m.roomId,
-                                  messageId: m.msgId,
-                                  newBody: uiState("editDraftBody", ""),
-                                },
-                                {
-                                  clearUiState: [
-                                    "editingMsgId",
-                                    "editDraftBody",
-                                  ],
-                                },
-                              )}
-                            >
-                              Save Edit
-                            </cf-button>
-                            <cf-button
-                              onClick={setUiState({
-                                editingMsgId: "",
-                                editDraftBody: "",
-                              })}
-                            >
-                              Cancel
-                            </cf-button>
-                          </cf-hstack>
-                        </div>
-                      )}
-                    </cf-vstack>
-                  </cf-card>
-                )}
-              </cf-each>
+                      </cf-vstack>
+                    </cf-card>
+                  )}
+                </cf-each>
+              </cf-vstack>
             </section>
 
             <footer
@@ -3000,49 +3144,63 @@ export default pattern(() => {
               data-ui-event-integrity={CHAT_SEND_SURFACE}
               data-ui-action={CHAT_SEND_ACTION}
             >
-              {uiState("replyToMsgId", "") !== "" && (
-                <cf-hstack>
-                  <span>
-                    {"Quoting message: " + uiState("replyToMsgId", "")}
-                  </span>
-                  <cf-button onClick={setUiState({ replyToMsgId: "" })}>
-                    Clear Quote
+              <cf-vstack gap="2">
+                {uiState("replyToMsgId", "") !== "" && (
+                  <cf-hstack justify="between" align="center" gap="2">
+                    <span className="cf-muted">
+                      {"Quoting message: " + uiState("replyToMsgId", "")}
+                    </span>
+                    <cf-button
+                      color="neutral"
+                      variant="ghost"
+                      size="sm"
+                      onClick={setUiState({ replyToMsgId: "" })}
+                    >
+                      Clear Quote
+                    </cf-button>
+                  </cf-hstack>
+                )}
+
+                <cf-hstack gap="2" align="end">
+                  <cf-textarea
+                    rows={2}
+                    placeholder="Write a message (mentions like @top/1 are indexed)..."
+                    value={uiState("draftMessageBody", "")}
+                    oncf-input={bindUiState("draftMessageBody")}
+                  />
+                  <cf-button
+                    color="primary"
+                    variant="solid"
+                    size="md"
+                    onClick={sendMessage(
+                      {
+                        roomId: uiState("roomId", "fabrichat-general"),
+                        body: uiState("draftMessageBody", ""),
+                        quotesMsgId: uiState("replyToMsgId", ""),
+                      },
+                      { clearUiState: ["draftMessageBody", "replyToMsgId"] },
+                    )}
+                  >
+                    Send
                   </cf-button>
                 </cf-hstack>
-              )}
-
-              <cf-hstack>
-                <cf-textarea
-                  placeholder="Write a message (mentions like @top/1 are indexed)..."
-                  value={uiState("draftMessageBody", "")}
-                  oncf-input={bindUiState("draftMessageBody")}
-                />
-                <cf-button
-                  onClick={sendMessage(
-                    {
-                      roomId: uiState("roomId", "fabrichat-general"),
-                      body: uiState("draftMessageBody", ""),
-                      quotesMsgId: uiState("replyToMsgId", ""),
-                    },
-                    { clearUiState: ["draftMessageBody", "replyToMsgId"] },
-                  )}
-                >
-                  Send
-                </cf-button>
-              </cf-hstack>
+              </cf-vstack>
             </footer>
           </main>
 
           {uiState("activeThreadRootId", "") !== "" && (
             <aside className="fabrichat-thread-drawer">
-              <cf-vstack>
-                <cf-hstack>
+              <cf-vstack gap="3">
+                <cf-hstack justify="between" align="center" gap="2">
                   <h3>
                     {uiState("activeThreadTitle", "") !== ""
                       ? "Thread: " + uiState("activeThreadTitle", "")
                       : "Thread"}
                   </h3>
                   <cf-button
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
                     onClick={setUiState({
                       activeThreadRootId: "",
                       activeThreadTitle: "",
@@ -3057,13 +3215,16 @@ export default pattern(() => {
                   data-ui-event-integrity={CHAT_RETITLE_SURFACE}
                   data-ui-action={CHAT_RETITLE_ACTION}
                 >
-                  <cf-hstack>
+                  <cf-hstack gap="2" align="center">
                     <cf-input
                       placeholder="Rename thread..."
                       value={uiState("renameThreadTitle", "")}
                       oncf-input={bindUiState("renameThreadTitle")}
                     />
                     <cf-button
+                      color="neutral"
+                      variant="outline"
+                      size="md"
                       onClick={retitleThread(
                         {
                           roomId: uiState("roomId", "fabrichat-general"),
@@ -3078,45 +3239,67 @@ export default pattern(() => {
                   </cf-hstack>
                 </div>
 
-                <cf-each
-                  view={threadMessagesView}
-                  params={{
-                    roomId: uiState("roomId", "fabrichat-general"),
-                    threadRootId: uiState("activeThreadRootId", ""),
-                  }}
-                  key="msgId"
-                  empty={<p>No thread messages.</p>}
-                >
-                  {(tm: ViewRow<typeof threadMessagesView>) => (
-                    <cf-card>
-                      <cf-vstack>
-                        <cf-hstack>
-                          <strong>
-                            {tm.authorAvatar + " " + tm.authorName}
-                          </strong>
-                          {tm.isThreadRoot && <span>Root</span>}
-                        </cf-hstack>
-                        <p>{tm.body}</p>
-                        {tm.reactionsSummary.length > 0 && (
-                          <span>{tm.reactionsSummary}</span>
-                        )}
-                      </cf-vstack>
-                    </cf-card>
-                  )}
-                </cf-each>
+                <cf-vstack gap="2">
+                  <cf-each
+                    view={threadMessagesView}
+                    params={{
+                      roomId: uiState("roomId", "fabrichat-general"),
+                      threadRootId: uiState("activeThreadRootId", ""),
+                    }}
+                    key="msgId"
+                    empty={<p className="cf-muted">No thread messages.</p>}
+                  >
+                    {(tm: ViewRow<typeof threadMessagesView>) => (
+                      <cf-card>
+                        <cf-vstack gap="1">
+                          <cf-hstack justify="between" align="center" gap="2">
+                            <strong>
+                              {tm.authorAvatar + " " + tm.authorName}
+                            </strong>
+                            {tm.isThreadRoot && (
+                              <cf-badge
+                                variant="outline"
+                                color="primary"
+                                size="xs"
+                              >
+                                Root
+                              </cf-badge>
+                            )}
+                          </cf-hstack>
+                          <p>{tm.body}</p>
+                          {tm.reactionsSummary.length > 0 && (
+                            <cf-hstack gap="1" align="center" wrap>
+                              <cf-badge
+                                variant="outline"
+                                color="neutral"
+                                size="xs"
+                              >
+                                {tm.reactionsSummary}
+                              </cf-badge>
+                            </cf-hstack>
+                          )}
+                        </cf-vstack>
+                      </cf-card>
+                    )}
+                  </cf-each>
+                </cf-vstack>
 
                 <div
                   data-ui-pattern={CHAT_SEND_SURFACE}
                   data-ui-event-integrity={CHAT_SEND_SURFACE}
                   data-ui-action={CHAT_SEND_ACTION}
                 >
-                  <cf-hstack>
+                  <cf-hstack gap="2" align="end">
                     <cf-textarea
+                      rows={2}
                       placeholder="Reply in thread..."
                       value={uiState("draftThreadReply", "")}
                       oncf-input={bindUiState("draftThreadReply")}
                     />
                     <cf-button
+                      color="primary"
+                      variant="solid"
+                      size="md"
                       onClick={sendMessage(
                         {
                           roomId: uiState("roomId", "fabrichat-general"),

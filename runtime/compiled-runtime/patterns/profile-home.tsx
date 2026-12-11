@@ -930,17 +930,17 @@ export default pattern(() => {
     [UI]: (
       <cf-theme>
         <cf-screen data-ui-pattern={PROFILE_HOME_OWNER_SURFACE}>
-          <cf-vstack>
+          <cf-vstack gap="3">
             {viewCount(currentViewerProfile) === 0
               ? (
                 <cf-card>
-                  <cf-vstack>
+                  <cf-vstack gap="3">
                     <h2>Create your #profile</h2>
                     <p className="cf-muted">
                       Set up your verified identity face to join Lunch Poll,
                       FabriChat rooms, and Topics discussions.
                     </p>
-                    <cf-hstack>
+                    <cf-hstack gap="2" align="center">
                       <cf-input
                         placeholder="Avatar (e.g. 🙂)"
                         value={uiState("profileDraftAvatar", "🙂")}
@@ -953,13 +953,16 @@ export default pattern(() => {
                       />
                     </cf-hstack>
                     <cf-textarea
+                      rows={3}
                       placeholder="Short bio"
                       value={uiState("profileDraftBio")}
                       oncf-input={bindUiState("profileDraftBio")}
                     />
-                    <cf-hstack>
+                    <cf-hstack gap="2" align="center">
                       <cf-button
-                        className="cf-btn-primary"
+                        color="primary"
+                        variant="solid"
+                        size="md"
                         onClick={createProfile(
                           {
                             name: uiState("profileDraftName"),
@@ -984,20 +987,35 @@ export default pattern(() => {
                 <cf-each view={currentViewerProfile} key="principalDid">
                   {(profile: ViewRow<typeof currentViewerProfile>) => (
                     <cf-card>
-                      <cf-vstack>
-                        <cf-hstack className="cf-row-between">
-                          <cf-hstack>
-                            <cf-avatar>{profile.avatar}</cf-avatar>
-                            <cf-vstack>
+                      <cf-vstack gap="3">
+                        <cf-hstack justify="between" align="center" gap="3">
+                          <cf-hstack
+                            gap="3"
+                            align="center"
+                            className="cf-grow"
+                          >
+                            <cf-avatar
+                              src={profile.avatar}
+                              name={profile.name}
+                              size="lg"
+                            />
+                            <cf-vstack gap="1" align="start">
                               <h2>{profile.name}</h2>
-                              <span className="cf-pill">
+                              <cf-badge
+                                variant="outline"
+                                color="neutral"
+                                size="sm"
+                              >
                                 {profile.principalDid}
-                              </span>
+                              </cf-badge>
                             </cf-vstack>
                           </cf-hstack>
                           {uiState("editingProfile") === "1"
                             ? (
                               <cf-button
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
                                 onClick={setUiState({ editingProfile: "0" })}
                               >
                                 Cancel
@@ -1005,6 +1023,9 @@ export default pattern(() => {
                             )
                             : (
                               <cf-button
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
                                 onClick={setUiState({
                                   editingProfile: "1",
                                   editProfileName: profile.name,
@@ -1020,8 +1041,8 @@ export default pattern(() => {
                           ? <p>{profile.bio}</p>
                           : <p className="cf-muted">No bio added yet.</p>}
                         {uiState("editingProfile") === "1" && (
-                          <cf-vstack>
-                            <cf-hstack>
+                          <cf-vstack gap="2">
+                            <cf-hstack gap="2" align="center">
                               <cf-input
                                 placeholder="Avatar emoji"
                                 value={uiState("editProfileAvatar")}
@@ -1034,13 +1055,16 @@ export default pattern(() => {
                               />
                             </cf-hstack>
                             <cf-textarea
+                              rows={3}
                               placeholder="Bio"
                               value={uiState("editProfileBio")}
                               oncf-input={bindUiState("editProfileBio")}
                             />
-                            <cf-hstack>
+                            <cf-hstack gap="2" align="center">
                               <cf-button
-                                className="cf-btn-primary"
+                                color="primary"
+                                variant="solid"
+                                size="sm"
                                 onClick={editProfile(
                                   {
                                     name: uiState("editProfileName"),
@@ -1065,32 +1089,36 @@ export default pattern(() => {
 
             {viewCount(currentViewerProfile) > 0 && (
               <cf-card>
-                <cf-vstack>
+                <cf-vstack gap="3">
                   <h3>External Links</h3>
-                  <cf-each
-                    view={viewerExternalLinks}
-                    key="id"
-                    empty={
-                      <p className="cf-muted">
-                        No external links attached yet.
-                      </p>
-                    }
-                  >
-                    {(link: ViewRow<typeof viewerExternalLinks>) => (
-                      <cf-hstack className="cf-row-between">
-                        <a href={link.url} target="_blank" rel="noreferrer">
-                          {link.label}
-                        </a>
-                        <cf-button
-                          className="cf-btn-sm"
-                          onClick={removeExternalLink({ linkId: link.id })}
-                        >
-                          Remove
-                        </cf-button>
-                      </cf-hstack>
-                    )}
-                  </cf-each>
-                  <cf-hstack>
+                  <cf-vstack gap="2">
+                    <cf-each
+                      view={viewerExternalLinks}
+                      key="id"
+                      empty={
+                        <p className="cf-muted">
+                          No external links attached yet.
+                        </p>
+                      }
+                    >
+                      {(link: ViewRow<typeof viewerExternalLinks>) => (
+                        <cf-hstack justify="between" align="center" gap="3">
+                          <a href={link.url} target="_blank" rel="noreferrer">
+                            {link.label}
+                          </a>
+                          <cf-button
+                            color="danger"
+                            variant="outline"
+                            size="xs"
+                            onClick={removeExternalLink({ linkId: link.id })}
+                          >
+                            Remove
+                          </cf-button>
+                        </cf-hstack>
+                      )}
+                    </cf-each>
+                  </cf-vstack>
+                  <cf-hstack gap="2" align="center">
                     <cf-input
                       placeholder="Label (e.g. GitHub)"
                       value={uiState("newLinkLabel")}
@@ -1102,6 +1130,9 @@ export default pattern(() => {
                       oncf-input={bindUiState("newLinkUrl")}
                     />
                     <cf-button
+                      color="primary"
+                      variant="solid"
+                      size="md"
                       onClick={addExternalLink(
                         {
                           label: uiState("newLinkLabel"),
@@ -1120,7 +1151,7 @@ export default pattern(() => {
             )}
 
             <cf-card>
-              <cf-vstack>
+              <cf-vstack gap="2">
                 <h3>Verified External Identities</h3>
                 <cf-each
                   view={viewerVerifiedIdentities}
@@ -1132,9 +1163,11 @@ export default pattern(() => {
                   }
                 >
                   {(claim: ViewRow<typeof viewerVerifiedIdentities>) => (
-                    <cf-hstack className="cf-row-between">
-                      <cf-hstack>
-                        <span className="cf-pill">{claim.claimType}</span>
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-hstack gap="2" align="center">
+                        <cf-badge variant="outline" color="primary" size="sm">
+                          {claim.claimType}
+                        </cf-badge>
                         <strong>{claim.claimValue}</strong>
                       </cf-hstack>
                       <span className="cf-muted">{claim.issuerDid}</span>
@@ -1145,12 +1178,14 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card data-ui-pattern={PRIVATE_INBOX_REFUSAL_SURFACE}>
-              <cf-vstack>
-                <cf-hstack className="cf-row-between">
+              <cf-vstack gap="2">
+                <cf-hstack justify="between" align="center" gap="3">
                   <h3>OwnerPrivate ShareInbox ({viewCount(inboxView)})</h3>
                   {viewCount(inboxView) > 0 && (
                     <cf-button
-                      className="cf-btn-sm"
+                      color="danger"
+                      variant="outline"
+                      size="sm"
                       onClick={replaceRefusedPrivateInbox({})}
                     >
                       Clear Private Inbox
@@ -1167,27 +1202,41 @@ export default pattern(() => {
                   }
                 >
                   {(offer: ViewRow<typeof inboxView>) => (
-                    <cf-hstack className="cf-row-between">
-                      <cf-vstack>
-                        <cf-hstack>
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-vstack gap="1" align="start" className="cf-grow">
+                        <cf-hstack gap="2" align="center" wrap>
                           <strong>{offer.title}</strong>
-                          <span className="cf-pill">{offer.kind}</span>
-                          <span className="cf-pill">{offer.status}</span>
+                          <cf-badge variant="outline" color="neutral" size="xs">
+                            {offer.kind}
+                          </cf-badge>
+                          <cf-badge
+                            variant="outline"
+                            color={offer.status === "accepted"
+                              ? "primary"
+                              : "neutral"}
+                            size="xs"
+                          >
+                            {offer.status}
+                          </cf-badge>
                         </cf-hstack>
                         <span className="cf-muted">
                           From {offer.fromPrincipalDid} · {offer.resourceId}
                         </span>
                       </cf-vstack>
                       {offer.status === "pending" && (
-                        <cf-hstack>
+                        <cf-hstack gap="2" align="center">
                           <cf-button
-                            className="cf-btn-primary cf-btn-sm"
+                            color="primary"
+                            variant="solid"
+                            size="sm"
                             onClick={acceptInboxOffer({ offerId: offer.id })}
                           >
                             Accept
                           </cf-button>
                           <cf-button
-                            className="cf-btn-sm"
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
                             onClick={dismissInboxOffer({ offerId: offer.id })}
                           >
                             Dismiss
@@ -1201,32 +1250,44 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card>
-              <cf-vstack>
+              <cf-vstack gap="3">
                 <h3>Space #profile Directory ({viewCount(allProfilesView)})</h3>
-                <cf-each
-                  view={allProfilesView}
-                  key="principalDid"
-                  empty={
-                    <p className="cf-muted">
-                      No public #profile faces published in this space yet.
-                    </p>
-                  }
-                >
-                  {(member: ViewRow<typeof allProfilesView>) => (
-                    <cf-hstack className="cf-row-between">
-                      <cf-hstack>
-                        <cf-avatar>{member.avatar}</cf-avatar>
-                        <cf-vstack>
-                          <strong>{member.name}</strong>
-                          {member.bio && (
-                            <span className="cf-muted">{member.bio}</span>
-                          )}
-                        </cf-vstack>
+                <cf-vstack gap="2">
+                  <cf-each
+                    view={allProfilesView}
+                    key="principalDid"
+                    empty={
+                      <p className="cf-muted">
+                        No public #profile faces published in this space yet.
+                      </p>
+                    }
+                  >
+                    {(member: ViewRow<typeof allProfilesView>) => (
+                      <cf-hstack justify="between" align="center" gap="3">
+                        <cf-hstack
+                          gap="3"
+                          align="center"
+                          className="cf-grow"
+                        >
+                          <cf-avatar
+                            src={member.avatar}
+                            name={member.name}
+                            size="md"
+                          />
+                          <cf-vstack gap="0" align="start">
+                            <strong>{member.name}</strong>
+                            {member.bio && (
+                              <span className="cf-muted">{member.bio}</span>
+                            )}
+                          </cf-vstack>
+                        </cf-hstack>
+                        <cf-badge variant="outline" color="neutral" size="sm">
+                          {member.principalDid}
+                        </cf-badge>
                       </cf-hstack>
-                      <span className="cf-pill">{member.principalDid}</span>
-                    </cf-hstack>
-                  )}
-                </cf-each>
+                    )}
+                  </cf-each>
+                </cf-vstack>
               </cf-vstack>
             </cf-card>
           </cf-vstack>

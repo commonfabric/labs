@@ -45,24 +45,93 @@ const DEMO_STYLES = `
   --cf-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --cf-theme-font-family: var(--cf-sans);
   --cf-theme-mono-font-family: var(--cf-mono);
+  --cf-theme-font-mono: var(--cf-mono);
+  --cf-theme-font-size: 1rem;
+  --cf-theme-border-radius: 0.5rem;
+  --cf-theme-border-radius-sm: 7px;
+  --cf-theme-border-radius-full: 9999px;
+  --cf-theme-animation-duration: 150ms;
   --cf-theme-color-primary: #2563eb;
+  --cf-theme-color-primary-foreground: #ffffff;
   --cf-theme-color-primary-text: #ffffff;
-  --cf-theme-color-secondary: #e2e8f0;
+  --cf-theme-color-primary-pressed: #1d4ed8;
+  --cf-theme-color-primary-soft: rgba(37, 99, 235, 0.18);
+  --cf-theme-color-primary-subtle: rgba(37, 99, 235, 0.10);
+  --cf-theme-color-primary-light: #e0ebff;
+  --cf-theme-color-secondary: #f1f5f9;
+  --cf-theme-color-secondary-foreground: #0f172a;
   --cf-theme-color-secondary-text: #0f172a;
-  --cf-theme-color-accent: #2563eb;
+  --cf-theme-color-accent: #4f46e5;
+  --cf-theme-color-accent-foreground: #ffffff;
   --cf-theme-color-accent-text: #ffffff;
+  --cf-theme-color-accent-pressed: #4338ca;
+  --cf-theme-color-accent-soft: rgba(79, 70, 229, 0.18);
+  --cf-theme-color-accent-subtle: rgba(79, 70, 229, 0.10);
+  --cf-theme-color-brand: #7c3aed;
+  --cf-theme-color-brand-foreground: #ffffff;
+  --cf-theme-color-error: #dc2626;
+  --cf-theme-color-error-foreground: #ffffff;
+  --cf-theme-color-error-surface: #fef2f2;
+  --cf-theme-color-error-light: #fee2e2;
   --cf-theme-color-danger: #dc2626;
   --cf-theme-color-danger-text: #ffffff;
-  --cf-theme-color-background: #f3f5f8;
+  --cf-theme-color-danger-pressed: #b91c1c;
+  --cf-theme-color-danger-soft: rgba(220, 38, 38, 0.18);
+  --cf-theme-color-danger-subtle: rgba(220, 38, 38, 0.08);
+  --cf-theme-color-success: #15803d;
+  --cf-theme-color-success-foreground: #ffffff;
+  --cf-theme-color-success-light: #dcfce7;
+  --cf-theme-color-warning: #d97706;
+  --cf-theme-color-warning-foreground: #ffffff;
+  --cf-theme-color-background: #f8fafc;
   --cf-theme-color-surface: #ffffff;
   --cf-theme-color-surface-subtle: #f8fafc;
-  --cf-theme-color-surface-hover: #f8fafc;
+  --cf-theme-color-surface-hover: #f1f5f9;
+  --cf-theme-color-surface-pressed: rgba(15, 23, 42, 0.08);
+  --cf-theme-color-surface-tertiary: #e2e8f0;
+  --cf-theme-color-surface-disabled: #e2e8f0;
+  --cf-theme-color-surface-inverse: #0f172a;
+  --cf-theme-color-muted: #e2e8f0;
   --cf-theme-color-text: #0f172a;
   --cf-theme-color-text-muted: #64748b;
-  --cf-theme-color-border: #d1d5db;
-  --cf-theme-color-border-muted: #e5e7eb;
-  --cf-theme-border-radius: 10px;
-  --cf-theme-border-radius-sm: 7px;
+  --cf-theme-color-text-secondary: #64748b;
+  --cf-theme-color-text-tertiary: #94a3b8;
+  --cf-theme-color-text-disabled: rgba(15, 23, 42, 0.35);
+  --cf-theme-color-text-on-color-secondary: rgba(255, 255, 255, 0.7);
+  --cf-theme-color-text-on-inverse: #ffffff;
+  --cf-theme-color-text-pressed: #0f172a;
+  --cf-theme-color-border: #cbd5e1;
+  --cf-theme-color-border-muted: #e2e8f0;
+  --cf-theme-color-status-info: #2563eb;
+  --cf-theme-color-status-info-pressed: #1d4ed8;
+  --cf-theme-color-status-info-soft: rgba(37, 99, 235, 0.18);
+  --cf-theme-color-status-info-subtle: rgba(37, 99, 235, 0.10);
+  --cf-theme-color-status-info-foreground: #ffffff;
+  --cf-theme-color-status-success: #15803d;
+  --cf-theme-color-status-success-pressed: #166534;
+  --cf-theme-color-status-success-soft: rgba(21, 128, 61, 0.18);
+  --cf-theme-color-status-success-subtle: rgba(21, 128, 61, 0.10);
+  --cf-theme-color-status-success-foreground: #ffffff;
+  --cf-theme-color-status-warning: #d97706;
+  --cf-theme-color-status-warning-pressed: #b45309;
+  --cf-theme-color-status-warning-soft: rgba(217, 119, 6, 0.18);
+  --cf-theme-color-status-warning-subtle: rgba(217, 119, 6, 0.10);
+  --cf-theme-color-status-warning-foreground: #ffffff;
+  --cf-theme-color-status-error: #dc2626;
+  --cf-theme-color-status-error-pressed: #b91c1c;
+  --cf-theme-color-status-error-soft: rgba(220, 38, 38, 0.18);
+  --cf-theme-color-status-error-subtle: rgba(220, 38, 38, 0.08);
+  --cf-theme-color-status-error-foreground: #ffffff;
+  --cf-theme-background: #f8fafc;
+  --cf-theme-border: #cbd5e1;
+  --cf-theme-border-muted: #e2e8f0;
+  --cf-theme-error: #dc2626;
+  --cf-theme-primary: #2563eb;
+  --cf-theme-success: #15803d;
+  --cf-theme-surface: #ffffff;
+  --cf-theme-surface-hover: #f1f5f9;
+  --cf-theme-text: #0f172a;
+  --cf-theme-text-muted: #64748b;
   --cf-theme-spacing-xs: 0.25rem;
   --cf-theme-spacing-sm: 0.5rem;
   --cf-theme-spacing-md: 0.75rem;
@@ -70,8 +139,14 @@ const DEMO_STYLES = `
   --cf-theme-spacing-xl: 1.5rem;
   --cf-theme-spacing-tight: 0.25rem;
   --cf-theme-spacing-normal: 0.5rem;
-  --cf-theme-spacing-relaxed: 1rem;
-  --cf-theme-spacing-loose: 1.25rem;
+  --cf-theme-spacing-relaxed: 0.75rem;
+  --cf-theme-spacing-loose: 1rem;
+  --cf-theme-spacing-padding-message: 0.875rem;
+  --cf-theme-spacing-padding-code: 0.25rem;
+  --cf-theme-spacing-padding-block: 0.5rem;
+  --cf-theme-spacing: 0.5rem;
+  --cf-theme-spacing-compact: 0.25rem;
+  --cf-theme-padding: 0.5rem;
   --cf-spacing-0: 0px;
   --cf-spacing-1: 0.25rem;
   --cf-spacing-2: 0.5rem;
@@ -80,6 +155,16 @@ const DEMO_STYLES = `
   --cf-spacing-5: 1.25rem;
   --cf-spacing-6: 1.5rem;
   --cf-spacing-8: 2rem;
+  --cf-spacing-10: 2.5rem;
+  --cf-spacing-12: 3rem;
+  --cf-spacing-16: 4rem;
+  --cf-spacing-20: 5rem;
+  --cf-spacing-24: 6rem;
+  --cf-spacing-xs: 0.125rem;
+  --cf-spacing-sm: 0.25rem;
+  --cf-spacing-md: 0.5rem;
+  --cf-spacing-lg: 0.75rem;
+  --cf-spacing-xl: 1rem;
   font-family: var(--cf-sans);
   font-size: 14px;
 }
@@ -371,7 +456,9 @@ cf-vstack,
 cf-vgroup,
 cf-hstack,
 cf-hgroup,
+cf-grid,
 cf-card,
+cf-markdown,
 cf-input,
 cf-textarea,
 cf-select,
@@ -380,9 +467,39 @@ cf-message-input {
   min-width: 0;
 }
 
-cf-hstack > cf-input,
-cf-hgroup > cf-input {
-  flex: 1 1 160px;
+cf-markdown {
+  display: block;
+  max-width: 100%;
+  font-size: 0.9rem;
+  --cf-theme-color-surface: #f1f5f9;
+}
+
+/*
+ * Neutralize the browser UA presentational hint for legacy HTML [align="..."],
+ * which otherwise applies text-align: -webkit-center on <cf-hstack align="center">
+ * and inherits across Shadow DOM into nested stacks, headings, and textareas.
+ */
+:is(cf-hstack, cf-vstack, cf-hgroup, cf-vgroup, cf-grid)[align],
+cf-markdown,
+cf-input,
+cf-textarea,
+cf-select {
+  text-align: start;
+}
+
+:is(cf-hstack, cf-vstack)::part(stack) {
+  width: 100%;
+}
+
+:is(cf-hstack, cf-hgroup) > :is(
+  cf-input,
+  cf-textarea,
+  cf-select,
+  cf-submit-input,
+  cf-message-input
+) {
+  flex: 1 1 180px;
+  width: auto;
 }
 
 cf-vstack:not(:defined),
@@ -436,8 +553,24 @@ cf-card:not(:defined) {
   padding: 0.9rem 1rem;
 }
 
-cf-card > :not([slot]) + :not([slot]) {
+cf-card:not(:defined) > :not([slot]) + :not([slot]) {
   margin-top: 0.6rem;
+}
+
+cf-button {
+  --cf-size-xs-height: 22px;
+  --cf-size-xs-radius: 5px;
+  --cf-size-xs-padding-h: 8px;
+  --cf-size-xs-padding-v: 2px;
+  --cf-size-xs-font-size: 11px;
+  --cf-size-xs-line-height: 15px;
+  --cf-size-sm-height: 28px;
+  --cf-size-sm-radius: 6px;
+  --cf-size-sm-padding-h: 10px;
+  --cf-size-sm-padding-v: 4px;
+  --cf-size-sm-font-size: 12px;
+  --cf-size-md-padding-h: 12px;
+  --cf-size-md-font-size: 13px;
 }
 
 cf-button:not(:defined) {
@@ -538,6 +671,16 @@ cf-select:not(:defined) {
 
 .surface-stage p:last-child {
   margin-bottom: 0;
+}
+
+.surface-stage :is(cf-hstack, cf-hgroup, cf-vstack, cf-vgroup) > :is(
+  h1,
+  h2,
+  h3,
+  h4,
+  p
+) {
+  margin: 0;
 }
 
 .surface-stage ul,
@@ -670,20 +813,20 @@ button:disabled,
 ** Pattern-agnostic utility classes
 */
 
-.cf-stack {
+.cf-stack:not(cf-vstack):not(cf-hstack):not(cf-vgroup):not(cf-hgroup) {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
 }
 
-.cf-row {
+.cf-row:not(cf-vstack):not(cf-hstack):not(cf-vgroup):not(cf-hgroup) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }
 
-.cf-row-between {
+.cf-row-between:not(cf-vstack):not(cf-hstack):not(cf-vgroup):not(cf-hgroup) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -711,8 +854,14 @@ button:disabled,
 }
 
 .cf-grow {
-  flex: 1 1 auto;
+  flex: 1 1 200px;
   min-width: 0;
+}
+
+.cf-feed-scroll {
+  max-height: 70vh;
+  overflow-y: auto;
+  padding-right: 0.25rem;
 }
 
 .cf-panel {
@@ -984,7 +1133,9 @@ const DEMO_CLIENT_SCRIPT = `
     wrap: true,
     reverse: true,
     clickable: true,
-    interactive: true
+    interactive: true,
+    compact: true,
+    streaming: true
   };
 
   var state = {
@@ -1524,20 +1675,28 @@ const DEMO_CLIENT_SCRIPT = `
     return items;
   }
 
+  function setManagedAttr(el, name, val) {
+    if (!el.__cfManagedAttrs) {
+      el.__cfManagedAttrs = Object.create(null);
+    }
+    el.__cfManagedAttrs[name] = true;
+    el.setAttribute(name, val);
+  }
+
   function normalizeCfVariantAndColor(tagLower, el, hasExplicitColor) {
     if (hasExplicitColor) return;
     if (tagLower !== "cf-button" && tagLower !== "cf-badge") return;
     var rawVar = (el.getAttribute("variant") || "").trim().toLowerCase();
     if (!rawVar) return;
     if (rawVar === "secondary" || rawVar === "neutral") {
-      el.setAttribute("color", "neutral");
-      el.setAttribute("variant", "solid");
+      setManagedAttr(el, "color", "neutral");
+      setManagedAttr(el, "variant", "solid");
     } else if (rawVar === "danger" || rawVar === "destructive" || rawVar === "error") {
-      el.setAttribute("color", "danger");
-      el.setAttribute("variant", "solid");
+      setManagedAttr(el, "color", "danger");
+      setManagedAttr(el, "variant", "solid");
     } else if (rawVar === "primary" || rawVar === "accent") {
-      el.setAttribute("color", rawVar);
-      el.setAttribute("variant", "solid");
+      setManagedAttr(el, "color", rawVar);
+      setManagedAttr(el, "variant", "solid");
     }
   }
 
@@ -1718,6 +1877,35 @@ const DEMO_CLIENT_SCRIPT = `
           (viewSnap.reason || "insufficient confidentiality clearance");
         return [refusedBox];
       }
+      if (
+        node.viewParams &&
+        viewSnap &&
+        viewSnap.params &&
+        typeof viewSnap.params === "object"
+      ) {
+        var paramNames = Object.keys(node.viewParams);
+        var paramsStale = false;
+        for (var pIdx = 0; pIdx < paramNames.length; pIdx++) {
+          var pKey = paramNames[pIdx];
+          if (Object.prototype.hasOwnProperty.call(viewSnap.params, pKey)) {
+            var desiredParam = formatUiScalarText(
+              evalUiValueExpr(node.viewParams[pKey], evalCtx)
+            );
+            var snapParam = formatUiScalarText(viewSnap.params[pKey]);
+            if (desiredParam !== snapParam) {
+              paramsStale = true;
+              break;
+            }
+          }
+        }
+        if (paramsStale) {
+          var pendingBox = document.createElement("p");
+          pendingBox.className = "cf-muted";
+          pendingBox.setAttribute("data-pending-view", node.viewName);
+          pendingBox.textContent = "Loading...";
+          return [pendingBox];
+        }
+      }
       var records = (viewSnap && Array.isArray(viewSnap.records))
         ? viewSnap.records
         : [];
@@ -1755,8 +1943,12 @@ const DEMO_CLIENT_SCRIPT = `
           var mountedRowNodes = mountUiNode(rChildren[cIdx], childCtx);
           for (var mIdx = 0; mIdx < mountedRowNodes.length; mIdx++) {
             var rNode = mountedRowNodes[mIdx];
-            if (rNode.nodeType === 1 && !rNode.hasAttribute("data-repeat-key")) {
-              rNode.setAttribute(
+            if (
+              rNode.nodeType === 1 &&
+              !rNode.hasAttribute("data-repeat-key")
+            ) {
+              setManagedAttr(
+                rNode,
                 "data-repeat-key",
                 node.viewName + ":" + rowKeyVal + ":" + cIdx + ":" + mIdx
               );
@@ -1771,11 +1963,12 @@ const DEMO_CLIENT_SCRIPT = `
     if (node.kind === "element") {
       var spec = resolveDomTag(node.tag);
       var el = document.createElement(spec.tag);
+      el.__cfManagedAttrs = Object.create(null);
       if (spec.tag !== String(node.tag).toLowerCase()) {
-        el.setAttribute("data-cf-tag", node.tag);
+        setManagedAttr(el, "data-cf-tag", node.tag);
       }
       if (spec.defaultType && !el.getAttribute("type")) {
-        el.setAttribute("type", spec.defaultType);
+        setManagedAttr(el, "type", spec.defaultType);
       }
 
       var explicitValueAttr = null;
@@ -1820,10 +2013,17 @@ const DEMO_CLIENT_SCRIPT = `
             }
             continue;
           }
+          if (spec.tag === "cf-markdown" && attrName === "content") {
+            var mdText = formatUiScalarText(rawVal);
+            setManagedAttr(el, "content", mdText);
+            el.content = mdText;
+            el.__cfMarkdownContent = mdText;
+            continue;
+          }
           if (BOOLEAN_ATTRS[attrName]) {
             var on = isBooleanTruthyValue(rawVal);
             if (on) {
-              el.setAttribute(attrName, "");
+              setManagedAttr(el, attrName, "");
               if (attrName === "disabled") el.disabled = true;
               if (attrName === "checked") el.checked = true;
               if (attrName === "readonly") el.readOnly = true;
@@ -1835,71 +2035,87 @@ const DEMO_CLIENT_SCRIPT = `
           if (attrName === "href" || attrName === "src" || attrName === "action") {
             var urlStr = formatUiScalarText(rawVal);
             if (urlStr.length > 0 && isSafeUrlValue(urlStr)) {
-              el.setAttribute(attrName, urlStr);
+              setManagedAttr(el, attrName, urlStr);
             }
             continue;
           }
           if (attrName === "value") {
             explicitValueAttr = formatUiScalarText(rawVal);
-            el.setAttribute("value", explicitValueAttr);
+            setManagedAttr(el, "value", explicitValueAttr);
             continue;
           }
           if (rawVal !== null && rawVal !== undefined && rawVal !== false) {
-            el.setAttribute(attrName, formatUiScalarText(rawVal));
+            setManagedAttr(el, attrName, formatUiScalarText(rawVal));
           }
         }
       }
 
       if (classListParts.length > 0) {
         el.className = classListParts.join(" ");
+        el.__cfManagedAttrs["class"] = true;
       }
 
       var joinedClass = " " + el.className + " ";
 
       if (spec.tag === "cf-vstack" && !hasExplicitGap) {
-        el.setAttribute("gap", "3");
+        setManagedAttr(el, "gap", "3");
       } else if (spec.tag === "cf-hstack") {
-        if (!hasExplicitGap) el.setAttribute("gap", "2");
-        if (!hasExplicitAlign) el.setAttribute("align", "center");
-        if (!hasExplicitWrap) el.setAttribute("wrap", "");
+        if (!hasExplicitGap) setManagedAttr(el, "gap", "2");
+        if (!hasExplicitAlign) setManagedAttr(el, "align", "center");
+        if (!hasExplicitWrap) setManagedAttr(el, "wrap", "");
         if (!hasExplicitJustify && joinedClass.indexOf(" cf-row-between ") >= 0) {
-          el.setAttribute("justify", "between");
+          setManagedAttr(el, "justify", "between");
         }
       }
 
       if (spec.tag === "cf-button") {
         if (!hasExplicitSize && joinedClass.indexOf(" cf-btn-sm ") >= 0) {
-          el.setAttribute("size", "sm");
+          setManagedAttr(el, "size", "sm");
+          hasExplicitSize = true;
         }
         if (!hasExplicitVariant && !hasExplicitColor) {
           if (joinedClass.indexOf(" cf-btn-primary ") >= 0) {
-            el.setAttribute("color", "primary");
-            el.setAttribute("variant", "solid");
+            setManagedAttr(el, "color", "primary");
+            setManagedAttr(el, "variant", "solid");
+            hasExplicitColor = true;
+            hasExplicitVariant = true;
           } else if (joinedClass.indexOf(" cf-btn-danger ") >= 0) {
-            el.setAttribute("color", "danger");
-            el.setAttribute("variant", "solid");
+            setManagedAttr(el, "color", "danger");
+            setManagedAttr(el, "variant", "solid");
+            hasExplicitColor = true;
+            hasExplicitVariant = true;
           } else if (joinedClass.indexOf(" cf-btn-ghost ") >= 0) {
-            el.setAttribute("color", "neutral");
-            el.setAttribute("variant", "ghost");
+            setManagedAttr(el, "color", "neutral");
+            setManagedAttr(el, "variant", "ghost");
+            hasExplicitColor = true;
+            hasExplicitVariant = true;
           } else if (joinedClass.indexOf(" cf-btn-secondary ") >= 0) {
-            el.setAttribute("color", "neutral");
-            el.setAttribute("variant", "solid");
+            setManagedAttr(el, "color", "neutral");
+            setManagedAttr(el, "variant", "solid");
+            hasExplicitColor = true;
+            hasExplicitVariant = true;
           }
         }
       }
 
       normalizeCfVariantAndColor(spec.tag, el, hasExplicitColor);
 
+      if (spec.tag === "cf-button") {
+        if (!el.hasAttribute("color")) setManagedAttr(el, "color", "primary");
+        if (!el.hasAttribute("variant")) setManagedAttr(el, "variant", "solid");
+        if (!el.hasAttribute("size")) setManagedAttr(el, "size", "md");
+      }
+
       if (spec.tag === "cf-profile-badge" && !el.hasAttribute("fallback-name")) {
         var viewerName = resolveActiveViewerDisplayName();
         if (viewerName.length > 0) {
-          el.setAttribute("fallback-name", viewerName);
+          setManagedAttr(el, "fallback-name", viewerName);
           el.fallbackName = viewerName;
         }
       }
 
       if (spec.tag === "button" && !hasExplicitType && node.onClick) {
-        el.setAttribute("type", "button");
+        setManagedAttr(el, "type", "button");
       }
 
       var elChildren = node.children || [];
@@ -1917,7 +2133,7 @@ const DEMO_CLIENT_SCRIPT = `
       ) {
         var avatarGlyph = (el.textContent || "").trim();
         if (avatarGlyph.length > 0 && isSafeUrlValue(avatarGlyph)) {
-          el.setAttribute("src", avatarGlyph);
+          setManagedAttr(el, "src", avatarGlyph);
         }
       }
 
@@ -1931,9 +2147,9 @@ const DEMO_CLIENT_SCRIPT = `
 
       var bindKey = node.uiStateBindKey || node.onChangeSetUiStateKey || "";
       if (bindKey.length > 0) {
-        el.setAttribute("data-ui-bind-key", bindKey);
+        setManagedAttr(el, "data-ui-bind-key", bindKey);
         if (evalCtx.repeatScope) {
-          el.setAttribute("data-repeat-scope", evalCtx.repeatScope);
+          setManagedAttr(el, "data-repeat-scope", evalCtx.repeatScope);
         }
       }
 
@@ -1958,7 +2174,7 @@ const DEMO_CLIENT_SCRIPT = `
           el.__cfDesiredValue = boundVal;
           el.value = boundVal;
           if (spec.tag !== "textarea" && spec.tag !== "select") {
-            el.setAttribute("value", boundVal);
+            setManagedAttr(el, "value", boundVal);
           }
         }
       } else if (isCheckboxCtrl) {
@@ -2074,6 +2290,10 @@ const DEMO_CLIENT_SCRIPT = `
     if (!domNode) return "";
     if (domNode.nodeType === 3) return "#text";
     if (domNode.nodeType !== 1) return "#other";
+    var spaceRoot = domNode.getAttribute("data-space-root") || "";
+    if (spaceRoot.length > 0) {
+      return domNode.tagName + "::space::" + spaceRoot;
+    }
     var bindKey = domNode.getAttribute("data-ui-bind-key") || "";
     var repeatScope = domNode.getAttribute("data-repeat-scope") || "";
     var repeatKey = domNode.getAttribute("data-repeat-key") || "";
@@ -2095,15 +2315,39 @@ const DEMO_CLIENT_SCRIPT = `
       (isTextCtrl || isSelectCtrl) && desired.__cfHasBoundValue
     );
 
-    var oldAttrs = existing.attributes;
-    for (var i = oldAttrs.length - 1; i >= 0; i--) {
-      var name = oldAttrs[i].name;
-      if (managesValueProp && name === "value") continue;
-      if (isCheckboxCtrl && name === "checked") continue;
-      if (!desired.hasAttribute(name)) {
-        existing.removeAttribute(name);
+    var prevManaged = existing.__cfManagedAttrs;
+    var nextManaged = desired.__cfManagedAttrs || Object.create(null);
+
+    if (prevManaged) {
+      var prevNames = Object.keys(prevManaged);
+      for (var i = 0; i < prevNames.length; i++) {
+        var name = prevNames[i];
+        if (managesValueProp && name === "value") continue;
+        if (isCheckboxCtrl && name === "checked") continue;
+        if (!nextManaged[name] && existing.hasAttribute(name)) {
+          existing.removeAttribute(name);
+        }
+      }
+    } else {
+      var oldAttrs = existing.attributes;
+      for (var k = oldAttrs.length - 1; k >= 0; k--) {
+        var oldName = oldAttrs[k].name;
+        if (managesValueProp && oldName === "value") continue;
+        if (isCheckboxCtrl && oldName === "checked") continue;
+        if (
+          oldName === "role" ||
+          oldName === "tabindex" ||
+          oldName === "exportparts" ||
+          oldName.indexOf("aria-") === 0
+        ) {
+          continue;
+        }
+        if (!desired.hasAttribute(oldName)) {
+          existing.removeAttribute(oldName);
+        }
       }
     }
+
     var newAttrs = desired.attributes;
     for (var j = 0; j < newAttrs.length; j++) {
       var attr = newAttrs[j];
@@ -2113,6 +2357,7 @@ const DEMO_CLIENT_SCRIPT = `
         existing.setAttribute(attr.name, attr.value);
       }
     }
+    existing.__cfManagedAttrs = nextManaged;
 
     if (tagLower === "cf-theme" && desired.__cfThemeObj) {
       existing.theme = desired.__cfThemeObj;
@@ -2120,6 +2365,15 @@ const DEMO_CLIENT_SCRIPT = `
     }
     if (tagLower === "cf-profile-badge" && desired.hasAttribute("fallback-name")) {
       existing.fallbackName = desired.getAttribute("fallback-name");
+    }
+    if (tagLower === "cf-markdown") {
+      var nextMd = Object.prototype.hasOwnProperty.call(desired, "__cfMarkdownContent")
+        ? desired.__cfMarkdownContent
+        : (desired.getAttribute("content") || "");
+      if (existing.content !== nextMd) {
+        existing.content = nextMd;
+      }
+      existing.__cfMarkdownContent = nextMd;
     }
 
     existing.__cfHandlers = desired.__cfHandlers;
@@ -2168,9 +2422,18 @@ const DEMO_CLIENT_SCRIPT = `
       var desiredSelectVal = (isNativeSelect || isCfSelect)
         ? (desired.__cfHasBoundValue ? desired.__cfDesiredValue : desired.value)
         : "";
+      var hadGeneratedButtonLabel = tagLower === "cf-button" &&
+        !(desired.__cfManagedAttrs && desired.__cfManagedAttrs["aria-label"]) &&
+        existing.getAttribute("aria-label") === (existing.textContent || "").trim();
       syncElementAttributes(existing, desired);
       var nextChildren = Array.prototype.slice.call(desired.childNodes);
       reconcileChildren(existing, nextChildren);
+      if (hadGeneratedButtonLabel) {
+        var nextBtnText = (existing.textContent || "").trim();
+        if (nextBtnText.length > 0) {
+          existing.setAttribute("aria-label", nextBtnText);
+        }
+      }
       if (isCfSelect && Array.isArray(desired.__cfSelectItems)) {
         existing.items = desired.__cfSelectItems;
         existing.__cfSelectItems = desired.__cfSelectItems;
@@ -2285,6 +2548,17 @@ const DEMO_CLIENT_SCRIPT = `
     var desiredNodes = snapshot.uiTree
       ? mountUiNode(snapshot.uiTree, evalCtx)
       : renderFallbackDataInspector(snapshot);
+
+    for (var rIdx = 0; rIdx < desiredNodes.length; rIdx++) {
+      var rootEl = desiredNodes[rIdx];
+      if (rootEl && rootEl.nodeType === 1) {
+        setManagedAttr(
+          rootEl,
+          "data-space-root",
+          String(snapshot.spaceId || "") + ":" + rIdx
+        );
+      }
+    }
 
     reconcileChildren(els.surfaceMount, desiredNodes);
     renderSkipAuditBanner(snapshot);
@@ -2925,7 +3199,10 @@ const DEMO_CLIENT_SCRIPT = `
     typeof customElements !== "undefined" &&
     typeof customElements.whenDefined === "function"
   ) {
-    customElements.whenDefined("cf-button").then(function () {
+    Promise.all([
+      customElements.whenDefined("cf-button"),
+      customElements.whenDefined("cf-markdown")
+    ]).then(function () {
       if (state.currentSnapshot) {
         renderCurrentSnapshot();
       }

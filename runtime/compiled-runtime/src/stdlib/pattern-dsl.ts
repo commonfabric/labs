@@ -765,6 +765,25 @@ export function viewCount(_view: CompiledViewRef): number {
   return forbidDirectHostExecution("viewCount");
 }
 
+/**
+ * Compile-time attribute contract for `<cf-markdown>` elements in compiled
+ * pattern JSX. Global `JSX.IntrinsicElements["cf-markdown"]` is supplied by
+ * `@commonfabric/html`'s `jsx.d.ts` alongside the rest of the `cf-*` suite.
+ */
+export interface CfMarkdownIntrinsicProps {
+  /** Markdown document string rendered inside `<cf-markdown>`. */
+  readonly content?: string;
+
+  /** Reduces paragraph spacing for compact list or comment display. */
+  readonly compact?: boolean;
+
+  /** Visual variant (`"default"` or `"inverse"`). */
+  readonly variant?: "default" | "inverse";
+
+  /** Displays a streaming cursor indicator at the end of the content. */
+  readonly streaming?: boolean;
+}
+
 declare global {
   namespace JSX {
     interface IntrinsicElements {

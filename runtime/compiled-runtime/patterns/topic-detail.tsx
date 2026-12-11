@@ -640,29 +640,48 @@ export default pattern(() => {
           data-ui-pattern="TopicDetail"
           data-ui-action="AddComment"
         >
-          <cf-profile-badge $profile={profileWish.result} />
-          <cf-vstack>
-            <cf-each
-              view={activeTopicComments}
-              params={{ topicId: uiState("topicId", "top/1") }}
-              key="commentId"
-              empty={<p>No comments yet.</p>}
-            >
-              {(cmt: ViewRow<typeof activeTopicComments>) => (
-                <cf-card>
-                  <strong>{cmt.authorAvatar + " " + cmt.authorName}</strong>
-                  <p>{cmt.body}</p>
-                </cf-card>
-              )}
-            </cf-each>
+          <cf-hstack justify="between" align="center" gap="3">
+            <cf-profile-badge $profile={profileWish.result} />
+            <cf-badge variant="outline" color="neutral" size="sm">
+              {uiState("topicId", "top/1")}
+            </cf-badge>
+          </cf-hstack>
+          <cf-vstack gap="3">
+            <cf-vstack gap="2">
+              <cf-each
+                view={activeTopicComments}
+                params={{ topicId: uiState("topicId", "top/1") }}
+                key="commentId"
+                empty={<p className="cf-muted">No comments yet.</p>}
+              >
+                {(cmt: ViewRow<typeof activeTopicComments>) => (
+                  <cf-card>
+                    <cf-vstack gap="1">
+                      <cf-hstack justify="between" align="center" gap="2">
+                        <strong>
+                          {(cmt.authorAvatar ? cmt.authorAvatar + " " : "") +
+                            cmt.authorName}
+                        </strong>
+                        <span className="cf-muted">{cmt.createdAt}</span>
+                      </cf-hstack>
+                      <cf-markdown content={cmt.body} compact />
+                    </cf-vstack>
+                  </cf-card>
+                )}
+              </cf-each>
+            </cf-vstack>
 
-            <cf-hstack>
+            <cf-hstack gap="2" align="end">
               <cf-textarea
+                rows={2}
                 placeholder="Write a comment..."
                 value={uiState("commentBody", "")}
                 oncf-input={bindUiState("commentBody")}
               />
               <cf-button
+                color="primary"
+                variant="solid"
+                size="md"
                 onClick={detailAddComment(
                   {
                     topicId: uiState("topicId", "top/1"),
@@ -676,24 +695,31 @@ export default pattern(() => {
             </cf-hstack>
 
             <section aria-label="Referenced by">
-              <h4>Referenced by</h4>
-              <cf-each
-                view={topicInboundRefsView}
-                params={{ topicId: uiState("topicId", "top/1") }}
-                key="stmtId"
-                empty={<p>No backlinks.</p>}
-              >
-                {(ref: ViewRow<typeof topicInboundRefsView>) => (
-                  <cf-hstack>
-                    <cf-button
-                      onClick={setUiState({ topicId: ref.sourceTopicId })}
-                    >
-                      {ref.sourceTopicId + " — " + ref.sourceTitle}
-                    </cf-button>
-                    <span>{ref.excerpt}</span>
-                  </cf-hstack>
-                )}
-              </cf-each>
+              <cf-card>
+                <cf-vstack gap="2">
+                  <h4>Referenced by</h4>
+                  <cf-each
+                    view={topicInboundRefsView}
+                    params={{ topicId: uiState("topicId", "top/1") }}
+                    key="stmtId"
+                    empty={<p className="cf-muted">No backlinks.</p>}
+                  >
+                    {(ref: ViewRow<typeof topicInboundRefsView>) => (
+                      <cf-hstack gap="2" align="center" wrap>
+                        <cf-button
+                          color="neutral"
+                          variant="outline"
+                          size="sm"
+                          onClick={setUiState({ topicId: ref.sourceTopicId })}
+                        >
+                          {ref.sourceTopicId + " — " + ref.sourceTitle}
+                        </cf-button>
+                        <span className="cf-muted">{ref.excerpt}</span>
+                      </cf-hstack>
+                    )}
+                  </cf-each>
+                </cf-vstack>
+              </cf-card>
             </section>
           </cf-vstack>
         </cf-screen>

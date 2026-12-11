@@ -1818,100 +1818,155 @@ export default pattern(() => {
           data-ui-pattern="TopicsBoard"
           data-ui-action="AddTopic"
         >
-          <cf-hstack>
+          <cf-hstack justify="between" align="center" gap="3">
             <cf-profile-badge $profile={profileWish.result} />
-            <span>{"Active Topics: " + viewCount(activeTopicsWindow)}</span>
+            <cf-badge variant="outline" color="neutral" size="sm">
+              {"Active Topics: " + viewCount(activeTopicsWindow)}
+            </cf-badge>
           </cf-hstack>
 
           {uiState("viewMode", "board") === "board"
             ? (
-              <cf-vstack>
+              <cf-vstack gap="3">
                 <cf-card>
-                  <h3>New Topic</h3>
-                  <cf-input
-                    placeholder="Topic title"
-                    value={uiState("newTopicTitle", "")}
-                    oncf-input={bindUiState("newTopicTitle")}
-                  />
-                  <cf-textarea
-                    placeholder="Living-document Markdown body (mention @top/1 to cross-link)"
-                    value={uiState("newTopicBody", "")}
-                    oncf-input={bindUiState("newTopicBody")}
-                  />
-                  <cf-hstack>
-                    <cf-button
-                      onClick={setUiState({
-                        newTopicTeamOnly:
-                          uiState("newTopicTeamOnly", "false") === "true"
-                            ? "false"
-                            : "true",
-                      })}
-                    >
-                      {uiState("newTopicTeamOnly", "false") === "true"
-                        ? "Visibility: TeamEng Only"
-                        : "Visibility: Public"}
-                    </cf-button>
-                    <cf-button
-                      onClick={submitTopic(
-                        {
-                          title: uiState("newTopicTitle", ""),
-                          body: uiState("newTopicBody", ""),
-                          isTeamOnly:
-                            uiState("newTopicTeamOnly", "false") === "true",
-                        },
-                        {
-                          clearUiState: ["newTopicTitle", "newTopicBody"],
-                          setUiStateAfter: { newTopicTeamOnly: "false" },
-                        },
-                      )}
-                    >
-                      Submit Topic
-                    </cf-button>
-                  </cf-hstack>
+                  <cf-vstack gap="3">
+                    <h3>New Topic</h3>
+                    <cf-input
+                      placeholder="Topic title"
+                      value={uiState("newTopicTitle", "")}
+                      oncf-input={bindUiState("newTopicTitle")}
+                    />
+                    <cf-textarea
+                      rows={3}
+                      placeholder="Living-document Markdown body (mention @top/1 to cross-link)"
+                      value={uiState("newTopicBody", "")}
+                      oncf-input={bindUiState("newTopicBody")}
+                    />
+                    <cf-hstack justify="between" align="center" gap="2">
+                      <cf-button
+                        color={uiState("newTopicTeamOnly", "false") === "true"
+                          ? "accent"
+                          : "neutral"}
+                        variant="outline"
+                        size="sm"
+                        onClick={setUiState({
+                          newTopicTeamOnly:
+                            uiState("newTopicTeamOnly", "false") === "true"
+                              ? "false"
+                              : "true",
+                        })}
+                      >
+                        {uiState("newTopicTeamOnly", "false") === "true"
+                          ? "Visibility: TeamEng Only"
+                          : "Visibility: Public"}
+                      </cf-button>
+                      <cf-button
+                        color="primary"
+                        variant="solid"
+                        size="sm"
+                        onClick={submitTopic(
+                          {
+                            title: uiState("newTopicTitle", ""),
+                            body: uiState("newTopicBody", ""),
+                            isTeamOnly:
+                              uiState("newTopicTeamOnly", "false") === "true",
+                          },
+                          {
+                            clearUiState: ["newTopicTitle", "newTopicBody"],
+                            setUiStateAfter: { newTopicTeamOnly: "false" },
+                          },
+                        )}
+                      >
+                        Submit Topic
+                      </cf-button>
+                    </cf-hstack>
+                  </cf-vstack>
                 </cf-card>
 
-                <cf-each
-                  view={activeTopicsWindow}
-                  key="entityId"
-                  empty={<p>No topics filed yet.</p>}
-                >
-                  {(row: ViewRow<typeof activeTopicsWindow>) => (
-                    <cf-card>
-                      <cf-hstack>
-                        <strong>{row.displayId}</strong>
-                        {row.isTeamOnly && <span>TeamEng</span>}
-                        <span>{row.authorAvatar + " " + row.authorName}</span>
-                      </cf-hstack>
-                      <h4>{row.title}</h4>
-                      <p>{row.snippet}</p>
-                      <cf-hstack>
-                        <span>
-                          {row.commentCount +
-                            " comments · " +
-                            row.linkCount +
-                            " links"}
-                        </span>
-                        <cf-button
-                          onClick={setUiState({
-                            selectedTopicId: row.displayId,
-                            viewMode: "detail",
-                            editingTitle: "",
-                            editingBody: "",
-                            editingCommentId: "",
-                          })}
-                        >
-                          Open
-                        </cf-button>
-                      </cf-hstack>
-                    </cf-card>
-                  )}
-                </cf-each>
+                <div className="cf-feed-scroll">
+                  <cf-vstack gap="3">
+                    <cf-each
+                      view={activeTopicsWindow}
+                      key="entityId"
+                      empty={<p className="cf-muted">No topics filed yet.</p>}
+                    >
+                      {(row: ViewRow<typeof activeTopicsWindow>) => (
+                        <cf-card>
+                          <cf-vstack gap="2">
+                            <cf-hstack
+                              justify="between"
+                              align="center"
+                              gap="2"
+                            >
+                              <cf-hstack gap="2" align="center">
+                                <cf-badge
+                                  variant="solid"
+                                  color="neutral"
+                                  size="sm"
+                                >
+                                  {row.displayId}
+                                </cf-badge>
+                                {row.isTeamOnly && (
+                                  <cf-badge
+                                    variant="outline"
+                                    color="primary"
+                                    size="xs"
+                                  >
+                                    TeamEng
+                                  </cf-badge>
+                                )}
+                                <span className="cf-muted">
+                                  {(row.authorAvatar
+                                    ? row.authorAvatar + " "
+                                    : "") + row.authorName}
+                                </span>
+                              </cf-hstack>
+                            </cf-hstack>
+                            <h4>{row.title}</h4>
+                            {row.snippet && (
+                              <p className="cf-muted">{row.snippet}</p>
+                            )}
+                            <cf-hstack
+                              justify="between"
+                              align="center"
+                              gap="3"
+                            >
+                              <span className="cf-muted">
+                                {row.commentCount +
+                                  " comments · " +
+                                  row.linkCount +
+                                  " links"}
+                              </span>
+                              <cf-button
+                                variant="outline"
+                                color="neutral"
+                                size="sm"
+                                onClick={setUiState({
+                                  selectedTopicId: row.displayId,
+                                  viewMode: "detail",
+                                  editingTitle: "",
+                                  editingBody: "",
+                                  editingCommentId: "",
+                                })}
+                              >
+                                Open
+                              </cf-button>
+                            </cf-hstack>
+                          </cf-vstack>
+                        </cf-card>
+                      )}
+                    </cf-each>
+                  </cf-vstack>
+                </div>
               </cf-vstack>
             )
             : (
-              <cf-vstack>
-                <cf-hstack>
+              <cf-vstack gap="3">
+                <cf-hstack justify="between" align="center" gap="2">
                   <cf-button
+                    color="neutral"
+                    variant="outline"
+                    size="sm"
                     onClick={setUiState({
                       viewMode: "board",
                       editingTitle: "",
@@ -1921,323 +1976,459 @@ export default pattern(() => {
                   >
                     ← All Topics
                   </cf-button>
-                  <span>{uiState("selectedTopicId", "top/1")}</span>
+                  <cf-badge variant="solid" color="neutral" size="sm">
+                    {uiState("selectedTopicId", "top/1")}
+                  </cf-badge>
                 </cf-hstack>
 
                 <cf-each
                   view={selectedTopicView}
                   params={{ topicId: uiState("selectedTopicId", "top/1") }}
                   key="entityId"
-                  empty={<p>Topic not found or requires clearance.</p>}
+                  empty={
+                    <p className="cf-muted">
+                      Topic not found or requires clearance.
+                    </p>
+                  }
                 >
                   {(topic: ViewRow<typeof selectedTopicView>) => (
                     <cf-card>
-                      <cf-hstack>
-                        <strong>{topic.displayId}</strong>
-                        {topic.isTeamOnly && <span>TeamEng</span>}
-                        <span>
-                          {topic.authorAvatar + " " + topic.authorName}
-                        </span>
-                      </cf-hstack>
-                      <h2>{topic.title}</h2>
-                      <cf-hstack>
-                        <cf-input
-                          placeholder="Rename topic title"
-                          value={uiState("renameTitleDraft", "")}
-                          oncf-input={bindUiState("renameTitleDraft")}
-                        />
-                        <cf-button
-                          onClick={setTitle(
-                            {
-                              topicId: topic.entityId,
-                              title: uiState("renameTitleDraft", ""),
-                            },
-                            { clearUiState: ["renameTitleDraft"] },
+                      <cf-vstack gap="3">
+                        <cf-hstack gap="2" align="center" wrap>
+                          <cf-badge variant="solid" color="neutral" size="sm">
+                            {topic.displayId}
+                          </cf-badge>
+                          {topic.isTeamOnly && (
+                            <cf-badge
+                              variant="outline"
+                              color="primary"
+                              size="sm"
+                            >
+                              TeamEng
+                            </cf-badge>
                           )}
-                        >
-                          Rename
-                        </cf-button>
-                      </cf-hstack>
+                          <span className="cf-muted">
+                            {(topic.authorAvatar
+                              ? topic.authorAvatar + " "
+                              : "") + topic.authorName}
+                          </span>
+                        </cf-hstack>
+                        <h2>{topic.title}</h2>
+                        <cf-hstack gap="2" align="center">
+                          <cf-input
+                            placeholder="Rename topic title"
+                            value={uiState("renameTitleDraft", "")}
+                            oncf-input={bindUiState("renameTitleDraft")}
+                          />
+                          <cf-button
+                            color="neutral"
+                            variant="outline"
+                            size="md"
+                            onClick={setTitle(
+                              {
+                                topicId: topic.entityId,
+                                title: uiState("renameTitleDraft", ""),
+                              },
+                              { clearUiState: ["renameTitleDraft"] },
+                            )}
+                          >
+                            Rename
+                          </cf-button>
+                        </cf-hstack>
 
-                      <article>{topic.body}</article>
-                      <cf-vstack>
-                        <cf-textarea
-                          placeholder="Update living-document Markdown body..."
-                          value={uiState("editBodyDraft", "")}
-                          oncf-input={bindUiState("editBodyDraft")}
-                        />
-                        <cf-button
-                          onClick={setBody(
-                            {
-                              topicId: topic.entityId,
-                              body: uiState("editBodyDraft", ""),
-                            },
-                            { clearUiState: ["editBodyDraft"] },
-                          )}
-                        >
-                          Save Body
-                        </cf-button>
+                        <cf-markdown content={topic.body} />
+                        <cf-vstack gap="2">
+                          <cf-textarea
+                            rows={4}
+                            placeholder="Update living-document Markdown body..."
+                            value={uiState("editBodyDraft", "")}
+                            oncf-input={bindUiState("editBodyDraft")}
+                          />
+                          <cf-hstack justify="end" align="center">
+                            <cf-button
+                              color="primary"
+                              variant="solid"
+                              size="sm"
+                              onClick={setBody(
+                                {
+                                  topicId: topic.entityId,
+                                  body: uiState("editBodyDraft", ""),
+                                },
+                                { clearUiState: ["editBodyDraft"] },
+                              )}
+                            >
+                              Save Body
+                            </cf-button>
+                          </cf-hstack>
+                        </cf-vstack>
                       </cf-vstack>
                     </cf-card>
                   )}
                 </cf-each>
 
                 <cf-card>
-                  <h3>Attached Links</h3>
-                  <cf-each
-                    view={topicLinksView}
-                    params={{ topicId: uiState("selectedTopicId", "top/1") }}
-                    key="linkId"
-                    empty={<p>No links attached.</p>}
-                  >
-                    {(lnk: ViewRow<typeof topicLinksView>) => (
-                      <cf-hstack>
-                        <span>{"[" + lnk.kind + "] "}</span>
-                        <a href={lnk.url}>{lnk.label}</a>
-                        <span>{"by " + lnk.addedByName}</span>
-                        <cf-button
-                          onClick={removeLink({
-                            topicId: uiState("selectedTopicId", "top/1"),
-                            linkId: lnk.linkId,
-                          })}
-                        >
-                          Remove
-                        </cf-button>
-                      </cf-hstack>
-                    )}
-                  </cf-each>
-                  <cf-hstack>
-                    <cf-input
-                      placeholder="Kind (pr, doc, web)"
-                      value={uiState("newLinkKind", "")}
-                      oncf-input={bindUiState("newLinkKind")}
-                    />
-                    <cf-input
-                      placeholder="https://..."
-                      value={uiState("newLinkUrl", "")}
-                      oncf-input={bindUiState("newLinkUrl")}
-                    />
-                    <cf-input
-                      placeholder="Label"
-                      value={uiState("newLinkLabel", "")}
-                      oncf-input={bindUiState("newLinkLabel")}
-                    />
-                    <cf-button
-                      onClick={addLink(
-                        {
+                  <cf-vstack gap="3">
+                    <h3>Attached Links</h3>
+                    <cf-vstack gap="2">
+                      <cf-each
+                        view={topicLinksView}
+                        params={{
                           topicId: uiState("selectedTopicId", "top/1"),
-                          kind: uiState("newLinkKind", ""),
-                          url: uiState("newLinkUrl", ""),
-                          label: uiState("newLinkLabel", ""),
-                        },
-                        {
-                          clearUiState: [
-                            "newLinkKind",
-                            "newLinkUrl",
-                            "newLinkLabel",
-                          ],
-                        },
-                      )}
-                    >
-                      Attach Link
-                    </cf-button>
-                  </cf-hstack>
-                </cf-card>
-
-                <cf-card>
-                  <h3>Thread Comments</h3>
-                  <cf-each
-                    view={topicCommentsView}
-                    params={{ topicId: uiState("selectedTopicId", "top/1") }}
-                    key="commentId"
-                    empty={<p>No comments yet.</p>}
-                  >
-                    {(cmt: ViewRow<typeof topicCommentsView>) => (
-                      <cf-vstack>
-                        <cf-hstack>
-                          <strong>
-                            {cmt.authorAvatar + " " + cmt.authorName}
-                          </strong>
-                          <span>{cmt.createdAt}</span>
-                          {cmt.editedAt !== "" && <span>(edited)</span>}
-                        </cf-hstack>
-                        <p>{cmt.body}</p>
-                        <cf-hstack>
-                          {cmt.canEdit && (
+                        }}
+                        key="linkId"
+                        empty={<p className="cf-muted">No links attached.</p>}
+                      >
+                        {(lnk: ViewRow<typeof topicLinksView>) => (
+                          <cf-hstack justify="between" align="center" gap="3">
+                            <cf-hstack
+                              gap="2"
+                              align="center"
+                              className="cf-grow"
+                            >
+                              <cf-badge
+                                variant="outline"
+                                color="neutral"
+                                size="xs"
+                              >
+                                {lnk.kind}
+                              </cf-badge>
+                              <a href={lnk.url}>{lnk.label}</a>
+                              <span className="cf-muted">
+                                {"by " + lnk.addedByName}
+                              </span>
+                            </cf-hstack>
                             <cf-button
-                              onClick={setUiState({
-                                editingCommentId: cmt.commentId,
-                                editCommentDraft: cmt.body,
+                              color="danger"
+                              variant="outline"
+                              size="xs"
+                              onClick={removeLink({
+                                topicId: uiState("selectedTopicId", "top/1"),
+                                linkId: lnk.linkId,
                               })}
                             >
-                              Edit
+                              Remove
                             </cf-button>
-                          )}
-                          <cf-button
-                            onClick={removeComment({
-                              topicId: uiState("selectedTopicId", "top/1"),
-                              commentId: cmt.commentId,
-                            })}
-                          >
-                            Remove
-                          </cf-button>
-                        </cf-hstack>
-                      </cf-vstack>
-                    )}
-                  </cf-each>
-
-                  {uiState("editingCommentId", "") !== "" && (
-                    <cf-hstack>
+                          </cf-hstack>
+                        )}
+                      </cf-each>
+                    </cf-vstack>
+                    <cf-hstack gap="2" align="center">
                       <cf-input
-                        placeholder="Edited comment text"
-                        value={uiState("editCommentDraft", "")}
-                        oncf-input={bindUiState("editCommentDraft")}
+                        placeholder="Kind (pr, doc, web)"
+                        value={uiState("newLinkKind", "")}
+                        oncf-input={bindUiState("newLinkKind")}
+                      />
+                      <cf-input
+                        placeholder="https://..."
+                        value={uiState("newLinkUrl", "")}
+                        oncf-input={bindUiState("newLinkUrl")}
+                      />
+                      <cf-input
+                        placeholder="Label"
+                        value={uiState("newLinkLabel", "")}
+                        oncf-input={bindUiState("newLinkLabel")}
                       />
                       <cf-button
-                        onClick={editComment(
+                        color="primary"
+                        variant="solid"
+                        size="md"
+                        onClick={addLink(
                           {
                             topicId: uiState("selectedTopicId", "top/1"),
-                            commentId: uiState("editingCommentId", ""),
-                            body: uiState("editCommentDraft", ""),
+                            kind: uiState("newLinkKind", ""),
+                            url: uiState("newLinkUrl", ""),
+                            label: uiState("newLinkLabel", ""),
                           },
                           {
                             clearUiState: [
-                              "editingCommentId",
-                              "editCommentDraft",
+                              "newLinkKind",
+                              "newLinkUrl",
+                              "newLinkLabel",
                             ],
                           },
                         )}
                       >
-                        Save Comment Edit
+                        Attach Link
                       </cf-button>
                     </cf-hstack>
-                  )}
-
-                  <cf-hstack>
-                    <cf-textarea
-                      placeholder="Add a progress comment (supports @top/N mentions)..."
-                      value={uiState("newCommentBody", "")}
-                      oncf-input={bindUiState("newCommentBody")}
-                    />
-                    <cf-button
-                      onClick={addComment(
-                        {
-                          topicId: uiState("selectedTopicId", "top/1"),
-                          body: uiState("newCommentBody", ""),
-                        },
-                        { clearUiState: ["newCommentBody"] },
-                      )}
-                    >
-                      Post Comment
-                    </cf-button>
-                  </cf-hstack>
+                  </cf-vstack>
                 </cf-card>
 
                 <cf-card>
-                  <h3>Outbound References</h3>
-                  <cf-each
-                    view={topicOutboundRefsView}
-                    params={{ topicId: uiState("selectedTopicId", "top/1") }}
-                    key="stmtId"
-                    empty={<p>No outbound references.</p>}
-                  >
-                    {(ref: ViewRow<typeof topicOutboundRefsView>) => (
-                      <cf-hstack>
-                        <cf-button
-                          onClick={setUiState({
-                            selectedTopicId: ref.targetTopicId,
-                          })}
-                        >
-                          {ref.targetTopicId}
-                        </cf-button>
-                        <span>{"(" + ref.stmtKind + ") " + ref.excerpt}</span>
-                        {ref.canRetract && (
-                          <cf-button
-                            onClick={unmentionTopic({
-                              sourceTopicId: uiState(
-                                "selectedTopicId",
-                                "top/1",
-                              ),
-                              targetTopicId: ref.targetTopicId,
-                            })}
-                          >
-                            Unmention
-                          </cf-button>
+                  <cf-vstack gap="3">
+                    <h3>Thread Comments</h3>
+                    <cf-vstack gap="2">
+                      <cf-each
+                        view={topicCommentsView}
+                        params={{
+                          topicId: uiState("selectedTopicId", "top/1"),
+                        }}
+                        key="commentId"
+                        empty={<p className="cf-muted">No comments yet.</p>}
+                      >
+                        {(cmt: ViewRow<typeof topicCommentsView>) => (
+                          <cf-card>
+                            <cf-vstack gap="2">
+                              <cf-hstack
+                                justify="between"
+                                align="center"
+                                gap="2"
+                              >
+                                <strong>
+                                  {(cmt.authorAvatar
+                                    ? cmt.authorAvatar + " "
+                                    : "") + cmt.authorName}
+                                </strong>
+                                <cf-hstack gap="2" align="center">
+                                  <span className="cf-muted">
+                                    {cmt.createdAt}
+                                  </span>
+                                  {cmt.editedAt !== "" && (
+                                    <cf-badge
+                                      variant="outline"
+                                      color="neutral"
+                                      size="xs"
+                                    >
+                                      edited
+                                    </cf-badge>
+                                  )}
+                                </cf-hstack>
+                              </cf-hstack>
+                              <cf-markdown content={cmt.body} compact />
+                              <cf-hstack gap="2" align="center">
+                                {cmt.canEdit && (
+                                  <cf-button
+                                    color="neutral"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={setUiState({
+                                      editingCommentId: cmt.commentId,
+                                      editCommentDraft: cmt.body,
+                                    })}
+                                  >
+                                    Edit
+                                  </cf-button>
+                                )}
+                                <cf-button
+                                  color="danger"
+                                  variant="ghost"
+                                  size="sm"
+                                  onClick={removeComment({
+                                    topicId: uiState(
+                                      "selectedTopicId",
+                                      "top/1",
+                                    ),
+                                    commentId: cmt.commentId,
+                                  })}
+                                >
+                                  Remove
+                                </cf-button>
+                              </cf-hstack>
+                            </cf-vstack>
+                          </cf-card>
                         )}
+                      </cf-each>
+                    </cf-vstack>
+
+                    {uiState("editingCommentId", "") !== "" && (
+                      <cf-hstack gap="2" align="center">
+                        <cf-input
+                          placeholder="Edited comment text"
+                          value={uiState("editCommentDraft", "")}
+                          oncf-input={bindUiState("editCommentDraft")}
+                        />
+                        <cf-button
+                          color="primary"
+                          variant="solid"
+                          size="md"
+                          onClick={editComment(
+                            {
+                              topicId: uiState("selectedTopicId", "top/1"),
+                              commentId: uiState("editingCommentId", ""),
+                              body: uiState("editCommentDraft", ""),
+                            },
+                            {
+                              clearUiState: [
+                                "editingCommentId",
+                                "editCommentDraft",
+                              ],
+                            },
+                          )}
+                        >
+                          Save Comment Edit
+                        </cf-button>
                       </cf-hstack>
                     )}
-                  </cf-each>
-                  <cf-hstack>
-                    <cf-input
-                      placeholder="Target (e.g. top/1)"
-                      value={uiState("mentionTargetDraft", "")}
-                      oncf-input={bindUiState("mentionTargetDraft")}
-                    />
-                    <cf-input
-                      placeholder="Note or excerpt"
-                      value={uiState("mentionNoteDraft", "")}
-                      oncf-input={bindUiState("mentionNoteDraft")}
-                    />
-                    <cf-button
-                      onClick={mentionTopic(
-                        {
-                          sourceTopicId: uiState("selectedTopicId", "top/1"),
-                          targetTopicId: uiState("mentionTargetDraft", ""),
-                          stmtKind: "explicit-mention",
-                          note: uiState("mentionNoteDraft", ""),
-                        },
-                        {
-                          clearUiState: [
-                            "mentionTargetDraft",
-                            "mentionNoteDraft",
-                          ],
-                        },
-                      )}
-                    >
-                      Link Topic
-                    </cf-button>
-                    <cf-button
-                      onClick={mentionTopic(
-                        {
-                          sourceTopicId: uiState("selectedTopicId", "top/1"),
-                          targetTopicId: uiState("mentionTargetDraft", ""),
-                          stmtKind: "private-note",
-                          note: uiState("mentionNoteDraft", ""),
-                        },
-                        {
-                          clearUiState: [
-                            "mentionTargetDraft",
-                            "mentionNoteDraft",
-                          ],
-                        },
-                      )}
-                    >
-                      Save Private Note
-                    </cf-button>
-                  </cf-hstack>
+
+                    <cf-hstack gap="2" align="end">
+                      <cf-textarea
+                        rows={2}
+                        placeholder="Add a progress comment (supports @top/N mentions)..."
+                        value={uiState("newCommentBody", "")}
+                        oncf-input={bindUiState("newCommentBody")}
+                      />
+                      <cf-button
+                        color="primary"
+                        variant="solid"
+                        size="md"
+                        onClick={addComment(
+                          {
+                            topicId: uiState("selectedTopicId", "top/1"),
+                            body: uiState("newCommentBody", ""),
+                          },
+                          { clearUiState: ["newCommentBody"] },
+                        )}
+                      >
+                        Post Comment
+                      </cf-button>
+                    </cf-hstack>
+                  </cf-vstack>
+                </cf-card>
+
+                <cf-card>
+                  <cf-vstack gap="3">
+                    <h3>Outbound References</h3>
+                    <cf-vstack gap="2">
+                      <cf-each
+                        view={topicOutboundRefsView}
+                        params={{
+                          topicId: uiState("selectedTopicId", "top/1"),
+                        }}
+                        key="stmtId"
+                        empty={
+                          <p className="cf-muted">No outbound references.</p>
+                        }
+                      >
+                        {(ref: ViewRow<typeof topicOutboundRefsView>) => (
+                          <cf-hstack justify="between" align="center" gap="3">
+                            <cf-hstack
+                              gap="2"
+                              align="center"
+                              className="cf-grow"
+                            >
+                              <cf-button
+                                color="neutral"
+                                variant="outline"
+                                size="sm"
+                                onClick={setUiState({
+                                  selectedTopicId: ref.targetTopicId,
+                                })}
+                              >
+                                {ref.targetTopicId}
+                              </cf-button>
+                              <span className="cf-muted">
+                                {"(" + ref.stmtKind + ") " + ref.excerpt}
+                              </span>
+                            </cf-hstack>
+                            {ref.canRetract && (
+                              <cf-button
+                                color="danger"
+                                variant="ghost"
+                                size="sm"
+                                onClick={unmentionTopic({
+                                  sourceTopicId: uiState(
+                                    "selectedTopicId",
+                                    "top/1",
+                                  ),
+                                  targetTopicId: ref.targetTopicId,
+                                })}
+                              >
+                                Unmention
+                              </cf-button>
+                            )}
+                          </cf-hstack>
+                        )}
+                      </cf-each>
+                    </cf-vstack>
+                    <cf-hstack gap="2" align="center">
+                      <cf-input
+                        placeholder="Target (e.g. top/1)"
+                        value={uiState("mentionTargetDraft", "")}
+                        oncf-input={bindUiState("mentionTargetDraft")}
+                      />
+                      <cf-input
+                        placeholder="Note or excerpt"
+                        value={uiState("mentionNoteDraft", "")}
+                        oncf-input={bindUiState("mentionNoteDraft")}
+                      />
+                      <cf-button
+                        color="primary"
+                        variant="solid"
+                        size="md"
+                        onClick={mentionTopic(
+                          {
+                            sourceTopicId: uiState("selectedTopicId", "top/1"),
+                            targetTopicId: uiState("mentionTargetDraft", ""),
+                            stmtKind: "explicit-mention",
+                            note: uiState("mentionNoteDraft", ""),
+                          },
+                          {
+                            clearUiState: [
+                              "mentionTargetDraft",
+                              "mentionNoteDraft",
+                            ],
+                          },
+                        )}
+                      >
+                        Link Topic
+                      </cf-button>
+                      <cf-button
+                        color="neutral"
+                        variant="outline"
+                        size="md"
+                        onClick={mentionTopic(
+                          {
+                            sourceTopicId: uiState("selectedTopicId", "top/1"),
+                            targetTopicId: uiState("mentionTargetDraft", ""),
+                            stmtKind: "private-note",
+                            note: uiState("mentionNoteDraft", ""),
+                          },
+                          {
+                            clearUiState: [
+                              "mentionTargetDraft",
+                              "mentionNoteDraft",
+                            ],
+                          },
+                        )}
+                      >
+                        Save Private Note
+                      </cf-button>
+                    </cf-hstack>
+                  </cf-vstack>
                 </cf-card>
 
                 <cf-card aria-label="Referenced by">
-                  <h3>Referenced by</h3>
-                  <cf-each
-                    view={topicInboundRefsView}
-                    params={{ topicId: uiState("selectedTopicId", "top/1") }}
-                    key="stmtId"
-                    empty={<p>No cleared inbound backlinks yet.</p>}
-                  >
-                    {(ref: ViewRow<typeof topicInboundRefsView>) => (
-                      <cf-hstack>
-                        <cf-button
-                          onClick={setUiState({
-                            selectedTopicId: ref.sourceTopicId,
-                          })}
-                        >
-                          {ref.sourceTopicId + " — " + ref.sourceTitle}
-                        </cf-button>
-                        <span>{"[" + ref.stmtKind + "] " + ref.excerpt}</span>
-                      </cf-hstack>
-                    )}
-                  </cf-each>
+                  <cf-vstack gap="2">
+                    <h3>Referenced by</h3>
+                    <cf-each
+                      view={topicInboundRefsView}
+                      params={{ topicId: uiState("selectedTopicId", "top/1") }}
+                      key="stmtId"
+                      empty={
+                        <p className="cf-muted">
+                          No cleared inbound backlinks yet.
+                        </p>
+                      }
+                    >
+                      {(ref: ViewRow<typeof topicInboundRefsView>) => (
+                        <cf-hstack gap="2" align="center" wrap>
+                          <cf-button
+                            color="neutral"
+                            variant="outline"
+                            size="sm"
+                            onClick={setUiState({
+                              selectedTopicId: ref.sourceTopicId,
+                            })}
+                          >
+                            {ref.sourceTopicId + " — " + ref.sourceTitle}
+                          </cf-button>
+                          <span className="cf-muted">
+                            {"[" + ref.stmtKind + "] " + ref.excerpt}
+                          </span>
+                        </cf-hstack>
+                      )}
+                    </cf-each>
+                  </cf-vstack>
                 </cf-card>
               </cf-vstack>
             )}

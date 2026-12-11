@@ -721,76 +721,113 @@ export default pattern(() => {
     [UI]: (
       <cf-theme>
         <div className="fabrichat-manager-shell">
-          <cf-hstack>
-            <h2>FabriChat Directory</h2>
-            <cf-profile-badge $profile={profileWish.result} />
-          </cf-hstack>
+          <cf-vstack gap="3">
+            <cf-hstack justify="between" align="center" gap="3">
+              <h2>FabriChat Directory</h2>
+              <cf-profile-badge $profile={profileWish.result} />
+            </cf-hstack>
 
-          <cf-hstack>
-            <cf-button onClick={setUiState({ catalogFilter: "saved" })}>
-              Saved Rooms
-            </cf-button>
-            <cf-button onClick={setUiState({ catalogFilter: "archived" })}>
-              Archived Rooms
-            </cf-button>
-          </cf-hstack>
-
-          <cf-each
-            view={visibleRoomsView}
-            params={{ catalogFilter: uiState("catalogFilter", "saved") }}
-            key="roomId"
-            empty={<p>No rooms available.</p>}
-          >
-            {(r: ViewRow<typeof visibleRoomsView>) => (
-              <cf-card>
-                <cf-hstack>
-                  <strong>
-                    {(r.kind === "direct" ? "👤 " : "# ") + r.title}
-                  </strong>
-                  {r.requiresTeamOnly && <span>TeamEng</span>}
-                  <cf-button
-                    onClick={setCatalogState({
-                      roomId: r.roomId,
-                      state: uiState("catalogFilter", "saved") === "archived"
-                        ? "saved"
-                        : "archived",
-                    })}
-                  >
-                    {uiState("catalogFilter", "saved") === "archived"
-                      ? "Unarchive"
-                      : "Archive"}
-                  </cf-button>
-                </cf-hstack>
-              </cf-card>
-            )}
-          </cf-each>
-
-          <section
-            data-ui-pattern={CHAT_START_SURFACE}
-            data-ui-event-integrity={CHAT_START_SURFACE}
-            data-ui-action={CHAT_START_ACTION}
-          >
-            <cf-vstack>
-              <cf-input
-                placeholder="New group room title..."
-                value={uiState("newRoomTitle", "")}
-                oncf-input={bindUiState("newRoomTitle")}
-              />
+            <cf-hstack gap="2" align="center">
               <cf-button
-                onClick={createRoom(
-                  {
-                    title: uiState("newRoomTitle", ""),
-                    joinable: true,
-                    requiresTeamOnly: false,
-                    ownersMayObliterate: true,
-                  },
-                  { clearUiState: ["newRoomTitle"] },
-                )}
+                size="sm"
+                color={uiState("catalogFilter", "saved") === "saved"
+                  ? "primary"
+                  : "neutral"}
+                variant={uiState("catalogFilter", "saved") === "saved"
+                  ? "solid"
+                  : "outline"}
+                onClick={setUiState({ catalogFilter: "saved" })}
               >
-                New Group Chat
+                Saved Rooms
               </cf-button>
+              <cf-button
+                size="sm"
+                color={uiState("catalogFilter", "saved") === "archived"
+                  ? "primary"
+                  : "neutral"}
+                variant={uiState("catalogFilter", "saved") === "archived"
+                  ? "solid"
+                  : "outline"}
+                onClick={setUiState({ catalogFilter: "archived" })}
+              >
+                Archived Rooms
+              </cf-button>
+            </cf-hstack>
+
+            <cf-vstack gap="2">
+              <cf-each
+                view={visibleRoomsView}
+                params={{ catalogFilter: uiState("catalogFilter", "saved") }}
+                key="roomId"
+                empty={<p className="cf-muted">No rooms available.</p>}
+              >
+                {(r: ViewRow<typeof visibleRoomsView>) => (
+                  <cf-card>
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-hstack gap="2" align="center">
+                        <strong>
+                          {(r.kind === "direct" ? "👤 " : "# ") + r.title}
+                        </strong>
+                        {r.requiresTeamOnly && (
+                          <cf-badge variant="outline" color="primary" size="xs">
+                            TeamEng
+                          </cf-badge>
+                        )}
+                      </cf-hstack>
+                      <cf-button
+                        size="sm"
+                        color={uiState("catalogFilter", "saved") === "archived"
+                          ? "neutral"
+                          : "danger"}
+                        variant="outline"
+                        onClick={setCatalogState({
+                          roomId: r.roomId,
+                          state:
+                            uiState("catalogFilter", "saved") === "archived"
+                              ? "saved"
+                              : "archived",
+                        })}
+                      >
+                        {uiState("catalogFilter", "saved") === "archived"
+                          ? "Unarchive"
+                          : "Archive"}
+                      </cf-button>
+                    </cf-hstack>
+                  </cf-card>
+                )}
+              </cf-each>
             </cf-vstack>
-          </section>
+
+            <section
+              data-ui-pattern={CHAT_START_SURFACE}
+              data-ui-event-integrity={CHAT_START_SURFACE}
+              data-ui-action={CHAT_START_ACTION}
+            >
+              <cf-hstack gap="2" align="center">
+                <cf-input
+                  placeholder="New group room title..."
+                  value={uiState("newRoomTitle", "")}
+                  oncf-input={bindUiState("newRoomTitle")}
+                />
+                <cf-button
+                  color="primary"
+                  variant="solid"
+                  size="md"
+                  onClick={createRoom(
+                    {
+                      title: uiState("newRoomTitle", ""),
+                      joinable: true,
+                      requiresTeamOnly: false,
+                      ownersMayObliterate: true,
+                    },
+                    { clearUiState: ["newRoomTitle"] },
+                  )}
+                >
+                  New Group Chat
+                </cf-button>
+              </cf-hstack>
+            </section>
+          </cf-vstack>
         </div>
       </cf-theme>
     ),

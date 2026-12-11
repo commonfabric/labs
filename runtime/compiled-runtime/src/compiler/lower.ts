@@ -135,8 +135,12 @@ const CF_KNOWN_UI_TAGS = new Set([
   "cf-select",
   "cf-button",
   "cf-avatar",
+  "cf-badge",
+  "cf-chip",
   "cf-checkbox",
   "cf-each",
+  "cf-markdown",
+  "cf-vscroll",
   "cf-vstack",
   "cf-hstack",
 ]);

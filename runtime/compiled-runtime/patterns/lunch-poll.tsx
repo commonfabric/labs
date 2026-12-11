@@ -1422,16 +1422,16 @@ export default pattern(() => {
     [UI]: (
       <cf-theme>
         <cf-screen data-ui-pattern={LUNCH_POLL_SURFACE}>
-          <cf-vstack>
+          <cf-vstack gap="3">
             <cf-card>
-              <cf-vstack>
-                <cf-hstack className="cf-row-between">
+              <cf-vstack gap="3">
+                <cf-hstack justify="between" align="center" gap="3">
                   <h1>🍽️ Where should we eat?</h1>
                   <cf-each view={pollStatusView} key="key">
                     {(st: ViewRow<typeof pollStatusView>) => (
-                      <span className="cf-pill">
+                      <cf-badge variant="outline" color="neutral" size="sm">
                         Today: {st.todayDate}
-                      </span>
+                      </cf-badge>
                     )}
                   </cf-each>
                 </cf-hstack>
@@ -1459,10 +1459,10 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card>
-              <cf-vstack>
-                <cf-hstack className="cf-row-between">
+              <cf-vstack gap="3">
+                <cf-hstack justify="between" align="center" gap="3">
                   <h3>Participants ({viewCount(participantsView)})</h3>
-                  <cf-hstack>
+                  <cf-hstack gap="2" align="center">
                     <cf-button
                       color="primary"
                       variant="solid"
@@ -1481,7 +1481,7 @@ export default pattern(() => {
                     </cf-button>
                   </cf-hstack>
                 </cf-hstack>
-                <cf-hstack>
+                <cf-hstack gap="2" align="center" wrap>
                   <cf-each
                     view={participantsView}
                     key="profileDid"
@@ -1492,11 +1492,14 @@ export default pattern(() => {
                     }
                   >
                     {(p: ViewRow<typeof participantsView>) => (
-                      <span className="cf-pill">
+                      <cf-chip
+                        size="sm"
+                        color={p.isHost ? "primary" : "neutral"}
+                      >
                         {p.avatar ? `${p.avatar} ` : `${p.initials} `}
                         {p.name}
                         {p.isHost ? " 👑" : ""}
-                      </span>
+                      </cf-chip>
                     )}
                   </cf-each>
                 </cf-hstack>
@@ -1504,111 +1507,120 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card>
-              <cf-vstack>
-                <cf-hstack className="cf-row-between">
+              <cf-vstack gap="3">
+                <cf-hstack justify="between" align="center" gap="3">
                   <h3>Lunch Spots ({viewCount(rankedOptionsView)})</h3>
                 </cf-hstack>
-                <cf-each
-                  view={optionsListView}
-                  key="id"
-                  empty={
-                    <p className="cf-muted">
-                      No lunch spots added yet — the host can add options below.
-                    </p>
-                  }
-                >
-                  {(opt: ViewRow<typeof optionsListView>) => (
-                    <cf-card>
-                      <cf-vstack>
-                        <cf-hstack className="cf-row-between">
-                          <cf-vstack>
-                            <cf-hstack>
-                              <strong>{opt.title}</strong>
-                              <span className="cf-muted">
-                                added by {opt.addedByName}
-                              </span>
+                <cf-vstack gap="3">
+                  <cf-each
+                    view={optionsListView}
+                    key="id"
+                    empty={
+                      <p className="cf-muted">
+                        No lunch spots added yet — the host can add options
+                        below.
+                      </p>
+                    }
+                  >
+                    {(opt: ViewRow<typeof optionsListView>) => (
+                      <cf-card>
+                        <cf-vstack gap="2">
+                          <cf-hstack justify="between" align="center" gap="3">
+                            <cf-vstack
+                              gap="1"
+                              align="start"
+                              className="cf-grow"
+                            >
+                              <cf-hstack gap="2" align="baseline" wrap>
+                                <strong>{opt.title}</strong>
+                                <span className="cf-muted">
+                                  added by {opt.addedByName}
+                                </span>
+                              </cf-hstack>
+                              {opt.voterChips && (
+                                <span className="cf-muted">
+                                  {opt.voterChips}
+                                </span>
+                              )}
+                            </cf-vstack>
+                            <cf-hstack gap="2" align="center">
+                              <cf-button
+                                size="sm"
+                                color={opt.viewerVote === "green"
+                                  ? "primary"
+                                  : "neutral"}
+                                variant={opt.viewerVote === "green"
+                                  ? "solid"
+                                  : "outline"}
+                                onClick={castVote({
+                                  optionId: opt.id,
+                                  voteType: "green",
+                                })}
+                              >
+                                🟢 {opt.greens}
+                              </cf-button>
+                              <cf-button
+                                size="sm"
+                                color={opt.viewerVote === "yellow"
+                                  ? "primary"
+                                  : "neutral"}
+                                variant={opt.viewerVote === "yellow"
+                                  ? "solid"
+                                  : "outline"}
+                                onClick={castVote({
+                                  optionId: opt.id,
+                                  voteType: "yellow",
+                                })}
+                              >
+                                🟡 {opt.yellows}
+                              </cf-button>
+                              <cf-button
+                                size="sm"
+                                color={opt.viewerVote === "red"
+                                  ? "danger"
+                                  : "neutral"}
+                                variant={opt.viewerVote === "red"
+                                  ? "solid"
+                                  : "outline"}
+                                onClick={castVote({
+                                  optionId: opt.id,
+                                  voteType: "red",
+                                })}
+                              >
+                                🔴 {opt.reds}
+                              </cf-button>
                             </cf-hstack>
-                            {opt.voterChips && (
-                              <span className="cf-muted">{opt.voterChips}</span>
-                            )}
-                          </cf-vstack>
-                          <cf-hstack>
-                            <cf-button
-                              size="sm"
-                              color={opt.viewerVote === "green"
-                                ? "primary"
-                                : "neutral"}
-                              variant={opt.viewerVote === "green"
-                                ? "solid"
-                                : "outline"}
-                              onClick={castVote({
-                                optionId: opt.id,
-                                voteType: "green",
-                              })}
-                            >
-                              🟢 {opt.greens}
-                            </cf-button>
-                            <cf-button
-                              size="sm"
-                              color={opt.viewerVote === "yellow"
-                                ? "primary"
-                                : "neutral"}
-                              variant={opt.viewerVote === "yellow"
-                                ? "solid"
-                                : "outline"}
-                              onClick={castVote({
-                                optionId: opt.id,
-                                voteType: "yellow",
-                              })}
-                            >
-                              🟡 {opt.yellows}
-                            </cf-button>
-                            <cf-button
-                              size="sm"
-                              color={opt.viewerVote === "red"
-                                ? "danger"
-                                : "neutral"}
-                              variant={opt.viewerVote === "red"
-                                ? "solid"
-                                : "outline"}
-                              onClick={castVote({
-                                optionId: opt.id,
-                                voteType: "red",
-                              })}
-                            >
-                              🔴 {opt.reds}
-                            </cf-button>
                           </cf-hstack>
-                        </cf-hstack>
-                        {opt.isHostViewer && (
-                          <cf-hstack>
-                            <cf-button
-                              size="sm"
-                              color="neutral"
-                              variant="outline"
-                              onClick={logVisit({ optionId: opt.id })}
-                            >
-                              ✓ we went here
-                            </cf-button>
-                            <cf-button
-                              size="sm"
-                              color="danger"
-                              variant="ghost"
-                              onClick={removeOption({ optionId: opt.id })}
-                            >
-                              remove
-                            </cf-button>
-                          </cf-hstack>
-                        )}
-                      </cf-vstack>
-                    </cf-card>
-                  )}
-                </cf-each>
+                          {opt.isHostViewer && (
+                            <cf-hstack gap="2" align="center">
+                              <cf-button
+                                size="sm"
+                                color="neutral"
+                                variant="outline"
+                                onClick={logVisit({ optionId: opt.id })}
+                              >
+                                ✓ we went here
+                              </cf-button>
+                              <cf-button
+                                size="sm"
+                                color="danger"
+                                variant="ghost"
+                                onClick={removeOption({ optionId: opt.id })}
+                              >
+                                remove
+                              </cf-button>
+                            </cf-hstack>
+                          )}
+                        </cf-vstack>
+                      </cf-card>
+                    )}
+                  </cf-each>
+                </cf-vstack>
 
                 <cf-each view={pollStatusView} key="key">
                   {(st: ViewRow<typeof pollStatusView>) =>
                     st.isAdmin && (
-                      <cf-hstack>
+                      <cf-hstack gap="2" align="center">
                         <cf-input
                           placeholder="Add a lunch spot (e.g. Ramen Nagi)"
                           value={uiState("newOptionTitle")}
@@ -1617,6 +1629,7 @@ export default pattern(() => {
                         <cf-button
                           color="primary"
                           variant="solid"
+                          size="md"
                           onClick={addOption(
                             { title: uiState("newOptionTitle") },
                             { clearUiState: ["newOptionTitle"] },
@@ -1627,6 +1640,7 @@ export default pattern(() => {
                         <cf-button
                           color="neutral"
                           variant="outline"
+                          size="md"
                           onClick={resetVotes({})}
                         >
                           Reset Votes
@@ -1638,8 +1652,8 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card>
-              <cf-vstack>
-                <cf-hstack className="cf-row-between">
+              <cf-vstack gap="2">
+                <cf-hstack justify="between" align="center" gap="3">
                   <h3>Recently eaten ({viewCount(recentHistoryView)})</h3>
                   <cf-each view={pollStatusView} key="key">
                     {(st: ViewRow<typeof pollStatusView>) =>
@@ -1661,11 +1675,13 @@ export default pattern(() => {
                   empty={<p className="cf-muted">No visits logged yet.</p>}
                 >
                   {(visit: ViewRow<typeof recentHistoryView>) => (
-                    <cf-hstack className="cf-row-between">
-                      <cf-vstack>
-                        <cf-hstack>
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-vstack gap="1" align="start" className="cf-grow">
+                        <cf-hstack gap="2" align="center">
                           <strong>{visit.title}</strong>
-                          <span className="cf-pill">{visit.wentAt}</span>
+                          <cf-badge variant="outline" color="neutral" size="xs">
+                            {visit.wentAt}
+                          </cf-badge>
                         </cf-hstack>
                         <span className="cf-muted">{visit.votesSummary}</span>
                       </cf-vstack>
@@ -1686,7 +1702,7 @@ export default pattern(() => {
             </cf-card>
 
             <cf-card>
-              <cf-vstack>
+              <cf-vstack gap="2">
                 <h3>Lunch stats ({viewCount(lunchStatsView)})</h3>
                 <cf-each
                   view={lunchStatsView}
@@ -1698,10 +1714,12 @@ export default pattern(() => {
                   }
                 >
                   {(stat: ViewRow<typeof lunchStatsView>) => (
-                    <cf-hstack className="cf-row-between">
-                      <cf-hstack>
+                    <cf-hstack justify="between" align="center" gap="3">
+                      <cf-hstack gap="2" align="center">
                         <strong>{stat.title}</strong>
-                        <span className="cf-pill">{stat.visits} visits</span>
+                        <cf-badge variant="outline" color="neutral" size="xs">
+                          {stat.visits} visits
+                        </cf-badge>
                       </cf-hstack>
                       <span className="cf-muted">
                         🟢 {stat.greens} · 🟡 {stat.yellows} · 🔴 {stat.reds}
