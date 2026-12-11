@@ -182,15 +182,12 @@ export class EngineProgramResolver extends InMemoryProgram {
         this.#cache,
       );
     }
-    if (
-      !isRuntimeModuleIdentifier(identifier) &&
-      identifier in this.#runtimeModuleTypes &&
-      this.#runtimeModuleTypes[identifier]
-    ) {
-      return {
-        name: identifier,
-        contents: this.#runtimeModuleTypes[identifier],
-      };
+    const typesModule = runtimeTypesModuleSource(
+      this.#runtimeModuleTypes,
+      identifier,
+    );
+    if (typesModule !== undefined) {
+      return { name: identifier, contents: typesModule };
     }
     if (identifier.endsWith(".d.ts")) {
       const origSource = identifier.substring(0, identifier.length - 5);
@@ -728,6 +725,12 @@ export class Engine extends EventTarget {
       // A cached body whose artifact lists its runtime imports is not parsed
       // again to find them.
       const precompiledImportSpecs = new Map<string, readonly string[]>();
+      // The exports of a cached body whose artifact lists them, which the
+      // modules returned carry so that saving them parses no body.
+      const precompiledExports = new Map<
+        string,
+        { exportNames: readonly string[]; starTargetSpecs: readonly string[] }
+      >();
 
       if (fullHit) {
         logger.info("compile-cache-hit", () => ["compileToRecordGraph", id]);
@@ -736,6 +739,15 @@ export class Engine extends EventTarget {
           precompiledBodies.set(file.name, artifact.js);
           if (artifact.importSpecs !== undefined) {
             precompiledImportSpecs.set(file.name, artifact.importSpecs);
+          }
+          if (
+            artifact.exportNames !== undefined &&
+            artifact.starTargetSpecs !== undefined
+          ) {
+            precompiledExports.set(file.name, {
+              exportNames: artifact.exportNames,
+              starTargetSpecs: artifact.starTargetSpecs,
+            });
           }
           if (artifact.sourceMap !== undefined) {
             precompiledSourceMaps.set(
@@ -963,6 +975,9 @@ export class Engine extends EventTarget {
         const sourceImports = isData
           ? undefined
           : declarations.get(file.name)?.imports;
+        const exports = record === undefined
+          ? undefined
+          : precompiledExports.get(file.name);
         return {
           identity,
           filename: storedFilenameFor(file.name, id, mounts),
@@ -972,6 +987,10 @@ export class Engine extends EventTarget {
           ...(sourceImports === undefined ? {} : { sourceImports }),
           ...(sourceMap === undefined ? {} : { sourceMap }),
           ...(record === undefined ? {} : { importSpecs: [...record.imports] }),
+          ...(exports === undefined ? {} : {
+            exportNames: [...exports.exportNames],
+            starTargetSpecs: [...exports.starTargetSpecs],
+          }),
           ...(emittedBody === undefined ||
               precompiledBuilderSourceSites.get(file.name) === undefined
             ? {}
@@ -1962,6 +1981,18 @@ export class Engine extends EventTarget {
     return getTypeScriptEnvironmentTypes(cache);
   }
 
+  /**
+   * The source a compile reads for the module `name` when the program does
+   * not hold it, as `EngineProgramResolver` reads it from the runtime's own
+   * types, or `undefined` for a name those types do not supply that way.
+   */
+  async runtimeTypesModuleSource(name: string): Promise<string | undefined> {
+    return runtimeTypesModuleSource(
+      await Engine.getRuntimeModuleTypes(this.#ctRuntime.staticCache),
+      name,
+    );
+  }
+
   static runtimeModuleNames() {
     return [...RuntimeModuleIdentifiers];
   }
@@ -2038,6 +2069,75 @@ export class Engine extends EventTarget {
     }
     return this.#sesRuntime;
   }
+}
+
+/**
+ * The source of `identifier` among the runtime module `types`, for a name that
+ * is not a runtime module itself: a module a compile reads from the runtime's
+ * own types, such as the `cfc.ts` helper the runtime's declarations import.
+ * `undefined` for any other name.
+ */
+function runtimeTypesModuleSource(
+  types: Record<string, string>,
+  identifier: string,
+): string | undefined {
+  return !isRuntimeModuleIdentifier(identifier) && identifier in types &&
+      types[identifier]
+    ? types[identifier]
+    : undefined;
+}
+
+/**
+ * The module `Engine.compileToRecordGraph()` returns for the module
+ * `identity` on a full byte cache hit, from the cached `artifact` and the
+ * module's `source`, as a program's resolver serves it. `artifact` carries the
+ * fields from `filename` on that the module needs: `filename` and `imports`,
+ * and for a code module `sourceImports`, `importSpecs`, `exportNames` and
+ * `starTargetSpecs`. A data module's compiled form is its source.
+ */
+export function cacheableModuleFromArtifact(
+  identity: string,
+  artifact: CompiledModuleArtifact & {
+    filename: string;
+    imports: readonly { specifier: string; targetIdentity: string }[];
+  },
+  source: string,
+): CacheableModule {
+  const isData = artifact.isData === true;
+  const policyManifests = isData
+    ? undefined
+    : validatePolicyManifestsForModule(identity, artifact.policyManifests);
+  return {
+    identity,
+    filename: artifact.filename,
+    source,
+    js: isData ? source : artifact.js,
+    ...(isData ? { isData: true } : {}),
+    ...(isData || artifact.sourceImports === undefined
+      ? {}
+      : { sourceImports: [...artifact.sourceImports] }),
+    ...(artifact.sourceMap === undefined
+      ? {}
+      : { sourceMap: artifact.sourceMap }),
+    ...(artifact.importSpecs === undefined
+      ? {}
+      : { importSpecs: [...artifact.importSpecs] }),
+    ...(isData || artifact.exportNames === undefined ||
+        artifact.starTargetSpecs === undefined
+      ? {}
+      : {
+        exportNames: [...artifact.exportNames],
+        starTargetSpecs: [...artifact.starTargetSpecs],
+      }),
+    ...(isData || artifact.builderSourceSites === undefined
+      ? {}
+      : { builderSourceSites: artifact.builderSourceSites }),
+    ...(policyManifests === undefined ? {} : { policyManifests }),
+    imports: artifact.imports.map(({ specifier, targetIdentity }) => ({
+      specifier,
+      targetIdentity,
+    })),
+  };
 }
 
 function validatePolicyManifestsForModule(

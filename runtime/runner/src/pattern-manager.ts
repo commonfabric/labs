@@ -1,4 +1,4 @@
-import type { Source } from "@commonfabric/js-compiler";
+import type { ProgramResolver, Source } from "@commonfabric/js-compiler";
 import { getLogger } from "@commonfabric/logger";
 import { stringTupleKey } from "@commonfabric/collections/string-tuple-key";
 import { utf8Compare } from "@commonfabric/text/utf8";
@@ -51,6 +51,7 @@ import {
   type SourceDoc,
   sourceDocKey,
   stageModuleDelegations,
+  verifySourceDocs,
   writeSourceAndCompiledDocs,
   writeSourceAnnotation,
   writeSourceDocs,
@@ -77,6 +78,7 @@ import {
   compilerStack,
   ensureCompilerStack,
 } from "./harness/deferred-compiler-stack.ts";
+import { cacheableModuleFromArtifact } from "./harness/engine.ts";
 import type {
   CacheableModule,
   CompiledModuleArtifact,
@@ -92,12 +94,14 @@ import type { PatternManagerSizes } from "./runtime-sizes.ts";
 
 import {
   type FabricRef,
+  isFabricImportSpecifier,
   parseFabricRef,
   pinnedIdentity,
 } from "./sandbox/fabric-import-specifier.ts";
 import {
   type CachedCompiledModule,
   DATA_FILE_SPECIFIER,
+  deriveModuleRecordFields,
   SOURCE_ROOT_SPECIFIER,
   type SourcePackageIdentity,
 } from "./sandbox/module-record-compiler.ts";
@@ -451,6 +455,176 @@ function compileCacheClosureSignature(
       ])
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0),
   });
+}
+
+/**
+ * Helper for `PatternManager.#compileViaCellCache()`, which returns `modules`
+ * as the module byte cache keeps them: the entry, `entryIdentity`, listing the
+ * identity of every module in their order, and with `deriveRecordSurfaces`
+ * each code module carrying its record surface, derived from its body where
+ * the compile did not carry it. The derivation needs the compiler stack,
+ * which the compile has loaded.
+ */
+function modulesForByteCache(
+  modules: readonly CacheableModule[],
+  entryIdentity: string,
+  options: { deriveRecordSurfaces: boolean },
+): CacheableModule[] {
+  const programModules = modules.map((module) => module.identity);
+  return modules.map((module) => {
+    const derived = options.deriveRecordSurfaces && !module.isData &&
+        (module.exportNames === undefined ||
+          module.starTargetSpecs === undefined ||
+          module.importSpecs === undefined)
+      ? deriveModuleRecordFields(module.js)
+      : undefined;
+    if (derived === undefined && module.identity !== entryIdentity) {
+      return module;
+    }
+    return {
+      ...module,
+      ...(derived === undefined ? {} : {
+        exportNames: derived.exportNames,
+        starTargetSpecs: derived.starTargetSpecs,
+        importSpecs: derived.importSpecs,
+      }),
+      ...(module.identity === entryIdentity ? { programModules } : {}),
+    };
+  });
+}
+
+/** A module byte cache entry holding what rebuilding its module needs. */
+type DescribedArtifact = CompiledModuleArtifact & {
+  filename: string;
+  imports: readonly { specifier: string; targetIdentity: string }[];
+};
+
+/**
+ * Helper for `PatternManager.compilePatternFromModuleByteCache()`, which
+ * returns whether `artifact` holds the fields `cacheableModuleFromArtifact()`
+ * needs to rebuild its module.
+ */
+function isDescribedArtifact(
+  artifact: CompiledModuleArtifact,
+): artifact is DescribedArtifact {
+  return artifact.filename !== undefined && artifact.imports !== undefined &&
+    (artifact.isData === true ||
+      (artifact.sourceImports !== undefined &&
+        artifact.importSpecs !== undefined &&
+        artifact.exportNames !== undefined &&
+        artifact.starTargetSpecs !== undefined));
+}
+
+/**
+ * Helper for `PatternManager.compilePatternFromModuleByteCache()`, which
+ * returns the byte cache's entries `artifacts` for the modules `order` lists,
+ * which a compile of the program whose entry is `entryIdentity` emitted, in
+ * that order; or, where they cannot stand in for those modules, why not.
+ *
+ * The identities checked later, recomputed from the sources read for the
+ * modules, cover the bytes and import edges of each module, and the name of
+ * each code module the entry reaches, but not the names of the data files or
+ * of the modules nothing reaches. So each data file must be named as the
+ * module reading it names it, and each module nothing reaches must be one the
+ * runtime supplies, such as the helper the compile injects, which is read
+ * under its name from the runtime itself. A program naming a fabric import or
+ * a source root is refused, as is one listing a module twice, whose names one
+ * entry of the cache cannot hold.
+ */
+function describedProgramModules(
+  order: readonly string[],
+  artifacts: ReadonlyMap<string, CompiledModuleArtifact>,
+  entryIdentity: string,
+): [string, DescribedArtifact][] | string {
+  if (new Set(order).size !== order.length) {
+    return "the program lists a module twice";
+  }
+  const described: [string, DescribedArtifact][] = [];
+  // The name each data file's reader gives it, by the file's identity.
+  const dataNames = new Map<string, string>();
+  for (const identity of order) {
+    const artifact = artifacts.get(identity)!;
+    if (!isDescribedArtifact(artifact)) {
+      return `the cache lacks a field of module ${identity}`;
+    }
+    for (const edge of artifact.imports) {
+      if (
+        isFabricImportSpecifier(edge.specifier) ||
+        edge.specifier.startsWith(SOURCE_ROOT_SPECIFIER)
+      ) {
+        return `module ${artifact.filename} names a fabric import or a ` +
+          "source root";
+      }
+      if (!edge.specifier.startsWith(DATA_FILE_SPECIFIER)) continue;
+      const name = `/${edge.specifier.slice(DATA_FILE_SPECIFIER.length)}`;
+      if ((dataNames.get(edge.targetIdentity) ?? name) !== name) {
+        return `data file ${edge.targetIdentity} is read under two names`;
+      }
+      dataNames.set(edge.targetIdentity, name);
+    }
+    described.push([identity, artifact]);
+  }
+  for (const [identity, artifact] of described) {
+    const name = dataNames.get(identity);
+    if ((artifact.isData === true) !== (name !== undefined)) {
+      return `module ${artifact.filename} is data to some but not all readers`;
+    }
+    if (name !== undefined && name !== artifact.filename) {
+      return `data file ${artifact.filename} is read as ${name}`;
+    }
+  }
+  const reached = new Set<string>();
+  const pending = [entryIdentity];
+  while (pending.length > 0) {
+    const identity = pending.pop()!;
+    if (reached.has(identity)) continue;
+    reached.add(identity);
+    for (const edge of artifacts.get(identity)?.imports ?? []) {
+      pending.push(edge.targetIdentity);
+    }
+  }
+  const unreached = described.find(([identity, artifact]) =>
+    !reached.has(identity) && artifact.filename.startsWith("/")
+  );
+  if (unreached !== undefined) {
+    return `the entry does not reach module ${unreached[1].filename}`;
+  }
+  return described;
+}
+
+/**
+ * Helper for `PatternManager.compilePatternFromModuleByteCache()`, which
+ * returns the module `PatternManager.#tryWarmLoadByIdentity()` evaluates for
+ * a compiled document holding what `module` holds.
+ */
+function cachedCompiledModuleOf(module: CacheableModule): CachedCompiledModule {
+  return {
+    identity: module.identity,
+    filename: module.filename,
+    code: module.js,
+    ...(module.isData ? { isData: true } : {}),
+    ...(module.sourceMap !== undefined
+      ? { sourceMap: module.sourceMap as never }
+      : {}),
+    ...(module.exportNames !== undefined
+      ? { exportNames: module.exportNames }
+      : {}),
+    ...(module.starTargetSpecs !== undefined
+      ? { starTargetSpecs: module.starTargetSpecs }
+      : {}),
+    ...(module.importSpecs !== undefined
+      ? { importSpecs: module.importSpecs }
+      : {}),
+    ...(module.builderSourceSites !== undefined
+      ? { builderSourceSites: module.builderSourceSites }
+      : {}),
+    // Source-package edges are identity edges, and no module record
+    // resolves them.
+    imports: module.imports.filter((edge) =>
+      !edge.specifier.startsWith(SOURCE_ROOT_SPECIFIER) &&
+      !edge.specifier.startsWith(DATA_FILE_SPECIFIER)
+    ),
+  };
 }
 
 function expectedSourceClosureIdentities(
@@ -3537,6 +3711,7 @@ export class PatternManager {
     let compiledBodiesServed = false;
     let endCompileTurn: (() => void) | undefined;
     let compiled;
+    let modules: CacheableModule[];
     try {
       compiled = await harness.compileToRecordGraph(program, {
         fabricImports: { space },
@@ -3594,6 +3769,13 @@ export class PatternManager {
                 ...(doc.importSpecs === undefined
                   ? {}
                   : { importSpecs: doc.importSpecs }),
+                ...(doc.exportNames === undefined ||
+                    doc.starTargetSpecs === undefined
+                  ? {}
+                  : {
+                    exportNames: doc.exportNames,
+                    starTargetSpecs: doc.starTargetSpecs,
+                  }),
               });
             }
             if (
@@ -3650,15 +3832,24 @@ export class PatternManager {
       // Populate the process byte cache with this program's module bytes
       // (freshly compiled, or reused from storage). Idempotent and
       // content-addressed, so a redundant put is harmless. A later runtime or
-      // space then reuses these modules instead of re-transforming them.
-      byteCache?.putAll(cacheOpts.runtimeVersion, compiled.modules);
+      // space then reuses these modules instead of re-transforming them, and
+      // a later creation of a root from this program builds it from them
+      // (`compilePatternFromModuleByteCache()`). The record surfaces are
+      // derived here only for a compile that saves the modules, which would
+      // otherwise derive them as it saves.
+      modules = byteCache === undefined
+        ? compiled.modules
+        : modulesForByteCache(compiled.modules, compiled.entryIdentity, {
+          deriveRecordSurfaces: cacheCtx.persist !== false && !warmHit,
+        });
+      byteCache?.putAll(cacheOpts.runtimeVersion, modules);
     } finally {
       endCompileTurn?.();
       // Release the read-only cache transaction (no commit needed) so repeated
       // compiles don't accumulate open transactions.
       readTx.abort?.("compile-cache read complete");
     }
-    const { id, graph, mainSpecifier, entryIdentity, modules } = compiled;
+    const { id, graph, mainSpecifier, entryIdentity } = compiled;
     cacheCtx.onEntryIdentity?.(entryIdentity);
 
     // Timed end to end, with the turns other work takes between modules.
@@ -3706,6 +3897,214 @@ export class PatternManager {
       cacheCtx.persist === false && !warmHit,
     );
     return this.#patternFromEvaluation(result, program, entryIdentity);
+  }
+
+  /**
+   * The pattern `compilePattern(program, { space })` returns for the program
+   * `resolver` serves, whose entry module has the identity `entryIdentity`,
+   * built from the modules the module byte cache holds for that program
+   * rather than by resolving and compiling it, so that it neither loads the
+   * compiler stack nor parses a module. As that compile does on a full byte
+   * cache hit, it evaluates the modules, saves them into `space`, and returns
+   * the pattern carrying the program.
+   *
+   * The cache's entry for `entryIdentity` lists the modules its compile
+   * emitted (`programModules`). Each module whose name starts with `/` is read
+   * through `resolver`: the entry through `main()`, a data file through
+   * `resolveDataFile()`, and any other through `resolveSource()`. Each other
+   * module, such as the helper the compile injects, is read from the
+   * runtime's own types, as the compile reads it. Every module's identity is
+   * then recomputed from those bytes and the import lists the cache holds,
+   * as a source set read from storage is verified, and must equal the
+   * identity the cache holds the module under. The program holds the modules
+   * read through `resolver`, in the order the compile emitted them.
+   *
+   * Returns `undefined`, having evaluated and saved nothing, when the cache
+   * cannot stand in for the compile: the runtime has no byte cache or no
+   * compile-cache version, CFC enforcement is disabled, or pattern coverage
+   * is on; the cache lacks a module or a field of one; the program names a
+   * fabric import or a source root, lists a module twice, holds a data file
+   * under another name than its reader gives it, or holds a module read
+   * through `resolver` that the entry does not reach
+   * (`describedProgramModules()`); `resolver` does not serve a module; or a
+   * module's bytes are not the ones its identity was computed from.
+   */
+  async compilePatternFromModuleByteCache(
+    resolver: ProgramResolver,
+    entryIdentity: string,
+    space: MemorySpace,
+  ): Promise<Pattern | undefined> {
+    const byteCache = this.#runtime.moduleByteCache;
+    if (
+      byteCache === undefined ||
+      this.#runtime.cfcEnforcementMode === "disabled" ||
+      this.#patternCoverageFor() !== undefined
+    ) {
+      return undefined;
+    }
+    const runtimeVersion = await this.compileCacheRuntimeVersion({
+      patternCoverage: false,
+    });
+    if (runtimeVersion === undefined) return undefined;
+    const rebuilt = await this.#programFromModuleByteCache(
+      byteCache,
+      runtimeVersion,
+      resolver,
+      entryIdentity,
+    );
+    if (typeof rebuilt === "string") {
+      logger.info("module-byte-cache-program-miss", () => [
+        `entry=${entryIdentity}`,
+        rebuilt,
+      ]);
+      return undefined;
+    }
+    const { modules, program } = rebuilt;
+    const harness = this.#runtime.harness;
+    for (const module of modules) {
+      this.#runtime.registerCfcPolicyManifests(
+        undefined,
+        module.policyManifests ?? [],
+      );
+    }
+    const evalStart = performance.now();
+    const result = await harness.evaluateCachedModules(
+      modules.map(cachedCompiledModuleOf),
+      entryIdentity,
+      {
+        sourceFiles: program.files,
+        ...(program.dataFiles === undefined
+          ? {}
+          : { dataFiles: program.dataFiles }),
+        // The bodies are the byte cache's, which a compile that finds every
+        // module there evaluates without verifying again, by the cache's
+        // provenance (see `#compileViaCellCache()`).
+        trustedBodies: true,
+      },
+    );
+    logger.time(evalStart, "compile-cache", "evaluate");
+    this.#esmCacheStats.hits++;
+    // As after a compile: the write holds the thread for seconds under load.
+    await harness.yieldBetweenCompileSteps();
+    await this.#persistCompileCacheTracked(
+      space,
+      modules,
+      entryIdentity,
+      { runtimeVersion },
+    );
+    this.#recordDeferredCacheRepair(space, modules, false);
+    return this.#patternFromEvaluation(result, program, entryIdentity);
+  }
+
+  /**
+   * Helper for `compilePatternFromModuleByteCache()`, which returns the
+   * modules a compile of the program `resolver` serves returns, rebuilt from
+   * the byte cache and the sources read for them, and that program; or, where
+   * the cache cannot stand in for the compile, why not.
+   */
+  async #programFromModuleByteCache(
+    byteCache: NonNullable<Runtime["moduleByteCache"]>,
+    runtimeVersion: string,
+    resolver: ProgramResolver,
+    entryIdentity: string,
+  ): Promise<
+    { modules: CacheableModule[]; program: RuntimeProgram } | string
+  > {
+    const order = byteCache.getCompleteSet(runtimeVersion, [entryIdentity])
+      ?.get(entryIdentity)?.programModules;
+    if (order === undefined) return "the cache lists no program for the entry";
+    const artifacts = byteCache.getCompleteSet(runtimeVersion, order);
+    if (artifacts === undefined) return "the cache lacks a module";
+    const described = describedProgramModules(order, artifacts, entryIdentity);
+    if (typeof described === "string") return described;
+
+    let sources: (string | undefined)[];
+    try {
+      sources = await Promise.all(
+        described.map(([identity, artifact]) =>
+          this.#servedModuleSource(
+            resolver,
+            artifact,
+            identity === entryIdentity,
+          )
+        ),
+      );
+    } catch (error) {
+      return `reading a module failed: ${String(error)}`;
+    }
+    const modules: CacheableModule[] = [];
+    for (const [index, [identity, artifact]] of described.entries()) {
+      const source = sources[index];
+      if (source === undefined) {
+        return `module ${artifact.filename} is not served`;
+      }
+      modules.push(cacheableModuleFromArtifact(identity, artifact, source));
+    }
+    const attested = new Map(
+      modules.flatMap((module) =>
+        module.sourceImports === undefined
+          ? []
+          : [[module.identity, module.sourceImports] as const]
+      ),
+    );
+    const verification = verifySourceDocs(
+      entryIdentity,
+      buildSourceDocs(modules, entryIdentity),
+      "",
+      (identity) => attested.get(identity),
+    );
+    if (!verification.ok) {
+      return "a module's bytes are not the ones its identity was computed from";
+    }
+
+    const programFiles = modules.filter((module) =>
+      module.filename.startsWith("/")
+    );
+    const dataFiles = modules.filter((module) => module.isData).map((
+      module,
+    ) => module.filename);
+    return {
+      modules,
+      program: {
+        main: modules.find((module) => module.identity === entryIdentity)!
+          .filename,
+        files: programFiles.map(({ filename, source }) => ({
+          name: filename,
+          contents: source,
+        })),
+        ...(dataFiles.length === 0 ? {} : { dataFiles }),
+      },
+    };
+  }
+
+  /**
+   * Helper for `#programFromModuleByteCache()`, which returns the source of
+   * the module `artifact` describes as a compile of the program `resolver`
+   * serves reads it, or `undefined` when there is none to read: through
+   * `resolver` for a name starting with `/`, the entry under the name
+   * `main()` gives it, and from the runtime's own types for any other name.
+   */
+  async #servedModuleSource(
+    resolver: ProgramResolver,
+    artifact: DescribedArtifact,
+    isEntry: boolean,
+  ): Promise<string | undefined> {
+    const name = artifact.filename;
+    if (isEntry) {
+      const main = await resolver.main();
+      return main.name === name ? main.contents : undefined;
+    }
+    if (!name.startsWith("/")) {
+      return await this.#runtime.harness.runtimeTypesModuleSource(name);
+    }
+    if (artifact.isData) {
+      const file = resolver.resolveDataFile
+        ? await resolver.resolveDataFile(name)
+        : await resolver.resolveSource(name);
+      return file?.contents;
+    }
+    const file = await resolver.resolveSource(name);
+    return file?.name === name ? file.contents : undefined;
   }
 
   /** Track every indexed module whose preview deferred a durable cache repair. */

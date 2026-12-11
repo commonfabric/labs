@@ -7,13 +7,19 @@
  *
  * The directory holds two trees. `modules/<version>/<identity>.json` is one
  * module as `ProcessModuleByteCache.serialized()` writes it, under the hashes
- * of its compiled-set runtime version and its content identity. The version
- * covers the compiler and transformer build, so a release never reads the
- * bytes another release compiled. Each file is written whole to a temporary
- * name and renamed into place, so a reader sees all of an entry or none of it
- * while the host runs. The rename is not synced, so a host that loses power
- * can leave a file cut short: a file that does not hold its module is removed
- * and counts as a miss, and the compile that follows writes it again.
+ * of its compiled-set runtime version, with {@link MODULE_FILE_FORMAT}, and of
+ * its content identity. The version covers the compiler and transformer build,
+ * so a release never reads the bytes another release compiled. A file is
+ * written once, and again only to add the list of a program's modules to the
+ * file of that program's entry module, where the compile of a program that
+ * imports the module wrote the file first. A file therefore keeps the format
+ * it was written in, and the format is part of the tree's name so that a
+ * runtime reads only files of the format it writes. Each file is written whole
+ * to a temporary name and renamed into place, so a reader sees all of an entry
+ * or none of it while the host runs. The rename is not synced, so a host that
+ * loses power can leave a file cut short: a file that does not hold its module
+ * is removed and counts as a miss, and the compile that follows writes it
+ * again.
  * `claims/<key>.lock` is the file a compile of one set of modules locks while
  * it runs. The lock is the operating system's, so a process that ends, however
  * it ends, releases what it held, and a waiter wakes when the lock is released
@@ -44,6 +50,13 @@ import {
 import type { ModuleByteCache } from "../runtime.ts";
 
 const logger = getLogger("shared-compile-cache");
+
+/**
+ * The format of the module files: which fields of a `CompiledModuleArtifact`
+ * a file can hold. It is part of the name of the tree that holds them, so a
+ * change to it moves every runtime version to a tree of its own.
+ */
+const MODULE_FILE_FORMAT = 2;
 
 /**
  * How long a version tree or a claim file stays once nothing uses it: a week,
@@ -133,9 +146,14 @@ export class DiskModuleByteCache implements ModuleByteCache {
     const versionDir = this.#versionDir(runtimeVersion);
     try {
       Deno.mkdirSync(versionDir, { recursive: true });
-      for (const { identity } of modules) {
+      for (const { identity, programModules } of modules) {
         const path = join(versionDir, `${hashStringOf(identity)}.json`);
-        if (exists(path)) continue;
+        if (
+          exists(path) &&
+          (programModules === undefined || fileListsProgram(path))
+        ) {
+          continue;
+        }
         const serialized = this.#memory.serialized(runtimeVersion, identity);
         // A module the memory cache evicted as soon as it was put is larger
         // than that cache holds, and no realm would read it back whole.
@@ -221,7 +239,11 @@ export class DiskModuleByteCache implements ModuleByteCache {
 
   /** The tree that holds `runtimeVersion`'s modules. */
   #versionDir(runtimeVersion: string): string {
-    return join(this.#dir, "modules", hashStringOf(runtimeVersion));
+    return join(
+      this.#dir,
+      "modules",
+      hashStringOf([runtimeVersion, MODULE_FILE_FORMAT]),
+    );
   }
 }
 
@@ -326,6 +348,22 @@ function ifThere<T>(operation: () => T): T | undefined {
 /** Whether `path` names something, telling a missing path from a failed look. */
 function exists(path: string): boolean {
   return ifThere(() => Deno.lstatSync(path)) !== undefined;
+}
+
+/**
+ * Helper for `DiskModuleByteCache.putAll()`, which returns whether the module
+ * file at `path` lists the modules of the program its module is the entry of.
+ * A file that is gone, or does not hold JSON, lists none.
+ */
+function fileListsProgram(path: string): boolean {
+  const text = ifThere(() => Deno.readTextFileSync(path));
+  if (text === undefined) return false;
+  try {
+    return (JSON.parse(text) as { programModules?: unknown })
+      .programModules !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** Removes the file at `path`, which another process may remove first. */

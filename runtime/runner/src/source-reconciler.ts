@@ -59,6 +59,7 @@ import { getLogger } from "@commonfabric/logger";
 import { stringTupleKey } from "@commonfabric/collections/string-tuple-key";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
+import { getPatternProgram } from "./builder/pattern-metadata.ts";
 import type { Pattern } from "./builder/types.ts";
 import type { Cancel } from "./cancel.ts";
 import type { Cell } from "./cell.ts";
@@ -1173,12 +1174,12 @@ export class SourceReconciler {
    * exist yet.
    *
    * Each open revalidates the advertised identity. Opens for the same
-   * destination, target and advertised identity share resolved source, and
-   * the first to compile it into that destination verifies that it compiles
-   * to the advertised identity, including the source-closure persistence of a
-   * compiler cache hit. Opens arriving while that compile runs share it, and
-   * later opens in the same schema registry epoch answer with the verified
-   * pattern, whose closure the destination already holds.
+   * destination, target and advertised identity share one compile into that
+   * destination, which verifies that the source compiles to the advertised
+   * identity, including the source-closure persistence of a compiler cache
+   * hit. Opens arriving while that compile runs share it, and later opens in
+   * the same schema registry epoch answer with the verified pattern, whose
+   * closure the destination already holds.
    */
   async #resolveSupplied(
     space: MemorySpace,
@@ -1193,22 +1194,18 @@ export class SourceReconciler {
       if ("detail" in answer) return undefined;
       const advertised = answer.identity;
       const key = stringTupleKey([space, target.href, advertised]);
-      const resolved = await this.#resolveSuppliedSource(
-        key,
-        target,
-        fetch,
-        signal,
-      );
+      const epoch = schemaRegistryEpoch();
+      const kept = this.#suppliedSources.get(key)?.compiled;
       // A stopped pass answers with nothing, kept pattern or not.
       signal.throwIfAborted();
-      const epoch = schemaRegistryEpoch();
-      if (resolved.compiled?.epoch === epoch) return resolved.compiled.pattern;
+      if (kept?.epoch === epoch) return kept.pattern;
       let flight = this.#suppliedCompileFlights.get(key);
       if (flight?.epoch !== epoch) {
         const started = {
           promise: this.#compileSupplied(
             key,
-            resolved,
+            target,
+            fetch,
             space,
             advertised,
             signal,
@@ -1233,33 +1230,65 @@ export class SourceReconciler {
   }
 
   /**
-   * Helper for `#resolveSupplied()`, which compiles `resolved` into the
-   * destination `space`, verifies that it compiles to `advertised`, and keeps
-   * the pattern when the schema registry is still in the `epoch` it started
-   * in.
+   * Helper for `#resolveSupplied()`, which compiles the source `target`
+   * serves into the destination `space`, verifies that it compiles to
+   * `advertised`, and keeps the pattern when the schema registry is still in
+   * the `epoch` it started in.
+   *
+   * When a runtime on this host has compiled the same modules, the module
+   * byte cache stands in for the compile
+   * (`PatternManager.compilePatternFromModuleByteCache()`), which builds the
+   * same pattern without loading the compiler stack. Otherwise the source is
+   * resolved and compiled.
    */
   async #compileSupplied(
     key: string,
-    resolved: SuppliedSource,
+    target: URL,
+    fetch: typeof globalThis.fetch,
     space: MemorySpace,
     advertised: string,
     signal: AbortSignal,
     epoch: number,
   ): Promise<Pattern | undefined> {
+    const patternManager = this.#runtime.patternManager;
+    let resolved: SuppliedSource | undefined;
     try {
-      // The destination must hold the closure behind its creation revision.
-      // A compiler hit still performs the destination's persistence work.
-      await prepareSourceClosureVerification();
-      // Compiling writes to storage; a stopped pass must leave it alone.
+      // Building the pattern writes to storage; a stopped pass must leave it
+      // alone. The modules the cache path saves carry compiled documents that
+      // attest their import lists, so verifying their closure below needs no
+      // parser.
       signal.throwIfAborted();
-      const compiled = await this.#runtime.patternManager.compilePattern(
-        copySourceProgram(resolved.program),
-        { space },
+      let compiled = await patternManager.compilePatternFromModuleByteCache(
+        new HttpProgramResolver(target.href, fetch),
+        advertised,
+        space,
       );
       signal.throwIfAborted();
-      const ref = this.#runtime.patternManager.getArtifactEntryRef(compiled);
+      if (compiled !== undefined) {
+        const program = getPatternProgram(compiled);
+        if (program !== undefined) {
+          resolved = this.#retainSuppliedSource(key, program);
+        }
+      } else {
+        resolved = await this.#resolveSuppliedSource(
+          key,
+          target,
+          fetch,
+          signal,
+        );
+        // The destination must hold the closure behind its creation revision.
+        // A compiler hit still performs the destination's persistence work.
+        await prepareSourceClosureVerification();
+        signal.throwIfAborted();
+        compiled = await patternManager.compilePattern(
+          copySourceProgram(resolved.program),
+          { space },
+        );
+        signal.throwIfAborted();
+      }
+      const ref = patternManager.getArtifactEntryRef(compiled);
       if (ref?.identity !== advertised) {
-        this.#forgetSuppliedSource(key, resolved);
+        if (resolved !== undefined) this.#forgetSuppliedSource(key, resolved);
         logger.warn("advertised-identity-mismatch", () => [
           "resolved source did not compile to the identity its origin advertises",
           space,
@@ -1272,19 +1301,19 @@ export class SourceReconciler {
       // reads the closure in the creating transaction: a wish's, which cannot
       // wait. So the closure is repaired here, ahead of it, when an earlier
       // runtime left a flow stamp on it.
-      await this.#runtime.patternManager.prepareSourceClosureVerification(
+      await patternManager.prepareSourceClosureVerification(
         space,
         [advertised],
       );
       signal.throwIfAborted();
       // A pattern compiled across a registry clear carries references the
       // clear retired, so it is answered but not kept.
-      if (schemaRegistryEpoch() === epoch) {
+      if (resolved !== undefined && schemaRegistryEpoch() === epoch) {
         resolved.compiled = { pattern: compiled, epoch };
       }
       return compiled;
     } catch (error) {
-      this.#forgetSuppliedSource(key, resolved);
+      if (resolved !== undefined) this.#forgetSuppliedSource(key, resolved);
       throw error;
     }
   }
@@ -1305,13 +1334,7 @@ export class SourceReconciler {
       new HttpProgramResolver(target.href, fetch),
     ).then((program) => {
       signal.throwIfAborted();
-      const retained: SuppliedSource = { program: copySourceProgram(program) };
-      // LRUCache retains a single oversized entry; source retention has a hard
-      // string budget, so such a program serves only the callers in flight.
-      if (suppliedSourceWeight(key, retained) <= SUPPLIED_SOURCE_MAX_WEIGHT) {
-        this.#suppliedSources.put(key, retained);
-      }
-      return retained;
+      return this.#retainSuppliedSource(key, program);
     }).finally(() => {
       if (this.#suppliedSourceFlights.get(key) === flight) {
         this.#suppliedSourceFlights.delete(key);
@@ -1319,6 +1342,19 @@ export class SourceReconciler {
     });
     this.#suppliedSourceFlights.set(key, flight);
     return await flight;
+  }
+
+  /**
+   * Retain a copy of `program` under `key` for later opens, and return it.
+   * LRUCache retains a single oversized entry; source retention has a hard
+   * string budget, so such a program serves only the callers in flight.
+   */
+  #retainSuppliedSource(key: string, program: RuntimeProgram): SuppliedSource {
+    const retained: SuppliedSource = { program: copySourceProgram(program) };
+    if (suppliedSourceWeight(key, retained) <= SUPPLIED_SOURCE_MAX_WEIGHT) {
+      this.#suppliedSources.put(key, retained);
+    }
+    return retained;
   }
 
   /** A late failure may retire only the source used by its own attempt. */

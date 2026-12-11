@@ -45,6 +45,7 @@ import type { GenesisRoot, SourcedGenesisRoot } from "@commonfabric/memory/v2";
 import { getLogger } from "@commonfabric/logger";
 
 import type { Cell } from "./cell.ts";
+import type { Pattern } from "./builder/types.ts";
 import {
   resolveSystemPatternSource,
   systemPatternSource,
@@ -175,6 +176,11 @@ export type SpaceRootCreationHooks = {
  * converge), create the piece cell, run setup, stamp source provenance,
  * link `defaultPattern`.
  *
+ * A runtime holding a module byte cache first builds the pattern from the
+ * modules that cache holds, for a `system:` source without source roots
+ * ({@link compileFromModuleByteCache}), and resolves and compiles only
+ * where that builds nothing.
+ *
  * Returns whether THIS call's transaction created the root. A commit
  * error is returned, not thrown — the client's historical behavior is to
  * proceed to resolution (whoever won the race supplies the root) and
@@ -190,31 +196,13 @@ export async function createSpaceRootIfAbsent(
   const patternUrl = patternSourceUrl(config.source, runtime.apiUrl);
 
   // Load and compile the pattern (async work outside the transaction).
-  const program = await timePhase(
-    "ensureDefaultPattern.resolveProgram",
-    () =>
-      runtime.harness.resolve(
-        hooks.fetch === undefined
-          ? new HttpProgramResolver(patternUrl.href)
-          : new HttpProgramResolver(patternUrl.href, hooks.fetch),
-        {
-          sourceRoots: config.sourceRoots?.map((source) =>
-            patternSourceUrl(source, runtime.apiUrl).pathname
-          ),
-        },
-      ),
-  );
-  const pattern = await timePhase(
-    "ensureDefaultPattern.compilePattern",
-    () =>
-      runtime.patternManager.compilePattern(
-        program,
-        // Route the space-root compile through the content-addressed cell
-        // cache so a later load (fresh worker, other clients) reuses the
-        // compiled module set instead of cold-compiling (CT-1623).
-        { space },
-      ),
-  );
+  const pattern = await compileFromModuleByteCache(
+    runtime,
+    space,
+    config,
+    patternUrl,
+    hooks,
+  ) ?? await resolveAndCompile(runtime, space, config, patternUrl, hooks);
 
   // Atomic creation with automatic retry on conflicts: reading
   // `defaultPattern` inside the transaction creates the invariant; if
@@ -266,6 +254,99 @@ export async function createSpaceRootIfAbsent(
       ? { error: creationResult.error }
       : {}),
   };
+}
+
+/**
+ * Helper for {@link createSpaceRootIfAbsent}, which returns the root pattern
+ * built from the modules `runtime`'s module byte cache holds for the program
+ * at `patternUrl`, without loading the compiler stack, or `undefined` where
+ * it builds nothing and the program is to be resolved and compiled.
+ *
+ * It applies only to a `system:` source without source roots, whose patterns
+ * route answers `?identity` with the entry's content identity. The cache is
+ * asked for the program with that entry, whose modules
+ * `PatternManager.compilePatternFromModuleByteCache()` reads and checks
+ * against the identity, so a route advertising another program than the one
+ * it serves builds nothing. A failed or refused identity request also builds
+ * nothing.
+ */
+async function compileFromModuleByteCache(
+  runtime: Runtime,
+  space: MemorySpace,
+  config: SourcedGenesisRoot,
+  patternUrl: URL,
+  hooks: SpaceRootCreationHooks,
+): Promise<Pattern | undefined> {
+  if (
+    runtime.moduleByteCache === undefined ||
+    resolveSystemPatternSource(config.source) === undefined ||
+    (config.sourceRoots?.length ?? 0) > 0
+  ) {
+    return undefined;
+  }
+  const timePhase = hooks.timePhase ?? runPhase;
+  return await timePhase("ensureDefaultPattern.compiledModules", async () => {
+    const identityUrl = new URL(patternUrl);
+    identityUrl.searchParams.set("identity", "");
+    let identity: string;
+    try {
+      const response = hooks.fetch === undefined
+        ? await globalThis.fetch(identityUrl)
+        : await hooks.fetch.call(globalThis, identityUrl);
+      if (!response.ok) return undefined;
+      identity = (await response.text()).trim();
+    } catch {
+      return undefined;
+    }
+    if (identity === "") return undefined;
+    return await runtime.patternManager.compilePatternFromModuleByteCache(
+      hooks.fetch === undefined
+        ? new HttpProgramResolver(patternUrl.href)
+        : new HttpProgramResolver(patternUrl.href, hooks.fetch),
+      identity,
+      space,
+    );
+  });
+}
+
+/**
+ * Helper for {@link createSpaceRootIfAbsent}, which resolves the program at
+ * `patternUrl` with the source roots `config` names and compiles it into
+ * `space`.
+ */
+async function resolveAndCompile(
+  runtime: Runtime,
+  space: MemorySpace,
+  config: SourcedGenesisRoot,
+  patternUrl: URL,
+  hooks: SpaceRootCreationHooks,
+): Promise<Pattern> {
+  const timePhase = hooks.timePhase ?? runPhase;
+  const program = await timePhase(
+    "ensureDefaultPattern.resolveProgram",
+    () =>
+      runtime.harness.resolve(
+        hooks.fetch === undefined
+          ? new HttpProgramResolver(patternUrl.href)
+          : new HttpProgramResolver(patternUrl.href, hooks.fetch),
+        {
+          sourceRoots: config.sourceRoots?.map((source) =>
+            patternSourceUrl(source, runtime.apiUrl).pathname
+          ),
+        },
+      ),
+  );
+  return await timePhase(
+    "ensureDefaultPattern.compilePattern",
+    () =>
+      runtime.patternManager.compilePattern(
+        program,
+        // Route the space-root compile through the content-addressed cell
+        // cache so a later load (fresh worker, other clients) reuses the
+        // compiled module set instead of cold-compiling (CT-1623).
+        { space },
+      ),
+  );
 }
 
 /**

@@ -11,6 +11,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { ProcessModuleByteCache } from "@commonfabric/test-support/compile-byte-cache";
 import {
   EmulatedStorageManager,
   newLoopbackServer,
@@ -30,6 +31,7 @@ import {
   getPieceSourceRevisions,
   getPieceSourceSnapshot,
   type IExtendedStorageTransaction,
+  type Pattern,
   PATTERN_KEY_MOVE_COUNT,
   preparePieceSourceTransitionBaseline,
   resolveEntryIdentity,
@@ -44,8 +46,15 @@ import {
   readStoredCfcMetadata,
   readStoredCfcSchemaHash,
 } from "../src/cfc/metadata.ts";
-import { sourceDocKey } from "../src/compilation-cache/cell-cache.ts";
+import { getPatternProgram } from "../src/builder/pattern-metadata.ts";
+import {
+  loadCompiledClosure,
+  loadSourceClosure,
+  setCompileCacheRuntimeVersionForTesting,
+  sourceDocKey,
+} from "../src/compilation-cache/cell-cache.ts";
 import { ensurePieceRunningVerdict } from "../src/ensure-piece-running.ts";
+import { observeCompilerStackDemandsForTestingOnly } from "../src/harness/deferred-compiler-stack.ts";
 import { PatternsRoute } from "../src/harness/patterns-route.deno.ts";
 import type { NormalizedFullLink } from "../src/link-utils.ts";
 import { rawMetaWriteAuthorization } from "../src/meta-seam.ts";
@@ -3780,18 +3789,24 @@ describe("piece source reconciliation", () => {
 
     it("compiles once for an open that arrives during the compile after its source was retired", async () => {
       // The retained source is retired while the first open compiles, as
-      // eviction or the retention limit retires it, so the second open
-      // resolves the source again and finds no retained entry to join
-      // through. The first compile is released as the second open's
-      // resolution returns, and runs on well past the second's arrival.
+      // eviction or the retention limit retires it, so the second open finds
+      // no retained entry to answer from, and joins the compile in flight
+      // without resolving the source again. The first compile is released as
+      // the second open asks for the advertised identity, and runs on well
+      // past the second's arrival.
       const identity = await identityFor(source("v1"));
-      createRuntime(servingFetch(() => identity, () => source("v1")));
+      const release = defer<void>();
+      let identities = 0;
+      createRuntime(servingFetch(() => identity, () => source("v1"), (url) => {
+        if (url.searchParams.has("identity") && ++identities === 2) {
+          release.resolve();
+        }
+      }));
       const compile = runtime.patternManager.compilePattern.bind(
         runtime.patternManager,
       );
       const resolve = runtime.harness.resolve.bind(runtime.harness);
       const entered = defer<void>();
-      const release = defer<void>();
       let calls = 0;
       runtime.patternManager.compilePattern = async (...args) => {
         if (calls++ === 0) {
@@ -3802,9 +3817,8 @@ describe("piece source reconciliation", () => {
       };
       let resolutions = 0;
       runtime.harness.resolve = async (...args) => {
-        const program = await resolve(...args);
-        if (++resolutions === 2) release.resolve();
-        return program;
+        resolutions++;
+        return await resolve(...args);
       };
       const first = open(runtime.getCell(signer.did(), "retired-first"));
       let second: Promise<unknown> | undefined;
@@ -3818,7 +3832,7 @@ describe("piece source reconciliation", () => {
         ]);
         expect(firstPattern).toBeDefined();
         expect(secondPattern).toBe(firstPattern);
-        expect(resolutions).toBe(2);
+        expect(resolutions).toBe(1);
         expect(calls).toBe(1);
       } finally {
         release.resolve();
@@ -4763,6 +4777,211 @@ describe("piece source reconciliation", () => {
         servingFetch(() => v2Identity, () => source("v1")),
       );
       expect(await open(piece)).toBeUndefined();
+    });
+
+    describe("a surface whose modules a runtime on the same host compiled", () => {
+      // Two runtimes stand for two serving workers on one host: each holds
+      // storage of its own, and they share one module byte cache. The first
+      // opens the surface, compiling its source, and the second then opens
+      // the same surface in the same space in its own storage.
+
+      let byteCache: ProcessModuleByteCache;
+      let restoreVersion: () => void;
+      let secondStorage: ReturnType<typeof StorageManager.emulate>;
+      let second: Runtime | undefined;
+
+      const runtimeOver = (
+        storage: ReturnType<typeof StorageManager.emulate>,
+        fetch: RuntimeFetch,
+      ): Runtime =>
+        new Runtime({
+          apiUrl: new URL("http://toolshed.test"),
+          storageManager: storage,
+          fetch,
+          moduleByteCache: byteCache,
+        });
+
+      beforeEach(() => {
+        byteCache = new ProcessModuleByteCache();
+        restoreVersion = setCompileCacheRuntimeVersionForTesting(
+          "supplied-source-open-test",
+        );
+        secondStorage = StorageManager.emulate({ as: signer });
+        second = undefined;
+      });
+
+      afterEach(async () => {
+        await second?.sourceReconciler.idle();
+        await second?.patternManager.flushCompileCacheWrites();
+        await second?.dispose();
+        await secondStorage.close();
+        restoreVersion();
+      });
+
+      /**
+       * Opens the surface in a new piece of `target`, and returns the pattern
+       * the open answers with and how many calls asked for the compiler stack
+       * meanwhile.
+       */
+      const openCountingDemands = async (target: Runtime) => {
+        let demands = 0;
+        const stop = observeCompilerStackDemandsForTestingOnly(() => demands++);
+        try {
+          const pattern = await target.sourceReconciler.open(
+            target.getCell(signer.did(), `supplied-${crypto.randomUUID()}`),
+            PARENT_SOURCE,
+          );
+          await target.patternManager.flushCompileCacheWrites();
+          return { pattern, demands };
+        } finally {
+          stop();
+        }
+      };
+
+      /**
+       * What `target` holds and stores for `pattern`: its entry, the program
+       * it carries, and the compiled and source documents of its modules in
+       * the space.
+       */
+      const surfaceState = async (target: Runtime, pattern: Pattern) => {
+        const ref = target.patternManager.getArtifactEntryRef(pattern)!;
+        const runtimeVersion = await target.patternManager
+          .compileCacheRuntimeVersion({ patternCoverage: false });
+        const tx = target.edit();
+        try {
+          return {
+            ref,
+            program: getPatternProgram(pattern),
+            compiled: await loadCompiledClosure(
+              target,
+              signer.did(),
+              ref.identity,
+              { runtimeVersion: runtimeVersion! },
+              tx,
+            ),
+            sources: await loadSourceClosure(
+              target,
+              signer.did(),
+              ref.identity,
+              tx,
+            ),
+          };
+        } finally {
+          tx.abort();
+        }
+      };
+
+      it("opens the surface without asking for the compiler stack", async () => {
+        const identity = await identityFor(source("v1"));
+        const fetch = servingFetch(() => identity, () => source("v1"));
+        runtime = runtimeOver(storageManager, fetch);
+        expect((await openCountingDemands(runtime)).pattern).toBeDefined();
+
+        second = runtimeOver(secondStorage, fetch);
+        const opened = await openCountingDemands(second);
+        expect(opened.pattern).toBeDefined();
+        expect(opened.demands).toBe(0);
+      });
+
+      it("creates the surface's piece, recording its origin, without asking for the compiler stack", async () => {
+        // A wish runs the pattern an open answers with in a transaction of its
+        // own, which records the piece's creation revision and so verifies
+        // the source closure the open saved.
+        const identity = await identityFor(source("v1"));
+        const fetch = servingFetch(() => identity, () => source("v1"));
+        runtime = runtimeOver(storageManager, fetch);
+        await openCountingDemands(runtime);
+
+        second = runtimeOver(secondStorage, fetch);
+        const target = second;
+        const piece = target.getCell(
+          signer.did(),
+          `supplied-${crypto.randomUUID()}`,
+        );
+        let demands = 0;
+        const stop = observeCompilerStackDemandsForTestingOnly(() => demands++);
+        try {
+          const pattern = await target.sourceReconciler.open(
+            piece,
+            PARENT_SOURCE,
+          );
+          const tx = target.edit();
+          target.runner.run(tx, pattern!, {}, piece.withTx(tx), {
+            sourceOrigin: PARENT_SOURCE,
+          });
+          target.prepareTxForCommit(tx);
+          const { error } = await tx.commit().settled;
+          expect(error).toBeUndefined();
+          await target.idle();
+        } finally {
+          stop();
+        }
+
+        expect(demands).toBe(0);
+        expect(getPieceSourceRevisions(piece).map((r) => r.origin)).toEqual([
+          PARENT_SOURCE,
+        ]);
+      });
+
+      it("opens the surface the compile opens", async () => {
+        const identity = await identityFor(source("v1"));
+        const fetch = servingFetch(() => identity, () => source("v1"));
+        runtime = runtimeOver(storageManager, fetch);
+        const compiled = (await openCountingDemands(runtime)).pattern!;
+
+        second = runtimeOver(secondStorage, fetch);
+        const cached = (await openCountingDemands(second)).pattern!;
+
+        const expected = await surfaceState(runtime, compiled);
+        expect(expected.ref).toEqual({ identity, symbol: SYMBOL });
+        expect(expected.program).toBeDefined();
+        expect(expected.compiled).toBeDefined();
+        expect(expected.sources).toBeDefined();
+        expect(await surfaceState(second, cached)).toEqual(expected);
+      });
+
+      it("answers a later open with the pattern it kept, reading no source", async () => {
+        const identity = await identityFor(source("v1"));
+        let sourceRequests = 0;
+        const fetch = servingFetch(
+          () => identity,
+          () => source("v1"),
+          (url) => {
+            if (!url.searchParams.has("identity")) sourceRequests++;
+          },
+        );
+        runtime = runtimeOver(storageManager, fetch);
+        await openCountingDemands(runtime);
+
+        second = runtimeOver(secondStorage, fetch);
+        const first = (await openCountingDemands(second)).pattern;
+        const requestsAfterFirst = sourceRequests;
+        const later = await openCountingDemands(second);
+
+        expect(later.pattern).toBe(first);
+        expect(later.demands).toBe(0);
+        expect(sourceRequests).toBe(requestsAfterFirst);
+      });
+
+      it("compiles a source the cache holds no program for", async () => {
+        const v1Identity = await identityFor(source("v1"));
+        runtime = runtimeOver(
+          storageManager,
+          servingFetch(() => v1Identity, () => source("v1")),
+        );
+        await openCountingDemands(runtime);
+
+        const v2Identity = await identityFor(source("v2"));
+        second = runtimeOver(
+          secondStorage,
+          servingFetch(() => v2Identity, () => source("v2")),
+        );
+        const opened = await openCountingDemands(second);
+
+        expect(opened.demands).toBeGreaterThan(0);
+        expect(second.patternManager.getArtifactEntryRef(opened.pattern!))
+          .toEqual({ identity: v2Identity, symbol: SYMBOL });
+      });
     });
   });
 
