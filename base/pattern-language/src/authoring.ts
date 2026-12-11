@@ -64,7 +64,7 @@ type ContainsNull<T, Seen = never> = unknown extends T ? false
   : T extends { readonly [field]: true; get(): infer Value }
     ? ContainsNull<Value, Seen | T>
   : T extends (...args: never[]) => unknown
-    ? T extends { readonly [verb]: true }
+    ? T extends { readonly [verb]: unknown }
       ? ContainsNull<Parameters<T>[0], Seen | T>
     : false
   : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
@@ -74,8 +74,11 @@ type ContainsNull<T, Seen = never> = unknown extends T ? false
     }[keyof T]
   : false;
 
+/** Whether a data type can be stored without admitting `null`. */
+type IsStoredType<T> = true extends ContainsNull<T> ? false : true;
+
 /** Makes a declaration with a nullable data type uncallable. */
-type StoredTypeCheck<T> = true extends ContainsNull<T> ? never : unknown;
+type StoredTypeCheck<T> = IsStoredType<T> extends true ? unknown : never;
 
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
@@ -143,7 +146,8 @@ export interface HandlerContext {
 
 /** A handler bound to its state and exposed for a later event. */
 export type Verb<Event> = ((event: Event) => void) & {
-  readonly [verb]: true;
+  /** Carries the payload check into the contextual type of an export. */
+  readonly [verb]: IsStoredType<Event>;
 };
 
 type IntegrityEvidence<Requirement extends readonly unknown[]> = {
@@ -211,7 +215,7 @@ type StoredOutputValue =
   | bigint
   | symbol
   | undefined
-  | ((...args: never[]) => unknown)
+  | (((...args: never[]) => unknown) & { readonly [verb]?: true })
   | { readonly [field]: true; get(): StoredOutputValue }
   | readonly StoredOutputValue[]
   | StoredOutput;
@@ -222,21 +226,25 @@ interface StoredOutput {
   readonly [key: symbol]: StoredOutputValue | JSXElement;
 }
 
-type CheckedPatternOutput<Output> = StoredOutput extends Output ? StoredOutput
-  : StoredTypeCheck<Output>;
+/** Broad outputs use the contextual check when they expose no field types. */
+type CheckedPatternOutput<Output> =
+  [Output extends unknown ? keyof Output : never] extends [never] ? StoredOutput
+    : StoredTypeCheck<Output>;
 
 /** Declares a pattern whose body can be evaluated for a viewer. */
-export declare function pattern<
-  Input extends object,
-  Output extends object = StoredOutput,
->(
+export declare function pattern<Input extends object, Output extends object>(
   body:
     & ((
       input: PatternState<Input>,
       context: PatternContext,
     ) => Output & CheckedPatternOutput<NoInfer<Output>>)
     & StoredTypeCheck<NoInfer<Input>>,
-): Pattern<Input, StoredOutput extends Output ? object : Output>;
+): Pattern<Input, Output>;
+export declare function pattern<Input extends object>(
+  body:
+    & ((input: PatternState<Input>, context: PatternContext) => StoredOutput)
+    & StoredTypeCheck<NoInfer<Input>>,
+): Pattern<Input, object>;
 
 const unavailableValue: unique symbol = Symbol();
 

@@ -232,6 +232,15 @@ export const nullableOutput = pattern<object, { text: string | null }>(
   // @ts-expect-error A pattern output type cannot contain null.
   () => ({ text: "title" }),
 );
+const optionalOutput = pattern<object, { count?: number }>(() => ({}));
+export const optionalCount: number | undefined = optionalOutput({}).count;
+export const nullableOptionalOutput = pattern<
+  object,
+  { title?: string | null }
+>(
+  // @ts-expect-error An optional output's declared type cannot contain null.
+  () => ({}),
+);
 // @ts-expect-error Inferred pattern outputs cannot contain null either.
 export const inferredNullableOutput = pattern(() => ({ text: null }));
 export const standalone = pattern<{ id: string }>(({ id }) => ({
@@ -250,6 +259,22 @@ export const broadNullableOutput = pattern<{ id: string }, object>(
   // @ts-expect-error An explicit object output still checks its data fields.
   ({ id }) => ({ id, title: null }),
 );
+
+export function exportedVerbTypeChecks(
+  rename: Verb<{ title: string | undefined }>,
+  nullableRename: Verb<{ title: string | null }>,
+) {
+  const valid = pattern<object>(() => ({ rename }));
+  const invalid = pattern<object>(
+    // @ts-expect-error An exported verb's event cannot contain null.
+    () => ({ actions: { rename: nullableRename } }),
+  );
+  const invalidDeclared = pattern<object, { rename: typeof nullableRename }>(
+    // @ts-expect-error A declared verb's event cannot contain null either.
+    () => ({ rename: nullableRename }),
+  );
+  return { valid, invalid, invalidDeclared };
+}
 
 export function nullableReference(
   reference: PatternRef<{ title: string | null }, object>,
