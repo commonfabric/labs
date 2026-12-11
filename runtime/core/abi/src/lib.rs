@@ -167,3 +167,62 @@ impl Core {
         Ok(wire::Writer::installed(handle, digest.0))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use commonfabric_core_ir::plan as ir;
+
+    use super::*;
+
+    fn install_with_header(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
+        let plan = ir::ExecutablePlan {
+            header: ir::Header {
+                format_version: 1,
+                language_version,
+                execution_profile,
+                lineage: ir::LineageId([0; 32]),
+            },
+            types: Vec::new(),
+            relations: Default::default(),
+            inputs: Default::default(),
+            queries: Default::default(),
+            views: Default::default(),
+            constants: Vec::new(),
+            functions: Vec::new(),
+            handlers: Default::default(),
+            rules: Default::default(),
+            effects: Default::default(),
+            templates: Default::default(),
+            sub_plans: Default::default(),
+            policies: Default::default(),
+            labels: Default::default(),
+            interface: Default::default(),
+        };
+        let mut frame = b"CRAB\x01".to_vec();
+        frame.extend(ir::executable_hash(&plan).unwrap().0);
+        frame.extend(ir::encode_executable(&plan).unwrap());
+        Core::default().install(&frame)
+    }
+
+    #[test]
+    fn install_refusal_names_the_language_version_field() {
+        assert_eq!(
+            install_with_header(2, SCALAR_PROFILE),
+            wire::Writer::error(
+                "invalid_plan",
+                r#"{"rule":"language version","location":{"kind":"field","section":"header","field":"language_version"}}"#,
+            ),
+        );
+    }
+
+    #[test]
+    fn install_refusal_names_the_execution_profile_field() {
+        assert_eq!(
+            install_with_header(1, ProfileHash([0; 32])),
+            wire::Writer::error(
+                "invalid_plan",
+                r#"{"rule":"execution profile","location":{"kind":"field","section":"header","field":"execution_profile"}}"#,
+            ),
+        );
+    }
+}

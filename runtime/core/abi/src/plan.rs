@@ -17,6 +17,10 @@ pub(super) enum Location {
     Section {
         section: &'static str,
     },
+    Field {
+        section: &'static str,
+        field: &'static str,
+    },
     Entry {
         section: &'static str,
         index: usize,
@@ -97,13 +101,26 @@ impl ProjectionError {
 
 type Result<T> = std::result::Result<T, ProjectionError>;
 
-/// Checks the profile and projects the canonical function table into scalar IR.
+/// Checks the language version and profile, then projects the canonical function table.
 pub(super) fn project(plan: &ir::ExecutablePlan) -> std::result::Result<scalar::Program, Refusal> {
-    if plan.header.language_version != 1 || plan.header.execution_profile != SCALAR_PROFILE {
+    if plan.header.language_version != 1 {
+        return Err(Refusal::new(
+            "invalid_plan",
+            "language version",
+            Location::Field {
+                section: "header",
+                field: "language_version",
+            },
+        ));
+    }
+    if plan.header.execution_profile != SCALAR_PROFILE {
         return Err(Refusal::new(
             "invalid_plan",
             "execution profile",
-            Location::section("header"),
+            Location::Field {
+                section: "header",
+                field: "execution_profile",
+            },
         ));
     }
     for (section, present) in [

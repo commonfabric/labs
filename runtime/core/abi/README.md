@@ -25,8 +25,11 @@ to 32 plans and 32 MiB of canonical scalar programs.
 
 Install refusal details are JSON objects with a `rule` string and a `location`
 object. Every location names a `section`. Its `kind` is `section` for a whole
-section, `entry` with a zero-based `index` for a table entry, or `byte` with an
-`offset` for the decoder cursor within the executable payload.
+section, `field` with a field name for a single field, `entry` with a zero-based
+`index` for a table entry, or `byte` with an `offset` for the decoder cursor
+within the executable payload. An unsupported language version reports the
+`language version` rule at `header.language_version`. An unsupported profile
+hash reports the `execution profile` rule at `header.execution_profile`.
 
 The M1 scalar profile supports pure functions with `Unit`, `Bool`, `Int`,
 `Number`, and `String` types. The instruction subset covers constants, boolean
@@ -68,7 +71,9 @@ to runtime.
 
 The reply is a count and one verdict byte per pair. The verdicts from zero are
 allowed, refused, and not static. The payload allows up to 1 MiB, 256 policies,
-256 pairs, and 256 terms per expression at a maximum nesting depth of 16. Each
+256 pairs, and 256 nodes per source or destination expression, including joins.
+Expression depth is limited to 16, with the root at depth zero. The decoder
+enforces these limits before reading the entries of each collection. Each
 lowered static policy has a 4 KiB budget, charging one byte per clause, one per
 atom, and the UTF-8 length of a principal or eight bytes for a time value.
 Policy references share a 4 MiB budget using the same cost per reference.

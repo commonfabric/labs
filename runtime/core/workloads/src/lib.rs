@@ -232,10 +232,9 @@ mod rejected_plans {
     }
 
     #[test]
-    fn refusal_locates_a_decode_error_and_an_invalid_profile_section() {
+    fn refusal_locates_a_decode_error() {
         let mut core = Core::default();
-        let mut plan = sample_plan();
-        let mut frame = install_frame(&plan).unwrap();
+        let mut frame = install_frame(&sample_plan()).unwrap();
         let executable_end = frame.len() - 37;
         frame.push(0);
         assert_eq!(
@@ -243,13 +242,31 @@ mod rejected_plans {
             json!({ "rule": "TrailingBytes",
                     "location": { "kind": "byte", "section": "executable", "offset": executable_end } })
         );
+    }
 
+    #[test]
+    fn refusal_locates_an_unsupported_language_version() {
+        let mut core = Core::default();
+        let mut plan = sample_plan();
         plan.header.language_version = 2;
         let frame = install_frame(&plan).unwrap();
         assert_eq!(
             refusal(&core.install(&frame), "invalid_plan"),
+            json!({ "rule": "language version",
+                    "location": { "kind": "field", "section": "header", "field": "language_version" } })
+        );
+    }
+
+    #[test]
+    fn refusal_locates_an_unsupported_execution_profile() {
+        let mut core = Core::default();
+        let mut plan = sample_plan();
+        plan.header.execution_profile.0[0] ^= 1;
+        let frame = install_frame(&plan).unwrap();
+        assert_eq!(
+            refusal(&core.install(&frame), "invalid_plan"),
             json!({ "rule": "execution profile",
-                    "location": { "kind": "section", "section": "header" } })
+                    "location": { "kind": "field", "section": "header", "field": "execution_profile" } })
         );
     }
 }

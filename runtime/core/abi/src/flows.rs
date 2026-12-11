@@ -13,10 +13,12 @@ use super::{
 };
 
 const MAX_FLOW_BYTES: usize = 1024 * 1024;
-const MAX_POLICIES: usize = 256;
-const MAX_PAIRS: usize = 256;
-const MAX_TERMS: usize = 256;
-const MAX_DEPTH: usize = 16;
+const FLOW_LIMITS: ir::FlowCheckLimits = ir::FlowCheckLimits {
+    max_policies: 256,
+    max_pairs: 256,
+    max_expression_terms: 256,
+    max_expression_depth: 16,
+};
 const MAX_REFERENCED_POLICY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Classifies pairs of portable label expressions over the plan's policies.
@@ -29,14 +31,11 @@ fn check(bytes: &[u8]) -> Result<Writer> {
     if payload.len() > MAX_FLOW_BYTES {
         return Err(Error::Limit);
     }
-    let ir::FlowCheck { policies, pairs } =
-        ir::decode_flow_check(payload).map_err(|error| match error {
+    let ir::FlowCheck { policies, pairs } = ir::decode_flow_check_with_limits(payload, FLOW_LIMITS)
+        .map_err(|error| match error {
             ir::CodecError::LimitExceeded => Error::Limit,
             _ => Error::Encoding,
         })?;
-    if policies.len() > MAX_POLICIES || pairs.len() > MAX_PAIRS {
-        return Err(Error::Limit);
-    }
 
     let mut labels = Vec::with_capacity(policies.len());
     let mut indices = BTreeMap::new();
@@ -62,8 +61,7 @@ fn check(bytes: &[u8]) -> Result<Writer> {
         .flat_map(|pair| [&pair.source, &pair.destination])
         .map(|expression| {
             let mut terms = Vec::new();
-            let mut remaining = MAX_TERMS;
-            lowering.expression(expression, 0, &mut remaining, &mut terms)?;
+            lowering.expression(expression, &mut terms)?;
             Ok(terms)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -164,18 +162,12 @@ impl Expressions<'_> {
     fn expression(
         &mut self,
         expression: &ir::LabelExpr,
-        depth: usize,
-        remaining: &mut usize,
         terms: &mut Vec<LabelExpr<'static>>,
     ) -> Result<()> {
-        if depth > MAX_DEPTH {
-            return Err(Error::Limit);
-        }
-        *remaining = remaining.checked_sub(1).ok_or(Error::Limit)?;
         match expression {
             ir::LabelExpr::Join { terms: nested } => {
                 for term in nested {
-                    self.expression(term, depth + 1, remaining, terms)?;
+                    self.expression(term, terms)?;
                 }
             }
             ir::LabelExpr::Declared { policy } => {
@@ -193,5 +185,100 @@ impl Expressions<'_> {
             | ir::LabelExpr::Dynamic => terms.push(LabelExpr::Dynamic),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        [b"CRAB\x01".as_slice(), payload].concat()
+    }
+
+    #[test]
+    fn refuses_257_policies_before_reading_entries() {
+        // The canonical count for 257 occupies two bytes.
+        for payload in [&[0x81, 0x02][..], &[0x81, 0x02, 0xff][..]] {
+            assert_eq!(check_flows(&frame(payload)), Error::Limit.reply());
+        }
+    }
+
+    #[test]
+    fn refuses_257_pairs_before_reading_entries() {
+        // An empty policy map followed by the canonical count for 257 pairs.
+        for payload in [&[0, 0x81, 0x02][..], &[0, 0x81, 0x02, 0xff][..]] {
+            assert_eq!(check_flows(&frame(payload)), Error::Limit.reply());
+        }
+    }
+
+    #[test]
+    fn refuses_join_counts_that_exceed_the_expression_budget() {
+        // Join with 256 children would have 257 nodes, including the root.
+        assert_eq!(
+            check_flows(&frame(&[0, 1, 5, 0x80, 0x02])),
+            Error::Limit.reply()
+        );
+        // The root reserves two children. The first child can introduce at most
+        // 253 more, even though its sibling has yet to be read.
+        assert_eq!(
+            check_flows(&frame(&[0, 1, 5, 2, 5, 0xfe, 0x01])),
+            Error::Limit.reply()
+        );
+    }
+
+    #[test]
+    fn refuses_a_child_count_beyond_the_expression_depth_limit() {
+        let mut payload = vec![0, 1];
+        for _ in 0..=16 {
+            payload.extend([5, 1]);
+        }
+        assert_eq!(check_flows(&frame(&payload)), Error::Limit.reply());
+    }
+
+    #[test]
+    fn accepts_the_policy_pair_and_expression_limits() {
+        let mut source = ir::LabelExpr::Join {
+            terms: vec![ir::LabelExpr::Dynamic; 240],
+        };
+        for _ in 0..15 {
+            source = ir::LabelExpr::Join {
+                terms: vec![source],
+            };
+        }
+        // Fifteen enclosing joins plus 241 nodes in the innermost join.
+        let final_pair = ir::FlowPair {
+            source: source.clone(),
+            destination: source,
+        };
+        let mut pairs = vec![
+            ir::FlowPair {
+                source: ir::LabelExpr::Dynamic,
+                destination: ir::LabelExpr::Dynamic,
+            };
+            255
+        ];
+        pairs.push(final_pair);
+        let policies = (0..256)
+            .map(|id| {
+                (
+                    ir::PolicyId(id),
+                    ir::PolicyDef {
+                        confidentiality: ir::Confidentiality {
+                            clauses: Default::default(),
+                        },
+                        integrity: ir::IntegrityExpr::None,
+                        authorship: None,
+                        represented_principal: None,
+                        authorized_writers: None,
+                    },
+                )
+            })
+            .collect();
+        let payload = ir::encode_flow_check(&ir::FlowCheck { policies, pairs }).unwrap();
+        let mut expected = b"CRAB\x01\0".to_vec();
+        expected.extend(256u32.to_le_bytes());
+        expected.extend([2; 256]);
+        assert_eq!(check_flows(&frame(&payload)), expected);
     }
 }

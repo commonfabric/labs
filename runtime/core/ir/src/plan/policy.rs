@@ -101,7 +101,7 @@ tagged! {
         2 => Field { field: FieldUse },
         3 => Existence { relation: RelationId },
         4 => Context { value: ContextValue },
-        5 => Join { terms: Vec<LabelExpr> },
+        5 => Join { terms: Vec<LabelExpr> => label_terms },
         6 => Dynamic,
     }
 }
@@ -109,15 +109,15 @@ tagged! {
 record! {
     /// The canonical policies section followed by the pairs to check under CORE-99.
     FlowCheck {
-        policies: BTreeMap<PolicyId, PolicyDef>,
-        pairs: Vec<FlowPair>,
+        policies: BTreeMap<PolicyId, PolicyDef> => flow_policies,
+        pairs: Vec<FlowPair> => flow_pairs,
     }
 }
 
 record! {
     FlowPair {
-        source: LabelExpr,
-        destination: LabelExpr,
+        source: LabelExpr => flow_expression,
+        destination: LabelExpr => flow_expression,
     }
 }
 

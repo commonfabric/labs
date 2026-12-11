@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    Constant, DebugInfo, ExecutablePlan, FlowCheck, InputKind, Operator, Plan, PlanHash, RefKind,
-    TemplateNode, Text, TypeDef, TypeId,
+    Constant, DebugInfo, ExecutablePlan, FlowCheck, FlowPair, InputKind, LabelExpr, Operator, Plan,
+    PlanHash, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -67,15 +67,39 @@ pub fn encode_flow_check(check: &FlowCheck) -> Result<Vec<u8>> {
     Ok(writer.bytes)
 }
 
-/// Reads a canonical policies section and its flow pairs.
+/// Limits applied while reading a canonical flow check, in addition to IR limits.
+#[derive(Clone, Copy, Debug)]
+pub struct FlowCheckLimits {
+    /// Maximum number of policy declarations in the request.
+    pub max_policies: usize,
+
+    /// Maximum number of source and destination pairs in the request.
+    pub max_pairs: usize,
+
+    /// Maximum nodes in each source or destination expression, including joins.
+    pub max_expression_terms: usize,
+
+    /// Maximum depth of each source or destination expression, with root at zero.
+    pub max_expression_depth: usize,
+}
+
+/// Reads a canonical policies section and its flow pairs under the IR limits.
 pub fn decode_flow_check(bytes: &[u8]) -> Result<FlowCheck> {
+    read_flow_check(bytes, None)
+}
+
+/// Reads a canonical flow check, enforcing the supplied limits before reading entries.
+pub fn decode_flow_check_with_limits(bytes: &[u8], limits: FlowCheckLimits) -> Result<FlowCheck> {
+    read_flow_check(bytes, Some(limits))
+}
+
+fn read_flow_check(bytes: &[u8], limits: Option<FlowCheckLimits>) -> Result<FlowCheck> {
     if bytes.len() > MAX_BYTES {
         return Err(CodecError::LimitExceeded);
     }
     let mut reader = Reader {
-        bytes,
-        offset: 0,
-        budget: Budget::default(),
+        flow_limits: limits,
+        ..Reader::new(bytes)
     };
     let check = FlowCheck::read(&mut reader)?;
     reader.finish()?;
@@ -368,9 +392,8 @@ fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeErro
         });
     }
     let mut reader = Reader {
-        bytes,
         offset: MAGIC.len(),
-        budget: Budget::default(),
+        ..Reader::new(bytes)
     };
     u32::read(&mut reader)
         .and_then(check_format)
@@ -485,13 +508,32 @@ impl Writer {
     }
 }
 
+/// Budget for one source or destination expression.
+#[derive(Clone, Copy)]
+struct ExpressionBudget {
+    remaining: usize,
+    depth_left: usize,
+}
+
 pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     offset: usize,
     budget: Budget,
+    flow_limits: Option<FlowCheckLimits>,
+    expression: Option<ExpressionBudget>,
 }
 
 impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            budget: Budget::default(),
+            flow_limits: None,
+            expression: None,
+        }
+    }
+
     fn bytes(&mut self, count: usize) -> Result<&'a [u8]> {
         let tail = &self.bytes[self.offset..];
         let bytes = tail.get(..count).ok_or(CodecError::UnexpectedEnd)?;
@@ -521,9 +563,88 @@ impl<'a> Reader<'a> {
     }
 
     fn count(&mut self) -> Result<usize> {
-        let count = self.size(MAX_COUNT)?;
+        self.count_at_most(MAX_COUNT)
+    }
+
+    fn count_at_most(&mut self, max: usize) -> Result<usize> {
+        let count = self.size(max.min(MAX_COUNT))?;
         self.budget.count(count)?;
         Ok(count)
+    }
+
+    fn vec_entries<T: Wire>(&mut self, count: usize) -> Result<Vec<T>> {
+        (0..count).map(|_| T::read(self)).collect()
+    }
+
+    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<BTreeMap<K, V>> {
+        let count = self.count_at_most(max)?;
+        let mut previous = None;
+        let mut map = BTreeMap::new();
+        for _ in 0..count {
+            let key = self.key(&mut previous)?;
+            if map.insert(key, V::read(self)?).is_some() {
+                return Err(CodecError::UnorderedKey);
+            }
+        }
+        Ok(map)
+    }
+
+    pub(super) fn flow_policies(&mut self) -> Result<BTreeMap<PolicyId, PolicyDef>> {
+        self.map_at_most(
+            self.flow_limits
+                .map_or(MAX_COUNT, |limits| limits.max_policies),
+        )
+    }
+
+    pub(super) fn flow_pairs(&mut self) -> Result<Vec<FlowPair>> {
+        let max = self
+            .flow_limits
+            .map_or(MAX_COUNT, |limits| limits.max_pairs);
+        let count = self.count_at_most(max)?;
+        self.vec_entries(count)
+    }
+
+    /// Starts a separate budget for each side of a flow pair.
+    pub(super) fn flow_expression(&mut self) -> Result<LabelExpr> {
+        if let Some(limits) = self.flow_limits {
+            let remaining = limits
+                .max_expression_terms
+                .checked_sub(1)
+                .ok_or(CodecError::LimitExceeded)?;
+            self.expression = Some(ExpressionBudget {
+                remaining,
+                depth_left: limits.max_expression_depth,
+            });
+        }
+        let result = LabelExpr::read(self);
+        self.expression = None;
+        result
+    }
+
+    /// Reserves a join's immediate children before decoding any of them.
+    pub(super) fn label_terms(&mut self) -> Result<Vec<LabelExpr>> {
+        let Some(budget) = self.expression else {
+            return Vec::read(self);
+        };
+        let max = if budget.depth_left == 0 {
+            0
+        } else {
+            budget.remaining
+        };
+        let count = self.count_at_most(max)?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.expression = Some(ExpressionBudget {
+            remaining: budget.remaining - count,
+            depth_left: budget.depth_left - 1,
+        });
+        let terms = self.vec_entries(count);
+        self.expression
+            .as_mut()
+            .expect("in a flow expression")
+            .depth_left = budget.depth_left;
+        terms
     }
 
     pub(super) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -679,7 +800,7 @@ impl<T: Wire> Wire for Vec<T> {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
         let count = reader.count()?;
-        (0..count).map(|_| T::read(reader)).collect()
+        reader.vec_entries(count)
     }
 }
 
@@ -706,15 +827,7 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     }
 
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        let mut previous = None;
-        let mut map = Self::new();
-        for _ in 0..reader.count()? {
-            let key = reader.key(&mut previous)?;
-            if map.insert(key, V::read(reader)?).is_some() {
-                return Err(CodecError::UnorderedKey);
-            }
-        }
-        Ok(map)
+        reader.map_at_most(MAX_COUNT)
     }
 }
 
