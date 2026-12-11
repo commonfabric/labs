@@ -1600,7 +1600,7 @@ export class Client {
         // `#requestWireBytes` is set on a routed connection alone.
         throw oversizedWatchSetRefusal(
           memoryMessageFrameBytes(encoded),
-          wholeLimits(limits).bytes,
+          wholeLimits(limits),
         );
       }
     }
@@ -6898,17 +6898,22 @@ export const oversizedRequestError = (bytes: number, limit: number): Error =>
 
 /**
  * A client's refusal of a watch set, unsent, because its encoding, `bytes`
- * long, is past the `limit` bytes or the values a routed connection takes in
- * one control message, and the server does not take a set in parts. It
- * carries the name {@link oversizedCommitRefusal} gives a commit refused for
- * its size.
+ * long, is past the bytes or the values in `limits` that a routed connection
+ * takes in one control message, and the server does not take a set in parts.
+ * It carries the name {@link oversizedCommitRefusal} gives a commit refused
+ * for its size.
  */
-const oversizedWatchSetRefusal = (bytes: number, limit: number): Error =>
+const oversizedWatchSetRefusal = (
+  bytes: number,
+  limits: PartLimits,
+): Error =>
   Object.assign(
     new Error(
-      `memory v2 watch set not sent: its encoding, ${bytes} bytes, is past ` +
-        `the bounds this connection holds a watch set to (at most ${limit} ` +
-        "bytes), and the server does not take a set in parts",
+      `memory v2 watch set not sent: its encoding, ${bytes} bytes, does not ` +
+        `fit the bounds this connection holds a watch set to (at most ` +
+        `${limits.bytes} bytes` +
+        (limits.values === null ? "" : ` and ${limits.values} JSON values`) +
+        "), and the server does not take a set in parts",
     ),
     { name: "MessageTooLargeError" },
   );
