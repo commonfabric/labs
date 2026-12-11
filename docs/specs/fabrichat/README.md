@@ -310,9 +310,10 @@ design, as below.
   [`clients.md`](clients.md#the-sanctioned-issuing-path)).
 - **A room keeps its own participants.** A room in a space of its own keeps
   the space's participants through `addParticipant`, the roster's one writer
-  (`patterns/system/loom/participants.tsx`): the manager that creates or
-  accepts the room adds its user, from an event that follows. A member whose
-  manager has done neither, or who was listed before their profile resolved,
+  (`patterns/system/loom/participants.tsx`): the manager that creates the
+  room adds its user, and each member it offers the room to by a profile,
+  from an event that follows. Accepting or joining a room adds no one. A
+  member offered the room by no profile, or one the roster misses otherwise,
   is not on the roster until they open the room in the labs shell, which lists
   their profile where the roster lists none of theirs
   ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)),
