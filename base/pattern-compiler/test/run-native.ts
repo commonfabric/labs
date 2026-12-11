@@ -63,7 +63,7 @@ type Fixture = {
   source: URL;
   tables: Record<
     string,
-    "public" | "public-statement" | "self" | "own-statement"
+    "public" | "public-statement" | "self" | "self-relation" | "own-statement"
   >;
   events: readonly Play[];
   rollover?: boolean;
@@ -157,7 +157,7 @@ async function plain(fixture: Fixture) {
     const access = fixture.tables[table];
     return Object.fromEntries(
       Object.entries(source[table] ?? {}).filter(([key, row]) =>
-        access === "self"
+        access === "self" || access === "self-relation"
           ? key === actor
           : access === "own-statement"
           ? row.issuer === actor
@@ -180,6 +180,7 @@ async function plain(fixture: Fixture) {
         const visible = Object.values(current);
         const putKey = (key: string, row: Row, when = true) => {
           if (!when) return;
+          if (access === "self-relation" && key !== actor) throw new Refused();
           const stamped =
             access === "own-statement" || access === "public-statement"
               ? { ...row, issuer: actor }
@@ -200,7 +201,11 @@ async function plain(fixture: Fixture) {
               current[key]?.[field] ?? null,
             putKey,
             deleteKey: (key: string, when = true) => {
-              if (when) delete source[table][key];
+              if (!when) return;
+              if (
+                access === "self-relation" && key !== actor
+              ) throw new Refused();
+              delete source[table]?.[key];
             },
             push: (row: Row) => {
               const key = JSON.stringify([actor, prototype.requestId()]);
@@ -448,6 +453,8 @@ const fixtures: Fixture[] = [
       messages: "public-statement",
       reactions: "public-statement",
       messageEdits: "public-statement",
+      mainReplies: "public-statement",
+      replyPlacement: "self-relation",
     },
     events: [
       ["ada", "send", { text: "  " }],
@@ -455,6 +462,17 @@ const fixtures: Fixture[] = [
       ["bea", "reply", { rootId: "missing", text: "Lost" }],
       ["bea", "reply", { rootId: firstMessage, text: "Welcome" }, "reply"],
       ["ada", "reply", { rootId: firstReply, text: "Nested" }],
+      ["bea", "setReplyPlacement", { alsoToMain: true }],
+      ["bea", "postReply", {
+        rootId: firstMessage,
+        text: "Main conversation too",
+        alsoToMain: true,
+      }],
+      ["ada", "postReply", {
+        rootId: firstMessage,
+        text: "Thread only",
+        alsoToMain: false,
+      }],
       ["ada", "setReaction", {
         messageId: firstMessage,
         emoji: "👍",
@@ -551,6 +569,7 @@ const fixtures: Fixture[] = [
       votes: "public-statement",
       periodVotes: "public-statement",
       periodRound: "public",
+      visits: "public",
     },
     events: [
       ["ada", "cast", { optionId: "noodles", color: "red" }],
@@ -560,6 +579,9 @@ const fixtures: Fixture[] = [
       ["bea", "cast", { optionId: "noodles", color: "yellow" }],
       ["ada", "cast", { optionId: "noodles", color: "green" }],
       ["ada", "cast", { optionId: "salad", color: "green" }],
+      ["bea", "logVisit", { optionId: "noodles" }],
+      ["ada", "logVisit", { optionId: "unknown" }],
+      ["ada", "logVisit", { optionId: "noodles" }, "noodle-visit"],
       ["ada", "cast", { optionId: "noodles", color: "green" }],
       ["bea", "removeOption", { optionId: "noodles" }],
       ["ada", "removeOption", { optionId: "noodles" }],
@@ -567,8 +589,11 @@ const fixtures: Fixture[] = [
       ["bea", "resetVotes", {}],
       ["ada", "resetVotes", {}],
       ["ada", "cast", { optionId: "salad", color: "green" }],
+      ["ada", "logVisit", { optionId: "salad" }, "next-day-visit", 1],
       ["ada", "cast", { optionId: "salad", color: "green" }, undefined, 1],
       ["bea", "cast", { optionId: "salad", color: "yellow" }, undefined, 1],
+      ["bea", "removeVisit", { visitId: "noodle-visit" }, undefined, 1],
+      ["ada", "removeVisit", { visitId: "noodle-visit" }, undefined, 1],
     ],
   },
 ];

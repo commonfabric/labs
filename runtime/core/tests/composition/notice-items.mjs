@@ -47,10 +47,15 @@ for (const [index, { snapshot, actor, stored }] of cases.entries()) {
       Buffer.compare(Buffer.from(left), Buffer.from(right))
     )
     .flatMap(([key, row]) =>
-      row.told
-        ? (row.expanded ? ["summary", "details"] : ["summary"]).map((
-          subkey,
-        ) => ({ $key: JSON.stringify([key, subkey]), label: row.title.trim() }))
+      row.told && row.title.trim() !== ""
+        ? (row.expanded && row.told ? ["summary", "details"] : ["summary"]).map(
+          (
+            subkey,
+          ) => ({
+            $key: JSON.stringify([key, subkey]),
+            label: row.title.trim(),
+          }),
+        )
         : []
     )
     .slice(0, 32);

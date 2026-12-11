@@ -124,10 +124,10 @@ impl Field {
 }
 
 impl Layout {
-    pub(super) fn integer_storage(&self, identity: &str) -> Option<&str> {
+    pub(super) fn storage_by_kind(&self, identity: &str, kind: Kind) -> Option<&str> {
         self.fields
             .iter()
-            .find(|field| field.id == identity && field.kind == Kind::Integer)
+            .find(|field| field.id == identity && field.kind == kind)
             .map(|field| field.storage.as_str())
     }
 

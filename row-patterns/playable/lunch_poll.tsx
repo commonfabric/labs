@@ -48,6 +48,15 @@ interface HostClaim {
   epoch: Integer;
 }
 
+interface Visit {
+  title: string;
+  day: Integer;
+  ordinal: Integer;
+  green: Integer;
+  yellow: Integer;
+  red: Integer;
+}
+
 interface Poll {
   options: PerSpace<LocalRelation<Option, "writer">>;
   hosts: PerSpace<LocalRelation<HostClaim, "self">>;
@@ -55,6 +64,7 @@ interface Poll {
   votes: PerSpace<LocalRelation<Vote, "issuer">>;
   periodVotes: PerSpace<LocalRelation<PeriodVote, "issuer">>;
   periodRound: PerSpace<LocalRelation<PeriodRound, "writer">>;
+  visits: PerSpace<LocalRelation<Visit, "writer">>;
 }
 
 interface Cast {
@@ -87,6 +97,8 @@ interface Visible {
   ownVotes: Cast[];
   participants: Participant[];
   ranking: RankedOption[];
+  recentVisits: ({ $key: string } & Visit)[];
+  visitCount: Integer;
 }
 
 interface Verbs {
@@ -98,6 +110,8 @@ interface Verbs {
   editOption: Verb<{ optionId: string; title: string }>;
   removeOption: Verb<{ optionId: string }>;
   resetVotes: Verb<Record<string, never>>;
+  logVisit: Verb<{ optionId: string }>;
+  removeVisit: Verb<{ visitId: string }>;
 }
 
 type Output = Visible & Verbs & { [UI]: unknown };
@@ -269,8 +283,66 @@ const removeOption = handler<
   },
 );
 
+const logVisit = handler<
+  { optionId: string },
+  Pick<Poll, "hosts" | "options" | "periodRound" | "periodVotes" | "visits">
+>((
+  event,
+  { hosts, options, periodRound, periodVotes, visits },
+  { issuer, utcDay },
+) => {
+  require(hosts.hasKey(issuer));
+  require(
+    hosts.field(issuer, "epoch") === hosts.reduce(
+      (latest, claim) => Math.max(latest, claim.epoch),
+      hosts[0]?.epoch ?? 0,
+    ),
+  );
+  require(utcDay !== 0);
+  require(options.hasKey(event.optionId));
+  require(visits.length !== 200);
+  const round = periodRound.hasKey("active")
+    ? periodRound.field("active", "round")!
+    : 0;
+  visits.putKey(requestId(), {
+    title: options.field(event.optionId, "title")!,
+    ordinal: visits.reduce((latest, visit) =>
+      Math.max(latest, visit.ordinal), visits[0]?.ordinal ?? 0) + 1,
+    day: utcDay,
+    green: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "green"
+    ).length,
+    yellow: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "yellow"
+    ).length,
+    red: periodVotes.filter((vote) =>
+      vote.optionId === event.optionId && vote.day === utcDay &&
+      vote.round === round && vote.color === "red"
+    ).length,
+  });
+});
+
+const removeVisit = handler<
+  { visitId: string },
+  Pick<Poll, "hosts" | "visits">
+>(
+  (event, { hosts, visits }, { issuer }) => {
+    require(hosts.hasKey(issuer));
+    require(
+      hosts.field(issuer, "epoch") === hosts.reduce(
+        (latest, claim) => Math.max(latest, claim.epoch),
+        hosts[0]?.epoch ?? 0,
+      ),
+    );
+    require(visits.hasKey(event.visitId));
+    visits.deleteKey(event.visitId);
+  },
+);
+
 export default pattern<Poll, Output>((
-  { options, roster, periodVotes, periodRound, hosts },
+  { options, roster, periodVotes, periodRound, hosts, visits },
   { viewer, utcDay },
 ) => {
   const round = periodRound.hasKey("active")
@@ -340,6 +412,20 @@ export default pattern<Poll, Output>((
     })).toSorted((a, b) =>
       (a.red - b.red) || (b.green - a.green) || (a.ordinal - b.ordinal)
     ),
+    visitCount: visits.length,
+    recentVisits: visits.toSorted((a, b) =>
+      (b.ordinal - a.ordinal) || compareRowKeys(a, b)
+    ).slice(0, 8).map((visit) => ({
+      $key: rowKey(visit),
+      title: visit.title,
+      day: visit.day,
+      ordinal: visit.ordinal,
+      green: visit.green,
+      yellow: visit.yellow,
+      red: visit.red,
+    })),
+    logVisit: logVisit({ hosts, options, periodRound, periodVotes, visits }),
+    removeVisit: removeVisit({ hosts, visits }),
     join: join({ roster, hosts }),
     claimHost: claimHost({ roster, hosts }),
     addOption: addOption({ options, hosts }),
@@ -393,6 +479,47 @@ export default pattern<Poll, Output>((
               </form>
             </section>
           )}
+        <section className="panel poll-visits" aria-label="Recent visits">
+          <h2>Recently eaten</h2>
+          {view.visitCount === 0 && (
+            <p className="meta">No visits recorded yet.</p>
+          )}
+          {view.canManage && view.visitCount === 200 && (
+            <p role="status">
+              Visit history is full. Remove a visit to make room.
+            </p>
+          )}
+          <ol className="visit-list">
+            {view.recentVisits.map((visit) => (
+              <li key={visit.$key}>
+                <div>
+                  <h3>{visit.title}</h3>
+                  <p className="meta" data-visit-day={visit.day}></p>
+                  <p className="meta">
+                    {visit.green}
+                    {" liked · "}
+                    {visit.yellow}
+                    {" neutral · "}
+                    {visit.red}
+                    {" ruled out"}
+                  </p>
+                  {view.canManage && (
+                    <details data-writer-only="">
+                      <summary>{"Remove visit to " + visit.title}</summary>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          verbs.removeVisit({ visitId: visit.$key })}
+                      >
+                        Yes, remove visit
+                      </button>
+                    </details>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ol>
+        </section>
         <section className="panel">
           <h2>Ranked lunch options</h2>
           <p className="meta">
@@ -420,6 +547,18 @@ export default pattern<Poll, Output>((
                         Yes, remove
                       </button>
                     </details>
+                  )}
+                  {(view.visitCount === 200 ? false : view.canManage) && (
+                    <button
+                      type="button"
+                      data-writer-only=""
+                      aria-label={"Log that we went to " + item.title +
+                        " (host)"}
+                      onClick={() =>
+                        verbs.logVisit({ optionId: item.$key })}
+                    >
+                      We went here
+                    </button>
                   )}
                   <p className="meta">
                     {item.green}
@@ -558,8 +697,7 @@ export default pattern<Poll, Output>((
                   </p>
                   <button
                     type="button"
-                    onClick={() =>
-                      verbs.claimHost({})}
+                    onClick={() => verbs.claimHost({})}
                   >
                     Claim host
                   </button>

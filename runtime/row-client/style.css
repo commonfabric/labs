@@ -255,6 +255,26 @@ textarea {
 .poll-shell .poll-intro {
   background: white;
 }
+.poll-shell .poll-visits {
+  background: #fffbeb;
+  border-color: #e5c789;
+  color: #5b4a2c;
+}
+.poll-visits .visit-list {
+  list-style: none;
+  margin: .65rem 0 0;
+  padding: 0;
+}
+.poll-visits .visit-list > li + li {
+  border-top: 1px solid #e5c789;
+}
+.poll-visits .visit-list > li {
+  padding: .55rem 0;
+}
+.poll-visits h3,
+.poll-visits .meta {
+  margin: 0;
+}
 .poll-header {
   display: flex;
   align-items: baseline;

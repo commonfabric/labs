@@ -7,6 +7,10 @@
     "predict": true,
     "predecessors": [
       {
+        "path": "row-patterns/playable/history/lunch_poll-v6.json",
+        "digest": "c23f12e001b0b8a9743d8468eb723bdf3dc80230e21698300ca6781131e0b195"
+      },
+      {
         "path": "row-patterns/playable/history/lunch_poll-v5.json",
         "digest": "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9"
       },

@@ -20,6 +20,11 @@ test("rejects unbounded or ambiguous row expansion and callbacks that capture ou
       const [text, next, message] of [
         [".slice(0, 32)", ".slice(0, 257)", "Bound the flatMap output"],
         [
+          "row.expanded && row.told",
+          "row.title && row.told",
+          "Cannot lower BinaryExpression",
+        ],
+        [
           'subRowKey(row, "details")',
           'subRowKey(row, "summary")',
           "distinct nonempty emitted subkeys",
@@ -33,7 +38,12 @@ test("rejects unbounded or ambiguous row expansion and callbacks that capture ou
       ]
     ) {
       let changed = source.replace(text, next);
-      if (!message) changed = changed.replace("row.title.trim()", "outside");
+      if (!message) {
+        changed = changed.replace(
+          "const label = row.title.trim();",
+          "const label = outside;",
+        );
+      }
       assert(changed !== source);
       await Deno.writeTextFile(path, changed);
       const result = compilePattern(path, lock);

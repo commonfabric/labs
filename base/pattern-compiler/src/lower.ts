@@ -853,14 +853,18 @@ export class Lowering {
     return expression;
   }
 
-  #rows(node: ts.Expression, bindings: Bindings): RowQuery | undefined {
+  #rows(
+    node: ts.Expression,
+    bindings: Bindings,
+    event?: ts.Symbol,
+  ): RowQuery | undefined {
     if (ts.isIdentifier(node)) {
       const binding = this.#binding(node, bindings);
       if (binding?.kind === "table") {
         return this.#readAt<RowQuery>({ $: "rows", table: binding.name }, node);
       }
       if (binding?.kind === "expression") {
-        return this.#rows(binding.node, bindings);
+        return this.#rows(binding.node, bindings, event);
       }
     }
     if (
@@ -923,7 +927,7 @@ export class Lowering {
         }
         fields.set(
           field,
-          this.#expr(term.right, bindings, undefined, {
+          this.#expr(term.right, bindings, event, {
             allowActor: field === "issuer",
           }),
         );
@@ -1831,17 +1835,21 @@ export class Lowering {
     }
     if (
       ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.BarBarToken &&
+      (node.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+        node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) &&
       this.#checker.getTypeAtLocation(node.left).flags &
         ts.TypeFlags.BooleanLike &&
       this.#checker.getTypeAtLocation(node.right).flags &
         ts.TypeFlags.BooleanLike
     ) {
+      const isAnd =
+        node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken;
+      const right = this.#expr(node.right, bindings, event);
       return {
         $: "if",
         test: this.#expr(node.left, bindings, event),
-        then: true,
-        else: this.#expr(node.right, bindings, event),
+        then: isAnd ? right : true,
+        else: isAnd ? false : right,
       };
     }
     if (
@@ -1970,7 +1978,7 @@ export class Lowering {
         return { $: "get", ...row, field: node.name.text };
       }
       if (node.name.text === "length") {
-        const rows = this.#rows(node.expression, bindings);
+        const rows = this.#rows(node.expression, bindings, event);
         if (rows) return { $: "count", rows };
       }
     }

@@ -194,6 +194,10 @@ impl Held {
         Some(())
     }
 
+    pub(super) fn expire_rows(&mut self) -> bool {
+        now().is_some_and(|now| self.mirror.expire(now))
+    }
+
     pub(super) fn read(&mut self) -> Option<Response> {
         self.last_used = tokio::time::Instant::now();
         if self.revoked {

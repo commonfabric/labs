@@ -1,7 +1,7 @@
 {
   "format": 1,
   "lineage": "compiled-row-local/lunch_poll",
-  "revision": 8,
+  "revision": 10,
   "relations": [
     {
       "id": "bb9bf98c41e77dc1002efc2a23fe19f9ec4e1eb4cb915a289384c317ba20d5c0",
@@ -125,6 +125,50 @@
           "id": "b9320f5dfa4777265e902a643148e47014b9646a1c6698440f508ecd35f28a21",
           "name": "round",
           "storage": "round",
+          "type": "integer"
+        }
+      ]
+    },
+    {
+      "id": "8d32a0b731d29a65b891dd3afb9089ba5c82e5826f3933e6755908e431a1c99b",
+      "name": "visits",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "31190b3c736386f5ddba2e9e8cb015a9ef792d6856054215cf17f8ce289cf4b0",
+          "name": "day",
+          "storage": "day",
+          "type": "integer"
+        },
+        {
+          "id": "cef47516952e9fef6dd81811061c10582d47b46f3068d3dcd2135e8cefdf2c3f",
+          "name": "green",
+          "storage": "green",
+          "type": "integer"
+        },
+        {
+          "id": "01b2e4f4b791315b7f074217a0b8f6ed81fb97b636ee9729b3c235efc913c1f5",
+          "name": "ordinal",
+          "storage": "ordinal",
+          "type": "integer"
+        },
+        {
+          "id": "bb0a2e1668d5f5ec5d5e160056f3aac167d282d808053114f3caf1a23f9509aa",
+          "name": "red",
+          "storage": "red",
+          "type": "integer"
+        },
+        {
+          "id": "190b672c8cf696ccf64f6937c31ae0a4bab3a6bcd60e7d59aa3f0a0fe2d912d8",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        },
+        {
+          "id": "08d1accaa2f15fc577bf260e8ca343379cc593c7a27fb5e4a3470fc0db6fda4e",
+          "name": "yellow",
+          "storage": "yellow",
           "type": "integer"
         }
       ]
@@ -299,6 +343,42 @@
         "write",
         "resetVotes",
         "periodRound"
+      ]
+    },
+    {
+      "id": "fdb90efb2d6203e4977ab2b0d0d9ce3cbf0692c99ab6af03dd655c78c5fd6c72",
+      "path": [
+        "output",
+        "recentVisits"
+      ]
+    },
+    {
+      "id": "9d987eee605da41bb87a4b3a4ac0b9fa43fd1b6936f7977d1ad401bddd1ad0d3",
+      "path": [
+        "output",
+        "visitCount"
+      ]
+    },
+    {
+      "id": "27a8d6e6c4ba216e7036bd0c904f4d0b738658005e78f001084a7550b12e3a86",
+      "path": [
+        "verb",
+        "logVisit"
+      ]
+    },
+    {
+      "id": "9344d9a762b8e75d9d2e47ab0361b8927b2f10c07e8e4801d9b02328bb6c275b",
+      "path": [
+        "verb",
+        "removeVisit"
+      ]
+    },
+    {
+      "id": "d8af6efdca0203e921d8eec3b4da9cb7dd754385955aa17942b5a8576afeadfc",
+      "path": [
+        "write",
+        "logVisit",
+        "visits"
       ]
     }
   ]

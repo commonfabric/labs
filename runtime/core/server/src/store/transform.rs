@@ -9,7 +9,11 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{Store, locked_primitive::Layout, upgrade::Artifact};
+use super::{
+    Store,
+    locked_primitive::{Kind, Layout},
+    upgrade::Artifact,
+};
 use crate::{Failure, Result};
 
 const ROWS_PER_TURN: u64 = 64;
@@ -23,7 +27,60 @@ pub(crate) struct Transform {
     pub(super) artifact: Artifact,
     pub(super) relation: String,
     pub(super) field_id: String,
-    pub(super) offset: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<NamedOperation>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum NamedOperation {
+    InvertBoolean,
+}
+
+pub(super) enum Operation {
+    ShiftInteger(i64),
+    InvertBoolean,
+}
+
+impl Transform {
+    pub(super) fn operation(&self) -> Result<Operation> {
+        decode_operation(self.offset, self.operation)
+    }
+}
+
+fn decode_operation(offset: Option<i64>, operation: Option<NamedOperation>) -> Result<Operation> {
+    match (offset, operation) {
+        (Some(offset), None) if offset != 0 && offset.unsigned_abs() <= 9_007_199_254_740_991 => {
+            Ok(Operation::ShiftInteger(offset))
+        }
+        (None, Some(NamedOperation::InvertBoolean)) => Ok(Operation::InvertBoolean),
+        _ => Err(Failure::new(422, "Expected one transform operation")),
+    }
+}
+
+impl Operation {
+    pub(super) fn kind(&self) -> Kind {
+        match self {
+            Self::ShiftInteger(_) => Kind::Integer,
+            Self::InvertBoolean => Kind::Boolean,
+        }
+    }
+
+    fn apply(&self, row: &mut Map<String, Value>, field: &str) -> Result<()> {
+        match self {
+            Self::ShiftInteger(offset) => shift(row, field, *offset),
+            Self::InvertBoolean => {
+                let value = row
+                    .get(field)
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| Failure::new(422, "Expected a stored Boolean"))?;
+                row.insert(field.to_owned(), Value::Bool(!value));
+                Ok(())
+            }
+        }
+    }
 }
 
 pub(super) fn install(db: &Connection) -> Result<()> {
@@ -113,9 +170,6 @@ impl Store {
         request: Transform,
         auto_resume: bool,
     ) -> Result<Value> {
-        if request.offset == 0 || request.offset.unsigned_abs() > 9_007_199_254_740_991 {
-            return Err(Failure::new(422, "Expected a nonzero safe Integer offset"));
-        }
         let layout = self.check_transform(workload, &request)?;
         let (table, shadow) = table_names(&layout, workload);
         let encoded = serde_json::to_string(&request)?;
@@ -189,7 +243,8 @@ impl Store {
         let state = tx
             .query_row(
                 "SELECT json_extract(request,'$.relation'),json_extract(request,'$.fieldId'),
-                    json_extract(request,'$.offset'),last_scope,last_key,scanned,auto_resume
+                    json_extract(request,'$.offset'),json_extract(request,'$.operation'),
+                    last_scope,last_key,scanned,auto_resume
                FROM crr_transform_jobs WHERE workload=?",
                 [workload],
                 |row| {
@@ -197,10 +252,11 @@ impl Store {
                         relation: row.get(0)?,
                         field_id: row.get(1)?,
                         offset: row.get(2)?,
-                        scope: row.get(3)?,
-                        key: row.get(4)?,
-                        scanned: row.get(5)?,
-                        auto_resume: row.get(6)?,
+                        operation: row.get(3)?,
+                        scope: row.get(4)?,
+                        key: row.get(5)?,
+                        scanned: row.get(6)?,
+                        auto_resume: row.get(7)?,
                     })
                 },
             )
@@ -214,8 +270,17 @@ impl Store {
             .find(|(relation, _)| relation == &state.relation)
             .map(|(_, layout)| layout)
             .ok_or_else(|| Failure::new(409, "The staged relation is unavailable"))?;
+        let named = state
+            .operation
+            .as_deref()
+            .map(|name| match name {
+                "invertBoolean" => Ok(NamedOperation::InvertBoolean),
+                _ => Err(Failure::new(409, "The staged operation is unavailable")),
+            })
+            .transpose()?;
+        let operation = decode_operation(state.offset, named)?;
         let storage = layout
-            .integer_storage(&state.field_id)
+            .storage_by_kind(&state.field_id, operation.kind())
             .ok_or_else(|| Failure::new(409, "The staged column is unavailable"))?;
         let (table, shadow) = table_names(&layout, workload);
         let keys = if state.scanned {
@@ -232,7 +297,7 @@ impl Store {
         let mut processed = 0usize;
         for (scope, key) in &keys {
             if let Some(mut body) = layout.seek(&tx, workload, scope, key)? {
-                shift(&mut body, storage, state.offset)?;
+                operation.apply(&mut body, storage)?;
                 layout.write_table(&tx, &shadow, scope, key, &body)?;
             } else {
                 tx.prepare_cached(&format!("DELETE FROM {shadow} WHERE scope=? AND row_key=?"))?
@@ -303,7 +368,8 @@ impl Store {
 struct Progress {
     relation: String,
     field_id: String,
-    offset: i64,
+    offset: Option<i64>,
+    operation: Option<String>,
     scope: String,
     key: String,
     scanned: bool,

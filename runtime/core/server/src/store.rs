@@ -1711,7 +1711,7 @@ fn compiled_workload_digests_match_their_release() {
         (crate::FABRICHAT_PLAN, upgrade::FABRICHAT_V8, false),
         (crate::HOME_PLAN, upgrade::HOME_V4, true),
         (crate::TOPICS_PLAN, topics_activity::TOPICS_V5, false),
-        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V6, false),
+        (crate::LUNCH_POLL_PLAN, upgrade::LUNCH_V7, false),
     ] {
         let plan = serde_json::from_str(source).unwrap();
         let program = Program::load(plan, private, false).unwrap();

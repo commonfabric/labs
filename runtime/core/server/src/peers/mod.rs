@@ -546,6 +546,7 @@ impl Peers {
             {
                 return Ok(response);
             }
+            *cached = None;
             let (response, key) = self.request(link, proof.clone(), ReadKind::Mirror).await?;
             if response.result.get("lease").is_none() {
                 return Ok(response);
@@ -578,15 +579,40 @@ impl Peers {
         watch: Arc<()>,
     ) {
         let link = &self.imports[&target];
-        while self.active_watch(link, &scope, &proof, &watch).await {
-            if self
-                .watch_consumer(link, &scope, &proof, &watch)
-                .await
-                .is_ok()
-            {
-                return;
+        let updates = async {
+            while self.active_watch(link, &scope, &proof, &watch).await {
+                if self
+                    .watch_consumer(link, &scope, &proof, &watch)
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let expiry = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(100));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let mut cache = link.mirror.lock().await;
+                let Some(held) = cache
+                    .as_mut()
+                    .filter(|held| held.binding == scope && Arc::ptr_eq(&held.watch, &watch))
+                else {
+                    return;
+                };
+                if held.expire_rows() && self.measure_exports {
+                    eprintln!("row-peer-watch expired rows");
+                }
+            }
+        };
+        // The frame read can remain pending beyond the lease. Dropping the
+        // expired cache must not depend on a push, a read, or a reconnect.
+        tokio::select! {
+            () = updates => {}
+            () = expiry => {}
         }
     }
 

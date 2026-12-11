@@ -71,9 +71,9 @@ export default pattern<Notices, View>(({ notices }) => {
   // notice here also emits a second occurrence with the same label.
   const items: Kept<Item[]> = notices.toSorted(compareRowKeys).flatMap(
     (row) => {
-      if (row.told === false) return [];
+      if (row.told === false || row.title.trim() === "") return [];
       const label = row.title.trim();
-      if (row.expanded) {
+      if (row.expanded && row.told) {
         return [
           { $key: subRowKey(row, "summary"), label: label },
           { $key: subRowKey(row, "details"), label: label },

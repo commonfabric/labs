@@ -198,14 +198,16 @@ impl Mirror {
         Ok(())
     }
 
-    pub fn expire(&mut self, now: u64) {
+    pub fn expire(&mut self, now: u64) -> bool {
         if self
             .current
             .as_ref()
             .is_some_and(|(until, _)| !self.fresh(*until, now))
         {
             self.current = None;
+            return true;
         }
+        false
     }
 
     pub fn read(&mut self, now: u64) -> Result<(Basis, &Rows), Refusal> {

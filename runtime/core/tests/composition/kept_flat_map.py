@@ -164,6 +164,9 @@ def check(binary, native, wasm):
             owner.event(NAME, "edit", {**args, "id": key, "title": "changed", "expanded": False})
             assert read(owner)["view"]["items"] == [{"$key": left["$key"], "label": "changed"}]
             record(owner, peer)
+            owner.event(NAME, "edit", {**args, "id": key, "title": "  "})
+            assert read(owner)["view"]["items"] == []
+            record(owner, peer)
             owner.event(NAME, "edit", {**args, "id": key, "told": False})
             assert read(owner)["view"]["items"] == []
             record(owner, peer)

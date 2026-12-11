@@ -38,7 +38,7 @@ D CI builds both engines and compares their serialized results on the ABI corpus
 P Ballots, reactions and newly installed public relations with locked integer, Boolean or string fields use typed SQLite columns. Existing JSON and protected relations keep their storage.
 D Scoped admission, retry identity and retained outcomes survive restart.
 D The sequencer commits batches in order and rolls back failed transactions.
-P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. Stable media and the full saturated 100,000-commit run remain open.
+P Bounded reads load images off the writer thread. The 8 MiB pressure gate drains managed readers before the next writer turn. In a paired 10,000-commit local run it reduced the peak from 359 MB to 8.43 MB. With 100,000 unpaced commits and two readers, the measured peak was 8.44 MB and all 100,000 receipts survived. Stable-media qualification remains open.
 D A real SQLite reopen preserves the dictionary, policy, grant and revocation decisions. A process-exit test verifies a first labeled row and its evidence commit together.
 P Named spaces park and wake. Bounded cold reads cover selected workloads.
 P Crash and restore tests cover admission, commits and effects; stable-media qualification remains open.
@@ -120,13 +120,13 @@ O The embedding connector has no qualified search workload yet.
 D Separate native processes exercise disconnects, revocation and restart.
 D Hosts exchange authenticated messages over persistent mutual TLS.
 P Public queries push filters and fields to a peer; protected projections remain open.
-P Signed public mirrors implement leases and pushed changes.
-D A fenced event rejects a stale remote position.
+P Signed public mirrors receive pushed changes and evict expired rows even when the source connection is silent. Durable grant positions remain open.
+D A fenced event rejects a stale remote position. Removing the source grant during an in-flight confirmation leaves the target row, receipt and basis untouched.
 P A delayed four-host trial exists; the complete cross-server target table remains open.
 """,
     "m11": """
 P Rehearsals cover original workloads and schema lifecycle cases.
-P An online Integer migration transformed 100,000 rows while same-space writes continued. Exact retry and restart passed. General transforms, undo and retention decisions remain open.
+P An online Integer migration transformed 100,000 rows under concurrent writes. A typed Boolean migration survived a process kill and preserved earlier receipts. General transforms, undo and retention decisions remain open.
 P An operator can checkpoint a public Checklist, run an independent fork and compare both histories. General undo, labeled branches and merge remain open.
 P The carry tool imports supported public records and reports omitted data.
 P CLI, inspector and FUSE adapters exercise the compiled protocol on selected operations.

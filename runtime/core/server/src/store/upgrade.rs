@@ -15,6 +15,8 @@ const LUNCH_V4: &str = "5108f0792be055032e14cc6ffeb20217caf7496a55b1c342f6e19143
 const LUNCH_V5: &str = "5fa47ca6519b1d5d3a8d68995a6ce9d57c4266a6a73602f9011c25f496352ae9";
 pub(super) const LUNCH_V6: &str =
     "c23f12e001b0b8a9743d8468eb723bdf3dc80230e21698300ca6781131e0b195";
+pub(super) const LUNCH_V7: &str =
+    "8c5b57b720db87ea452c2f0d576be83f36fc65be3c27d30488f05637bd4cef58";
 const HOME_V2: &str = "41c90a246f855427fc5db5ac34988238a00d8b04d49627e8bdd1c49b03976286";
 const HOME_V3: &str = "1496a76ef4990ab3a490d4406a3761b14bdf2f3279aade925fcb7a6bb0064cf5";
 pub(super) const HOME_V4: &str = "c424c0536711f5bc2a2281576fe64d5e8338793020a8508cc90f7679916f1992";
@@ -927,9 +929,10 @@ impl Artifact {
 impl Program {
     fn retained_successor(&self, from: &str) -> Result<&Self> {
         let intermediate = match (from, self.digest.as_str()) {
-            (LUNCH_V2, LUNCH_V4 | LUNCH_V5 | LUNCH_V6) => LUNCH_V3,
-            (LUNCH_V3, LUNCH_V5 | LUNCH_V6) => LUNCH_V4,
-            (LUNCH_V4, LUNCH_V6) => LUNCH_V5,
+            (LUNCH_V2, LUNCH_V4 | LUNCH_V5 | LUNCH_V6 | LUNCH_V7) => LUNCH_V3,
+            (LUNCH_V3, LUNCH_V5 | LUNCH_V6 | LUNCH_V7) => LUNCH_V4,
+            (LUNCH_V4, LUNCH_V6 | LUNCH_V7) => LUNCH_V5,
+            (LUNCH_V5, LUNCH_V7) => LUNCH_V6,
             (HOME_V2, HOME_V4) => HOME_V3,
             (FABRICHAT_V2, FABRICHAT_V4 | FABRICHAT_V5 | FABRICHAT_V6 | FABRICHAT_V8) => {
                 FABRICHAT_V3
@@ -1005,6 +1008,19 @@ fn classify_upgrade(
     }
     if before.compiled.direct_nearest().is_some() || after.compiled.direct_nearest().is_some() {
         return Err(refused("Nearest plan upgrades require an index migration"));
+    }
+    if before.digest == LUNCH_V6 && after.digest == LUNCH_V7 {
+        // The reviewed plan adds an empty host-managed visit relation and
+        // leaves the existing dated ballot tables and admission rules intact.
+        if !compare(old, next)?.is_empty()
+            || before.plan["initial"] != after.plan["initial"]
+            || before.predict != after.predict
+            || before.private_space != after.private_space
+            || before.layout_source != after.layout_source
+        {
+            return Err(refused("The visit cutover changes existing row storage"));
+        }
+        return Ok((Vec::new(), vec!["logVisit".into(), "removeVisit".into()]));
     }
     if before.digest == LUNCH_V5 && after.digest == LUNCH_V6 {
         // The new public view uses dated issuer marks. The stopped operator
@@ -1357,13 +1373,15 @@ impl Store {
                 "Labeled stores need a label-preserving migration proof",
             ));
         }
+        let kind = request.operation()?.kind();
         super::locked_primitive::layouts(&self.db, workload)?
             .into_iter()
             .find(|(relation, layout)| {
-                relation == &request.relation && layout.integer_storage(&request.field_id).is_some()
+                relation == &request.relation
+                    && layout.storage_by_kind(&request.field_id, kind).is_some()
             })
             .map(|(_, layout)| layout)
-            .ok_or_else(|| refused("Select an existing locked Integer field"))
+            .ok_or_else(|| refused("Select an existing locked field of the operation type"))
     }
 
     pub(super) fn complete_transform(

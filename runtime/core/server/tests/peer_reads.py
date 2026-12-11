@@ -227,8 +227,14 @@ def check(binary):
             if client_did == did[3]:
                 imports[0]["mirror_source"] = "board"
                 imports[0]["fenced_event"] = {"workload": "topics", "action": "file"}
-            config(path,port(),["desk"],imports=imports)
-            channel=stack.enter_context(running_server(binary,path))
+            is_mirror = client_did == did[3]
+            config(path,port(),["desk"],imports=imports,measure_exports=is_mirror)
+            if is_mirror:
+                mirror_log = root / "mirror-stderr"
+                mirror_stderr = stack.enter_context(mirror_log.open("w"))
+                _, channel = stack.enter_context(running_process(binary, path, stderr=mirror_stderr))
+            else:
+                channel=stack.enter_context(running_server(binary,path))
             client,cookie,recipient=session(channel,"desk")
             args={"consumer":client_did,"recipient":recipient,"source":did[0],"export":handle,"generation":1,"expires":int(time.time())+180}
             proof=json.loads(sign(client_key,args))
@@ -303,7 +309,19 @@ def check(binary):
         })
         repaired = query_at_position(mirror, 4)
         assert repaired["rows"][0]["7"] == "Repair after a dropped stream"
-        grant_file.write_text(json.dumps(grants[1:2]))
+        denied_id = str(uuid.uuid4())
+        denied = {**framed, "position": 4, "event": {**event, "id": denied_id}}
+        relay.held.clear()
+        relay.release.clear()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            pending = workers.submit(call, mirror[0], fenced_route, mirror[2], denied, status=403)
+            try:
+                assert relay.held.wait(timeout=4), "The confirmation request never reached the wire"
+                assert not pending.done()
+                grant_file.write_text(json.dumps(grants[1:2]))
+            finally:
+                relay.release.set()
+            assert pending.result()[0] == {"kind": "refused"}
         deadline = time.monotonic() + 5
         while True:
             try:
@@ -316,11 +334,12 @@ def check(binary):
                 continue
             assert result == {"kind": "refused"}
             break
-        denied_id = str(uuid.uuid4())
-        denied = {**framed, "position": 4, "event": {**event, "id": denied_id}}
         call(mirror[0], fenced_route, mirror[2], denied, status=409)
         with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
             assert db.execute("SELECT COUNT(*) FROM receipts WHERE event_id=?", (denied_id,)).fetchone() == (0,)
+            assert db.execute(
+                "SELECT event_id,generation,position FROM row_peer_event_basis"
+            ).fetchall() == [(event_id, 1, 2)]
             assert db.execute("SELECT COUNT(*) FROM rows WHERE relation='topics'").fetchone() == (1,)
         assert call(*two)[0]["position"] == 4
         # Re-authorize a new viewer statement in a later generation, then
@@ -332,6 +351,26 @@ def check(binary):
         assert call(*mirror[:3], proof2)[0]["generation"] == 2
         with sqlite3.connect(hosts[3] / "desk.sqlite") as db:
             assert db.execute("SELECT generation FROM row_peer_generations").fetchall() == [(2,)]
+        # Keep signed revocation and heartbeat traffic off the consumer socket.
+        # Do not issue a browser read that could itself evict cached rows.
+        expired_before = mirror_log.read_text().count("row-peer-watch expired rows")
+        withdrawal_started = time.monotonic()
+        relay.reply_held.clear()
+        relay.reply_release.clear()
+        try:
+            grant_file.write_text(json.dumps(grants[1:2]))
+            assert relay.reply_held.wait(4)
+            deadline = time.monotonic() + 4
+            while mirror_log.read_text().count("row-peer-watch expired rows") == expired_before:
+                assert time.monotonic() < deadline, mirror_log.read_text()
+                time.sleep(0.02)
+            expired_ms = round((time.monotonic() - withdrawal_started) * 1000)
+            relay.disconnect()
+        finally:
+            relay.reply_release.set()
+        print(f"Evicted mirror rows after {expired_ms} ms without a read or source reply")
+        assert call(*mirror[:3], proof2, status=403)[0] == {"kind": "refused"}
+        grant_file.write_text(json.dumps(grants[1:]))
         with sqlite3.connect(hosts[0] / "board.sqlite") as db:
             db.execute("UPDATE writer_meta SET generation=1")
         stale_generation = json.loads(sign(client_key, {**mirror[3], "expires": mirror[3]["expires"] + 1}))

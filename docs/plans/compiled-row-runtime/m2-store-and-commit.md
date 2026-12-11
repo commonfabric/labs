@@ -64,11 +64,16 @@ two trials. The gate peaked at 8.45–8.47 MB and each trial committed
 its follow-up write. Writer p95 ranged from 73.03 to 89.20 ms in the
 baseline trials and from 79.10 to 79.27 ms with the gate. The integrated
 host repeated the HTTP test at 8.45 MB and committed the follow-up.
-In the native fixture, 10,000 unpaced single-event commits and two
-managed readers produced a 359.15 MB peak in the baseline posture and
-8.43 MB with the gate. All 42 pressured turns resumed. The sustained
-100,000-commit test on reference hardware and the bounds for external
-connections remain open.
+In the paired native fixture, 10,000 unpaced commits produced a
+359.15 MB peak in the baseline posture and 8.43 MB with the gate.
+
+The integrated native host also completed 100,000 unpaced durable
+commits with two continuously offered managed readers. The sampled
+main WAL peaked at 8,441,912 bytes under the fixture's 16 MiB bound.
+All 425 pressured turns resumed. The readers completed 350,374 requests.
+Writer acknowledgment p95 was 13.83 ms. The longest read-gate wait
+was 293.72 ms. Reference hardware and external connections remain
+unqualified by this local fixture.
 
 ### M2.2 Events
 

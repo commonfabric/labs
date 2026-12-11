@@ -167,6 +167,13 @@ turn took 6.00 ms against the one-millisecond work target, and cutover
 took 36.27 ms end to end. The rehearsal allows up to 180 seconds for the
 operator request and retains the 10× p95 ratio guard.
 
+The same protocol also supports typed Boolean inversion with
+`operation: "invertBoolean"`. It retains the field ID and the original
+Integer `offset` request format. The Boolean fixture pauses a 512-row
+job, updates a row, kills the host, and checks the full Boolean result,
+the original receipt, and the post-cutover reopen. A request naming
+both operations or selecting a field of the wrong type is refused.
+
 ### M11.3 Undo, branches, and recovery
 
 - [ ] **Goal.** Undo, branches, merge, and recovery do what LIFE-18 to

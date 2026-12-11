@@ -66,6 +66,7 @@ def check(binary):
             _, target_token, target_actor = session(target_http, "receiving")
             _, readonly_token, _ = session(target_http, "receiving")
         source_db, target_db = source / "sending.sqlite", target / "receiving.sqlite"
+        older_target = root / "older-target.sqlite"
         store_id, generation = fetch(source_db, "SELECT store_id,generation FROM writer_meta")[0]
         rule = {
             "source": "sending", "source_actor": source_actor, "source_workload": "topics",
@@ -102,16 +103,31 @@ def check(binary):
             assert [result["status"] for result in await_outcomes(source_db, 2)] == [200, 200]
             assert target_title(target_http, target_token, "Queued")
             assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(2,)]
+            backup(target_db, older_target, binary=binary)
+            target_generation, = fetch(target_db, "SELECT generation FROM writer_meta")[0]
             # Now let the target commit but keep the acknowledgment in flight.
             relay.reply_release.clear()
             file(source_http, "sending", source_token, "Source lost reply", "Once")
             assert relay.reply_held.wait(4)
             wait_for_inbox(target_db, 3)
+            assert target_title(target_http, target_token, "Once")
+            committed_receipts = fetch(
+                target_db, "SELECT source,position,ordinal,digest,outcome FROM row_public_inbox ORDER BY position"
+            )
             assert fetch(source_db, "SELECT count(*) FROM row_public_feed WHERE outcome IS NULL") == [(1,)]
             kill(receiving)
             kill(sending)
             relay.disconnect()
             relay.reply_release.set()
+
+        # Restore ordinary rows to an older snapshot while preserving durable
+        # delivery receipts. The source still lacks the lost acknowledgment.
+        restore(older_target, target_db, binary=binary)
+        assert fetch(target_db, "SELECT generation FROM writer_meta") == [(target_generation + 1,)]
+        assert fetch(
+            target_db, "SELECT source,position,ordinal,digest,outcome FROM row_public_inbox ORDER BY position"
+        ) == committed_receipts
+        assert fetch(source_db, "SELECT count(*) FROM row_public_feed WHERE outcome IS NULL") == [(1,)]
 
         # The operator withdraws the exact fixture grant across a target restart.
         # The durable target result still exists, but the sender cannot claim it
@@ -125,23 +141,30 @@ def check(binary):
                 time.sleep(0.02)
             assert fetch(source_db, "SELECT count(*) FROM row_public_feed WHERE outcome IS NULL") == [(1,)]
             assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(3,)]
-            assert target_title(target_http, target_token, "Once")
+            assert sorted(topic_titles(target_http, "receiving", target_token)) == ["Control", "Queued"]
         inboxes(target, [grant])
         with running_process(binary, target, target_http), running_process(binary, source, source_http):
             assert [result["status"] for result in await_outcomes(source_db, 3)] == [200, 200, 200]
-            assert topic_titles(target_http, "receiving", target_token).count("Once") == 1
-            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(3,)]
+            assert sorted(topic_titles(target_http, "receiving", target_token)) == ["Control", "Queued"]
+            assert fetch(
+                target_db, "SELECT source,position,ordinal,digest,outcome FROM row_public_inbox ORDER BY position"
+            ) == committed_receipts
+
+            file(source_http, "sending", source_token, "After target restore", "Fresh")
+            assert await_outcomes(source_db, 4)[-1] == {"status": 200, "reply": {"ok": True}}
+            assert sorted(topic_titles(target_http, "receiving", target_token)) == ["Control", "Fresh", "Queued"]
+            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(4,)]
 
         # Ordinary target writer authorization still governs a permitted peer.
         with sqlite3.connect(target_db) as db:
             db.execute("INSERT INTO session_observers(actor) VALUES(?)", (target_actor,))
         with running_process(binary, target, target_http), running_process(binary, source, source_http):
             file(source_http, "sending", source_token, "Source writer only", "Refused")
-            assert await_outcomes(source_db, 4)[-1] == {
+            assert await_outcomes(source_db, 5)[-1] == {
                 "status": 403, "reply": {"ok": False, "error": {"code": 403}},
             }
             assert "Refused" not in topic_titles(target_http, "receiving", readonly_token)
-            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(4,)]
+            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(5,)]
         # A restored source never reoffers an old generation's queued event,
         # even if the old destination grant is available again.
         queued = root / "queued-source.sqlite"
@@ -155,13 +178,13 @@ def check(binary):
         assert fetch(source_db, "SELECT generation FROM writer_meta") == [(generation + 1,)]
         inboxes(target, [grant])
         with running_process(binary, target, target_http), running_process(binary, source, source_http):
-            assert await_outcomes(source_db, 5)[-1] == {
+            assert await_outcomes(source_db, 6)[-1] == {
                 "status": 409,
                 "reply": {"ok": False, "error": {"code": "source_generation_changed"}},
             }
-            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(4,)]
+            assert fetch(target_db, "SELECT count(*) FROM row_public_inbox") == [(5,)]
         print(f"Rule fixture forwarded {relay.bytes_forwarded} encrypted bytes across {relay.opens} TLS connections")
-    print("Passed two real mTLS rule commits, source crash before delivery, lost durable receipt, generation refusal, writer revocation, and restored-source fencing")
+    print("Passed two real mTLS rule commits, source crash before delivery, lost acknowledgment, restored-target receipt replay, generation refusal, writer revocation, and restored-source fencing")
 
 
 def target_title(port_number, cookie, title):

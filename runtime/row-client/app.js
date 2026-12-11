@@ -977,6 +977,18 @@ function showPollPeriod(period) {
   if (!Number.isFinite(date.valueOf())) return;
   const text = pollDateLabel.format(date) + " · " + period.timezone;
   if (label.textContent !== text) label.textContent = text;
+  const days = content.querySelectorAll("[data-visit-day]");
+  if (days.length === 0) return;
+  const visitDate = new Intl.DateTimeFormat("en-US", {
+    dateStyle: "medium",
+    timeZone: period.timezone,
+  });
+  for (const day of days) {
+    const instant = Number(day.dataset.visitDay);
+    if (!Number.isFinite(instant) || instant <= 0) continue;
+    const text = visitDate.format(instant);
+    if (day.textContent !== text) day.textContent = text;
+  }
 }
 
 function render() {
