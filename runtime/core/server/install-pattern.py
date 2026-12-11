@@ -23,10 +23,11 @@ class OperatorConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
-def compile_source(source, lock, title):
+def compile_source(source, lock, title, *, view_inputs=False):
     result = subprocess.run([
         "deno", "run", "--frozen", "--no-prompt", "--allow-read", "--allow-env",
-        "base/pattern-compiler/src/cli.ts", "--artifact", str(source.resolve()),
+        "base/pattern-compiler/src/cli.ts",
+        "--artifact-view-inputs" if view_inputs else "--artifact", str(source.resolve()),
         str(lock.resolve()), title,
     ], cwd=ROOT, check=True, stdout=subprocess.PIPE)
     return result.stdout

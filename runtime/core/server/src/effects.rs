@@ -27,6 +27,9 @@ use uuid::Uuid;
 
 use crate::{App, Failure, Result, cookie};
 
+mod streams;
+pub(crate) use streams::subscribe;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -48,6 +51,7 @@ pub(crate) struct Fixture {
     pub(crate) protected: Label,
     gate: Arc<tokio::sync::Mutex<()>>,
     active: Mutex<Option<Active>>,
+    streams: streams::Streams,
     scheduled: Notify,
     pause_scheduled: bool,
 }
@@ -87,6 +91,7 @@ impl Fixture {
             protected,
             gate: Arc::default(),
             active: Mutex::default(),
+            streams: streams::Streams::default(),
             scheduled: Notify::new(),
             pause_scheduled: config.pause_scheduled,
         })
@@ -215,8 +220,11 @@ pub(crate) async fn dispatch(
     let token = cookie(&headers, &app.cookie_name);
     let spec = fixture.clone();
     let current = id.clone();
+    let reserved_token = token.clone();
     let (actor, outcome) = app
-        .with_store(move |store| store.reserve_effect(token.as_deref(), &spec, &current, now()))
+        .with_store(move |store| {
+            store.reserve_effect(reserved_token.as_deref(), &spec, &current, now())
+        })
         .await?;
     let attempt = match outcome {
         db_effects::Dispatch::Refused => return Err(Failure::new(422, "Effect refused")),
@@ -232,24 +240,27 @@ pub(crate) async fn dispatch(
         }
         db_effects::Dispatch::Send(attempt) => attempt,
     };
-    let (send, receive) = mpsc::channel(8);
+    let (send, receive) = mpsc::channel(1);
     let publish = attempt.stream_allowed;
     tokio::spawn(async move {
-        let _gate = gate;
         let done = execute_attempt(
             &app,
             &fixture,
-            id,
+            id.clone(),
             actor,
             &attempt,
-            publish.then_some(&send),
+            publish.then_some((&send, token.as_deref())),
         )
         .await;
-        let _ = send
-            .send(Ok(Frame::default()
+        drop(gate);
+        if publish
+            && let Ok(slot) = send.reserve().await
+            && streams::authorized_status(&app, token, id).await.is_ok()
+        {
+            slot.send(Ok(Frame::default()
                 .event(if done.is_ok() { "finished" } else { "failed" })
-                .data("{}")))
-            .await;
+                .data("{}")));
+        }
     });
     if publish {
         Ok(Sse::new(ReceiverStream::new(receive)).into_response())
@@ -328,9 +339,12 @@ async fn execute_attempt(
     id: String,
     actor: String,
     attempt: &db_effects::Attempt,
-    send: Option<&FrameSender>,
+    send: Option<(&FrameSender, Option<&str>)>,
 ) -> Result<()> {
     let (cancel, mut cancelled) = watch::channel(false);
+    if attempt.stream_allowed {
+        fixture.streams.begin(&id);
+    }
     *fixture
         .active
         .lock()
@@ -348,7 +362,7 @@ async fn execute_attempt(
         } else {
             let observed = tokio::select! {
                 _ = cancelled.changed() => db_effects::Outcome::Cancelled,
-                result = tokio::time::timeout(Duration::from_secs(5), connect(fixture, attempt, send, &mut write_started)) =>
+                result = tokio::time::timeout(Duration::from_secs(5), connect(app, fixture, &id, attempt, send, &mut write_started)) =>
                     result.ok().and_then(std::result::Result::ok).unwrap_or(db_effects::Outcome::Error),
             };
             match observed {
@@ -368,13 +382,17 @@ async fn execute_attempt(
                 other => break other?,
             }
         }
-        app.with_store(move |store| store.finish_effect(&id)).await
+        let current = id.clone();
+        app.with_store(move |store| store.finish_effect(&current)).await
     }.await;
     fixture
         .active
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .take();
+    if attempt.stream_allowed {
+        fixture.streams.end(&id);
+    }
     done
 }
 
@@ -386,9 +404,11 @@ enum Part {
 }
 
 async fn connect(
+    app: &App,
     fixture: &Fixture,
+    id: &str,
     attempt: &db_effects::Attempt,
-    send: Option<&FrameSender>,
+    send: Option<(&FrameSender, Option<&str>)>,
     write_started: &mut bool,
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(fixture.endpoint).await?;
@@ -404,15 +424,23 @@ async fn connect(
                 if text.len().saturating_add(chunk.len()) > 32 * 1024 {
                     return Ok(db_effects::Outcome::Error);
                 }
+                if chunk.is_empty() {
+                    continue;
+                }
                 text.push_str(&chunk);
+                if attempt.stream_allowed {
+                    fixture.streams.push(id, &chunk);
+                }
                 if attempt.stream_allowed
-                    && let Some(send) = send
+                    && let Some((send, token)) = send
+                    && let Ok(slot) = send.reserve().await
+                    && streams::authorized_status(app, token.map(str::to_owned), id.into())
+                        .await
+                        .is_ok()
                 {
-                    let _ = send
-                        .send(Ok(Frame::default()
-                            .event("chunk")
-                            .data(serde_json::to_string(&chunk)?)))
-                        .await;
+                    slot.send(Ok(Frame::default()
+                        .event("chunk")
+                        .data(serde_json::to_string(&chunk)?)));
                 }
             }
             Part::End => return Ok(db_effects::Outcome::Text(text)),

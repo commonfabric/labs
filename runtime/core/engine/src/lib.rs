@@ -9,6 +9,8 @@ use serde_json::{Map, Value, json};
 
 mod nearest;
 pub use nearest::Nearest;
+mod view_inputs;
+pub use view_inputs::{ReadClass, ViewInputs};
 mod expression;
 mod row_source;
 pub use expression::PublicWindow;
@@ -159,6 +161,12 @@ struct Plan {
     initial: Snapshot,
     events: BTreeMap<String, Vec<SourceMutation>>,
     view: Value,
+    #[serde(
+        default,
+        rename = "viewInputs",
+        deserialize_with = "view_inputs::present"
+    )]
+    view_inputs: Option<ViewInputs>,
 }
 
 fn table<'a>(tables: &'a Tables, name: &str) -> Result<&'a Table> {
@@ -190,6 +198,7 @@ pub struct CompiledPlan {
     initial: Snapshot,
     events: BTreeMap<String, Vec<Mutation>>,
     view: Expr,
+    view_inputs: ViewInputs,
     shared_fields: Vec<usize>,
     timed_events: std::collections::BTreeSet<String>,
 }
@@ -251,6 +260,7 @@ impl CompiledPlan {
             initial,
             events,
             view,
+            view_inputs: declared_inputs,
         } = serde_json::from_value(source).map_err(|error| invalid(error.to_string()))?;
         for (name, schema) in &tables {
             if name.is_empty()
@@ -265,11 +275,18 @@ impl CompiledPlan {
         }
         validate_snapshot(&tables, &initial, "invalid_plan")?;
         let view = expression::compile_view(&tables, view)?;
+        let view_inputs = ViewInputs::of(&tables, &view);
+        if declared_inputs.is_some_and(|declared| declared != view_inputs) {
+            return Err(invalid("Declared view inputs do not match verified reads"));
+        }
         let shared_fields = match &view {
             Expr::Object(fields) => fields
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (_, expr))| expr.independent().then_some(index))
+                .filter_map(|(index, (_, expr))| {
+                    let inputs = ViewInputs::of(&tables, expr);
+                    (!inputs.viewer && !inputs.request).then_some(index)
+                })
                 .collect(),
             _ => Vec::new(),
         };
@@ -284,6 +301,7 @@ impl CompiledPlan {
             events,
             view,
             shared_fields,
+            view_inputs,
             timed_events,
         })
     }

@@ -162,7 +162,7 @@ def marks(subscriptions, expected, tallies):
         assert prediction["actor"]["id"] == actor_id, prediction["actor"]
         public_votes = {
             (row["issuer"], row["optionId"]): row["color"]
-            for row in prediction["snapshot"].get("votes", {}).values()
+            for row in prediction["snapshot"].get("periodVotes", {}).values()
         }
         assert public_votes == expected, public_votes
         assert view["tallies"] == tallies, view["tallies"]

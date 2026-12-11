@@ -50,6 +50,43 @@ Open **Implementation status** in the workspace sidebar for the fork's milestone
 tracker. The `/implementation` page reads the maintained HTML on each request,
 so refreshing it shows the latest user stories, evidence and outstanding gates.
 
+## Package and run a release
+
+From the build checkout, make a new release directory. The launcher builds the
+native executable and WebAssembly with the pinned toolchain, then packages the
+executable, startup catalog, browser shell, CSS, and JavaScript together.
+
+```sh
+./runtime/core/server/run-local.sh --package-release /srv/compiled/releases/2026-12-10.1
+```
+
+Copy the complete directory to the host that will run that native target. Store
+the SQLite database and socket directories outside the release, so the operator
+can keep their paths stable across restarts. Set `CF_ROW_RELEASE` explicitly
+when running the packaged executable, including for offline commands that read
+the catalog. The build checkout and its working directory are unnecessary on the
+serving host.
+
+```sh
+release=/srv/compiled/releases/2026-12-10.1
+CF_ROW_RELEASE="$release" "$release/commonfabric-row-server" /srv/compiled/state/workspace.sqlite 17363
+```
+
+The package command prints a SHA-256 release ID derived from `release.json`. The
+manifest records the release format and hashes. Startup verifies the pinned
+executable, catalog and browser assets before opening a listener or database.
+Transfer the manifest through the same trusted channel as the executable and
+keep immutable release files writable only by the deployment operator. A
+standalone `CF_ROW_CATALOG` override remains available in developer mode. Select
+a new release directory on restart and follow the workload migration
+instructions when a saved space uses a predecessor plan.
+
+Replace `implementation.html` in the release directory with a temporary file and
+rename it over the current file. Refresh `/implementation` to see the change.
+When the tracker is maintained outside the release directory, set
+`CF_ROW_IMPLEMENTATION` to that absolute HTML path at launch. Both tracker
+locations are read on each request.
+
 A single writer drains up to 128 queued events at once. It batches consecutive
 events for the same space in one SQLite transaction. An idle writer starts the
 first event immediately. The input queue holds up to 1,024 events. If it is
@@ -240,6 +277,28 @@ the database's original path across restores. Each successful restore raises the
 store generation. The journal also retains fixture authority changes and
 loopback effect attempts. The restore reconciles those records before the writer
 reopens.
+
+### Local effect streams
+
+The opt-in loopback fixture serves `GET /api/effects/{id}/stream` to the
+authenticated session that owns the effect and passes its label checks. Opening
+a stream only observes an existing effect. The source-authored event and
+dispatcher still control whether a request is sent.
+
+An active subscriber receives `chunk` events containing JSON strings.
+Subscribers that open during the attempt receive the buffered prefix before
+later chunks. A `settled` event carries the durably recorded result and closes
+the stream. After restart, a completed request yields its settled result. Chunk
+history is held in memory during the attempt and uses the same 32 KiB payload
+bound as the connector. The server checks session and response access before
+delivering each frame. A consumer should insert chunk text with a text node and
+replace the accumulated text with the terminal result.
+
+The derived request scheduler remains gated on the specification ruling for a
+read that causes a durable write and exposes a viewer's demand to a sink. This
+fixture covers explicitly scheduled effects and provides an SSE transport for a
+response. The browser template language does not yet bind a streaming response
+hole.
 
 Take a snapshot while the host runs. To restore it, stop this host and use the
 same database and its current journal. The restore replaces the target's rows

@@ -126,7 +126,7 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
 
 ### M1.6 The correspondence gate for Rust
 
-- [ ] **Goal.**
+- [x] **Goal.**
       [The correspondence procedure](../../development/cfc-spec-correspondence.md)
       and `deno task check-cfc-correspondence` cover the kernel's sources,
       before any kernel function exists.
@@ -154,6 +154,29 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
   implementation. T-LABEL-4, T-LABEL-7, T-LABEL-8. `check_flows` (CORE-99)
   answers the pairs of T-PLAN-19's three cases as the vectors say, with no
   space and no store.
+
+The Rust kernel implements the pinned confidentiality writer fit from
+`08-12-store-label-monotonicity.md` §8.12.4, with `canWrite` in
+`Cfc/Store.lean` as the formal counterpart. The persisted label dictionary's
+write-fit check and the pure `check_flows` entry point use that decision.
+`check_flows` classifies a CORE-99 pair of resolved confidentiality-only
+declarations, including joins. It detects an unknown policy reference even in
+a dynamic expression. Argument, field, existence, context, time, and unresolved
+policy requirements produce `NotStatic`. No verdict discharges an online
+authorization or integrity obligation.
+
+The writer-fit vectors execute in native Rust, WebAssembly, and the current
+runner's ceiling check. The empty destination clause records the runner's
+documented fail-closed difference from the pinned pure subsumption relation.
+The Rust kernel retains the pinned result and the deployed runner retains its
+existing rejection.
+
+General policy-instantiation and write-side integrity requirements remain
+runtime checks. Compiler/ABI integration, acceptance of the plan verifier as a
+trusted flow-precision component, label canonicalization, full atom-registry
+coverage, and installation of a verified lattice are still open. The three
+pure static outcomes exercise the CORE-99 cases used by T-PLAN-19. The
+authored diagnostic and paired execution coverage of that test remain open.
 
 ### M1.8 The entry points, and plans written by hand
 

@@ -69,3 +69,9 @@ pub fn is_more_restrictive_cnf(current: &[Clause], proposed: &[Clause]) -> bool 
         })
     })
 }
+
+/// Checks the written confidentiality against the destination's declared policy.
+/// @spec 08-12-store-label-monotonicity.md §8.12.4 canWrite sha256:d51ea854fe7d3c04a4b0da5db192df90d1ad77ea2c5d09d88bd038d956b395a1
+pub fn can_write(data_label: &Label, store_label: &Label) -> bool {
+    is_more_restrictive_cnf(&data_label.confidentiality, &store_label.confidentiality)
+}

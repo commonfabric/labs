@@ -21,6 +21,17 @@ async function checkTopics(page, origin, space) {
   }
   await page.reload();
   await topicHeading(page, `${space} path topic 1`).waitFor();
+  await page.locator('#connection[data-transport="scoped"]').waitFor();
+  const shellRequests = [];
+  const recordNavigation = (request) => {
+    const path = new URL(request.url()).pathname;
+    if (
+      request.isNavigationRequest() || /\/api\/(first|subscribe)$/.test(path)
+    ) {
+      shellRequests.push(path);
+    }
+  };
+  page.on("request", recordNavigation);
   const back = page.getByRole("link", { name: "Back to board" });
   await back.click();
   await card(page, `#2 ${space} path topic 2`).waitFor();
@@ -31,6 +42,8 @@ async function checkTopics(page, origin, space) {
   await page.goBack();
   await card(page, `#2 ${space} path topic 2`).waitFor();
   assert.equal(new URL(page.url()).pathname, `/${space}/topics`);
+  page.off("request", recordNavigation);
+  assert.deepEqual(shellRequests, [], "A topic link restarted the board");
 }
 
 async function run(origin, mode) {

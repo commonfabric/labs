@@ -1,5 +1,7 @@
 //! Shared public view state is live while subscribed and compact while parked.
 
+use super::view_positions::Stamp;
+
 use commonfabric_core_engine::{ParkedView, PreparedView};
 use std::{
     collections::BTreeMap,
@@ -13,7 +15,7 @@ enum Saved {
 }
 
 struct Entry {
-    revision: i64,
+    stamp: Stamp,
     read_at: Instant,
     saved: Saved,
 }
@@ -41,7 +43,7 @@ impl State {
         self.views.retain(|name, entry| match &entry.saved {
             Saved::Active(_) => true,
             Saved::Parked { view, since } if now.duration_since(*since) < self.grace => {
-                bytes = bytes.saturating_add(weight(name, view));
+                bytes = bytes.saturating_add(weight(name, &entry.stamp, view));
                 true
             }
             _ => false,
@@ -59,7 +61,7 @@ impl State {
             let Saved::Parked { view, .. } = entry.saved else {
                 unreachable!()
             };
-            let charge = weight(&name, &view);
+            let charge = weight(&name, &entry.stamp, &view);
             bytes -= charge;
         }
         self.release_empty_maps();
@@ -79,19 +81,21 @@ impl State {
     fn park(
         &mut self,
         name: &str,
-        revision: i64,
+        stamp: Stamp,
         view: &PreparedView,
         read_at: Instant,
         now: Instant,
     ) {
         // Release the old state even when the replacement exceeds the entire budget.
         self.views.remove(name);
-        let limit = self.budget.saturating_sub(name.len() + size_of::<Entry>());
+        let limit = self
+            .budget
+            .saturating_sub(name.len() + size_of::<Entry>() + stamp.heap_bytes());
         if let Some(view) = view.park(limit) {
             self.views.insert(
                 name.to_owned(),
                 Entry {
-                    revision,
+                    stamp,
                     read_at,
                     saved: Saved::Parked { view, since: now },
                 },
@@ -101,8 +105,8 @@ impl State {
     }
 }
 
-fn weight(name: &str, view: &ParkedView) -> usize {
-    name.len() + size_of::<Entry>() + view.byte_len()
+fn weight(name: &str, stamp: &Stamp, view: &ParkedView) -> usize {
+    name.len() + size_of::<Entry>() + stamp.heap_bytes() + view.byte_len()
 }
 
 pub(super) struct SharedViews(Arc<Mutex<State>>);
@@ -166,7 +170,7 @@ impl SharedViews {
                 Saved::Active(_) => active += 1,
                 Saved::Parked { view, .. } => {
                     parked += 1;
-                    bytes += weight(name, view);
+                    bytes += weight(name, &entry.stamp, view);
                 }
             }
         }
@@ -175,22 +179,22 @@ impl SharedViews {
             "byteBudget": state.budget, "graceSeconds": state.grace.as_secs()})
     }
 
-    pub(super) fn covers(&self, name: &str, revision: i64) -> bool {
+    pub(super) fn covers(&self, name: &str, stamp: &Stamp) -> bool {
         let mut state = self.state();
         state.expire_key(name, Instant::now());
         state
             .views
             .get(name)
-            .is_some_and(|entry| entry.revision == revision)
+            .is_some_and(|entry| &entry.stamp == stamp)
     }
 
-    pub(super) fn get(&self, name: &str, revision: i64) -> Option<Arc<PreparedView>> {
+    pub(super) fn get(&self, name: &str, stamp: &Stamp) -> Option<Arc<PreparedView>> {
         let now = Instant::now();
         let mut state = self.state();
         state.expire_key(name, now);
         let active = state.consumers.contains_key(name);
         let entry = state.views.get_mut(name)?;
-        if entry.revision != revision {
+        if &entry.stamp != stamp {
             return None;
         }
         entry.read_at = now;
@@ -206,20 +210,20 @@ impl SharedViews {
         }
     }
 
-    pub(super) fn insert(&self, name: &str, revision: i64, view: PreparedView) {
+    pub(super) fn insert(&self, name: &str, stamp: Stamp, view: PreparedView) {
         let now = Instant::now();
         let mut state = self.state();
         if state.consumers.contains_key(name) {
             state.views.insert(
                 name.to_owned(),
                 Entry {
-                    revision,
+                    stamp,
                     read_at: now,
                     saved: Saved::Active(Arc::new(view)),
                 },
             );
         } else {
-            state.park(name, revision, &view, now, now);
+            state.park(name, stamp, &view, now, now);
         }
     }
 
@@ -261,7 +265,7 @@ impl Drop for ViewConsumer {
             let now = Instant::now();
             match entry.saved {
                 Saved::Active(view) => {
-                    state.park(&self.name, entry.revision, &view, entry.read_at, now)
+                    state.park(&self.name, entry.stamp, &view, entry.read_at, now)
                 }
                 Saved::Parked { view, .. } => {
                     state.views.insert(
@@ -307,8 +311,8 @@ mod tests {
         let cache = SharedViews::new();
         let ada = cache.retain("people");
         let bea = cache.retain("people");
-        cache.insert("people", 2, prepare(&plan));
-        let shared = cache.get("people", 2).unwrap();
+        cache.insert("people", Stamp::WholeSpace(2, None), prepare(&plan));
+        let shared = cache.get("people", &Stamp::WholeSpace(2, None)).unwrap();
         let before = shared.read("ada", "writer", true);
         assert_eq!(before["view"]["joined"], true);
         let weak = Arc::downgrade(&shared);
@@ -318,9 +322,9 @@ mod tests {
         drop(bea);
         assert!(weak.upgrade().is_none());
         assert!(!cache.has_consumers());
-        assert!(cache.get("people", 1).is_none());
+        assert!(cache.get("people", &Stamp::WholeSpace(1, None)).is_none());
         let session = cache.retain("people");
-        let restored = cache.get("people", 2).unwrap();
+        let restored = cache.get("people", &Stamp::WholeSpace(2, None)).unwrap();
         assert_eq!(restored.read("ada", "writer", true), before);
         assert_eq!(
             restored.read("bea", "writer", false)["view"]["joined"],
@@ -331,7 +335,10 @@ mod tests {
                 .as_bool()
                 .unwrap()
         );
-        assert!(Arc::ptr_eq(&restored, &cache.get("people", 2).unwrap()));
+        assert!(Arc::ptr_eq(
+            &restored,
+            &cache.get("people", &Stamp::WholeSpace(2, None)).unwrap()
+        ));
         drop(session);
         cache
             .state()
@@ -342,26 +349,30 @@ mod tests {
     #[test]
     fn parked_budget_evicts_least_recently_read_and_oversized_views_stay_cold() {
         let plan = plan();
-        let charge = weight("abc", &prepare(&plan).park(4096).unwrap());
+        let charge = weight(
+            "abc",
+            &Stamp::WholeSpace(1, None),
+            &prepare(&plan).park(4096).unwrap(),
+        );
         let cache = SharedViews::bounded(2 * charge, Duration::from_secs(30));
-        cache.insert("one", 1, prepare(&plan));
-        cache.insert("two", 1, prepare(&plan));
-        assert!(cache.get("one", 1).is_some());
-        cache.insert("new", 1, prepare(&plan));
-        assert!(cache.covers("one", 1));
-        assert!(!cache.covers("two", 1));
-        assert!(cache.covers("new", 1));
+        cache.insert("one", Stamp::WholeSpace(1, None), prepare(&plan));
+        cache.insert("two", Stamp::WholeSpace(1, None), prepare(&plan));
+        assert!(cache.get("one", &Stamp::WholeSpace(1, None)).is_some());
+        cache.insert("new", Stamp::WholeSpace(1, None), prepare(&plan));
+        assert!(cache.covers("one", &Stamp::WholeSpace(1, None)));
+        assert!(!cache.covers("two", &Stamp::WholeSpace(1, None)));
+        assert!(cache.covers("new", &Stamp::WholeSpace(1, None)));
         cache.remove("one");
-        assert!(!cache.covers("one", 1));
+        assert!(!cache.covers("one", &Stamp::WholeSpace(1, None)));
         let large = plan
             .prepare_view(
                 json!({"members":{"ada":{"name":"a".repeat(8192)}}}),
                 "writer",
             )
             .unwrap();
-        cache.insert("new", 2, large);
-        assert!(!cache.covers("new", 1));
-        assert!(!cache.covers("new", 2));
+        cache.insert("new", Stamp::WholeSpace(2, None), large);
+        assert!(!cache.covers("new", &Stamp::WholeSpace(1, None)));
+        assert!(!cache.covers("new", &Stamp::WholeSpace(2, None)));
         assert!(cache.state().views.is_empty());
     }
 }

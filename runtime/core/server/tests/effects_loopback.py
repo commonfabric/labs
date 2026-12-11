@@ -31,7 +31,15 @@ class Handler(socketserver.StreamRequestHandler):
         self.server.calls.put(request)
         text = request["text"]
         try:
-            if text in ("stream", "cancel-active", "held") and first:
+            if text == "stream 500":
+                self.part({"chunk": "<p>0</p>"})
+                if not self.server.resume_chunks.wait(6):
+                    return
+                for number in range(1, 500):
+                    self.part({"chunk": f"<p>{number}</p>"})
+                if not self.server.release.wait(6):
+                    return
+            elif text in ("stream", "cancel-active", "held") and first:
                 self.part({"chunk": "first"})
                 if not self.server.release.wait(6):
                     return
@@ -64,12 +72,14 @@ def sink():
         server.received = set()
         server.guard = threading.Lock()
         server.release = threading.Event()
+        server.resume_chunks = threading.Event()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
             yield server
         finally:
             server.release.set()
+            server.resume_chunks.set()
             server.shutdown()
             worker.join(timeout=5)
 
@@ -444,6 +454,88 @@ def scheduled_egress_contention(binary, root):
             assert terminal(port, cookie, effect_id) == {"kind":"text", "text":"firstsecond"}
             assert server.calls.empty(), "Persisting the connector response sent it twice"
 
+def subscribed_chunks(binary, root):
+    source = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.ts"
+    artifact = loader.compile_source(source, source.with_suffix(".lock.json"), "Stream fixture")
+    database = root / "subscribed.sqlite"
+    with tempfile.TemporaryDirectory(prefix="row-effects-stream-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator) as (port, _):
+            loader.install(operator, "default", "loopback-effect", artifact)
+            _, cookie = actor(port)
+            _, other_cookie = actor(port)
+            event = {
+                "id": str(uuid.uuid4()), "workload": "loopback-effect",
+                "action": "send", "args": {"text": "stream 500"},
+            }
+            receipt = action(port, "/api/event", cookie, event)
+            effect_id = receipt["effectId"]
+            path = effect_path(effect_id, "stream")
+            assert server.calls.get(timeout=3)["key"] == effect_id
+            with request(port, path, other_cookie) as denied:
+                assert denied.status == 404 and b"<p>" not in denied.read()
+            with connect(database, "ro") as db, request(port, path, cookie) as first:
+                assert first.status == 200
+                before = db.execute("PRAGMA data_version").fetchone()
+                expected = [f"<p>{number}</p>" for number in range(500)]
+                assert first_frame(first) == b'event: chunk\ndata: "<p>0</p>"\n'
+                # The connector holds the next part until the late consumer has
+                # received the first one from the same attempt's memory.
+                with request(port, path, cookie) as late:
+                    assert first_frame(late) == b'event: chunk\ndata: "<p>0</p>"\n'
+                server.resume_chunks.set()
+                for part in expected[1:]:
+                    assert first_frame(first) == b"event: chunk\ndata: " + json.dumps(part).encode() + b"\n"
+                assert db.execute("PRAGMA data_version").fetchone() == before
+                assert db.execute("SELECT COUNT(*) FROM crr_effect_response").fetchone() == (0,)
+                server.release.set()
+                settled = first_frame(first)
+                assert settled.startswith(b"event: settled\ndata: ")
+                result = {"kind": "text", "text": "".join(expected)}
+                assert json.loads(settled.split(b"data: ", 1)[1]) == result
+            assert action(port, "/api/event", cookie, event) == receipt
+            assert server.calls.empty()
+
+            server.release.clear()
+            cancelled = action(port, "/api/event", cookie, {
+                **event, "id": str(uuid.uuid4()), "args": {"text": "cancel-active"},
+            })["effectId"]
+            assert server.calls.get(timeout=3)["key"] == cancelled
+            with request(port, effect_path(cancelled, "stream"), cookie) as active:
+                assert first_frame(active) == b'event: chunk\ndata: "first"\n'
+                assert action(port, effect_path(cancelled, "cancel"), cookie, {}) == {"cancelled": True}
+                frame = first_frame(active)
+                assert frame.startswith(b"event: settled\ndata: ")
+                assert json.loads(frame.split(b"data: ", 1)[1])["kind"] == "cancelled"
+                assert active.read() == b""
+
+            revoked_actor, revoked_cookie = actor(port)
+            revocable = action(port, "/api/event", revoked_cookie, {
+                **event, "id": str(uuid.uuid4()), "args": {"text": "held"},
+            })["effectId"]
+            assert server.calls.get(timeout=3)["key"] == revocable
+            with request(port, effect_path(revocable, "stream"), revoked_cookie) as held:
+                assert first_frame(held) == b'event: chunk\ndata: "first"\n'
+                # This fixture has no grant editor. Revoking the test session
+                # underneath its open socket exercises the delivery gate.
+                with connect(database, "rw") as db:
+                    assert db.execute("DELETE FROM sessions WHERE actor=?", (revoked_actor,)).rowcount == 1
+                    db.commit()
+                server.release.set()
+                assert held.read() == b""
+
+        with host(binary, database, server, operator=operator, port=port):
+            with request(port, path, cookie) as replayed:
+                settled = first_frame(replayed)
+                assert settled.startswith(b"event: settled\ndata: ")
+                assert json.loads(settled.split(b"data: ", 1)[1]) == result
+                assert replayed.read() == b""
+            with request(port, effect_path(revocable, "stream"), revoked_cookie) as denied:
+                assert denied.status in (401, 403)
+            assert server.calls.empty()
+
+
+
 def check(binary):
     with tempfile.TemporaryDirectory(prefix="row-effect-fixture-") as directory:
         root = Path(directory)
@@ -456,6 +548,7 @@ def check(binary):
         scheduled(binary, root, False)
         scheduled_rechecks(binary, root)
         scheduled_egress_contention(binary, root)
+        subscribed_chunks(binary, root)
     print("Passed authored and direct loopback commits, live chunks, cancellation, rechecks, crash and restore")
 
 

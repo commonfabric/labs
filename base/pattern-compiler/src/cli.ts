@@ -1,3 +1,4 @@
+import { viewInputs } from "./view-inputs.ts";
 import { compilePattern, type CompileResult } from "./compile.ts";
 import {
   addRelationLock,
@@ -28,10 +29,15 @@ function checked(result: CompileResult): Extract<CompileResult, { ok: true }> {
   Deno.exit(1);
 }
 
-if (
-  (source === "--collections" || source === "--artifact") && option &&
-  (extra.length === 0 ||
-    (source === "--artifact" && value && extra.length === 1))
+const artifact = source === "--artifact" || source === "--artifact-view-inputs";
+
+if (source === "--view-inputs" && option && !extra.length) {
+  const fieldLock = value ? await readLock(value) : undefined;
+  const { plan } = checked(compilePattern(option, fieldLock));
+  emit({ ...plan, viewInputs: viewInputs(plan) });
+} else if (
+  (source === "--collections" || artifact) && option &&
+  (extra.length === 0 || (artifact && value && extra.length === 1))
 ) {
   const fieldLock = value ? await readLock(value) : undefined;
   const {
@@ -50,7 +56,9 @@ if (
   }
   emit(
     source === "--collections" ? collections : {
-      plan,
+      plan: source === "--artifact-view-inputs"
+        ? { ...plan, viewInputs: viewInputs(plan) }
+        : plan,
       collections,
       fieldLock,
       source: authoringSource,
@@ -106,6 +114,8 @@ if (
         "       compile --collections|--artifact SOURCE.ts [FIELD_LOCK [TITLE]]\n" +
         "       compile --rename-field LOCK RELATION FROM TO\n" +
         "       compile --lock-declarations SOURCE.ts LOCK\n" +
+        "       compile --view-inputs SOURCE.ts [LOCK]\n" +
+        "       compile --artifact-view-inputs SOURCE.ts [LOCK [TITLE]]\n" +
         "       compile --add-relation SOURCE.ts LOCK RELATION\n" +
         "       compile --migrate-rows OLD_LOCK NEW_LOCK SNAPSHOT DEFAULTS",
     );

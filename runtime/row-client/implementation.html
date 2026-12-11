@@ -434,7 +434,7 @@
           <li><i class="state-D"></i><span><b>Demonstrated</b> Main behavior exercised locally</span></li>
           <li><i class="state-P"></i><span><b>Partial</b> A narrower case works</span></li>
           <li><i class="state-O"></i><span><b>Open</b> No verified implementation</span></li>
-          <li><i class="state-X"></i><span><b>Outside gate</b> Owner or deployment needed</span></li>
+          <li><i class="state-X"></i><span><b>Outside gate</b> External decision or deployment needed</span></li>
         </ul>
         <details
           id="m0">
@@ -461,12 +461,12 @@
         </details>
         <details
           id="m1">
-          <summary><span class="milestone-id">M1</span> <b class="milestone-title">Run the same program twice</b><span class="package-meter" role="img" aria-label="3 demonstrated, 5 partial, 1 open"><i class="state-P" title="M1.1 · Partial"></i><i class="state-D" title="M1.2 · Demonstrated"></i><i class="state-P" title="M1.3 · Partial"></i><i class="state-D" title="M1.4 · Demonstrated"></i><i class="state-P" title="M1.5 · Partial"></i><i class="state-O" title="M1.6 · Open"></i><i class="state-P" title="M1.7 · Partial"></i><i class="state-P" title="M1.8 · Partial"></i><i class="state-D" title="M1.9 · Demonstrated"></i></span><small class="package-total">3 of 9 demonstrated</small></summary>
+          <summary><span class="milestone-id">M1</span> <b class="milestone-title">Run the same program twice</b><span class="package-meter" role="img" aria-label="4 demonstrated, 5 partial"><i class="state-P" title="M1.1 · Partial"></i><i class="state-D" title="M1.2 · Demonstrated"></i><i class="state-P" title="M1.3 · Partial"></i><i class="state-D" title="M1.4 · Demonstrated"></i><i class="state-P" title="M1.5 · Partial"></i><i class="state-D" title="M1.6 · Demonstrated"></i><i class="state-P" title="M1.7 · Partial"></i><i class="state-P" title="M1.8 · Partial"></i><i class="state-D" title="M1.9 · Demonstrated"></i></span><small class="package-total">4 of 9 demonstrated</small></summary>
           <p
             class="story">As an author, I can check that my calculation agrees in the browser and on the server.</p>
           <p><strong>Verified.</strong> Native and Wasm agree byte for byte on 91 cases. The operation suite covers 607 of 787 vectors.</p>
           <p
-            class="gap"><strong>Remaining.</strong> The remaining operations, full resource bounds and formal correspondence are open.</p>
+            class="gap"><strong>Remaining.</strong> The remaining operations, full resource bounds and correspondence for additional policy decisions are open.</p>
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/docs/plans/compiled-row-runtime/m1-core-foundations.md">Milestone acceptance criteria</a>
           <!-- package assessment -->
@@ -476,8 +476,8 @@
             <li><span class="package-id">M1.3</span><span class="package-copy"><b>The operation library</b> The operation library covers 607 of 787 vectors.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M1.4</span><span class="package-copy"><b>The reference interpreter</b> The reference crate evaluates checked functions in native and Wasm tests.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
             <li><span class="package-id">M1.5</span><span class="package-copy"><b>The plan verifier</b> The verifier checks supported instructions and rejects invalid programs.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M1.6</span><span class="package-copy"><b>The correspondence gate for Rust</b> Full kernel correspondence enforcement has no recorded passing gate.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
-            <li><span class="package-id">M1.7</span><span class="package-copy"><b>The first kernel functions</b> The kernel implements a subset of policy decisions.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
+            <li><span class="package-id">M1.6</span><span class="package-copy"><b>The correspondence gate for Rust</b> The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
+            <li><span class="package-id">M1.7</span><span class="package-copy"><b>The first kernel functions</b> Declared confidentiality flows use the pinned writer-fit decision. Dynamic inputs, write-side integrity and compiler integration remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M1.8</span><span class="package-copy"><b>The entry points, and plans written by hand</b> Byte entry points and hand-written workload fixtures exist for the supported plan format.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M1.9</span><span class="package-copy"><b>The two builds agree</b> CI builds both engines and compares their serialized results on the ABI corpus.</span><span class="package-state"><i class="state-D"></i>Demonstrated</span></li>
           </ol>
@@ -531,10 +531,10 @@
         </details>
         <details
           id="m4">
-          <summary><span class="milestone-id">M4</span> <b class="milestone-title">Find an older topic</b><span class="package-meter" role="img" aria-label="10 partial, 1 open"><i class="state-P" title="M4.1 · Partial"></i><i class="state-P" title="M4.2 · Partial"></i><i class="state-P" title="M4.3 · Partial"></i><i class="state-O" title="M4.4 · Open"></i><i class="state-P" title="M4.5 · Partial"></i><i class="state-P" title="M4.6 · Partial"></i><i class="state-P" title="M4.7 · Partial"></i><i class="state-P" title="M4.8 · Partial"></i><i class="state-P" title="M4.9 · Partial"></i><i class="state-P" title="M4.10 · Partial"></i><i class="state-P" title="M4.11 · Partial"></i></span><small class="package-total">0 of 11 demonstrated</small></summary>
+          <summary><span class="milestone-id">M4</span> <b class="milestone-title">Find an older topic</b><span class="package-meter" role="img" aria-label="11 partial"><i class="state-P" title="M4.1 · Partial"></i><i class="state-P" title="M4.2 · Partial"></i><i class="state-P" title="M4.3 · Partial"></i><i class="state-P" title="M4.4 · Partial"></i><i class="state-P" title="M4.5 · Partial"></i><i class="state-P" title="M4.6 · Partial"></i><i class="state-P" title="M4.7 · Partial"></i><i class="state-P" title="M4.8 · Partial"></i><i class="state-P" title="M4.9 · Partial"></i><i class="state-P" title="M4.10 · Partial"></i><i class="state-P" title="M4.11 · Partial"></i></span><small class="package-total">0 of 11 demonstrated</small></summary>
           <p
             class="story">I can search beyond the latest 50 cards and see a new match arrive while I read.</p>
-          <p><strong>Verified.</strong> Scoped text search and maintained results work. A disposable 50,000-topic run found all 30 older markers.</p>
+          <p><strong>Verified.</strong> Opening a card keeps the board subscription and shows the available title and body while discussion loads. Scoped text search and maintained results work. A disposable 50,000-topic run found all 30 older markers.</p>
           <p
             class="gap"><strong>Remaining.</strong> Maintained vector results, general incremental views and their behavior under changing access rules remain open.</p>
           <a
@@ -544,7 +544,7 @@
             <li><span class="package-id">M4.1</span><span class="package-copy"><b>The harness covers views</b> Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.2</span><span class="package-copy"><b>Windows from indexes</b> Indexed reads bound the topic list and thread windows.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.3</span><span class="package-copy"><b>Derived relations</b> The board maintains topic activity and comment counts.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M4.4</span><span class="package-copy"><b>A view&#x27;s inputs</b> The verifier does not yet cover every dependency and expiry position.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M4.4</span><span class="package-copy"><b>A view&#x27;s inputs</b> The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.5</span><span class="package-copy"><b>Demand</b> Shared public views have subscription counts and a byte-bounded grace cache in the local build.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.6</span><span class="package-copy"><b>Parking with views</b> Spaces can park and reopen indexed views; full history-size qualification remains open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M4.7</span><span class="package-copy"><b>Incremental forms, one operator at a time</b> Topic search and activity updates have incremental paths.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
@@ -672,7 +672,7 @@
         </details>
         <details
           id="m9">
-          <summary><span class="milestone-id">M9</span> <b class="milestone-title">Finish an external request once</b><span class="package-meter" role="img" aria-label="3 partial, 5 open"><i class="state-P" title="M9.1 · Partial"></i><i class="state-P" title="M9.2 · Partial"></i><i class="state-P" title="M9.3 · Partial"></i><i class="state-O" title="M9.4 · Open"></i><i class="state-O" title="M9.5 · Open"></i><i class="state-O" title="M9.6 · Open"></i><i class="state-O" title="M9.7 · Open"></i><i class="state-O" title="M9.8 · Open"></i></span><small class="package-total">0 of 8 demonstrated</small></summary>
+          <summary><span class="milestone-id">M9</span> <b class="milestone-title">Finish an external request once</b><span class="package-meter" role="img" aria-label="4 partial, 3 open, 1 outside gate"><i class="state-P" title="M9.1 · Partial"></i><i class="state-P" title="M9.2 · Partial"></i><i class="state-P" title="M9.3 · Partial"></i><i class="state-X" title="M9.4 · Outside gate"></i><i class="state-P" title="M9.5 · Partial"></i><i class="state-O" title="M9.6 · Open"></i><i class="state-O" title="M9.7 · Open"></i><i class="state-O" title="M9.8 · Open"></i></span><small class="package-total">0 of 8 demonstrated</small></summary>
           <p
             class="story">When a handler schedules work and the host restarts, I can see whether it finished or its outcome is unknown.</p>
           <p><strong>Verified.</strong> A loopback connector test exercises automatic dispatch, cancellation and recovery. An ambiguous non-idempotent send records an unknown outcome.</p>
@@ -685,8 +685,8 @@
             <li><span class="package-id">M9.1</span><span class="package-copy"><b>Tests against a sink the test controls</b> A controlled sink exercises dispatch, cancellation and recovery.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M9.2</span><span class="package-copy"><b>Sinks, ceilings, and the outbox</b> The local outbox commits typed requests atomically; general sink ceilings remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M9.3</span><span class="package-copy"><b>Connectors</b> A loopback connector handles retries; production HTTP and model connectors remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
-            <li><span class="package-id">M9.4</span><span class="package-copy"><b>Requests from derived values</b> Compiler lowering for requests from derived values remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
-            <li><span class="package-id">M9.5</span><span class="package-copy"><b>Streaming</b> Label-aware response streaming remains open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
+            <li><span class="package-id">M9.4</span><span class="package-copy"><b>Requests from derived values</b> Derived requests await ruling D14 on the labels and timing of demand-triggered commits.</span><span class="package-state"><i class="state-X"></i>Outside gate</span></li>
+            <li><span class="package-id">M9.5</span><span class="package-copy"><b>Streaming</b> Owner-scoped loopback streams deliver chunks, recheck the session and persist the terminal result. General sink labels and browser template bindings remain open.</span><span class="package-state"><i class="state-P"></i>Partial</span></li>
             <li><span class="package-id">M9.6</span><span class="package-copy"><b>Dialogs, agents, and tools</b> Dialogs, agent tools and model-output authority remain open.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
             <li><span class="package-id">M9.7</span><span class="package-copy"><b>A workload with effects, and its figures</b> The two original effect workloads lack an end-to-end comparison.</span><span class="package-state"><i class="state-O"></i>Open</span></li>
             <li><span class="package-id">M9.8</span><span class="package-copy"><b>Embeddings for search</b> The embedding connector has no qualified search workload yet.</span><span class="package-state"><i class="state-O"></i>Open</span></li>

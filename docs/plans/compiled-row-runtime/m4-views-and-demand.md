@@ -125,6 +125,24 @@ answers differently.
   here with a mirror position advanced by the test, and the same case runs
   against a real mirror in [M10](m10-two-servers.md).
 
+The local row plan verifier derives the exact input set from typed operators,
+including conditional branches, nested keys, row predicates, reference gates,
+public projections, and the source read class of a nearest query. New artifacts
+can carry the checked `viewInputs` declaration using `--artifact-view-inputs`.
+Legacy artifacts derive the same set during verification and retain their
+installed digests. The declaration identifies the actual viewer and request
+inputs and whether the view reads a UTC day bucket.
+
+For shared public local views without engine prediction, physical window
+adapters, or host clock specialization, the store records committed relation
+positions in the row transaction. An unrelated commit can reuse the prepared
+view. A change to a relation reached through a reference forces recomputation
+after parking and wake. Time-sensitive preparations include the current
+trusted bucket. Protected views still check the viewer through their existing
+authorized read path, including issuer-scoped nearest queries. Column
+overrides, protected policy and grant positions, expiry, mirrors, and
+key-range invalidation remain open for the generalized declaration.
+
 ### M4.5 Demand
 
 - [ ] **Goal.** A view is maintained while it has a consumer: a subscriber,

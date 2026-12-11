@@ -18,9 +18,14 @@ from backup import backup, restore
 def check(binary):
     fixture = ROOT / "base/pattern-compiler/test/fixtures/nearest.ts"
     artifact = loader.compile_source(
-        fixture, fixture.with_suffix(".lock.json"), "Private Points"
+        fixture, fixture.with_suffix(".lock.json"), "Private Points", view_inputs=True
     )
-    definition = json.loads(artifact)["plan"]["view"]["hits"]
+    plan = json.loads(artifact)["plan"]
+    definition = plan["view"]["hits"]
+    assert plan["viewInputs"] == {
+        "relations": {"points": "issuer"}, "timeBucket": False,
+        "request": False, "viewer": True,
+    }
     assert definition == {
         "$": "nearest", "table": "points", "columns": ["x", "y"],
         "target": [0, 0], "metric": "euclidean", "limit": 2,
@@ -30,6 +35,14 @@ def check(binary):
         database = Path(scratch) / "rows.sqlite"
         operator = Path(socket)
         with host(binary, database, operator, 0) as (_, port):
+            changed = json.loads(artifact)
+            changed["plan"]["viewInputs"]["relations"]["points"] = "public"
+            try:
+                loader.install(operator, "default", "forged-points", json.dumps(changed))
+            except ValueError as error:
+                assert "failed verification" in str(error)
+            else:
+                raise AssertionError("A forged public class was accepted")
             loader.install(operator, "default", "points", artifact)
             alice, bob = Actor(port), Actor(port)
             call(port, "/api/view?workload=points", status=401)

@@ -160,6 +160,7 @@ jobs:
           python3 -B server/tests/topics_archive_browser.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_paging.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/path_navigation.py target/debug/commonfabric-row-server
+          python3 -B server/tests/release_bundle.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/shared_chat.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/external_catalog.py target/debug/commonfabric-row-server --browser
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser

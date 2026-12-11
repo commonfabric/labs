@@ -3,8 +3,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use commonfabric_core_kernel::{
-    Atom, Confidentiality, IntegrityAtom, Label, can_access, is_more_restrictive_cnf,
-    make_principal,
+    Atom, Confidentiality, IntegrityAtom, Label, can_access, can_write, make_principal,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -348,10 +347,7 @@ impl Dictionary {
             .policies
             .get(target_policy)
             .ok_or(Error::UnknownPolicy)?;
-        Ok(is_more_restrictive_cnf(
-            &self.resolve(source)?.confidentiality,
-            &self.resolve(target)?.confidentiality,
-        ))
+        Ok(can_write(&self.resolve(source)?, &self.resolve(target)?))
     }
 
     /// Checks clearance using the principal and grants at this dictionary position.

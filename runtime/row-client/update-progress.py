@@ -29,8 +29,8 @@ D Typed causes, keyed minting and text identities run against shared vectors.
 P The operation library covers 607 of 787 vectors.
 D The reference crate evaluates checked functions in native and Wasm tests.
 P The verifier checks supported instructions and rejects invalid programs.
-O Full kernel correspondence enforcement has no recorded passing gate.
-P The kernel implements a subset of policy decisions.
+D The gate checks public Rust decisions against the pinned spec. Tests reject missing, stale and mismatched claims.
+P Declared confidentiality flows use the pinned writer-fit decision. Dynamic inputs, write-side integrity and compiler integration remain open.
 P Byte entry points and hand-written workload fixtures exist for the supported plan format.
 D CI builds both engines and compares their serialized results on the ABI corpus.
 """,
@@ -58,7 +58,7 @@ P A three-browser relay trial measured voting; the complete target table remains
 P Focused window, visibility and projection checks exist; the general recomputation harness is incomplete.
 P Indexed reads bound the topic list and thread windows.
 P The board maintains topic activity and comment counts.
-O The verifier does not yet cover every dependency and expiry position.
+P The verifier derives relation, key, clock and read-class inputs for supported views. General policy, expiry and mirror dependencies remain open.
 P Shared public views have subscription counts and a byte-bounded grace cache in the local build.
 P Spaces can park and reopen indexed views; full history-size qualification remains open.
 P Topic search and activity updates have incremental paths.
@@ -110,8 +110,8 @@ P The address grammar is shared with the shell. Full UI package dependency remov
 P A controlled sink exercises dispatch, cancellation and recovery.
 P The local outbox commits typed requests atomically; general sink ceilings remain open.
 P A loopback connector handles retries; production HTTP and model connectors remain open.
-O Compiler lowering for requests from derived values remains open.
-O Label-aware response streaming remains open.
+X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
+P Owner-scoped loopback streams deliver chunks, recheck the session and persist the terminal result. General sink labels and browser template bindings remain open.
 O Dialogs, agent tools and model-output authority remain open.
 O The two original effect workloads lack an end-to-end comparison.
 O The embedding connector has no qualified search workload yet.

@@ -64,48 +64,6 @@ impl Expr {
             _ => false,
         }
     }
-
-    /// Checks for actor-dependent operands. Sharing also requires every table
-    /// to be visible to all readers, since row filtering can depend on the actor.
-    pub(super) fn independent(&self) -> bool {
-        match self {
-            Self::Nearest(_) | Self::Actor | Self::EventId | Self::Time | Self::Arg(_) => false,
-            // The compiler binds each item to an enclosing map whose source is
-            // checked along with its mapped expression.
-            Self::Literal(_) | Self::Item(_) | Self::UtcDay => true,
-            Self::Array(items) | Self::Key(items) => items.iter().all(Self::independent),
-            Self::Object(fields) => fields.iter().all(|(_, value)| value.independent()),
-            Self::Get {
-                key,
-                table: _,
-                field: _,
-            } => key.independent(),
-            Self::Rows { table: _, query } => {
-                let Query {
-                    filters,
-                    require_key: _,
-                    columns: _,
-                    project: _,
-                    limit: _,
-                } = query;
-                filters.iter().all(|(_, filter)| filter.independent())
-            }
-            Self::Count(value) | Self::Trim(value) | Self::Not(value) => value.independent(),
-            Self::Aggregate {
-                source,
-                field: _,
-                kind: _,
-            }
-            | Self::Sort { source, columns: _ } => source.independent(),
-            Self::Map { source, value } => source.independent() && value.independent(),
-            Self::If { test, yes, no } => {
-                test.independent() && yes.independent() && no.independent()
-            }
-            Self::Eq(left, right) | Self::Add(left, right) => {
-                left.independent() && right.independent()
-            }
-        }
-    }
 }
 
 pub(super) enum Aggregate {
@@ -115,8 +73,8 @@ pub(super) enum Aggregate {
 }
 
 pub(super) struct Query {
-    filters: Vec<(String, Expr)>,
-    require_key: Option<(String, String)>,
+    pub(super) filters: Vec<(String, Expr)>,
+    pub(super) require_key: Option<(String, String)>,
     columns: Vec<SortColumn>,
     project: Option<Vec<String>>,
     limit: usize,

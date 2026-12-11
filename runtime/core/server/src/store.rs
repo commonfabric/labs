@@ -2,6 +2,7 @@
 
 mod batch_log;
 mod view_cache;
+mod view_positions;
 use view_cache::SharedViews;
 pub(crate) use view_cache::ViewConsumer;
 pub(crate) mod chat_files;
@@ -523,6 +524,7 @@ impl Store {
         peer_generation::install(&db)?;
         public_rules::install(&db)?;
         row_storage::install(&db)?;
+        view_positions::install(&db)?;
         let tx = db.unchecked_transaction()?;
         nearest::install(&tx)?;
         tx.commit()?;
@@ -622,7 +624,17 @@ impl Store {
             || (actor.role == Role::Writer
                 && scope.is_empty()
                 && program.compiled.all_rows_visible()
-                && self.shared_views.covers(name, demand.revision()))
+                && self.shared_views.covers(
+                    name,
+                    &view_positions::current(
+                        &self.db,
+                        program,
+                        name,
+                        scope,
+                        demand.revision(),
+                        None,
+                    )?,
+                ))
         {
             return Ok(None);
         }
@@ -794,6 +806,10 @@ impl Store {
             .iter()
             .find_map(|outcome| outcome.as_ref().ok()?.change.as_ref())
             && change.scope.is_empty()
+            && self
+                .programs
+                .get(&change.workload)
+                .is_none_or(|program| !view_positions::selective(program, &change.scope))
         {
             self.shared_views.remove(&change.workload);
         }
@@ -900,16 +916,17 @@ fn read_view(
         }
     };
     let mut output = if let Some(cache) = shared {
-        if let Some(prepared) = cache.get(name, revision) {
+        let stamp = view_positions::current(tx, program, name, scope, revision, time)?;
+        if let Some(prepared) = cache.get(name, &stamp) {
             prepared.read(&actor.id, actor.role.wire(), predict)
         } else {
-            // A revision identifies immutable inputs while this connection holds the transaction.
+            // The stamp and immutable inputs belong to this same SQLite snapshot.
             let prepared = program
                 .compiled
                 .prepare_timed_view(view_inputs()?, actor.role.wire(), time)
                 .map_err(Failure::internal)?;
             let output = prepared.read(&actor.id, actor.role.wire(), predict);
-            cache.insert(name, revision, prepared);
+            cache.insert(name, stamp, prepared);
             output
         }
     } else {
@@ -1210,6 +1227,7 @@ fn apply_event(
         crash_tests::point("patched");
         if changed {
             revision += 1;
+            view_positions::advance(tx, program, name, scope, revision, &output["patches"])?;
             log.image.get_mut().revision = revision;
             tx.execute(
                 "UPDATE spaces SET revision=? WHERE workload=? AND scope=?",

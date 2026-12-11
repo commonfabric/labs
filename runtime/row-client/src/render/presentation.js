@@ -144,7 +144,7 @@ function archivalLink(link) {
 
 export function topicModel(
   view,
-  { actor, saving, selectedTopic, canWrite, search, topicDetail },
+  { actor, saving, selectedTopic, canWrite, search, topicDetail, fresh },
 ) {
   const all = view.topics;
   const matches = search?.hits?.map(({ key, ...hit }) => ({
@@ -157,12 +157,26 @@ export function topicModel(
     $key: key,
   }));
   const loaded = topicDetail?.topic;
-  const matchingDetail = loaded?.key === selectedTopic && loaded
+  const detailError = topicDetail?.key === selectedTopic
+    ? topicDetail?.error
+    : undefined;
+  const waitingForDetail = typeof selectedTopic === "string" && !detailError &&
+    loaded?.key !== selectedTopic;
+  const boardRow = waitingForDetail && fresh && !detailError
+    ? all.find(({ $key }) => $key === selectedTopic) ??
+      matches?.find(({ $key }) => $key === selectedTopic)
+    : undefined;
+  const preview = boardRow && {
+    $key: boardRow.$key,
+    number: boardRow.number,
+    title: boardRow.title,
+    body: boardRow.body ?? boardRow.snippet,
+  };
+  const current = waitingForDetail || detailError
+    ? preview
+    : loaded?.key === selectedTopic && loaded
     ? { ...loaded, $key: loaded.key }
     : undefined;
-  const waitingForDetail = topicDetail?.key === selectedTopic &&
-    Boolean(topicDetail?.loading || topicDetail?.error);
-  const current = matchingDetail;
   const searchNotice = search?.error ??
     (search?.loading
       ? "Searching…"
@@ -181,7 +195,8 @@ export function topicModel(
     searchForm: formModel("topic-search", saving || Boolean(search?.loading)),
     searching: Boolean(search),
     searchNotice,
-    topicNotice: waitingForDetail ? topicDetail.error ?? "Loading topic…" : "",
+    topicNotice: detailError ??
+      (waitingForDetail && !preview ? "Loading topic…" : ""),
     canWrite,
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
@@ -216,7 +231,9 @@ export function topicModel(
   if (current) {
     const key = current.$key;
     const linked = new Set(
-      view.references.filter(({ sourceId }) => sourceId === key)
+      (preview ? [] : view.references).filter(({ sourceId }) =>
+        sourceId === key
+      )
         .map(({ targetId }) => targetId),
     );
     const references = [...all, ...supplemental].filter(({ $key }) =>
@@ -279,7 +296,7 @@ export function topicModel(
       hasBacklinks: backlinks.length > 0,
       references,
       hasReferences: references.length > 0,
-      canReference: canWrite && choices.length > 0,
+      canReference: !preview && canWrite && choices.length > 0,
       addReference: formModel(`ref:${key}`, saving, { sourceId: key, choices }),
     });
   }

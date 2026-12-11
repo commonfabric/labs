@@ -176,6 +176,7 @@ name = "commonfabric-core-kernel"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

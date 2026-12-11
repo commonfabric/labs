@@ -44,7 +44,33 @@ async function run(origin) {
       0,
     );
     await newTab.close();
-    await opener.click();
+
+    // Pause the detail request to test the intermediate authorized preview.
+    let releaseDetail;
+    const detailAllowed = new Promise((resolve) => {
+      releaseDetail = resolve;
+    });
+    const delayDetail = async (route) => {
+      await detailAllowed;
+      await route.continue();
+    };
+    await page.route("**/api/topic?**", delayDetail, { times: 1 });
+    try {
+      await opener.click();
+      await page.getByRole("heading", { name: "#1 Neighborhood plan" })
+        .waitFor();
+      await page.locator(".topic-detail .message-text").filter({
+        hasText: "Gather workshop ideas",
+      }).waitFor();
+      assert.equal(await page.getByText("Loading topic…").count(), 0);
+      assert.equal(await page.getByText("Please include a ramp.").count(), 0);
+      assert.equal(
+        await page.getByRole("button", { name: "Post comment" }).count(),
+        0,
+      );
+    } finally {
+      releaseDetail();
+    }
     assert.equal((await archiveLoaded).status(), 200);
     await page.getByRole("heading", { name: "#1 Neighborhood plan" }).waitFor();
     assert.equal(
@@ -149,6 +175,28 @@ async function run(origin) {
       ),
       false,
     );
+    await page.getByRole("link", { name: "Back to board" }).click();
+    await oldCard.waitFor();
+    await page.route(
+      "**/api/topic?**",
+      (route) =>
+        route.fulfill({
+          status: 404,
+          json: { ok: false, error: { message: "Unknown topic" } },
+        }),
+      {
+        times: 1,
+      },
+    );
+    await opener.click();
+    await page.getByRole("status").filter({ hasText: /^Unknown topic$/ })
+      .waitFor();
+    assert.equal(
+      await page.getByRole("heading", { name: "#1 Neighborhood plan" }).count(),
+      0,
+    );
+    await page.getByRole("link", { name: "Back to board" }).click();
+    await oldCard.waitFor();
     for (const number of ["99999", "bad"]) {
       await page.goto(origin + "#topics?number=" + number);
       await page.getByRole("status").filter({ hasText: /^Unknown topic$/ })

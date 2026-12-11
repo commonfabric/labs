@@ -5,11 +5,13 @@
 use serde::{Deserialize, Serialize};
 
 mod decisions;
+mod flows;
 
 pub use decisions::{
-    atom_le, can_access, is_more_restrictive_cnf, join_confidentiality, join_integrity,
+    atom_le, can_access, can_write, is_more_restrictive_cnf, join_confidentiality, join_integrity,
     join_labels, make_principal,
 };
+pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 
 /// Supported confidentiality atoms from the pinned specification.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]

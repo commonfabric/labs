@@ -188,9 +188,12 @@ session authority and requested SQLite sync configuration. The raw results keep
 reference stable-media qualification, production CFC parity, a history sweep and
 a matched current-runtime control outside the run.
 
-Opening a Topics card updates the local fragment to `#topics?number=N`.
-Reloading the page, following that link from another local browser, or using
-Back reopens the topic through the ordinary authorized detail read.
+On a named board, a topic card links to `/<space>/top/N`. A same-tab click keeps
+the board subscription and session open. A fresh board row or search hit
+supplies the title and body preview while the detail read supplies the
+discussion and available actions. Returning to the board restores its scroll
+position and resumes a suspended search. A new tab or reload opens the same
+address independently. Fragment entry points use `#topics?number=N`.
 
 ## Components in the original screens
 

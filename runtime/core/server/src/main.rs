@@ -10,6 +10,7 @@ mod effects;
 mod inspector;
 mod operator;
 mod peers;
+mod release;
 mod rules;
 mod sequencer;
 mod session_role;
@@ -21,7 +22,6 @@ mod view_delta;
 
 use axum::{
     Json, Router,
-    body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -149,7 +149,8 @@ struct App {
     db: Arc<directory::Space>,
     changes: Arc<Subscribers>,
     sequencer: sequencer::Sequencer,
-    assets: Arc<BTreeMap<String, (&'static str, Bytes)>>,
+    assets: Arc<release::Assets>,
+    implementation: PathBuf,
     host: String,
     cookie_name: String,
     cookie_path: String,
@@ -535,10 +536,10 @@ async fn plan(State(app): State<App>, Path(file): Path<String>) -> Result<Json<V
 }
 
 // The implementation record changes independently of the running executable.
-async fn implementation_status() -> Result<Response> {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../row-client/implementation.html");
-    let body = tokio::fs::read(path).await.map_err(Failure::internal)?;
+async fn implementation_status(State(app): State<App>) -> Result<Response> {
+    let body = tokio::fs::read(&app.implementation)
+        .await
+        .map_err(Failure::internal)?;
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body).into_response())
 }
 
@@ -621,13 +622,9 @@ async fn same_origin(State(app): State<App>, req: Request, next: Next) -> Result
     Ok(response)
 }
 
-fn catalog_path() -> PathBuf {
-    env::var_os("CF_ROW_CATALOG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("OUT_DIR")).join("demo-catalog.json"))
-}
-
-fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn std::error::Error>> {
+fn load_workloads(
+    inputs: &release::Inputs,
+) -> std::result::Result<BTreeMap<String, Program>, Box<dyn std::error::Error>> {
     #[derive(Deserialize)]
     struct Demo {
         id: String,
@@ -643,13 +640,7 @@ fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn st
         digest: String,
         artifact: store::upgrade::Artifact,
     }
-    let path = catalog_path();
-    let catalog: Vec<Demo> = serde_json::from_slice(&std::fs::read(&path).map_err(|error| {
-        format!(
-            "Cannot read compiled pattern catalog {}: {error}",
-            path.display()
-        )
-    })?)?;
+    let catalog: Vec<Demo> = serde_json::from_slice(&inputs.catalog()?)?;
     let mut programs = BTreeMap::new();
     for entry in catalog {
         if entry.id.is_empty()
@@ -689,11 +680,21 @@ fn load_workloads() -> std::result::Result<BTreeMap<String, Program>, Box<dyn st
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
+    let inputs = release::Inputs::from_env()?;
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--package-release")) {
+        let mut paths = env::args_os().skip(2);
+        let destination = paths.next().ok_or("Pass a new release directory")?;
+        if paths.next().is_some() {
+            return Err("Usage: commonfabric-row-server --package-release DIRECTORY".into());
+        }
+        load_workloads(&inputs)?;
+        return inputs.package(std::path::Path::new(&destination));
+    }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--catalog-path")) {
         if env::args_os().len() != 2 {
             return Err("Unexpected argument".into());
         }
-        println!("{}", catalog_path().display());
+        println!("{}", inputs.catalog_path().display());
         return Ok(());
     }
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--verify-database")) {
@@ -711,7 +712,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         if args.next().is_some() {
             return Err("Unexpected argument".into());
         }
-        let programs = load_workloads()?;
+        let programs = load_workloads(&inputs)?;
         let program = programs.get(&workload).ok_or("Unknown workload ID")?;
         print!("{}", program.plan);
         return Ok(());
@@ -738,7 +739,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
         store::lunch_period::validate_timezone(&timezone).map_err(|failure| failure.message)?;
         let mut store =
-            Store::open(&database, load_workloads()?).map_err(|failure| failure.message)?;
+            Store::open(&database, load_workloads(&inputs)?).map_err(|failure| failure.message)?;
         store
             .configure_lunch_timezone(&timezone)
             .map_err(|failure| failure.message)?;
@@ -765,7 +766,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             Some(path) => Some(serde_json::from_slice(&std::fs::read(path)?)?),
             None => None,
         };
-        let programs = load_workloads()?;
+        let programs = load_workloads(&inputs)?;
         let packaged = if artifact.is_none() {
             Some(
                 programs
@@ -819,6 +820,9 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             args.next().ok_or("Pass a private socket directory")?,
         ));
     }
+    let programs = Arc::new(load_workloads(&inputs)?);
+    let assets = Arc::new(inputs.assets(|shell| source::navigation(shell, &programs))?);
+    let implementation = inputs.tracker()?;
     let (tcp, private, host, port) = if let Some(dir) = &private_http_dir {
         if port == 0 || file.is_dir() {
             return Err("Private HTTP serving requires one database and a fixed port for the logical HTTP origin".into());
@@ -835,81 +839,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let address = listener.local_addr()?;
         (Some(listener), None, address.to_string(), address.port())
     };
-    let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let programs = load_workloads()?;
-    let programs = Arc::new(programs);
-    let client = core.join("../row-client");
-    let mut assets = BTreeMap::new();
-    for (route, file, mime) in [
-        ("/app.js", "app.js", "text/javascript"),
-        (
-            "/src/shared-chat.js",
-            "src/shared-chat.js",
-            "text/javascript",
-        ),
-        (
-            "/src/render/template.js",
-            "src/render/template.js",
-            "text/javascript",
-        ),
-        (
-            "/src/render/workloads.js",
-            "src/render/workloads.js",
-            "text/javascript",
-        ),
-        (
-            "/src/render/presentation.js",
-            "src/render/presentation.js",
-            "text/javascript",
-        ),
-        (
-            "/src/render/installed.js",
-            "src/render/installed.js",
-            "text/javascript",
-        ),
-        (
-            "/src/bindings/text-field.js",
-            "src/bindings/text-field.js",
-            "text/javascript",
-        ),
-        ("/style.css", "style.css", "text/css"),
-        ("/wasm-worker.js", "wasm-worker.js", "text/javascript"),
-    ] {
-        assets.insert(
-            route.to_owned(),
-            (mime, Bytes::from(std::fs::read(client.join(file))?)),
-        );
-    }
-    assets.insert(
-        "/src/bindings/cf-input.js".to_owned(),
-        (
-            "text/javascript",
-            Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-input.js"))),
-        ),
-    );
-    assets.insert(
-        "/src/address.js".to_owned(),
-        (
-            "text/javascript",
-            Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/row-address.js"))),
-        ),
-    );
-    let shell = std::fs::read_to_string(client.join("index.html"))?;
-    assets.insert(
-        "/".into(),
-        (
-            "text/html; charset=utf-8",
-            Bytes::from(source::navigation(&shell, &programs)),
-        ),
-    );
-    let wasm = std::fs::read(
-        core.join("target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"),
-    )?;
-    assets.insert(
-        "/core.wasm".to_owned(),
-        ("application/wasm", Bytes::from(wasm)),
-    );
-    let assets = Arc::new(assets);
     let workers = Arc::new(tokio::sync::Semaphore::new(4));
     let fixture = env::var("CF_ROW_LOOPBACK_EFFECT_FIXTURE")
         .ok()
@@ -961,6 +890,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             changes: subscribers,
             sequencer,
             assets: assets.clone(),
+            implementation: implementation.clone(),
             host: host.clone(),
             cookie_name,
             cookie_path,
@@ -1087,6 +1017,7 @@ fn routes(app: App) -> Router {
         .route("/api/effects", post(effects::queue))
         .route("/api/effects/{id}", get(effects::status))
         .route("/api/effects/{id}/dispatch", post(effects::dispatch))
+        .route("/api/effects/{id}/stream", get(effects::subscribe))
         .route("/api/effects/{id}/cancel", post(effects::cancel))
         .route("/api/remote/{name}", post(peers::read))
         .route("/api/remote/{name}/event", post(peers::fenced_event))

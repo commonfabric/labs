@@ -667,12 +667,7 @@ async function openTopic(key, navigate = true) {
   if (navigate) {
     const number = key.match(/^\[([1-9]\d*)\]$/)?.[1];
     if (number && addressSpace && addressModule) {
-      history.pushState(
-        null,
-        "",
-        addressModule.topicPath(addressSpace, number),
-      );
-      route();
+      visitTopicPath(addressModule.topicPath(addressSpace, number));
     } else if (number) location.hash = "topics?number=" + number;
     return;
   }
@@ -781,16 +776,38 @@ function invokePresentationAction(verb, args) {
   }
 }
 
+function visitTopicPath(path) {
+  history.pushState(null, "", path);
+  route();
+}
+
+function followTopicLink(event) {
+  const link = event.currentTarget;
+  if (
+    event.defaultPrevented || event.button !== 0 || event.metaKey ||
+    event.ctrlKey || event.shiftKey || event.altKey ||
+    link.hasAttribute("download") || link.target && link.target !== "_self"
+  ) return;
+  event.preventDefault();
+  visitTopicPath(link.href);
+}
+
 function linkCanonicalDestinations() {
   if (!addressSpace || !addressModule) return;
   if (workload === "topics") {
     const board = content.querySelector('.topic-back[href="#topics"]');
-    if (board) board.href = addressModule.topicBoardPath(addressSpace);
+    if (board) {
+      board.href = addressModule.topicBoardPath(addressSpace);
+      board.onclick = followTopicLink;
+    }
     for (const link of content.querySelectorAll('a[href^="#topics?number="]')) {
       const number = new URLSearchParams(link.hash.split("?", 2)[1]).get(
         "number",
       );
-      if (number) link.href = addressModule.topicPath(addressSpace, number);
+      if (number) {
+        link.href = addressModule.topicPath(addressSpace, number);
+        link.onclick = followTopicLink;
+      }
     }
     return;
   }
@@ -851,6 +868,7 @@ function render() {
   rendered = signature;
   const context = {
     saving,
+    fresh: state.fresh,
     room,
     instance,
     actor: actor?.id,
@@ -1231,8 +1249,11 @@ async function boot(name, room, generation) {
       const query = record(name, room).search?.query;
       if (name === "topics") {
         const linked = linkedTopic();
-        if (linked !== undefined) showTopicScreen(linked);
-        else if (query !== undefined) searchTopics(query, true);
+        if (linked !== undefined) {
+          if (!record(name, room).topicDetail) showTopicScreen(linked);
+        } else if (query !== undefined && !searchStream) {
+          searchTopics(query, true);
+        }
       }
     }
   } catch (error) {

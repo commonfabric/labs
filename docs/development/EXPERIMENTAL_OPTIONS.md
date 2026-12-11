@@ -3786,3 +3786,10 @@ The local compiled-row host reads its startup artifacts from the catalog selecte
 by `CF_ROW_CATALOG`. Its default is the catalog produced by the workspace build.
 The executable's `--catalog-path` prints the selection. On reopen, saved
 partition settings must match the catalog.
+
+`CF_ROW_RELEASE` starts the compiled-row host with the executable, catalog, and
+browser assets pinned by a packaged release. The release catalog and
+`CF_ROW_CATALOG` are mutually exclusive. `CF_ROW_IMPLEMENTATION` selects an
+absolute path for the request-time implementation tracker, which defaults to the
+tracker shipped with the release or maintained in the checkout. See
+[Package and run a release](../../runtime/core/server/README.md#package-and-run-a-release).
