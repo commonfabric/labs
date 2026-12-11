@@ -232,10 +232,23 @@ export type NoticesCell = Writable<ChatManagerNotice[] | Default<[]>>;
 export const OUTCOME_RETENTION_NSEC = 15n * 24n * 60n * 60n * 1_000_000_000n;
 
 /**
- * The most decided outcomes the manager keeps: past it, the earliest dated
- * are discarded.
+ * The most decided outcomes the manager keeps, other than catalog adoptions'
+ * (`isAdoptionRequestId()`): past it, the earliest dated are discarded.
  */
 export const OUTCOME_COUNT_CAP = 200;
+
+/**
+ * Whether `id` is a request id the host's adoption of a catalog entry sends
+ * its `joinRoom` under: `JSON.stringify(["adoptCatalogRoom", space,
+ * revision])`, as `adoptionRequestId()` in
+ * `runtime/piece/src/ops/adopt-catalog-rooms.ts` makes one. Its outcome marks
+ * the entry tried, at that revision, so it is not counted against
+ * `OUTCOME_COUNT_CAP`: an account with many entries that declare no room
+ * would otherwise discard its own markers, and every other outcome, at each
+ * bring-up.
+ */
+export const isAdoptionRequestId = (id: string): boolean =>
+  id.startsWith('["adoptCatalogRoom",');
 
 /** The most starts a session's `startOutcomes` holds, its latest. */
 export const START_OUTCOMES_KEPT = 16;
@@ -531,7 +544,8 @@ interface PruneOutcomesState {
  * Discards the decided outcomes the manager no longer keeps, as each record
  * of an outcome asks: each dated more than `OUTCOME_RETENTION_NSEC` ago, and,
  * past the latest `OUTCOME_COUNT_CAP` with the one just recorded among them,
- * the earliest dated. An outcome it finds undated is dated now, and so kept
+ * the earliest dated, catalog adoptions' outcomes neither counted nor
+ * discarded by count. An outcome it finds undated is dated now, and so kept
  * for a full retention period from then. The outcome just recorded is kept,
  * and a `pending` one is neither dated nor discarded. It runs as an event of
  * its own because it reads every outcome: a label one of them carries then
@@ -549,15 +563,17 @@ const pruneOutcomes = handler<PruneOutcomesEvent, PruneOutcomesState>(
         id === event?.kept || earlier === undefined ||
         earlier.status === "pending"
       ) continue;
-      if (earlier.at === undefined) {
-        undated.push(id);
-        kept.push({ id, at: nsecOf(now) });
-      } else if (nsecOf(earlier.at) < oldest) {
+      if (earlier.at !== undefined && nsecOf(earlier.at) < oldest) {
         discardOutcome(requests, id);
-      } else {
-        kept.push({ id, at: nsecOf(earlier.at) });
+        continue;
+      }
+      if (earlier.at === undefined) undated.push(id);
+      if (!isAdoptionRequestId(id)) {
+        kept.push({ id, at: nsecOf(earlier.at ?? now) });
       }
     }
+    const places = OUTCOME_COUNT_CAP -
+      (event?.kept === undefined || isAdoptionRequestId(event.kept) ? 0 : 1);
     // Latest first, and among outcomes dated alike, by id, so that which of
     // them the cap discards doesn't depend on the order `requests` holds
     // them.
@@ -565,7 +581,7 @@ const pruneOutcomes = handler<PruneOutcomesEvent, PruneOutcomesState>(
       a.at === b.at ? (a.id < b.id ? -1 : 1) : a.at > b.at ? -1 : 1
     );
     const discarded = new Set(
-      kept.slice(OUTCOME_COUNT_CAP - 1).map(({ id }) => id),
+      kept.slice(places).map(({ id }) => id),
     );
     for (const id of discarded) discardOutcome(requests, id);
     for (const id of undated) {
@@ -1589,7 +1605,8 @@ const performManagerAct = (
   const earlier = requests.key(requestId).get();
   if (earlier !== undefined && earlier.status !== "pending") {
     // A start sent again under its id is shown its outcome again, which the
-    // session sending it may not hold.
+    // session sending it may not hold, with the recorded reason for a
+    // refusal.
     if (isStart(act)) {
       showStartOutcome(state, requestId, earlier);
     }
@@ -1661,8 +1678,9 @@ const performManagerAct = (
     if (!isPrincipalDID(counterpart)) {
       const reason = "The counterpart is not a principal.";
       // The session is shown the text it sent, which says what is wrong
-      // with it. The recorded reason is kept for as long as the manager
-      // exists, so it holds no text a person typed.
+      // with it. The recorded reason outlives the session, and is shown
+      // again to a start sent again under its id, so it holds no text a
+      // person typed.
       recordOutcome(
         state,
         requestId,

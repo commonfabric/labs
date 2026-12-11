@@ -1,7 +1,8 @@
 /**
  * A FabriChat manager's `startOutcomes` across two sessions of its one user,
  * as in a home space: a start's outcome is shown in the session that sent it
- * and in no other, and a start sent again under its id from the other
+ * and in no other, exactly as `requests` holds it, however the two sessions'
+ * starts interleave, and a start sent again under its id from the other
  * session is shown its outcome there, as a copy that session holds itself,
  * and creates nothing. A client that draws natively reads it through the
  * manager's `chats` view. The person has a Home stand-in, which holds their
@@ -13,8 +14,8 @@
 import { expect } from "@std/expect";
 import { join } from "@std/path";
 import {
-  afterAll,
-  beforeAll,
+  afterEach,
+  beforeEach,
   describe,
   it,
 } from "@commonfabric/test-support/test";
@@ -43,7 +44,7 @@ describe("fabrichat start outcomes across sessions", () => {
   let first: MultiRuntimeSession;
   let second: MultiRuntimeSession;
 
-  beforeAll(async () => {
+  beforeEach(async () => {
     harness = await MultiRuntimeHarness.create({
       programPath: PROGRAM_PATH,
       rootPath: ROOT_PATH,
@@ -61,16 +62,32 @@ describe("fabrichat start outcomes across sessions", () => {
     await harness.settle();
   });
 
-  afterAll(async () => {
+  afterEach(async () => {
     await harness?.dispose();
   });
 
-  it("shows a start's outcome in the session that sent it, and in no other", async () => {
-    await first.send(
+  /** Has `session` create a group of the person's alone, under `requestId`. */
+  async function createGroup(
+    session: MultiRuntimeSession,
+    requestId: string,
+  ): Promise<void> {
+    await session.send(
       "createGroup",
-      { requestId: "g-1", title: "Team", members: [] },
+      { requestId, title: requestId, members: [] },
       START_ACTION,
     );
+  }
+
+  /** The request ids `session`'s `startOutcomes` lists, in its order. */
+  async function listedIn(session: MultiRuntimeSession): Promise<unknown[]> {
+    const listed = await session.read([...VIEW, "startOutcomes"]);
+    return (listed as { requestId?: unknown }[]).map(({ requestId }) =>
+      requestId
+    );
+  }
+
+  it("shows a start's outcome in the session that sent it, and in no other", async () => {
+    await createGroup(first, "g-1");
     await harness.settleUntil(async () =>
       (await first.read([...VIEW, "startOutcomes", 0, "requestId"])) === "g-1"
     );
@@ -85,15 +102,50 @@ describe("fabrichat start outcomes across sessions", () => {
     expect(await second.read([...VIEW, "startOutcomes"])).toEqual([]);
   });
 
+  it("shows each session its own starts, exactly as recorded, when the sessions' starts interleave", async () => {
+    await createGroup(first, "g-a");
+    await harness.settleUntil(async () =>
+      (await first.read([...VIEW, "requests", "g-a", "status"])) === "done"
+    );
+    await createGroup(second, "g-b");
+    await harness.settleUntil(async () =>
+      (await second.read([...VIEW, "requests", "g-b", "status"])) === "done"
+    );
+    await createGroup(first, "g-c");
+    await harness.settleUntil(async () =>
+      (await first.read([...VIEW, "startOutcomes", 0, "requestId"])) === "g-c"
+    );
+    await harness.settle();
+
+    expect(await listedIn(first)).toEqual(["g-c", "g-a"]);
+    expect(await listedIn(second)).toEqual(["g-b"]);
+    // Each listed outcome is the value `requests` holds, the room's link
+    // included.
+    expect(await first.read([...VIEW, "startOutcomes", 0, "outcome"]))
+      .toEqual(await first.read([...VIEW, "requests", "g-c"]));
+    expect(await second.read([...VIEW, "startOutcomes", 0, "outcome"]))
+      .toEqual(await second.read([...VIEW, "requests", "g-b"]));
+    expect(
+      await first.link([
+        ...VIEW,
+        "startOutcomes",
+        0,
+        "outcome",
+        "entry",
+        "room",
+      ]),
+    ).toEqual(await first.link([...VIEW, "requests", "g-c", "entry", "room"]));
+  });
+
   it("shows a start sent again under its id its outcome in the session sending it, and creates nothing", async () => {
-    const rooms = await first.read([...VIEW, "rooms", "length"]);
+    await createGroup(first, "g-1");
+    await harness.settleUntil(async () =>
+      (await second.read([...VIEW, "requests", "g-1", "status"])) === "done"
+    );
+    const rooms = await second.read([...VIEW, "rooms", "length"]);
     expect(rooms).toBe(1);
 
-    await second.send(
-      "createGroup",
-      { requestId: "g-1", title: "Team", members: [] },
-      START_ACTION,
-    );
+    await createGroup(second, "g-1");
     await harness.settleUntil(async () =>
       (await second.read([...VIEW, "startOutcomes", 0, "requestId"])) === "g-1"
     );

@@ -63,6 +63,21 @@ const holds = (
 const seedId = (index: number): string =>
   `seed-${String(index).padStart(3, "0")}`;
 
+/**
+ * The request id the host's adoption of the catalog entry for the space
+ * numbered `index` is sent under, at revision `1`.
+ */
+const adoptionId = (index: number): string =>
+  JSON.stringify(["adoptCatalogRoom", `did:key:z6MkSpace${index}`, "1"]);
+
+/** How many of the outcomes `requests` holds are no catalog adoption's. */
+const countedIn = (
+  requests: Writable<Record<string, ChatRequestOutcome>>,
+): number =>
+  Object.keys(requests.get() ?? {}).filter((id) =>
+    !id.startsWith('["adoptCatalogRoom",')
+  ).length;
+
 /** The id of the start numbered `index`. */
 const startId = (index: number): string =>
   `start-${String(index).padStart(2, "0")}`;
@@ -103,7 +118,8 @@ export default pattern(() => {
   });
 
   // The count cap: as many outcomes as it allows, a minute apart, the
-  // newest a minute old.
+  // newest a minute old, and beside them catalog adoptions' outcomes, older
+  // than all of those and one of them past the retention period.
   const capped = Writable.of<Record<string, ChatRequestOutcome>>({});
   const cappedManager = FabriChatManagerCore({
     myProfile: profile,
@@ -118,14 +134,17 @@ export default pattern(() => {
   });
   const action_seed_capped = action(() => {
     const now = Date.now();
-    capped.set(
-      Object.fromEntries(
+    capped.set({
+      ...Object.fromEntries(
         Array.from({ length: OUTCOME_COUNT_CAP }, (_, index) => [
           seedId(index),
           refusedAt(now - (index + 1) * 60 * 1000),
         ]),
       ),
-    );
+      [adoptionId(0)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
+      [adoptionId(1)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
+      [adoptionId(2)]: refusedAt(now - RETENTION_MSEC - HOUR_MSEC),
+    });
   });
 
   // Starts, each refused without creating a room: one more than a session's
@@ -184,7 +203,8 @@ export default pattern(() => {
       { action: action_seed_capped },
       {
         assertion: assert(() =>
-          Object.keys(capped.get() ?? {}).length === OUTCOME_COUNT_CAP
+          countedIn(capped) === OUTCOME_COUNT_CAP &&
+          holds(capped, adoptionId(2))
         ),
       },
       {
@@ -193,11 +213,20 @@ export default pattern(() => {
       },
       {
         assertion: assert(() =>
-          Object.keys(capped.get() ?? {}).length === OUTCOME_COUNT_CAP &&
+          countedIn(capped) === OUTCOME_COUNT_CAP &&
           holds(capped, "capped-trigger") &&
           !holds(capped, seedId(OUTCOME_COUNT_CAP - 1)) &&
           holds(capped, seedId(OUTCOME_COUNT_CAP - 2)) &&
           holds(capped, seedId(0))
+        ),
+      },
+      // Catalog adoptions' outcomes aren't counted against the cap, which
+      // would otherwise have discarded them first, but one past the
+      // retention period is discarded.
+      {
+        assertion: assert(() =>
+          holds(capped, adoptionId(0)) && holds(capped, adoptionId(1)) &&
+          !holds(capped, adoptionId(2))
         ),
       },
 

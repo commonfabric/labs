@@ -173,7 +173,9 @@ Everything a manager stores about the user's rooms and requests is `PerSpace`
 in the user's home space (see
 [scopes](../scoped-cell-instances.md#summary)). A home space admits only its
 user, so `PerSpace` there means one instance for that user, which is why none
-of it needs to be `PerUser` or `PerSession`.
+of it needs to be `PerUser` or `PerSession`. What a manager keeps about a
+session's own starts, `startOutcomes`, is `PerSession`, as the end of this
+section says.
 
 `outgoingNotices`, which leaves out a notice whose room's roster attests its
 recipient, is `PerUser` all the same, though each room's `participants` is shared by
@@ -296,11 +298,14 @@ other session's.
   for `forget`, whose entry is no longer in `rooms`. `refused` carries a reason,
   prose for a person, and a refusal a client can act on carries a `code` as
   well, which stays the same whatever the reason says. `at`, where present, is
-  when the outcome was recorded. An implementation MAY discard a `done` or
-  `refused` outcome after a retention period it documents, and MAY discard the
-  earliest recorded past a count it documents; it never discards a `pending`
-  one. [`FabriChatManager`](FabriChatManager.md#how-long-outcomes-are-kept)
-  keeps each for fifteen days, among the latest 200. A request sent again after
+  when the implementation dated the outcome: when it recorded it, or, for one
+  recorded undated, when it first found it. An implementation MAY discard a
+  `done` or `refused` outcome after a retention period it documents, and MAY
+  discard the earliest dated past a count it documents; it never discards a
+  `pending` one.
+  [`FabriChatManager`](FabriChatManager.md#how-long-outcomes-are-kept) keeps
+  each for fifteen days, among the latest 200, not counting catalog
+  adoptions'. A request sent again after
   its outcome is discarded starts afresh: an `openDirect` still finds the
   existing room, but a `createGroup` creates another. So a reader waiting on a
   request of its own reads it soon after sending it, and a session waiting on a

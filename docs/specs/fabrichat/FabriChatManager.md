@@ -232,23 +232,29 @@ event of its own (`pruneOutcomes`) that discards each `done` or `refused`
 outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
 `manager.tsx`), and, of those left, all but the latest 200 with the new one
 among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
-outcomes dated alike, the greatest ids. The new one is never discarded. An
-outcome it finds undated is dated then, so it is kept for fifteen days from
-that event, unless the count discards it at once. A `pending` outcome is
-neither dated nor discarded. So `requests` holds at most a little over 200
-outcomes, and two records apart by more than fifteen days leave none of the
-earlier's outcomes behind. Discarding reads every outcome, and an outcome
-recorded from labeled data carries that label, so it runs apart from the act
-that sent it: a start that read every outcome would be held to each one's
-label, and refused its write into the new room's space.
+outcomes dated alike, the greatest ids. The new one is never discarded. The
+outcome of a catalog entry's adoption, under its adoption request id
+(`isAdoptionRequestId()`), is not counted, and is discarded only by age: it
+marks the entry tried, and an account with more such entries than the count
+would otherwise discard its markers, and every other outcome, as each
+bring-up tried the entries again. An outcome it finds undated is dated then,
+so it is kept for fifteen days from that event, unless the count discards it
+at once; for such an outcome, `at` is when it was found. A `pending` outcome
+is neither dated nor discarded. So `requests` holds at most a little over 200
+outcomes besides adoptions', and two records apart by more than fifteen days
+leave none of the earlier's outcomes behind. Discarding reads every outcome,
+and an outcome recorded from labeled data carries that label, so it runs
+apart from the act that sent it: a start that read every outcome would be
+held to each one's label, and refused its write into the new room's space.
 
 What reads a discarded outcome reads it as never recorded. A start sent again
 under its id starts afresh, as
 [`ChatManagerOutput`](ChatManagerOutput.md#facts) says. A room's add whose
 verdict is discarded shows no `delivery` again
 ([`ChatRoomOutput`](ChatRoomOutput.md#facts)). A catalog entry whose adoption
-refusal is discarded is tried again at the next bring-up
-([adopting](#adopting-the-catalogs-rooms)), and its refusal recorded anew.
+refusal is discarded, fifteen days after it was recorded, is tried again at
+the next bring-up ([adopting](#adopting-the-catalogs-rooms)), and its refusal
+recorded anew.
 
 Each start's outcome is also shown to the session that sent it, in that
 session's `startOutcomes`, which holds the latest sixteen
@@ -257,7 +263,9 @@ sends it there in an event of its own (`listStartOutcome`), which runs as the
 session that sent the start, so that no start reads the outcomes listed
 before it, for the same reason. A start sent again under an id already
 decided changes nothing else, and is shown its outcome again, so a session
-that resends a start learns its outcome there while `requests` keeps it.
+that resends a start learns its outcome there while `requests` keeps it; a
+refusal shows the recorded reason, which for a counterpart that is no
+principal leaves out the text the session sent.
 
 ## Creating a room
 

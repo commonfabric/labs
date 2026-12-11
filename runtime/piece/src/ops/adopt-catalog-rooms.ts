@@ -83,7 +83,11 @@ interface Unadopted {
  * The `requestId` the adoption of the catalog's entry for `space`, at
  * `revision`, is made under, so that the manager records its outcome once for
  * each revision of the entry, and an entry whose adoption the manager
- * refused is not tried again until the entry changes.
+ * refused is not tried again until the entry changes or the manager discards
+ * the refusal, which it keeps for fifteen days. The manager tells these ids
+ * apart by their form (`isAdoptionRequestId()` in
+ * `patterns/system/fabrichat/manager.tsx`), and keeps their outcomes out of
+ * the count it caps the rest at.
  */
 export const adoptionRequestId = (space: string, revision: string): string =>
   JSON.stringify(["adoptCatalogRoom", space, revision]);
@@ -130,7 +134,8 @@ async function unadoptedEntries(home: Cell<unknown>): Promise<Unadopted[]> {
  * of it has committed. A space that declares no room, or that vetting
  * refuses, is sent a `joinRoom` naming no room, which the manager refuses,
  * reading nothing, and records under that id, so that the entry is not tried
- * again until it changes; a visit to it still joins it.
+ * again until it changes or the manager discards the refusal; a visit to it
+ * still joins it.
  */
 async function adopt(
   runtime: Runtime,
