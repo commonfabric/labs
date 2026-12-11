@@ -393,20 +393,23 @@ export async function setPieceSourceOnServer(
   const originRefusal =
     "This deployment does not record an origin with `setsrc` yet, so the " +
     "update was not sent.";
+  // The revision flags first, as `setsrc --check` asks them: a deployment
+  // too old for them is answered `revision-unsupported` by both, whatever
+  // else the request carries.
+  if (revisions) await refuseUntakenRevisions(config, input.space);
   if (input.scope !== undefined) {
     await refuseUntakenScope(config, input.space, "setsrc");
   }
   if (input.origin !== undefined) {
     await refuseUntakenOrigin(config, input.space, originRefusal);
   }
-  if (revisions) await refuseUntakenRevisions(config, input.space);
   // And again on the connection the update goes out on, which a mixed
   // deployment may not have negotiated alike: a field its server does not
   // take, it reads past.
   const requires = [
+    ...(revisions ? [revisionsRequirement()] : []),
     ...(input.scope === undefined ? [] : [scopeRequirement("setsrc")]),
     ...(input.origin === undefined ? [] : [originRequirement(originRefusal)]),
-    ...(revisions ? [revisionsRequirement()] : []),
   ];
   return await call(config, "setsrc", {
     space: input.space,

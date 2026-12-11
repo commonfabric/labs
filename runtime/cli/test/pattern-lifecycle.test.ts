@@ -225,6 +225,26 @@ describe("pattern-lifecycle client", () => {
       }]);
     });
 
+    it("refuses a revision pin as `revision-unsupported` before a scope or an origin the deployment does not take either, as `setsrc --check` does", async () => {
+      const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
+      cfg.takesRevisions = () => Promise.resolve(false);
+      cfg.takesScopes = () => Promise.resolve(false);
+      cfg.takesOrigins = () => Promise.resolve(false);
+
+      const failure = await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        scope: "user",
+        program: PROGRAM,
+        origin: "system:followed.tsx",
+        expectedRevision: "cfs-r1",
+      }).then(() => undefined, (error) => error);
+
+      expect(failure).toBeInstanceOf(ServedLifecycleError);
+      expect(failure.code).toBe("revision-unsupported");
+      expect(sent).toEqual([]);
+    });
+
     it("refuses a revision pin as `revision-unsupported`, sending nothing, on a connection whose server does not advertise revisions, though another connection said the deployment takes them", async () => {
       // A mixed deployment: the connection the CLI asked answered that
       // `setsrc` takes revisions, and the one the update goes out on reaches a
