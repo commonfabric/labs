@@ -179,9 +179,18 @@ adapts the [original option card](../../../patterns/apps/lunch-poll/poll-option-
 separate voting and clear controls. The installed fixture exercises a single
 Like mark and a separate clear action over issuer-owned options. The original
 choice of all three colors, same-color withdrawal, shared tallies and resolved
-profile identity are outside this fixture. Changing an installed child's action
-interface and linking multiple verbs from a separately installed provider
-remain open. The previously supported single-verb provider link still works.
+profile identity are outside this fixture.
+
+The operator can link the component from a separately installed provider.
+The consumer keeps its own parent plan, locked application and state. For a
+multi-verb child, the component digest covers the provider fragment and every
+named instruction sequence. The installer checks each input contract and
+refuses a collision with any existing parent handler. A single-verb import
+retains its original digest format. The operator can also publish a new parent
+template online against the same verified provider pin. The executable, child
+owner binding, collection layouts and lock identities stay fixed. Saved marks
+and handles survive the cutover and restart. Changing a linked child's action
+interface after installation remains open.
 
 The playable Lunch Poll uses the imported view-only form to forward four
 parent-owned verbs. The application binds the current item and map index, the

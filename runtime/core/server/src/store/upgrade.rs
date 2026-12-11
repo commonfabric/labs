@@ -104,6 +104,8 @@ pub(crate) struct Artifact {
     pub(crate) display: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) observation: Option<super::scalar_observation::Declaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) embedding: Option<super::embedding::Declaration>,
 }
 
 struct Change {
@@ -917,10 +919,22 @@ impl Artifact {
             .as_ref()
             .map(|declaration| declaration.verify(&program).map(std::sync::Arc::new))
             .transpose()?;
+        if let Some(binding) = &self.embedding {
+            if program.observation.is_some() {
+                return Err(refused("An embedding needs a public event-owned plan"));
+            }
+            binding.verify(&program)?;
+            program.embedding = Some(binding.clone());
+        }
         Ok(program)
     }
 
     fn program(&self, installed: &Program) -> Result<Program> {
+        if installed.embedding.is_some() || self.embedding.is_some() {
+            return Err(refused(
+                "An embedding binding requires a separate installation",
+            ));
+        }
         if installed.observation.is_some() || self.observation.is_some() {
             return Err(refused(
                 "Scalar observation bindings require a separate installation",
@@ -1525,6 +1539,7 @@ impl Store {
                 "The installed version changed. Reload the current plan and lock",
             ));
         }
+        let linked = self.link_child(&mut artifact)?;
         let mut next = artifact.program(old)?;
         if old.digest == LUNCH_V3
             && next.digest == LUNCH_V4
@@ -1564,11 +1579,25 @@ impl Store {
         let next_lock = check_lock(&artifact.field_lock, &next)?;
         let (changes, added_events) = classify_upgrade(old, &next, &old_lock, &next_lock)?;
         if expected.is_some() {
+            // An online presentation change can reuse the live occurrence handles
+            // when the provider, executable and complete lock still match.
+            let pinned_presentation = linked
+                && previous_artifact.as_ref().is_some_and(|prior| {
+                    let mut lock = prior.field_lock.clone();
+                    lock["revision"] = json!(next_lock.revision);
+                    let mut display = next.display.as_ref().clone();
+                    display["template"] = old.display["template"].clone();
+                    old.digest == next.digest
+                        && lock == artifact.field_lock
+                        && prior.collections == artifact.collections
+                        && &display == old.display.as_ref()
+                });
             if old.source_file.is_some()
                 || old.source.is_none()
                 || artifact.source.as_ref().is_none_or(String::is_empty)
-                || old.display.as_ref() != next.display.as_ref()
-                || !old.child_bindings.is_empty()
+                || (!pinned_presentation
+                    && (old.display.as_ref() != next.display.as_ref()
+                        || !old.child_bindings.is_empty()))
                 || next_lock.revision.checked_sub(1) != Some(old_lock.revision)
                 || !added_events.is_empty()
                 || old_lock.relations.len() != next_lock.relations.len()

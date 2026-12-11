@@ -134,6 +134,29 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
   const effectSlots = new Map();
   let state;
   let mounted;
+  function registerEffect(verb, connect) {
+    let generation = 0;
+    let close;
+    const show = (id) => {
+      const current = ++generation;
+      close?.();
+      close = undefined;
+      if (!id) return;
+      // deno-lint-ignore cf-imports/no-inline-module-import -- load only for an accepted effect
+      void import("../streams/effect.js").then((display) => {
+        if (current === generation && state.fresh) {
+          close = connect(display, id);
+        }
+      }).catch(() => {
+        if (current === generation) close?.();
+      });
+    };
+    effectSlots.set(verb, show);
+    return () => {
+      show();
+      effectSlots.delete(verb);
+    };
+  }
   const host = {
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
     reportUnavailable: fail,
@@ -158,27 +181,16 @@ function mountAuthored(content, descriptor, send, fail, invokeLocal) {
       };
     },
     bindEffectText(verb, node) {
-      let generation = 0;
-      let close;
-      const show = (id) => {
-        const current = ++generation;
-        close?.();
-        close = undefined;
-        if (!id) return;
-        // deno-lint-ignore cf-imports/no-inline-module-import -- only stream-enabled verbs load the response display
-        void import("../streams/effect.js").then(({ displayEffectText }) => {
-          if (current === generation && state.fresh) {
-            close = displayEffectText(node, id);
-          }
-        }).catch(() => {
-          if (current === generation) node.data = "";
-        });
-      };
-      effectSlots.set(verb, show);
-      return () => {
-        show();
-        effectSlots.delete(verb);
-      };
+      return registerEffect(
+        verb,
+        (display, id) => display.displayEffectText(node, id),
+      );
+    },
+    bindEffectRecord(verb, update) {
+      return registerEffect(
+        verb,
+        (display, id) => display.displayEffectRecord(update, id),
+      );
     },
     action(verb, supplied, _key, reset, local, child) {
       if (local) {

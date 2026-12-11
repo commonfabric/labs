@@ -66,12 +66,16 @@ const isBinding = (value) =>
   value && typeof value === "object" &&
   (Object.hasOwn(value, "slot") || Object.hasOwn(value, "root") ||
     Object.hasOwn(value, "index") || Object.hasOwn(value, "match") ||
+    Object.hasOwn(value, "recordField") ||
     Object.hasOwn(value, "op"));
 const own = (scope, key) =>
   scope && Object.hasOwn(scope, key) ? scope[key] : undefined;
 
 function read(value, scope, candidate) {
   if (!isBinding(value)) return value;
+  if (Object.hasOwn(value, "recordField")) {
+    return own(scope?.value, value.recordField);
+  }
   if (Object.hasOwn(value, "slot")) return own(scope, value.slot);
   if (Object.hasOwn(value, "root")) {
     return own(scope?.[rowContext]?.root ?? scope, value.root);
@@ -319,7 +323,8 @@ function compileElement(template) {
           action.verb,
           args,
           tag === "form" ? scope.formKey : undefined,
-          tag === "form" && host.permitsAction
+          tag === "form" && host.permitsAction &&
+            attrs["data-retain-input"] !== ""
             ? () => {
               clearFormDraft();
               element.reset();
@@ -485,6 +490,27 @@ function compileEffectText(verb) {
       dispose() {
         unregister?.();
         text.remove();
+      },
+    };
+  };
+}
+
+function compileEffectRecord({ effectRecord, children }) {
+  return (parent, before, _initial, host) => {
+    const region = parent.ownerDocument.createElement("div");
+    parent.insertBefore(region, before);
+    const mounted = mountTemplate(region, children, {}, host);
+    const unregister = host.bindEffectRecord?.(effectRecord, (state) => {
+      mounted.update(state);
+    });
+    return {
+      first: region,
+      last: region,
+      update() {},
+      dispose() {
+        unregister?.();
+        mounted.dispose();
+        region.remove();
       },
     };
   };
@@ -666,6 +692,8 @@ function compile(template) {
       ? compileList(template)
       : Object.hasOwn(template, "effectText")
       ? compileEffectText(template.effectText)
+      : Object.hasOwn(template, "effectRecord")
+      ? compileEffectRecord(template)
       : Object.hasOwn(template, "test")
       ? compileRegion(template)
       : Object.hasOwn(template, "model")

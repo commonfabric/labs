@@ -269,8 +269,29 @@ export declare function scheduleLoopback(payload: string): void;
 /** Schedules the public loopback fixture with a typed record response. */
 export declare function scheduleLoopbackRecord(payload: string): void;
 
+/** Schedules the public local fixture with a checked flat record response. */
+export declare function scheduleTypedLoopback<Record extends object>(
+  payload: string,
+): void;
+
+export interface RecordEffectView<Record extends object> {
+  readonly pending: boolean;
+  readonly ready: boolean;
+  readonly error: boolean;
+  readonly value: Readonly<Record> | null;
+}
+
+/** Renders this browser's latest accepted typed response without exposing other sessions. */
+export declare function effectRecord<Event, Record extends object, View>(
+  verb: (event: Event) => void,
+  render: (result: RecordEffectView<Record>) => View,
+): View;
+
 /** Schedules an opt-in local proposal whose tool arguments require caller confirmation. */
 export declare function scheduleLoopbackTool(payload: string): void;
+
+/** Schedules a local, event-owned embedding for a bound public text row. */
+export declare function scheduleLoopbackEmbedding(payload: string): void;
 
 /** Displays the text response to this browser's latest accepted loopback verb. */
 export declare function effectText<Event>(verb: (event: Event) => void): string;

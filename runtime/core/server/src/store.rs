@@ -13,6 +13,7 @@ mod collection_layout;
 #[cfg(test)]
 mod crash_tests;
 mod effects;
+mod embedding;
 mod event_source;
 mod fabrichat_reactions;
 mod image;
@@ -70,6 +71,19 @@ use crate::{
     session_role::{self, Role, Session},
 };
 
+/// Whether a fixture that supports only unlabeled stores must refuse this store.
+pub(crate) fn has_cfc_metadata(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
+             OR EXISTS(SELECT 1 FROM crr_view_grant)
+             OR EXISTS(SELECT 1 FROM crr_confidentiality)
+             OR EXISTS(SELECT 1 FROM crr_integrity)
+             OR EXISTS(SELECT 1 FROM crr_label_position)",
+        [],
+        |row| row.get(0),
+    )
+}
+
 #[derive(Clone)]
 pub(crate) struct Program {
     pub(crate) plan: Value,
@@ -87,6 +101,7 @@ pub(crate) struct Program {
     field_lock: Option<Value>,
     predecessors: BTreeMap<String, Program>,
     observation: Option<Arc<scalar_observation::Observation>>,
+    embedding: Option<embedding::Declaration>,
 }
 
 impl Program {
@@ -161,6 +176,7 @@ impl Program {
             field_lock: None,
             predecessors: BTreeMap::new(),
             observation: None,
+            embedding: None,
             source_file: None,
             source: None,
             display: Arc::default(),
@@ -553,6 +569,7 @@ impl Store {
         checklist_undo::install(&db)?;
         scalar_observation::install_schema(&db)?;
         crate::effects::tools::install(&db)?;
+        embedding::install(&db)?;
         if version == 0 {
             let tx = db.transaction()?;
             tx.execute_batch(
@@ -677,6 +694,7 @@ impl Store {
             .get(name)
             .ok_or_else(|| Failure::new(404, "Unknown workload"))?;
         if program.observation.is_some()
+            || program.embedding.is_some()
             || program.compiled.direct_nearest().is_some()
             || program.compiled.kept_flat_map().is_some()
             || !program.layouts.is_empty()
@@ -723,6 +741,19 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let room = instance_scope(&tx, &self.programs, name, actor, instance)?;
+        if let Some(program) = self.programs.get(name)
+            && let Some(binding) = &program.embedding
+        {
+            let profile = self
+                .effect_fixture
+                .as_ref()
+                .and_then(|fixture| fixture.embedding.as_ref());
+            let result = self
+                .shared_views
+                .read_embedding(&tx, name, program, binding, actor, profile)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         let scope = room.as_ref().map(|(scope, _)| scope.as_str());
         let mut image = self.image.clone();
         let mut prefetched = None;
@@ -1359,6 +1390,9 @@ fn apply_event(
     if let Some(observation) = &program.observation {
         observation.admit(tx, event, actor)?;
     }
+    if program.embedding.is_some() && (!rules.is_empty() || has_cfc_metadata(tx)?) {
+        return Err(Failure::new(422, "Embedding requires a public source"));
+    }
     use crate::{effects::tools, sequencer::HostInput};
     let undo = match input {
         Some(HostInput::Undo(request)) => Some(request),
@@ -1577,10 +1611,14 @@ fn apply_event(
     let (mut reply, status, changed) = if output["ok"] == true {
         retire_children(tx, name, scope, program, &mut output["patches"])?;
         nearest::apply(tx, name, scope, program, &output["patches"])?;
+        if program.embedding.is_some() {
+            embedding::remove_deleted(tx, name, &output["patches"])?;
+        }
         let changed = apply(tx, name, scope, &output["patches"], Some(log))?;
         if changed {
             kept_rows::apply(tx, program, name, scope, &output["patches"])?;
         }
+        let changed = changed || (program.embedding.is_some() && effect_id.is_some());
         if let Some(bundle) = attachments {
             bundle.insert(tx, scope, actor, &output["patches"])?;
         }

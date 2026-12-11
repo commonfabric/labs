@@ -13,6 +13,7 @@ callback = ["commonfabric-core-abi/callback"]
 text = ["commonfabric-core-abi/text"]
 engine = ["dep:commonfabric-core-engine", "dep:serde_json"]
 kept-flat-map = ["engine", "commonfabric-core-engine/flat-map"]
+typed-effects = ["engine", "commonfabric-core-engine/typed-effects"]
 
 [dependencies]
 commonfabric-core-abi = { path = "../abi", default-features = false }

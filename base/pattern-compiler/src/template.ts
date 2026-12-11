@@ -8,6 +8,7 @@ type Scalar = string | number | boolean | null;
 type Value =
   | Scalar
   | { slot: string }
+  | { recordField: string }
   | { root: string }
   | { match: string }
   | { index: true }
@@ -51,7 +52,8 @@ export type TemplateNode =
     item: TemplateNode;
   }
   | { test: Value; yes: TemplateNode[]; no: TemplateNode[] }
-  | { effectText: string };
+  | { effectText: string }
+  | { effectRecord: string; children: TemplateNode[] };
 
 function localLink(value: Value): boolean {
   if (typeof value === "string") return value.startsWith("#");
@@ -161,6 +163,10 @@ export function lowerTemplate(
   eventSymbols: ReadonlyMap<ts.Symbol, string>,
   useChild: (child: ts.Symbol) => void,
   loopbackVerbs: ReadonlySet<string>,
+  recordVerbs: ReadonlyMap<
+    string,
+    Readonly<Record<string, "string" | "number" | "boolean">>
+  >,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -256,6 +262,7 @@ export function lowerTemplate(
     current: ts.Symbol;
     index?: ts.Symbol;
     model?: ts.Symbol;
+    record?: Readonly<Record<string, "string" | "number" | "boolean">>;
     candidate?: ts.Symbol;
     textForm?: string;
     child?: {
@@ -373,6 +380,24 @@ export function lowerTemplate(
       ["__proto__", "constructor", "prototype"].includes(expression.name.text)
     ) {
       return refuse(expression.name, "Bind a projected data field");
+    }
+    if (scope.record && ts.isPropertyAccessExpression(expression)) {
+      const { expression: receiver, name } = expression;
+      if (
+        ts.isPropertyAccessExpression(receiver) &&
+        ts.isIdentifier(receiver.expression) &&
+        symbol(receiver.expression) === scope.current &&
+        receiver.name.text === "value" && Object.hasOwn(scope.record, name.text)
+      ) {
+        return { recordField: name.text };
+      }
+      if (
+        ts.isIdentifier(receiver) && symbol(receiver) === scope.current &&
+        ["pending", "ready", "error"].includes(name.text)
+      ) {
+        return { slot: name.text };
+      }
+      return refuse(expression, "Bind a checked response field or status");
     }
     if (
       ts.isPropertyAccessExpression(expression) &&
@@ -997,6 +1022,78 @@ export function lowerTemplate(
       } else if (ts.isJsxExpression(child)) {
         const hole = child.expression;
         if (!hole) continue;
+        if (
+          ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
+          intrinsic(hole.expression, "effectRecord")
+        ) {
+          const [target, render] = hole.arguments;
+          if (
+            presentation || scope.current !== model ||
+            hole.arguments.length !== 2 ||
+            !ts.isArrowFunction(render) || render.parameters.length !== 1 ||
+            !ts.isIdentifier(render.parameters[0].name)
+          ) {
+            return refuse(
+              hole,
+              "Bind a record response with one root JSX callback",
+            );
+          }
+          const name = verb(target, scope);
+          const record = recordVerbs.get(name);
+          if (!record || streamBindings.has(name)) {
+            return refuse(
+              hole,
+              "Bind each scheduled record response to one slot",
+            );
+          }
+          const parameter = render.parameters[0];
+          const state = checker.getTypeAtLocation(parameter);
+          const value = checker.getPropertyOfType(state, "value");
+          const projected = value
+            ? checker.getNonNullableType(
+              checker.getTypeOfSymbolAtLocation(value, parameter),
+            )
+            : undefined;
+          const kinds = {
+            string: ts.TypeFlags.String,
+            number: ts.TypeFlags.Number,
+            boolean: ts.TypeFlags.Boolean,
+          };
+          if (
+            !projected ||
+            checker.getPropertiesOfType(projected).length !==
+              Object.keys(record).length ||
+            Object.entries(record).some(([field, kind]) => {
+              const property = checker.getPropertyOfType(projected, field);
+              return !property ||
+                !(checker.getTypeOfSymbolAtLocation(property, parameter).flags &
+                  kinds[kind]);
+            })
+          ) {
+            return refuse(
+              parameter,
+              "Match the scheduled record type in the response callback",
+            );
+          }
+          const body = ts.isParenthesizedExpression(render.body)
+            ? render.body.expression
+            : render.body;
+          if (!ts.isJsxElement(body) && !ts.isJsxSelfClosingElement(body)) {
+            return refuse(
+              render,
+              "Return one JSX element for the record response",
+            );
+          }
+          streamBindings.add(name);
+          children.push({
+            effectRecord: name,
+            children: [node(body, {
+              current: symbol(render.parameters[0].name),
+              record,
+            })],
+          });
+          continue;
+        }
         if (
           ts.isCallExpression(hole) && ts.isIdentifier(hole.expression) &&
           intrinsic(hole.expression, "effectText")

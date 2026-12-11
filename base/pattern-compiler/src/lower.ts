@@ -41,9 +41,15 @@ export type Instruction =
   | { op: "require"; test: Expr }
   | {
     op: "schedule";
-    sink: "loopback" | "loopback-record" | "loopback-tool";
+    sink:
+      | "loopback"
+      | "loopback-record"
+      | "loopback-typed-record"
+      | "loopback-tool"
+      | "loopback-embedding";
     site: string;
     payload: Expr;
+    response?: Record<string, "string" | "number" | "boolean">;
   }
   | {
     op: "if";
@@ -505,6 +511,15 @@ export class Lowering {
             )
           ).map(([name]) => name),
         ),
+        new Map(
+          events.flatMap(([verb, steps]) =>
+            steps.flatMap((step) =>
+              step.op === "schedule" && step.response
+                ? [[verb, step.response] as const]
+                : []
+            )
+          ),
+        ),
       );
     }
     for (const declaration of children.values()) {
@@ -519,6 +534,59 @@ export class Lowering {
       events: Object.fromEntries(events),
       view: Object.fromEntries(view),
     };
+  }
+
+  #responseFields(call: ts.CallExpression) {
+    const declaration = call.typeArguments?.[0];
+    if (
+      !declaration || call.typeArguments?.length !== 1 ||
+      call.arguments.length !== 1
+    ) {
+      return refuse(
+        call,
+        "Specify one response record type and one explicit prompt",
+      );
+    }
+    const type = this.#checker.getTypeFromTypeNode(declaration);
+    const fields = this.#checker.getPropertiesOfType(type);
+    if (
+      !(type.flags & ts.TypeFlags.Object) ||
+      this.#checker.getIndexInfosOfType(type).length ||
+      fields.length === 0 || fields.length > 16
+    ) {
+      return refuse(declaration, "Declare 1 to 16 fixed response fields");
+    }
+    return Object.fromEntries(fields.map((field) => {
+      const name = field.getName();
+      const property = field.valueDeclaration;
+      if (
+        !property || !ts.isPropertySignature(property) ||
+        field.flags & ts.SymbolFlags.Optional ||
+        !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ||
+        ["constructor", "prototype"].includes(name)
+      ) {
+        return refuse(
+          property ?? declaration,
+          "Declare a required, named response field",
+        );
+      }
+      const flags =
+        this.#checker.getTypeOfSymbolAtLocation(field, property).flags;
+      const primitive = flags & ts.TypeFlags.String
+        ? "string"
+        : flags & ts.TypeFlags.Number
+        ? "number"
+        : flags & ts.TypeFlags.Boolean
+        ? "boolean"
+        : undefined;
+      if (!primitive) {
+        return refuse(
+          property,
+          "Use string, number or boolean for a response field",
+        );
+      }
+      return [name, primitive] as const;
+    }));
   }
 
   #declarations(input: ts.TypeNode) {
@@ -2219,24 +2287,39 @@ export class Lowering {
         "scheduleLoopbackRecord",
         prototype,
       );
+      const typedRecord = this.#isCall(
+        call,
+        "scheduleTypedLoopback",
+        prototype,
+      );
       const proposedTool = this.#isCall(
         call,
         "scheduleLoopbackTool",
         prototype,
       );
+      const embedding = this.#isCall(
+        call,
+        "scheduleLoopbackEmbedding",
+        prototype,
+      );
       if (
-        proposedTool || recordEffect ||
+        embedding || proposedTool || typedRecord || recordEffect ||
         this.#isCall(call, "scheduleLoopback", prototype)
       ) {
         return [this.#located({
           op: "schedule",
-          sink: proposedTool
+          sink: embedding
+            ? "loopback-embedding"
+            : proposedTool
             ? "loopback-tool"
+            : typedRecord
+            ? "loopback-typed-record"
             : recordEffect
             ? "loopback-record"
             : "loopback",
           site: "",
           payload: this.#expr(call.arguments[0], state, event),
+          ...(typedRecord ? { response: this.#responseFields(call) } : {}),
         }, call)];
       }
       const owned = this.#ownedMethod(call, state, "set");

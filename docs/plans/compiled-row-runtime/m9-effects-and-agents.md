@@ -198,6 +198,34 @@ The separate FlatMap profile measured 253,971 compressed bytes.
       per response.
 - **Role.** One implementer, the measurer.
 
+The local [Product idea sample](../../../row-patterns/samples/product-idea.tsx)
+uses the assertions in the
+[original error-handling test](../../../patterns/dev/gideon-tests/test-generateobject-error-handling.test.tsx)
+as its browser oracle. The original's mock run passes 12 assertions. The
+[compiled acceptance](../../../runtime/core/server/tests/product_idea.py)
+installs from source, renders AquaPot, its description and numeric price, then
+switches to an unavailable result for the original second prompt. It also
+rejects a malformed typed reply without displaying its fields. The test checks
+the visible pending/result flags, independent actor denial, restart and exact
+replay. A separately compiled availability pattern exercises the same generic
+record path with different fields, boolean state and a fractional number. No model or cloud credentials are involved.
+
+In one local debug Chrome run, the success first displayed pending at 29.1 ms
+and the product at 95.4 ms from submit. The unavailable result first
+displayed at 87.6 ms, and the malformed reply's error displayed at 84.5 ms.
+These browser mutation timings include the test barrier that holds the local
+connector until pending is visible. They describe single synthetic trials,
+including test coordination. The main SQLite WAL counted four commits per
+turn: admission, dispatch reservation, terminal egress recording, and terminal
+publication. Each turn wrote one response row and emitted no partial object
+chunks. Restore-journal writes and physical syncs are outside this counter.
+
+The local fixture issues the request from an explicit Generate action.
+Automatic demand from the default or edited input, durable request-value
+deduplication across different actions, and reattaching the browser to a
+previous result on reload remain open. The certified provider and dialog
+workload still need their respective bindings and policy rulings.
+
 ### M9.8 Embeddings for search
 
 - [ ] **Goal.** `embed` is a request from a derived value whose response
@@ -217,6 +245,29 @@ The separate FlatMap profile measured 253,971 compressed bytes.
 - **Tests.** T-SEARCH-8 and T-SEARCH-9.
 - **Done when.** The search workload runs with its vectors from the test
   connector, and its figures are taken again.
+
+A source-authored public handler can explicitly schedule a fixed local
+embedding connector for a text write. The durable request identifies the model
+and dimension. A matching finite response populates a maintained Euclidean
+index only while its input text, admitted writer, label state, writer generation,
+and latest request still match. A newer write or delete invalidates the prior
+result in the ordinary commit. Switching the configured model starts a separate
+index namespace.
+
+The HTTP fixture checks restart and exact provider identity, stale completion
+after replacement and delete, invalid responses, refusal with protected policy,
+and agreement with an independent exact nearest calculation. On a disposable
+debug server with 100 records and four concurrent writers, event submission
+through complete index catch-up took 4.43 s. The first read after catch-up took
+1.52 ms and 30 warm reads had 1.15 ms p50 and 1.40 ms p95.
+
+A 1,000-record trial with four writers took 57.48 s through index catch-up.
+The first read after restarting the server took 3.29 ms, with warm p95 of
+1.35 ms over 30 reads. The operator supplied the index binding.
+
+The derived `embed` request, payer and issuance rules remain under M9.4/D14.
+The event-owned fixture does not qualify the 1,000-row derived edit in
+T-SEARCH-8 or the embedding search scale targets.
 
 ## Gate
 

@@ -307,11 +307,19 @@ Local reader/write gates and owner-scoped rooms are verified. Legacy CFC fields,
 grant closure, profile and inbox labels, and label-aware catalog/manager
 projection are unpaired.
 
-| What the user does                            | Original FabriChat                                                                                                               | Compiled builds 22–24                                                                                                                                                                                    |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Sends a message or reply, edits it, or reacts | The record policy ties the write to a named action and a reviewed UI surface. Delete and obliterate also have distinct policies. | The server checks the session, room membership and authority for the operation. It accepts sends and replies without evidence that the user activated the reviewed composer.                             |
-| Reads a message byline                        | The authorship component takes both the message body and the author profile, so the attribution refers to the displayed content. | The byline is derived from the stored issuer. The renderer does not verify a CFC authorship claim about the displayed body.                                                                              |
-| Changes who can use the room                  | Room management declares trusted surfaces, including adding a member.                                                            | The local owner manages the roster and revocation closes the removed member's feed. Remove member now checks browser activation. The server does not verify evidence from a reviewed membership control. |
+| What the user does                                                      | Original FabriChat                                                                   | Compiled coverage                                                                                                                                                            |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Sends a room message, posts to a thread or replies                      | Four allowed writers share the reviewed ChatSend surface.                            | Ordinary rooms accept authorized sends without reviewed UI evidence. An isolated plain-text trial checks a signature against the displayed room, draft, reply and placement. |
+| Edits, deletes or obliterates a message                                 | Each operation has its own reviewed action and surface.                              | Supported message changes check the actor. Server-verified UI evidence and the full original obliteration policy remain open.                                                |
+| Adds or removes a reaction                                              | Two reviewed actions share a surface. The element policy binds the actor and writer. | The compiled reaction service checks the local actor and message. Original reviewed evidence remains open.                                                                   |
+| Starts or retitles a conversation, retitles a thread or admits a member | Start, retitle and add-member each have a reviewed surface.                          | The server checks membership changes. Remove member checks native browser activation. The original reviewed management actions remain open.                                  |
+| Reads a message                                                         | The authorship component checks the current body against the author profile.         | The compiled projection carries the recorded issuer. The renderer has no verified body/profile authorship evidence.                                                          |
+
+The isolated trial, withheld from the build, signs with a key enrolled on first
+use under the local session. Independent proof of presence, verified body
+authorship and reviewed attachment sending remain open. The
+[original surface inventory](survey/fabrichat/NEEDS.md) links to the record
+policies and the message row.
 
 See the
 [original write policies](../patterns/system/fabrichat/room-records.tsx),

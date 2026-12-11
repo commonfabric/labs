@@ -21,7 +21,7 @@ impl Streams {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         self.changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }

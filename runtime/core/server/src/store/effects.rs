@@ -6,10 +6,10 @@ use commonfabric_core_store::effects as db_effects;
 use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
-use super::Store;
+use super::{Store, embedding};
 use crate::{
     Failure, Result, authenticated,
-    effects::{Fixture, RECORD_SINK, TEXT_SINK, TOOL_SINK},
+    effects::{Fixture, RECORD_SINK, TEXT_SINK, TOOL_SINK, TYPED_RECORD_SINK},
 };
 use commonfabric_core_engine::ScheduledSink;
 
@@ -87,11 +87,20 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let sink = held_sink(&tx, id, fixture)?;
+        let active_embedding = sink.name != crate::effects::embedding::SINK
+            || embedding::dispatchable(&tx, id, fixture.embedding.as_ref())?;
         let authorized = writer
             && scheduled_authorized(&tx, id, fixture, &self.programs)?
             && (sink.name != TOOL_SINK || bound_tool(&tx, id, fixture, &self.programs)?);
-        let outcome =
-            db_effects::reserve(&tx, id, &session.id, now, &sink, authorized).map_err(failure)?;
+        let outcome = db_effects::reserve(
+            &tx,
+            id,
+            &session.id,
+            now,
+            &sink,
+            authorized && active_embedding,
+        )
+        .map_err(failure)?;
         tx.commit()?;
         self.writer.sync_effects(&self.db, Some(id))?;
         Ok((session.id, outcome))
@@ -116,17 +125,22 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn finish_effect(&mut self, id: &str) -> Result<()> {
+    pub(crate) fn finish_effect(&mut self, id: &str) -> Result<Option<super::Change>> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         db_effects::finish(&tx, id).map_err(failure)?;
+        let profile = self
+            .effect_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.embedding.as_ref());
+        let change = embedding::finish(&tx, id, profile, &self.programs)?;
         mark_finished(&tx, id)?;
         #[cfg(test)]
         super::crash_tests::point("effect-before-finish");
         tx.commit()?;
         #[cfg(test)]
         super::crash_tests::point("effect-finished");
-        Ok(())
+        Ok(change)
     }
 
     pub(crate) fn effect_cancelled(&mut self, id: &str) -> Result<bool> {
@@ -235,6 +249,25 @@ pub(super) fn stage_scheduled(
     } else {
         None
     };
+    let embedding = if matches!(intent.sink, ScheduledSink::LoopbackEmbedding) {
+        let bound = program
+            .embedding
+            .as_ref()
+            .zip(fixture.embedding.as_ref())
+            .ok_or_else(|| Failure::new(422, "Embedding binding unavailable"))?;
+        Some(bound.0.request(event, intent.payload.clone(), bound.1)?)
+    } else {
+        None
+    };
+    let payload = if let Some((_, request)) = &embedding {
+        std::borrow::Cow::Owned(serde_json::to_string(request)?)
+    } else if let Some(response) = &intent.response {
+        std::borrow::Cow::Owned(serde_json::to_string(
+            &serde_json::json!({"text": intent.payload, "fields": response}),
+        )?)
+    } else {
+        std::borrow::Cow::Borrowed(intent.payload.as_str())
+    };
     let sink = fixture.scheduled_sink(intent.sink);
     let public = Label::default();
     let held = db_effects::enqueue(
@@ -243,7 +276,7 @@ pub(super) fn stage_scheduled(
             id,
             actor: &actor.id,
             retry: &retry,
-            payload: &intent.payload,
+            payload: &payload,
             payload_label: &public,
             branch_label: &public,
             expires_at: crate::effects::now().saturating_add(300),
@@ -252,6 +285,9 @@ pub(super) fn stage_scheduled(
         true,
     )
     .map_err(failure)?;
+    if let Some((key, request)) = embedding {
+        embedding::stage(tx, &held, &event.workload, &key, &request)?;
+    }
     if let Some(binding) = tool_binding {
         tx.execute(
             "INSERT INTO crr_local_tool_bindings(id,binding) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
@@ -351,7 +387,9 @@ fn held_sink<'a>(
     let sink = match name.as_deref() {
         Some(TEXT_SINK) => ScheduledSink::Loopback,
         Some(RECORD_SINK) => ScheduledSink::LoopbackRecord,
+        Some(TYPED_RECORD_SINK) => ScheduledSink::LoopbackTypedRecord,
         Some(TOOL_SINK) => ScheduledSink::LoopbackTool,
+        Some(crate::effects::embedding::SINK) => ScheduledSink::LoopbackEmbedding,
         _ => return Err(Failure::new(404, "Effect unavailable")),
     };
     Ok(fixture.scheduled_sink(sink))

@@ -137,6 +137,15 @@ snapshots, signed evidence, row-bound server argument reconstruction and
 transactional nonce consumption are open under T-CLIENT-12. Guest CSP,
 output handling and delivery pacing remain open under T-CLIENT-16.
 
+M8.6 is waiting for the CFC rulings on client-signed gesture evidence and
+the browser render boundary. CLIENT-65–73 and CLIENT-80 specify the required
+protocol. The first implementation uses the canonical labeled review snapshot
+under CFC §§6 and 18.4. Recomputing the disclosed values is a proposed
+alternative that needs its own ruling. The ordinary FabriChat send path does
+not establish reviewed-surface evidence. See the
+[protocol](../../specs/compiled-row-runtime/09-client-and-rendering.md#trusted-actions)
+and its [open rulings](../../specs/compiled-row-runtime/09-client-and-rendering.md#rulings-needed).
+
 ### M8.8 The UI package and the shell without the replaced packages
 
 - [ ] **Goal.** `runtime/ui` and the shell's views build with no import of

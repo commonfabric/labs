@@ -161,12 +161,12 @@ fn projected_fields(projection: &Value) -> Option<BTreeSet<&str>> {
 }
 
 impl Store {
-    fn link_child(&self, artifact: &mut Artifact) -> Result<()> {
+    pub(super) fn link_child(&self, artifact: &mut Artifact) -> Result<bool> {
         let Some(display) = artifact.display.as_mut().and_then(Value::as_object_mut) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(import) = display.remove("childImport") else {
-            return Ok(());
+            return Ok(false);
         };
         let link: ChildImport =
             serde_json::from_value(import.clone()).map_err(|_| child_link_refused())?;
@@ -180,23 +180,29 @@ impl Store {
         if visit_child(&mut template, &link.site, |node| component = node.clone()) != 1 {
             return Err(child_link_refused());
         }
-        if component["child"].get("additionalVerbs").is_some() {
-            return Err(child_link_refused());
+        let verbs = crate::template::child_verbs(&component["child"])?;
+        let mut steps = serde_json::Map::new();
+        for verb in &verbs {
+            if display["verbs"][verb] != provider.display["verbs"][verb] {
+                return Err(child_link_refused());
+            }
+            let body = provider.plan["events"]
+                .get(*verb)
+                .ok_or_else(child_link_refused)?;
+            steps.insert((*verb).to_owned(), body.clone());
         }
-        let verb = component["child"]["verb"]
-            .as_str()
-            .ok_or_else(child_link_refused)?
-            .to_owned();
-        let steps = provider.plan["events"]
-            .get(&verb)
-            .ok_or_else(child_link_refused)?
-            .clone();
-        if hash(json!([component, steps]).to_string().as_bytes()) != link.component_digest {
+        // Existing one-action imports pin the instruction array directly.
+        let code = if verbs.len() == 1 {
+            &steps[verbs[0]]
+        } else {
+            &json!(steps)
+        };
+        if hash(json!([component, code]).to_string().as_bytes()) != link.component_digest {
             return Err(child_link_refused());
         }
         let binding = provider
             .child_bindings
-            .get(&verb)
+            .get(verbs[0])
             .filter(|binding| binding.site == link.site)
             .ok_or_else(child_link_refused)?;
         let state = binding.state.as_ref().ok_or_else(child_link_refused)?;
@@ -216,7 +222,6 @@ impl Store {
         if local_view["table"] != binding.table
             || projected_fields(local_view)
                 != projected_fields(&provider.plan["view"][&binding.collection])
-            || display["verbs"][&verb] != provider.display["verbs"][&verb]
         {
             return Err(child_link_refused());
         }
@@ -235,13 +240,15 @@ impl Store {
         let events = artifact.plan["events"]
             .as_object_mut()
             .ok_or_else(child_link_refused)?;
-        if events.insert(verb, steps).is_some() {
-            return Err(child_link_refused());
+        for (verb, body) in steps {
+            if events.insert(verb, body).is_some() {
+                return Err(child_link_refused());
+            }
         }
         // Persist the linked code and its provenance together. Reopening the
         // consumer verifies the stored program without re-resolving a name.
         display.insert("linkedChild".into(), import);
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -5,8 +5,9 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["flat-map"]
+default = ["flat-map", "typed-effects"]
 flat-map = []
+typed-effects = []
 
 [dependencies]
 commonfabric-core-ir = { path = "../ir" }

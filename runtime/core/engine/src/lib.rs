@@ -324,6 +324,8 @@ enum SourceMutation {
         sink: String,
         site: String,
         payload: Value,
+        #[cfg(feature = "typed-effects")]
+        response: Option<Value>,
     },
     Put {
         table: String,
@@ -360,6 +362,8 @@ enum Instruction {
         sink: ScheduledSink,
         site: String,
         payload: Expr,
+        #[cfg(feature = "typed-effects")]
+        response: Option<Value>,
     },
     Put {
         table: String,
@@ -395,6 +399,8 @@ fn compile_steps(
                     sink,
                     site,
                     payload,
+                    #[cfg(feature = "typed-effects")]
+                    response,
                 } => {
                     if !can_schedule
                         || site.len() != 64
@@ -409,9 +415,22 @@ fn compile_steps(
                     let sink = match sink.as_str() {
                         "loopback" => ScheduledSink::Loopback,
                         "loopback-record" => ScheduledSink::LoopbackRecord,
+                        #[cfg(feature = "typed-effects")]
+                        "loopback-typed-record" => ScheduledSink::LoopbackTypedRecord,
                         "loopback-tool" => ScheduledSink::LoopbackTool,
+                        "loopback-embedding" => ScheduledSink::LoopbackEmbedding,
                         _ => return Err(invalid("Unknown scheduled sink")),
                     };
+                    #[cfg(feature = "typed-effects")]
+                    if match &response {
+                        Some(fields) => {
+                            !matches!(sink, ScheduledSink::LoopbackTypedRecord)
+                                || response_fields(fields).is_none()
+                        }
+                        None => matches!(sink, ScheduledSink::LoopbackTypedRecord),
+                    } {
+                        return Err(invalid("Invalid scheduled response contract"));
+                    }
                     let payload = compile(payload)?;
                     if !payload.is_explicit_effect_text() {
                         return Err(invalid(
@@ -425,6 +444,8 @@ fn compile_steps(
                             sink,
                             site,
                             payload,
+                            #[cfg(feature = "typed-effects")]
+                            response,
                         },
                     )
                 }
@@ -507,6 +528,9 @@ pub struct ScheduledEffect {
     pub sink: ScheduledSink,
     pub site: String,
     pub payload: String,
+    #[cfg(feature = "typed-effects")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Value>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -515,7 +539,26 @@ pub enum ScheduledSink {
     #[default]
     Loopback,
     LoopbackRecord,
+    #[cfg(feature = "typed-effects")]
+    LoopbackTypedRecord,
     LoopbackTool,
+    LoopbackEmbedding,
+}
+
+/// Validates the bounded flat response contract shared by native and portable plans.
+#[cfg(feature = "typed-effects")]
+pub fn response_fields(value: &Value) -> Option<&Map<String, Value>> {
+    let fields = value.as_object()?;
+    ((1..=16).contains(&fields.len())
+        && fields.iter().all(|(name, field)| {
+            let mut bytes = name.bytes();
+            name.len() <= 64
+                && bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && !matches!(name.as_str(), "constructor" | "prototype")
+                && matches!(field.as_str(), Some("string" | "number" | "boolean"))
+        }))
+    .then_some(fields)
 }
 
 impl ScheduledSink {
@@ -587,6 +630,8 @@ impl Mutation {
                 sink,
                 site,
                 payload,
+                #[cfg(feature = "typed-effects")]
+                response,
             } => {
                 let payload = eval(&context, payload)?;
                 let payload = payload
@@ -597,6 +642,8 @@ impl Mutation {
                     sink: *sink,
                     site: site.clone(),
                     payload: payload.to_owned(),
+                    #[cfg(feature = "typed-effects")]
+                    response: response.clone(),
                 });
                 return Ok(());
             }

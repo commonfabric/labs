@@ -177,16 +177,7 @@ pub(crate) fn args(
     if !bound(tx, id, Some(binding), Some(program))? {
         return Err(unavailable());
     }
-    let protected: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
-           OR EXISTS(SELECT 1 FROM crr_view_grant)
-           OR EXISTS(SELECT 1 FROM crr_confidentiality)
-           OR EXISTS(SELECT 1 FROM crr_integrity)
-           OR EXISTS(SELECT 1 FROM crr_label_position)",
-        [],
-        |row| row.get(0),
-    )?;
-    if protected {
+    if crate::store::has_cfc_metadata(tx)? {
         return Err(unavailable());
     }
     let owner: bool = tx.query_row(

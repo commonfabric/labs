@@ -176,6 +176,7 @@ jobs:
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server
+          python3 -B server/tests/event_embedding.py target/debug/commonfabric-row-server
 
       - name: 🧪 Verify interactive workloads in Chromium
         run: |
@@ -201,6 +202,7 @@ jobs:
           python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
+          python3 -B server/tests/product_idea.py target/debug/commonfabric-row-server
           scratch=$(mktemp -d)
           target/debug/commonfabric-row-server "$scratch/runtime.sqlite" 17367 >"$scratch/server.log" 2>&1 &
           server_pid=$!

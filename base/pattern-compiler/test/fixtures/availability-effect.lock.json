@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "lineage": "availability-effect",
+  "revision": 1,
+  "relations": [],
+  "declarations": [
+    {
+      "id": "eeeace7ed6ab539a07224f46e0c05c76205765c7b8a68e7221396c401f754797",
+      "path": [
+        "effect",
+        "check",
+        "loopback-typed-record"
+      ]
+    },
+    {
+      "id": "5191494cce7a8a42f261473ba3194ccde5b45dce08c55bb37d935987cf7ad77f",
+      "path": [
+        "verb",
+        "check"
+      ]
+    }
+  ]
+}

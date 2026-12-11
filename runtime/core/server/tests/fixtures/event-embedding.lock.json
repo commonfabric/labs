@@ -1,0 +1,66 @@
+{
+  "format": 1,
+  "lineage": "event-embedding-v1",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "18b6b283c1c90eaec118fafcd0602a7f54ca1d780f39299bdf6913b4547bcacf",
+      "name": "documents",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "6dffb900ebde37e17619c6e00a4f292e800c1de36479fe090ac00e63a63b06f8",
+          "name": "id",
+          "storage": "id",
+          "type": "string"
+        },
+        {
+          "id": "44854f14f7088079ffcad3e2ea9c59a327188d9919f36a6f3c1a7a9a80b41b43",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e57261ab875b43c595ea1df74f3b882797f6b6db1eda4a3370ee8642899a88b6",
+      "path": [
+        "effect",
+        "write",
+        "loopback-embedding"
+      ]
+    },
+    {
+      "id": "bb372d0c7e823b6144cae294794a5b7b2edf6752870ad48d4bebb9c779d39846",
+      "path": [
+        "output",
+        "hits"
+      ]
+    },
+    {
+      "id": "0f710f080d360855437aff7594788392da2edc2e39406a5b250548b8db3a5055",
+      "path": [
+        "verb",
+        "remove"
+      ]
+    },
+    {
+      "id": "020e30acd6bd5a18f991288f9459b054822dc6f213dbb725477631509281b4f5",
+      "path": [
+        "verb",
+        "write"
+      ]
+    },
+    {
+      "id": "de53b04168b853c65aa933e7f303ec0de3f4731f6e77d6345ecbbaa66d866883",
+      "path": [
+        "write",
+        "write",
+        "documents"
+      ]
+    }
+  ]
+}

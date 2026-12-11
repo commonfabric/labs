@@ -36,6 +36,31 @@ occurrence through reorder under DATA-31.
 
 ## Needs and gaps
 
+### Trusted actions and authorship in the playable rewrite
+
+The original declares eight reviewed surfaces in
+[its schemas](../../../patterns/system/fabrichat/schemas.tsx). The compiled demo
+checks the session, room and actor for supported operations. Its ordinary send
+endpoint has no reviewed-surface requirement. The full original contract remains
+open for all eight surfaces. M8.6 is waiting for the CFC rulings on gesture
+assurance and the browser render boundary.
+
+| What the user does                                             | What the original binds                                                                                          |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Send in the room, post in a thread or reply to a message       | Four writers share the send action and composer surface.                                                         |
+| Edit, delete or obliterate a message                           | Each action has its own reviewed surface and permitted writer.                                                   |
+| Add or remove a reaction                                       | Two distinct actions share the reaction surface. The policy applies to the reaction at its position in the list. |
+| Start a conversation, add a member or retitle a room or thread | Start, add-member and retitle each have a reviewed surface.                                                      |
+
+The original also labels a stored message with the author of its current
+version. Its [message row](../../../patterns/system/fabrichat/message-row.tsx)
+passes the body and author-profile cells to `cf-cfc-authorship`. The component
+checks their labels together. The compiled byline displays the recorded sender
+without checking those labels. A browser activation check on Remove member
+provides neither a message authorship observation nor reviewed write evidence.
+
+### Other language and workload gaps
+
 - LANG-33 gives the actor but gives authored code no typed way to inspect the
   current room-space grant, the canonical profile, and the target's current
   writer integrity. A caller's profile, a client-selected viewer, or a rendered

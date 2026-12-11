@@ -100,11 +100,11 @@ class Handler(socketserver.StreamRequestHandler):
 
 
 @contextmanager
-def sink():
+def sink(handler=Handler):
     class Sink(socketserver.ThreadingTCPServer):
         daemon_threads = True
 
-    with Sink(("127.0.0.1", 0), Handler) as server:
+    with Sink(("127.0.0.1", 0), handler) as server:
         server.calls = queue.Queue()
         server.received = set()
         server.guard = threading.Lock()
@@ -125,12 +125,14 @@ def sink():
 
 @contextmanager
 def host(binary, db, server, *, idempotent=True, protected=False, port=0,
-         operator=None, pause_scheduled=False, tool=None):
+         operator=None, pause_scheduled=False, tool=None, embedding=None):
     endpoint = "%s:%s" % server.server_address
     config = {"endpoint": endpoint, "idempotent": idempotent, "protected_ceiling": protected,
               "pause_scheduled": pause_scheduled}
     if tool is not None:
         config["tool"] = tool
+    if embedding is not None:
+        config["embedding"] = embedding
     args = [binary, db, str(port)]
     if operator is not None:
         args.extend(["--operator-dir", operator])

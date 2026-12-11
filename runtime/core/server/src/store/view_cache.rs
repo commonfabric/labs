@@ -181,6 +181,26 @@ impl SharedViews {
         )
     }
 
+    pub(super) fn read_embedding(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        name: &str,
+        program: &super::Program,
+        binding: &super::embedding::Declaration,
+        actor: &super::Session,
+        profile: Option<&crate::effects::embedding::Profile>,
+    ) -> crate::Result<(super::Change, super::Turn)> {
+        super::embedding::read(
+            tx,
+            name,
+            program,
+            binding,
+            actor,
+            profile,
+            &mut self.state().nearest,
+        )
+    }
+
     pub(super) fn has_consumers(&self) -> bool {
         !self.state().consumers.is_empty()
     }

@@ -82,17 +82,14 @@ fn read_database(path: &Path) -> Result<Connection> {
 }
 
 pub(super) fn unlabeled_checklist(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
-    let protected: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM crr_declared_policy)
-             OR EXISTS(SELECT 1 FROM crr_view_grant)
-             OR EXISTS(SELECT 1 FROM crr_confidentiality)
-             OR EXISTS(SELECT 1 FROM crr_integrity)
-             OR EXISTS(SELECT 1 FROM crr_label_position)
-             OR EXISTS(SELECT 1 FROM spaces WHERE workload='checklist' AND scope<>'')",
+    if super::has_cfc_metadata(tx)? {
+        return Ok(false);
+    }
+    tx.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM spaces WHERE workload='checklist' AND scope<>'')",
         [],
         |row| row.get(0),
-    )?;
-    Ok(!protected)
+    )
 }
 
 fn position(tx: &Transaction<'_>, since: Option<i64>) -> Result<Position> {

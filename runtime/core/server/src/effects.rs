@@ -30,9 +30,11 @@ use crate::{App, Failure, Result, cookie};
 use commonfabric_core_engine::ScheduledSink;
 
 pub(crate) const TEXT_SINK: &str = "loopback-text/v1";
+pub(crate) const TYPED_RECORD_SINK: &str = "loopback-typed-record/v1";
 pub(crate) const RECORD_SINK: &str = "loopback-record/v1";
 pub(crate) const TOOL_SINK: &str = "loopback-tool/v1";
 
+pub(crate) mod embedding;
 mod streams;
 pub(crate) mod tools;
 pub(crate) use streams::subscribe;
@@ -48,6 +50,8 @@ struct Config {
     pause_scheduled: bool,
     #[serde(default)]
     tool: Option<tools::Binding>,
+    #[serde(default)]
+    embedding: Option<embedding::Profile>,
 }
 
 /// The installed, origin-fixed text effect capability.
@@ -64,6 +68,7 @@ pub(crate) struct Fixture {
     scheduled: Notify,
     pause_scheduled: bool,
     pub(crate) tool: Option<tools::Binding>,
+    pub(crate) embedding: Option<embedding::Profile>,
 }
 
 struct Active {
@@ -90,7 +95,15 @@ impl Fixture {
         if config.tool.as_ref().is_some_and(|tool| !tool.valid()) {
             return Err("Invalid local tool binding".into());
         }
+        if config
+            .embedding
+            .as_ref()
+            .is_some_and(|profile| !profile.valid() || !config.idempotent)
+        {
+            return Err("An embedding fixture needs a valid idempotent profile".into());
+        }
         Ok(Self {
+            embedding: config.embedding,
             tool: config.tool,
             endpoint: config.endpoint,
             address: config.endpoint.to_string(),
@@ -124,7 +137,9 @@ impl Fixture {
             name: match sink {
                 ScheduledSink::Loopback => TEXT_SINK,
                 ScheduledSink::LoopbackRecord => RECORD_SINK,
+                ScheduledSink::LoopbackTypedRecord => TYPED_RECORD_SINK,
                 ScheduledSink::LoopbackTool => TOOL_SINK,
+                ScheduledSink::LoopbackEmbedding => embedding::SINK,
             },
             endpoint: &self.address,
             ceiling: &self.ceiling,
@@ -251,8 +266,7 @@ pub(crate) async fn dispatch(
     let attempt = match outcome {
         db_effects::Dispatch::Refused => return Err(Failure::new(422, "Effect refused")),
         db_effects::Dispatch::Finish { stream_allowed } => {
-            app.with_store(move |store| store.finish_effect(&id))
-                .await?;
+            finish_attempt(&app, id).await?;
             let reply = if stream_allowed {
                 json!({"finished":true})
             } else {
@@ -345,14 +359,24 @@ async fn dispatch_scheduled(app: &App, fixture: &Arc<Fixture>) -> Result<bool> {
     match dispatch.outcome {
         db_effects::Dispatch::Refused => {}
         db_effects::Dispatch::Finish { .. } => {
-            app.with_store(move |store| store.finish_effect(&id))
-                .await?;
+            finish_attempt(app, id).await?;
         }
         db_effects::Dispatch::Send(attempt) => {
             execute_attempt(app, fixture, id, dispatch.actor, &attempt, None).await?;
         }
     }
     Ok(true)
+}
+
+async fn finish_attempt(app: &App, id: String) -> Result<()> {
+    if let Some(change) = app
+        .with_store(move |store| store.finish_effect(&id))
+        .await?
+    {
+        app.db.publish_durable_change(&change);
+        app.changes.publish(change);
+    }
+    Ok(())
 }
 
 async fn execute_attempt(
@@ -404,8 +428,7 @@ async fn execute_attempt(
                 other => break other?,
             }
         }
-        let current = id.clone();
-        app.with_store(move |store| store.finish_effect(&current)).await
+        finish_attempt(app, id.clone()).await
     }.await;
     fixture
         .active
@@ -414,6 +437,9 @@ async fn execute_attempt(
         .take();
     if attempt.stream_allowed && attempt.sink == TEXT_SINK {
         fixture.streams.end(&id);
+    }
+    if attempt.sink == TYPED_RECORD_SINK {
+        fixture.streams.wake();
     }
     done
 }
@@ -438,6 +464,50 @@ struct RecordReply {
     count: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedRecordRequest {
+    text: String,
+    fields: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TypedRecordReply {
+    record: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnavailableReply {
+    unavailable: bool,
+}
+
+fn decode_record(frame: &[u8], fields: &serde_json::Map<String, Value>) -> db_effects::Outcome {
+    if let Ok(UnavailableReply { unavailable: true }) = serde_json::from_slice(frame) {
+        return db_effects::Outcome::Error;
+    }
+    let Ok(TypedRecordReply { record }) = serde_json::from_slice(frame) else {
+        return db_effects::Outcome::InvalidResponse;
+    };
+    if record.len() != fields.len()
+        || !fields.iter().all(|(name, kind)| {
+            let Some(value) = record.get(name) else {
+                return false;
+            };
+            match kind.as_str() {
+                Some("string") => value.as_str().is_some_and(|text| text.len() <= 8192),
+                Some("number") => value.is_number(),
+                Some("boolean") => value.is_boolean(),
+                _ => false,
+            }
+        })
+    {
+        return db_effects::Outcome::InvalidResponse;
+    }
+    db_effects::Outcome::Record(record)
+}
+
 async fn connect(
     app: &App,
     fixture: &Fixture,
@@ -446,10 +516,30 @@ async fn connect(
     send: Option<(&FrameSender, Option<&str>)>,
     write_started: &mut bool,
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
-    let mut socket = TcpStream::connect(fixture.endpoint).await?;
+    let typed = (attempt.sink == TYPED_RECORD_SINK)
+        .then(|| serde_json::from_str::<TypedRecordRequest>(&attempt.payload))
+        .transpose()?;
     let record = attempt.sink == RECORD_SINK;
     let tool = attempt.sink == TOOL_SINK;
     let mut request = json!({"key":attempt.key(),"text":attempt.payload});
+    let embedding = if attempt.sink == embedding::SINK {
+        let (wire, profile) = embedding::wire(attempt.key(), &attempt.payload)?;
+        request = wire;
+        Some(profile)
+    } else {
+        None
+    };
+    let fields = if let Some(typed) = &typed {
+        let fields = commonfabric_core_engine::response_fields(&typed.fields)
+            .ok_or("Invalid stored response contract")?;
+        request["text"] = json!(typed.text);
+        request["response"] = json!("typed-record");
+        request["fields"] = json!(fields);
+        Some(fields)
+    } else {
+        None
+    };
+    let mut socket = TcpStream::connect(fixture.endpoint).await?;
     if record {
         request["response"] = json!("record");
     }
@@ -462,7 +552,7 @@ async fn connect(
     request.push(b'\n');
     *write_started = true;
     socket.write_all(&request).await?;
-    if record || tool {
+    if record || fields.is_some() || tool || embedding.is_some() {
         const MAX_FRAME: usize = 32 * 1024;
         let mut frame = Vec::new();
         let mut decoder = BufReader::new(socket.take(MAX_FRAME as u64 + 1));
@@ -472,6 +562,14 @@ async fn connect(
         }
         if frame.last() != Some(&b'\n') {
             return Ok(db_effects::Outcome::Error);
+        }
+        if let Some(profile) = embedding.as_ref() {
+            return Ok(
+                embedding::decode(&frame, profile).unwrap_or(db_effects::Outcome::InvalidResponse)
+            );
+        }
+        if let Some(fields) = fields {
+            return Ok(decode_record(&frame, fields));
         }
         if tool {
             return Ok(tools::decode(&frame).unwrap_or(db_effects::Outcome::InvalidResponse));

@@ -64,22 +64,30 @@ def link_child(consumer, provider, provider_name, site):
     consumer, provider = json.loads(consumer), json.loads(provider)
     target = child_node(consumer["display"]["template"], site)
     origin = child_node(provider["display"]["template"], site)
-    if any("additionalVerbs" in node["child"] for node in (target, origin)):
-        raise ValueError("Pinned child imports support one verb")
-    verb = target["child"]["verb"]
-    mutation = consumer["plan"]["events"][verb]
+    verbs = [origin["child"]["verb"], *origin["child"].get("additionalVerbs", [])]
+    if not 1 <= len(verbs) <= 8 or len(verbs) != len(set(verbs)):
+        raise ValueError("Choose one to eight distinct child verbs")
+    mutations = {}
+    for verb in verbs:
+        body = consumer["plan"]["events"].get(verb)
+        if body is None or body != provider["plan"]["events"].get(verb):
+            raise ValueError("The standalone child does not match the compiled binding")
+        mutations[verb] = body
+
     def code(node):
         return {**node, "child": {key: value for key, value in node["child"].items()
                                   if key not in ("siteId", "path")}}
 
-    if code(target) != code(origin) or mutation != provider["plan"]["events"].get(verb):
+    if code(target) != code(origin):
         raise ValueError("The standalone child does not match the compiled binding")
     consumer["display"]["childImport"] = {
         "provider": provider_name, "planDigest": digest(provider["plan"]),
-        "componentDigest": digest([origin, mutation]), "site": site,
+        "componentDigest": digest([origin, mutations[verbs[0]] if len(verbs) == 1 else mutations]),
+        "site": site,
     }
     target["item"] = None
-    del consumer["plan"]["events"][verb]
+    for verb in verbs:
+        del consumer["plan"]["events"][verb]
     return json.dumps(consumer).encode()
 
 

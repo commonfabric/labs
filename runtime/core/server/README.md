@@ -483,6 +483,21 @@ A new accepted invocation replaces the previous display.
 Run the [loopback test](tests/effects_loopback.py) with `--browser` after
 installing the row client's Chromium test dependencies.
 
+The [Product idea sample](../../../row-patterns/samples/product-idea.tsx) uses
+`scheduleTypedLoopback<Result>(prompt)` for a flat record with 1 to 16 required
+string, number or boolean fields. The verified plan retains that contract with
+the request so retries and restarts decode the same shape. The connector returns
+a single checked record or a terminal error. The template binds the same type
+through `effectRecord`; each field displays as text. An independent session
+without response authority cannot read the record or open its stream.
+
+The [browser acceptance](tests/product_idea.py) installs the ProductIdea rewrite
+and a differently shaped availability fixture with a boolean and fractional
+number. Typed effects run in the native host. The optional WebAssembly
+`typed-effects` profile evaluates their plans locally without submitting
+external effects. The default browser asset uses server-authorized projections
+for these patterns.
+
 The derived request scheduler remains gated on the specification ruling for a
 read that causes a durable write and exposes a viewer's demand to a sink.
 

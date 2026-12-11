@@ -209,6 +209,7 @@ struct Validator<'a> {
     display: &'a Value,
     presentation: Option<&'a str>,
     text_form: Option<&'a str>,
+    record: Option<&'a Map<String, Value>>,
     children: BTreeMap<String, ChildBinding>,
 }
 
@@ -311,7 +312,7 @@ fn uses_relation(node: &Value, relation: &str) -> bool {
     }
 }
 
-fn child_verbs(child: &Value) -> Result<Vec<&str>> {
+pub(crate) fn child_verbs(child: &Value) -> Result<Vec<&str>> {
     let first = child["verb"]
         .as_str()
         .filter(|name| safe_name(name))
@@ -600,6 +601,9 @@ fn check_child_placement(
 
 impl<'a> Validator<'a> {
     fn projected(&self, field: &str, row: bool) -> bool {
+        if self.record.is_some() {
+            return matches!(field, "pending" | "ready" | "error");
+        }
         safe_name(field)
             && self.presentation.map_or_else(
                 || row || self.plan["view"].get(field).is_some(),
@@ -614,6 +618,12 @@ impl<'a> Validator<'a> {
         self.remaining -= 1;
         if let Some(object) = value.as_object() {
             if object.len() == 1 {
+                if let Some(name) = value["recordField"].as_str() {
+                    if self.record.is_some_and(|record| record.contains_key(name)) {
+                        return Ok(());
+                    }
+                    return Err(invalid());
+                }
                 if let Some(name) = slot(value) {
                     if self.projected(name, row) {
                         return Ok(());
@@ -686,6 +696,46 @@ impl<'a> Validator<'a> {
         let Some(object) = node.as_object() else {
             return self.value(node, depth, row, false);
         };
+        if self.record.is_some()
+            && [
+                "action",
+                "field",
+                "effectText",
+                "effectRecord",
+                "rows",
+                "child",
+            ]
+            .iter()
+            .any(|member| object.contains_key(*member))
+        {
+            return Err(invalid());
+        }
+        if let Some(effect) = object.get("effectRecord") {
+            let verb = effect
+                .as_str()
+                .filter(|verb| safe_name(verb))
+                .ok_or_else(invalid)?;
+            let record = self.plan["events"][verb]
+                .as_array()
+                .and_then(|steps| {
+                    steps.iter().find(|step| {
+                        step["op"] == "schedule" && step["sink"] == "loopback-typed-record"
+                    })
+                })
+                .and_then(|step| commonfabric_core_engine::response_fields(&step["response"]))
+                .ok_or_else(invalid)?;
+            if !only(object, &["effectRecord", "children"])
+                || row
+                || self.presentation.is_some()
+                || !self.stream_bindings.insert(verb)
+            {
+                return Err(invalid());
+            }
+            self.record = Some(record);
+            let result = self.list(&node["children"], depth + 1, 0);
+            self.record = None;
+            return result;
+        }
         if let Some(effect) = object.get("effectText") {
             let verb = effect
                 .as_str()
@@ -956,6 +1006,7 @@ pub(crate) fn check_display(
         display,
         presentation,
         text_form: None,
+        record: None,
         children: BTreeMap::new(),
     };
     validator.list(template, 0, 0)?;

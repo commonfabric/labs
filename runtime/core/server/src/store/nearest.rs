@@ -129,30 +129,18 @@ pub(super) fn apply(
 pub(super) struct Cache(Option<(String, Window)>);
 
 impl Cache {
-    fn query(
+    pub(super) fn query(
         &mut self,
         tx: &Transaction<'_>,
         index: String,
-        nearest: &Nearest,
+        metric: commonfabric_core_oplib::vector::Metric,
+        limit: usize,
+        target: impl FnOnce() -> Result<Vector>,
     ) -> Result<&[Neighbor]> {
         if self.0.as_ref().is_none_or(|(active, _)| *active != index) {
-            let vector = nearest
-                .target
-                .components()
-                .iter()
-                .map(|value| f64::from(*value))
-                .collect::<Vec<_>>();
-            let target = Vector::new("numbers", &vector, &mut Fuel::new(32))
-                .map_err(|_| Failure::new(500, "Invalid verified target vector"))?;
             self.0 = Some((
                 index.clone(),
-                Window::new(
-                    index,
-                    BTreeSet::from([CLASS]),
-                    target,
-                    nearest.metric,
-                    nearest.limit,
-                ),
+                Window::new(index, BTreeSet::from([CLASS]), target()?, metric, limit),
             ));
         }
         let (_, window) = self.0.as_mut().unwrap();
@@ -177,7 +165,16 @@ pub(super) fn read(
         if nearest.issuer_only { viewer } else { "" },
     );
     let mut hits = Vec::new();
-    for neighbor in cache.query(tx, index, nearest)? {
+    for neighbor in cache.query(tx, index, nearest.metric, nearest.limit, || {
+        let components = nearest
+            .target
+            .components()
+            .iter()
+            .map(|value| f64::from(*value))
+            .collect::<Vec<_>>();
+        Vector::new("numbers", &components, &mut Fuel::new(32))
+            .map_err(|_| Failure::new(500, "Invalid verified target vector"))
+    })? {
         let row = row_storage::seek(tx, name, scope, &nearest.relation, &neighbor.key)?
             .ok_or_else(|| Failure::new(500, "Missing nearest source row"))?;
         if nearest.issuer_only && issuer(nearest, &row)? != viewer {
