@@ -70,14 +70,26 @@ const holds = (
 const seedId = (index: number): string =>
   `seed-${String(index).padStart(3, "0")}`;
 
+/** The space numbered `index`. */
+const spaceId = (index: number): string => `did:key:z6MkSpace${index}`;
+
 /**
  * The request id the host's adoption of the catalog entry for the space
  * numbered `index` is sent under, at revision `1`.
  */
 const adoptionId = (index: number): string =>
-  JSON.stringify(["adoptCatalogRoom", `did:key:z6MkSpace${index}`, "1"]);
+  JSON.stringify(["adoptCatalogRoom", spaceId(index), "1"]);
 
-/** How many of the outcomes `requests` holds are no catalog adoption's. */
+/** A saved catalog entry for the space numbered `index`, at `revision`. */
+const entryFor = (index: number, revision: string) => ({
+  space: spaceId(index),
+  host: "https://example.com",
+  kind: "workspace",
+  state: "saved",
+  revision,
+});
+
+/** How many of the outcomes `requests` holds have no adoption's form. */
 const countedIn = (
   requests: Writable<Record<string, ChatRequestOutcome>>,
 ): number =>
@@ -121,14 +133,21 @@ export default pattern(() => {
   });
 
   // The count cap: as many outcomes as it allows, a minute apart, the
-  // newest a minute old, and beside them catalog adoptions' outcomes, older
-  // than all of those and one of them past the retention period.
+  // newest a minute old, and beside them outcomes under adoptions' ids, older
+  // than all of those: of entries the catalog holds at that revision (one
+  // past the retention period), of an entry it holds at another revision,
+  // and of a space it doesn't list.
   const capped = Writable.of<Record<string, ChatRequestOutcome>>({});
   const cappedManager = FabriChatManagerCore({
     myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
-      entries: {},
+      entries: {
+        [spaceId(0)]: entryFor(0, "1"),
+        [spaceId(1)]: entryFor(1, "1"),
+        [spaceId(2)]: entryFor(2, "1"),
+        [spaceId(3)]: entryFor(3, "2"),
+      },
       offers: {},
     }),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -147,6 +166,8 @@ export default pattern(() => {
       [adoptionId(0)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
       [adoptionId(1)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
       [adoptionId(2)]: refusedAt(now - RETENTION_MSEC - HOUR_MSEC),
+      [adoptionId(3)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
+      [adoptionId(4)]: refusedAt(now - RETENTION_MSEC + HOUR_MSEC),
     });
   });
 
@@ -224,13 +245,16 @@ export default pattern(() => {
           holds(capped, seedId(0))
         ),
       },
-      // Catalog adoptions' outcomes aren't counted against the cap, which
-      // would otherwise have discarded them first, but one past the
-      // retention period is discarded.
+      // The outcomes marking entries the catalog holds aren't counted against
+      // the cap, which would otherwise have discarded them first, but one
+      // past the retention period is discarded; those under adoptions' ids
+      // that mark no entry the catalog holds are counted, and, oldest,
+      // discarded.
       {
         assertion: assert(() =>
           holds(capped, adoptionId(0)) && holds(capped, adoptionId(1)) &&
-          !holds(capped, adoptionId(2))
+          !holds(capped, adoptionId(2)) && !holds(capped, adoptionId(3)) &&
+          !holds(capped, adoptionId(4))
         ),
       },
 

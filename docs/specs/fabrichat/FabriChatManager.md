@@ -233,19 +233,23 @@ outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
 `manager.tsx`), and, of those left, all but the latest 200 with the new one
 among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
 outcomes dated alike, the greatest ids. The new one is never discarded. The
-outcome of a catalog entry's adoption, under its adoption request id
-(`isAdoptionRequestId()`), is not counted, and is discarded only by age: it
-marks the entry tried, and an account with more such entries than the count
-would otherwise discard its markers, and every other outcome, as each
-bring-up tried the entries again. An outcome it finds undated is dated then,
-so it is kept for fifteen days from that event, unless the count discards it
-at once; for such an outcome, `at` is when it was found. A `pending` outcome
-is neither dated nor discarded. So `requests` holds at most a little over 200
-outcomes besides adoptions', and two records apart by more than fifteen days
-leave none of the earlier's outcomes behind. Discarding reads every outcome,
-and an outcome recorded from labeled data carries that label, so it runs
-apart from the act that sent it: a start that read every outcome would be
-held to each one's label, and refused its write into the new room's space.
+outcome of a catalog entry's adoption, under the adoption request id for the
+entry the catalog holds at its current revision (`marksAdoption()`), is not
+counted, and is discarded only by age: it marks the entry tried, and an account
+with more such entries than the count would otherwise discard its markers, and
+every other outcome, as each bring-up tried the entries again. An outcome under
+an id of that form that marks no entry the catalog holds, at a revision it no
+longer has or for a space it doesn't list, is counted like any other, so the
+outcomes left uncounted are at most one per catalog entry. Discarding reads the
+catalog for that. An outcome it finds undated is dated then, so it is kept for
+fifteen days from that event, unless the count discards it at once; for such an
+outcome, `at` is when it was found. A `pending` outcome is neither dated nor
+discarded. So `requests` holds at most a little over 200 outcomes besides
+adoptions', and two records apart by more than fifteen days leave none of the
+earlier's outcomes behind. Discarding reads every outcome, and an outcome
+recorded from labeled data carries that label, so it runs apart from the act
+that sent it: a start that read every outcome would be held to each one's label,
+and refused its write into the new room's space.
 
 What reads a discarded outcome reads it as never recorded. A start sent again
 under its id starts afresh, as

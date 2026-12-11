@@ -232,23 +232,39 @@ export type NoticesCell = Writable<ChatManagerNotice[] | Default<[]>>;
 export const OUTCOME_RETENTION_NSEC = 15n * 24n * 60n * 60n * 1_000_000_000n;
 
 /**
- * The most decided outcomes the manager keeps, other than catalog adoptions'
- * (`isAdoptionRequestId()`): past it, the earliest dated are discarded.
+ * The most decided outcomes the manager keeps, other than those marking a
+ * catalog entry's adoption (`marksAdoption()`): past it, the earliest dated
+ * are discarded.
  */
 export const OUTCOME_COUNT_CAP = 200;
 
 /**
- * Whether `id` is a request id the host's adoption of a catalog entry sends
- * its `joinRoom` under: `JSON.stringify(["adoptCatalogRoom", space,
- * revision])`, as `adoptionRequestId()` in
- * `runtime/piece/src/ops/adopt-catalog-rooms.ts` makes one. Its outcome marks
- * the entry tried, at that revision, so it is not counted against
+ * Whether `id` is the request id the host's adoption of an entry `entries`
+ * holds, at the entry's current revision, sends its `joinRoom` under:
+ * `JSON.stringify(["adoptCatalogRoom", space, revision])`, as
+ * `adoptionRequestId()` in `runtime/piece/src/ops/adopt-catalog-rooms.ts`
+ * makes one. Its outcome marks the entry tried, so it is not counted against
  * `OUTCOME_COUNT_CAP`: an account with many entries that declare no room
  * would otherwise discard its own markers, and every other outcome, at each
- * bring-up.
+ * bring-up. Only an entry the catalog holds at that revision is marked, so
+ * the outcomes left uncounted are at most one per entry.
  */
-export const isAdoptionRequestId = (id: string): boolean =>
-  id.startsWith('["adoptCatalogRoom",');
+export const marksAdoption = (
+  id: string,
+  entries: Readonly<Record<string, { revision?: string }>>,
+): boolean => {
+  if (!id.startsWith('["adoptCatalogRoom",')) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(id);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 3) return false;
+  const [, space, revision] = parsed;
+  return typeof space === "string" && typeof revision === "string" &&
+    Object.hasOwn(entries, space) && entries[space].revision === revision;
+};
 
 /** The most starts a session's `startOutcomes` holds, its latest. */
 export const START_OUTCOMES_KEPT = 16;
@@ -538,14 +554,17 @@ export interface PruneOutcomesEvent {
 interface PruneOutcomesState {
   /** Each request's outcome. */
   requests: RequestsCell;
+
+  /** The user's shared-space catalog, whose entries adoption marks tried. */
+  catalog: CatalogCell;
 }
 
 /**
  * Discards the decided outcomes the manager no longer keeps, as each record
  * of an outcome asks: each dated more than `OUTCOME_RETENTION_NSEC` ago, and,
  * past the latest `OUTCOME_COUNT_CAP` with the one just recorded among them,
- * the earliest dated, catalog adoptions' outcomes neither counted nor
- * discarded by count. An outcome it finds undated is dated now, and so kept
+ * the earliest dated; an outcome marking a catalog entry's adoption is
+ * neither counted nor discarded by count. An outcome it finds undated is dated now, and so kept
  * for a full retention period from then. The outcome just recorded is kept,
  * and a `pending` one is neither dated nor discarded. It runs as an event of
  * its own because it reads every outcome: a label one of them carries then
@@ -553,7 +572,8 @@ interface PruneOutcomesState {
  * new room's space.
  */
 const pruneOutcomes = handler<PruneOutcomesEvent, PruneOutcomesState>(
-  (event, { requests }) => {
+  (event, { requests, catalog }) => {
+    const entries = readSharedSpaceCatalog(catalog).entries;
     const now = epochNsecFromMsec(Date.now());
     const oldest = nsecOf(now) - OUTCOME_RETENTION_NSEC;
     const kept: { id: string; at: bigint }[] = [];
@@ -568,12 +588,12 @@ const pruneOutcomes = handler<PruneOutcomesEvent, PruneOutcomesState>(
         continue;
       }
       if (earlier.at === undefined) undated.push(id);
-      if (!isAdoptionRequestId(id)) {
+      if (!marksAdoption(id, entries)) {
         kept.push({ id, at: nsecOf(earlier.at ?? now) });
       }
     }
     const places = OUTCOME_COUNT_CAP -
-      (event?.kept === undefined || isAdoptionRequestId(event.kept) ? 0 : 1);
+      (event?.kept === undefined || marksAdoption(event.kept, entries) ? 0 : 1);
     // Latest first, and among outcomes dated alike, by id, so that which of
     // them the cap discards doesn't depend on the order `requests` holds
     // them.
@@ -2962,7 +2982,7 @@ export const FabriChatManagerCore = pattern<
         peopleIn(rostersForSession, profileOwnerOf(myProfile)),
     );
     const joining = joinRooms({});
-    const pruning = pruneOutcomes({ requests });
+    const pruning = pruneOutcomes({ requests, catalog: sharedSpaceCatalog });
     const delivering = deliverOffers({});
     const records = {
       myProfile: sessionProfile,
