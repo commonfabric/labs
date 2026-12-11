@@ -226,7 +226,13 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
   its sum of floors from M0.7's table, lacks a control where one exists,
   or lacks its counts. A row for today's runtime carries the counts that
-  runtime can report, and names each count it cannot.
+  runtime can report, and names each count it cannot. The marker script
+  has tests of its own over a fixture tree and a fixture table of rows: it
+  passes when every marker names a requirement an unruled row cites and
+  every built requirement of such a row is marked; it fails, naming the
+  file and line, on a marker with an unknown identifier, on one whose row
+  the owner has ruled, and on a malformed marker; and it fails, naming the
+  requirement, when a built requirement of an unruled row has no marker.
 - **Done when.** The record is under
   `docs/history/development/performance/`, is listed in
   `docs/history/INDEX.md`, and says for each figure what it exercises and

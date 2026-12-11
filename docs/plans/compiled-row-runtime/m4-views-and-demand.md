@@ -42,7 +42,8 @@ answers differently.
 5. M4.9 and M4.10 start when M4.2 to M4.5 are merged, run at the same
    time, and report the search targets with M4.8's figures.
 6. M4.11 starts when M4.9 and M4.10 are merged.
-7. M4.12 starts when M4.1 is merged and runs beside the others.
+7. M4.12 starts when M4.11 is merged, after every package that changes
+   an operator module, and before M4.8's final figures.
 
 ## Work packages
 
@@ -257,12 +258,13 @@ answers differently.
       result takes the reason. A computation that guards the input runs
       and reads the reason through the guard. A handler with an
       unavailable input is not run.
-- **Needs.** M4.1, and M3.3's operator modules.
+- **Needs.** M4.1 to M4.7 and M4.9 to M4.11 merged, so that no other
+  package of this milestone has an operator module open.
 - **Read first.** Queries, views, and rules: "Values that are not
   available".
 - **Files owned.** `runtime/core/exec/src/availability/`; the reason each
-  operator module of `runtime/core/exec/` passes on, which this package
-  alone edits while it is open; and
+  operator module of `runtime/core/exec/` passes on, which it edits after
+  the packages that own those modules have merged; and
   `runtime/core/tests/recompute/availability.rs`, the part of M4.1's
   harness that generates unavailable inputs and compares reasons.
 - **Rules.** A reason is never stored in a field, and a transient reason
