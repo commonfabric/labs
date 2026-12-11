@@ -205,6 +205,11 @@ def main():
     if matched != len(plans) or {m[1] for m in re.findall(pattern, old, re.S)} != plans:
         raise SystemExit("The milestone sections and progress assessments disagree")
     totals = Counter(state for key in plans for _, _, state, _ in packages(key))
+    metrics = {**totals, "total": totals.total()}
+    for key, value in metrics.items():
+        result, matched = re.subn(rf'(data-count="{key}">)\d+', rf'\g<1>{value}', result)
+        if matched != 1:
+            raise SystemExit(f"The overview needs one {key} count")
     overview = (
         f'{totals["D"]} of {totals.total()} packages demonstrated. '
         f'{totals["P"]} partial, {totals["O"]} open, {totals["X"]} at outside gates.'

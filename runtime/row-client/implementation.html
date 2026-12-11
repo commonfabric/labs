@@ -339,23 +339,258 @@
         color: inherit;
       }
     }
+
+    .mast,
+    .totals,
+    .timings {
+      display: grid;
+      gap: .8rem;
+    }
+    .mast {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .5rem;
+      flex-wrap: wrap;
+      color: #daecda;
+      font-size: .86rem;
+    }
+    header h1 {
+      font-size: clamp(2.05rem,4.6vw,3.45rem);
+      margin: .55rem 0 .75rem;
+    }
+    main {
+      padding-top: 1rem;
+    }
+    .totals {
+      grid-template-columns: repeat(4,minmax(0,1fr));
+      margin: 0;
+    }
+    .timings {
+      grid-template-columns: repeat(3,minmax(0,1fr));
+      margin: .7rem 0;
+    }
+    .totals div,
+    .timings div {
+      padding: .8rem .95rem;
+      background: #f0f4ed;
+      border-top: 2px solid #94ae9d;
+    }
+    .totals .host-count {
+      background: #f8efe2;
+      border-color: #a25d2b;
+    }
+    .totals dt,
+    .timings dt {
+      font-weight: 640;
+      font-size: .86rem;
+      line-height: 1.3;
+    }
+    .totals dd,
+    .timings dd {
+      margin: .18rem 0 0;
+      font: 620 clamp(1.7rem,3vw,2.3rem)/1.15 system-ui,sans-serif;
+      font-variant-numeric: tabular-nums;
+    }
+    .totals b {
+      font-weight: inherit;
+    }
+    .totals small,
+    .timings small {
+      color: var(--muted);
+      font-size: .57em;
+    }
+    .totals div > span,
+    .totals div > a,
+    .timings span,
+    .section-note {
+      font-size: .87rem;
+      color: var(--muted);
+    }
+    .host-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: .75rem 0 .4rem;
+      font-size: .94rem;
+    }
+    .host-table th,
+    .host-table td {
+      text-align: left;
+      vertical-align: top;
+      padding: .57rem .65rem;
+      border-bottom: 1px solid var(--line);
+      line-height: 1.42;
+    }
+    .host-table thead {
+      background: var(--wash);
+    }
+    .host-table tbody th {
+      width: 15%;
+      white-space: nowrap;
+    }
+    .host-table td:nth-child(2) {
+      width: 42%;
+      font-weight: 400;
+    }
+    @media (max-width: 45rem) {
+      .totals {
+        grid-template-columns: repeat(2,minmax(0,1fr));
+        gap: .45rem;
+      }
+      .totals div,
+      .timings div {
+        padding: .55rem .65rem;
+      }
+      .timings {
+        grid-template-columns: 1fr;
+        gap: .35rem;
+      }
+      .timings div {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        align-items: baseline;
+      }
+      .timings dd {
+        grid-column: 2;
+        grid-row: 1 / 3;
+      }
+      .host-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        clip-path: inset(50%);
+        overflow: hidden;
+      }
+      .host-table,
+      .host-table tbody,
+      .host-table tr,
+      .host-table tbody th,
+      .host-table td,
+      .host-table td:nth-child(2) {
+        display: block;
+        width: 100%;
+      }
+      .host-table tr {
+        padding: .6rem 0;
+        border-top: 1px solid var(--line);
+      }
+      .host-table th,
+      .host-table td {
+        border: 0;
+        padding: .12rem 0;
+      }
+      .host-table td::before {
+        font-weight: 650;
+      }
+      .host-table td:nth-child(2)::before {
+        content: "Browser · ";
+        color: var(--amber);
+      }
+      .host-table td:nth-child(3)::before {
+        content: "Server · ";
+        color: var(--green);
+      }
+    }
     </style>
   </head>
   <body>
     <header>
       <div>
-<a href="/">← Demo workspace</a><h1>Compiled row runtime</h1>
-<p>Implementation status for proposal #10481. Four workloads run on the new engine. Independently installed patterns exercise the same room, file, item and child controls.</p>
-<nav aria-label="On this page">
-<a href="#try">Try it now</a>
-<a href="#language-progress">Language and speed</a>
-<a href="#stories">Rehearsed stories</a>
-<a href="#milestones">Milestones</a>
-<a href="#decisions">Decisions &amp; substantial skips</a></nav></div>
+        <div
+          class="mast"><a href="/">← Demo workspace</a><span>Build 37 · Live on Tailscale</span></div>
+        <h1>Compiled row runtime</h1>
+        <nav aria-label="On this page">
+          <a href="#host-specialization">Remaining host code</a>
+          <a href="#performance">Performance</a>
+          <a href="#language-progress">Language features</a>
+          <a href="#milestones">Milestones</a>
+          <a href="#try">Try the apps</a>
+          <a href="#decisions">Decision log</a>
+        </nav>
+      </div>
     </header>
     <main>
-      <p
-        class="meta">Evidence reviewed <time datetime="2026-12-10">December 10, 2026</time> · Local implementation fork · Production cutover pending</p>
+      <section id="overview" aria-label="Implementation totals">
+        <dl class="totals">
+          <div>
+            <dt>Demo apps running</dt>
+            <dd>4 <small>/ 4</small></dd>
+          </div>
+          <div
+            class="host-count"><dt>Apps needing a named UI adapter</dt><dd>2 <small>/ 4</small></dd><span>FabriChat and Topics · target 0</span></div>
+          <div><dt>Plan packages demonstrated</dt><dd><b data-count="D">22</b> <small>/ <b data-count="total">111</b></small></dd><span><b data-count="P">80</b> partial · <b data-count="O">4</b> open</span></div>
+          <div><dt>Packages at outside gates</dt><dd data-count="X">5</dd><a href="#milestones">See milestones</a></div>
+        </dl>
+      </section>
+      <section id="host-specialization">
+        <h2>Remaining host code</h2>
+        <p
+          class="section-note">Serving Build 37. <strong>All four apps have some custom code</strong> when older-store compatibility is included. Two use a named presentation adapter on the current screen.</p>
+        <table class="host-table">
+          <thead>
+            <tr>
+              <th scope="col">App</th>
+              <th scope="col">Browser shell</th>
+              <th scope="col">Rust server</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">FabriChat</th>
+              <td><strong>Named adapter.</strong> Room panel, reply routing, composer and thread presentation. The row editor and reaction picker are authored.</td>
+              <td>Validates the named presentation. Room membership and admission use a shared roster service. File transfer and scoped reply reads use declarations.</td>
+            </tr>
+            <tr>
+              <th scope="row">Topics</th>
+              <td><strong>Named adapter.</strong> Discussion, comment controls and archived search cards. Paging and search controls are authored.</td>
+              <td>Snapshot import, discussion and search enrichment, mentions, backlinks and web links. Activity rank and numeric item lookup use declarations.</td>
+            </tr>
+            <tr>
+              <th scope="row">Home</th>
+              <td><strong>Generic renderer.</strong> Tabs, profile, room links and favorites are authored.</td>
+              <td>Room provisioning and membership use the shared room service. Older Home directory bindings still select compatibility code by name.</td>
+            </tr>
+            <tr>
+              <th scope="row">Lunch Poll</th>
+              <td><strong>Generic renderer.</strong> The ballot, option cards and history are authored.</td>
+              <td>Lunch-specific ballot import, carried-vote provenance and timezone compatibility. Current calendar and vote prediction use declarations.</td>
+            </tr>
+          </tbody>
+        </table>
+        <details>
+          <summary>How the adapter count is measured</summary>
+          <p>An app counts once when its serving template, browser and server verifier require a workload name for presentation. Both named adapters are retirement targets. <a href="https://github.com/commonfabric/labs/blob/359bdc71d11451b04d8b34941c7828a5ad7feb0a/runtime/row-client/app.js#L1654">Browser dispatch</a> · <a href="https://github.com/commonfabric/labs/blob/359bdc71d11451b04d8b34941c7828a5ad7feb0a/runtime/core/server/src/template.rs#L1501">Server verifier</a> · <a href="https://github.com/commonfabric/labs/tree/359bdc71d11451b04d8b34941c7828a5ad7feb0a/row-patterns/playable">Serving patterns</a></p>
+        </details>
+      </section>
+      <section id="performance">
+        <h2>Performance at a glance</h2>
+        <p
+          class="section-note">Local Build 37 medians. The workload and measurement boundary are shown for each number.</p>
+        <dl class="timings">
+          <div><dt>Topics board · 50 of 4,222 rows</dt><dd>2.04 <small>ms</small></dd><span>Warm server read</span></div>
+          <div><dt>Line prices · 4,000 computed rows</dt><dd>18.66 <small>ms</small></dd><span>Prepared Wasm read, down from 30.55 ms</span></div>
+          <div><dt>Room join · 10,000 rows per side</dt><dd>19.93 <small>ms</small></dd><span>Native IPC, two matches · Wasm 40.13 ms</span></div>
+        </dl>
+        <a href="#language-progress">Feature details and other timings</a>
+      </section>
+      <section id="language-progress">
+        <h2>Language capabilities and performance</h2>
+        <p>Build 37 is serving the four demos. Each story below runs from a pattern source on the fork. Room Assignments is also installed on the demo server. Line Prices runs in the source comparison suite.</p>
+        <ul>
+          <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
+          <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation. <a href="/default/room-assignments">Try Room Assignments</a> or <a href="/source/room-assignments">read its pattern source</a>.</li>
+          <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
+          <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
+        </ul>
+        <h3>Verified locally for the next build</h3>
+        <ul>
+          <li><strong>Summarize related rows.</strong> Room Utilization shows each room with its booking count and the sum, minimum and maximum seats. Empty rooms keep their identity, zero counts and null extrema. With 10,000 rows on each side and a 20-room result, an optimized local run took 16.16 ms in native IPC and 32.49 ms via Wasm. The evaluator scans the contributing relation once per read.</li>
+          <li><strong>Write a shipping label.</strong> Module-local functions and arrow helpers accept Boolean guards and terminal scalar returns. A switch with literal cases and a default return can label the state. Shipment Status matched ordinary JavaScript, native and Wasm for three viewers.</li>
+          <li><strong>Destructure a verb input.</strong> Lunch Poll’s cast handler now names its option and color directly in the parameter and uses shorthand fields when it writes. Its compiled event instructions match the serving version exactly.</li>
+          <li><strong>Render search hits.</strong> An installed Workshop template iterates over authorized typed hits, shows selected fields and opens a result by its declared item key. The browser test opened a result and navigated back. The existing Topics result cards still use their archive metadata.</li>
+        </ul>
+        <p>Next priorities include ordinary nested predicates and aggregates, string methods in row projections, and authored search cards for Topics. Indexed maintenance, more access-change and update scenarios, and full removal of demo services remain open.</p>
+      </section>
       <section id="try">
         <h2>Try it now</h2>
         <div class="play">
@@ -402,17 +637,6 @@
           </article>
         </div>
       </section>
-      <section id="language-progress">
-        <h2>Language capabilities and performance</h2>
-        <p>Build 37 candidate. Each story below runs from a pattern source on the fork. The links under “Try it now” open the serving release.</p>
-        <ul>
-          <li><strong>Compute an invoice line.</strong> Line Prices derives net cents and a signed remainder in a sorted row projection. For 4,000 output rows, the prepared Wasm read went from 30.55 to 18.66 ms median after moving scalar dispatch out of each arithmetic operation. The direct-field control took 17.31 ms in the second run.</li>
-          <li><strong>Match bookings to rooms.</strong> Room Assignments joins two public relations on room code and preserves both source identities. At 100, 1,000 and 10,000 rows per side with two matches, native IPC took 0.22, 1.78 and 19.93 ms median. Wasm wire times were 0.75, 4.58 and 40.13 ms. Both inputs are read for each evaluation.</li>
-          <li><strong>Ask whether any or every task qualifies.</strong> A pattern can use <code>some</code> and <code>every</code> on a scalar comparison. On 100,000 rows already held in memory, finding the first witness took 0.125 µs median. Scanning for a missing witness took 3.83 ms. Storage and transfer add to those times.</li>
-          <li><strong>Search and page through a board.</strong> Two separately installed patterns use authored search and paging controls. On 4,222 Topics, the 50-row warm board read took 2.04 ms median. In a separate native full-text scoring benchmark, scoring 4,222 matches for the top 20 went from 1.33 to 0.94 ms with identical keys and scores.</li>
-        </ul>
-        <p>Open language work includes grouped aggregates correlated with a parent row and custom rendering of individual search hits. Workload-specific adapters, detailed permission-change scenarios and update combinations are recorded separately.</p>
-      </section>
       <section id="stories">
         <h2>Build 36 rehearsals</h2>
         <ul>
@@ -449,33 +673,6 @@
           <a
             href="https://github.com/commonfabric/labs/blob/codex/10481-implementation/row-patterns/HOME-PARITY.md">Home audit</a>
         </nav>
-      </section>
-      <section id="host-specialization">
-        <h2>Workload-specific code remaining</h2>
-        <p><strong>Build 34 rehearsals.</strong> I can open a record by its ID in Workshop Ledger or follow an existing topic link, then reload or go Back. In a notebook with two upload forms, each submits its own file. I can favorite a shared room in a separately authored directory, and losing access clears my selection. A blocked destination no longer stalls updates to a different destination.</p>
-        <p>The finish line is zero application-specific behavior in the native host and browser shell.
-          Each replacement must work under a different pattern name with the same authorization,
-          survive a populated upgrade where needed, and allow the original dispatch branch to be deleted.</p>
-        <ul>
-          <li><strong>Lunch Poll.</strong> Lunch Poll and Equipment Checkouts independently configure the same civil-calendar service. The browser
-            renders participant names from the pattern and predicts writes from the verified descriptor.
-            Vote totals and dates are authored. The poll and Home supply their own reviewed stylesheets. Lunch Poll and Library Priorities declare mixed-type issuer storage. Workshop Priorities uses the same civil-period migration and supersession tracking. Legacy Lunch import and provenance adoption still need compatibility code. The catalog supplies the launch screen and its description.
-            Backdated visits and historical rankings are authored. Remaining dependencies include
-            generic storage layouts, compiled templates and compatible upgrades (M2, M4.4, M7.5, M8.2, M11.2).</li>
-          <li><strong>Topics.</strong> A shared indexed pager now keeps each viewer’s place. The board declares off-screen reference labels. Museum Exhibits uses the same checked lookup for labels. Topics and Workshop Ledger now declare how to open a public record by its key, including records outside the current window. The declared search indexes are shared by the snapshot and subscription APIs. Topics declares the archived fields returned by the shared item lookup and the summary fields used by search. Topics and Trail Register declare their numeric path segments. The common first response can select one authorized item outside the list window. Imported summary and detail now use one indexed format with the workload and row key. Topics still supplies snapshot ingestion, discussion presentation, activity ordering and enrichment, prose mentions and backlinks, and explicit web links.
-            The shell still coordinates the board’s search. A common item controller now handles open, reload, Back, and clearing when the viewer changes. The replacements are authorized indexed windows, derived
-            relations, text search and routes opened by target ID (M4.2–M4.9, M5 and M8).</li>
-          <li><strong>FabriChat and Home.</strong> Room owners can bind other installed apps to the existing roster. Home and Cabinet Directory declare how shared selections and favorites follow owner-bound membership. Checked personal room sources bind a destination to the authenticated actor’s existing directory row. Personal room provisioning and shared roster management still use host services. FabriChat and Specimen Notebook declare which verb submits a row and attachment bytes atomically. FabriChat and Specimen Notebook now declare the rows used to list and download files. The notebook can attach bytes to an existing record it owns. A stopped file migration kept bytes and receipts when both apps switched to the shared attachment table. FabriChat and Field Specimens exercise the same declared bounded selection and a selected-root subscription that closes on revocation, and the browser renders the reaction picker from the FabriChat source. FabriChat and Gallery Labels both declare the physical text index in source. Home and Checklist now declare tabs in their pattern sources and use the same Back and reload behavior. Atomic file selection now follows the submitting form and its checked verb in both authored and generated screens. Checked row-file controls now share uploads, previews, downloads and the file directory across FabriChat and Photo Notebook. The shell still manages threads, composer interaction and parts of room navigation.
-            Row ownership, authorized references, cross-space access and component bindings cover much of this
-            (M5, M6, M7 and M8). The plan has no separate teardown task for the room-file API.
-            Chat sends and replies use ordinary admission. Native review binding and consumption recovery are exercised separately. Reviewed admission, authorship and the pending gesture assurance ruling remain open.</li>
-          <li><strong>Checklist.</strong> Checklist and Equipment Inventory use the same verified inverse to undo one public boolean write. A later change prevents the inverse, even if the value was subsequently changed back. An operator can checkpoint, fork and compare a supported public workload, including Tool Library, with other workloads excluded. Retained Checklist receipts and older checkpoint files still have compatibility code. M11.3 also covers more general undo.</li>
-          <li><strong>Upgrades.</strong> The catalog now declares intermediate upgrades. All four oldest packaged patterns followed those pins through 18 checked transitions. The server still recognizes specific data transformations and physical tables.
-            M11.2 and M11.4 cover compatible upgrades and transition. Existing receipts and old data must reopen
-            from declared migration evidence. M12.5 retires the replaced engine after the production switch.</li>
-        </ul>
-        <p>M7.9 compares compiled workloads with their hand-written plans. M11.1 checks the original tests and
-          rendered controls. The browser opens each app through its checked descriptor. The four-name fallback renderer has been removed. An installed pattern can use a generated screen, and the operator can select a different first app. The individual deletions above are tracked by this fork in addition to those gates.</p>
       </section>
       <section id="milestones">
         <h2>Milestone progress</h2>
