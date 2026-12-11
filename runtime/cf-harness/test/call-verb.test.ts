@@ -6,10 +6,15 @@
  */
 
 import { expect } from "@std/expect";
+import { cfcAtom } from "@commonfabric/api/cfc";
 import { createSession, Identity } from "@commonfabric/identity";
 import { PiecesController } from "@commonfabric/piece/ops";
 import { callVerb } from "@commonfabric/piece/verb-call";
-import { type Cell, Runtime } from "@commonfabric/runner";
+import { type Cell, presetCfcOptions, Runtime } from "@commonfabric/runner";
+import {
+  cfcLabelViewForCellFailClosedWithStatus,
+  type IFCLabel,
+} from "@commonfabric/runner/cfc";
 import {
   createLLMFriendlyLink,
   parseLLMFriendlyLink,
@@ -1065,6 +1070,174 @@ describe("call-verb", () => {
       });
       expect((constant as { message?: string }).message).toBeUndefined();
     });
+  });
+
+  describe("under the session's own CFC preset", () => {
+    /** A pattern whose verb copies the event's line into its state: into a
+     * cell of its own, or into a document handed to it as its input. */
+    const LINE_PATTERN_SOURCE = [
+      "import { action, Default, pattern, Stream, Writable } from 'commonfabric';",
+      "interface LineEvent { line: string; }",
+      "interface Input { line?: Writable<string | Default<''>>; }",
+      "interface Output { line: string; setLine: Stream<LineEvent>; }",
+      "export default pattern<Input, Output>(({ line }) => {",
+      "  const setLine = action<LineEvent>((event) => { line.set(event.line); });",
+      "  return { line, setLine };",
+      "});",
+      "",
+    ].join("\n");
+
+    /** What the run read: a mail only its owner received. */
+    const ownerOnly: IFCLabel = {
+      confidentiality: [cfcAtom.user(signer.did())],
+    };
+
+    let presetStorage: ReturnType<typeof StorageManager.emulate>;
+    let presetRuntime: Runtime;
+    let home: PiecesController;
+    let shared: PiecesController;
+
+    /** The run's session: its own space, with the shared one admitted. */
+    let run: HarnessFabricSession;
+
+    beforeEach(async () => {
+      presetStorage = StorageManager.emulate({ as: signer });
+      // The pins a fabric session's runtime is built with: enforce-strict,
+      // and flow labels persisted to the commit.
+      presetRuntime = new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager: presetStorage,
+        ...presetCfcOptions({}),
+      });
+      const space = async () => {
+        const pieces = new PiecesController(
+          createSession({
+            identity: signer,
+            spaceDid: (await Identity.generate()).did(),
+          }),
+          presetRuntime,
+        );
+        await pieces.synced();
+        return pieces;
+      };
+      home = await space();
+      shared = await space();
+      run = {
+        pieces: home,
+        foreignSpaces: { [shared.getSpace()]: "http://toolshed.test/" },
+      };
+    });
+
+    afterEach(async () => {
+      await presetRuntime?.dispose();
+      await presetStorage?.close();
+    });
+
+    /** A line piece in `pieces`' space, held by the run, and its cell. With
+     * `named`, its line is a document the space names rather than a cell of
+     * the pattern's own. */
+    const linePiece = async (
+      pieces: PiecesController,
+      named = false,
+    ): Promise<{ token: string; piece: Cell<{ line: string }> }> => {
+      const input: Record<string, unknown> = {};
+      if (named) {
+        const tx = presetRuntime.edit();
+        const line = presetRuntime.getCell<string>(
+          pieces.getSpace(),
+          "call-verb-named-line",
+          { type: "string" },
+          tx,
+        );
+        line.set("");
+        expect((await tx.commit().settled).error).toBeUndefined();
+        input.line = presetRuntime.getCellFromLink(
+          line.getAsNormalizedFullLink(),
+        );
+      }
+      const created = await pieces.create(LINE_PATTERN_SOURCE, { input });
+      const link = created.getCell().getAsNormalizedFullLink();
+      const token = await hold(`//${pieces.getSpace()}/${link.id}`);
+      return {
+        token,
+        piece: presetRuntime.getCellFromLink<{ line: string }>(link),
+      };
+    };
+
+    /** The run's tool context, under `label` where the run read something. */
+    const runContext = (label?: IFCLabel): HarnessToolContext => ({
+      ...contextWith(run, held),
+      ...(label !== undefined ? { toolInputCfcLabel: label } : {}),
+    });
+
+    /** The piece's line as stored, and the confidentiality it carries. */
+    const storedLine = async (piece: Cell<{ line: string }>) => {
+      const line = piece.key("line").resolveAsCell();
+      await line.sync();
+      const { view } = cfcLabelViewForCellFailClosedWithStatus(line);
+      return {
+        value: await line.pull(),
+        confidentiality: (view?.entries ?? []).flatMap((entry) =>
+          entry.label.confidentiality ?? []
+        ),
+      };
+    };
+
+    it("writes the line a verb call sets under the label of what the run read", async () => {
+      const { token, piece } = await linePiece(shared);
+
+      const output = await callVerbTool.invoke(runContext(ownerOnly), {
+        token,
+        verb: "setLine",
+        event: { line: "the mail's subject" },
+      });
+
+      expect(output).toMatchObject({ status: "ok", verb: "setLine" });
+      const stored = await storedLine(piece);
+      expect(stored.value).toBe("the mail's subject");
+      expect(stored.confidentiality).toContainEqual(
+        cfcAtom.user(signer.did()),
+      );
+    });
+
+    it("writes the line a verb call sets with no label when the run read nothing labelled", async () => {
+      const { token, piece } = await linePiece(shared);
+
+      const output = await callVerbTool.invoke(runContext(), {
+        token,
+        verb: "setLine",
+        event: { line: "a marker" },
+      });
+
+      expect(output).toMatchObject({ status: "ok", verb: "setLine" });
+      expect(await storedLine(piece)).toEqual({
+        value: "a marker",
+        confidentiality: [],
+      });
+    });
+
+    for (
+      const [where, pieces] of [
+        ["a shared space", () => shared],
+        ["the run's own space", () => home],
+      ] as const
+    ) {
+      it(`refuses, at writer-fit, a verb call whose line the run's label does not fit in a document of ${where}`, async () => {
+        const { token, piece } = await linePiece(pieces(), true);
+
+        const output = await callVerbTool.invoke(runContext(ownerOnly), {
+          token,
+          verb: "setLine",
+          event: { line: "the mail's subject" },
+        });
+
+        expect(output).toMatchObject({
+          status: "error",
+          message: expect.stringContaining("writer-fit confidentiality misfit"),
+        });
+        expect((await storedLine(piece)).value).toBe("");
+      });
+    }
   });
 
   describe("with a piece in another space", () => {
