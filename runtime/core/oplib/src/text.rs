@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 
 use super::{Fault, Fuel};
 
+const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+
 /// A JavaScript string, including unpaired UTF-16 surrogates.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Text {
@@ -322,7 +324,6 @@ impl Text {
         if self.bytes.is_empty() || count == 0.0 {
             return Ok(Self::from(""));
         }
-        const MAX_OUTPUT: usize = 32 * 1024 * 1024;
         if count > (MAX_OUTPUT / self.bytes.len()) as f64 {
             return Err(Fault::Range);
         }
@@ -336,6 +337,163 @@ impl Text {
         } else {
             Ok(Self::from_utf16(&self.to_utf16().repeat(count)))
         }
+    }
+
+    /// Pads to a UTF-16 length, truncating the last copy of the filler by code unit.
+    pub fn pad(
+        &self,
+        target: f64,
+        filler: Option<&Self>,
+        start: bool,
+        fuel: &mut Fuel,
+    ) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        if let Some(filler) = filler {
+            filler.charge(fuel)?;
+        }
+        fuel.charge(8)?;
+        let target = integer(target);
+        let units = self.to_utf16();
+        if target <= units.len() as f64 || filler.is_some_and(|text| text.bytes.is_empty()) {
+            return Ok(self.clone());
+        }
+        // Extended UTF-8 uses at most three bytes per code unit.
+        let width = if self.ascii && filler.is_none_or(|text| text.ascii) {
+            1
+        } else {
+            3
+        };
+        if target > (MAX_OUTPUT / width) as f64 {
+            return Err(Fault::Range);
+        }
+        let target = target as usize;
+        fuel.charge((target * width) as u64)?;
+        let fill = filler.map_or_else(|| vec![32], Self::to_utf16);
+        let padding = || fill.iter().copied().cycle().take(target - units.len());
+        let mut result = Vec::with_capacity(target);
+        if start {
+            result.extend(padding());
+        }
+        result.extend(&units);
+        if !start {
+            result.extend(padding());
+        }
+        Ok(Self::from_utf16(&result))
+    }
+
+    /// Splits on a literal separator, with an absent separator returning the receiver.
+    pub fn split(
+        &self,
+        separator: Option<&Self>,
+        limit: Option<u32>,
+        fuel: &mut Fuel,
+    ) -> Result<Vec<Self>, Fault> {
+        self.charge(fuel)?;
+        if let Some(separator) = separator {
+            separator.charge(fuel)?;
+        }
+        let limit = limit.unwrap_or(u32::MAX) as usize;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(separator) = separator else {
+            return Ok(vec![self.clone()]);
+        };
+        let units = self.to_utf16();
+        let needle = separator.to_utf16();
+        let mut result = Vec::new();
+        let mut append = |segment: &[u16]| {
+            // Bound the number of returned strings as well as the bytes scanned.
+            if result.len() == MAX_OUTPUT / size_of::<Self>() {
+                return Err(Fault::Range);
+            }
+            fuel.charge(1)?;
+            result.push(Self::from_utf16(segment));
+            Ok(result.len() < limit)
+        };
+        if needle.is_empty() {
+            for unit in units.iter().take(limit) {
+                append(std::slice::from_ref(unit))?;
+            }
+        } else {
+            let mut previous = 0;
+            let complete = nonoverlapping_matches(&units, &needle, |index| {
+                let next = append(&units[previous..index])?;
+                previous = index + needle.len();
+                Ok(next)
+            })?;
+            if complete {
+                append(&units[previous..])?;
+            }
+        }
+        Ok(result)
+    }
+
+    /// Replaces literal matches using JavaScript's string substitution tokens.
+    pub fn replace(
+        &self,
+        needle: &Self,
+        replacement: &Self,
+        all: bool,
+        fuel: &mut Fuel,
+    ) -> Result<Self, Fault> {
+        self.charge(fuel)?;
+        needle.charge(fuel)?;
+        replacement.charge(fuel)?;
+        let source = self.to_utf16();
+        let needle = needle.to_utf16();
+        let substitution = replacement.to_utf16();
+        let mut output = Vec::new();
+        let width = if self.ascii && replacement.ascii {
+            1
+        } else {
+            3
+        };
+        let mut append = |units: &[u16], fuel: &mut Fuel| {
+            if output.len().saturating_add(units.len()) > MAX_OUTPUT / width {
+                return Err(Fault::Range);
+            }
+            fuel.charge((units.len() * width) as u64)?;
+            output.extend_from_slice(units);
+            Ok(())
+        };
+
+        let mut previous = 0;
+        nonoverlapping_matches(&source, &needle, |index| {
+            append(&source[previous..index], fuel)?;
+            let end = index + needle.len();
+            let mut rest = substitution.as_slice();
+            while let Some((unit, tail)) = rest.split_first() {
+                // Even empty substitutions consume template processing fuel.
+                fuel.charge(1)?;
+                rest = tail;
+                let resolved = if *unit == u16::from(b'$') {
+                    match tail
+                        .first()
+                        .copied()
+                        .and_then(|unit| u8::try_from(unit).ok())
+                    {
+                        Some(b'$') => Some(std::slice::from_ref(unit)),
+                        Some(b'&') => Some(&source[index..end]),
+                        Some(b'`') => Some(&source[..index]),
+                        Some(b'\'') => Some(&source[end..]),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(resolved) = resolved {
+                    append(resolved, fuel)?;
+                    rest = &rest[1..];
+                } else {
+                    append(std::slice::from_ref(unit), fuel)?;
+                }
+            }
+            previous = end;
+            Ok(all)
+        })?;
+        append(&source[previous..], fuel)?;
+        Ok(Self::from_utf16(&output))
     }
 
     /// Strips ECMAScript white space from the chosen ends.
@@ -425,10 +583,7 @@ fn find<T: Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Op
     }
 
     // A prefix table keeps a failed comparison from rescanning matched input.
-    let mut prefix = vec![0; needle.len()];
-    for position in 1..needle.len() {
-        prefix[position] = extend_match(needle, &prefix, prefix[position - 1], &needle[position]);
-    }
+    let prefix = match_prefix(needle);
     let mut matched = 0;
     let mut last = None;
     for (offset, unit) in haystack[first..end].iter().enumerate() {
@@ -443,6 +598,44 @@ fn find<T: Eq>(haystack: &[T], needle: &[T], start: usize, backward: bool) -> Op
         }
     }
     last
+}
+
+fn nonoverlapping_matches<T: Eq>(
+    haystack: &[T],
+    needle: &[T],
+    mut visit: impl FnMut(usize) -> Result<bool, Fault>,
+) -> Result<bool, Fault> {
+    if needle.is_empty() {
+        for index in 0..=haystack.len() {
+            if !visit(index)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if needle.len() > haystack.len() {
+        return Ok(true);
+    }
+    let prefix = match_prefix(needle);
+    let mut matched = 0;
+    for (offset, unit) in haystack.iter().enumerate() {
+        matched = extend_match(needle, &prefix, matched, unit);
+        if matched == needle.len() {
+            if !visit(offset + 1 - needle.len())? {
+                return Ok(false);
+            }
+            matched = 0;
+        }
+    }
+    Ok(true)
+}
+
+fn match_prefix<T: Eq>(needle: &[T]) -> Vec<usize> {
+    let mut prefix = vec![0; needle.len()];
+    for position in 1..needle.len() {
+        prefix[position] = extend_match(needle, &prefix, prefix[position - 1], &needle[position]);
+    }
+    prefix
 }
 
 fn extend_match<T: Eq>(needle: &[T], prefix: &[usize], mut matched: usize, unit: &T) -> usize {

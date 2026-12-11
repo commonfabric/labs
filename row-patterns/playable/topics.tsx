@@ -64,10 +64,42 @@ interface TopicLink {
   $key: string;
   label: string;
 }
+interface TopicCard extends TopicLink {
+  selected: boolean;
+  badge: string;
+  cardTitle: string;
+  snippet: string;
+  cardMeta: string;
+}
+
+interface ArchiveComment {
+  $key: string;
+  commentBody: string;
+  commentAuthor: string;
+  commentTime: string;
+}
+
+interface ArchiveLink {
+  $key: string;
+  linkLabel: string;
+  kind: string;
+  safeUrl?: string;
+  hasWebUrl: boolean;
+  linkByline: string;
+}
+
 interface TopicView {
   $key: string;
   title: string;
   body: string;
+  heading: string;
+  badge: string;
+  byline: string;
+  hasDiscussion: boolean;
+  comments: ArchiveComment[];
+  archiveLinks: ArchiveLink[];
+  backlinks: TopicLink[];
+  hasBacklinks: boolean;
   references: TopicLink[];
   choices: TopicLink[];
   hasReferences: boolean;
@@ -79,7 +111,7 @@ interface BoardView {
   topicNotice: string;
   emptyNotice: string;
   hasTopics: boolean;
-  rows: (TopicLink & { selected: boolean })[];
+  rows: TopicCard[];
   detail: TopicView[];
 }
 type BoardActions = Verbs & {
@@ -138,101 +170,204 @@ export default pattern<Board, Output>(({ numbers, topics, references }) => ({
   [UI]: template(
     "topics",
     (view: BoardView, verbs: BoardActions) => (
-      <div className="columns topics">
-        <section className="panel">
-          <h2>Board</h2>
-          <form className="form" onSubmit={submit(verbs.searchTopics)}>
-            <label className="field">
-              Search topics<input name="query" maxLength={500} required />
-            </label>
-            <button type="submit" className="primary">Search</button>
-          </form>
-          <p className="meta" role="status">{view.searchNotice}</p>
-          {view.searching && (
-            <button
-              type="button"
-              className="text-button"
-              onClick={() => verbs.clearTopicSearch({})}
-            >
-              Clear search
-            </button>
-          )}
+      <div className="topics topics-editorial">
+        <section className="topic-board" aria-label="Topic board">
+          <div className="topic-board-header">
+            <h2>Board</h2>
+            <form className="form" onSubmit={submit(verbs.searchTopics)}>
+              <label className="field">
+                Search topics<input name="query" maxLength={500} required />
+              </label>
+              <button type="submit">Search</button>
+            </form>
+            {view.searchNotice &&
+              <p className="meta" role="status">{view.searchNotice}</p>}
+            {view.searching && (
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => verbs.clearTopicSearch({})}
+              >
+                Clear search
+              </button>
+            )}
+          </div>
           {view.hasTopics
             ? (
-              <div>
+              <div className="topic-cards">
                 {view.rows.map((topic) => (
-                  <button
-                    key={topic.$key}
-                    type="button"
-                    className="topic-link"
-                    aria-pressed={topic.selected}
-                    onClick={() => verbs.openTopic({ row: topic.$key })}
-                  >
-                    {topic.label}
-                  </button>
+                  <article key={topic.$key} className="topic-card">
+                    <span className="topic-badge">{topic.badge}</span>
+                    <div className="topic-card-copy">
+                      <h3>{topic.cardTitle}</h3>
+                      {topic.snippet && (
+                        <p className="topic-snippet">{topic.snippet}</p>
+                      )}
+                      {topic.cardMeta && (
+                        <p className="topic-caption">{topic.cardMeta}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="topic-link"
+                      aria-label={topic.label}
+                      aria-pressed={topic.selected}
+                      onClick={() =>
+                        verbs.openTopic({ row: topic.$key })}
+                    >
+                      Open
+                    </button>
+                  </article>
                 ))}
               </div>
             )
             : <p className="empty">{view.emptyNotice}</p>}
-        </section>
-        <div className="stack">
-          <p className="meta" role="status">{view.topicNotice}</p>
-          {view.detail.map((topic) => (
-            <section key={topic.$key} className="panel">
-              <h2>{topic.title}</h2>
-              <p className="message-text">{topic.body}</p>
-              <h3>References</h3>
-              {topic.hasReferences
-                ? (
-                  <div>
-                    {topic.references.map((reference) => (
-                      <button
-                        key={reference.$key}
-                        type="button"
-                        className="text-button"
-                        onClick={() => verbs.openTopic({ row: reference.$key })}
-                      >
-                        {reference.label}
-                      </button>
-                    ))}
-                  </div>
-                )
-                : <p className="empty">No related topics yet.</p>}
-              {topic.canReference && (
-                <form
-                  className="form"
-                  onSubmit={submit(verbs.addReference, {
-                    sourceId: topic.$key,
-                  })}
-                >
-                  <label className="field">
-                    Related topic<select name="targetId">
-                      {topic.choices.map((choice) => (
-                        <option key={choice.$key} value={choice.$key}>
-                          {choice.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button type="submit" className="primary">
-                    Add reference
-                  </button>
-                </form>
-              )}
-            </section>
-          ))}
-          <section className="panel" data-writer-only="">
-            <h2>File a topic</h2>
+          <section className="topic-filing" data-writer-only="">
+            <h3>File a topic</h3>
             <form className="form" onSubmit={submit(verbs.file)}>
               <label className="field">
                 Title<input name="title" maxLength={120} required />
               </label>
               <label className="field">
-                Description<textarea name="body" maxLength={4000} required />
+                Description<textarea name="body" maxLength={4000} />
               </label>
               <button type="submit" className="primary">File topic</button>
             </form>
           </section>
+        </section>
+        <div className="topic-detail">
+          {view.topicNotice && (
+            <p className="meta" role="status">{view.topicNotice}</p>
+          )}
+          {view.detail.map((topic) => (
+            <article key={topic.$key} className="topic-detail-item">
+              <div className="topic-detail-header">
+                <span className="topic-badge">{topic.badge}</span>
+                <h2 aria-label={topic.title}>{topic.heading}</h2>
+              </div>
+              {topic.byline && (
+                <p className="topic-caption topic-byline">{topic.byline}</p>
+              )}
+              <section className="topic-section">
+                <h3>Body</h3>
+                {topic.body
+                  ? <p className="message-text">{topic.body}</p>
+                  : <p className="empty">No body yet.</p>}
+              </section>
+              <section className="topic-section">
+                <h3>Links</h3>
+                {topic.archiveLinks.map((link) => (
+                  <div key={link.$key} className="topic-detail-link">
+                    {link.kind && (
+                      <span className="topic-badge topic-link-badge">
+                        {link.kind}
+                      </span>
+                    )}
+                    {link.hasWebUrl
+                      ? (
+                        <a
+                          href={link.safeUrl}
+                          data-external-link=""
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {link.linkLabel}
+                        </a>
+                      )
+                      : <span>{link.linkLabel}</span>}
+                    {link.linkByline && (
+                      <span className="topic-caption">{link.linkByline}</span>
+                    )}
+                  </div>
+                ))}
+                {topic.hasReferences
+                  ? (
+                    <div className="topic-references">
+                      {topic.references.map((reference) => (
+                        <button
+                          key={reference.$key}
+                          type="button"
+                          className="text-button"
+                          onClick={() =>
+                            verbs.openTopic({ row: reference.$key })}
+                        >
+                          {reference.label}
+                        </button>
+                      ))}
+                    </div>
+                  )
+                  : <p className="empty">No related topics yet.</p>}
+                {topic.canReference && (
+                  <form
+                    className="form"
+                    onSubmit={submit(verbs.addReference, {
+                      sourceId: topic.$key,
+                    })}
+                  >
+                    <label className="field">
+                      Related topic<select name="targetId">
+                        {topic.choices.map((choice) => (
+                          <option key={choice.$key} value={choice.$key}>
+                            {choice.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <button type="submit" className="primary">
+                      Add reference
+                    </button>
+                  </form>
+                )}
+              </section>
+              {topic.hasDiscussion && (
+                <section className="topic-section">
+                  <h3>Thread</h3>
+                  {topic.comments.length
+                    ? (
+                      <div className="topic-comments">
+                        {topic.comments.map((comment) => (
+                          <article key={comment.$key} className="topic-comment">
+                            <div className="topic-comment-meta">
+                              {comment.commentAuthor && (
+                                <span className="topic-comment-author">
+                                  {comment.commentAuthor}
+                                </span>
+                              )}
+                              {comment.commentTime && (
+                                <span className="topic-caption">
+                                  {comment.commentTime}
+                                </span>
+                              )}
+                            </div>
+                            <p className="message-text">
+                              {comment.commentBody}
+                            </p>
+                          </article>
+                        ))}
+                      </div>
+                    )
+                    : <p className="empty">No comments yet.</p>}
+                </section>
+              )}
+              {topic.hasBacklinks && (
+                <section className="topic-section">
+                  <h3>Referenced by</h3>
+                  <div className="topic-references">
+                    {topic.backlinks.map((backlink) => (
+                      <button
+                        key={backlink.$key}
+                        type="button"
+                        className="text-button"
+                        onClick={() => verbs.openTopic({ row: backlink.$key })}
+                      >
+                        {backlink.label}
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </article>
+          ))}
         </div>
       </div>
     ),

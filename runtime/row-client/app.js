@@ -508,6 +508,23 @@ function roomLabel(view) {
     : "General";
 }
 
+function linkedTopic(hash) {
+  const [page, query] = hash.slice(1).split("?", 2);
+  if (page !== "topics") return;
+  const number = new URLSearchParams(query).get("number");
+  if (
+    number && /^[1-9]\d*$/.test(number) && Number.isSafeInteger(Number(number))
+  ) {
+    return "[" + number + "]";
+  }
+}
+
+function rememberTopic(key) {
+  const number = key?.match(/^\[([1-9]\d*)\]$/)?.[1];
+  const hash = number ? "#topics?number=" + number : "#topics";
+  if (location.hash !== hash) history.pushState(null, "", hash);
+}
+
 function closeTopicSearch() {
   searchStream?.close();
   searchStream = undefined;
@@ -517,9 +534,11 @@ function clearTopicSearch() {
   const state = record("topics");
   closeTopicSearch();
   state.search = undefined;
+  state.topicDetail = undefined;
   drafts.delete("topic-search");
   selectedTopic = undefined;
   if (workload === "topics") {
+    if (linkedTopic(location.hash)) rememberTopic();
     mounted?.resetLocalForm?.("searchTopics");
     render();
   }
@@ -529,7 +548,11 @@ function searchTopics(query, resume = false) {
   const state = record("topics");
   if (!state.fresh) return;
   closeTopicSearch();
-  if (!resume) selectedTopic = undefined;
+  if (!resume) {
+    if (linkedTopic(location.hash)) rememberTopic();
+    selectedTopic = undefined;
+    state.topicDetail = undefined;
+  }
   const params = new URLSearchParams({ query, prefix: "true" });
   const stream = new EventSource(`api/search/subscribe?${params}`);
   searchStream = stream;
@@ -573,16 +596,10 @@ function searchTopics(query, resume = false) {
   };
 }
 
-async function openTopic(key) {
+async function openTopic(key, navigate = true) {
+  if (navigate) rememberTopic(key);
   const state = record("topics");
   selectedTopic = key;
-  state.topicDetail = undefined;
-  const cached = state.view.topics.some((topic) => topic.$key === key) ||
-    state.search?.hits?.some((topic) => topic.key === key);
-  if (cached) {
-    render();
-    return;
-  }
   const pending = { key, loading: true };
   state.topicDetail = pending;
   render();
@@ -596,7 +613,14 @@ async function openTopic(key) {
       state.topicDetail = { key, error: error.message };
     }
   }
-  if (workload === "topics" && selectedTopic === key) render();
+  if (workload === "topics" && selectedTopic === key) {
+    render();
+    if (matchMedia("(max-width: 820px)").matches) {
+      content.querySelector(".topic-detail")?.scrollIntoView({
+        block: "start",
+      });
+    }
+  }
 }
 
 const templateHost = {
@@ -626,7 +650,13 @@ const templateHost = {
         verb,
         args,
         key,
-        verb === "file" ? clearTopicSearch : undefined,
+        verb === "file" ? clearTopicSearch : verb === "addComment"
+          ? () => {
+            if (workload === "topics" && selectedTopic === args.topicId) {
+              void openTopic(args.topicId, false);
+            }
+          }
+          : undefined,
       );
     }
   },
@@ -785,6 +815,10 @@ function route() {
   }
   document.querySelector("#pattern-source").hidden = false;
   installed = undefined;
+  if (workload === "topics") {
+    selectedTopic = linkedTopic(location.hash);
+    record("topics").topicDetail = undefined;
+  }
   document.getElementById("pattern-source").href = "./source/" + workload;
   instance = workload === "fabrichat"
     ? (hash ? new URLSearchParams(search) : query).get("instance") || undefined
@@ -917,7 +951,11 @@ async function boot(name, room, generation) {
     if (current()) {
       subscribe(name, room);
       const query = record(name, room).search?.query;
-      if (name === "topics" && query !== undefined) searchTopics(query, true);
+      if (name === "topics") {
+        if (query !== undefined) searchTopics(query, true);
+        const linked = linkedTopic(location.hash);
+        if (linked) void openTopic(linked, false);
+      }
     }
   } catch (error) {
     if (!current()) return;

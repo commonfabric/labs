@@ -189,6 +189,7 @@ pub struct CompiledPlan {
     events: BTreeMap<String, Vec<Mutation>>,
     view: Expr,
     shared_fields: Vec<usize>,
+    timed_events: std::collections::BTreeSet<String>,
 }
 
 impl CompiledPlan {
@@ -218,6 +219,29 @@ impl CompiledPlan {
     }
 
     fn from_source(source: Value) -> Result<Self> {
+        fn reads_time(value: &Value) -> bool {
+            match value {
+                Value::Object(object) => {
+                    object.get("$").and_then(Value::as_str) == Some("time")
+                        || object.values().any(reads_time)
+                }
+                Value::Array(values) => values.iter().any(reads_time),
+                _ => false,
+            }
+        }
+        if reads_time(&source["view"]) {
+            return Err(invalid(
+                "Admission time is available only in events".to_owned(),
+            ));
+        }
+        let timed_events = source["events"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, instructions)| reads_time(instructions))
+            .map(|(name, _)| name.clone())
+            .collect();
+
         let Plan {
             tables,
             initial,
@@ -256,6 +280,7 @@ impl CompiledPlan {
             events,
             view,
             shared_fields,
+            timed_events,
         })
     }
 }
@@ -437,11 +462,18 @@ pub struct ScheduledEffect {
     pub payload: String,
 }
 
+/// The trusted host's stable identity and optional wall-clock admission time.
+pub struct EventStamp<'a> {
+    pub allocation: &'a str,
+    pub time: Option<i64>,
+}
+
 struct EventInputs<'a> {
     plan: &'a CompiledPlan,
     actor: &'a Actor,
     args: &'a Row,
     id: Option<&'a str>,
+    time: Option<i64>,
     source: Option<&'a dyn RowSource>,
 }
 
@@ -461,6 +493,7 @@ impl Mutation {
             snapshot,
             args: inputs.args,
             id: inputs.id,
+            time: inputs.time,
             item: None,
             base: inputs.source.map(|s| (s, &*touched)),
         };
@@ -587,6 +620,7 @@ struct Request {
     actor: Actor,
     event: Option<String>,
     id: Option<String>,
+    time: Option<i64>,
     #[serde(default)]
     args: Row,
 }
@@ -597,6 +631,7 @@ struct Context<'a> {
     snapshot: &'a Snapshot,
     args: &'a Row,
     id: Option<&'a str>,
+    time: Option<i64>,
     item: Option<&'a Value>,
     base: Option<(&'a dyn RowSource, &'a TouchedRows)>,
 }
@@ -610,6 +645,7 @@ impl CompiledPlan {
             event,
             args,
             id,
+            time,
         } = request;
         if actor.id.is_empty() {
             return Err(failure("invalid_request", "Missing actor identity"));
@@ -637,6 +673,7 @@ impl CompiledPlan {
                         actor: &actor,
                         args: &args,
                         id,
+                        time,
                         source: None,
                     },
                     event.as_deref(),
@@ -653,6 +690,7 @@ impl CompiledPlan {
             snapshot: &snapshot,
             args: &args,
             id,
+            time: None,
             item: None,
             base: None,
         };
@@ -712,6 +750,11 @@ impl CompiledPlan {
             .any(|step| matches!(step.operation, Instruction::Schedule { .. }))
     }
 
+    /// Reports whether running this handler can read the recorded host time.
+    pub fn event_uses_admission_time(&self, event: &str) -> bool {
+        self.timed_events.contains(event)
+    }
+
     /// Runs a handler on one stable host transaction and returns its net writes.
     /// View evaluation is a separate read and cannot change an event's verdict.
     pub fn event_on(
@@ -721,12 +764,12 @@ impl CompiledPlan {
         role: &str,
         event: &str,
         args: &Row,
-        allocation: &str,
+        stamp: EventStamp<'_>,
     ) -> Value {
         message((|| {
             let role = prepared_view::parse_role(role)
                 .ok_or_else(|| failure("invalid_request", "Unknown actor role"))?;
-            if actor_id.is_empty() || allocation.is_empty() {
+            if actor_id.is_empty() || stamp.allocation.is_empty() {
                 return Err(failure("invalid_request", "Missing event identity"));
             }
             let actor = Actor {
@@ -741,7 +784,8 @@ impl CompiledPlan {
                     plan: self,
                     actor: &actor,
                     args,
-                    id: Some(allocation),
+                    id: Some(stamp.allocation),
+                    time: stamp.time,
                     source: Some(source),
                 },
                 Some(event),

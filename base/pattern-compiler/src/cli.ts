@@ -33,10 +33,16 @@ if (
     (source === "--artifact" && value && extra.length === 1))
 ) {
   const fieldLock = value ? await readLock(value) : undefined;
-  const { plan, collections, source: authoringSource, verbInputs, template } =
-    checked(
-      compilePattern(option, fieldLock),
-    );
+  const {
+    plan,
+    collections,
+    source: authoringSource,
+    sourceModules,
+    verbInputs,
+    template,
+  } = checked(
+    compilePattern(option, fieldLock),
+  );
   const title = extra[0]?.trim();
   if (extra.length && (!title || title.length > 128)) {
     throw new Error("Use a display title of 1 to 128 characters");
@@ -48,7 +54,7 @@ if (
       fieldLock,
       source: authoringSource,
       ...(title || template
-        ? { display: { title, verbs: verbInputs, template } }
+        ? { display: { title, verbs: verbInputs, template, sourceModules } }
         : {}),
     },
   );

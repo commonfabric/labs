@@ -15,6 +15,7 @@ pub(super) enum Expr {
     Object(Vec<(String, Self)>),
     Actor,
     EventId,
+    Time,
     Arg(String),
     Get {
         table: String,
@@ -66,7 +67,7 @@ impl Expr {
     /// to be visible to all readers, since row filtering can depend on the actor.
     pub(super) fn independent(&self) -> bool {
         match self {
-            Self::Actor | Self::EventId | Self::Arg(_) => false,
+            Self::Actor | Self::EventId | Self::Time | Self::Arg(_) => false,
             // The compiler binds each item to an enclosing map whose source is
             // checked along with its mapped expression.
             Self::Literal(_) | Self::Item(_) => true,
@@ -193,6 +194,10 @@ fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Result<Expr> 
 
     let member = |name| Ok(Box::new(lower(field(object, name)?)?));
     Ok(match operator {
+        "time" => {
+            verify_keys(object, &["$"])?;
+            Expr::Time
+        }
         "actor" | "eventId" => {
             verify_keys(object, &["$"])?;
             if operator == "actor" {
@@ -403,6 +408,11 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 .collect::<Result<_>>()?,
         )),
         Expr::Actor => Ok(json!(context.actor.id)),
+        Expr::Time => context
+            .time
+            .filter(|time| (0..(1_i64 << 53)).contains(time))
+            .map(|time| json!(time))
+            .ok_or_else(|| failure("invalid_value", "Trusted admission time is required")),
         Expr::EventId => context
             .id
             .map(|id| json!(id))
@@ -804,6 +814,7 @@ impl super::CompiledPlan {
                 snapshot: &snapshot,
                 args: &Row::new(),
                 id: None,
+                time: None,
                 item: None,
                 base: None,
             },

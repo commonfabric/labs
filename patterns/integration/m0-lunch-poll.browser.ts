@@ -404,6 +404,8 @@ try {
       }, { args: [2 * (VOTERS - 1)] })
     ));
   await baseline();
+  const screenshot = Deno.env.get("CF_M0_PARITY_SCREENSHOT");
+  if (screenshot) await viewers[0].screenshot(screenshot);
   const samples: (Awaited<ReturnType<typeof sample>> & {
     kind: "cast" | "recast";
   })[] = [];

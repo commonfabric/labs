@@ -69,7 +69,10 @@ pub(super) fn install(connection: &mut Connection, program: &Program) -> Result<
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS row_topic_fts_version(
            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL
-         );",
+         );
+         CREATE TABLE IF NOT EXISTS public_topic_archive(
+           row_key TEXT PRIMARY KEY, summary TEXT NOT NULL, detail TEXT NOT NULL
+         ) WITHOUT ROWID;",
     )?;
     let version: Option<i64> = tx
         .query_row(
@@ -164,6 +167,7 @@ fn response(
             "score":hit.score,"spans":spans
         }));
     }
+    archive_summaries(connection, &mut results, "key")?;
     Ok(json!({"ok":true,"revision":revision,"hits":results}))
 }
 
@@ -216,11 +220,49 @@ pub(super) fn detail(connection: &Connection, program: &Program, key: &str) -> R
     ).optional()?;
     let row: Value =
         serde_json::from_str(&source.ok_or_else(|| Failure::new(404, "Unknown topic"))?)?;
-    Ok(json!({"ok":true,"topic":projection(document(key,&row)?,true)}))
+    let mut topic = projection(document(key, &row)?, true);
+    let archived: Option<String> = connection
+        .prepare_cached("SELECT detail FROM public_topic_archive WHERE row_key=?1")?
+        .query_row([key], |r| r.get(0))
+        .optional()?;
+    if let Some(archived) = archived {
+        topic["archive"] = serde_json::from_str(&archived)?;
+    }
+    Ok(json!({"ok":true,"topic":topic}))
+}
+
+/// Join captured public metadata only to rows already admitted to this viewer.
+fn archive_summaries(connection: &Connection, topics: &mut [Value], key: &str) -> Result<()> {
+    let keys = topics
+        .iter()
+        .filter_map(|row| row[key].as_str())
+        .collect::<Vec<_>>();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut select = connection.prepare_cached(
+        "SELECT row_key,summary FROM public_topic_archive WHERE row_key IN (SELECT value FROM json_each(?1))"
+    )?;
+    let mut summaries = std::collections::BTreeMap::new();
+    let mut rows = select.query([serde_json::to_string(&keys)?])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let encoded: String = row.get(1)?;
+        summaries.insert(id, serde_json::from_str::<Value>(&encoded)?);
+    }
+    for topic in topics {
+        if let Some(summary) = topic[key].as_str().and_then(|id| summaries.remove(id)) {
+            topic["archive"] = summary;
+        }
+    }
+    Ok(())
 }
 
 /// Supply off-window reference titles without expanding the board's own window.
 pub(super) fn reference_titles(connection: &Connection, view: &mut Value) -> Result<()> {
+    if let Some(topics) = view["topics"].as_array_mut() {
+        archive_summaries(connection, topics, "$key")?;
+    }
     let displayed = view["topics"]
         .as_array()
         .into_iter()

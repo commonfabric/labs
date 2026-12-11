@@ -5,6 +5,7 @@ import { lowerTemplate, type TemplateNode } from "./template.ts";
 import {
   authoring,
   authoringImport,
+  childImport,
   prototype,
   prototypeImport,
 } from "./authoring-modules.ts";
@@ -111,6 +112,7 @@ export class Lowering {
     { args: Record<string, InputDescriptor> }
   > = Object.create(null);
   template?: TemplateNode[];
+  readonly sourceModules: Record<string, string> = Object.create(null);
   readonly rowLinks = new Map<string, string>();
   #helpers = new Map<ts.Symbol, ts.ArrowFunction>();
   #activeHelpers = new Set<ts.Symbol>();
@@ -124,6 +126,71 @@ export class Lowering {
   #symbol(node: ts.Node): ts.Symbol {
     return this.#checker.getSymbolAtLocation(node) ??
       refuse(node, "Resolve this name in the module");
+  }
+
+  #definition(node: ts.Node): ts.Symbol {
+    const symbol = this.#symbol(node);
+    return symbol.flags & ts.SymbolFlags.Alias
+      ? this.#checker.getAliasedSymbol(symbol)
+      : symbol;
+  }
+
+  #childHandlers(
+    entry: ts.ImportDeclaration,
+    handlers: Map<ts.Symbol, ts.ArrowFunction>,
+  ) {
+    const named = entry.importClause?.namedBindings;
+    if (!named || !ts.isNamedImports(named) || entry.importClause?.name) {
+      return refuse(entry, "Use named imports from one local child module");
+    }
+    const root = this.#definition(entry.moduleSpecifier).valueDeclaration;
+    if (!root || !ts.isSourceFile(root)) {
+      return refuse(entry, "Resolve the local child module");
+    }
+    if (ts.isStringLiteral(entry.moduleSpecifier)) {
+      this.sourceModules[entry.moduleSpecifier.text.slice(2)] = root.text;
+    }
+    const imported = new Set(
+      named.elements.map(({ name }) => this.#definition(name)),
+    );
+    for (const statement of root.statements) {
+      if (ts.isImportDeclaration(statement)) {
+        if (
+          !ts.isStringLiteral(statement.moduleSpecifier) ||
+          ![authoringImport, prototypeImport].includes(
+            statement.moduleSpecifier.text,
+          ) ||
+          !statement.importClause
+        ) {
+          return refuse(
+            statement,
+            "Child modules import only the row authoring API",
+          );
+        }
+      } else if (
+        ts.isInterfaceDeclaration(statement) ||
+        ts.isTypeAliasDeclaration(statement)
+      ) {
+        continue;
+      } else if (
+        ts.isVariableStatement(statement) &&
+        statement.declarationList.flags & ts.NodeFlags.Const
+      ) {
+        for (const declaration of statement.declarationList.declarations) {
+          const value = declaration.initializer;
+          if (!value || !ts.isIdentifier(declaration.name)) {
+            return refuse(declaration, "Declare a named child or handler");
+          }
+          if (this.#isCall(value, "childPattern", prototype, 3)) continue;
+          const handler = callback(this.#call(value, "handler").arguments[0]);
+          const name = this.#symbol(declaration.name);
+          if (imported.has(name)) handlers.set(name, handler);
+        }
+      } else {return refuse(
+          statement,
+          "Child modules contain types, handlers and child components",
+        );}
+    }
   }
 
   #intrinsic(node: ts.Node, name: string, file = authoring): boolean {
@@ -156,6 +223,13 @@ export class Lowering {
     const handlers = new Map<ts.Symbol, ts.ArrowFunction>();
     for (const statement of source.statements) {
       if (ts.isImportDeclaration(statement)) {
+        if (
+          ts.isStringLiteral(statement.moduleSpecifier) &&
+          childImport.test(statement.moduleSpecifier.text)
+        ) {
+          this.#childHandlers(statement, handlers);
+          continue;
+        }
         if (
           !ts.isStringLiteral(statement.moduleSpecifier) ||
           ![authoringImport, prototypeImport].includes(
@@ -253,6 +327,7 @@ export class Lowering {
     const view: [string, Expr][] = [];
     const events: [string, Instruction[]][] = [];
     const used = new Set<ts.Symbol>();
+    const eventSymbols = new Map<ts.Symbol, string>();
     let templateSource: ts.Expression | undefined;
     const projectedTypes = new Map<string, ts.Type>();
     for (const property of object(this.#result(body, bindings)).properties) {
@@ -279,14 +354,15 @@ export class Lowering {
         : property.name;
       if (
         ts.isCallExpression(value) && ts.isIdentifier(value.expression) &&
-        handlers.has(this.#symbol(value.expression))
+        handlers.has(this.#definition(value.expression))
       ) {
-        const symbol = this.#symbol(value.expression);
+        const symbol = this.#definition(value.expression);
         const handler = handlers.get(symbol)!;
         if (used.has(symbol)) {
           refuse(value, "Bind each handler once in this subset");
         }
         used.add(symbol);
+        eventSymbols.set(symbol, name);
         events.push([name, this.#handler(handler, value, bindings)]);
         const input = this.#checker.getTypeAtLocation(handler.parameters[0]);
         this.verbInputs[name] = {
@@ -341,8 +417,9 @@ export class Lowering {
         this.verbInputs,
         (node, name) =>
           this.#intrinsic(node, name, name === "Kept" ? authoring : prototype),
-        (node) => this.#symbol(node),
+        (node) => this.#definition(node),
         refuse,
+        eventSymbols,
       );
     }
     return {
@@ -1430,10 +1507,16 @@ export class Lowering {
           return refuse(item, "Destructure a named handler context field");
         }
         const field = propertyName(item.propertyName ?? item.name);
-        if (field !== "issuer") {
-          return refuse(item, "Only the trusted issuer is supported here");
+        if (field === "issuer") {
+          state.set(this.#symbol(item.name), { kind: "actor" });
+        } else if (field === "time") {
+          state.set(this.#symbol(item.name), {
+            kind: "lowered",
+            value: { $: "time" },
+          });
+        } else {
+          return refuse(item, "Use the trusted issuer or admission time");
         }
-        state.set(this.#symbol(item.name), { kind: "actor" });
       }
     }
     const instructions = this.#steps(

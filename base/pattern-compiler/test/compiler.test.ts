@@ -23,6 +23,22 @@ async function withSource(
 }
 
 describe("compilePattern", () => {
+  it("binds one imported child's handler under distinct parent verb names", () => {
+    const fixture = (name: string) =>
+      fromFileUrl(
+        new URL(`../../../row-patterns/samples/${name}.tsx`, import.meta.url),
+      );
+    const owned = compilePattern(fixture("owned-items"));
+    const queue = compilePattern(fixture("personal-queue"));
+    assert(owned.ok, JSON.stringify(owned));
+    assert(queue.ok, JSON.stringify(queue));
+    assertEquals(owned.plan.events.setDone, queue.plan.events.finishItem);
+    assertEquals(owned.plan.view.items, queue.plan.view.items);
+    assert(JSON.stringify(owned.template).includes('"verb":"setDone"'));
+    assert(JSON.stringify(queue.template).includes('"verb":"finishItem"'));
+    assert(!Object.hasOwn(queue.plan.events, "setDone"));
+  });
+
   it("lowers authored collection and event behavior", () => {
     const result = compilePattern(fromFileUrl(fixture));
     assert(result.ok, JSON.stringify(result));

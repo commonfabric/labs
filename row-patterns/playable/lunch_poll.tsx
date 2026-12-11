@@ -177,6 +177,30 @@ export default pattern<Poll, Output>((
   clearMyVote: clearMyVote({ votes }),
   [UI]: template((view: Visible, verbs: Verbs) => (
     <div className="stack">
+      <section className="panel poll-intro" aria-label="Poll details">
+        <h2>Where should we eat?</h2>
+        <p className="meta">
+          {view.participants.length}
+          {" joined · "}
+          {view.options.length}
+          {" options"}
+        </p>
+        {view.ranking.some((tally) => tally.red + tally.green + tally.yellow) &&
+          (
+            <section className="poll-leader" aria-label="Top choice">
+              <p className="poll-label">Top choice</p>
+              <h3>{view.ranking[0]?.title ?? ""}</h3>
+              <p className="meta">
+                {view.ranking[0]?.green ?? 0}
+                {" liked · "}
+                {view.ranking[0]?.yellow ?? 0}
+                {" neutral · "}
+                {view.ranking[0]?.red ?? 0}
+                {" ruled out"}
+              </p>
+            </section>
+          )}
+      </section>
       {view.joined ? null : (
         <section className="panel join" data-writer-only="">
           <h2>Join the poll</h2>

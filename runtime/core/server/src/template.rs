@@ -5,8 +5,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const TAGS: &[&str] = &[
-    "a", "article", "button", "div", "form", "h2", "h3", "input", "label", "li", "ol", "option",
-    "p", "section", "select", "span", "textarea",
+    "a", "article", "button", "cf-input", "div", "form", "h2", "h3", "input", "label", "li", "ol",
+    "option", "p", "section", "select", "span", "textarea",
 ];
 const ATTRS: &[&str] = &[
     "class",
@@ -19,6 +19,8 @@ const ATTRS: &[&str] = &[
     "required",
     "maxlength",
     "role",
+    "target",
+    "rel",
 ];
 
 fn invalid() -> Failure {
@@ -61,8 +63,24 @@ fn local_link(value: &Value) -> bool {
 
 fn projected(name: &str, presentation: &str, row: bool) -> bool {
     let fields: &[&str] = match (presentation, row) {
-        ("fabrichat", false) => &["room", "hasMessages", "threads", "messageLabel"],
-        ("fabrichat", true) => &["$key", "author", "text", "replyLabel", "opened", "replies"],
+        ("fabrichat", false) => &[
+            "room",
+            "hasMessages",
+            "threads",
+            "messageLabel",
+            "threadPanel",
+        ],
+        ("fabrichat", true) => &[
+            "$key",
+            "author",
+            "shortAuthor",
+            "ownMessage",
+            "text",
+            "replyLabel",
+            "opened",
+            "replies",
+            "threadPreview",
+        ],
         ("topics", false) => &[
             "searching",
             "searchNotice",
@@ -82,6 +100,25 @@ fn projected(name: &str, presentation: &str, row: bool) -> bool {
             "canReference",
             "label",
             "selected",
+            "badge",
+            "cardTitle",
+            "snippet",
+            "cardMeta",
+            "heading",
+            "byline",
+            "hasDiscussion",
+            "comments",
+            "commentBody",
+            "commentAuthor",
+            "commentTime",
+            "archiveLinks",
+            "linkLabel",
+            "kind",
+            "linkByline",
+            "safeUrl",
+            "hasWebUrl",
+            "backlinks",
+            "hasBacklinks",
         ],
         _ => &[],
     };
@@ -109,6 +146,7 @@ struct Validator<'a> {
     plan: &'a Value,
     display: &'a Value,
     presentation: Option<&'a str>,
+    text_form: Option<&'a str>,
     children: BTreeMap<String, ChildBinding>,
 }
 
@@ -250,7 +288,7 @@ fn check_child_placement(
     Ok(())
 }
 
-impl Validator<'_> {
+impl<'a> Validator<'a> {
     fn projected(&self, field: &str, row: bool) -> bool {
         safe_name(field)
             && self.presentation.map_or_else(
@@ -322,14 +360,14 @@ impl Validator<'_> {
         Err(invalid())
     }
 
-    fn list(&mut self, value: &Value, depth: usize, rows: usize) -> Result<()> {
+    fn list(&mut self, value: &'a Value, depth: usize, rows: usize) -> Result<()> {
         for node in value.as_array().ok_or_else(invalid)? {
             self.node(node, depth, rows)?;
         }
         Ok(())
     }
 
-    fn node(&mut self, node: &Value, depth: usize, row_depth: usize) -> Result<()> {
+    fn node(&mut self, node: &'a Value, depth: usize, row_depth: usize) -> Result<()> {
         if self.remaining == 0 || depth == 24 {
             return Err(invalid());
         }
@@ -407,12 +445,43 @@ impl Validator<'_> {
                 return Err(invalid());
             }
             self.value(value, depth, row, false)?;
-            if name == "href" && !local_link(value) {
-                return Err(invalid());
-            }
+        }
+        let external = self.presentation == Some("topics")
+            && tag == "a"
+            && attrs.get("href").and_then(slot) == Some("safeUrl")
+            && node["attrs"]["data-external-link"] == ""
+            && node["attrs"]["target"] == "_blank"
+            && node["attrs"]["rel"] == "noopener noreferrer";
+        if !external
+            && (attrs.get("href").is_some_and(|href| !local_link(href))
+                || ["data-external-link", "target", "rel"]
+                    .iter()
+                    .any(|attribute| attrs.contains_key(*attribute)))
+        {
+            return Err(invalid());
+        }
+        if tag == "cf-input"
+            && (!node["field"].as_str().is_some_and(|field| {
+                self.text_form.is_some_and(|verb| {
+                    self.display["verbs"][verb]["args"][field]["type"] == "string"
+                })
+            }) || !node["children"].as_array().is_some_and(Vec::is_empty)
+                || attrs.iter().any(|(name, value)| {
+                    !(matches!(
+                        name.as_str(),
+                        "name" | "type" | "required" | "disabled" | "class" | "id"
+                    ) || name.starts_with("aria-"))
+                        || if name == "type" {
+                            value != "text"
+                        } else {
+                            !value.is_boolean() && !value.is_string()
+                        }
+                }))
+        {
+            return Err(invalid());
         }
         if let Some(field) = object.get("field")
-            && (!matches!(tag, "input" | "textarea")
+            && (!matches!(tag, "input" | "textarea" | "cf-input")
                 || field != &node["attrs"]["name"]
                 || !field.as_str().is_some_and(safe_name))
         {
@@ -456,7 +525,17 @@ impl Validator<'_> {
                 self.value(value, depth, row, false)?;
             }
         }
-        self.list(&node["children"], depth + 1, row_depth)
+        let previous_form = self.text_form;
+        if tag == "form" {
+            self.text_form = if node["action"]["local"] == true {
+                None
+            } else {
+                node["action"]["verb"].as_str()
+            };
+        }
+        let result = self.list(&node["children"], depth + 1, row_depth);
+        self.text_form = previous_form;
+        result
     }
 }
 
@@ -465,6 +544,27 @@ pub(crate) fn check_display(
     plan: &Value,
     trusted: Option<&str>,
 ) -> Result<BTreeMap<String, ChildBinding>> {
+    if let Some(modules) = display.get("sourceModules") {
+        let modules = modules.as_object().ok_or_else(invalid)?;
+        if modules.len() > 32
+            || modules.iter().any(|(name, source)| {
+                name.strip_suffix(".child.tsx").is_none_or(|stem| {
+                    stem.is_empty()
+                        || !stem
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                }) || source.as_str().is_none_or(|source| source.len() > 262_144)
+            })
+            || modules
+                .values()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .sum::<usize>()
+                > 1_048_576
+        {
+            return Err(invalid());
+        }
+    }
     let Some(template) = display.get("template") else {
         return Ok(BTreeMap::new());
     };
@@ -487,6 +587,7 @@ pub(crate) fn check_display(
         plan,
         display,
         presentation,
+        text_form: None,
         children: BTreeMap::new(),
     };
     validator.list(template, 0, 0)?;
@@ -520,6 +621,26 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn checks_registered_text_input_form_argument_and_shape() {
+        let plan = json!({"view":{"text":""},"events":{"add":[]}});
+        let input = json!({"tag":"cf-input","attrs":{"name":"text","required":true},"children":[],"field":"text"});
+        let display = |form, input, kind| {
+            let template = if form {
+                json!({"tag":"form","attrs":{},"children":[input],"action":{"verb":"add","args":{}}})
+            } else {
+                input
+            };
+            json!({"template":[template],"verbs":{"add":{"args":{"text":{"type":kind}}}}})
+        };
+        assert!(check_display(&display(true, input.clone(), "string"), &plan, None).is_ok());
+        assert!(check_display(&display(false, input.clone(), "string"), &plan, None).is_err());
+        assert!(check_display(&display(true, input.clone(), "int"), &plan, None).is_err());
+        let mut data_bound = input;
+        data_bound["attrs"]["value"] = json!({"slot":"text"});
+        assert!(check_display(&display(true, data_bound, "string"), &plan, None).is_err());
     }
 
     #[test]
@@ -563,6 +684,27 @@ mod tests {
         let mut unknown = draft;
         unknown["template"][0]["children"][0]["item"]["action"]["verb"] = json!("file");
         assert!(check_display(&unknown, &plan, Some("fabrichat")).is_err());
+    }
+
+    #[test]
+    fn external_links_are_limited_to_safe_archive_slots_on_the_topics_adapter() {
+        let plan = json!({"view":{},"events":{}});
+        let mut archived = json!({"template":[{
+            "presentation":"topics",
+            "children":[{"rows":{"slot":"detail"},"key":"$key","item":{
+                "rows":{"slot":"archiveLinks"},"key":"$key","item":{
+                    "tag":"a",
+                    "attrs":{"href":{"slot":"safeUrl"},"data-external-link":"",
+                             "target":"_blank","rel":"noopener noreferrer"},
+                    "children":[{"slot":"linkLabel"}]
+                }
+            }}]
+        }]});
+        assert!(check_display(&archived, &plan, Some("topics")).is_ok());
+        assert!(check_display(&archived, &plan, None).is_err());
+        archived["template"][0]["children"][0]["item"]["item"]["attrs"]["href"] =
+            json!({"slot":"linkLabel"});
+        assert!(check_display(&archived, &plan, Some("topics")).is_err());
     }
 
     #[test]

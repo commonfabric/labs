@@ -60,6 +60,21 @@ def check(binary):
             assert first.view("lunch_poll")["ownVotes"] == [vote, other_option]
             first.event("lunch_poll", "clearMyVote", {"optionId": "noodles"}, status=422)
 
+        # Seed a valid store with a plan absent from the packaged history.
+        unknown = directory / "unknown.sqlite"
+        unknown_catalog = directory / "unknown-catalog.json"
+        unfamiliar = json.loads(predecessor.read_bytes())
+        unfamiliar[0]["artifact"]["plan"]["view"]["joined"] = False
+        unknown_catalog.write_text(json.dumps(unfamiliar))
+        with patch.dict(os.environ, {"CF_ROW_CATALOG": str(unknown_catalog)}):
+            with running_server(binary, unknown) as isolated:
+                Actor(isolated).view("lunch_poll")
+        failure = subprocess.run(
+            [binary, unknown, "0"], capture_output=True, text=True, timeout=10,
+        )
+        assert failure.returncode != 0
+        assert "unavailable predecessor plan" in failure.stderr, failure.stderr
+
         # A fresh store uses the packaged latest plan from its first read.
         with running_server(binary, directory / "fresh.sqlite") as fresh:
             actor = Actor(fresh)

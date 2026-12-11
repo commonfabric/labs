@@ -51,11 +51,14 @@ interface Verbs {
 interface MessageView {
   $key: string;
   author: string;
+  shortAuthor: string;
+  ownMessage: boolean;
   text: string;
 }
 interface ThreadView extends MessageView {
   opened: boolean;
   replyLabel: string;
+  threadPreview: string;
   replies: MessageView[];
 }
 interface RoomView {
@@ -63,6 +66,7 @@ interface RoomView {
   hasMessages: boolean;
   messageLabel: string;
   threads: ThreadView[];
+  threadPanel: ThreadView[];
 }
 type RoomActions = Verbs & { toggleReply: Verb<{ row: string }> };
 
@@ -110,63 +114,100 @@ export default pattern<Room, Output>(({ messages }) => ({
     "fabrichat",
     (view: RoomView, verbs: RoomActions) => (
       <section className="panel chat">
-        <h2>{view.room}</h2>
+        <div className="chat-room-header">
+          <h2>{view.room}</h2>
+        </div>
         {view.hasMessages
           ? (
-            <div className="messages">
+            <div className="messages" aria-label="Conversation">
               {view.threads.map((thread) => (
-                <article key={thread.$key} className="message">
-                  <div data-message={thread.$key}>
-                    <span className="author">{thread.author}</span>
-                    <p className="message-text">{thread.text}</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="text-button"
-                    aria-expanded={thread.opened}
-                    onClick={() =>
-                      verbs.toggleReply({ row: thread.$key })}
-                  >
-                    {thread.replyLabel}
-                  </button>
-                  {thread.opened && (
-                    <div className="thread">
-                      {thread.replies.map((reply) => (
-                        <div key={reply.$key} data-message={reply.$key}>
-                          <span className="author">{reply.author}</span>
-                          <p className="message-text">{reply.text}</p>
-                        </div>
-                      ))}
-                      <form
-                        className="form"
-                        onSubmit={submit(verbs.reply, { rootId: thread.$key })}
+                <article key={thread.$key} className="message chat-message">
+                  <div className="chat-message-row" data-message={thread.$key}>
+                    <span
+                      className="chat-author-badge"
+                      aria-hidden="true"
+                      data-own-message={thread.ownMessage}
+                    >
+                      {thread.shortAuthor}
+                    </span>
+                    <div>
+                      <span className="author">{thread.author}</span>
+                      <p className="message-text">{thread.text}</p>
+                      <button
+                        type="button"
+                        className="text-button chat-reply-link"
+                        aria-expanded={thread.opened}
+                        onClick={() =>
+                          verbs.toggleReply({ row: thread.$key })}
                       >
-                        <label className="field">
-                          Your reply<textarea
-                            name="text"
-                            data-enter-submit=""
-                            maxLength={2000}
-                            data-draft-key={thread.$key}
-                          />
-                        </label>
-                        <button type="submit" className="primary">
-                          Send reply
-                        </button>
-                      </form>
+                        {thread.replyLabel}
+                      </button>
                     </div>
-                  )}
+                  </div>
                 </article>
               ))}
             </div>
           )
-          : <p className="empty">Start the conversation.</p>}
-        <form className="form" onSubmit={submit(verbs.send)}>
+          : <p className="empty chat-empty">No messages yet. Say hello!</p>}
+        <form className="form chat-composer" onSubmit={submit(verbs.send)}>
           <label className="field">
             <span>{view.messageLabel}</span>
             <textarea name="text" data-enter-submit="" maxLength={2000} />
           </label>
           <button type="submit" className="primary">Send message</button>
         </form>
+        {view.threadPanel.map((thread) => (
+          <section
+            key={thread.$key}
+            className="thread chat-thread"
+            aria-label="Message thread"
+          >
+            <div className="chat-thread-header">
+              <h3>Thread</h3>
+              <button
+                type="button"
+                className="text-button"
+                onClick={() => verbs.toggleReply({ row: thread.$key })}
+              >
+                Close thread
+              </button>
+            </div>
+            <p className="chat-thread-preview">{thread.threadPreview}</p>
+            {thread.replies.map((reply) => (
+              <article
+                key={reply.$key}
+                className="chat-message-row chat-reply"
+                data-message={reply.$key}
+              >
+                <span
+                  className="chat-author-badge"
+                  aria-hidden="true"
+                  data-own-message={reply.ownMessage}
+                >
+                  {reply.shortAuthor}
+                </span>
+                <div>
+                  <span className="author">{reply.author}</span>
+                  <p className="message-text">{reply.text}</p>
+                </div>
+              </article>
+            ))}
+            <form
+              className="form chat-thread-composer"
+              onSubmit={submit(verbs.reply, { rootId: thread.$key })}
+            >
+              <label className="field">
+                Your reply<textarea
+                  name="text"
+                  data-enter-submit=""
+                  maxLength={2000}
+                  data-draft-key={thread.$key}
+                />
+              </label>
+              <button type="submit" className="primary">Send reply</button>
+            </form>
+          </section>
+        ))}
       </section>
     ),
   ),

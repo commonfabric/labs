@@ -49,3 +49,7 @@ This is partial evidence for the existing-Home endpoint.
 
 The driver records one sample at a single history size and emits neither
 percentiles nor a qualified control.
+
+Set `CF_M0_PARITY_SCREENSHOT` to an output path prefix to capture the Spaces tab
+and, for an existing Home, the Profile tab. Images are taken at 1024 × 768 after
+the tab transition and outside the measured endpoint.

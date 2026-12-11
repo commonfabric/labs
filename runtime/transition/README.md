@@ -70,3 +70,26 @@ copy after the original fixture writer closes, verifies the comparison in the
 isolated host, and exercises both decisions. Declining discards the staged
 database and makes a new commit through the original engine. Accepting reopens
 the staged database on TCP while the original file stays byte-identical.
+
+## Start a local Topics board from a captured snapshot
+
+The public snapshot importer creates a new owner-only directory. It checks every
+topic's classification and original number, initializes the compiled Topics
+plan, loads its baseline and rebuilds the native text index. Existing
+directories are refused. Supply the startup catalog used by the executable if it
+is outside the build tree.
+
+```sh
+python3 runtime/transition/import-topics-snapshot.py "$HOME/cf-snapshots/topics-board-snapshot.json" ./topics-parity --server runtime/core/target/release/commonfabric-row-server
+CF_ROW_CATALOG=./topics-parity/catalog.json runtime/core/target/release/commonfabric-row-server ./topics-parity/topics.sqlite 17364
+```
+
+Open the board, search for an older title and open its card to read the archived
+discussion. The newest 50 filings form the initial window. Archived topics keep
+their original numbers, titles, bodies, author display names and timestamps.
+Visible comments and links exclude removed entries. Captured mentions and their
+backlinks navigate within this copy. New topics use the next number and the
+local writer's ordinary authority. Archived authorship grants no local write
+permission. The original file remains the record for removed entries, source
+principals and editing history. The import report contains counts and a digest
+of the input. This tool does not perform a production space migration.

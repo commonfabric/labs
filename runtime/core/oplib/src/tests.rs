@@ -268,17 +268,42 @@ fn text_operations_match_code_unit_and_code_point_vectors() {
                     _ => json!(value.ends_with(&needle, None, &mut fuel).unwrap()),
                 }
             }
-            // Padding, replacement, normalization, sorting, and case
-            // mapping have no implementation in this subset.
-            "padStart" | "padEnd" | "split" | "replace" | "replaceAll" | "normalize" | "sort"
-            | "toLowerCase" | "toUpperCase" => continue,
+            "padStart" | "padEnd" => text_out(
+                value
+                    .pad(
+                        numeric(1),
+                        Some(&text(&input[2])),
+                        name == "padStart",
+                        &mut fuel,
+                    )
+                    .unwrap(),
+            ),
+            "split" => Value::Array(
+                value
+                    .split(Some(&text(&input[1])), None, &mut fuel)
+                    .unwrap()
+                    .into_iter()
+                    .map(text_out)
+                    .collect(),
+            ),
+            "replace" | "replaceAll" => text_out(
+                value
+                    .replace(
+                        &text(&input[1]),
+                        &text(&input[2]),
+                        name == "replaceAll",
+                        &mut fuel,
+                    )
+                    .unwrap(),
+            ),
+            "normalize" | "sort" | "toLowerCase" | "toUpperCase" => continue,
             _ => panic!("unexpected text operation {name}"),
         };
         assert_eq!(output, case["output"], "{name} {input}");
         assert!(fuel.remaining() < 10_000);
         count += 1;
     }
-    assert_eq!(count, 237);
+    assert_eq!(count, 257);
 }
 
 #[test]

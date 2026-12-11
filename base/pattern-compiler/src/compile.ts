@@ -39,6 +39,7 @@ export type CompileResult =
     collections: Collections;
     verbInputs: Record<string, { args: Record<string, InputDescriptor> }>;
     source: string;
+    sourceModules?: Record<string, string>;
     template?: TemplateNode[];
   }
   | { ok: false; diagnostics: Diagnostic[] };
@@ -78,10 +79,14 @@ export function compilePattern(
   host.resolveModuleNames = (names, containingFile) =>
     names.map((name) => {
       if (containingFile === sourcePath && childImport.test(name)) {
-        const file = join(dirname(containingFile), name);
-        return host.fileExists(file)
-          ? { resolvedFileName: file, extension: ts.Extension.Tsx }
-          : undefined;
+        const directory = dirname(containingFile);
+        const file = join(directory, name);
+        if (!host.fileExists(file)) return undefined;
+        const actual = ts.sys.realpath?.(file) ?? file;
+        if (dirname(actual) !== (ts.sys.realpath?.(directory) ?? directory)) {
+          return undefined;
+        }
+        return { resolvedFileName: file, extension: ts.Extension.Tsx };
       }
       const target = permitted.get(name);
       return target &&
@@ -141,6 +146,9 @@ export function compilePattern(
       collections: deriveAppendCollections(plan, links),
       verbInputs: compiler.verbInputs,
       source: source.text,
+      ...(Object.keys(compiler.sourceModules).length
+        ? { sourceModules: compiler.sourceModules }
+        : {}),
       ...(compiler.template ? { template: compiler.template } : {}),
     };
   } catch (error) {

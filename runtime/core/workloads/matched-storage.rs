@@ -310,7 +310,10 @@ impl Verb {
             self.role,
             self.name,
             self.args.as_object().unwrap(),
-            &self.id,
+            commonfabric_core_engine::EventStamp {
+                allocation: &self.id,
+                time: None,
+            },
         )
     }
 }

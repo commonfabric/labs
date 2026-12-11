@@ -89,6 +89,12 @@ pub enum Operation {
     IntCompare(Comparison, ValueId, ValueId),
     NumberCompare(Comparison, ValueId, ValueId),
     StringLength(ValueId),
+    StringReplace {
+        source: ValueId,
+        needle: ValueId,
+        replacement: ValueId,
+        all: bool,
+    },
     Loop {
         initial: Vec<ValueId>,
         body: Box<Block>,

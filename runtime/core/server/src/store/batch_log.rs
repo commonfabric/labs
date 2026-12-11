@@ -12,6 +12,7 @@ pub(super) struct BatchLog {
     pub(super) image: std::cell::RefCell<super::image::PartitionImage>,
     space: Option<(String, String)>,
     events: Vec<String>,
+    rule_receipt: bool,
     prior_rows: BTreeMap<String, BTreeMap<String, Option<Value>>>,
 }
 
@@ -61,6 +62,10 @@ impl BatchLog {
         Ok(())
     }
 
+    pub(super) fn retain_rule_receipt(&mut self) {
+        self.rule_receipt = true;
+    }
+
     pub(super) fn commit(self, tx: Transaction<'_>) -> Result<super::image::PartitionImage> {
         if let Some((name, scope)) = self.space {
             tx.execute(
@@ -77,6 +82,8 @@ impl BatchLog {
             tx.commit()?;
             #[cfg(test)]
             super::crash_tests::point("durable");
+        } else if self.rule_receipt {
+            tx.commit()?;
         } else {
             // An exact replay or pre-admission refusal adds no durable state.
             tx.rollback()?;

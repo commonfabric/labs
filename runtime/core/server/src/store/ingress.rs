@@ -4,6 +4,7 @@
 use std::{
     fs::{File, OpenOptions},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -180,6 +181,40 @@ impl Writer {
             return Err(Failure::new(503, "The database writer epoch changed"));
         }
         Ok(())
+    }
+
+    pub(super) fn admission_time(&mut self, key: &str, fingerprint: &str) -> Result<i64> {
+        let tx = self
+            .journal
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT request,time_millis FROM admitted_times WHERE store_id=?1 AND event_key=?2",
+                params![self.id, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((prior, time)) = previous {
+            if prior != fingerprint {
+                return Err(Failure::new(
+                    409,
+                    "Event ID was already used with different input",
+                ));
+            }
+            return Ok(time);
+        }
+        let now: i64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(Failure::internal)?
+            .as_millis()
+            .try_into()
+            .map_err(Failure::internal)?;
+        tx.execute(
+            "INSERT INTO admitted_times VALUES (?1,?2,?3,?4)",
+            params![self.id, key, fingerprint, now],
+        )?;
+        tx.commit()?;
+        Ok(now)
     }
 
     pub(super) fn take(&mut self) -> u64 {

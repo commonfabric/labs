@@ -122,7 +122,17 @@ mod tests {
             serde_json::from_value(json!({"a":{"count":1},"b":{"count":2}})).unwrap(),
         );
         let reference = plan.evaluate(json!({"op":"event","event":"edit","id":"event","actor":{"id":"one","role":"writer"},"snapshot":{"items":source.1}}));
-        let actual = plan.event_on(&source, "one", "writer", "edit", &Row::new(), "event");
+        let actual = plan.event_on(
+            &source,
+            "one",
+            "writer",
+            "edit",
+            &Row::new(),
+            crate::EventStamp {
+                allocation: "event",
+                time: None,
+            },
+        );
         assert_eq!(actual["ok"], true, "{actual}");
         assert_eq!(actual["patches"], reference["patches"]);
         assert_eq!(actual["patches"].as_array().unwrap().len(), 2);

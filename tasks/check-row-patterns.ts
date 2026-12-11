@@ -9,7 +9,10 @@ const root = join(REPO_ROOT, ROW_PATTERNS_DIR);
 const files = ["playable", "samples"].flatMap((name) => {
   const directory = join(root, name);
   const sources = [...Deno.readDirSync(directory)]
-    .filter((entry) => entry.isFile && /\.tsx?$/.test(entry.name))
+    .filter((entry) =>
+      entry.isFile && /\.tsx?$/.test(entry.name) &&
+      !entry.name.endsWith(".child.tsx")
+    )
     .map((entry) => join(directory, entry.name)).sort();
   if (!sources.length) {
     throw new Error(`No runnable row sources in ${directory}`);

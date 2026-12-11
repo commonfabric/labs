@@ -46,6 +46,7 @@ pub enum RunFault {
     FuelExhausted,
     CallDepth,
     IntegerOverflow,
+    StringLimit,
     DivisionByZero,
     FailedAssertion(Vec<u16>),
 }
@@ -318,6 +319,40 @@ impl<K: LabelKernel> Run<'_, '_, K> {
                     .length(&mut self.fuel)
                     .map(|length| Value::Int(length as i64))
                     .map_err(fuel_fault);
+                self.result(result, label)
+            }
+            Operation::StringReplace {
+                source,
+                needle,
+                replacement,
+                all,
+            } => {
+                let source = self.read(values, *source)?;
+                let needle = self.read(values, *needle)?;
+                let replacement = self.read(values, *replacement)?;
+                let label = self.operands(source, needle)?;
+                let label = self.join(&label, &replacement.label)?;
+                // Work and faults depend on matches and may be visible later.
+                self.branch = label.clone();
+                let text = |item: &Labeled<Rc<Value>, K::Label>| {
+                    let Value::String(units) = item.value.as_ref() else {
+                        unreachable!("verified operand type")
+                    };
+                    Text::from_utf16(units)
+                };
+                let result = text(source)
+                    .replace(&text(needle), &text(replacement), *all, &mut self.fuel)
+                    .map_err(|fault| match fault {
+                        Fault::Range => RunFault::StringLimit,
+                        other => fuel_fault(other),
+                    })
+                    .and_then(|text| {
+                        let units = text.to_utf16();
+                        if units.len() > MAX_INPUT_UNITS {
+                            return Err(RunFault::StringLimit);
+                        }
+                        Ok(Value::String(units))
+                    });
                 self.result(result, label)
             }
             Operation::IntArithmetic(arithmetic, left, right) => {

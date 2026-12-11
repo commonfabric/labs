@@ -582,7 +582,11 @@ impl Store {
                 )
             });
             let outcome = match &admission.incoming {
-                Some(delivery) => Ok(public_rules::retain(&tx, delivery, outcome)?),
+                Some(delivery) => {
+                    let turn = public_rules::retain(&tx, delivery, outcome)?;
+                    log.retain_rule_receipt();
+                    Ok(turn)
+                }
                 None => outcome,
             };
             match outcome {
@@ -875,6 +879,14 @@ fn apply_event(
     crash_tests::point("assigned");
     let allocation = allocation_id(tx, name, scope, &event.action, ingress)?;
     log.image.get_mut().at(name, scope, revision);
+    let time = if program.compiled.event_uses_admission_time(&event.action) {
+        Some(writer.admission_time(
+            &json!([name, scope, actor.id, event.action, event.id]).to_string(),
+            &hash(request.as_bytes()),
+        )?)
+    } else {
+        None
+    };
     let output = program.compiled.event_on(
         &event_source::EventSource {
             tx,
@@ -887,7 +899,10 @@ fn apply_event(
         actor.role.wire(),
         &event.action,
         &args,
-        &allocation,
+        commonfabric_core_engine::EventStamp {
+            allocation: &allocation,
+            time,
+        },
     );
     let mut effect_id = None;
     let mut output = output;

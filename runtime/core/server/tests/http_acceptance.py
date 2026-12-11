@@ -208,6 +208,10 @@ def check(binary):
             assert a.view("fabrichat", instance=r2)["messages"] == []
             assert a.view("fabrichat")["messages"] == []
 
+            denied = a.event("topics", "file", {"title": "   ", "body": "Refused"}, status=422)
+            assert denied["revision"] == 0
+            assert b.view("topics")["topics"] == []
+
             # Both HTTP clients start before either waits for a reply.
             ready = threading.Barrier(2, timeout=5)
 
@@ -228,8 +232,15 @@ def check(binary):
                 "sourceId": by_title["Opening"]["$key"],
                 "targetId": by_title["Another"]["$key"],
             }
+            a.event("topics", "addReference", {
+                "sourceId": reference["sourceId"], "targetId": reference["sourceId"]
+            }, status=422)
+            a.event("topics", "addReference", {
+                "sourceId": reference["sourceId"], "targetId": "missing"
+            }, status=422)
             b.event("topics", "addReference", reference, status=422)
-            a.event("topics", "addReference", reference)
+            first_reference = a.event("topics", "addReference", reference)
+            assert a.event("topics", "addReference", reference) == first_reference
             assert b.view("topics")["references"] == [reference]
 
         with running_server(binary, database, port):

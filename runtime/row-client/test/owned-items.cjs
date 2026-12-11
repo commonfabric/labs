@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const { chromium } = require("playwright");
 
 const origin = process.argv[2];
@@ -9,7 +11,7 @@ if (!origin) {
   );
 }
 
-async function event(page, action, args) {
+async function event(page, action, args, target = workload) {
   return await page.evaluate(async ({ workload, action, args }) => {
     const response = await fetch("api/event", {
       method: "POST",
@@ -17,14 +19,14 @@ async function event(page, action, args) {
       body: JSON.stringify({ id: crypto.randomUUID(), workload, action, args }),
     });
     return { status: response.status, body: await response.json() };
-  }, { workload, action, args });
+  }, { workload: target, action, args });
 }
 
-async function rows(page) {
+async function rows(page, target = workload) {
   return await page.evaluate(async (workload) => {
     const response = await fetch(`api/view?workload=${workload}`);
     return (await response.json()).view.items;
-  }, workload);
+  }, target);
 }
 
 const items = (page) => page.locator('[aria-label="Items"] article');
@@ -68,6 +70,20 @@ async function run() {
       await page.goto(url.href);
       await page.locator('#content[data-template="authored"]').waitFor();
     }
+    const [source] = await Promise.all([
+      owner.waitForEvent("popup"),
+      owner.getByRole("link", { name: "Pattern source" }).click(),
+    ]);
+    const child = source.locator("pre[data-source-module] code");
+    const expected = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        "../../../row-patterns/samples/owned-item.child.tsx",
+      ),
+      "utf8",
+    );
+    assert.equal(await child.textContent(), expected);
+    await source.close();
     await add(owner, "First task");
     await add(owner, "Second task");
     assert.deepEqual(await rows(outsider), []);
@@ -124,6 +140,37 @@ async function run() {
       .waitFor();
     await item(owner, stay.title).getByText("Open", { exact: true }).waitFor();
     assert.deepEqual(await rows(outsider), []);
+    if (process.argv.includes("--reuse")) {
+      const other = new URL(origin);
+      other.searchParams.set("plan", "personal-queue");
+      await owner.goto(other.href);
+      await owner.locator('#content[data-template="authored"]').waitFor();
+      await add(owner, "Queue item");
+      const [queue] = await rows(owner, "personal-queue");
+      assert.equal(queue.done, false);
+      const wrong = await event(owner, "finishItem", {
+        done: true,
+        $child: { ...target, key: queue.$key },
+      }, "personal-queue");
+      assert.equal(wrong.status, 403);
+      const request = owner.waitForRequest((request) =>
+        request.method() === "POST" &&
+        new URL(request.url()).pathname.endsWith("/api/event") &&
+        request.postDataJSON().action === "finishItem"
+      );
+      await item(owner, "Queue item").getByRole("button", { name: "Complete" })
+        .click();
+      assert.equal((await request).postDataJSON().args.$child.key, queue.$key);
+      await item(owner, "Queue item").getByText("Completed").waitFor();
+      assert.equal((await rows(owner, "personal-queue"))[0].done, true);
+      assert.deepEqual((await rows(owner)).map(({ done }) => done), [
+        true,
+        false,
+      ]);
+      console.log(
+        "The same imported child dispatched to a differently named verb in a second isolated parent.",
+      );
+    }
     console.log(
       "Two keyed children survived reordering; only the bound child changed, and both cross-owner and substituted neighbor bindings were refused.",
     );

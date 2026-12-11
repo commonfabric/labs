@@ -115,6 +115,7 @@ fn view_context<'a>(
         snapshot,
         args,
         id: None,
+        time: None,
         item: None,
         base: None,
     }

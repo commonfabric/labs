@@ -93,17 +93,25 @@ def recover(root, binary):
         direct = file(port, "target", target_writer, "", "Valid source-only title", status=422)
         assert refusal["status"] == 422 and refusal["reply"] == direct
         assert topic_titles(port, "target", target_writer) == ["Delivered elsewhere"]
+        with sqlite3.connect(target) as db:
+            db.execute("INSERT INTO session_observers(actor) VALUES(?)", (rule["target_actor"],))
+        file(port, "source", writer, "Still authorized at source", "Refused at the target")
+        _, _, role_refusal = await_outcomes(source, 3)
+        direct = file(port, "target", target_writer, "Refused at the target",
+                      "Still authorized at source", status=403)
+        assert role_refusal["status"] == 403 and role_refusal["reply"]["error"]["code"] == direct["error"]["code"]
+        assert topic_titles(port, "target", target_writer) == ["Delivered elsewhere"]
     restore(queued, source, binary=binary)
     with running_process(binary, root, port):
         assert await_outcomes(source, 1) == [first]
         assert topic_titles(port, "target", target_writer) == ["Delivered elsewhere"]
-        assert fetch(target, "SELECT count(*) FROM row_public_inbox") == [(2,)]
+        assert fetch(target, "SELECT count(*) FROM row_public_inbox") == [(3,)]
     restore(empty_target, target, binary=binary)
     restore(queued, source, binary=binary)
     with running_process(binary, root, port):
         assert await_outcomes(source, 1) == [first]
         assert topic_titles(port, "target", target_writer) == []
-        assert fetch(target, "SELECT count(*) FROM row_public_inbox") == [(2,)]
+        assert fetch(target, "SELECT count(*) FROM row_public_inbox") == [(3,)]
 
 
 def bounded_cycle(root, binary):

@@ -45,7 +45,7 @@ type Input = { type: string; required: boolean };
 const textInput = { type: "string", required: true };
 const presentations = {
   fabrichat: {
-    fields: ["room", "hasMessages", "threads", "messageLabel"],
+    fields: ["room", "hasMessages", "threads", "messageLabel", "threadPanel"],
     actions: { toggleReply: { args: { row: textInput } } },
   },
   topics: {
@@ -70,6 +70,7 @@ const allowedTags = new Set([
   "a",
   "article",
   "button",
+  "cf-input",
   "div",
   "form",
   "h2",
@@ -86,7 +87,7 @@ const allowedTags = new Set([
   "textarea",
 ]);
 const allowedAttribute =
-  /^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role)$/;
+  /^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role|target|rel)$/;
 
 type Refuse = (node: ts.Node, message: string) => never;
 
@@ -98,6 +99,7 @@ export function lowerTemplate(
   intrinsic: (node: ts.Identifier, name: string) => boolean,
   symbol: (node: ts.Node) => ts.Symbol,
   refuse: Refuse,
+  eventSymbols: ReadonlyMap<ts.Symbol, string>,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -157,7 +159,8 @@ export function lowerTemplate(
     current: ts.Symbol;
     index?: ts.Symbol;
     candidate?: ts.Symbol;
-    child?: { verbs: ts.Symbol; name: string; owner: string };
+    textForm?: string;
+    child?: { verbs: ts.Symbol; name: string; method: string; owner: string };
   };
 
   function scalar(expression: ts.Expression, scope: Scope): Value {
@@ -250,6 +253,19 @@ export function lowerTemplate(
       };
     }
     if (
+      ts.isElementAccessExpression(expression) &&
+      ts.isNumericLiteral(expression.argumentExpression) &&
+      /^(?:0|[1-9][0-9]{0,3})$/.test(expression.argumentExpression.text)
+    ) {
+      return {
+        op: "get",
+        args: [
+          scalar(expression.expression, scope),
+          expression.argumentExpression.text,
+        ],
+      };
+    }
+    if (
       ts.isPropertyAccessExpression(expression) &&
       ["__proto__", "constructor", "prototype"].includes(expression.name.text)
     ) {
@@ -294,12 +310,12 @@ export function lowerTemplate(
       !ts.isPropertyAccessExpression(expression) ||
       !ts.isIdentifier(expression.expression) ||
       symbol(expression.expression) !== (scope.child?.verbs ?? boundVerbs) ||
-      (scope.child && expression.name.text !== scope.child.name) ||
-      !Object.hasOwn(actions, expression.name.text)
+      (scope.child && expression.name.text !== scope.child.method) ||
+      !Object.hasOwn(actions, scope.child?.name ?? expression.name.text)
     ) {
       return refuse(expression, "Bind a declared exported verb");
     }
-    return expression.name.text;
+    return scope.child?.name ?? expression.name.text;
   }
 
   function childNode(
@@ -321,10 +337,19 @@ export function lowerTemplate(
       !intrinsic(call.expression, "childPattern") || call.arguments.length !== 3
     ) return refuse(opening, "Use a declared childPattern component");
     const [action, owner, render] = call.arguments;
+    const actionName = ts.isStringLiteral(action)
+      ? (name.getSourceFile() === call.getSourceFile()
+        ? action.text
+        : undefined)
+      : ts.isIdentifier(action) &&
+          symbol(action).valueDeclaration?.getSourceFile() ===
+            call.getSourceFile()
+      ? eventSymbols.get(symbol(action))
+      : undefined;
     if (
-      !ts.isStringLiteral(action) || !ts.isStringLiteral(owner) ||
-      !Object.hasOwn(verbs, action.text) ||
-      verbs[action.text].args[owner.text]?.type !== "string" ||
+      !actionName || !ts.isStringLiteral(owner) ||
+      !Object.hasOwn(verbs, actionName) ||
+      verbs[actionName].args[owner.text]?.type !== "string" ||
       !ts.isArrowFunction(render) || ts.isBlock(render.body) ||
       render.parameters.length !== 2 ||
       !ts.isIdentifier(render.parameters[0].name) ||
@@ -380,14 +405,15 @@ export function lowerTemplate(
       child: {
         site: name.text,
         collection,
-        verb: action.text,
+        verb: actionName,
         owner: owner.text,
       },
       item: node(render.body, {
         current: symbol(render.parameters[0].name),
         child: {
           verbs: symbol(render.parameters[1].name),
-          name: action.text,
+          name: actionName,
+          method: ts.isIdentifier(action) ? symbol(action).name : actionName,
           owner: owner.text,
         },
       }),
@@ -548,16 +574,44 @@ export function lowerTemplate(
           : value
           ? scalar(value, scope)
           : refuse(initializer, "Use a static or scalar-bound attribute");
-        if (name === "href" && !localLink(attrs.href)) {
-          return refuse(
-            attribute,
-            "Template links must target the current workspace",
-          );
-        }
       }
+    }
+    const external = attrs.href && typeof attrs.href === "object" &&
+      "slot" in attrs.href && attrs.href.slot === "safeUrl" &&
+      presentation === "topics" && tag === "a" &&
+      attrs["data-external-link"] === "" && attrs.target === "_blank" &&
+      attrs.rel === "noopener noreferrer";
+    if (
+      attrs.href !== undefined && !localLink(attrs.href) && !external ||
+      !external && (attrs.target !== undefined || attrs.rel !== undefined ||
+          attrs["data-external-link"] !== undefined)
+    ) {
+      return refuse(
+        opening,
+        "Use a workspace link or a checked archival Web link",
+      );
     }
     if (item && !key) {
       return refuse(opening, "A mapped template item requires key={row.$key}");
+    }
+    if (
+      tag === "cf-input" &&
+      (!scope.textForm || typeof attrs.name !== "string" ||
+        actions[scope.textForm].args[attrs.name]?.type !== "string" ||
+        Object.entries(attrs).some(([name, value]) =>
+          !/^(?:name|type|required|disabled|class|id|aria-[a-z-]+)$/.test(
+            name,
+          ) ||
+          (name === "type" ? value !== "text" : typeof value === "object")
+        ) || ts.isJsxElement(expression))
+    ) {
+      return refuse(
+        opening,
+        "Bind a self-closing cf-input to a text argument of an exported form verb",
+      );
+    }
+    if (tag === "form") {
+      scope = { ...scope, textForm: action?.local ? undefined : action?.verb };
     }
     const children: TemplateNode[] = [];
     for (
@@ -662,6 +716,7 @@ export function lowerTemplate(
       tag,
       attrs,
       children,
+      ...(tag === "cf-input" ? { field: attrs.name as string } : {}),
       ...(action ? { action } : {}),
     };
     if (tag === "form" && action) {
@@ -674,7 +729,7 @@ export function lowerTemplate(
           }
           if (
             child.tag === "input" || child.tag === "textarea" ||
-            child.tag === "select"
+            child.tag === "select" || child.tag === "cf-input"
           ) {
             const field = child.attrs.name;
             if (

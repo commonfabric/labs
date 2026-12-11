@@ -4,9 +4,11 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Lunch Poll and Home browser parity](development/performance/2026-12-10-compiled-row-lunch-home-parity.md) — 2026-12-10, original and compiled screenshot comparison and authority gaps.
 - [FabriChat and Topics authored screens](development/performance/2026-12-10-compiled-row-chat-topics-ui.md) — 2026-12-10, authored browser screens and a public search pressure run.
 - [Authored Lunch Poll and Home screens](development/performance/2026-12-10-compiled-row-authored-ui.md) — 2026-12-10, source templates, browser parity, first frames and the delayed vote run.
 - [Indexed rows and identifier-only documents on four compiled workloads](development/performance/2026-12-10-compiled-row-matched-storage.md) — 2026-12-10, paired offline storage measurements and their limits at Gate A.
+- [Loading a public Topics capture into the parity board](development/2026-12-10-compiled-row-topics-capture.md) — 2026-12-10, 4,222-topic import, visible discussion, indexed reads and limits of the rewrite.
 - [External catalogs and two installed patterns](development/2026-12-10-compiled-row-live-catalog.md) — 2026-12-10, authored screens, row-bound children and a receipt-preserving Lunch upgrade.
 - [Local cutover decisions and effect recovery](development/2026-12-10-compiled-row-recovery-and-cutover.md) — 2026-12-10, private staging, both cutover decisions, operator counts and effect restore.
 - [Installing a fifth authored pattern after startup](development/2026-12-10-compiled-row-live-install.md) — 2026-12-10, hot installation, generated forms, offline schema upgrade and native backup verification.

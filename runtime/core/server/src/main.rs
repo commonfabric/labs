@@ -711,6 +711,11 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             "src/render/installed.js",
             "text/javascript",
         ),
+        (
+            "/src/bindings/text-field.js",
+            "src/bindings/text-field.js",
+            "text/javascript",
+        ),
         ("/style.css", "style.css", "text/css"),
         ("/wasm-worker.js", "wasm-worker.js", "text/javascript"),
     ] {
@@ -719,6 +724,13 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             (mime, Bytes::from(std::fs::read(client.join(file))?)),
         );
     }
+    assets.insert(
+        "/src/bindings/cf-input.js".to_owned(),
+        (
+            "text/javascript",
+            Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/row-cf-input.js"))),
+        ),
+    );
     let shell = std::fs::read_to_string(client.join("index.html"))?;
     assets.insert(
         "/".into(),

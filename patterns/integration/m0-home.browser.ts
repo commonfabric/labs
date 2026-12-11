@@ -128,6 +128,27 @@ async function showProfile(page: Page) {
   await waitForText(page, "#home-profile-summary", profileName);
 }
 
+async function screenshotAfterTabAnimation(page: Page, path: string) {
+  await page.evaluate(async () => {
+    const roots: (Document | ShadowRoot)[] = [document];
+    const animations = new Set<Animation>();
+    for (const root of roots) {
+      for (const animation of root.getAnimations()) {
+        if (animation.effect?.getTiming().iterations !== Infinity) {
+          animations.add(animation);
+        }
+      }
+      for (const element of root.querySelectorAll("*")) {
+        if (element.shadowRoot) roots.push(element.shadowRoot);
+      }
+    }
+    await Promise.allSettled(
+      [...animations].map((animation) => animation.finished),
+    );
+  });
+  await page.screenshot(path);
+}
+
 /** Setup uses the trusted profile action and the UI's managed-space API. */
 async function seedExistingHome(page: Page) {
   await clickCfButton(page, 'cf-tab[value="profile"]');
@@ -254,7 +275,16 @@ if (import.meta.main) {
       identity,
       scenario === "existing" ? spaceName : null,
       async (page, screen) => {
-        if (scenario === "existing") await showProfile(page);
+        const prefix = Deno.env.get("CF_M0_PARITY_SCREENSHOT");
+        if (prefix) {
+          await screenshotAfterTabAnimation(page, `${prefix}-spaces.png`);
+        }
+        if (scenario === "existing") {
+          await showProfile(page);
+          if (prefix) {
+            await screenshotAfterTabAnimation(page, `${prefix}-profile.png`);
+          }
+        }
         return screen;
       },
     );

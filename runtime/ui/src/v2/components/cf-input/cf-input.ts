@@ -1,11 +1,10 @@
-import { stringSchema } from "@commonfabric/runner/schemas";
 import type { CellHandle } from "@commonfabric/runtime-client";
-import { css, html } from "lit";
+import { css, html, noChange } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
+import { live } from "lit/directives/live.js";
 
 import { BaseElement } from "../../core/base-element.ts";
-import { createStringCellController } from "../../core/cell-controller.ts";
 import { createFormFieldController } from "../../core/form-field-controller.ts";
 import type { InputTimingOptions } from "../../core/input-timing-controller.ts";
 import {
@@ -13,6 +12,21 @@ import {
   type CFTheme,
   type ComponentSize,
 } from "../theme-context.ts";
+import {
+  type InputControllerFactory,
+  portableInputController,
+  type TextHandle,
+} from "./text-handle.ts";
+
+let controllerFactory = portableInputController;
+
+/** Registers the same input with the host's value controller. */
+export function registerCFInput(factory?: InputControllerFactory): void {
+  if (!globalThis.customElements.get("cf-input")) {
+    controllerFactory = factory ?? portableInputController;
+    globalThis.customElements.define("cf-input", CFInput);
+  }
+}
 
 /**
  * CFInput - Enhanced input field with support for various types, validation patterns, and reactive data binding
@@ -422,10 +436,19 @@ export class CFInput extends BaseElement {
   private _input: HTMLInputElement | null = null;
   private _generatedAriaLabel: string | null = null;
   #internals: ElementInternals;
-  private _cellController = createStringCellController(this, {
+  private _composing = false;
+  private _syncAfterComposition = false;
+
+  @property({ attribute: false })
+  accessor textHandle: TextHandle | undefined = undefined;
+
+  private _cellController = controllerFactory(this, {
     timing: {
       strategy: "debounce",
       delay: 300,
+    },
+    onSync: () => {
+      if (this._composing) this._syncAfterComposition = true;
     },
     onChange: (newValue: string, oldValue: string) => {
       // cf-change is emitted via timing controller to honor timingStrategy
@@ -581,9 +604,10 @@ export class CFInput extends BaseElement {
     super.willUpdate(changedProperties);
 
     // If the value property itself changed (e.g., switched to a different cell)
-    if (changedProperties.has("value")) {
-      // Bind the new cell first so getValue() returns the new value
-      this._cellController.bind(this.value, stringSchema);
+    if (changedProperties.has("value") || changedProperties.has("textHandle")) {
+      // Bind first so the form captures the new value as its reset baseline.
+      this._cellController.bind(this.textHandle ?? this.value);
+      if (this._composing) this._syncAfterComposition = true;
       // Then clear buffer - this captures the new cell's value as baseline for reset/dirty
       this._formField.clearBuffer();
     }
@@ -591,11 +615,13 @@ export class CFInput extends BaseElement {
 
   override updated(changedProperties: Map<string, any>) {
     super.updated(changedProperties);
+    if (!this._composing) this._syncInternals();
 
     // If value changed, ensure the DOM input is synchronized. A script cannot
     // set a file input's value, so render() leaves it unbound and so does this.
     if (
-      changedProperties.has("value") && this.input && this.type !== "file"
+      changedProperties.has("value") && !this._composing && this.input &&
+      this.type !== "file"
     ) {
       const currentValue = this.getValue();
       if (this.input.value !== currentValue) {
@@ -637,7 +663,7 @@ export class CFInput extends BaseElement {
     this._input = this.shadowRoot?.querySelector("input") || null;
 
     // Bind the initial value to the cell controller
-    this._cellController.bind(this.value, stringSchema);
+    this._cellController.bind(this.textHandle ?? this.value);
 
     // Update timing options to match current properties
     this._cellController.updateTimingOptions({
@@ -666,7 +692,11 @@ export class CFInput extends BaseElement {
     const validationClass = this.getValidationClass();
 
     // For file inputs, we can't set the value programmatically
-    const inputValue = this.type === "file" ? undefined : this.getValue();
+    const inputValue = this._composing
+      ? noChange
+      : this.type === "file"
+      ? ifDefined(undefined)
+      : live(this.getValue());
 
     // The host element carries the ARIA role and tabindex for accessibility.
     // The inner input is removed from the sequential tab order; when the host
@@ -679,7 +709,7 @@ export class CFInput extends BaseElement {
         data-cf-input
         class="${validationClass}"
         placeholder="${ifDefined(this.placeholder || undefined)}"
-        .value="${ifDefined(inputValue)}"
+        .value="${inputValue}"
         ?disabled="${this.disabled}"
         ?readonly="${this.readonly}"
         ?required="${this.required}"
@@ -700,6 +730,8 @@ export class CFInput extends BaseElement {
         list="${ifDefined(this.list || undefined)}"
         ?spellcheck="${this.spellcheck}"
         @input="${this._handleInput}"
+        @compositionstart="${this._handleCompositionStart}"
+        @compositionend="${this._handleCompositionEnd}"
         @change="${this._handleChange}"
         @focus="${this._handleFocus}"
         @blur="${this._handleBlur}"
@@ -712,6 +744,7 @@ export class CFInput extends BaseElement {
   }
 
   private _handleInput(event: Event) {
+    if (this._composing || (event as InputEvent).isComposing) return;
     const input = event.target as HTMLInputElement;
     const oldValue = this.getValue();
 
@@ -723,6 +756,7 @@ export class CFInput extends BaseElement {
       this.setValue("");
     }
 
+    this._syncInternals();
     // Emit cf-input event directly for non-cell interop
     this.emit("cf-input", {
       value: this.type === "file" ? "" : input.value,
@@ -733,6 +767,7 @@ export class CFInput extends BaseElement {
   }
 
   private _handleChange(event: Event) {
+    if (this._composing) return;
     const input = event.target as HTMLInputElement;
 
     // Update value through form field controller
@@ -743,6 +778,27 @@ export class CFInput extends BaseElement {
     } else {
       this.setValue("");
     }
+  }
+
+  private _handleCompositionStart() {
+    this._composing = true;
+    this._syncAfterComposition = false;
+  }
+
+  private _handleCompositionEnd(event: CompositionEvent) {
+    this._composing = false;
+    if (this._syncAfterComposition && this.input && this.type !== "file") {
+      this.input.value = this.getValue();
+      this._syncInternals();
+      this.requestUpdate();
+    } else {
+      this._handleInput(event);
+    }
+    this._syncAfterComposition = false;
+  }
+
+  formResetCallback(): void {
+    this.textHandle?.reset();
   }
 
   private _handleFocus(_event: Event) {
@@ -772,7 +828,15 @@ export class CFInput extends BaseElement {
     });
 
     // Special handling for Enter key
-    if (event.key === "Enter") {
+    if (
+      event.key === "Enter" && !event.isComposing && !this._composing &&
+      event.keyCode !== 229
+    ) {
+      if (this.textHandle) {
+        event.preventDefault();
+        this._cellController.flush?.();
+        this._syncInternals();
+      }
       this.emit("cf-submit", {
         value: this.getValue(),
         name: this.name,

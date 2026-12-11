@@ -56,6 +56,54 @@ independent reader observes the updates and reloads the persisted result. For a
 Checklist artifact without an authored template, add `--generic` to exercise the
 generated forms.
 
+The authored Checklist form uses the registered Common Fabric `cf-input` through
+a local text draft handle. The event goes through the normal authorized verb
+request. An accepted event resets the same mounted input, including when the
+committed default is already empty. The form defers submission during IME
+composition. This binding covers a named text argument on an exported form verb.
+Display bindings to durable cells, private labels, and other registered
+components require additional contracts.
+
+The original component and its Lit dependencies arrive in a separate lazy
+bundle. The server build checks that its source graph excludes the full runner,
+HTML renderer, and runtime client. The installed-pattern browser test visits the
+four default demo screens before asserting that opening Checklist fetches the
+optional component.
+
+## Row-owned child
+
+`Owned items` and `Personal queue` import the same
+[Item child module](../../row-patterns/samples/owned-item.child.tsx). It
+declares its own handler and renders a button over the kept row's binding. Each
+parent binds the handler to its own relation and chooses the exported verb name.
+The server verifies one issuer-scoped put and any scalar reads of the same row.
+The browser sends a signed actor-, site-, and row-bound capability. The store
+checks the current issuer and injects the owner argument within the transaction.
+
+With a disposable server started with `--operator-dir /path/to/operator`,
+compile and install both samples from the repository root.
+
+```sh
+for sample in owned-items personal-queue; do
+  deno run --frozen --allow-read --allow-env base/pattern-compiler/src/cli.ts \
+    --artifact "row-patterns/samples/$sample.tsx" \
+    "row-patterns/samples/$sample.lock.json" "$sample" |
+    curl -fsS --unix-socket /path/to/operator/install.sock \
+      -H 'Content-Type: application/json' --data-binary @- \
+      "http://localhost/spaces/default/install/$sample"
+done
+node runtime/row-client/test/owned-items.cjs http://127.0.0.1:17367/ --reuse
+```
+
+The smoke checks keyed DOM identity across reorder, same-owner neighbor
+substitution, unbound dispatch, cross-actor and cross-parent refusal, and one
+accepted child change in each parent. This slice uses an identity-preserving
+projection of an issuer-owned source relation. General materialized `Kept`
+operators, separate child-state relations and lifecycle, independently deployed
+child plans, nested child imports, and trusted gesture evidence are outside this
+path. The source viewer displays the exact parent and imported child texts from
+the installed compiler artifact.
+
 ## Templates and Topics search
 
 All four workloads declare their screens in the same TSX sources that define
@@ -118,3 +166,7 @@ This is a loopback diagnostic of the compiled host. It exercises the local
 session authority and requested SQLite sync configuration. The raw results keep
 reference stable-media qualification, production CFC parity, a history sweep and
 a matched current-runtime control outside the run.
+
+Opening a Topics card updates the local fragment to `#topics?number=N`.
+Reloading the page, following that link from another local browser, or using
+Back reopens the topic through the ordinary authorized detail read.

@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from http_acceptance import running_server
 
+ROOT = Path(__file__).resolve().parents[4]
 POLL = "//default/row-id-6c756e63685f706f6c6c"
 HOME = "//default/home"
 
@@ -98,7 +99,7 @@ def check(server, mount):
         poll = next(row for row in summary["instances"] if row["workload"] == "lunch_poll")
         assert poll["revision"] == committed["revision"] and poll["rows"] == 12
         standalone = subprocess.check_output(
-            ["deno", "task", "--cwd", "runtime/state-inspector", "inspect",
+            ["deno", "task", "--cwd", str(ROOT / "runtime/state-inspector"), "inspect",
              "summary", database, "--json"],
             text=True,
         )

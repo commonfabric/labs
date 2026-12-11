@@ -44,3 +44,6 @@ for cast and recast are independent. A median requires 30 samples of a kind and
 a 95th percentile requires 300. Each sample contains one gesture. The driver
 covers one history size and does not have a verified stable-media confirmation
 at the author.
+
+Set `CF_M0_PARITY_SCREENSHOT` to an output PNG path to capture the author's 1024
+× 768 baseline after the seeded votes are visible and before timing.

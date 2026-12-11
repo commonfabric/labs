@@ -2,17 +2,12 @@ import {
   handler,
   type Kept,
   pattern,
-  type PerSpace,
-  type Statement,
   UI,
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
-  childPattern,
   compareRowKeys,
   compositeKey,
-  type Integer,
-  type LocalRelation,
   requestId,
   require,
   rowKey,
@@ -20,26 +15,13 @@ import {
   template,
 } from "@commonfabric/pattern-language/prototype";
 
-interface Task extends Statement {
-  title: string;
-  position: Integer;
-  done: boolean;
-}
-
-interface Board {
-  items: PerSpace<LocalRelation<Task, "issuer", "issuer">>;
-}
-
-interface ItemView {
-  $key: string;
-  title: string;
-  done: boolean;
-}
-
-interface ButtonArgs {
-  id: string;
-  done: boolean;
-}
+import {
+  type Board,
+  type ButtonArgs,
+  Item,
+  type ItemView,
+  setDone,
+} from "./owned-item.child.tsx";
 
 interface Move {
   id: string;
@@ -55,20 +37,6 @@ interface Visible {
   items: Kept<ItemView[]>;
 }
 
-const Item = childPattern(
-  "setDone",
-  "id",
-  (item: ItemView, verbs: { setDone: Verb<{ done: boolean }> }) => (
-    <article className="panel">
-      <h3>{item.title}</h3>
-      <p>{item.done ? "Completed" : "Open"}</p>
-      <button type="button" onClick={() => verbs.setDone({ done: !item.done })}>
-        {item.done ? "Reopen" : "Complete"}
-      </button>
-    </article>
-  ),
-);
-
 const add = handler<{ title: string }, Board>(
   (event, { items }, { issuer }) => {
     const title = event.title.trim();
@@ -80,14 +48,6 @@ const add = handler<{ title: string }, Board>(
     });
   },
 );
-
-const setDone = handler<ButtonArgs, Board>((event, { items }) => {
-  items.putKey(event.id, {
-    title: items.field(event.id, "title")!,
-    position: items.field(event.id, "position")!,
-    done: event.done,
-  });
-});
 
 const move = handler<Move, Board>((event, { items }) => {
   items.putKey(event.id, {

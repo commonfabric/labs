@@ -12,6 +12,14 @@ fn main() {
         "base/pattern-language/src/prototype.ts",
         "base/pattern-language/deno.jsonc",
         "row-patterns/deno.jsonc",
+        "row-patterns/playable",
+        "runtime/row-client/src/bindings/cf-input-entry.ts",
+        "runtime/ui/src/v2/core",
+        "runtime/ui/src/v2/styles",
+        "runtime/ui/src/v2/components/cf-input",
+        "runtime/ui/src/v2/components/form/form-context.ts",
+        "runtime/ui/src/v2/components/theme-context.ts",
+        "runtime/ui/deno.jsonc",
         "deno.jsonc",
         "deno.lock",
         "mise.toml",
@@ -23,6 +31,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PATH");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    bundle_text_input(&repository, &out_dir);
     let catalog_path = repository.join("row-patterns/playable/catalog.json");
     println!("cargo:rerun-if-changed={}", catalog_path.display());
     let mut catalog: Vec<serde_json::Value> =
@@ -113,4 +122,39 @@ fn main() {
         serde_json::to_vec(&catalog).expect("Encode demo catalog"),
     )
     .expect("Write demo catalog");
+}
+
+fn bundle_text_input(repository: &std::path::Path, out_dir: &std::path::Path) {
+    let output = Command::new("deno")
+        .current_dir(repository)
+        .args([
+            "bundle",
+            "--platform=browser",
+            "--minify",
+            "--sourcemap=external",
+            "--frozen-lockfile",
+            "--output",
+        ])
+        .arg(out_dir.join("row-cf-input.js"))
+        .arg("runtime/row-client/src/bindings/cf-input-entry.ts")
+        .output()
+        .expect("Bundle the optional registered row text input");
+    assert!(
+        output.status.success(),
+        "Row text input bundle failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let map: serde_json::Value = serde_json::from_slice(
+        &fs::read(out_dir.join("row-cf-input.js.map")).expect("Read bundle map"),
+    )
+    .expect("Parse bundle map");
+    for source in map["sources"].as_array().expect("Read bundle source list") {
+        let path = source.as_str().expect("Read bundle source path");
+        assert!(
+            !["/runtime-client/", "/runner/", "/html/"]
+                .iter()
+                .any(|prefix| path.contains(prefix)),
+            "Full runtime dependency in component bundle: {path}"
+        );
+    }
 }

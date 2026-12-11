@@ -118,33 +118,13 @@ export default pattern<Home, Output>((
   activateRoom: activate({ rooms, privateRooms, activations }),
   addRoom: add({ rooms, privateRooms }),
   [UI]: template((view: Visible, verbs: Verbs) => (
-    <div className="columns">
-      <section className="panel">
-        <h2>Your profile</h2>
-        <form className="form" onSubmit={submit(verbs.editProfile)}>
-          <label className="field">
-            Name<input
-              name="name"
-              maxLength={80}
-              required
-              value={view.profile?.name ?? ""}
-            />
-          </label>
-          <label className="field">
-            Bio<textarea
-              name="bio"
-              maxLength={500}
-              value={view.profile?.bio ?? ""}
-            />
-          </label>
-          <button type="submit" className="primary">Save profile</button>
-        </form>
-        <p className="meta" data-reader-only="">
-          {view.profile?.name ?? "No profile has been set."}
-        </p>
-      </section>
+    <div className="columns home-columns">
       <section className="panel">
         <h2>Rooms</h2>
+        <p className="meta">
+          Open the shared General room or create a personal room only you can
+          open.
+        </p>
         {view.rooms.map((room) => (
           <div key={room.$key} className="room">
             <h3>{room.title}</h3>
@@ -186,6 +166,30 @@ export default pattern<Home, Output>((
           </label>
           <button type="submit" className="primary">Create private room</button>
         </form>
+      </section>
+      <section className="panel">
+        <h2>Your profile</h2>
+        <form className="form" onSubmit={submit(verbs.editProfile)}>
+          <label className="field">
+            Name<input
+              name="name"
+              maxLength={80}
+              required
+              value={view.profile?.name ?? ""}
+            />
+          </label>
+          <label className="field">
+            Bio<textarea
+              name="bio"
+              maxLength={500}
+              value={view.profile?.bio ?? ""}
+            />
+          </label>
+          <button type="submit" className="primary">Save profile</button>
+        </form>
+        <p className="meta" data-reader-only="">
+          {view.profile?.name ?? "No profile has been set."}
+        </p>
       </section>
     </div>
   )),

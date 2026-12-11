@@ -96,7 +96,7 @@ fn escape(text: &str) -> String {
 
 pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Result<Html<String>> {
     let requested = name.clone();
-    let (title, text, file, digest) = app
+    let (title, text, file, digest, modules) = app
         .with_store(move |db| {
             let source = active(db, &requested)?;
             let text = source
@@ -111,11 +111,21 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
                     .clone()
                     .unwrap_or_else(|| format!("{requested} (installed source)")),
                 source.digest.clone(),
+                source.display["sourceModules"].clone(),
             ))
         })
         .await?;
     let title = escape(&title);
     let file = escape(&file);
+    use std::fmt::Write;
+    let mut bundle = String::new();
+    for (name, source) in modules.as_object().into_iter().flatten() {
+        if let Some(source) = source.as_str() {
+            write!(&mut bundle, "<section><h2>{}</h2><pre tabindex=\"0\" data-source-module><code>{}</code></pre></section>",
+                escape(name), escape(source).replace('\r', "&#13;"))
+                .expect("write HTML string");
+        }
+    }
     Ok(Html(format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -123,7 +133,7 @@ pub(crate) async fn show(State(app): State<App>, Path(name): Path<String>) -> Re
 <body><main class="pattern-file"><nav><a href="../#{name}">Open {title}</a> · <a href="../plans/{name}.json">Compiled row plan</a></nav>
 <h1>{title} pattern source</h1><p><code>{file}</code></p>
 <details><summary>Plan SHA-256</summary><code>{digest}</code></details>
-<pre tabindex="0" aria-label="TypeScript pattern source"><code>{}</code></pre></main></body></html>"#,
-        escape(&text)
+<pre tabindex="0" aria-label="TypeScript pattern source"><code>{}</code></pre>{bundle}</main></body></html>"#,
+        escape(&text).replace('\r', "&#13;")
     )))
 }

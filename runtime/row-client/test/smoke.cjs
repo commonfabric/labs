@@ -178,9 +178,14 @@ async function verifyReader(browser) {
     await page.getByLabel("Search topics", { exact: true }).fill("collect sug");
     await btn(page, "Search").click();
     await page.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
-    assert.deepEqual(await page.locator(".topic-link").allTextContents(), [
-      "#1 Lunch venue shortlist",
-    ]);
+    assert.deepEqual(
+      await page.locator(".topic-link").evaluateAll((items) =>
+        items.map((item) => item.getAttribute("aria-label"))
+      ),
+      [
+        "#1 Lunch venue shortlist",
+      ],
+    );
     await open(page, "fabrichat");
     await page.getByText("Lunch at twelve?", { exact: true }).waitFor();
     assert.equal(await btn(page, "Send message").count(), 0);
@@ -248,8 +253,9 @@ async function verifyOfflineRoleChange(browser) {
   });
   const failures = [];
   try {
+    const viewport = out ? { width: 1024, height: 768 } : undefined;
     const pages = await Promise.all(
-      [browser.newContext(), browser.newContext(), browser.newContext()].map(
+      Array.from({ length: 3 }, () => browser.newContext({ viewport })).map(
         async (context) => (await context).newPage(),
       ),
     );
@@ -290,6 +296,10 @@ async function verifyOfflineRoleChange(browser) {
     }
     const observerReads = pages.map((page) => viewRequests.get(page).length);
     console.log("Three distinct browser actors");
+    assert.equal(
+      await a.getByRole("region", { name: "Top choice" }).count(),
+      0,
+    );
     await joinConfirmed(a, "Rina");
     let releaseCast;
     const holdCast = new Promise((resolve) => {
@@ -307,6 +317,8 @@ async function verifyOfflineRoleChange(browser) {
       committedCastId = await heldCast(a, "Like Salad", "green");
       await source(a, "prediction");
       await first(a, "Salad");
+      await a.getByRole("region", { name: "Top choice" })
+        .getByRole("heading", { name: "Salad", exact: true }).waitFor();
       const wasm = Number(
         await a.locator("#content").getAttribute("data-wasm-evaluations"),
       );
@@ -503,6 +515,8 @@ async function verifyOfflineRoleChange(browser) {
       "Three browsers agree after recast and an exact-ID retry of a committed neutral vote",
     );
     await joinConfirmed(c, "Cam");
+    await a.getByRole("region", { name: "Poll details" })
+      .getByText("3 joined · 10 options", { exact: true }).waitFor();
     await committedCast(
       a,
       "Like Tacos",
@@ -753,9 +767,14 @@ async function verifyOfflineRoleChange(browser) {
     await c.getByLabel("Search topics", { exact: true }).fill("collect sug");
     await btn(c, "Search").click();
     await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
-    assert.deepEqual(await c.locator(".topic-link").allTextContents(), [
-      "#1 Lunch venue shortlist",
-    ]);
+    assert.deepEqual(
+      await c.locator(".topic-link").evaluateAll((items) =>
+        items.map((item) => item.getAttribute("aria-label"))
+      ),
+      [
+        "#1 Lunch venue shortlist",
+      ],
+    );
     await btn(c, "Clear search").click();
     await c.getByRole("button", { name: /Friday team schedule/ }).waitFor();
     console.log(
@@ -781,13 +800,11 @@ async function verifyOfflineRoleChange(browser) {
       }
       await submit("addReference", { sourceId: "[52]", targetId: "[1]" });
     });
-    await c.locator(".topic-link").filter({ hasText: "#52 Window fixture 52" })
-      .click();
+    await c.getByRole("button", { name: "#52 Window fixture 52" }).click();
     assert.equal(await c.locator(".topic-link").count(), 50);
     assert.equal(
-      await c.locator(".topic-link").filter({
-        hasText: "#1 Lunch venue shortlist",
-      }).count(),
+      await c.locator('.topic-link[aria-label="#1 Lunch venue shortlist"]')
+        .count(),
       0,
     );
     await c.locator(".text-button").filter({
@@ -813,9 +830,14 @@ async function verifyOfflineRoleChange(browser) {
     await a.getByLabel("Description").fill("Bring water.");
     await btn(a, "File topic").click();
     await c.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
-    assert.deepEqual(await c.locator(".topic-link").allTextContents(), [
-      "#53 Picnicnote for Saturday",
-    ]);
+    assert.deepEqual(
+      await c.locator(".topic-link").evaluateAll((items) =>
+        items.map((item) => item.getAttribute("aria-label"))
+      ),
+      [
+        "#53 Picnicnote for Saturday",
+      ],
+    );
     assert.equal(searchPaths.length, 1);
     assert.ok(searchPaths[0].endsWith("/api/search/subscribe"));
     await btn(c, "Clear search").click();

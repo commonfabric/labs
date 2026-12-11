@@ -226,6 +226,17 @@ impl<'a> Verifier<'a> {
                     require(&types, *value, Type::String)?;
                     Type::Int
                 }
+                Operation::StringReplace {
+                    source,
+                    needle,
+                    replacement,
+                    ..
+                } => {
+                    for operand in [source, needle, replacement] {
+                        require(&types, *operand, Type::String)?;
+                    }
+                    Type::String
+                }
                 Operation::Loop { initial, body } => {
                     self.loop_arguments(&types, initial, &body.parameters)?;
                     self.block(

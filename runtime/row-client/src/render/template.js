@@ -15,6 +15,7 @@ const nodes = new Set([
   "a",
   "article",
   "button",
+  "cf-input",
   "div",
   "form",
   "h2",
@@ -72,6 +73,23 @@ function read(value, scope, candidate) {
   }
 }
 
+function permittedLink(value, element) {
+  if (typeof value !== "string") return false;
+  if (value.startsWith("#")) return true;
+  if (
+    !element.hasAttribute("data-external-link") ||
+    element.getAttribute("target") !== "_blank" ||
+    element.getAttribute("rel") !== "noopener noreferrer"
+  ) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 function bindProperties(attributes, element, scope, old, keepInput = false) {
   for (const [name, value] of Object.entries(attributes)) {
     if (name === "value" && keepInput) continue;
@@ -81,9 +99,11 @@ function bindProperties(attributes, element, scope, old, keepInput = false) {
     else if (name === "value" && element.tagName === "TEXTAREA") {
       element.defaultValue = next ?? "";
     } else if (
-      name === "href" && (typeof next !== "string" || !next.startsWith("#"))
+      name === "href" && !permittedLink(next, element)
     ) {
-      throw new Error("Template links must target the current workspace");
+      throw new Error(
+        "The template link does not have a permitted destination",
+      );
     } else if (next == null) element.removeAttribute(name);
     else element.setAttribute(name, String(next));
     old.set(name, next);
@@ -97,7 +117,7 @@ function compileElement(template) {
   const { children, tag, attrs = {}, action, field } = template;
   for (const name of Object.keys(attrs)) {
     if (
-      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role)$/
+      !/^(?:aria-[a-z-]+|data-[a-z-]+|class|id|type|href|name|value|disabled|required|maxlength|role|target|rel)$/
         .test(name)
     ) {
       throw new Error(`Unsupported template attribute ${name}`);
@@ -133,7 +153,24 @@ function compileElement(template) {
     const releaseForm = tag === "form" && action?.local
       ? host.bindLocalForm?.(action.verb, () => element.reset())
       : undefined;
-    if (field) {
+    let textPort;
+    let pendingValue = "";
+    let disposed = false;
+    if (tag === "cf-input") {
+      // deno-lint-ignore cf-imports/no-inline-module-import -- Default screens do not load the optional text adapter.
+      import("../bindings/text-field.js").then(({ bindTextField }) => {
+        if (disposed) return;
+        textPort = bindTextField(element, {
+          write: (next) => host.setDraft(draftKey(), field, next),
+          reset() {
+            host.setDraft(draftKey(), field, undefined);
+            previousDraft = undefined;
+            return scope.defaults?.[field] ?? "";
+          },
+        });
+        textPort.publish(pendingValue);
+      }).catch(() => element.setAttribute("aria-invalid", "true"));
+    } else if (field) {
       element.addEventListener("compositionstart", () => {
         composing = true;
         const form = element.form;
@@ -229,7 +266,10 @@ function compileElement(template) {
         const draft = host.getDraft(draftKey(), field);
         if (draft !== previousDraft || fallback !== previousDefault) {
           const value = draft ?? fallback;
-          if (element.value !== value) element.value = value;
+          if (tag === "cf-input") {
+            pendingValue = value;
+            textPort?.publish(value);
+          } else if (element.value !== value) element.value = value;
           previousDraft = draft;
           previousDefault = fallback;
         }
@@ -243,6 +283,8 @@ function compileElement(template) {
       last: element,
       update,
       dispose() {
+        disposed = true;
+        textPort?.dispose();
         releaseForm?.();
         for (const child of childMounts) child.dispose();
         element.remove();

@@ -184,6 +184,17 @@ impl Writer {
                 self.byte(6)?;
                 self.id(id)
             }
+            Operation::StringReplace {
+                source,
+                needle,
+                replacement,
+                all,
+            } => {
+                self.byte(if *all { 11 } else { 10 })?;
+                self.id(source)?;
+                self.id(needle)?;
+                self.id(replacement)
+            }
             Operation::Loop { initial, body } => {
                 self.byte(7)?;
                 self.list(initial, Writer::id)?;
@@ -363,6 +374,12 @@ impl<'a> Reader<'a> {
                 condition: self.id()?,
                 yes: self.arm(depth + 1)?,
                 no: self.arm(depth + 1)?,
+            },
+            tag @ (10 | 11) => Operation::StringReplace {
+                source: self.id()?,
+                needle: self.id()?,
+                replacement: self.id()?,
+                all: tag == 11,
             },
             _ => return Err(Error::Encoding),
         })

@@ -10,6 +10,8 @@ function namedMessage(actor, message) {
   return {
     key,
     author: issuer === actor ? "You" : `Member ${issuer.slice(-8)}`,
+    shortAuthor: issuer === actor ? "Y" : issuer.slice(-2).toUpperCase(),
+    ownMessage: issuer === actor,
     text,
   };
 }
@@ -55,6 +57,51 @@ export function chatModel(
   };
 }
 
+const archiveWhen = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+function dateLabel(value) {
+  if (typeof value !== "number" && typeof value !== "string") return "";
+  const time = new Date(value);
+  return Number.isFinite(time.getTime()) ? archiveWhen.format(time) : "";
+}
+
+function topicSnippet(body) {
+  const text = typeof body === "string" ? body.replace(/\s+/g, " ").trim() : "";
+  const characters = Array.from(text);
+  return characters.length > 180
+    ? characters.slice(0, 179).join("") + "…"
+    : text;
+}
+
+function archivalLink(link) {
+  let safeUrl;
+  if (typeof link.url === "string") {
+    try {
+      const url = new URL(link.url);
+      if (
+        ["http:", "https:"].includes(url.protocol) && !url.username &&
+        !url.password
+      ) {
+        safeUrl = url.href;
+      }
+    } catch {
+      // Preserve non-Web addresses as readable text without activating them.
+    }
+  }
+  return {
+    $key: link.id,
+    linkLabel: link.label || link.url,
+    kind: link.kind || "",
+    safeUrl,
+    hasWebUrl: Boolean(safeUrl),
+    linkByline: [link.addedByName, dateLabel(link.addedAt)].filter(Boolean)
+      .join(" · "),
+  };
+}
+
 export function topicModel(
   view,
   { saving, selectedTopic, canWrite, search, topicDetail },
@@ -70,15 +117,15 @@ export function topicModel(
     $key: key,
   }));
   const loaded = topicDetail?.topic;
-  const matchingDetail = loaded?.key === selectedTopic ? loaded : undefined;
+  const matchingDetail = loaded?.key === selectedTopic && loaded
+    ? { ...loaded, $key: loaded.key }
+    : undefined;
   const waitingForDetail = topicDetail?.key === selectedTopic &&
     Boolean(topicDetail?.loading || topicDetail?.error);
-  const current = matchingDetail
-    ? { ...matchingDetail, $key: matchingDetail.key }
-    : waitingForDetail
-    ? undefined
-    : displayed.find(({ $key }) => $key === selectedTopic) ??
-      all.find(({ $key }) => $key === selectedTopic) ?? displayed[0];
+  const current = matchingDetail ??
+    displayed.find(({ $key }) => $key === selectedTopic) ??
+    all.find(({ $key }) => $key === selectedTopic) ??
+    (!waitingForDetail && !selectedTopic ? displayed[0] : undefined);
   const searchNotice = search?.error ??
     (search?.loading
       ? "Searching…"
@@ -98,10 +145,26 @@ export function topicModel(
     canWrite,
     emptyNotice: search ? "No matching topics." : "No topics have been filed.",
     hasTopics: displayed.length > 0,
-    rows: displayed.map((topic) => ({
-      ...item(topic),
-      selected: topic === current,
-    })),
+    rows: displayed.map((topic) => {
+      const count = topic.archive?.commentCount;
+      const comments = Number.isSafeInteger(count) && count >= 0
+        ? `${count} ${count === 1 ? "comment" : "comments"}`
+        : "";
+      const author = topic.archive?.authorName;
+      return {
+        ...item(topic),
+        badge: `#${topic.number}`,
+        cardTitle: topic.title,
+        snippet: topicSnippet(topic.body ?? topic.snippet),
+        cardMeta: [
+          comments,
+          author ? "by " + author : "",
+          dateLabel(topic.archive?.lastActivityAt),
+        ]
+          .filter(Boolean).join(" · "),
+        selected: topic.$key === current?.$key,
+      };
+    }),
     detail: [],
   };
   if (current) {
@@ -113,12 +176,38 @@ export function topicModel(
     const references = [...all, ...supplemental].filter(({ $key }) =>
       linked.has($key)
     ).map(item);
+    for (const mention of current.archive?.mentions ?? []) {
+      if (linked.has(mention.key)) continue;
+      linked.add(mention.key);
+      references.push(item({ ...mention, $key: mention.key }));
+    }
+    const backlinks = (current.archive?.backlinks ?? []).map((backlink) =>
+      item({ ...backlink, $key: backlink.key })
+    );
     const choices = all.filter(({ $key }) => $key !== key && !linked.has($key))
       .map(item);
     model.detail.push({
       key,
       title: item(current).label,
       body: current.body,
+      heading: current.title,
+      badge: `#${current.number}`,
+      byline: [
+        current.archive?.authorName
+          ? "Started by " + current.archive.authorName
+          : "",
+        dateLabel(current.archive?.createdAt),
+      ].filter(Boolean).join(" · "),
+      hasDiscussion: Array.isArray(current.archive?.comments),
+      comments: (current.archive?.comments ?? []).map((comment) => ({
+        $key: comment.id,
+        commentBody: comment.body,
+        commentAuthor: comment.authorName || "",
+        commentTime: dateLabel(comment.createdAt),
+      })),
+      archiveLinks: (current.archive?.links ?? []).map(archivalLink),
+      backlinks,
+      hasBacklinks: backlinks.length > 0,
       references,
       hasReferences: references.length > 0,
       canReference: canWrite && choices.length > 0,
@@ -134,13 +223,25 @@ export const authoredModels = {
   fabrichat(view, context) {
     const model = chatModel(view, context);
     const threads = model.threads.map((
-      { key, author, text, opened, replyLabel, replies },
+      {
+        key,
+        author,
+        shortAuthor,
+        ownMessage,
+        text,
+        opened,
+        replyLabel,
+        replies,
+      },
     ) => ({
       $key: key,
       author,
+      shortAuthor,
+      ownMessage,
       text,
       opened,
       replyLabel,
+      threadPreview: `Replying to: ${topicSnippet(text)}`,
       replies: replies.map(projected),
     }));
     return {
@@ -148,6 +249,7 @@ export const authoredModels = {
       hasMessages: model.hasMessages,
       messageLabel: model.send.label,
       threads,
+      threadPanel: threads.filter((thread) => thread.opened),
     };
   },
   topics(view, context) {
@@ -156,6 +258,14 @@ export const authoredModels = {
       $key: row.key,
       title: row.title,
       body: row.body,
+      heading: row.heading,
+      badge: row.badge,
+      byline: row.byline,
+      hasDiscussion: row.hasDiscussion,
+      comments: row.comments,
+      archiveLinks: row.archiveLinks,
+      backlinks: row.backlinks.map(projected),
+      hasBacklinks: row.hasBacklinks,
       references: row.references.map(projected),
       choices: row.addReference.choices.map(projected),
       hasReferences: row.hasReferences,
