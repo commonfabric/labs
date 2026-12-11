@@ -1524,9 +1524,10 @@ describe("cli piece parsing", () => {
       detachedOrigin: "system:origin.tsx",
       refresh: { status: "completed" },
     });
+    // Sent to the piece the address opens, as the receipt names it.
     expect(seen.requests[0]).toEqual({
       space: SPACE_DID,
-      piece: PIECE,
+      piece: SERVED_PIECE_ID,
       program,
       repository: "repo",
     });
@@ -1541,7 +1542,7 @@ describe("cli piece parsing", () => {
     );
     expect(seen.requests[1]).toEqual({
       space: SPACE_DID,
-      piece: PIECE,
+      piece: SERVED_PIECE_ID,
       program,
       repository: "repo",
       dangerouslyAllowIncompatibleSchema: true,
