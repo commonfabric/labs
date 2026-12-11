@@ -827,10 +827,6 @@ function showRetry(state) {
   showNotice("The server did not confirm this edit.", true, state.retry);
 }
 
-function roomLabel(view) {
-  return instance ? view.roomTitle ?? "Private room" : "General";
-}
-
 const items = itemRoutes(() => itemScope, request, render);
 
 function clearItems() {
@@ -1314,7 +1310,9 @@ function render() {
     : state.view;
   const saving = Boolean(pending || state.retry || !state.fresh);
   const busy = state.fresh && Boolean(pending);
-  const room = workload === "fabrichat" ? roomLabel(view) : undefined;
+  const room = instance && typeof view.roomTitle === "string"
+    ? view.roomTitle
+    : undefined;
   const signature = [
     view,
     saving,
@@ -1352,7 +1350,13 @@ function render() {
     filesAvailable: Boolean(
       fileControls && Array.isArray(view[fileControls.output]),
     ),
-    room,
+    authoredGroupedChoices:
+      installed?.descriptor.authoredGroupedChoices === true,
+    legacyRoomLabel: installed?.descriptor.authoredScopeLabel
+      ? undefined
+      : instance
+      ? room ?? "Private room"
+      : "General",
     instance,
     actor: actor?.id,
     canWrite: actor?.role === "writer",
@@ -1421,6 +1425,16 @@ function render() {
   mounted.update({
     view: installed.presentation ? installed.presentation(view, context) : view,
     referenceView: installed.descriptor.itemReferenceView ? view : undefined,
+    roomScoped: instance !== undefined,
+    roomTitle: room,
+    relatedKey: installed.descriptor.relatedCollection
+      ? related?.root
+      : undefined,
+    projectedView: view,
+    relatedView: state.fresh && installed.descriptor.relatedCollection
+      ? related?.view
+      : undefined,
+    attachmentDirectoryAvailable: context.filesAvailable,
     publicWindow: installed.descriptor.publicWindow
       ? view[installed.descriptor.publicWindow.window]
       : undefined,

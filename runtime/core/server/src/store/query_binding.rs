@@ -350,15 +350,13 @@ impl Provider {
     }
 }
 
-pub(super) fn count_natural_key(
+pub(super) fn natural_key_range(
     db: &Connection,
     workload: &str,
-    scope: &str,
     program: &Program,
     relation: &str,
     field: &str,
-    value: &Value,
-) -> Result<Option<usize>> {
+) -> Result<Option<RangeRead>> {
     let Some(Definition::Provider(provider)) = program.query_binding.as_deref() else {
         return Ok(None);
     };
@@ -369,7 +367,7 @@ pub(super) fn count_natural_key(
     {
         return Ok(None);
     }
-    provider.range(db, workload)?.count_public(db, scope, value)
+    Ok(Some(provider.range(db, workload)?))
 }
 
 pub(super) fn install_index(db: &Connection, name: &str, program: &Program) -> Result<()> {

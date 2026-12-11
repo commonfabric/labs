@@ -18,6 +18,12 @@ type Value =
   | { editorActive: true }
   | { op: "viewerIs"; value: Value }
   | { op: "viewerCanWrite" }
+  | { op: "scopeLabel"; base: string; unnamedRoom: string }
+  | { op: "attachmentDirectoryAvailable" }
+  | { op: "relatedIsSelected"; key: Value }
+  | { op: "relatedRootKey" }
+  | { op: "relatedRootText"; collection: string; field: string }
+  | { op: "relatedHasKey"; collection: string; field: string; key: Value }
   | { op: "textExcerpt"; value: Value; limit: number }
   | { op: "hasProjectedKey"; rows: Value; field: string; key: Value }
   | {
@@ -68,7 +74,8 @@ export type TemplateNode =
       | { searchHits: true }
       | { windowRows: true }
       | { referenceRows: "linked" | "choices" }
-      | ItemChildren;
+      | ItemChildren
+      | GroupedChoices;
     searchFields?: Record<string, SearchField>;
     parentField?: string;
     placementField?: string;
@@ -131,6 +138,17 @@ type ItemChildren = {
   pageSize: number;
   empty: string;
 };
+type GroupedChoices = {
+  op: "groupedChoices";
+  collection: string;
+  groupField: string;
+  group: Value;
+  valueField: string;
+  choices: string[];
+  mode: "present" | "available";
+  context: "view" | "related";
+};
+const groupedFields = ["$key", "group", "value", "count", "mine"];
 type SearchField = readonly [string, string, "text" | "count" | "dateTime"];
 const baseSearchFields = [
   "$key",
@@ -479,6 +497,81 @@ export function lowerTemplate(
         !scope.record
       ) {
         return { op: "viewerCanWrite" };
+      }
+      if (intrinsic(expression.expression, "scopeLabel")) {
+        if (
+          args.length !== 2 || !ts.isStringLiteral(first) ||
+          !ts.isStringLiteral(second) ||
+          !first.text || !second.text || first.text.length > 80 ||
+          second.text.length > 80
+        ) {
+          return refuse(expression, "Use two nonempty literal scope labels");
+        }
+        return { op: "scopeLabel", base: first.text, unnamedRoom: second.text };
+      }
+      if (
+        intrinsic(expression.expression, "attachmentDirectoryAvailable") &&
+        !args.length
+      ) {
+        return { op: "attachmentDirectoryAvailable" };
+      }
+      if (
+        intrinsic(expression.expression, "relatedIsSelected") &&
+        args.length === 1
+      ) {
+        return { op: "relatedIsSelected", key: scalar(first, scope) };
+      }
+      if (
+        intrinsic(expression.expression, "selectedRelatedRootKey") &&
+        !args.length
+      ) {
+        return { op: "relatedRootKey" };
+      }
+      const relatedField =
+        intrinsic(expression.expression, "selectedRelatedRootText") ||
+        intrinsic(expression.expression, "selectedRelatedHasKey");
+      if (relatedField) {
+        const membership = intrinsic(
+          expression.expression,
+          "selectedRelatedHasKey",
+        );
+        if (
+          args.length !== (membership ? 3 : 2) || !ts.isStringLiteral(first) ||
+          !outputs.has(first.text) || !ts.isStringLiteral(second)
+        ) {
+          return refuse(
+            expression,
+            "Read a declared projected text field of the related view",
+          );
+        }
+        const projection = outputs.get(first.text)!;
+        const entry = checker.getIndexTypeOfType(
+          projection,
+          ts.IndexKind.Number,
+        );
+        const field = entry && checker.getPropertyOfType(entry, second.text);
+        if (
+          !field || !field.valueDeclaration ||
+          !(checker.getTypeOfSymbolAtLocation(field, field.valueDeclaration)
+            .flags & ts.TypeFlags.String)
+        ) {
+          return refuse(
+            expression,
+            "Choose a projected text field of this collection",
+          );
+        }
+        return membership
+          ? {
+            op: "relatedHasKey",
+            collection: first.text,
+            field: second.text,
+            key: scalar(args[2], scope),
+          }
+          : {
+            op: "relatedRootText",
+            collection: first.text,
+            field: second.text,
+          };
       }
       if (intrinsic(expression.expression, "textExcerpt")) {
         const limit = second && ts.isNumericLiteral(second)
@@ -1374,6 +1467,59 @@ export function lowerTemplate(
     return fields;
   }
 
+  function groupedChoices(
+    call: ts.CallExpression,
+    scope: Scope,
+  ): GroupedChoices {
+    const [collection, groupField, group, valueField, choices, mode, context] =
+      call.arguments;
+    const invalid = () =>
+      refuse(
+        call,
+        "Bind visible issuer rows to a group and one to sixteen distinct literal choices",
+      );
+    if (
+      call.arguments.length !== 7 || !ts.isStringLiteral(collection) ||
+      !outputs.has(collection.text) || !ts.isStringLiteral(groupField) ||
+      !ts.isStringLiteral(valueField) || groupField.text === valueField.text ||
+      !ts.isArrayLiteralExpression(choices) || !choices.elements.length ||
+      choices.elements.length > 16 ||
+      !ts.isStringLiteral(mode) ||
+      (mode.text !== "present" && mode.text !== "available") ||
+      !ts.isStringLiteral(context) ||
+      (context.text !== "view" && context.text !== "related")
+    ) {
+      return invalid();
+    }
+    const projection = outputs.get(collection.text)!;
+    const entry = checker.getIndexTypeOfType(projection, ts.IndexKind.Number);
+    if (
+      !entry ||
+      !["issuer", groupField.text, valueField.text].every((field) =>
+        checker.getPropertyOfType(entry, field)
+      )
+    ) {
+      return invalid();
+    }
+    const options = choices.elements.map((value) =>
+      ts.isStringLiteral(value) && value.text.length > 0 &&
+        value.text.length <= 24
+        ? value.text
+        : invalid()
+    );
+    if (new Set(options).size !== options.length) return invalid();
+    return {
+      op: "groupedChoices",
+      collection: collection.text,
+      groupField: groupField.text,
+      group: scalar(group, scope),
+      valueField: valueField.text,
+      choices: options,
+      mode: mode.text,
+      context: context.text,
+    };
+  }
+
   function itemChildren(
     call: ts.CallExpression,
     op: ItemChildren["op"],
@@ -2097,6 +2243,19 @@ export function lowerTemplate(
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
           const list = hole.expression.expression;
+          const grouped =
+            ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
+              intrinsic(list.expression, "groupedChoices")
+              ? groupedChoices(list, scope)
+              : undefined;
+          if (
+            grouped && (scope.child || scope.searchHit || scope.itemChildren)
+          ) {
+            return refuse(
+              list,
+              "Map grouped choices over a public projected row",
+            );
+          }
           const childrenWindow =
             ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
               (intrinsic(list.expression, "selectedItemRows") ||
@@ -2227,11 +2386,15 @@ export function lowerTemplate(
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }
-          const rows = searchHits || childrenWindow ? undefined : scalar(
-            ranked || text || nested ? list.arguments[0] : list,
-            scope,
-          );
-          const collection = childrenWindow
+          const rows = searchHits || childrenWindow || grouped
+            ? undefined
+            : scalar(
+              ranked || text || nested ? list.arguments[0] : list,
+              scope,
+            );
+          const collection = grouped
+            ? "$groupedChoices"
+            : childrenWindow
             ? "$itemChildren"
             : searchHits
             ? "$searchHits"
@@ -2251,7 +2414,8 @@ export function lowerTemplate(
           }
           const mapper = hole.arguments[0];
           if (
-            (scope.child || !adapter && !nested && scope.current !== model) ||
+            (scope.child ||
+              !adapter && !nested && !grouped && scope.current !== model) ||
             !collection ||
             !ts.isArrowFunction(mapper) ||
             (mapper.parameters.length !== 1 &&
@@ -2271,6 +2435,7 @@ export function lowerTemplate(
             {
               current: symbol(mapper.parameters[0].name),
               ...(nested ? { parent: scope.current } : {}),
+              ...(grouped ? { itemChildren: new Set(groupedFields) } : {}),
               ...(childrenWindow
                 ? {
                   itemChildUrls: new Set(
@@ -2297,7 +2462,7 @@ export function lowerTemplate(
                 : {}),
             },
             true,
-            searchHits || childrenWindow ? undefined : collection,
+            searchHits || childrenWindow || grouped ? undefined : collection,
           );
           if (
             text && textField && ts.isStringLiteral(textField) &&
@@ -2317,7 +2482,7 @@ export function lowerTemplate(
             );
           }
           children.push({
-            rows: childrenWindow ??
+            rows: grouped ?? childrenWindow ??
               (searchHits
                 ? references
                   ? {

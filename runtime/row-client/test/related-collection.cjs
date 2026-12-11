@@ -56,6 +56,20 @@ async function session(browser, cookie) {
       await archive.getByText("Recorded by you", { exact: true }).count(),
       2,
     );
+    await archive.getByRole("heading", { name: "Field specimens", level: 2 })
+      .waitFor();
+    await archive.getByText("Photograph directory available", { exact: true })
+      .waitFor();
+    const namedNotebook = await archive.context().newPage();
+    await namedNotebook.goto(
+      origin + "/#field-specimens?instance=" +
+        encodeURIComponent("shared:" + room),
+    );
+    await namedNotebook.getByRole("heading", { name: "Showcase" }).waitFor();
+    await namedNotebook.getByText("Photograph directory available", {
+      exact: true,
+    }).waitFor();
+    await namedNotebook.close();
     await archive.getByText("Writer mode", { exact: true }).waitFor();
     await archive.getByText("Quartz is visible", { exact: true }).waitFor();
     await archive.getByText("Specimen 💙 · 2", { exact: true }).waitFor();
@@ -82,6 +96,12 @@ async function session(browser, cookie) {
     const related = archive.getByRole("region", { name: "Related records" });
     await granite.click();
     await related.getByText("Granite seam", { exact: true }).waitFor();
+    await archive.getByText("Selected specimen Granite", { exact: true })
+      .waitFor();
+    await archive.getByText("Seam present in selection", { exact: true })
+      .waitFor();
+    assert.equal(await granite.getAttribute("aria-expanded"), "true");
+    assert.equal(await quartz.getAttribute("aria-expanded"), "false");
     const parent = await granite.getAttribute("data-related-select");
     const offWindow = await archive.request.post(origin + "/api/event", {
       data: {
@@ -103,6 +123,15 @@ async function session(browser, cookie) {
     );
     await quartz.click();
     await related.getByText("Quartz", { exact: true }).waitFor();
+    await archive.getByText("Selected specimen Quartz", { exact: true })
+      .waitFor();
+    assert.equal(
+      await archive.getByText("Seam present in selection", { exact: true })
+        .count(),
+      0,
+    );
+    assert.equal(await granite.getAttribute("aria-expanded"), "false");
+    assert.equal(await quartz.getAttribute("aria-expanded"), "true");
     assert.equal(await related.getByText("Granite seam").count(), 0);
     await related.getByRole("button", { name: "Close related records" })
       .click();
@@ -160,11 +189,23 @@ async function session(browser, cookie) {
 
     const [memberContext, chat] = await session(browser, member);
     await chat.goto(origin + "/default/fabrichat/shared-" + room);
+    await chat.getByRole("heading", { name: "Showcase", level: 2 }).waitFor();
+    await chat.getByLabel("Message Showcase").waitFor();
+    await chat.locator("[data-row-file-directory]").waitFor();
+    const message = chat.locator("article.chat-message");
+    await message.getByText("React", { exact: true }).click();
+    await message.getByRole("button", { name: "Add 👍 reaction", exact: true })
+      .click();
+    await message.getByRole("button", {
+      name: "Remove 👍 reaction, 1 reaction",
+      exact: true,
+    }).waitFor();
     const opener = chat.getByRole("button", { name: "Reply", exact: true });
     await opener.press("Enter");
     const panel = chat.getByRole("region", { name: "Message thread" });
     const composer = panel.getByLabel("Your reply");
     await composer.waitFor();
+    assert.equal(await opener.getAttribute("aria-expanded"), "true");
     assert.equal(
       await composer.evaluate((node) => document.activeElement === node),
       true,
@@ -203,6 +244,24 @@ async function session(browser, cookie) {
     await panel.getByText("Revised reply", { exact: true }).waitFor();
     await panel.getByText("Edited", { exact: true }).waitFor();
     assert.equal(await panel.locator('[data-own-message="true"]').count(), 1);
+    const reply = panel.locator(".chat-reply");
+    await reply.getByText("React", { exact: true }).click();
+    await reply.getByRole("button", { name: "Add 🎉 reaction", exact: true })
+      .click();
+    await reply.getByRole("button", {
+      name: "Remove 🎉 reaction, 1 reaction",
+      exact: true,
+    }).waitFor();
+    const [viewerContext, viewer] = await session(browser, owner);
+    await viewer.goto(origin + "/default/fabrichat/shared-" + room);
+    await viewer.getByRole("button", { name: "1 reply", exact: true }).click();
+    const peerReply = viewer.getByRole("region", { name: "Message thread" })
+      .locator(".chat-reply");
+    await peerReply.getByRole("button", {
+      name: "Add 🎉 reaction, 1 reaction",
+      exact: true,
+    }).waitFor();
+    await viewerContext.close();
     await memberContext.setOffline(true);
     await panel.waitFor({ state: "detached" });
     await memberContext.setOffline(false);

@@ -21,9 +21,9 @@ def notebook(directory):
     fixture = Path(__file__).parent / "fixtures/specimen-notebook.ts"
     source = fixture.read_text()
     source = source.replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  rowKey,", "  hasProjectedKey,\n  rowKey,\n  template,\n  textExcerpt,\n  viewerCanWrite,\n  viewerIs,")
-    source = source.replace("entries: { $key: string; label: string }[];", "entries: { $key: string; label: string; issuer: Specimen[\"issuer\"] }[];")
-    source = source.replace("    label: row.label,", "    label: row.label,\n    issuer: row.issuer,")
+    source = source.replace("  rowKey,", "  attachmentDirectoryAvailable,\n  groupedChoices,\n  hasProjectedKey,\n  relatedIsSelected,\n  rowKey,\n  scopeLabel,\n  selectedRelatedHasKey,\n  selectedRelatedRootKey,\n  selectedRelatedRootText,\n  template,\n  textExcerpt,\n  viewerCanWrite,\n  viewerIs,")
+    source = source.replace("entries: { $key: string; label: string }[];", "entries: { $key: string; label: string; parent: string; issuer: Specimen[\"issuer\"] }[];")
+    source = source.replace("    label: row.label,", "    label: row.label,\n    parent: row.parent,\n    issuer: row.issuer,")
     source = source.replace("  recordPhotographed: Verb<RecordSpecimen>;", "  recordPhotographed: Verb<Followup>;\n  [UI]: unknown;")
     source = source.replace("const recordPhotographed = handler<RecordSpecimen, Notebook>(", """interface Followup extends RecordSpecimen {
   parent: string;
@@ -34,16 +34,22 @@ const recordPhotographed = handler<Followup, Notebook>(""")
     source = source.replace("  record: record({ specimens }),", '''
   [UI]: template((view: Pick<View, "entries">, _verbs: Pick<View, "record">) => (
     <section data-related-collection="specimens">
-      <h2>Field specimens</h2>
+      <h2>{scopeLabel("Field specimens", "Unnamed specimen room")}</h2>
+      {attachmentDirectoryAvailable() && <p>Photograph directory available</p>}
       <p>{viewerCanWrite() ? "Writer mode" : "Reader mode"}</p>
+      {selectedRelatedRootKey() && <p>{"Selected specimen " + selectedRelatedRootText("entries", "label")}</p>}
+      {selectedRelatedHasKey("entries", "label", "Granite seam") && <p>Seam present in selection</p>}
       <p>{hasProjectedKey(view.entries, "label", "Quartz") ? "Quartz is visible" : "Quartz is outside the window"}</p>
       <p>{`Specimen ${"A💙Z".slice(1, -1)} · ${2}`}</p>
       <p>{textExcerpt("  💙  Δ  ", 3)}</p>
       <p>{textExcerpt("  💙  Δ  ζ  ", 3)}</p>
       {view.entries.map((entry) => (
         <article key={entry.$key}>
-          <button type="button" data-related-select={entry.$key}>{entry.label}</button>
+          <button type="button" aria-expanded={relatedIsSelected(entry.$key)} data-related-select={entry.$key}>{entry.label}</button>
           <span>{viewerIs(entry.issuer) ? "Recorded by you" : "Recorded by another visitor"}</span>
+          {groupedChoices("entries", "parent", entry.$key, "label", ["Granite seam", "Unrelated inclusion"], "present", "related").map((choice) => (
+            <p key={choice.$key}>{choice.value + " tally " + choice.count + (choice.mine ? " by me" : "")}</p>
+          ))}
         </article>
       ))}
     </section>
@@ -53,7 +59,10 @@ const recordPhotographed = handler<Followup, Notebook>(""")
     assert ").slice(0, 2).map" in source
     authored = directory / "related-notebook.tsx"
     authored.write_text(source)
-    return loader.compile_source(authored, fixture.with_suffix(".lock.json"), "Field Specimens")
+    artifact = json.loads(loader.compile_source(authored, fixture.with_suffix(".lock.json"), "Field Specimens"))
+    artifact["roomAdmission"] = "ownerSelectedRoster"
+    artifact["attachmentView"] = {"relation":"specimens","source":"entries","output":"photographs"}
+    return json.dumps(artifact)
 
 
 def thread(port, actor, workload, relation, root, status=200, instance=None):
@@ -103,12 +112,14 @@ def check(binary):
             try:
                 loader.install(operator, "default", "bad-related", json.dumps(broken))
             except ValueError as error:
-                assert "checked indexed collection" in str(error)
+                assert "compiled template" in str(error)
             else:
                 raise AssertionError("Accepted an unverified collection marker")
             for suffix, operation, replacement in (
                 ("excerpt", "textExcerpt", {"limit": 257}),
                 ("membership", "hasProjectedKey", {"rows": {"match": "entries"}}),
+                ("related-issuer", "relatedRootText", {"field": "issuer"}),
+                ("duplicated-choice", "groupedChoices", {"choices": ["same", "same"]}),
             ):
                 malformed = json.loads(source)
                 expression(malformed["display"]["template"], operation).update(replacement)
@@ -147,6 +158,7 @@ def check(binary):
             room = str(uuid4())
             instance = "shared:" + room
             rooms(owner, {"action": "create", "room": room, "title": "Showcase"})
+            rooms(owner, {"action": "bindWorkload", "room": room, "workload": "field-specimens"})
             grant = {"action": "grant", "room": room, "member": member.id}
             rooms(owner, grant)
             owner.event("fabrichat", "send", {"text": "Shared root"}, instance=instance)

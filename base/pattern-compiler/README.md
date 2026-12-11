@@ -82,6 +82,14 @@ rows in the writer transaction. The evaluator then applies that handler's staged
 inserts, changes, and deletions to the count. Portable evaluation uses the same
 plan. Issuer and self reads retain their existing row checks.
 
+A handler can also write `orders.find(row => row.number === event.number)` on
+the provider's declared natural key. It can narrow and read the result through
+the ordinary row field syntax. The selected row identity is captured once. Later
+reads follow that row, and a later lookup accounts for staged changes. The first
+visible row is the one with the earliest opaque key in canonical relation order.
+This also handles legacy duplicate values. A missing row reads as `undefined` at
+the lookup boundary.
+
 ## Scalar helpers
 
 Call a module-local function or arrow with named parameters from a row
@@ -159,14 +167,33 @@ compiler checks each property against the existing row field type and lowers the
 object literal to a single partial write. A literal can use
 `satisfies Partial<Row>`. Its values see the row before the patch.
 
+## Removing a stored statement
+
+A handler that finds a statement in its declared collection can call
+`notes.remove(note)` inside `if (note !== undefined)`. The write carries the
+found row's identity and checks the collection's write policy. Two statements
+with the same fields can be retracted independently. The current scoped-array
+lowering gives each created statement one occurrence in its owning collection.
+Shared placements and removing a particular occurrence of a repeated row need
+the ordered membership representation.
+
 ## Structured event inputs
 
 An event can carry a closed record with nested records and arrays of String,
 Integer, and Boolean values. Access fields by property path, or destructure
-named and renamed fields in the event parameter and in each array element. An
-optional field may be omitted and read with `??`. Empty strings, zero, and false
-remain values. Explicit null, open records, tuples, unions, references, and
-aggregate helper arguments are outside this subset.
+named and renamed fields in the event parameter and in each array element. A
+scalar field can be optional, nullable, or both. Strict checks against
+`undefined` and `null` distinguish omission from an explicit null. Use `??` when
+both should select the same default. Empty strings, zero, and false remain
+values. Open records, tuples, untagged unions, references, and aggregate helper
+arguments are outside this subset.
+
+A record field can declare a union of two to eight closed records with one
+shared, required string-literal discriminator. Use an exhaustive handler
+`switch` on the input field and a separate case for each tag. The verifier
+checks variant fields against the selected branch, and admission validates the
+whole payload against that variant before applying writes. A tagged switch can
+write the same relation in separate arms using distinct locked write sites.
 
 A handler can use `for (const change of event.batch.changes)` to process a
 required array in input order. It can check or read the selected existing public

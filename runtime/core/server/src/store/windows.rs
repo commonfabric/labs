@@ -208,6 +208,7 @@ pub(super) struct RangeRead {
     index: String,
     select: String,
     count: String,
+    bounded: String,
     typed: Option<Layout>,
     bind_blob: bool,
 }
@@ -256,6 +257,7 @@ impl RangeRead {
         let from = format!("{table} INDEXED BY equality_{index} WHERE {condition}");
         let select = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT {limit}");
         let count = format!("SELECT count(*) FROM {from}");
+        let bounded = format!("SELECT row_key,{body} FROM {from} ORDER BY row_key LIMIT ?3");
         Some(Self {
             audience,
             index: format!(
@@ -263,6 +265,7 @@ impl RangeRead {
             ),
             select,
             count,
+            bounded,
             typed: typed.cloned(),
             bind_blob,
         })
@@ -311,6 +314,34 @@ impl RangeRead {
             .prepare_cached(&self.count)?
             .query_row(params![scope, value], |row| row.get(0))?;
         Ok(Some(count))
+    }
+
+    pub(super) fn first_public(
+        &self,
+        db: &Connection,
+        scope: &str,
+        value: &Value,
+        limit: usize,
+    ) -> Result<Option<BTreeMap<String, Map<String, Value>>>> {
+        if self.audience != ReadClass::Public {
+            return Ok(None);
+        }
+        let Some(value) = self.bind(value) else {
+            return Ok(None);
+        };
+        let mut statement = db.prepare_cached(&self.bounded)?;
+        let mut cursor = statement.query(params![scope, value, limit])?;
+        let mut rows = BTreeMap::new();
+        while let Some(row) = cursor.next()? {
+            let Value::Object(value) = decode(&self.typed, row)? else {
+                return Err(crate::Failure::new(
+                    500,
+                    "An indexed row does not match its schema",
+                ));
+            };
+            rows.insert(row.get(0)?, value);
+        }
+        Ok(Some(rows))
     }
 
     fn read_rows(
@@ -665,6 +696,7 @@ mod tests {
             let mut previous = 0;
             let mut steps = Vec::new();
             let mut count_steps = Vec::new();
+            let mut find_steps = Vec::new();
             for size in [100, 1_000, 10_000] {
                 for n in previous..size {
                     write(&format!("history-{n:05}"), "B");
@@ -709,12 +741,35 @@ mod tests {
                         "writer count typed={typed} history={size} match={expected} VM steps={vm_steps}"
                     );
                 }
+                let mut first = tx.prepare(&range.bounded).unwrap();
+                let value = range.bind(&json!("A")).unwrap();
+                let key: String = first
+                    .query_row(params!["", value, 1], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(key, "matching-1");
+                assert_eq!(
+                    range
+                        .first_public(&tx, "", &json!("A"), 1)
+                        .unwrap()
+                        .unwrap()
+                        .into_keys()
+                        .collect::<Vec<_>>(),
+                    vec!["matching-1"]
+                );
+                assert_eq!(first.get_status(StatementStatus::FullscanStep), 0);
+                assert_eq!(first.get_status(StatementStatus::Sort), 0);
+                let vm_steps = first.get_status(StatementStatus::VmStep);
+                find_steps.push(vm_steps);
+                eprintln!(
+                    "writer find typed={typed} history={size} candidates=1 VM steps={vm_steps}"
+                );
             }
             assert!(
                 steps
                     .iter()
                     .all(|steps_for_scale| *steps_for_scale == steps[0])
             );
+            assert!(find_steps.iter().all(|measure| *measure == find_steps[0]));
             assert!(
                 count_steps
                     .chunks_exact(3)

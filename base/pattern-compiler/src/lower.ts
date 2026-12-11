@@ -2,6 +2,7 @@
 
 import ts from "typescript";
 import {
+  eventDiscriminator,
   type EventFields,
   eventFields,
   isEventRecord,
@@ -132,6 +133,12 @@ function isHandlerScalar(type: ts.Type): boolean {
       ts.TypeFlags.BooleanLike | ts.TypeFlags.Null));
 }
 
+function includesType(type: ts.Type, flags: ts.TypeFlags): boolean {
+  return type.isUnion()
+    ? type.types.some((part) => (part.flags & flags) !== 0)
+    : (type.flags & flags) !== 0;
+}
+
 export class Refusal extends Error {
   constructor(readonly node: ts.Node, code: string, message: string) {
     super(message);
@@ -167,6 +174,12 @@ function refuse(node: ts.Node, message: string): never {
   throw new Refusal(node, "Unsupported", message);
 }
 
+interface FoundRow {
+  table: string;
+  key: Expr;
+  natural?: true;
+}
+
 interface QueryBinding {
   kind: "query";
   closure: ts.ArrowFunction;
@@ -197,6 +210,7 @@ type Bindings = Map<
     node: ts.Expression;
   }
   | { kind: "lowered"; value: Expr }
+  | { kind: "foundRow"; row: FoundRow }
   | QueryBinding
 >;
 
@@ -299,6 +313,7 @@ export class Lowering {
   #activeHelpers = new Set<ts.Symbol>();
   #remainingWriteCalls = 0;
   #usedHelpers = new Set<ts.Symbol>();
+  #capturesNaturalRows = false;
 
   readonly fieldPolicies = new Map<string, Map<string, FieldPolicy>>();
   readonly flowSites = new Map<Instruction, ts.Node>();
@@ -1857,9 +1872,10 @@ export class Lowering {
     node: ts.Expression,
     bindings: Bindings,
     event: ts.Symbol | undefined,
-  ): { table: string; key: Expr } | undefined {
+  ): FoundRow | undefined {
     if (ts.isIdentifier(node)) {
       const binding = this.#binding(node, bindings);
+      if (binding?.kind === "foundRow") return binding.row;
       if (binding?.kind === "expression") {
         return this.#find(binding.node, bindings, event);
       }
@@ -1877,16 +1893,63 @@ export class Lowering {
     if (
       !parameter || !ts.isIdentifier(parameter) ||
       !ts.isBinaryExpression(find.body) ||
-      find.body.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      !this.#isCall(find.body.left, "rowKey", prototype) ||
-      this.#symbol(find.body.left.arguments[0]) !== this.#symbol(parameter)
+      find.body.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
     ) {
-      return refuse(find, "Find an existing statement by its opaque row key");
+      return refuse(find, "Find a row with one strict equality predicate");
     }
-    return {
-      table: table.name,
-      key: this.#expr(find.body.right, bindings, event),
-    };
+    const { left, right } = find.body;
+    if (
+      this.#isCall(left, "rowKey", prototype) &&
+      this.#symbol(left.arguments[0]) === this.#symbol(parameter)
+    ) {
+      return { table: table.name, key: this.#expr(right, bindings, event) };
+    }
+    const source = this.queryBinding;
+    if (
+      event && source?.kind === "referenceProvider" &&
+      source.relation === table.name &&
+      !this.fieldPolicies.has(table.name) &&
+      ts.isPropertyAccessExpression(left) &&
+      ts.isIdentifier(left.expression) &&
+      this.#symbol(left.expression) === this.#symbol(parameter) &&
+      source.key === left.name.text
+    ) {
+      const field = left.name.text;
+      const kind = this.#tables[table.name].fields[field];
+      const type = this.#checker.getTypeAtLocation(right);
+      if (
+        !(kind === "string" &&
+            this.#checker.isTypeAssignableTo(
+              type,
+              this.#checker.getStringType(),
+            ) ||
+          kind === "integer" &&
+            this.#checker.isTypeAssignableTo(
+              type,
+              this.#checker.getNumberType(),
+            ))
+      ) {
+        return refuse(
+          right,
+          "Compare the declared natural key with a value of the same type",
+        );
+      }
+      this.#capturesNaturalRows = true;
+      return {
+        table: table.name,
+        natural: true,
+        key: this.#readAt<Expr>({
+          $: "findKey",
+          table: table.name,
+          field,
+          value: this.#expr(right, bindings, event),
+        }, node),
+      };
+    }
+    return refuse(
+      find,
+      "Find a row by its opaque key or this provider's declared natural key",
+    );
   }
 
   #presentRow(
@@ -1894,7 +1957,7 @@ export class Lowering {
     bindings: Bindings,
     event?: ts.Symbol,
   ):
-    | { row: { table: string; key: Expr }; receiver: ts.Expression }
+    | { row: FoundRow; receiver: ts.Expression }
     | undefined {
     if (ts.isParenthesizedExpression(condition)) {
       return this.#presentRow(condition.expression, bindings, event);
@@ -3245,7 +3308,10 @@ export class Lowering {
     const source = this.#inputPath(node.expression, bindings, event);
     const type = this.#checker.getTypeAtLocation(node.expression);
     if (
-      source && isEventRecord(this.#checker, type) &&
+      source &&
+      (type.isUnion() ? type.types : [type]).every((member) =>
+        isEventRecord(this.#checker, member)
+      ) &&
       this.#checker.getPropertyOfType(type, node.name.text)
     ) return { ...source, path: [...source.path, node.name.text] };
     return undefined;
@@ -3355,9 +3421,15 @@ export class Lowering {
     ) {
       const input = this.#inputPath(node.left, bindings, event);
       if (input) {
+        const nullable = includesType(
+          this.#checker.getTypeAtLocation(node.left),
+          ts.TypeFlags.Null,
+        );
         return {
           $: "if",
-          test: { ...input, $: "inputPresent" },
+          test: nullable
+            ? { $: "not", value: { $: "eq", left: input, right: null } }
+            : { ...input, $: "inputPresent" },
           then: input,
           else: this.#expr(node.right, bindings, event),
         };
@@ -3657,7 +3729,12 @@ export class Lowering {
         if (!Object.hasOwn(this.#tables[row.table].fields, node.name.text)) {
           return refuse(node.name, "Read a declared field on this row");
         }
-        return { $: "get", ...row, field: node.name.text };
+        return {
+          $: "get",
+          table: row.table,
+          key: row.key,
+          field: node.name.text,
+        };
       }
       const input = this.#inputPath(node, bindings, event);
       if (input) return input;
@@ -3699,8 +3776,52 @@ export class Lowering {
         right: Number(node.right.text),
       };
     }
+    if (ts.isBinaryExpression(node)) {
+      const operator = node.operatorToken.kind;
+      if (
+        operator === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        operator === ts.SyntaxKind.ExclamationEqualsEqualsToken
+      ) {
+        const empty = (operand: ts.Expression) =>
+          operand.kind === ts.SyntaxKind.NullKeyword
+            ? "null"
+            : ts.isIdentifier(operand) && operand.text === "undefined" &&
+                !this.#symbol(operand).declarations?.length
+            ? "undefined"
+            : undefined;
+        const left = empty(node.left);
+        const marker = left ?? empty(node.right);
+        const operand = left ? node.right : node.left;
+        const input = marker && this.#inputPath(operand, bindings, event);
+        if (
+          input && (input.path.length || input.arg === undefined ||
+            includesType(
+              this.#checker.getTypeAtLocation(operand),
+              ts.TypeFlags.Null | ts.TypeFlags.Undefined,
+            ))
+        ) {
+          const present = { ...input, $: "inputPresent" };
+          const equals: Expr = marker === "undefined"
+            ? { $: "not", value: present }
+            : {
+              $: "if",
+              test: present,
+              then: { $: "eq", left: input, right: null },
+              else: false,
+            };
+          return operator === ts.SyntaxKind.EqualsEqualsEqualsToken
+            ? equals
+            : { $: "not", value: equals };
+        }
+      }
+    }
     const presence = this.#presentRow(node, bindings, event);
-    if (presence) return { $: "exists", ...presence.row };
+    if (presence) {
+      const { table, key, natural } = presence.row;
+      return natural
+        ? { $: "not", value: { $: "eq", left: key, right: null } }
+        : { $: "exists", table, key };
+    }
     if (ts.isBinaryExpression(node)) {
       const kind = node.operatorToken.kind;
       if (kind === ts.SyntaxKind.PlusToken) {
@@ -3836,6 +3957,19 @@ export class Lowering {
     if (!isHandlerScalar(this.#checker.getTypeAtLocation(step.expression))) {
       return refuse(step.expression, "Switch on a scalar handler value");
     }
+    const expression = step.expression;
+    const unionMembers = (type: ts.Type) => type.isUnion() ? type.types : [];
+    const tag = ts.isPropertyAccessExpression(expression)
+      ? eventDiscriminator(
+        this.#checker,
+        unionMembers(this.#checker.getTypeAtLocation(expression.expression)),
+        expression,
+      )
+      : undefined;
+    const selector = tag && ts.isPropertyAccessExpression(expression) &&
+        expression.name.text === tag.name
+      ? this.#inputPath(expression, bindings, event)
+      : undefined;
     const seen = new Set<Scalar>();
     const groups: { keys: Scalar[]; body: Instruction[] }[] = [];
     let keys: Scalar[] = [];
@@ -3844,7 +3978,14 @@ export class Lowering {
       const lastClause = clause === step.caseBlock.clauses.at(-1);
       if (ts.isCaseClause(clause)) {
         keys.push(this.#caseKey(clause.expression, bindings, event, seen));
-        if (!clause.statements.length && !lastClause) continue;
+        if (!clause.statements.length && !lastClause) {
+          if (selector) {
+            return refuse(clause, "Give each event variant its own branch");
+          }
+          continue;
+        }
+      } else if (selector) {
+        return refuse(clause, "List each event variant explicitly");
       } else if (!lastClause) {
         return refuse(clause, "Put the default handler branch last");
       }
@@ -3858,7 +3999,12 @@ export class Lowering {
           "Finish a nonempty handler case with break or throw",
         );
       }
-      const body = this.#steps(clause, bindings, event, slot + 1);
+      const body = this.#steps(
+        clause,
+        bindings,
+        event,
+        selector ? slot : slot + 1,
+      );
       const labels = ts.isDefaultClause(clause)
         ? null
         : keys.toSorted((a, b) => {
@@ -3875,14 +4021,20 @@ export class Lowering {
       groups.push({ keys, body });
       keys = [];
     }
-    const capture = this.#located({
+    if (
+      selector && tag && (seen.size !== tag.cases.length ||
+        tag.cases.some(({ label }) => !seen.has(label)))
+    ) {
+      return refuse(expression, "Cover every declared event variant");
+    }
+    const capture = selector ? undefined : this.#located({
       op: "capture",
       value: this.#expr(step.expression, bindings, event),
     }, step.expression);
     for (const { keys, body } of groups.reverse()) {
       const matches = keys.map((key) => ({
         $: "eq",
-        left: { $: "local", slot },
+        left: selector ?? { $: "local", slot },
         right: key,
       }));
       const test = matches.reduce<Expr>(
@@ -3894,7 +4046,7 @@ export class Lowering {
       );
       tail = [{ op: "if", test, then: body, else: tail }];
     }
-    return [capture, ...tail];
+    return capture ? [capture, ...tail] : tail;
   }
 
   #helperBranch(
@@ -4188,9 +4340,10 @@ export class Lowering {
     if (this.#usesWriteHelper(body.body)) {
       return this.#steps(body.body, state, eventSymbol, 0);
     }
+    this.#capturesNaturalRows = false;
     const instructions = this.#steps(body.body, state, eventSymbol);
     // Preserve the wire plans of handlers whose reads can already be inlined.
-    return readsAfterWrite(instructions, new Set())
+    return this.#capturesNaturalRows || readsAfterWrite(instructions, new Set())
       ? this.#steps(body.body, state, eventSymbol, 0)
       : instructions;
   }
@@ -4260,7 +4413,7 @@ export class Lowering {
     if (!guarded) {
       return refuse(
         receiver,
-        "Guard this row assignment with if (row !== undefined)",
+        "Guard this row operation with if (row !== undefined)",
       );
     }
     return row;
@@ -4404,6 +4557,22 @@ export class Lowering {
                 node: local.initializer,
               });
             } else {
+              if (row?.natural) {
+                if (nextSlot >= 32) {
+                  return refuse(
+                    local,
+                    "Use at most 32 in-scope handler locals",
+                  );
+                }
+                output.push(
+                  this.#located({ op: "capture", value: row.key }, local),
+                );
+                block.set(symbol, {
+                  kind: "foundRow",
+                  row: { ...row, key: { $: "local", slot: nextSlot++ } },
+                });
+                continue;
+              }
               if (
                 row ||
                 !isHandlerScalar(
@@ -4461,8 +4630,9 @@ export class Lowering {
             i !== count - 1 && statement !== loop &&
             (!ts.isExpressionStatement(statement) ||
               !ts.isCallExpression(statement.expression) ||
-              this.#relationMethod(statement.expression, block)?.method !==
-                "putKey")
+              !["putKey", "deleteKey"].includes(
+                this.#relationMethod(statement.expression, block)?.method ?? "",
+              ))
           ) {
             return refuse(
               statement,
@@ -4706,19 +4876,41 @@ export class Lowering {
       !ts.isPropertyAccessExpression(step.expression.expression) ||
       !ts.isIdentifier(step.expression.expression.expression) ||
       step.expression.arguments.length !== 1
-    ) return refuse(step, "Append one new Statement using collection.push");
-    const append = step.expression;
-    const access = append.expression as ts.PropertyAccessExpression;
+    ) return refuse(step, "Use a collection call with one row");
+    const call = step.expression;
+    const access = call.expression as ts.PropertyAccessExpression;
     const collection = this.#binding(access.expression as ts.Identifier, state);
-    const declaration = this.#checker.getResolvedSignature(append)?.declaration;
+    const declaration = this.#checker.getResolvedSignature(call)?.declaration;
     if (
-      access.name.text !== "push" || collection?.kind !== "table" ||
+      collection?.kind !== "table" ||
       declaration?.getSourceFile().fileName !== authoring
     ) {
-      return refuse(step, "Use the authoring collection's push method");
+      return refuse(step, "Use a declared authoring collection method");
+    }
+    if (access.name.text === "remove") {
+      const held = call.arguments[0];
+      if (!ts.isIdentifier(held)) {
+        return refuse(held, "Remove a held row from its own collection");
+      }
+      const row = this.#heldRow(held, step, state, event);
+      if (collection.name !== row.table) {
+        return refuse(
+          held,
+          "Remove the row from the collection where it was found",
+        );
+      }
+      return [
+        this.#located(
+          { op: "delete", table: collection.name, key: row.key },
+          call,
+        ),
+      ];
+    }
+    if (access.name.text !== "push") {
+      return refuse(step, "Use collection.push or collection.remove");
     }
     const fields = this.#writeFields(
-      append.arguments[0],
+      call.arguments[0],
       this.#tables[collection.name],
       state,
       event,
@@ -4738,7 +4930,7 @@ export class Lowering {
         table: collection.name,
         key,
         fields,
-      }, append),
+      }, call),
     ];
   }
 
@@ -4913,7 +5105,7 @@ function readsAfterWrite(
     if (
       !Array.isArray(expression) &&
       (expression.$ === "rows" || expression.$ === "get" ||
-        expression.$ === "exists") &&
+        expression.$ === "exists" || expression.$ === "findKey") &&
       typeof expression.table === "string" && written.has(expression.table)
     ) overlap = true;
     for (const value of Object.values(expression)) visit(value);

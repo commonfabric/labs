@@ -123,6 +123,12 @@ pub(crate) fn describe(id: &str, program: &Program) -> Result<Value> {
             descriptor["authoredItemView"] = projection;
         }
     }
+    if crate::template::uses_operation(&descriptor["template"], &["groupedChoices"]) {
+        descriptor["authoredGroupedChoices"] = json!(true);
+    }
+    if crate::template::uses_operation(&descriptor["template"], &["scopeLabel"]) {
+        descriptor["authoredScopeLabel"] = json!(true);
+    }
     if let Some(relation) = &program.related_collection {
         descriptor["relatedCollection"] = json!(relation);
     }

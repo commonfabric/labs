@@ -15,6 +15,29 @@ pub(super) struct EventSource<'a> {
     pub layouts: &'a BTreeMap<String, super::collection_layout::Layout>,
 }
 
+impl EventSource<'_> {
+    fn natural_key_range(
+        &self,
+        relation: &str,
+        field: &str,
+    ) -> Result<Option<super::windows::RangeRead>, String> {
+        if self
+            .admitted_room
+            .is_some_and(|(bound, _, _)| bound == relation)
+        {
+            return Ok(None);
+        }
+        super::query_binding::natural_key_range(
+            self.tx,
+            self.workload,
+            self.program,
+            relation,
+            field,
+        )
+        .map_err(|error| error.message.to_owned())
+    }
+}
+
 impl RowSource for EventSource<'_> {
     fn count_equal(
         &self,
@@ -22,22 +45,27 @@ impl RowSource for EventSource<'_> {
         field: &str,
         value: &Value,
     ) -> Result<Option<usize>, String> {
-        if self
-            .admitted_room
-            .is_some_and(|(rel, _, _)| rel == relation)
-        {
+        let Some(range) = self.natural_key_range(relation, field)? else {
             return Ok(None);
-        }
-        super::query_binding::count_natural_key(
-            self.tx,
-            self.workload,
-            self.scope,
-            self.program,
-            relation,
-            field,
-            value,
-        )
-        .map_err(|error| error.message.to_owned())
+        };
+        range
+            .count_public(self.tx, self.scope, value)
+            .map_err(|error| error.message.to_owned())
+    }
+
+    fn first_equal_rows(
+        &self,
+        relation: &str,
+        field: &str,
+        value: &Value,
+        limit: usize,
+    ) -> Result<Option<BTreeMap<String, Map<String, Value>>>, String> {
+        let Some(range) = self.natural_key_range(relation, field)? else {
+            return Ok(None);
+        };
+        range
+            .first_public(self.tx, self.scope, value, limit)
+            .map_err(|error| error.message.to_owned())
     }
 
     fn max_integer(&self, relation: &str, field: &str) -> Result<Option<i64>, String> {

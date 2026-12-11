@@ -30,6 +30,11 @@ pub(super) enum Expr {
         key: Box<Self>,
         field: Option<String>,
     },
+    FindKey {
+        table: String,
+        field: String,
+        value: Box<Self>,
+    },
     Rows {
         table: String,
         query: Query,
@@ -227,6 +232,32 @@ fn scalar(value: &Value) -> bool {
 pub(super) struct InputScope<'a> {
     pub fields: Option<&'a crate::event_inputs::EventFields>,
     pub item: Option<&'a crate::event_inputs::Shape>,
+    pub variant: Option<&'a crate::event_inputs::Variant<'a>>,
+}
+
+impl<'a> InputScope<'a> {
+    pub fn positive_guard(self, test: &'a Expr) -> Option<crate::event_inputs::Variant<'a>> {
+        let Expr::Eq(left, right) = test else {
+            return None;
+        };
+        for (selector, label) in [(left, right), (right, left)] {
+            if let (
+                Expr::Input {
+                    access,
+                    presence: false,
+                },
+                Expr::Literal(Value::String(label)),
+            ) = (&**selector, &**label)
+            {
+                return Some(crate::event_inputs::Variant {
+                    selector: access,
+                    label,
+                    outer: self.variant,
+                });
+            }
+        }
+        None
+    }
 }
 
 pub(super) fn compile(
@@ -344,7 +375,12 @@ fn lower_scoped(
             Expr::Local(slot as usize)
         }
         "input" | "inputPresent" => Expr::Input {
-            access: crate::event_inputs::Access::compile(object, inputs.fields, inputs.item)?,
+            access: crate::event_inputs::Access::compile(
+                object,
+                inputs.fields,
+                inputs.item,
+                inputs.variant,
+            )?,
             presence: operator == "inputPresent",
         },
         "arg" => {
@@ -376,6 +412,24 @@ fn lower_scoped(
                 table: name.to_owned(),
                 key: member("key")?,
                 field: selected,
+            }
+        }
+        "findKey" => {
+            verify_keys(object, &["$", "table", "field", "value"])?;
+            let name = string(object, "table")?;
+            let field = string(object, "field")?;
+            if !matches!(
+                table(tables, name)?.fields.get(field),
+                Some(FieldType::String | FieldType::Integer)
+            ) {
+                return Err(invalid(
+                    "A natural lookup requires a String or Integer field",
+                ));
+            }
+            Expr::FindKey {
+                table: name.to_owned(),
+                field: field.to_owned(),
+                value: member("value")?,
             }
         }
         "rows" => {
@@ -491,6 +545,7 @@ fn lower_scoped(
                     InputScope {
                         fields: inputs.fields,
                         item: None,
+                        variant: None,
                     },
                 )?),
             }
@@ -714,9 +769,21 @@ fn lower_scoped(
         }
         "if" => {
             verify_keys(object, &["$", "test", "then", "else"])?;
+            let test = member("test")?;
+            let guard = inputs.positive_guard(&test);
+            let yes = Box::new(lower_scoped(
+                tables,
+                field(object, "then")?,
+                item_scope,
+                locals,
+                InputScope {
+                    variant: guard.as_ref().or(inputs.variant),
+                    ..inputs
+                },
+            )?);
             Expr::If {
-                test: member("test")?,
-                yes: member("then")?,
+                test,
+                yes,
                 no: member("else")?,
             }
         }
@@ -813,6 +880,35 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 None => Ok(Value::Bool(row.is_some())),
                 Some(field) => Ok(row.map(|row| datum(key, row, field)).unwrap_or(Value::Null)),
             }
+        }
+        Expr::FindKey {
+            table: name,
+            field,
+            value,
+        } => {
+            let schema = table(&context.plan.tables, name)?;
+            let needle = evaluate(value)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if matches!(schema.read, super::Read::All)
+                && matches!(
+                    (schema.fields.get(field), &needle),
+                    (Some(FieldType::String), Value::String(_))
+                        | (Some(FieldType::Integer), Value::Number(_))
+                )
+                && let Some(key) = context.first_public_equality(name, field, &needle)?
+            {
+                return Ok(key.map_or(Value::Null, Value::String));
+            }
+            let relation = context.relation(name)?;
+            let key = relation.as_deref().and_then(|rows| {
+                rows.iter()
+                    .find(|(key, row)| {
+                        schema.allows_read(context.actor, key, row)
+                            && row.get(field) == Some(&needle)
+                    })
+                    .map(|(key, _)| key.clone())
+            });
+            Ok(key.map_or(Value::Null, Value::String))
         }
         Expr::Nearest(query) => query.read(context),
         #[cfg(feature = "flat-map")]

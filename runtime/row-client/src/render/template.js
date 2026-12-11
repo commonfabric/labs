@@ -66,6 +66,7 @@ const childInputContext = Symbol("template child inputs");
 export const editingRow = Symbol("template active editor");
 export const templateViewer = Symbol("template viewer");
 export const templateSearch = Symbol("template search");
+export const templatePresentation = Symbol("presentation scope");
 export const templateReferences = Symbol("selected-item references");
 export const templateWindow = Symbol("public record window");
 export const templateItem = Symbol("template item");
@@ -181,6 +182,42 @@ function read(value, scope, candidate) {
       const principal = read(value.value, scope, candidate);
       const viewer = (scope?.[rowContext]?.root ?? scope)?.[templateViewer];
       return typeof principal === "string" && principal === viewer?.id;
+    }
+    case "scopeLabel": {
+      const state = (scope?.[rowContext]?.root ?? scope)
+        ?.[templatePresentation];
+      return state?.roomScoped
+        ? state.roomTitle ?? value.unnamedRoom
+        : value.base;
+    }
+    case "relatedRootKey": {
+      const state = (scope?.[rowContext]?.root ?? scope)
+        ?.[templatePresentation];
+      return state?.relatedView ? state.relatedKey ?? "" : "";
+    }
+    case "relatedRootText":
+    case "relatedHasKey": {
+      const state = (scope?.[rowContext]?.root ?? scope)
+        ?.[templatePresentation];
+      const rows = own(state?.relatedView, value.collection);
+      if (value.op === "relatedHasKey") {
+        return hasProjectedKey(rows, value.field, read(value.key, scope));
+      }
+      const matched = Array.isArray(rows) &&
+        rows.find((row) => row.$key === state.relatedKey);
+      const field = own(matched, value.field);
+      return typeof field === "string" ? field : "";
+    }
+    case "attachmentDirectoryAvailable": {
+      const state = (scope?.[rowContext]?.root ?? scope)
+        ?.[templatePresentation];
+      return state?.attachmentDirectoryAvailable === true;
+    }
+    case "relatedIsSelected": {
+      const state = (scope?.[rowContext]?.root ?? scope)
+        ?.[templatePresentation];
+      const key = read(value.key, scope);
+      return typeof key === "string" && key === state?.relatedKey;
     }
     case "viewerCanWrite":
       return (scope?.[rowContext]?.root ?? scope)?.[templateViewer]
@@ -954,6 +991,11 @@ function compileList(template) {
           controls.update(page, view.last, view.total, view.waiting);
         }
         rows = view.rows;
+      } else if (template.rows.op === "groupedChoices") {
+        rows = host.groupedChoices(
+          template.rows,
+          read(template.rows.group, scope),
+        );
       } else if (template.rows.referenceRows) {
         const references =
           (scope[rowContext]?.root ?? scope)[templateReferences];

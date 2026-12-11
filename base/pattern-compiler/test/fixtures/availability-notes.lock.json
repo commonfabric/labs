@@ -1,0 +1,58 @@
+{
+  "format": 1,
+  "lineage": "availability-notes",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "96c666f5b22878f8792fd4f01621dc931c563be9140be1c76979578dc0a02043",
+      "name": "notes",
+      "write": "issuer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "3a1be2eaae398762c55b4ae482639b70a5c98039177d65c345cd71d16c1aa4c3",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "c869f5585eb7f2ff71cf3e88bc8266f462e995597d2267fab2f2b892501c2149",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "1fd1f14f22069dea7c8310d8aacaac286059a9f45da71329129965aa613fd397",
+      "path": [
+        "output",
+        "notes"
+      ]
+    },
+    {
+      "id": "7ceb7c3f6c137de7d554db1bd34598b1600cf487ea25f87c7ad167992734e77a",
+      "path": [
+        "verb",
+        "post"
+      ]
+    },
+    {
+      "id": "b62cf5fca63786a74206f5031f5deaee973de50dad15b961a3efe122d5827403",
+      "path": [
+        "verb",
+        "retract"
+      ]
+    },
+    {
+      "id": "7c067a62aeb7da63e5752f80bbc277ebbbc002ff4e952cd0cb2c91cee59cbadf",
+      "path": [
+        "write",
+        "post",
+        "notes"
+      ]
+    }
+  ]
+}

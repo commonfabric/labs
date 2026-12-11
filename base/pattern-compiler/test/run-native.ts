@@ -393,6 +393,15 @@ async function plain(fixture: Fixture, sourceModules: Record<string, string>) {
               keys.set(reference, key);
               return reference;
             },
+            remove(row: Row) {
+              const key = keys.get(row);
+              if (
+                key === undefined || !Object.hasOwn(current, key)
+              ) throw new Refused();
+              if (current[key].issuer !== actor) throw new Refused();
+              delete source[table][key];
+              updateVisible(key);
+            },
             hasKey: (key: string) => Object.hasOwn(current, key),
             field: (key: string, field: string) =>
               current[key]?.[field] ?? null,
@@ -642,6 +651,32 @@ const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/catalog-commands.ts", import.meta.url),
+    tables: { stock: "public" },
+    events: [
+      ["ada", "file", { sku: "N", units: 2, memo: "keep" }],
+      ["bea", "apply", { change: { kind: "recount", sku: "N", units: 8 } }],
+      ["ada", "apply", { change: { kind: "label", sku: "N", memo: "new" } }],
+      ["bea", "apply", { change: { kind: "recount", sku: "N", units: -1 } }],
+    ],
+  },
+  {
+    source: new URL("./fixtures/catalog-notes.ts", import.meta.url),
+    tables: { stock: "public" },
+    events: [
+      ["ada", "file", { sku: "N", memo: "retain", limit: 5, checked: true }],
+      ["bea", "annotate", { batch: { notes: [{ sku: "N" }] } }],
+      ["bea", "annotate", {
+        batch: {
+          notes: [{ sku: "N", memo: null, limit: null, checked: null }],
+        },
+      }],
+      ["ada", "annotate", {
+        batch: { notes: [{ sku: "N", memo: "", limit: 0, checked: false }] },
+      }],
+    ],
+  },
+  {
     source: new URL("./fixtures/catalog-adjustments.ts", import.meta.url),
     tables: { stock: "public" },
     events: [
@@ -789,6 +824,17 @@ const fixtures: Fixture[] = [
     tables: { witnesses: "public" },
     events: [["ada", "sample", { day: 0, millis: 0 }]],
     clock: true,
+  },
+  {
+    source: new URL("./fixtures/availability-notes.ts", import.meta.url),
+    tables: { notes: "public-statement" },
+    events: [
+      ["ada", "post", { text: "Morning" }, "first"],
+      ["ada", "post", { text: "Morning" }, "second"],
+      ["bea", "retract", { key: JSON.stringify(["ada", "first"]) }],
+      ["ada", "retract", { key: JSON.stringify(["ada", "first"]) }],
+      ["ada", "retract", { key: JSON.stringify(["ada", "first"]) }],
+    ],
   },
   {
     source: new URL("./fixtures/public-message-count.ts", import.meta.url),

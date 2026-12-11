@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::expression::{array, field, record, string, verify_keys};
-use crate::{Result, Row, failure, invalid, safe_integer};
+use crate::{FieldType, Result, Row, failure, invalid, safe_integer};
 
 const MAX_DEPTH: usize = 6;
 const MAX_FIELDS: usize = 32;
@@ -21,10 +21,9 @@ pub(super) struct InputField {
 }
 
 pub(super) enum Shape {
-    Boolean,
-    Integer,
-    String,
+    Scalar { kind: FieldType, nullable: bool },
     Record(EventFields),
+    Tagged(String, Vec<(String, EventFields)>),
     Array(Box<Shape>),
 }
 
@@ -85,6 +84,27 @@ fn compile_shape(value: &Value, depth: usize, remaining: &mut usize) -> Result<S
                 remaining,
             )?))
         }
+        "tagged" => {
+            verify_keys(value, &["type", "tag", "variants"])?;
+            let tag = string(value, "tag")?;
+            let entries = record(field(value, "variants")?)?;
+            if !name(tag) || !(2..=8).contains(&entries.len()) {
+                return Err(invalid("Invalid event input discriminator"));
+            }
+            let mut variants = Vec::with_capacity(entries.len());
+            for (label, schema) in entries {
+                let fields = compile_record(schema, depth, remaining)?;
+                if label.is_empty()
+                    || label.len() > 128
+                    || fields.len() >= MAX_FIELDS
+                    || fields.contains_key(tag)
+                {
+                    return Err(invalid("Invalid event input variant"));
+                }
+                variants.push((label.clone(), fields));
+            }
+            Ok(Shape::Tagged(tag.to_owned(), variants))
+        }
         "array" => {
             verify_keys(value, &["type", "items"])?;
             Ok(Shape::Array(Box::new(compile_shape(
@@ -94,13 +114,22 @@ fn compile_shape(value: &Value, depth: usize, remaining: &mut usize) -> Result<S
             )?)))
         }
         ty => {
-            verify_keys(value, &["type"])?;
-            match ty {
-                "boolean" => Ok(Shape::Boolean),
-                "integer" => Ok(Shape::Integer),
-                "string" => Ok(Shape::String),
-                _ => Err(invalid("Unknown event input type")),
-            }
+            verify_keys(value, &["type", "nullable"])?;
+            let nullable = value
+                .get("nullable")
+                .map(|flag| {
+                    flag.as_bool()
+                        .ok_or_else(|| invalid("Event input nullable must be Boolean"))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let kind = match ty {
+                "boolean" => FieldType::Boolean,
+                "integer" => FieldType::Integer,
+                "string" => FieldType::String,
+                _ => return Err(invalid("Unknown event input type")),
+            };
+            Ok(Shape::Scalar { kind, nullable })
         }
     }
 }
@@ -110,7 +139,7 @@ pub(super) fn validate(fields: &EventFields, args: &Row) -> Result<()> {
         nodes: MAX_NODES,
         bytes: MAX_BYTES,
     };
-    if budget.fields(fields, args) {
+    if budget.fields(fields, args, None) {
         Ok(())
     } else {
         Err(failure(
@@ -126,15 +155,17 @@ struct Budget {
 }
 
 impl Budget {
-    fn fields(&mut self, fields: &EventFields, actual: &Row) -> bool {
-        actual.len() <= fields.len()
+    fn fields(&mut self, fields: &EventFields, actual: &Row, tag: Option<&str>) -> bool {
+        actual.len() <= fields.len() + usize::from(tag.is_some())
             && fields
                 .iter()
                 .all(|(name, field)| !field.required || actual.contains_key(name))
             && actual.iter().all(|(name, value)| {
-                fields.get(name).is_some_and(|field| {
-                    self.charge_bytes(name.len()) && self.value(&field.shape, value)
-                })
+                self.charge_bytes(name.len())
+                    && (fields
+                        .get(name)
+                        .is_some_and(|field| self.value(&field.shape, value))
+                        || (tag == Some(name.as_str()) && self.value(&TAG, value)))
             })
     }
 
@@ -152,19 +183,47 @@ impl Budget {
         };
         self.nodes = remaining;
         match shape {
-            Shape::Boolean => value.is_boolean(),
-            Shape::Integer => safe_integer(value).is_some(),
-            Shape::String => value
-                .as_str()
-                .is_some_and(|text| self.charge_bytes(text.len())),
+            Shape::Scalar { kind, nullable } => {
+                if *nullable && value.is_null() {
+                    return true;
+                }
+                match kind {
+                    FieldType::Boolean => value.is_boolean(),
+                    FieldType::Integer => safe_integer(value).is_some(),
+                    FieldType::String => value
+                        .as_str()
+                        .is_some_and(|text| self.charge_bytes(text.len())),
+                    FieldType::Json => false,
+                }
+            }
             Shape::Record(fields) => value
                 .as_object()
-                .is_some_and(|row| self.fields(fields, row)),
+                .is_some_and(|row| self.fields(fields, row, None)),
+            Shape::Tagged(tag, variants) => value.as_object().is_some_and(|row| {
+                let Some(label) = row.get(tag).and_then(Value::as_str) else {
+                    return false;
+                };
+                variants
+                    .iter()
+                    .find(|(name, _)| name == label)
+                    .is_some_and(|(_, fields)| self.fields(fields, row, Some(tag)))
+            }),
             Shape::Array(item) => value.as_array().is_some_and(|values| {
                 values.len() <= MAX_ARRAY && values.iter().all(|value| self.value(item, value))
             }),
         }
     }
+}
+
+static TAG: Shape = Shape::Scalar {
+    kind: FieldType::String,
+    nullable: false,
+};
+
+pub(super) struct Variant<'a> {
+    pub selector: &'a Access,
+    pub label: &'a str,
+    pub outer: Option<&'a Variant<'a>>,
 }
 
 pub(super) struct Access {
@@ -177,6 +236,7 @@ impl Access {
         object: &Row,
         fields: Option<&EventFields>,
         item: Option<&Shape>,
+        variant: Option<&Variant<'_>>,
     ) -> Result<Self> {
         verify_keys(object, &["$", "arg", "path"])?;
         let argument = object
@@ -197,7 +257,7 @@ impl Access {
             })
             .collect::<Result<_>>()?;
         let access = Self { argument, path };
-        if access.shape(fields, item).is_none() {
+        if access.shape(fields, item, variant).is_none() {
             return Err(invalid("Unknown event field path or iteration item"));
         }
         Ok(access)
@@ -207,6 +267,7 @@ impl Access {
         &self,
         fields: Option<&'a EventFields>,
         item: Option<&'a Shape>,
+        variant: Option<&Variant<'_>>,
     ) -> Option<(&'a Shape, bool)> {
         let (mut shape, mut required) = if let Some(argument) = &self.argument {
             let field = fields?.get(argument)?;
@@ -214,9 +275,30 @@ impl Access {
         } else {
             (item?, true)
         };
-        for part in &self.path {
-            let Shape::Record(fields) = shape else {
-                return None;
+        for (index, part) in self.path.iter().enumerate() {
+            let fields = match shape {
+                Shape::Record(fields) => fields,
+                Shape::Tagged(tag, _) if tag == part => {
+                    shape = &TAG;
+                    continue;
+                }
+                Shape::Tagged(tag, variants) => {
+                    let mut facts = variant;
+                    let label = loop {
+                        let fact = facts?;
+                        let selector = fact.selector;
+                        if selector.argument == self.argument
+                            && selector.path.len() == index + 1
+                            && selector.path[index] == *tag
+                            && selector.path[..index] == self.path[..index]
+                        {
+                            break fact.label;
+                        }
+                        facts = fact.outer;
+                    };
+                    &variants.iter().find(|(name, _)| name == label)?.1
+                }
+                _ => return None,
             };
             let field = fields.get(part)?;
             required &= field.required;

@@ -8,18 +8,25 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 import {
+  attachmentDirectoryAvailable,
   compareRowKeys,
   compositeKey,
   type FabriChatPresentation,
+  groupedChoices,
   hasProjectedKey,
   type Integer,
   type LocalRelation,
   type LocalRowLink,
   publicTextIndex,
+  relatedIsSelected,
   requestId,
   require,
   rowEditing,
   rowKey,
+  scopeLabel,
+  selectedRelatedHasKey,
+  selectedRelatedRootKey,
+  selectedRelatedRootText,
   submit,
   template,
   textExcerpt,
@@ -299,9 +306,9 @@ export default pattern<Room, Output>((
     (view: FabriChatPresentation, verbs: Verbs) => (
       <section className="panel chat" data-related-collection="messages">
         <div className="chat-room-header">
-          <h2>{view.room}</h2>
+          <h2>{scopeLabel("General", "Private room")}</h2>
         </div>
-        {view.hasFileDirectory && (
+        {attachmentDirectoryAvailable() && (
           <details className="chat-file-directory" data-row-file-directory="">
             <summary>Files</summary>
             <div data-row-file-list="" />
@@ -391,50 +398,87 @@ export default pattern<Room, Output>((
                             React
                           </summary>
                           <div className="chat-reactions">
-                            {thread.reactionChoices.map((reaction) => (
+                            {groupedChoices(
+                              "reactions",
+                              "messageId",
+                              thread.$key,
+                              "emoji",
+                              ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                              "available",
+                              "view",
+                            ).map((reaction) => (
                               <form
                                 key={reaction.$key}
                                 data-close-details-on-reset=""
                                 onSubmit={submit(verbs.setReaction, {
-                                  messageId: reaction.messageId,
-                                  emoji: reaction.emoji,
+                                  messageId: reaction.group,
+                                  emoji: reaction.value,
                                   present: true,
                                 })}
                               >
                                 <button
                                   type="submit"
                                   className="chat-reaction"
-                                  aria-label={reaction.label}
+                                  aria-label={(reaction.mine
+                                    ? "Remove"
+                                    : "Add") +
+                                    " " +
+                                    reaction.value + " reaction" +
+                                    (reaction.count
+                                      ? ", " + reaction.count +
+                                        (reaction.count === 1
+                                          ? " reaction"
+                                          : " reactions")
+                                      : "")}
                                 >
-                                  {reaction.display}
+                                  {reaction.count
+                                    ? reaction.value + " " + reaction.count
+                                    : reaction.value}
                                 </button>
                               </form>
                             ))}
                           </div>
                         </details>
-                        {thread.reactions.map((reaction) => (
+                        {groupedChoices(
+                          "reactions",
+                          "messageId",
+                          thread.$key,
+                          "emoji",
+                          ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                          "present",
+                          "view",
+                        ).map((reaction) => (
                           <button
                             key={reaction.$key}
                             type="button"
                             className="chat-reaction"
                             data-readonly="disabled"
-                            aria-label={reaction.label}
-                            aria-pressed={reaction.own}
+                            aria-label={(reaction.mine ? "Remove" : "Add") +
+                              " " +
+                              reaction.value + " reaction" + (reaction.count
+                                ? ", " + reaction.count +
+                                  (reaction.count === 1
+                                    ? " reaction"
+                                    : " reactions")
+                                : "")}
+                            aria-pressed={reaction.mine}
                             onClick={() =>
                               verbs.setReaction({
-                                messageId: reaction.messageId,
-                                emoji: reaction.emoji,
-                                present: !reaction.own,
+                                messageId: reaction.group,
+                                emoji: reaction.value,
+                                present: !reaction.mine,
                               })}
                           >
-                            {reaction.display}
+                            {reaction.count
+                              ? reaction.value + " " + reaction.count
+                              : reaction.value}
                           </button>
                         ))}
                       </div>
                       <button
                         type="button"
                         className="text-button chat-reply-link"
-                        aria-expanded={thread.opened}
+                        aria-expanded={relatedIsSelected(thread.rootKey)}
                         data-related-select={thread.rootKey}
                       >
                         {thread.replyLabel}
@@ -448,7 +492,7 @@ export default pattern<Room, Output>((
           : <p className="empty chat-empty">No messages yet. Say hello!</p>}
         <form className="form chat-composer" onSubmit={submit(verbs.send)}>
           <label className="field">
-            <span>{view.messageLabel}</span>
+            <span>{"Message " + scopeLabel("General", "Private room")}</span>
             <textarea name="text" data-enter-submit="" />
           </label>
           <div data-chat-compose-files="" />
@@ -472,7 +516,8 @@ export default pattern<Room, Output>((
               </button>
             </div>
             <p className="chat-thread-preview">
-              {"Replying to: " + textExcerpt(thread.text, 180)}
+              {"Replying to: " +
+                textExcerpt(selectedRelatedRootText("messages", "text"), 180)}
             </p>
             {thread.replies.map((reply) => (
               <article
@@ -524,8 +569,8 @@ export default pattern<Room, Output>((
                     : (
                       <div>
                         <p className="message-text">{reply.text}</p>
-                        {hasProjectedKey(
-                          view.selectedMessageEdits,
+                        {selectedRelatedHasKey(
+                          "messageEdits",
                           "messageId",
                           reply.$key,
                         ) && <span className="meta">Edited</span>}
@@ -559,43 +604,76 @@ export default pattern<Room, Output>((
                         React
                       </summary>
                       <div className="chat-reactions">
-                        {reply.reactionChoices.map((reaction) => (
+                        {groupedChoices(
+                          "reactions",
+                          "messageId",
+                          reply.$key,
+                          "emoji",
+                          ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                          "available",
+                          "related",
+                        ).map((reaction) => (
                           <form
                             key={reaction.$key}
                             data-close-details-on-reset=""
                             onSubmit={submit(verbs.setReaction, {
-                              messageId: reaction.messageId,
-                              emoji: reaction.emoji,
+                              messageId: reaction.group,
+                              emoji: reaction.value,
                               present: true,
                             })}
                           >
                             <button
                               type="submit"
                               className="chat-reaction"
-                              aria-label={reaction.label}
+                              aria-label={(reaction.mine ? "Remove" : "Add") +
+                                " " +
+                                reaction.value + " reaction" + (reaction.count
+                                  ? ", " + reaction.count +
+                                    (reaction.count === 1
+                                      ? " reaction"
+                                      : " reactions")
+                                  : "")}
                             >
-                              {reaction.display}
+                              {reaction.count
+                                ? reaction.value + " " + reaction.count
+                                : reaction.value}
                             </button>
                           </form>
                         ))}
                       </div>
                     </details>
-                    {reply.reactions.map((reaction) => (
+                    {groupedChoices(
+                      "reactions",
+                      "messageId",
+                      reply.$key,
+                      "emoji",
+                      ["👍", "❤️", "😂", "😮", "😢", "🎉"],
+                      "present",
+                      "related",
+                    ).map((reaction) => (
                       <button
                         key={reaction.$key}
                         type="button"
                         className="chat-reaction"
                         data-readonly="disabled"
-                        aria-label={reaction.label}
-                        aria-pressed={reaction.own}
+                        aria-label={(reaction.mine ? "Remove" : "Add") + " " +
+                          reaction.value + " reaction" + (reaction.count
+                            ? ", " + reaction.count +
+                              (reaction.count === 1
+                                ? " reaction"
+                                : " reactions")
+                            : "")}
+                        aria-pressed={reaction.mine}
                         onClick={() =>
                           verbs.setReaction({
-                            messageId: reaction.messageId,
-                            emoji: reaction.emoji,
-                            present: !reaction.own,
+                            messageId: reaction.group,
+                            emoji: reaction.value,
+                            present: !reaction.mine,
                           })}
                       >
-                        {reaction.display}
+                        {reaction.count
+                          ? reaction.value + " " + reaction.count
+                          : reaction.value}
                       </button>
                     ))}
                   </div>
@@ -612,7 +690,7 @@ export default pattern<Room, Output>((
             <form
               className="form chat-thread-composer"
               onSubmit={submit(verbs.postReply, {
-                rootId: thread.rootKey,
+                rootId: selectedRelatedRootKey(),
                 alsoToMain: thread.alsoToMain,
               })}
             >
@@ -620,7 +698,7 @@ export default pattern<Room, Output>((
                 Your reply<textarea
                   name="text"
                   data-enter-submit=""
-                  data-draft-key={thread.$key}
+                  data-draft-key={selectedRelatedRootKey()}
                   data-related-focus=""
                 />
               </label>

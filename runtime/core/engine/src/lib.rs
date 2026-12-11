@@ -347,6 +347,7 @@ impl CompiledPlan {
                         InputScope {
                             fields: event_inputs.get(&event),
                             item: None,
+                            variant: None,
                         },
                     )?,
                 ))
@@ -448,7 +449,7 @@ fn compile_steps(
                     let Expr::Input { access: source, presence: false } = operand("source")? else {
                         return Err(invalid("Iterate a declared event array"));
                     };
-                    let Some((Shape::Array(element), true)) = source.shape(inputs.fields, None) else {
+                    let Some((Shape::Array(element), true)) = source.shape(inputs.fields, None, inputs.variant) else {
                         return Err(invalid("Iterate a required event array"));
                     };
                     let steps = array(object, "steps")?;
@@ -456,7 +457,7 @@ fn compile_steps(
                         return Err(invalid("Use one bounded event-array loop per handler"));
                     }
                     can_iterate = false;
-                    let inner = InputScope { fields: inputs.fields, item: Some(element) };
+                    let inner = InputScope { fields: inputs.fields, item: Some(element), variant: None };
                     let body = compile_steps(tables, steps, false, locals, None, false, inner)?;
                     let Some((write, setup)) = body.split_last() else {
                         return Err(invalid("An input loop must end in an existing-row update"));
@@ -478,7 +479,7 @@ fn compile_steps(
                         return Err(invalid("Use scalar expressions and indexed reads of the updated relation"));
                     }
                     let schema = table(tables, name)?;
-                    if !access.reads_item() || !matches!(access.shape(inputs.fields, Some(element)), Some((Shape::String, true)))
+                    if !access.reads_item() || !matches!(access.shape(inputs.fields, Some(element), None), Some((Shape::Scalar { kind: FieldType::String, nullable: false }, true)))
                         || !matches!(schema.read, Read::All) || !matches!(schema.write, Write::Writer | Write::Owner)
                         || schema.fields.values().any(|field| matches!(field, FieldType::Json))
                     {
@@ -640,17 +641,20 @@ fn compile_steps(
                 }
                 "if" => {
                     verify_keys(object, &["op", "test", "then", "else", "when"])?;
-                    Instruction::If {
-                        test: operand("test")?,
-                        then_steps: compile_steps(
+                    let test = operand("test")?;
+                    let guard = inputs.positive_guard(&test);
+                    let then_steps = compile_steps(
                             tables,
                             array(object, "then")?,
                             false,
                             locals,
                             item,
                             false,
-                            inputs,
-                        )?,
+                            InputScope { variant: guard.as_ref().or(inputs.variant), ..inputs },
+                        )?;
+                    Instruction::If {
+                        test,
+                        then_steps,
                         else_steps: compile_steps(
                             tables,
                             array(object, "else")?,

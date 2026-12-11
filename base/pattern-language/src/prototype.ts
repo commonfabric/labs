@@ -98,6 +98,48 @@ export declare function viewerIs(principal: Principal): boolean;
 /** Reports whether the current view may show writer affordances. */
 export declare function viewerCanWrite(): boolean;
 
+/** Names the current room using its authorized label or authored fallbacks. */
+export declare function scopeLabel(base: string, unnamedRoom: string): string;
+
+/** Reports whether the checked file directory is present in the current view. */
+export declare function attachmentDirectoryAvailable(): boolean;
+
+/** Compares one projected key with the selection of the declared related collection. */
+export declare function relatedIsSelected(key: string): boolean;
+
+/** Reads the selected root key after its scoped related view has been admitted. */
+export declare function selectedRelatedRootKey(): string;
+
+/** Reads a projected text field of the admitted related root. */
+export declare function selectedRelatedRootText(
+  collection: string,
+  field: string,
+): string;
+
+/** Reads whether any admitted related rows have the supplied projected key. */
+export declare function selectedRelatedHasKey(
+  collection: string,
+  field: string,
+  key: string,
+): boolean;
+
+/** Tallies visible issuer rows for each authored value in a selected group. */
+export declare function groupedChoices(
+  collection: string,
+  groupField: string,
+  group: string,
+  valueField: string,
+  choices: readonly string[],
+  mode: "present" | "available",
+  context: "view" | "related",
+): readonly {
+  $key: string;
+  group: string;
+  value: string;
+  count: number;
+  mine: boolean;
+}[];
+
 /** Collapses whitespace and shortens projected text to 1–256 code points. */
 export declare function textExcerpt(text: string, limit: number): string;
 

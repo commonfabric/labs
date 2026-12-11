@@ -3,6 +3,7 @@ import {
   formatTimestamp,
   mountTemplate,
   templateItem,
+  templatePresentation,
   templateReferences,
   templateSearch,
   templateViewer,
@@ -362,7 +363,50 @@ function mountAuthored(
   let windowSource;
   const selections = new Map();
   const windowSelections = new Map();
+  const groupedInputs = new WeakMap();
   const host = {
+    groupedChoices(spec, group) {
+      const source = spec.context === "related"
+        ? state.relatedView
+        : state.projectedView;
+      const rows = source?.[spec.collection];
+      if (!Array.isArray(rows) || typeof group !== "string") return [];
+      let indexes = groupedInputs.get(rows);
+      if (!indexes) groupedInputs.set(rows, indexes = new Map());
+      const fields = spec.groupField + "\0" + spec.valueField;
+      let byGroup = indexes.get(fields);
+      if (!byGroup) {
+        byGroup = new Map();
+        indexes.set(fields, byGroup);
+        for (const row of rows) {
+          const { issuer } = row;
+          const key = row[spec.groupField];
+          const value = row[spec.valueField];
+          if (
+            typeof issuer !== "string" || typeof key !== "string" ||
+            typeof value !== "string"
+          ) continue;
+          if (!byGroup.has(key)) byGroup.set(key, new Map());
+          const counts = byGroup.get(key);
+          if (!counts.has(value)) counts.set(value, new Set());
+          counts.get(value).add(issuer);
+        }
+      }
+      const values = byGroup.get(group);
+      return spec.choices.flatMap((value) => {
+        const actors = values?.get(value);
+        const count = actors?.size ?? 0;
+        return (spec.mode === "present") === (count > 0)
+          ? [{
+            $key: value,
+            group,
+            value,
+            count,
+            mine: actors?.has(state.viewer) ?? false,
+          }]
+          : [];
+      });
+    },
     itemChildren: (spec, page) => itemChildPage(state, spec, page),
     changeItemChildPage: descriptor.itemChildPaging
       ? (page) => state.changeChildPage?.(page)
@@ -636,6 +680,13 @@ function mountAuthored(
       visible.dataset.canWrite = String(next.canWrite);
       const model = {
         ...next.view,
+        [templatePresentation]: {
+          roomScoped: next.roomScoped,
+          roomTitle: next.roomTitle,
+          relatedKey: next.relatedKey,
+          relatedView: next.relatedView,
+          attachmentDirectoryAvailable: next.attachmentDirectoryAvailable,
+        },
         [templateReferences]: itemReferenceRows(descriptor, next),
         [templateWindow]: {
           hasRows: Boolean(next.publicWindow?.length),

@@ -604,7 +604,8 @@ function rewriteExpression(
       }
     }
   } else if (
-    (expression.$ === "get" || expression.$ === "quantify") &&
+    (expression.$ === "get" || expression.$ === "quantify" ||
+      expression.$ === "findKey") &&
     typeof expression.table === "string" &&
     typeof expression.field === "string"
   ) {

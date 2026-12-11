@@ -44,6 +44,18 @@ pub trait RowSource {
         Ok(None)
     }
 
+    /// Reads the first matching public rows in canonical key order.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn first_equal_rows(
+        &self,
+        _relation: &str,
+        _field: &str,
+        _value: &serde_json::Value,
+        _limit: usize,
+    ) -> std::result::Result<Option<BTreeMap<String, Row>>, String> {
+        Ok(None)
+    }
+
     /// Returns a trusted indexed maximum for a public collection, or requests a scan.
     /// An indexed empty collection returns zero, matching the scalar aggregate.
     fn max_integer(
@@ -111,6 +123,46 @@ impl Context<'_> {
             .and_then(|count| count.checked_add(added))
             .ok_or_else(|| failure("store_read_failed", "Inconsistent indexed row count"))?;
         Ok(Some(result))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn first_public_equality(
+        &self,
+        relation: &str,
+        field: &str,
+        value: &serde_json::Value,
+    ) -> Result<Option<Option<String>>> {
+        let Some((source, touched)) = self.base else {
+            return Ok(None);
+        };
+        // A staged write can replace or mask at most one earlier base candidate.
+        let limit = 1 + touched.keys().filter(|(name, _)| name == relation).count();
+        let Some(base) = source
+            .first_equal_rows(relation, field, value, limit)
+            .map_err(|error| failure("store_read_failed", error))?
+        else {
+            return Ok(None);
+        };
+        let mut first = None;
+        for (key, row) in base {
+            self.plan.check_stored_row(relation, &key, &row)?;
+            if row.get(field) == Some(value)
+                && !touched.contains_key(&(relation.into(), key.clone()))
+            {
+                first = Some(key);
+                break;
+            }
+        }
+        if let Some(rows) = self.snapshot.get(relation)
+            && let Some((key, _)) = rows.iter().find(|(key, row)| {
+                row.get(field) == Some(value)
+                    && touched.contains_key(&(relation.into(), (*key).clone()))
+            })
+            && first.as_ref().is_none_or(|previous| key < previous)
+        {
+            first = Some(key.clone());
+        }
+        Ok(Some(first))
     }
 
     pub(super) fn iteration_rows(&self, name: &str) -> Result<BTreeMap<String, Row>> {
@@ -201,6 +253,7 @@ mod tests {
     struct IndexedRows {
         source: Rows,
         counts: Cell<u32>,
+        finds: Cell<u32>,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -211,6 +264,26 @@ mod tests {
 
         fn scan(&self, relation: &str) -> std::result::Result<BTreeMap<String, Row>, String> {
             self.source.scan(relation)
+        }
+
+        fn first_equal_rows(
+            &self,
+            relation: &str,
+            field: &str,
+            value: &serde_json::Value,
+            limit: usize,
+        ) -> std::result::Result<Option<BTreeMap<String, Row>>, String> {
+            assert_eq!(relation, "items");
+            self.finds.set(self.finds.get() + 1);
+            Ok(Some(
+                self.source
+                    .1
+                    .iter()
+                    .filter(|(_, row)| row.get(field) == Some(value))
+                    .take(limit)
+                    .map(|(key, row)| (key.clone(), row.clone()))
+                    .collect(),
+            ))
         }
 
         fn count_equal(
@@ -263,6 +336,7 @@ mod tests {
                 serde_json::from_value(json!({"a":{"count":1},"b":{"count":2}})).unwrap(),
             ),
             counts: Cell::new(0),
+            finds: Cell::new(0),
         };
         let compare = |plan: serde_json::Value| {
             let plan = CompiledPlan::compile(plan).unwrap();
@@ -291,6 +365,52 @@ mod tests {
         compare(plan);
         assert_eq!(source.counts.get(), 7);
         assert_eq!(source.source.0.get(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn first_equal_rows_respects_staged_key_order_and_scoped_visibility() {
+        let test = |key: &str| {
+            json!({"op":"require","test":{"$":"eq","right":key,
+            "left":{"$":"findKey","table":"items","field":"count","value":1}}})
+        };
+        let mut plan = json!({
+            "tables":{"items":{"fields":{"count":"integer"},"write":"writer"}},
+            "events":{"check":[test("a"),{"op":"delete","table":"items","key":"a"},
+                test("b"),{"op":"put","table":"items","key":"0","fields":{"count":1}},test("0")]},
+            "view": {}
+        });
+        let source = IndexedRows {
+            source: Rows(
+                Cell::new(0),
+                serde_json::from_value(json!({"a":{"count":1},"b":{"count":1}})).unwrap(),
+            ),
+            counts: Cell::new(0),
+            finds: Cell::new(0),
+        };
+        let evaluate = |plan: serde_json::Value| {
+            let plan = CompiledPlan::compile(plan).unwrap();
+            plan.event_on(
+                &source,
+                "b",
+                "writer",
+                "check",
+                &Row::new(),
+                crate::EventStamp {
+                    allocation: "event",
+                    time: None,
+                },
+            )
+        };
+        assert_eq!(evaluate(plan.clone())["ok"], true);
+        assert_eq!(source.finds.get(), 3);
+        assert_eq!(source.source.0.get(), 0);
+        plan["tables"]["items"]["read"] = json!("self");
+        plan["tables"]["items"]["write"] = json!("self");
+        plan["events"]["check"] = json!([test("b")]);
+        assert_eq!(evaluate(plan)["ok"], true);
+        assert_eq!(source.finds.get(), 3);
+        assert_eq!(source.source.0.get(), 1);
     }
 
     #[test]

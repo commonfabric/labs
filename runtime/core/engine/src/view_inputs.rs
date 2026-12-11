@@ -72,6 +72,10 @@ impl ViewInputs {
                 self.relation(tables, table);
                 self.visit(tables, key);
             }
+            Expr::FindKey { table, value, .. } => {
+                self.relation(tables, table);
+                self.visit(tables, value);
+            }
             Expr::Rows { table, query } => {
                 self.relation(tables, table);
                 if let Some((relation, _)) = &query.require_key {

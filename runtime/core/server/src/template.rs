@@ -844,6 +844,79 @@ impl<'a> Validator<'a> {
             })
     }
 
+    fn grouped_choices(&mut self, spec: &Value, depth: usize, row: bool) -> Result<()> {
+        let object = spec.as_object().ok_or_else(invalid)?;
+        let collection = spec["collection"]
+            .as_str()
+            .filter(|name| safe_name(name))
+            .ok_or_else(invalid)?;
+        let projection = &self.plan["view"][collection];
+        let table = projection["table"].as_str().ok_or_else(invalid)?;
+        let projected = projection["project"].as_array().ok_or_else(invalid)?;
+        let fields = &self.plan["tables"][table]["fields"];
+        let mut names = BTreeSet::new();
+        if !only(
+            object,
+            &[
+                "op",
+                "collection",
+                "groupField",
+                "group",
+                "valueField",
+                "choices",
+                "mode",
+                "context",
+            ],
+        ) || projection["$"] != "rows"
+            || !projected.iter().any(|field| field == "issuer")
+            || fields["issuer"] != "string"
+            || spec["groupField"] == spec["valueField"]
+            || !["groupField", "valueField"].iter().all(|field| {
+                spec[field].as_str().is_some_and(|name| {
+                    name != "issuer" && projected.contains(&spec[field]) && fields[name] == "string"
+                })
+            })
+            || !matches!(spec["mode"].as_str(), Some("present" | "available"))
+            || !(spec["context"] == "view"
+                || spec["context"] == "related" && related_collection(self.display)?.is_some())
+            || !spec["choices"].as_array().is_some_and(|options| {
+                (1..=16).contains(&options.len())
+                    && options.iter().all(|option| {
+                        option.as_str().is_some_and(|value| {
+                            !value.is_empty() && value.len() <= 96 && names.insert(value)
+                        })
+                    })
+            })
+        {
+            return Err(invalid());
+        }
+        self.value(&spec["group"], depth + 1, row, false)
+    }
+
+    fn related_text_projection(&self, value: &Value, root: bool) -> Result<bool> {
+        let Some(relation) = related_collection(self.display)? else {
+            return Ok(false);
+        };
+        let Some(collection) = value["collection"].as_str() else {
+            return Ok(false);
+        };
+        let Some(field) = value["field"].as_str() else {
+            return Ok(false);
+        };
+        let rows = &self.plan["view"][collection];
+        let Some(table) = rows["table"].as_str() else {
+            return Ok(false);
+        };
+        let Some(fields) = rows["project"].as_array() else {
+            return Ok(false);
+        };
+        Ok(field != "issuer"
+            && rows["$"] == "rows"
+            && (!root || table == relation && fields.iter().any(|name| name == "$key"))
+            && fields.iter().any(|name| name == field)
+            && self.plan["tables"][table]["fields"][field] == "string")
+    }
+
     fn item_scalar(&self, value: &Value, object: &Map<String, Value>) -> bool {
         let Some(fields) = self.item_fields() else {
             return false;
@@ -1132,6 +1205,42 @@ impl<'a> Validator<'a> {
                         }
                         return self.value(&value["array"], depth + 1, row, false);
                     }
+                    "scopeLabel"
+                        if only(object, &["op", "base", "unnamedRoom"])
+                            && ["base", "unnamedRoom"].into_iter().all(|field| {
+                                value[field]
+                                    .as_str()
+                                    .is_some_and(|text| !text.is_empty() && text.len() <= 320)
+                            }) =>
+                    {
+                        return Ok(());
+                    }
+                    "relatedRootKey"
+                        if only(object, &["op"]) && related_collection(self.display)?.is_some() =>
+                    {
+                        return Ok(());
+                    }
+                    "relatedRootText"
+                        if only(object, &["op", "collection", "field"])
+                            && self.related_text_projection(value, true)? =>
+                    {
+                        return Ok(());
+                    }
+                    "relatedHasKey"
+                        if only(object, &["op", "collection", "field", "key"])
+                            && self.related_text_projection(value, false)? =>
+                    {
+                        return self.value(&value["key"], depth + 1, row, false);
+                    }
+                    "attachmentDirectoryAvailable" if only(object, &["op"]) => {
+                        return Ok(());
+                    }
+                    "relatedIsSelected"
+                        if only(object, &["op", "key"])
+                            && related_collection(self.display)?.is_some() =>
+                    {
+                        return self.value(&value["key"], depth + 1, row, false);
+                    }
                     "itemState"
                         if self.item_fields().is_some()
                             && only(object, &["op", "field"])
@@ -1403,6 +1512,26 @@ impl<'a> Validator<'a> {
         if let Some(rows) = object.get("rows") {
             if self.item_child_fields.is_some() {
                 return Err(invalid());
+            }
+            if rows["op"] == "groupedChoices" {
+                if self.search_hit
+                    || self.record.is_some()
+                    || row_depth > 2
+                    || !only(object, &["rows", "key", "item"])
+                    || node["key"] != "$key"
+                {
+                    return Err(invalid());
+                }
+                self.grouped_choices(rows, depth, row)?;
+                self.item_child_fields = Some(BTreeMap::from([
+                    ("group", "text"),
+                    ("value", "text"),
+                    ("count", "integer"),
+                    ("mine", "boolean"),
+                ]));
+                let result = self.node(&node["item"], depth + 1, row_depth + 1);
+                self.item_child_fields = None;
+                return result;
             }
             if matches!(
                 rows["op"].as_str(),

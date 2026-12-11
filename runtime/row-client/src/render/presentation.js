@@ -8,11 +8,11 @@ export const formModel = (formKey, saving, fields = {}) => ({
 
 const quickReactions = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
 
-function namedMessage(actor, message, counts) {
+function namedMessage(actor, message, counts, deriveChoices) {
   const { $key: key, issuer, text } = message;
   const reactions = [];
   const reactionChoices = [];
-  for (const emoji of quickReactions) {
+  for (const emoji of deriveChoices ? quickReactions : []) {
     const actors = counts?.get(emoji);
     const count = actors?.size ?? 0;
     const own = actors?.has(actor) ?? false;
@@ -42,24 +42,29 @@ export function chatModel(
   view,
   {
     saving,
-    room,
     instance,
     actor,
     replyRoot,
     canWrite,
+    authoredGroupedChoices,
   },
 ) {
   const replies = new Map();
   const main = [];
   const crossPosts = new Set((view.mainReplies ?? []).map((row) => row.$key));
   const reactions = new Map();
-  for (const { messageId, emoji, issuer } of view.reactions ?? []) {
+  for (
+    const { messageId, emoji, issuer } of authoredGroupedChoices
+      ? []
+      : view.reactions ?? []
+  ) {
     if (!reactions.has(messageId)) reactions.set(messageId, new Map());
     const group = reactions.get(messageId);
     if (!group.has(emoji)) group.set(emoji, new Set());
     group.get(emoji).add(issuer);
   }
-  const present = (row) => namedMessage(actor, row, reactions.get(row.$key));
+  const present = (row) =>
+    namedMessage(actor, row, reactions.get(row.$key), !authoredGroupedChoices);
   for (const row of view.messages) {
     if (!row.replyTo || crossPosts.has(row.$key)) main.push(row);
     if (row.replyTo) {
@@ -68,12 +73,8 @@ export function chatModel(
     }
   }
   return {
-    room,
     canWrite,
     hasMessages: main.length > 0,
-    send: formModel(instance ? `send:${instance}` : "send", saving, {
-      label: `Message ${room}`,
-    }),
     threads: main.map((message) => {
       const base = present(message);
       const rootKey = message.replyTo || base.key;
@@ -392,13 +393,15 @@ export const authoredModels = {
         row.key === context.replyRoot
       );
     return {
-      room: model.room,
-      hasFileDirectory: context.filesAvailable,
+      ...(context.legacyRoomLabel && {
+        room: context.legacyRoomLabel,
+        hasFileDirectory: context.filesAvailable,
+        messageLabel: `Message ${context.legacyRoomLabel}`,
+      }),
       hasMessages: model.hasMessages,
       messageEdits: view.messageEdits ?? [],
       selectedMessageEdits: context.selectedRelated?.messageEdits ??
         (context.relatedCollection ? [] : view.messageEdits ?? []),
-      messageLabel: model.send.label,
       threads,
       threadPanel: context.relatedCollection
         ? selected ? [threadPresentation(selected)] : []

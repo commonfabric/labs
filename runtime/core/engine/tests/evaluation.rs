@@ -922,9 +922,98 @@ fn structured_event_paths_are_verified_and_failed_batches_leave_no_patches() {
     let mut scalar_source = plan.clone();
     scalar_source["events"]["apply"][0]["source"]["path"] = json!(["count"]);
     assert!(CompiledPlan::compile(scalar_source).is_err());
+    let mut nullable_key = plan.clone();
+    nullable_key["eventInputs"]["apply"]["changes"]["shape"]["items"]["fields"]["key"]["shape"]["nullable"] =
+        json!(true);
+    assert!(CompiledPlan::compile(nullable_key).is_err());
     let mut extra_scan = plan;
     extra_scan["events"]["apply"][0]["steps"][0]["fields"]["count"] = json!({
         "$":"count","rows":{"$":"rows","table":"items"}
     });
     assert!(CompiledPlan::compile(extra_scan).is_err());
+}
+
+#[test]
+fn nullable_argument_values_do_not_satisfy_a_missing_required_field() {
+    let plan = json!({
+        "tables": {},
+        "events": {"note":[]},
+        "view": {},
+        "eventInputs": {"note": {
+            "memo": {"required":true,"shape":{"type":"string","nullable":true}},
+            "count": {"required":false,"shape":{"type":"integer","nullable":true}},
+            "checked": {"required":false,"shape":{"type":"boolean","nullable":true}}
+        }}
+    });
+    let run = |args| {
+        let mut event = request("event", plan.clone(), json!({}), "ada", "writer");
+        event["event"] = json!("note");
+        event["id"] = json!("event");
+        event["args"] = args;
+        evaluate(event)
+    };
+    for args in [
+        json!({"memo":null}),
+        json!({"memo":null,"count":null,"checked":null}),
+        json!({"memo":"","count":0,"checked":false}),
+    ] {
+        assert_eq!(run(args)["ok"], true);
+    }
+    for args in [
+        json!({}),
+        json!({"memo":null,"count":false}),
+        json!({"memo":null,"checked":0}),
+    ] {
+        assert_eq!(run(args)["error"]["code"], "invalid_args");
+    }
+}
+
+#[test]
+fn tagged_arguments_validate_and_resolve_paths_only_in_the_selected_branch() {
+    let input = |field| json!({"$":"input","arg":"change","path":[field]});
+    let plan = json!({
+        "tables": {},
+        "events": {"update":[{"op":"if","test":{"$":"eq","left":input("kind"),"right":"label"},
+            "then":[{"op":"require","test":{"$":"eq","left":input("memo"),"right":"good"}}],
+            "else":[{"op":"if","test":{"$":"eq","left":"recount","right":input("kind")},
+                "then":[{"op":"require","test":{"$":"eq","left":input("units"),"right":5}}],
+                "else":[]}]
+        }]},
+        "view": {},
+        "eventInputs": {"update":{"change":{"required":true,"shape":{
+            "type":"tagged","tag":"kind","variants":{
+                "label":{"memo":{"required":true,"shape":{"type":"string"}}},
+                "recount":{"units":{"required":true,"shape":{"type":"integer"}}}
+            }
+        }}}}
+    });
+    let run = |change| {
+        let mut event = request("event", plan.clone(), json!({}), "ada", "writer");
+        event["event"] = json!("update");
+        event["id"] = json!("event");
+        event["args"] = json!({"change":change});
+        evaluate(event)
+    };
+    assert_eq!(run(json!({"kind":"label","memo":"good"}))["ok"], true);
+    assert_eq!(run(json!({"kind":"recount","units":5}))["ok"], true);
+    for malformed in [
+        json!({"kind":"label","units":5}),
+        json!({"kind":"label","memo":"good","units":5}),
+        json!({"kind":"recount","units":"5"}),
+        json!({"kind":"unknown","memo":"good"}),
+        json!({"memo":"good"}),
+    ] {
+        assert_eq!(run(malformed)["error"]["code"], "invalid_args");
+    }
+
+    let mut unchecked = plan.clone();
+    unchecked["events"]["update"][0]["then"][0]["test"]["left"] = input("units");
+    assert!(CompiledPlan::compile(unchecked).is_err());
+    let mut unchecked = plan.clone();
+    unchecked["events"]["update"][0]["test"]["right"] = json!("unknown");
+    assert!(CompiledPlan::compile(unchecked).is_err());
+    let mut unchecked = plan;
+    unchecked["events"]["update"][0]["else"] =
+        json!([{"op":"require","test":{"$":"eq","left":input("memo"),"right":"good"}}]);
+    assert!(CompiledPlan::compile(unchecked).is_err());
 }

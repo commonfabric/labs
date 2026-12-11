@@ -1198,6 +1198,81 @@ describe("compilePattern", () => {
     );
   });
 
+  it("lowers exhaustive handler switches on a closed event variant", async () => {
+    const source = fromFileUrl(
+      new URL("./fixtures/catalog-commands.ts", import.meta.url),
+    );
+    const result = compilePattern(source);
+    assert(result.ok, JSON.stringify(result));
+    const shape = result.plan.eventInputs?.apply.change.shape;
+    assert(shape?.type === "tagged");
+    assertEquals(shape.tag, "kind");
+    assertEquals(Object.keys(shape.variants).sort(), ["label", "recount"]);
+    assertEquals(Object.keys(shape.variants.recount).sort(), ["sku", "units"]);
+    assertEquals(Object.keys(shape.variants.label).sort(), ["memo", "sku"]);
+    const [branch] = result.plan.events.apply;
+    assertEquals(branch.op, "if");
+    const text = await Deno.readTextFile(source);
+    const start = text.indexOf('case "label":');
+    const end = text.indexOf("break;", start) + "break;".length;
+    assert(start >= 0 && end > start);
+    await withSource(
+      () => text.slice(0, start) + text.slice(end),
+      (file) => {
+        const failed = compilePattern(file);
+        assert(!failed.ok);
+        assert(
+          failed.diagnostics.some(({ message }) =>
+            message.includes("Cover every declared event variant")
+          ),
+        );
+      },
+    );
+  });
+
+  it("keeps nullability independent of optional presence in input records", () => {
+    const source = fromFileUrl(
+      new URL("./fixtures/catalog-notes.ts", import.meta.url),
+    );
+    const result = compilePattern(source);
+    assert(result.ok, JSON.stringify(result));
+    const stock = result.plan.eventInputs?.annotate.batch.shape;
+    assert(stock?.type === "record");
+    const notes = stock.fields.notes.shape;
+    assert(notes.type === "array" && notes.items.type === "record");
+    assertEquals(notes.items.fields, {
+      sku: { required: true, shape: { type: "string" } },
+      memo: { required: false, shape: { type: "string", nullable: true } },
+      limit: { required: false, shape: { type: "integer", nullable: true } },
+      checked: { required: false, shape: { type: "boolean", nullable: true } },
+    });
+  });
+
+  it("requires the held statement to belong to the collection being changed", async () => {
+    const other = `
+      import { handler, pattern, type PerSpace, type Statement, type Verb } from "@commonfabric/pattern-language";
+      import { rowKey } from "@commonfabric/pattern-language/prototype";
+      interface Note extends Statement { text: string }
+      interface State { notes: PerSpace<Note[]>; others: PerSpace<Note[]> }
+      interface Output { retract: Verb<{ key: string }> }
+      const retract = handler<{ key: string }, State>((event, { notes, others }) => {
+        const note = notes.find(row => rowKey(row) === event.key);
+        if (note !== undefined) others.remove(note);
+      });
+      export default pattern<State, Output>(({ notes, others }) => ({ retract: retract({ notes, others }) }));
+    `;
+    await withSource(() => other, (file) => {
+      const result = compilePattern(file);
+      assert(!result.ok);
+      assert(
+        result.diagnostics.some(({ message }) =>
+          message.includes("collection where it was found")
+        ),
+        JSON.stringify(result),
+      );
+    });
+  });
+
   it("reports a TypeScript error before running the lowering", async () => {
     await withSource(
       (source) => source.replace("count: messages.length,", 'count: "bad",'),
