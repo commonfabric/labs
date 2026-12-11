@@ -6390,15 +6390,17 @@ export function parseRevisionPin(spec: string): string | null {
 
 /**
  * Parses `--revision-id`: the id the revision a source update appends gets,
- * in the form a source update takes one.
+ * in the form a source update takes one. The id is taken exactly as given,
+ * with nothing trimmed, since a caller looks for it in the log by the value
+ * it chose; one the form refuses is refused here as the controller and the
+ * wire refuse it.
  *
  * @throws ValidationError for an id not in that form.
  */
-export function parseRevisionId(spec: string): string {
-  const id = spec.trim();
+export function parseRevisionId(id: string): string {
   if (!isCallerSourceRevisionId(id)) {
     throw new ValidationError(
-      `--revision-id takes ${CALLER_SOURCE_REVISION_ID_FORM}, got "${spec}".`,
+      `--revision-id takes ${CALLER_SOURCE_REVISION_ID_FORM}, got "${id}".`,
       { exitCode: 1 },
     );
   }

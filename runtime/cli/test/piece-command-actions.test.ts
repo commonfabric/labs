@@ -440,6 +440,16 @@ describe("piece-command-actions", () => {
       expect(head(card)).toBe(before);
     });
 
+    it("refuses a revision id with surrounding space as given, rather than recording it trimmed", async () => {
+      const card = await create(CARD, { title: "Spaced" });
+      const before = head(card);
+
+      await expect(setsrc(card.id, revised("x"), { revisionId: " cfs-write " }))
+        .rejects.toThrow(ValidationError);
+
+      expect(head(card)).toBe(before);
+    });
+
     it("prints `invalid-arguments` on stdout under `json` for arguments refused before anything is sent, version options among them", async () => {
       const card = await create(CARD, { title: "Refused arguments" });
       const before = head(card);
