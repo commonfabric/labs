@@ -3,6 +3,7 @@
 import {
   type AnyOf,
   type AuthoredByCurrentUser,
+  type Available,
   type CfcExpiresAtom,
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
@@ -12,10 +13,20 @@ import {
   type Default,
   embed,
   handler,
+  hasError,
+  hasIntegrity,
+  type InstanceRef,
+  type Integrity,
+  type InterfaceRow,
+  isObsolete,
+  isPending,
   type JSX,
   type Kept,
+  type Members,
   nearest,
   pattern,
+  type PatternRef,
+  type PerRowRef,
   type PerSession,
   type PerSpace,
   type PerUser,
@@ -242,3 +253,106 @@ const inferred = pattern(({ title }: { title: string }) => ({
   display: title,
 }));
 export const composedDisplay: string = inferred({ title: "Home" }).display;
+
+interface Address {
+  street: Confidential<string, readonly [TasterA]>;
+  lines: string[];
+  entry: { kind: "door"; code: string } | { kind: "desk"; floor: number };
+}
+
+interface Listing {
+  address: Address;
+  title: string;
+  note: string | undefined;
+  caption: Writable<string>;
+  rename: Verb<{ text: string }>;
+}
+
+export type ReadsNestedPolicy = Assert<
+  Assignable<
+    Metadata<Listing["address"]["street"]>["confidentiality"][0],
+    TasterA
+  >
+>;
+
+const ListingCard = pattern<
+  { title: string; listing: Listing },
+  { summary: string; [UI]: JSX.Element }
+>(({ title, listing }) => ({
+  summary: listing.address.street,
+  [UI]: <div>{title}</div>,
+}));
+
+export function referenceTypeChecks(
+  listing: InstanceRef<Listing>,
+  members: Members<Listing>,
+) {
+  const reference: PatternRef<{ listing: Listing }, { summary: string }> =
+    ListingCard.bind({ title: "Entry" });
+  const perRow: PerRowRef<{ listing: Listing }, { summary: string }> =
+    reference;
+  const rows = [{ kind: perRow, listing }];
+  const views = rows.map((row) => <row.kind listing={row.listing} />);
+  const first = members.find((member) => member === listing);
+  if (first !== undefined) {
+    first.caption.set("New caption");
+    first.rename({ text: "Updated" });
+  }
+  members.push(listing);
+  const raw: Listing = listing;
+  // @ts-expect-error A member is an instance reference rather than an interface-shaped record.
+  members.push(raw);
+  const mounted = (
+    <section>{members.map((member) => <article>{member}</article>)}</section>
+  );
+  reference({ listing });
+  reference.bind({ listing })({});
+  // @ts-expect-error The remaining required input must be supplied.
+  reference({});
+  // @ts-expect-error This input is already bound.
+  reference.bind({ title: "Again" });
+  const invalidInput = { listing, extra: true };
+  // @ts-expect-error Binding a variable cannot hide an unknown input.
+  reference.bind(invalidInput);
+  const partial: Partial<{ listing: Listing }> = {};
+  // @ts-expect-error A possibly absent key cannot be removed from the input type.
+  reference.bind(partial);
+  // @ts-expect-error The input has the wrong type.
+  reference.bind({ listing: "Entry" });
+  // @ts-expect-error The result does not export a rank.
+  const wrong: PatternRef<{ listing: Listing }, { rank: number }> = reference;
+  return { views, mounted, wrong };
+}
+
+export function writeAndVerbTypeChecks(title: Writable<string>) {
+  // @ts-expect-error A caller cannot widen the values that may be written to the field.
+  const writable: Writable<string | number> = title;
+  // @ts-expect-error An ordinary callback is not a verb bound by the runtime.
+  const verb: Verb<void> = () => {};
+  return { writable, verb };
+}
+
+export function interfaceRowTypeChecks(row: InterfaceRow<Listing>) {
+  const title: Available<string> = row.title;
+  const note: Available<string | undefined> = row.note;
+  // @ts-expect-error A field of an interface row can be unavailable.
+  const plainTitle: string = title;
+  if (hasError(title) || isObsolete(title)) {
+    const message: string | undefined = title.message;
+    return message;
+  }
+  if (isPending(note)) {
+    // @ts-expect-error A pending reason carries no message.
+    return note.message;
+  }
+  return plainTitle;
+}
+
+export function hasIntegrityTypeChecks(value: { text: string }) {
+  if (hasIntegrity<readonly [RequiredPromptSlot]>(value)) {
+    const text: string = value.text;
+    const proved: Integrity<{ text: string }, readonly [RequiredPromptSlot]> =
+      value;
+    return { text, proved };
+  }
+}

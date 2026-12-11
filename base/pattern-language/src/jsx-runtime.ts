@@ -2,10 +2,24 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
+import type { InstanceRef } from "./authoring.ts";
+
+type ViewChild<Native> =
+  | Native
+  | InstanceRef<object>
+  | readonly ViewChild<Native>[];
+
+type NativeProps<Props> =
+  & Omit<Props, "key" | "children">
+  & { key?: string | number }
+  & ("children" extends keyof Props
+    ? { children?: ViewChild<Props["children"]> }
+    : unknown);
+
 type NativeIntrinsic = {
-  [Tag in keyof globalThis.JSX.IntrinsicElements]:
-    & Omit<globalThis.JSX.IntrinsicElements[Tag], "key">
-    & { key?: string | number };
+  [Tag in keyof globalThis.JSX.IntrinsicElements]: NativeProps<
+    globalThis.JSX.IntrinsicElements[Tag]
+  >;
 };
 
 export declare namespace JSX {
@@ -19,7 +33,7 @@ export declare namespace JSX {
   }
   type ElementType =
     | keyof IntrinsicElements
-    | ((props: never) => object | null);
+    | ((props: never) => Element | InstanceRef<object> | null);
 }
 
 export declare const Fragment: unique symbol;

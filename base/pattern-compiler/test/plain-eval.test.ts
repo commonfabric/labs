@@ -1,0 +1,267 @@
+import {
+  compareCodePoints,
+  createPlainEvalContext,
+  evaluatePlain,
+  hasError,
+  isObsolete,
+  isPending,
+  isRefused,
+  isSyncing,
+  isUnavailable,
+  type RowLabelTable,
+  unavailable,
+} from "@commonfabric/pattern-compiler";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { expect } from "@std/expect";
+
+describe("plain-eval", () => {
+  describe("evaluatePlain()", () => {
+    it("runs an ordinary expression over the viewer's rows in input order", () => {
+      const rows = [{ label: "\u{10000}", count: 2 }, {
+        label: "\ue000",
+        count: 4,
+      }];
+      const result = evaluatePlain(
+        [rows, 2],
+        (visible, minimum) =>
+          visible.filter((row) => row.count >= minimum)
+            .toSorted((a, b) => compareCodePoints(a.label, b.label))
+            .map((row) => row.label),
+      );
+
+      expect(result).toEqual(["\ue000", "\u{10000}"]);
+      expect(rows.map((row) => row.label)).toEqual(["\u{10000}", "\ue000"]);
+    });
+
+    it("passes an empty array and an absent point read through as values", () => {
+      const rows: { name?: string }[] = [];
+      expect(evaluatePlain([rows, undefined, ""], (visible, missing, text) => [
+        visible.length,
+        missing,
+        text,
+      ])).toEqual([0, undefined, ""]);
+    });
+
+    it("propagates an unavailable binding instead of evaluating it as an empty array", () => {
+      const missing = unavailable({ reason: "syncing" });
+      let evaluated = false;
+      const result = evaluatePlain([missing], () => {
+        evaluated = true;
+        return 0;
+      });
+      expect(evaluated).toBe(false);
+      expect(result).toBe(missing);
+    });
+
+    it("preserves the first reason in the highest-ranked tier and its details", () => {
+      const pending = unavailable({ reason: "pending" });
+      const syncing = unavailable({ reason: "syncing" });
+      const refused = unavailable({ reason: "refused" });
+      const fault = unavailable({
+        reason: "error",
+        kind: "failed-effect",
+        message: "Try again",
+      });
+      const obsolete = unavailable({
+        reason: "obsolete",
+        message: "Use the new source",
+      });
+      expect(evaluatePlain([syncing, pending], () => 0)).toBe(pending);
+      expect(evaluatePlain([pending, refused, fault], () => 0)).toBe(refused);
+      expect(evaluatePlain([syncing, fault, obsolete], () => 0)).toBe(fault);
+      expect(evaluatePlain([obsolete, fault], () => 0)).toBe(obsolete);
+      expect(evaluatePlain([fault], () => 0)).toMatchObject({
+        reason: "error",
+        kind: "failed-effect",
+        message: "Try again",
+      });
+    });
+
+    it("lets an expression inspect guarded fields independently", () => {
+      const row = {
+        name: "Aster",
+        description: unavailable({ reason: "pending" }),
+      };
+      const title = evaluatePlain([row.name], (name) => name.toUpperCase());
+      const guarded = evaluatePlain(
+        [row],
+        ({ description }) => isPending(description) ? "Loading" : description,
+      );
+
+      expect(title).toBe("ASTER");
+      expect(guarded).toBe("Loading");
+      expect(evaluatePlain([row.description], () => "ready")).toBe(
+        row.description,
+      );
+    });
+
+    it("surfaces an unexpected exception from the expression", () => {
+      expect(() =>
+        evaluatePlain([], () => {
+          throw new Error("Unexpected expression failure");
+        })
+      ).toThrow("Unexpected expression failure");
+    });
+  });
+
+  describe("availability guards", () => {
+    it("recognizes each wrapper and reserves messages for errors and obsolete sources", () => {
+      expect(isPending(unavailable({ reason: "pending" }))).toBe(true);
+      expect(isSyncing(unavailable({ reason: "syncing" }))).toBe(true);
+      expect(isRefused(unavailable({ reason: "refused" }))).toBe(true);
+      expect(hasError(unavailable({
+        reason: "error",
+        kind: "assertion",
+        message: "Invalid request",
+      }))).toBe(true);
+      expect(isObsolete(unavailable({ reason: "obsolete" }))).toBe(true);
+      expect(
+        isObsolete(
+          unavailable({ reason: "obsolete", message: "Use the new source" }),
+        ),
+      ).toBe(true);
+      expect(isUnavailable(undefined)).toBe(false);
+      expect(isUnavailable(null)).toBe(false);
+      expect(isUnavailable({ reason: "refused" })).toBe(false);
+      expect(hasError(unavailable({ reason: "refused" }))).toBe(false);
+    });
+    it("throws for an unsupported reason", () => {
+      // @ts-expect-error Exercise an input from an untyped fixture.
+      expect(() => unavailable({ reason: "waiting" }))
+        .toThrow("Unsupported unavailable reason");
+    });
+  });
+
+  describe("compareCodePoints()", () => {
+    it("orders astral characters after U+E000 through U+FFFF", () => {
+      expect(compareCodePoints("\u{10000}", "\ue000")).toBeGreaterThan(0);
+      expect(compareCodePoints("\u{10000}", "\uffff")).toBeGreaterThan(0);
+      expect(compareCodePoints("\uffff", "\u{10000}")).toBeLessThan(0);
+      expect(compareCodePoints("\u{10000}", "\u{10001}")).toBeLessThan(0);
+    });
+
+    it("orders unpaired surrogates at their own values and respects prefixes", () => {
+      expect(compareCodePoints("\ud800x", "\u{10000}")).toBeLessThan(0);
+      expect(compareCodePoints("\udfff", "\ue000")).toBeLessThan(0);
+      expect(compareCodePoints("\u{10000}", "\u{10000}a")).toBeLessThan(0);
+      expect(compareCodePoints("\u{10000}", "\u{10000}")).toBe(0);
+      expect(compareCodePoints("", "a")).toBeLessThan(0);
+    });
+  });
+
+  describe("integrity and row modes", () => {
+    it("checks the requested field on each row by identity using the supplied comparison", () => {
+      const verified = { title: "Order", details: { note: "Pick up" } };
+      const unverified = { ...verified };
+      const sameLabel = { issuer: "reviewer", grade: 3 };
+      const rowLabels: RowLabelTable<typeof verified, typeof sameLabel> =
+        new Map([
+          [
+            verified,
+            new Map([["details.note", sameLabel], ["title", {
+              issuer: "other",
+              grade: 3,
+            }]]),
+          ],
+          [
+            unverified,
+            new Map([["details.note", { issuer: "reviewer", grade: 1 }]]),
+          ],
+        ]);
+      const context = createPlainEvalContext({
+        rowLabels,
+        meetsIntegrity: (
+          label,
+          required: { issuer: string; minimum: number },
+        ) =>
+          label.issuer === required.issuer && label.grade >= required.minimum,
+      });
+      const requirement = { issuer: "reviewer", minimum: 2 };
+      expect(context.hasIntegrity(verified, "details.note", requirement)).toBe(
+        true,
+      );
+      expect(context.hasIntegrity(verified, "title", requirement)).toBe(false);
+      expect(context.hasIntegrity({ ...verified }, "details.note", requirement))
+        .toBe(false);
+
+      const rows = [{ value: unverified, permitsSkip: true }, {
+        value: verified,
+      }];
+      const checks = [{ field: "details.note", requirement }];
+      expect(isRefused(context.readRows(rows, { checks }))).toBe(true);
+      const visible = context.readRows(rows, { mode: "skip", checks });
+      expect(visible).toEqual([verified]);
+      expect(evaluatePlain([visible], (rows) => rows[0])).toBe(verified);
+    });
+
+    it("keeps every readable occurrence and checks all required fields", () => {
+      const first = { title: "Aster" };
+      const second = { title: "Birch" };
+      const rowLabels = new Map([
+        [first, new Map([["title", true], ["description", false]])],
+        [second, new Map([["title", true], ["description", true]])],
+      ]);
+      const context = createPlainEvalContext({
+        rowLabels,
+        meetsIntegrity: (label, requirement: boolean) => label === requirement,
+      });
+      const checks = [
+        { field: "title", requirement: true },
+        { field: "description", requirement: true },
+      ];
+      const visible = context.readRows([
+        { value: second },
+        { value: first, permitsSkip: true },
+        { value: second },
+      ], { mode: "skip", checks });
+      expect(visible).toEqual([second, second]);
+      expect(evaluatePlain([visible], (rows) => rows[0] === rows[1])).toBe(
+        true,
+      );
+    });
+
+    it("requires permission to skip each withheld row, including a refused member", () => {
+      const refused = unavailable({ reason: "refused" });
+      const visible = { title: "Visible" };
+      const context = createPlainEvalContext({
+        rowLabels: new Map(),
+        meetsIntegrity: () => true,
+      });
+      const permitted = { value: refused, permitsSkip: true };
+      const strict = { value: refused };
+      expect(context.readRows([permitted, { value: visible }])).toBe(refused);
+      expect(
+        context.readRows([permitted, { value: visible }], { mode: "skip" }),
+      )
+        .toEqual([visible]);
+      expect(
+        context.readRows([permitted, { value: visible }, strict], {
+          mode: "skip",
+        }),
+      )
+        .toBe(refused);
+    });
+
+    it("propagates required fields that are unready or faulted under skip", () => {
+      const context = createPlainEvalContext({
+        rowLabels: new Map(),
+        meetsIntegrity: () => true,
+      });
+      const pending = unavailable({ reason: "pending" });
+      const fault = unavailable({
+        reason: "error",
+        kind: "assertion",
+        message: "Input is invalid",
+      });
+      const row = { title: "Visible", required: pending };
+      const value = evaluatePlain([row.required], () => row);
+      expect(context.readRows([{ value, permitsSkip: true }], { mode: "skip" }))
+        .toBe(pending);
+      expect(context.readRows([
+        { value: pending, permitsSkip: true },
+        { value: fault, permitsSkip: true },
+      ], { mode: "skip" })).toBe(fault);
+    });
+  });
+});

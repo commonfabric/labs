@@ -1,10 +1,14 @@
-/** TypeScript declarations for compiled-row pattern authors. */
+/** TypeScript authoring declarations and availability guards for compiled rows. */
+
+import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 declare const principal: unique symbol;
 declare const scope: unique symbol;
 declare const defaultValue: unique symbol;
 declare const statement: unique symbol;
 declare const field: unique symbol;
+declare const verb: unique symbol;
+declare const instance: unique symbol;
 
 /** An opaque identity obtained from context or a row. */
 export type Principal = { readonly [principal]: true };
@@ -47,7 +51,7 @@ export interface Statement {
 export interface Writable<T> {
   readonly [field]: true;
   get(): T;
-  set(value: T): void;
+  readonly set: (value: T) => void;
 }
 
 type OptionalCreationFields<Row> = {
@@ -69,6 +73,21 @@ export type Collection<Row extends object> = Array<Row> & {
   insertAfter(row: Row | NewRow<Row>, anchor: Row): void;
   moveBefore(row: Row, anchor: Row): void;
   moveAfter(row: Row, anchor: Row): void;
+};
+
+/** An instance reference exposing the fields and verbs of an interface. */
+export type InstanceRef<Interface extends object> = Interface & {
+  readonly [instance]: true;
+};
+
+/** A collection of instance references read through a common interface. */
+export type Members<Interface extends object> = Collection<
+  InstanceRef<Interface>
+>;
+
+/** A row of a member's interface, with availability tracked independently per field. */
+export type InterfaceRow<Interface> = {
+  [Key in keyof Interface]: Available<Interface[Key]>;
 };
 
 type StateField<T> = T extends (infer Row)[]
@@ -97,7 +116,22 @@ export interface HandlerContext {
 }
 
 /** A handler bound to its state and exposed for a later event. */
-export type Verb<Event> = (event: Event) => void;
+export type Verb<Event> = ((event: Event) => void) & {
+  readonly [verb]: true;
+};
+
+type IntegrityEvidence<Requirement extends readonly unknown[]> = {
+  readonly __ct_cfc__?: Pick<
+    NonNullable<Integrity<unknown, Requirement>["__ct_cfc__"]>,
+    "meta"
+  >;
+};
+
+// Ruling needed (LABEL-92): An integrity a reader requires.
+/** Tests whether the read value carries the requested integrity. */
+export declare function hasIntegrity<Requirement extends readonly unknown[]>(
+  value: unknown,
+): value is IntegrityEvidence<Requirement>;
 
 /** Declares a handler with a caller-supplied event and runtime-supplied context. */
 export declare function handler<Event, State extends object>(
@@ -112,8 +146,23 @@ type PatternInput<Input> =
   & Omit<Input, OptionalCreationFields<Input>>
   & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
-/** A composition from inputs to exported values, verbs, and a view. */
-export type Pattern<Input, Output> = (input: PatternInput<Input>) => Output;
+type BoundInputs<Input, Bound> = {
+  [Key in keyof Bound]-?: Key extends keyof Input ? Input[Key] : never;
+};
+
+/** A callable reference to a pattern with its remaining inputs and minimum exports. */
+export interface PatternRef<Input, Output extends object> {
+  (input: PatternInput<Input>): InstanceRef<Output>;
+  bind<const Bound extends object>(
+    inputs: Bound & BoundInputs<Input, Bound>,
+  ): PatternRef<Omit<Input, keyof Bound>, Output>;
+}
+
+/** A pattern reference that can be applied as a JSX element for its owning row. */
+export type PerRowRef<Input, Output extends object> = PatternRef<Input, Output>;
+
+/** A declared pattern is itself a reference to that pattern. */
+export type Pattern<Input, Output extends object> = PatternRef<Input, Output>;
 
 /** Declares a pattern whose body can be evaluated for a viewer. */
 export declare function pattern<
@@ -122,3 +171,88 @@ export declare function pattern<
 >(
   body: (input: PatternState<Input>, context: PatternContext) => Output,
 ): Pattern<Input, Output>;
+
+const unavailableValue: unique symbol = Symbol();
+
+/** A viewer-visible reason for an unavailable input. */
+export type UnavailableReason =
+  | { readonly reason: "pending" }
+  | { readonly reason: "syncing" }
+  | { readonly reason: "refused" }
+  | {
+    readonly reason: "error";
+    readonly kind: string;
+    readonly message: string;
+  }
+  | { readonly reason: "obsolete"; readonly message?: string };
+
+/** A fixture's representation of a reason that a value cannot be read. */
+export type Unavailable<
+  Reason extends UnavailableReason["reason"] = UnavailableReason["reason"],
+> = Extract<UnavailableReason, { reason: Reason }> & {
+  readonly [unavailableValue]: true;
+};
+
+/** An input or interface field that can report unavailability. */
+export type Available<T> = T | Unavailable;
+
+/** Represents a viewer-visible reason in a plain evaluation fixture. */
+export function unavailable<const Detail extends UnavailableReason>(
+  detail: Detail,
+): Unavailable<Detail["reason"]>;
+export function unavailable(detail: UnavailableReason): Unavailable {
+  const reason = detail.reason;
+  const mark = { [unavailableValue]: true } as const;
+  switch (reason) {
+    case "error":
+      return Object.freeze({
+        ...mark,
+        reason,
+        kind: detail.kind,
+        message: detail.message,
+      });
+    case "obsolete":
+      return Object.freeze(
+        detail.message === undefined
+          ? { ...mark, reason }
+          : { ...mark, reason, message: detail.message },
+      );
+    case "pending":
+    case "syncing":
+    case "refused":
+      return Object.freeze({ ...mark, reason });
+    default:
+      throw new TypeError("Unsupported unavailable reason");
+  }
+}
+
+/** Tests whether a fixture input wraps an unavailable reason. */
+export function isUnavailable(value: unknown): value is Unavailable {
+  return typeof value === "object" && value !== null &&
+    unavailableValue in value && value[unavailableValue] === true;
+}
+
+/** Tests whether a request has yet to settle. */
+export function isPending(value: unknown): value is Unavailable<"pending"> {
+  return isUnavailable(value) && value.reason === "pending";
+}
+
+/** Tests whether a source is loading or unreachable. */
+export function isSyncing(value: unknown): value is Unavailable<"syncing"> {
+  return isUnavailable(value) && value.reason === "syncing";
+}
+
+/** Tests whether a read was refused. */
+export function isRefused(value: unknown): value is Unavailable<"refused"> {
+  return isUnavailable(value) && value.reason === "refused";
+}
+
+/** Tests whether a computation failed and exposes its viewer-visible details. */
+export function hasError(value: unknown): value is Unavailable<"error"> {
+  return isUnavailable(value) && value.reason === "error";
+}
+
+/** Tests whether the source was retired and exposes any replacement guidance. */
+export function isObsolete(value: unknown): value is Unavailable<"obsolete"> {
+  return isUnavailable(value) && value.reason === "obsolete";
+}

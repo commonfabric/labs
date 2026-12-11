@@ -1,7 +1,15 @@
-import { nearest, searchText, toVector } from "@commonfabric/pattern-language";
-import { expect } from "@std/expect";
-
+import {
+  embed,
+  nearest,
+  searchText,
+  toVector,
+} from "@commonfabric/pattern-language";
+import {
+  createEmbedForTestingOnly,
+} from "@commonfabric/pattern-language/for-testing-only";
 import { describe, it } from "@commonfabric/test-support/test";
+
+import { expect } from "@std/expect";
 
 import { tokenize } from "../src/tokenizer.ts";
 
@@ -70,6 +78,24 @@ describe("Search reference", () => {
     ).toEqual([rows[0], rows[1]]);
   });
 
+  it("keeps the exact term when it also appears as the trailing prefix", () => {
+    const rows = [{ text: "teapot" }, { text: "tea" }, { text: "tea teapot" }];
+    const fields = (row: typeof rows[number]) => [row.text];
+    const results = searchText(rows, "tea tea", { fields, prefix: true });
+    expect(results.map(({ row }) => row.text).toSorted()).toEqual([
+      "tea",
+      "tea teapot",
+    ]);
+    expect(results.find(({ row }) => row === rows[1])?.spans).toEqual([
+      { field: 0, start: 0, end: 3 },
+    ]);
+    const prefixed = searchText(rows, "tea", { fields, prefix: true });
+    const repeatedHit = results.find(({ row }) => row === rows[1]);
+    const prefixedHit = prefixed.find(({ row }) => row === rows[1]);
+    if (!repeatedHit || !prefixedHit) throw new Error("Expected an exact hit");
+    expect(repeatedHit.score).toBeGreaterThan(prefixedHit.score);
+  });
+
   it("rounds vectors once, excludes missing and dimension-mismatched keys, and preserves equal-rank order", () => {
     const rows = [
       { key: toVector([1 + 2 ** -26, 2]) },
@@ -105,5 +131,73 @@ describe("Search reference", () => {
     expect(() => toVector([NaN])).toThrow(RangeError);
     expect(() => toVector([Infinity])).toThrow(RangeError);
     expect(() => toVector([1e39])).toThrow(RangeError);
+  });
+  it("keeps marks in non-Latin token runs and splits each unspaced script", () => {
+    expect(
+      tokenize("α\u0301 ж\u0301 कि 中あカ กข ກຂ កខ ကခ").map(({ term }) => term),
+    )
+      .toEqual([
+        "α",
+        "ж",
+        "कि",
+        "中",
+        "あ",
+        "カ",
+        "ก",
+        "ข",
+        "ກ",
+        "ຂ",
+        "ក",
+        "ខ",
+        "က",
+        "ခ",
+      ]);
+  });
+
+  it("orders kept marks canonically and retains the original offsets", () => {
+    expect(tokenize("ש\u05c1\u05b8 ก\u0e49ข ๑๒")).toEqual([
+      { term: "ש\u05b8\u05c1", start: 0, end: 3 },
+      { term: "ก\u0e49", start: 4, end: 6 },
+      { term: "ข", start: 6, end: 7 },
+      { term: "๑๒", start: 8, end: 10 },
+    ]);
+    expect(tokenize("ᾳ")).toEqual([{ term: "αι", start: 0, end: 1 }]);
+  });
+
+  it("matches only vectors from the same embedding model and dimension", () => {
+    const fixtureEmbed = createEmbedForTestingOnly(({ text }) => {
+      switch (text) {
+        case "ready":
+          return { status: "ready", modelDigest: "model-a", values: [1, 0] };
+        case "old model":
+          return { status: "ready", modelDigest: "model-b", values: [1, 0] };
+        case "old dimension":
+          return { status: "ready", modelDigest: "model-a", values: [1, 0, 0] };
+        case "pending":
+          return { status: "pending" };
+        case "error":
+          return { status: "error", message: "Embedding failed" };
+      }
+    });
+    const rows = ["old model", "old dimension", "pending", "error", "ready"];
+    const key = (text: string) => fixtureEmbed({ sink: "model", text }).result;
+    expect(nearest(rows, key, key("ready"))).toEqual([{
+      row: "ready",
+      distance: 0,
+    }]);
+    expect(fixtureEmbed({ sink: "model", text: "pending" })).toEqual({
+      pending: true,
+      result: undefined,
+      error: undefined,
+    });
+    expect(fixtureEmbed({ sink: "model", text: "error" })).toEqual({
+      pending: false,
+      result: undefined,
+      error: "Embedding failed",
+    });
+    expect(() => fixtureEmbed({ sink: "model", text: "missing" }))
+      .toThrow("Missing embedding fixture");
+    expect(() => embed({ sink: "model", text: "ready" }))
+      .toThrow("Embedding requires a supplied response");
   });
 });
