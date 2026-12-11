@@ -117,6 +117,7 @@ import {
   type ChatRoomActivity,
   type ChatRoomKind,
   type ChatRoomLink,
+  type ChatStartOutcome,
   epochNsecFromMsec,
   isPrincipalDID,
   type ManagerProfileCell,
@@ -221,6 +222,21 @@ export type RequestsCell = Writable<
 
 /** Notices waiting for a client to deliver them. */
 export type NoticesCell = Writable<ChatManagerNotice[] | Default<[]>>;
+
+/**
+ * How long the manager keeps a decided request's outcome once it has dated
+ * it, in nanoseconds: fifteen days.
+ */
+export const OUTCOME_RETENTION_NSEC = 15n * 24n * 60n * 60n * 1_000_000_000n;
+
+/**
+ * The most decided outcomes the manager keeps: past it, the earliest dated
+ * are discarded.
+ */
+export const OUTCOME_COUNT_CAP = 200;
+
+/** The most starts a session's `startOutcomes` holds, its latest. */
+export const START_OUTCOMES_KEPT = 16;
 
 /**
  * Every act the manager performs, each bound to one of its streams: a start by
@@ -435,6 +451,9 @@ export interface ManagerActState {
    */
   startRefusal: Writable<string>;
 
+  /** The outcomes of the session's latest starts, latest first. */
+  startOutcomes: Writable<ChatStartOutcome[]>;
+
   /** Whether this binding creates a group from `draft`. */
   fromDraft?: boolean;
 
@@ -482,11 +501,106 @@ const otherMembers = (
     [],
   );
 
+/** Removes the outcome `requests` holds under `id`. */
+const discardOutcome = (requests: RequestsCell, id: string): void => {
+  const slot: Writable<ChatRequestOutcome | undefined> = requests.key(id);
+  slot.set(undefined);
+};
+
 /**
- * Records a request's outcome. A `done` or `refused` outcome is kept for as
- * long as the manager exists. A start's outcome also replaces what the
- * session's rendering says about its latest start: `shown` or the reason for
- * a refusal, and nothing for a start that is done.
+ * Records `outcome` in `requests` under `requestId`, dated now, and returns
+ * it as recorded. Every record also discards the decided outcomes the manager
+ * no longer keeps: each dated more than `OUTCOME_RETENTION_NSEC` ago, and,
+ * past the latest `OUTCOME_COUNT_CAP` with this one among them, the earliest
+ * dated. An outcome it finds undated is dated now, and so kept for a full
+ * retention period from this record on. A `pending` outcome is neither dated
+ * nor discarded.
+ */
+const keepOutcome = (
+  requests: RequestsCell,
+  requestId: string,
+  outcome: ChatRequestOutcome,
+): ChatRequestOutcome => {
+  const now = epochNsecFromMsec(Date.now());
+  const oldest = nsecOf(now) - OUTCOME_RETENTION_NSEC;
+  const kept: { id: string; at: bigint }[] = [];
+  const undated: string[] = [];
+  for (const [id, earlier] of Object.entries(requests.get() ?? {})) {
+    if (
+      id === requestId || earlier === undefined ||
+      earlier.status === "pending"
+    ) continue;
+    if (earlier.at === undefined) {
+      undated.push(id);
+      kept.push({ id, at: nsecOf(now) });
+    } else if (nsecOf(earlier.at) < oldest) {
+      discardOutcome(requests, id);
+    } else {
+      kept.push({ id, at: nsecOf(earlier.at) });
+    }
+  }
+  // Latest first, and among outcomes dated alike, by id, so that which of
+  // them the cap discards doesn't depend on the order `requests` holds them.
+  kept.sort((a, b) =>
+    a.at === b.at ? (a.id < b.id ? -1 : 1) : a.at > b.at ? -1 : 1
+  );
+  const discarded = new Set(
+    kept.slice(OUTCOME_COUNT_CAP - 1).map(({ id }) => id),
+  );
+  for (const id of discarded) discardOutcome(requests, id);
+  for (const id of undated) {
+    if (!discarded.has(id)) requests.key(id).key("at").set(now);
+  }
+  const recorded = { ...outcome, at: now };
+  requests.key(requestId).set(recorded);
+  return recorded;
+};
+
+/**
+ * A copy of `outcome` holding none of its objects, so that writing it
+ * elsewhere stores the outcome itself rather than a link to where it was
+ * read.
+ */
+const copyOutcome = (outcome: ChatRequestOutcome): ChatRequestOutcome => {
+  if (outcome.status !== "done" || outcome.entry === undefined) {
+    return { ...outcome };
+  }
+  const { activity } = outcome.entry;
+  return {
+    ...outcome,
+    entry: {
+      ...outcome.entry,
+      ...(activity === undefined ? {} : { activity: { ...activity } }),
+    },
+  };
+};
+
+/**
+ * Shows a start's outcome to the session that sent it: puts it first in the
+ * session's `startOutcomes`, which holds the latest `START_OUTCOMES_KEPT`,
+ * and replaces what the session's rendering says about its latest start:
+ * `shown` or the reason for a refusal, and nothing for a start that is done.
+ */
+const showStartOutcome = (
+  state: ManagerActState,
+  requestId: string,
+  outcome: ChatRequestOutcome,
+  shown?: string,
+): void => {
+  const earlier = (state.startOutcomes.get() ?? []).filter((start) =>
+    start.requestId !== requestId
+  );
+  state.startOutcomes.set(
+    [{ requestId, outcome }, ...earlier].slice(0, START_OUTCOMES_KEPT),
+  );
+  state.startRefusal.set(
+    outcome.status === "refused" ? shown ?? outcome.reason : "",
+  );
+};
+
+/**
+ * Records a request's outcome, as `keepOutcome()` does. A start's outcome is
+ * also shown to the session that sent it, as `showStartOutcome()` does.
  */
 const recordOutcome = (
   state: ManagerActState,
@@ -494,11 +608,9 @@ const recordOutcome = (
   outcome: ChatRequestOutcome,
   shown?: string,
 ): void => {
-  state.requests.key(requestId).set(outcome);
+  const recorded = keepOutcome(state.requests, requestId, outcome);
   if (isStart(state.act)) {
-    state.startRefusal.set(
-      outcome.status === "refused" ? shown ?? outcome.reason : "",
-    );
+    showStartOutcome(state, requestId, copyOutcome(recorded), shown);
   }
 };
 
@@ -1038,7 +1150,7 @@ const offerMember = handler<OfferMemberEvent, OfferMemberState>(
       state.outgoingNotices.push(
         noticeFor(event.member, requestId, event.room),
       );
-      state.requests.key(requestId).set({
+      keepOutcome(state.requests, requestId, {
         status: "done",
         delivery: "noticed",
       });
@@ -1050,7 +1162,7 @@ const offerMember = handler<OfferMemberEvent, OfferMemberState>(
       title: event.title ?? "",
       members: [{ recipient: event.member, profiles }],
     });
-    state.requests.key(requestId).set({
+    keepOutcome(state.requests, requestId, {
       status: "done",
       delivery: "offered",
     });
@@ -1399,7 +1511,14 @@ const performManagerAct = (
   const { act, catalog, direct, requests, outgoingNotices } = state;
   const requestId = event?.requestId ?? eventKey();
   const earlier = requests.key(requestId).get();
-  if (earlier !== undefined && earlier.status !== "pending") return;
+  if (earlier !== undefined && earlier.status !== "pending") {
+    // A start sent again under its id is shown its outcome again, which the
+    // session sending it may not hold.
+    if (isStart(act)) {
+      showStartOutcome(state, requestId, copyOutcome(earlier));
+    }
+    return;
+  }
   const typed = event?.target?.value?.trim();
 
   // A chat is started by someone who can take part in it, and taking part
@@ -2225,8 +2344,20 @@ export interface FabriChatManagerOutput {
   /** The direct room this user shares with each counterpart, by principal. */
   direct: Record<string, ChatIndexEntry>;
 
-  /** The outcome of each request, by the `requestId` its caller chose. */
+  /**
+   * The outcome of each request, by the `requestId` its caller chose, for as
+   * long as the manager keeps it: `OUTCOME_RETENTION_NSEC` from when it was
+   * dated, among the latest `OUTCOME_COUNT_CAP`.
+   */
   requests: Record<string, ChatRequestOutcome>;
+
+  /**
+   * The outcomes of the latest `START_OUTCOMES_KEPT` starts this session
+   * sent, `openDirect` and `createGroup`, latest first: each as `requests`
+   * records it, and again whenever the session sends one under an id already
+   * decided.
+   */
+  startOutcomes: PerSession<ChatStartOutcome[]>;
 
   /**
    * Notices this user's requests have produced that no one has delivered,
@@ -2654,6 +2785,9 @@ export const FabriChatManagerCore = pattern<
     const roomMembership = new Writable<RoomMembership[]>([]);
     const draft = new Writable.perSession<GroupDraft>(EMPTY_DRAFT);
     const startRefusal = new Writable.perSession<string>("");
+    // Its binding's name is its cause, the identity of the document that
+    // stores it, so renaming it moves its data.
+    const startOutcomes = new Writable.perSession<ChatStartOutcome[]>([]);
     // The catalog's facts the rooms are listed against, which depend only on
     // the catalog, validated once for every list that reads them.
     const catalogEntries = computed((): Record<string, RoomCatalogEntry> => {
@@ -2759,6 +2893,7 @@ export const FabriChatManagerCore = pattern<
       listRooms: listRooms({ catalog: sharedSpaceCatalog, roomMembership }),
       draft,
       startRefusal,
+      startOutcomes,
     };
     // Per user, as `roomsForUser` is: a room's label is the title its entry
     // holds, which a direct room has only once a member sets one. Until then
@@ -2907,6 +3042,7 @@ export const FabriChatManagerCore = pattern<
       roomMembership,
       direct,
       requests,
+      startOutcomes,
       outgoingNotices: noticesForUser,
       people: peopleForSession,
       askedPeople: peopleForSession,
@@ -3095,6 +3231,7 @@ const FabriChatManager = pattern<
     roomMembership: core.roomMembership,
     direct: core.direct,
     requests: core.requests,
+    startOutcomes: core.startOutcomes,
     outgoingNotices: core.outgoingNotices,
     people: core.people,
     askedPeople: core.askedPeople,
