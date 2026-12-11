@@ -133,8 +133,14 @@ one exception is a `joinRoom` marked `messageAct`, which a room sends with
 every message and reaction: none of those changes the title, so the manager
 reads nothing of the room for one. A message's carries its `activity`, which
 the membership takes where it differs, so the user's own messages keep their
-entry current while reading no room. The member who retitles a room tells
-their manager at once; another member's entry follows on their manager's next
+entry current while reading no room. A room marks every join it sends for a
+write in it, a message, a reaction or a retitle, `ifListed` (a `messageAct`
+join counts as one whether or not it says so): such a join brings a room the
+user's chats list up to date, and does nothing at all for any other, so
+writing in a room the user reached by its link, or forgot, leaves it unlisted
+or forgotten. The member who retitles a room tells their manager at once,
+where their chats list it; another member's entry follows on their manager's
+next
 event for that room other than a message or a reaction: their own retitle, an
 acceptance, a client's `joinRoom` when they open it, or the `joinRoom` their
 host sends for a notice in their share inbox that the room changed. Another
@@ -199,7 +205,9 @@ acceptance made on the user's behalf, with `keepArchived`, leaves it archived.
 `joinRoom` shares `accept`'s handling, with two differences: a join is always
 the user's own choice, so it restores an archived entry whatever it says of
 `keepArchived`, and it lists a direct room this user created, which `accept`
-refuses, without changing `direct`. A join of a room the catalog keeps as saved
+refuses, without changing `direct`. A join marked `ifListed` takes neither
+handling for a room the user's chats don't list as saved: it lists nothing and
+restores nothing. A join of a room the catalog keeps as saved
 that names no `requestId` changes no membership and records nothing; it brings
 the entry's title up to the room's, as described below, unless it is marked
 `messageAct`. A room offered to the

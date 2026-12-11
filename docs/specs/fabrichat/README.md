@@ -434,9 +434,8 @@ design, as below.
   it by the visit, which has Home register and the manager accept a room Home
   holds no entry for
   ([visiting rooms](../../features/private-inbox.md#joining-a-space-the-user-visits)).
-  Whoever opens it in another host, or forgot the room, joins it by writing in
-  it: the room sends the writer's manager `joinRoom`, which lists the room, or
-  lists a forgotten one again.
+  Whoever opens it in another host joins it as that host decides; writing in
+  the room lists it nowhere, and leaves a room the writer forgot forgotten.
 - **The index discovers rooms and keeps individual choices.** The manager
   lists saved standalone rooms from Home's shared-space catalog, and finds
   declared conversations through other saved spaces' root `chatRoom` links.

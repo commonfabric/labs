@@ -220,7 +220,9 @@ join or an acceptance, it retitles the entry where the room's title has moved
 on, except for the join a room sends with each message or reaction, which
 never changes the title. A room's retitle tells the retitling member's manager
 at once; another member's catalog follows on their manager's next other event
-for that room, such as opening it.
+for that room, such as opening it. A room's write, whether a message, a
+reaction or a retitle, never registers or restores an entry: it only brings
+one the catalog keeps as saved up to date.
 
 Other saved spaces expose conversations through their roots' explicit
 `chatRoom` declarations. FabriChat keeps choices about those individual rooms
