@@ -1,7 +1,12 @@
-/** Applies LANG-75 ordering to authored expressions for plain evaluation. */
+/** Lowers authored ordering and integrity reads for plain evaluation. */
 
 import ts from "typescript";
 
+import { hasIntegrity } from "@commonfabric/pattern-language";
+import {
+  checkPlainEvalIntegrity,
+  type PlainEvalIntegrityGuard,
+} from "@commonfabric/pattern-language/plain-eval";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
 import { evaluatePlain, type InputsWithAvailability } from "./evaluate.ts";
@@ -43,21 +48,63 @@ function sortArguments(...args: unknown[]): unknown[] {
   return args;
 }
 
-/** Helper for the ordering transform, which identifies direct array sort calls. */
-function isSortCall(call: ts.CallExpression): boolean {
-  let callee: ts.Expression = call.expression;
-  while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
-  const name = ts.isPropertyAccessExpression(callee)
-    ? callee.name.text
-    : ts.isElementAccessExpression(callee) &&
-        ts.isStringLiteralLike(callee.argumentExpression)
-    ? callee.argumentExpression.text
-    : undefined;
-  return name === "sort" || name === "toSorted";
+/** Steps through wrappers that preserve the underlying expression. */
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  while (
+    ts.isParenthesizedExpression(expression) ||
+    ts.isSatisfiesExpression(expression) ||
+    ts.isAsExpression(expression) ||
+    ts.isTypeAssertionExpression(expression)
+  ) {
+    expression = expression.expression;
+  }
+  return expression;
 }
 
-/** Lowers relational operations and default sorts in a fixture function. */
-const transformOrdering: ts.TransformerFactory<ts.SourceFile> =
+/** Returns the statically named field of a member expression. */
+function memberName(expression: ts.Expression): string | undefined {
+  if (
+    ts.isPropertyAccessExpression(expression) &&
+    ts.isIdentifier(expression.name)
+  ) return expression.name.text;
+  if (ts.isElementAccessExpression(expression)) {
+    const key = unwrapExpression(expression.argumentExpression);
+    if (ts.isStringLiteralLike(key)) return key.text;
+  }
+}
+
+/** Finds the row expression and the static field path read from it. */
+function fieldRead(
+  expression: ts.Expression,
+): { row: ts.Expression; path: string[] } | undefined {
+  const path: string[] = [];
+  let row = unwrapExpression(expression);
+  while (
+    (ts.isPropertyAccessExpression(row) || ts.isElementAccessExpression(row)) &&
+    !ts.isOptionalChain(row)
+  ) {
+    const name = memberName(row);
+    if (name === undefined) break;
+    path.unshift(name);
+    row = unwrapExpression(row.expression);
+  }
+  return path.length === 0 ? undefined : { row, path };
+}
+
+/** Reads a field once and passes its row and path to the fixture's guard. */
+function checkFieldIntegrity(row: unknown, path: readonly string[]): boolean {
+  let value = row;
+  for (const name of path) {
+    value = (value as Record<string, unknown>)[name];
+  }
+  const field = path.map((name) => name.replaceAll(/([.\\])/g, "\\$1")).join(
+    ".",
+  );
+  return checkPlainEvalIntegrity(value, { row, field });
+}
+
+/** Lowers ordering and guarded field reads in a fixture function. */
+const transformExpression: ts.TransformerFactory<ts.SourceFile> =
   (context) => (file) => {
     const { factory } = context;
     const helpers = factory.createUniqueName("__plainEval");
@@ -86,7 +133,10 @@ const transformOrdering: ts.TransformerFactory<ts.SourceFile> =
           );
         }
       }
-      if (ts.isCallExpression(visited) && isSortCall(visited)) {
+      if (!ts.isCallExpression(visited)) return visited;
+      const callee = unwrapExpression(visited.expression);
+      const name = memberName(callee);
+      if (name === "sort" || name === "toSorted") {
         return factory.updateCallExpression(
           visited,
           visited.expression,
@@ -97,6 +147,33 @@ const transformOrdering: ts.TransformerFactory<ts.SourceFile> =
             visited.arguments,
           ))],
         );
+      }
+      if (ts.isIdentifier(callee) && visited.arguments.length === 1) {
+        const read = fieldRead(visited.arguments[0]);
+        if (read !== undefined) {
+          return factory.createConditionalExpression(
+            factory.createStrictEquality(
+              callee,
+              factory.createPropertyAccessExpression(helpers, "hasIntegrity"),
+            ),
+            undefined,
+            factory.createCallExpression(
+              factory.createPropertyAccessExpression(
+                helpers,
+                "checkFieldIntegrity",
+              ),
+              undefined,
+              [
+                read.row,
+                factory.createArrayLiteralExpression(
+                  read.path.map((name) => factory.createStringLiteral(name)),
+                ),
+              ],
+            ),
+            undefined,
+            visited,
+          );
+        }
       }
       return visited;
     };
@@ -130,12 +207,12 @@ const transformOrdering: ts.TransformerFactory<ts.SourceFile> =
 export function evaluatePlainSource<Inputs extends readonly unknown[]>(
   inputs: InputsWithAvailability<Inputs>,
   source: string,
-  integrityGuard?: (value: unknown) => boolean,
+  integrityGuard?: PlainEvalIntegrityGuard,
 ): unknown {
   return evaluatePlain(inputs, (...values) => {
     const { outputText, diagnostics } = ts.transpileModule(`(\n${source}\n);`, {
       compilerOptions: { target: ts.ScriptTarget.ESNext },
-      transformers: { before: [transformOrdering] },
+      transformers: { before: [transformExpression] },
       reportDiagnostics: true,
     });
     const error = diagnostics?.find(({ category }) =>
@@ -147,7 +224,12 @@ export function evaluatePlainSource<Inputs extends readonly unknown[]>(
       );
     }
     const bindHelpers = new Function(`"use strict";\n${outputText}`)();
-    const expression = bindHelpers({ compare, sortArguments });
+    const expression = bindHelpers({
+      compare,
+      sortArguments,
+      hasIntegrity,
+      checkFieldIntegrity,
+    });
     if (typeof expression !== "function") {
       throw new TypeError("Expected a plain evaluation function expression");
     }

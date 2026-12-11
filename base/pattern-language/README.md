@@ -6,11 +6,12 @@ handle symbol resolution, reference provenance, default and scope semantics, and
 policy enforcement. The package uses the policy definitions in
 `@commonfabric/api/cfc-authoring`.
 
-Owner Ruling #4 admits `null` as a field value distinct from `undefined`, which
-denotes an empty field (LANG-17). Creation inputs may omit fields whose types
-include `undefined` or declare a `Default<T, Value>`, including
-`Default<null, null>` and `Default<string | null, null>`. A field typed `null`
-or `string | null` without a default must be supplied.
+`undefined` is the only empty value of stored state. A row, input, output, event
+payload, or query parameter whose data type includes `null` is a compile error.
+`null` remains a distinct JavaScript value inside functions and in decoded
+external data. Map it to `undefined` or another permitted value before passing
+it into stored state. Creation inputs may omit fields whose types include
+`undefined` or declare a `Default<T, Value>`.
 
 To preserve the type of a pattern's outputs for composition, use
 `pattern<Input, Output>(body)` or let TypeScript infer both parameters from an

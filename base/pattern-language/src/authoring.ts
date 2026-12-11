@@ -18,33 +18,23 @@ export type Principal = { readonly [principal]: true };
 /** The slot for a pattern's view in its result. */
 export declare const UI: unique symbol;
 
-type Scope<T, Kind> =
-  & T
-  & (
-    { readonly [scope]?: Kind } | Extract<T, null | undefined>
-  );
+type NonNullValue = NonNullable<unknown> | undefined;
+
+type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
 
 /** A field with one value for the space. */
-export type PerSpace<T> = Scope<T, "space">;
+export type PerSpace<T extends NonNullValue> = Scope<T, "space">;
 
 /** A field whose value follows a principal across sessions. */
-export type PerUser<T> = Scope<T, "user">;
+export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
-export type PerSession<T> = Scope<T, "session">;
-
-/** The declaration marker for a default with no non-null value to carry it. */
-type NullDefault = { readonly [defaultValue]: null };
+export type PerSession<T extends NonNullValue> = Scope<T, "session">;
 
 /** A field whose value starts at `Value`. */
-export type Default<T, Value extends T> =
-  | (T & ({ readonly [defaultValue]?: Value } | Extract<T, null | undefined>))
-  | ([T, null] extends [null, T] ? NullDefault : never);
-
-/** The fields of a record as read or written by authored code. */
-type FieldValues<Row> = {
-  [Key in keyof Row]: Exclude<Row[Key], NullDefault>;
-};
+export type Default<T extends NonNullValue, Value extends T> =
+  & T
+  & ({ readonly [defaultValue]?: Value } | undefined);
 
 /** The compiler's request to keep a derived collection. */
 export type Kept<T> = T;
@@ -62,10 +52,30 @@ export interface Writable<T> {
   readonly set: (value: T) => void;
 }
 
+/** Finds explicit nulls in data, including writable fields and verb events. */
+type ContainsNull<T, Seen = never> = unknown extends T ? false
+  : T extends null ? true
+  : T extends Seen ? false
+  : T extends { readonly [field]: true; get(): infer Value }
+    ? ContainsNull<Value, Seen | T>
+  : T extends (...args: never[]) => unknown
+    ? T extends { readonly [verb]: true }
+      ? ContainsNull<Parameters<T>[0], Seen | T>
+    : false
+  : T extends readonly (infer Element)[] ? ContainsNull<Element, Seen | T>
+  : T extends object ? {
+      [Key in keyof T]-?: Key extends typeof UI | "__ct_cfc__" ? false
+        : ContainsNull<T[Key], Seen | T>;
+    }[keyof T]
+  : false;
+
+/** Makes a declaration with a nullable data type uncallable. */
+type StoredTypeCheck<T> = true extends ContainsNull<T> ? never : unknown;
+
 type OptionalCreationFields<Row> = {
   [Key in keyof Row]-?: undefined extends Row[Key] ? Key
-    : [NonNullable<Row[Key]>] extends [never] ? never
-    : typeof defaultValue extends keyof NonNullable<Row[Key]> ? Key
+    : [Row[Key]] extends [never] ? never
+    : typeof defaultValue extends keyof Row[Key] ? Key
     : never;
 }[keyof Row];
 
@@ -74,23 +84,20 @@ type NewRow<Row> = Row extends Statement
   : PatternInput<Row>;
 
 /** Ordered stored rows, with insertion and removal by row identity in handlers. */
-export type Collection<Row extends object> = Array<FieldValues<Row>> & {
-  push(...rows: (FieldValues<Row> | NewRow<Row>)[]): number;
-  remove(row: FieldValues<Row>): void;
-  insertBefore(
-    row: FieldValues<Row> | NewRow<Row>,
-    anchor: FieldValues<Row>,
-  ): void;
-  insertAfter(
-    row: FieldValues<Row> | NewRow<Row>,
-    anchor: FieldValues<Row>,
-  ): void;
-  moveBefore(row: FieldValues<Row>, anchor: FieldValues<Row>): void;
-  moveAfter(row: FieldValues<Row>, anchor: FieldValues<Row>): void;
-};
+export type Collection<Row extends object> =
+  & StoredTypeCheck<Row>
+  & Array<Row>
+  & {
+    push(...rows: (Row | NewRow<Row>)[]): number;
+    remove(row: Row): void;
+    insertBefore(row: Row | NewRow<Row>, anchor: Row): void;
+    insertAfter(row: Row | NewRow<Row>, anchor: Row): void;
+    moveBefore(row: Row, anchor: Row): void;
+    moveAfter(row: Row, anchor: Row): void;
+  };
 
 /** An instance reference exposing the fields and verbs of an interface. */
-export type InstanceRef<Interface extends object> = FieldValues<Interface> & {
+export type InstanceRef<Interface extends object> = Interface & {
   readonly [instance]: true;
 };
 
@@ -101,7 +108,7 @@ export type Members<Interface extends object> = Collection<
 
 /** A row of a member's interface, with availability tracked independently per field. */
 export type InterfaceRow<Interface> = {
-  [Key in keyof Interface]: Available<FieldValues<Interface>[Key]>;
+  [Key in keyof Interface]: Available<Interface[Key]>;
 };
 
 type StateField<T> = T extends (infer Row)[]
@@ -110,7 +117,7 @@ type StateField<T> = T extends (infer Row)[]
 
 /** The fields available while a pattern or handler is running. */
 export type PatternState<Input> = {
-  [Key in keyof Input]: StateField<FieldValues<Input>[Key]>;
+  [Key in keyof Input]: StateField<Input[Key]>;
 };
 
 /** The context available to derived values. */
@@ -151,23 +158,26 @@ export function hasIntegrity<Requirement extends readonly unknown[]>(
 
 /** Declares a handler with a caller-supplied event and runtime-supplied context. */
 export declare function handler<Event, State extends object>(
-  body: (
-    event: Event,
-    state: PatternState<State>,
-    context: HandlerContext,
-  ) => void,
+  body:
+    & ((
+      event: Event,
+      state: PatternState<State>,
+      context: HandlerContext,
+    ) => void)
+    & StoredTypeCheck<NoInfer<Event>>
+    & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
 
 type PatternInput<Input> =
-  & Omit<FieldValues<Input>, OptionalCreationFields<Input>>
-  & Partial<Pick<FieldValues<Input>, OptionalCreationFields<Input>>>;
+  & Omit<Input, OptionalCreationFields<Input>>
+  & Partial<Pick<Input, OptionalCreationFields<Input>>>;
 
 /** All keys that may be supplied when binding inputs. */
 type BoundKeys<Bound> = Bound extends unknown ? keyof Bound : never;
 
 type BoundInputs<Input, Bound> = {
   // A union can bind inputs only if every branch supplies the same keys.
-  [Key in BoundKeys<Bound>]-?: Key extends keyof Input ? FieldValues<Input>[Key]
+  [Key in BoundKeys<Bound>]-?: Key extends keyof Input ? Input[Key]
     : never;
 };
 
@@ -190,7 +200,10 @@ export declare function pattern<
   Input extends object,
   Output extends object = object,
 >(
-  body: (input: PatternState<Input>, context: PatternContext) => Output,
+  body:
+    & ((input: PatternState<Input>, context: PatternContext) => Output)
+    & StoredTypeCheck<NoInfer<Input>>
+    & StoredTypeCheck<NoInfer<Output>>,
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

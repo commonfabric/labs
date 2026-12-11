@@ -4,7 +4,10 @@ import {
   isUnavailable,
   type Unavailable,
 } from "@commonfabric/pattern-language";
-import { withPlainEvalIntegrity } from "@commonfabric/pattern-language/plain-eval";
+import {
+  type PlainEvalIntegrityGuard,
+  withPlainEvalIntegrity,
+} from "@commonfabric/pattern-language/plain-eval";
 
 const reasonRank = {
   error: 0,
@@ -43,7 +46,7 @@ function inputsAreAvailable<Inputs extends readonly unknown[]>(
 export function evaluatePlain<Inputs extends readonly unknown[], Output>(
   inputs: InputsWithAvailability<Inputs>,
   expression: (...inputs: NoInfer<Inputs>) => Output,
-  integrityGuard?: (value: unknown) => boolean,
+  integrityGuard?: PlainEvalIntegrityGuard,
 ): Output | Unavailable {
   if (inputsAreAvailable(inputs)) {
     return withPlainEvalIntegrity(integrityGuard, () => expression(...inputs));

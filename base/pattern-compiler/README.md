@@ -31,18 +31,21 @@ highest-ranked unavailable input, keeping source order among equally ranked
 reasons. Error, obsolete, and refused rank together, then pending, then syncing.
 A callback may capture a guarded input or inspect a guarded field using
 `isPending`, `isSyncing`, `isRefused`, `hasError`, or `isObsolete`. Pass a field
-to `evaluatePlain` directly when the expression uses it unguarded. Ordinary
-`undefined` remains a value.
+to `evaluatePlain` directly when the expression uses it unguarded. Evaluation
+preserves JavaScript's distinction between `null` and `undefined`.
 
 For integrity reads, use
 `createPlainEvalContext({ rowLabels, meetsIntegrity })`. Supply labels keyed by
 row object and field path, and pass the kernel's integrity comparison as
 `meetsIntegrity`. A missing label supplies no evidence. For an authored
-`hasIntegrity(value)` call, pass `context.integrityGuard(resolve)` as the third
-argument to either evaluation function. The fixture's resolver supplies the
-guarded read's originating row, field path, and the integrity requirement erased
-by TypeScript. Equal field values can have different labels, so resolve the row
-from the read's provenance. Use
+`hasIntegrity(row.field)` call in `evaluatePlainSource`, pass
+`context.integrityGuard(resolve)` as the third argument. For direct reads
+through statically named properties, the harness supplies the originating row
+and field path as the resolver's second argument and uses that origin for the
+label lookup. Use dot-separated paths for nested fields and escape literal dots
+and backslashes with a backslash. The resolver supplies the integrity
+requirement erased by TypeScript. For fixture callbacks and other arguments, the
+resolver also supplies the row and field path. Use
 `context.readRows(occurrences, { mode, checks })` for a row-set read with
 required integrity. Each occurrence supplies either the viewer's row or its
 unavailable reason, plus the owning schema's permission to skip. Strict mode is

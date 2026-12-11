@@ -7,6 +7,10 @@ import {
   type Unavailable,
   unavailable,
 } from "@commonfabric/pattern-language";
+import type {
+  PlainEvalIntegrityGuard,
+  PlainFieldRead,
+} from "@commonfabric/pattern-language/plain-eval";
 
 import { preferUnavailable } from "./evaluate.ts";
 
@@ -44,12 +48,12 @@ export interface PlainEvalOptions<Row extends object, Label, Requirement> {
 export interface PlainEvalContext<Row extends object, Requirement> {
   hasIntegrity(row: Row, field: string, requirement: Requirement): boolean;
 
-  /** Builds an authored guard from the read's origin and erased requirement. */
+  /** Supplies the erased requirement and the origin of a fixture callback's read. */
   integrityGuard(
-    resolve: (value: unknown) =>
-      | (IntegrityCheck<Requirement> & { readonly row: Row })
+    resolve: (value: unknown, read?: PlainFieldRead) =>
+      | (PlainFieldRead & { readonly requirement: Requirement })
       | undefined,
-  ): (value: unknown) => boolean;
+  ): PlainEvalIntegrityGuard;
 
   readRows<Selected extends Row>(
     rows: readonly PlainRow<Selected>[],
@@ -61,13 +65,15 @@ export interface PlainEvalContext<Row extends object, Requirement> {
 export function createPlainEvalContext<Row extends object, Label, Requirement>(
   { rowLabels, meetsIntegrity }: PlainEvalOptions<Row, Label, Requirement>,
 ): PlainEvalContext<Row, Requirement> {
+  const labels: ReadonlyMap<unknown, ReadonlyMap<string, Label>> = rowLabels;
+
   // Ruling needed (LABEL-92): An integrity a reader requires.
   function hasIntegrity(
-    row: Row,
+    row: unknown,
     field: string,
     requirement: Requirement,
   ): boolean {
-    const label = rowLabels.get(row)?.get(field);
+    const label = labels.get(row)?.get(field);
     return label !== undefined && meetsIntegrity(label, requirement);
   }
 
@@ -103,10 +109,11 @@ export function createPlainEvalContext<Row extends object, Label, Requirement>(
   return {
     hasIntegrity,
     integrityGuard(resolve) {
-      return (value) => {
-        const check = resolve(value);
-        return check !== undefined &&
-          hasIntegrity(check.row, check.field, check.requirement);
+      return (value, read) => {
+        const check = resolve(value, read);
+        if (check === undefined) return false;
+        const origin = read ?? check;
+        return hasIntegrity(origin.row, origin.field, check.requirement);
       };
     },
     readRows,

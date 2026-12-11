@@ -8,6 +8,7 @@ import {
   type CfcPromptSlotBoundAtom,
   type CfcStamp,
   type CfcUserAtom,
+  type Collection,
   type Confidential,
   type CurrentPrincipal,
   type Default,
@@ -33,6 +34,7 @@ import {
   type Principal,
   type RepresentsCurrentUser,
   type RequiresIntegrity,
+  searchText,
   type Statement,
   UI,
   type Vector,
@@ -172,72 +174,81 @@ export const appendOrdinary = handler<void, { rows: OrdinaryRow[] }>(
   },
 );
 
-interface NullableDefaultRow {
-  title: Default<string | null, "untitled">;
-  nullOnly: null;
-  nullable: string | null;
+interface DefaultedRow {
+  title: Default<string, "untitled">;
+  note: string | undefined;
 }
 
-export const appendNullableDefault = handler<
-  void,
-  { rows: NullableDefaultRow[] }
->(
-  (_, { rows }) => {
-    rows.push({ nullOnly: null, nullable: null });
-    rows.insertBefore({ title: null, nullOnly: null, nullable: "" }, rows[0]);
-    // @ts-expect-error A null-only field has no default marker.
-    rows.push({ nullable: null });
-    // @ts-expect-error A nullable field has no default marker either.
-    rows.push({ nullOnly: null });
-  },
-);
-
-const nullableDefault = pattern<NullableDefaultRow, { title: string | null }>(
-  ({ title }) => ({ title }),
-);
-export const omittedNullableDefault = nullableDefault({
-  nullOnly: null,
-  nullable: null,
-});
-export const explicitNullableDefault = nullableDefault({
-  title: null,
-  nullOnly: null,
-  nullable: "",
-});
-// @ts-expect-error A null-only field has no default marker.
-export const missingNullOnlyField = nullableDefault({ nullable: null });
-// @ts-expect-error A nullable field has no default marker either.
-export const missingNullableField = nullableDefault({ nullOnly: null });
-
-interface NullDefaults {
-  nullOnly: Default<null, null>;
-  nullable: Default<string | null, null>;
-}
-
-export const appendNullDefaults = handler<
-  void,
-  { rows: PerSpace<NullDefaults[]> }
->(
+export const appendDefaulted = handler<void, { rows: DefaultedRow[] }>(
   (_, { rows }) => {
     rows.push({});
-    rows.push({ nullOnly: null, nullable: null });
-    rows.insertBefore({}, rows[0]);
-    rows[0].nullOnly = null;
-    return rows.find((row) => {
-      const value: null = row.nullOnly;
-      return value === null;
-    });
+    rows.insertBefore({ title: "", note: undefined }, rows[0]);
+    rows[0].note = undefined;
+    // @ts-expect-error An empty stored field takes undefined.
+    rows[0].note = null;
+    // @ts-expect-error A new row cannot contain null.
+    rows.push({ note: null });
   },
 );
 
-const nullDefaults = pattern<NullDefaults, { value: null }>(
-  ({ nullOnly }) => ({ value: nullOnly }),
+const defaulted = pattern<DefaultedRow, { note: string | undefined }>(
+  ({ note }) => ({ note }),
 );
-export const omittedNullDefaults = nullDefaults({});
-export const explicitNullDefaults = nullDefaults({
-  nullOnly: null,
-  nullable: null,
-});
+export const omittedDefaults = defaulted({});
+export const clearedNote = defaulted({ note: undefined });
+// @ts-expect-error A creation input cannot contain null.
+export const nullInput = defaulted({ note: null });
+// @ts-expect-error A null-only field cannot declare a default.
+export type NullDefault = Default<null, null>;
+// @ts-expect-error A defaulted field type cannot include null.
+export type NullableDefault = Default<string | null, "untitled">;
+// @ts-expect-error The only empty default is undefined.
+export type NullDefaultValue = Default<string | undefined, null>;
+// @ts-expect-error A scoped field type cannot include null.
+export type NullableScope = PerSpace<string | null>;
+
+interface NullableRow {
+  details: { notes: readonly (string | null)[] };
+}
+
+export function nullableCollection(rows: Collection<NullableRow>) {
+  // @ts-expect-error Nested row fields cannot contain null.
+  rows.push({ details: { notes: [null] } });
+}
+
+export const nullableInput = pattern<{ row: NullableRow }, object>(
+  // @ts-expect-error A pattern input type cannot contain null.
+  () => ({}),
+);
+export const inferredNullableInput = pattern(
+  // @ts-expect-error Inferred pattern inputs cannot contain null either.
+  ({ text }: { text: string | null }) => ({ text: text ?? undefined }),
+);
+export const nullableOutput = pattern<object, { text: string | null }>(
+  // @ts-expect-error A pattern output type cannot contain null.
+  () => ({ text: "title" }),
+);
+// @ts-expect-error Inferred pattern outputs cannot contain null either.
+export const inferredNullableOutput = pattern(() => ({ text: null }));
+export const nullableEvent = handler<{ text: string | null }, object>(
+  // @ts-expect-error An event payload type cannot contain null.
+  () => {},
+);
+export const nullableWrite = handler<void, { title: Writable<string | null> }>(
+  // @ts-expect-error A writable field type cannot contain null.
+  () => {},
+);
+
+export const handlesDecodedValue = pattern<
+  { read: () => { text: string | null } },
+  { text: string | undefined }
+>(({ read }) => ({ text: read().text ?? undefined }));
+
+export function nullableQueryParameters(query: string | null) {
+  const rows = [{ text: "title" }];
+  // @ts-expect-error A query parameter cannot contain null.
+  searchText(rows, query, { fields: (row) => [row.text] });
+}
 
 export const writeEmptyValue = handler<
   void,
@@ -376,8 +387,8 @@ export function unionBindTypeChecks(
   first: { a: string } | { b: string },
   sameKeys: { a: "one" } | { a: "two" },
 ) {
-  // @ts-expect-error The first bind may already have bound `a`.
-  reference.bind(first).bind({ a: "second" });
+  // @ts-expect-error The union does not supply the same keys in every branch.
+  reference.bind(first);
   return reference.bind(sameKeys).bind({ b: "second" })({});
 }
 

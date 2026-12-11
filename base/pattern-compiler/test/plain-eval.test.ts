@@ -71,6 +71,24 @@ describe("plain-eval", () => {
       )).toEqual([true, false, [1, 10, 2], [10, 2, 1]]);
     });
 
+    it("sorts by code point when the method is wrapped in type expressions", () => {
+      expect(evaluatePlainSource(
+        [],
+        String.raw`() => [
+          (["\u{10000}", "\uE000"].sort satisfies () => string[])(),
+          ((["\u{10000}", "\uE000"]["toSorted" as "toSorted"]) as () => string[])(),
+        ]`,
+      )).toEqual([["\uE000", "\u{10000}"], ["\uE000", "\u{10000}"]]);
+    });
+
+    it("preserves null and undefined as distinct JavaScript values", () => {
+      const decoded = JSON.parse('{"text":null}');
+      expect(evaluatePlainSource(
+        [decoded, undefined],
+        "(decoded, absent) => [decoded.text, absent, decoded.text === absent]",
+      )).toEqual([null, undefined, false]);
+    });
+
     it("passes an empty array and an absent point read through as values", () => {
       const rows: { name?: string }[] = [];
       expect(evaluatePlain([rows, undefined, ""], (visible, missing, text) => [
@@ -269,6 +287,38 @@ describe("plain-eval", () => {
       const visible = context.readRows(rows, { mode: "skip", checks });
       expect(visible).toEqual([verified]);
       expect(evaluatePlain([visible], (rows) => rows[0])).toBe(verified);
+    });
+
+    it("checks equal values against each read's own row and field in one expression", () => {
+      const details = { note: "Same", title: "Same" };
+      const verified = { details };
+      const unverified = { details };
+      const context = createPlainEvalContext({
+        rowLabels: new Map([
+          [verified, new Map([["details.note", "reviewed"]])],
+          [unverified, new Map([["details.note", "unreviewed"]])],
+        ]),
+        meetsIntegrity: (label, required: string) => label === required,
+      });
+      const guard = context.integrityGuard(() => ({
+        row: verified,
+        field: "details.note",
+        requirement: "reviewed",
+      }));
+      expect(evaluatePlainSource(
+        [verified, unverified, hasIntegrity],
+        "(first, second, check) => [check(first.details.note), check(second.details.note)]",
+        guard,
+      )).toEqual([true, false]);
+      expect(evaluatePlainSource(
+        [[verified], hasIntegrity],
+        '(rows, check) => [check(rows[0].details["note"]), check(rows[0].details.title)]',
+        guard,
+      )).toEqual([true, false]);
+      expect(evaluatePlainSource(
+        [verified, (value: string) => value],
+        "(row, hasIntegrity) => hasIntegrity(row.details.note)",
+      )).toBe("Same");
     });
 
     it("keeps every readable occurrence and checks all required fields", () => {
