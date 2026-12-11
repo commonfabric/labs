@@ -603,7 +603,7 @@ function rewriteExpression(
     typeof expression.field === "string"
   ) {
     record.field = storedField(aliases, expression.table, expression.field);
-  } else if (expression.$ === "joinRows") {
+  } else if (expression.$ === "joinRows" || expression.$ === "summarizeRows") {
     const left = object(expression.left);
     const right = object(expression.right);
     const alias = (input: Record<string, unknown>, key: string) =>
@@ -612,6 +612,9 @@ function rewriteExpression(
     record.right = { ...right, key: alias(right, String(right.key)) };
     record.columns = Object.fromEntries(
       Object.entries(object(expression.columns)).map(([name, value]) => {
+        if (expression.$ === "summarizeRows") {
+          return [name, alias(left, String(value))];
+        }
         const column = object(value);
         return [name, {
           ...column,
@@ -622,6 +625,18 @@ function rewriteExpression(
         }];
       }),
     );
+    if (expression.$ === "summarizeRows") {
+      record.aggregates = Object.fromEntries(
+        Object.entries(object(expression.aggregates)).map(([name, value]) => {
+          const aggregate = object(value);
+          const stored: Record<string, Expr> = { op: String(aggregate.op) };
+          if (typeof aggregate.field === "string") {
+            stored.field = alias(right, aggregate.field);
+          }
+          return [name, stored];
+        }),
+      );
+    }
   } else if (
     expression.$ === "flatMapRows" && typeof expression.table === "string"
   ) {

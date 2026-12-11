@@ -600,6 +600,44 @@ const firstReply = JSON.stringify(["bea", "reply"]);
 const firstRoom = "00000000-0000-4000-8000-000000000001";
 const fixtures: Fixture[] = [
   {
+    source: new URL("./fixtures/catalog-labels.ts", import.meta.url),
+    tables: { labels: "public" },
+    events: [
+      ["ada", "put", { sku: "A", text: "SKU:😀✨", marker: "✨", end: 7 }],
+      ["ada", "put", { sku: "B", text: "🚲shift", marker: "shift", end: 7 }],
+      ["bea", "put", { sku: "C", text: "", marker: "", end: -2 }],
+      ["bea", "put", { sku: "D", text: "Box 12", marker: "13", end: 100 }],
+      ["ada", "put", { sku: "A", text: "SKU:ent", marker: "SKU:", end: 4 }],
+      ["ada", "put", { sku: "E", text: "a🪴b", marker: "🪴", end: 2 }],
+    ],
+  },
+  {
+    source: new URL("./fixtures/shipment-status.ts", import.meta.url),
+    tables: { shipments: "public" },
+    events: [
+      ["ada", "update", {
+        tracking: "package-a",
+        cancelled: false,
+        delivered: false,
+      }],
+      ["bea", "update", {
+        tracking: "package-b",
+        cancelled: false,
+        delivered: true,
+      }],
+      ["ada", "update", {
+        tracking: "package-a",
+        cancelled: true,
+        delivered: false,
+      }],
+      ["bea", "update", {
+        tracking: "package-c",
+        cancelled: true,
+        delivered: true,
+      }],
+    ],
+  },
+  {
     source: new URL(
       "../../../row-patterns/samples/line-prices.ts",
       import.meta.url,

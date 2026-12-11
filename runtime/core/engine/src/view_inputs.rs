@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CompiledPlan, Read, Tables, expression::Expr};
+use crate::{
+    CompiledPlan, Read, Tables,
+    expression::{Expr, TextOperation},
+};
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -76,6 +79,10 @@ impl ViewInputs {
                     self.visit(tables, value);
                 }
             }
+            Expr::Grouped(grouped) => {
+                self.relation(tables, &grouped.left.table);
+                self.relation(tables, &grouped.right.table);
+            }
             Expr::Join(join) => {
                 self.relation(tables, &join.left.table);
                 self.relation(tables, &join.right.table);
@@ -87,7 +94,19 @@ impl ViewInputs {
             Expr::Nearest(nearest) => self.relation(tables, &nearest.relation),
             #[cfg(feature = "flat-map")]
             Expr::FlatMap(flat) => self.relation(tables, &flat.table),
-            Expr::Count(value) | Expr::Trim(value) | Expr::Not(value) => self.visit(tables, value),
+            Expr::Count(value) | Expr::Not(value) => self.visit(tables, value),
+            Expr::Text(value, operation) => {
+                self.visit(tables, value);
+                if let TextOperation::Match {
+                    needle, position, ..
+                } = operation
+                {
+                    self.visit(tables, needle);
+                    if let Some(position) = position {
+                        self.visit(tables, position);
+                    }
+                }
+            }
             #[cfg(feature = "flat-map")]
             Expr::CallbackTrim(value) => self.visit(tables, value),
             Expr::Aggregate { source, .. } | Expr::Sort { source, .. } => {

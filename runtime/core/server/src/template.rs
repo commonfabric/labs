@@ -219,6 +219,8 @@ struct Validator<'a> {
     record: Option<&'a Map<String, Value>>,
     children: BTreeMap<String, ChildBinding>,
     root_collection: Option<&'a str>,
+    search_hit: bool,
+    search_fields: Option<&'a Map<String, Value>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -766,8 +768,45 @@ fn check_child_placement(
     Ok(())
 }
 
+fn base_search_field(field: &str) -> bool {
+    matches!(
+        field,
+        "$key" | "title" | "body" | "excerpt" | "position" | "score" | "itemKey"
+    )
+}
+
+fn supported_search_field(display: &Value, binding: &Value) -> bool {
+    let Some([source, field, kind]) = binding.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    if source.as_str().is_none()
+        || field.as_str().is_none()
+        || !matches!(kind.as_str(), Some("text" | "count" | "dateTime"))
+    {
+        return false;
+    }
+    let archive = &display["publicItemArchive"];
+    let activity = &display["publicActivityWindow"];
+    source == &archive["output"]
+        && archive["summary"]["fields"]
+            .as_array()
+            .is_some_and(|fields| fields.contains(field))
+        || source == &activity["output"]
+            && activity.get("clock").is_none()
+            && matches!(
+                (field.as_str(), kind.as_str()),
+                (Some("commentCount"), Some("count")) | (Some("lastActivityAt"), Some("dateTime"))
+            )
+}
+
 impl<'a> Validator<'a> {
     fn projected(&self, field: &str, row: bool) -> bool {
+        if self.search_hit && row {
+            return base_search_field(field)
+                || self
+                    .search_fields
+                    .is_some_and(|fields| fields.contains_key(field));
+        }
         if self.record.is_some() {
             return matches!(field, "pending" | "ready" | "error");
         }
@@ -1033,6 +1072,42 @@ impl<'a> Validator<'a> {
             return Ok(());
         }
         if let Some(rows) = object.get("rows") {
+            if rows == &serde_json::json!({"searchHits":true}) {
+                if row
+                    || self.record.is_some()
+                    || self.display.get("publicSearchLookup").is_none()
+                    || !only(object, &["rows", "key", "item", "searchFields"])
+                    || node["key"] != "$key"
+                {
+                    return Err(invalid());
+                }
+                if let Some(fields) = object.get("searchFields") {
+                    let fields = fields.as_object().ok_or_else(invalid)?;
+                    if fields.len() > 8
+                        || fields.iter().any(|(name, binding)| {
+                            !safe_name(name)
+                                || name.len() > 64
+                                || !name.as_bytes()[0].is_ascii_alphabetic()
+                                || !name
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                                || base_search_field(name)
+                                || !supported_search_field(self.display, binding)
+                        })
+                    {
+                        return Err(invalid());
+                    }
+                    self.search_fields = Some(fields);
+                }
+                self.search_hit = true;
+                let result = self.node(&node["item"], depth + 1, 1);
+                self.search_hit = false;
+                self.search_fields = None;
+                return result;
+            }
+            if self.search_hit {
+                return Err(invalid());
+            }
             let nested = node.get("parentField").is_some() || node.get("placementField").is_some();
             let collection = if nested {
                 rows["root"].as_str()
@@ -1289,6 +1364,23 @@ impl<'a> Validator<'a> {
         {
             return Err(invalid());
         }
+        if self.search_hit
+            && (object.contains_key("action")
+                || attrs.contains_key("data-editor-toggle")
+                || attrs.contains_key("data-editor-save")
+                || attrs.contains_key("data-activity-page")
+                || attrs.contains_key("data-public-search")
+                || attrs.get("data-item-key").is_some_and(|key| {
+                    !matches!(
+                        self.display["publicItemRoute"].as_str(),
+                        Some("key" | "number")
+                    ) || tag != "a"
+                        || attrs.get("href").and_then(Value::as_str) != Some("#")
+                        || slot(key) != Some("itemKey")
+                }))
+        {
+            return Err(invalid());
+        }
         let activity_page = attrs.get("data-activity-page");
         if let Some(page) = activity_page
             && (self.display.get("publicActivityWindow").is_none()
@@ -1307,7 +1399,7 @@ impl<'a> Validator<'a> {
                 || !match (control.as_str(), tag) {
                     (Some("form"), "form") => node["action"]["verb"] == "searchPublicRows",
                     (Some("clear"), "button") => node["action"]["verb"] == "clearPublicSearch",
-                    (Some("results"), "div") => {
+                    (Some("results" | "status"), "div") => {
                         !object.contains_key("action")
                             && node["children"].as_array().is_some_and(Vec::is_empty)
                     }
@@ -1523,6 +1615,8 @@ pub(crate) fn check_display(
         record: None,
         children: BTreeMap::new(),
         root_collection: None,
+        search_hit: false,
+        search_fields: None,
     };
     validator.list(template, 0, 0)?;
     check_child_placement(template, &validator.children, None)?;

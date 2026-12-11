@@ -179,6 +179,27 @@ measures a fixed result at three input sizes. This join reads its input
 snapshots when evaluated. Index-backed storage execution, maintained results,
 outer joins, protected inputs and child state on join pairs remain open.
 
+The [Room Utilization pattern](../../../row-patterns/samples/room-utilization.tsx)
+uses ordinary TypeScript to count, sum, minimize and maximize matching Integer
+columns for each room in a bounded public window. An empty room reports
+zero bookings and seats, with null extrema. The key remains the room's
+stored row key when reservations arrive. The evaluator creates one
+accumulator per distinct key in the bounded left window and scans the
+right input once. The source uses `filter` once per parent in the written
+expression, then reads its length and reduces its Integer values. A sum
+starts at zero. An extremum starts at null and takes the first matching
+value before applying the standard `Math.min` or `Math.max`. The compiler
+emits the same plan as the explicit `summarizeRows` spelling.
+[Installed and wire comparison](../../../runtime/core/tests/composition/grouped_summary.py)
+exercises empty groups and twenty summaries at three input sizes.
+[Room Bookings](../../../row-patterns/samples/room-bookings.ts) also uses
+ordinary TypeScript `map` and `filter(...).length`. A strict equality
+between declared parent and child keys, an explicit parent row key, and
+a literal sorted window let the compiler emit the same grouped evaluator.
+The [correlated-count fixture](../../../runtime/core/tests/composition/correlated_count.py)
+runs the authored source on the installed host and compares native and
+Wasm. Index-backed execution and maintained grouped results remain open.
+
 ### M5.4 Collections of instances
 
 - [ ] **Goal.** A collection whose elements are instances of different

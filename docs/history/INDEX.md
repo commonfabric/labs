@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Compiling ordinary grouped reads, string expressions and authored search cards](development/2026-12-11-compiled-row-grouped-reads.md) — 2026-12-11, source recognition, checked hit fields, benchmark boundaries and size evidence.
+
 - [Joins, quantified reads and arithmetic projections](development/2026-12-11-compiled-row-language-performance.md) — 2026-12-11, authored capabilities, local performance measurements and deferred work.
 
 - [Opening keyed records and recovering consumed reviews](development/2026-12-10-compiled-row-keyed-reads-and-review-journal.md) — 2026-12-10, Build 36 candidate evidence for keyed reads, native review recovery and managed-reader regression coverage.

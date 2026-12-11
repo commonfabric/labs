@@ -36,8 +36,11 @@ async function check(origin) {
         key: "customer-tool",
       });
     }
-    const search = async (workload) => {
-      await reader.goto(new URL(`?role=reader#${workload}`, origin).href);
+    const search = async (workload, canonical = false) => {
+      const path = canonical
+        ? `/default/${workload}?role=reader`
+        : `?role=reader#${workload}`;
+      await reader.goto(new URL(path, origin).href);
       await reader.locator('#content[data-view-source="authoritative"]')
         .waitFor();
       await reader.getByRole("textbox", { name: "Search the handbook" })
@@ -52,9 +55,29 @@ async function check(origin) {
       await reader.getByRole("status").filter({ hasText: "1 match" }).waitFor();
     };
     await search(primary);
-    const outlet = reader.locator('[data-public-search="results"]');
+    const status = reader.locator('[data-public-search="status"]');
+    const outlet = reader.getByRole("region", { name: "Handbook matches" });
     await outlet.getByText("Amber hexagonal jig", { exact: true }).waitFor();
     assert.equal(await outlet.getByText("Blue hexagonal gauge").count(), 0);
+    await outlet.getByText("Entry 431", { exact: true }).waitFor();
+    await outlet.getByText("Paper catalog", { exact: true }).waitFor();
+    assert.equal(await outlet.getByText("Detail only").count(), 0);
+    await outlet.getByText("Precision tooling", { exact: true }).waitFor();
+    const hit = outlet.getByRole("link", { name: "Read entry" });
+    assert.equal(
+      await hit.getAttribute("href"),
+      "#workshop-handbook?item=customer-tool",
+    );
+    const detail = reader.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/item" &&
+        url.searchParams.get("workload") === primary &&
+        url.searchParams.get("key") === "customer-tool";
+    });
+    await hit.click();
+    assert.equal((await detail).status(), 200);
+    await reader.getByRole("link", { name: "Back to records" }).click();
+    await outlet.getByText("Amber hexagonal jig", { exact: true }).waitFor();
     await mutate(primary, "put", {
       position: 431,
       headline: "Revised hexagonal jig",
@@ -63,12 +86,28 @@ async function check(origin) {
     });
     await outlet.getByText("Revised hexagonal jig", { exact: true }).waitFor();
     await mutate(primary, "erase", { key: "customer-tool" });
-    await outlet.getByText("0 matches", { exact: true }).waitFor();
+    await status.getByText("0 matches", { exact: true }).waitFor();
     assert.equal(await outlet.getByText("Revised hexagonal jig").count(), 0);
 
-    await search(other);
+    const removed = new URL("api/item", origin);
+    removed.search = new URLSearchParams({
+      workload: primary,
+      key: "customer-tool",
+    });
+    assert.equal((await reader.request.get(removed.href)).status(), 404);
+
+    await search(other, true);
     await outlet.getByText("Blue hexagonal gauge", { exact: true }).waitFor();
     assert.equal(await outlet.getByText("Revised hexagonal jig").count(), 0);
+    assert.equal(await outlet.getByText("Paper catalog").count(), 0);
+    const namedLink = new URL(await hit.getAttribute("href"), reader.url());
+    assert.equal(namedLink.pathname, "/default/equipment-bulletins");
+    assert.equal(namedLink.searchParams.get("item"), "customer-tool");
+    await hit.click();
+    await reader.getByRole("region", { name: "Record detail" })
+      .getByText("Blue hexagonal gauge", { exact: true }).waitFor();
+    await reader.getByRole("link", { name: "Back to records" }).click();
+    await outlet.getByText("Blue hexagonal gauge", { exact: true }).waitFor();
     await reader.getByRole("button", { name: "Clear matches" }).click();
     assert.equal(await outlet.innerText(), "");
     assert.equal(

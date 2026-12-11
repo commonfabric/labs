@@ -40,6 +40,32 @@ viewer can see and compares the views and rows with native results after each
 event. With the WebAssembly build supplied, it also compares each raw response
 across the two engines. It does not load arbitrary source as JavaScript.
 
+## Scalar helpers
+
+Call a module-local function or arrow with named parameters from a row
+projection or a handler expression. A helper can use an expression body or
+Boolean guards that return a value on every path. The compiler resolves the
+helper by symbol and lowers each guard to a conditional that evaluates only its
+selected return branch. Pass only a literal, event argument, or current row
+field to a guarded helper so the compiler can inline it without skipping a
+potentially failing argument. Scalar helpers can select a return value with
+literal switch cases and a final default return. Handlers can destructure named
+event fields, rename them locally, and use shorthand fields in row writes. A
+switch in a scalar helper accepts a scalar argument or row field. Mutable locals
+and recursion remain outside this subset.
+
+## String scalars
+
+A row projection or handler expression can read a string's `.length` or call
+`.includes`, `.startsWith`, `.endsWith`, and `.indexOf` with a string needle. A
+needle can be a literal or come from a checked field or argument. Lengths,
+positions, and returned offsets are measured in UTF-16 code units. An optional
+position uses a numeric value available in the row subset.
+
+Installed row strings use the JSON string representation and require well-formed
+Unicode. The standalone portable operation library also handles unpaired UTF-16
+surrogates.
+
 ## Relation quantifiers
 
 `some` and `every` can compare a declared scalar field of a visible local

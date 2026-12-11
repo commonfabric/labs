@@ -189,6 +189,8 @@ export function flowReport(
         case "map":
         case "item":
         case "sort":
+        case "stringLength":
+        case "stringMatch":
         case "trim":
           break;
         default: {

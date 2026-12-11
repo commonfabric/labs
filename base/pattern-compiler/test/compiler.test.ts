@@ -322,6 +322,109 @@ describe("compilePattern", () => {
     );
   });
 
+  const bookingsSource = new URL(
+    "../../../row-patterns/samples/room-bookings.ts",
+    import.meta.url,
+  );
+
+  it("lowers a correlated filter length to a grouped parent projection", async () => {
+    for (
+      const [comparison, expectedRight, expectedLeft] of [
+        ["booking.roomCode === room.code", "roomCode", "code"],
+        ["room.code === booking.roomCode", "roomCode", "code"],
+        ["booking.roomCode === rowKey(room)", "roomCode", "$key"],
+      ]
+    ) {
+      await withSource(
+        (source) =>
+          source.replace("booking.roomCode === room.code", comparison),
+        (path) => {
+          const result = compilePattern(path);
+          assert(result.ok, JSON.stringify(result));
+          assertEquals(result.plan.view.rooms, {
+            $: "summarizeRows",
+            left: { table: "rooms", key: expectedLeft },
+            right: { table: "reservations", key: expectedRight },
+            columns: { room: "name" },
+            aggregates: { bookings: { op: "count" } },
+            limit: 20,
+          });
+        },
+        bookingsSource,
+      );
+    }
+  });
+
+  it("diagnoses unbounded and unsupported correlated counts at their source", async () => {
+    for (
+      const [before, after, diagnostic] of [
+        [".slice(0, 20)", "", "literal slice limit"],
+        [
+          "booking.roomCode === room.code",
+          "booking.roomCode === room.code && booking.attendee !== ''",
+          "one strict comparison",
+        ],
+        ["$key: rowKey(room),", "", "Project rowKey"],
+      ]
+    ) {
+      await withSource(
+        (source) =>
+          source.replace("$key: string;", "$key?: string;").replace(
+            before,
+            after,
+          ),
+        (path) => {
+          const result = compilePattern(path);
+          assert(!result.ok);
+          assert(
+            result.diagnostics.some(({ message }) =>
+              message.includes(diagnostic)
+            ),
+            JSON.stringify(result.diagnostics),
+          );
+        },
+        bookingsSource,
+      );
+    }
+  });
+
+  it("lowers count and numeric folds over one matching-row binding", async () => {
+    const source = new URL(
+      "../../../row-patterns/samples/room-utilization.tsx",
+      import.meta.url,
+    );
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.view.utilization, {
+      $: "summarizeRows",
+      left: { table: "rooms", key: "code" },
+      right: { table: "reservations", key: "roomCode" },
+      columns: { room: "name" },
+      aggregates: {
+        bookings: { op: "count" },
+        occupied: { op: "sum", field: "seats" },
+        smallest: { op: "min", field: "seats" },
+        largest: { op: "max", field: "seats" },
+      },
+      limit: 20,
+    });
+    await withSource(
+      (source) =>
+        source.replace("total + row.seats, 0", "total + row.seats, 2"),
+      (path) => {
+        const rejected = compilePattern(path);
+        assert(!rejected.ok);
+        assert(
+          rejected.diagnostics.some(({ message }) =>
+            message.includes("Sum one Integer field from zero")
+          ),
+          JSON.stringify(rejected.diagnostics),
+        );
+      },
+      source,
+    );
+  });
+
   it("lowers authored collection and event behavior", () => {
     const result = compilePattern(fromFileUrl(fixture));
     assert(result.ok, JSON.stringify(result));
@@ -547,6 +650,76 @@ describe("compilePattern", () => {
       assertEquals(result.collections, baseline.collections);
       assertEquals(result.verbInputs, baseline.verbInputs);
     }, source);
+  });
+
+  it("lowers guarded helpers in both a handler and a projected row", () => {
+    const source = new URL("./fixtures/shipment-status.ts", import.meta.url);
+    const result = compilePattern(fromFileUrl(source));
+    assert(result.ok, JSON.stringify(result));
+    assertEquals(result.plan.events.update, [{
+      op: "put",
+      key: { $: "arg", name: "tracking" },
+      table: "shipments",
+      fields: {
+        status: {
+          $: "if",
+          test: { $: "arg", name: "cancelled" },
+          then: "cancelled",
+          else: {
+            $: "if",
+            test: { $: "arg", name: "delivered" },
+            then: "delivered",
+            else: "in-transit",
+          },
+        },
+      },
+    }]);
+  });
+
+  it("rejects duplicate scalar case labels at their source", async () => {
+    const source = new URL("./fixtures/shipment-status.ts", import.meta.url);
+    await withSource(
+      (text) => text.replace('case "delivered":', 'case "cancelled":'),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(
+          JSON.stringify(result).includes("Use distinct scalar case labels"),
+        );
+      },
+      source,
+    );
+  });
+
+  it("refuses a mutation in a guarded scalar helper", async () => {
+    const source = new URL("./fixtures/shipment-status.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace(
+          "  if (cancelled)",
+          "  delivered = false;\n  if (cancelled)",
+        ),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(JSON.stringify(result).includes("Use Boolean guards"));
+      },
+      source,
+    );
+  });
+
+  it("refuses unpaired surrogate literals in installed row strings", async () => {
+    const source = new URL("./fixtures/catalog-labels.ts", import.meta.url);
+    await withSource(
+      (text) =>
+        text.replace('row.text.includes(":")', 'row.text.includes("\\uD800")'),
+      (path) => {
+        const result = compilePattern(path);
+        assert(!result.ok);
+        assert(JSON.stringify(result).includes("well-formed Unicode literals"));
+      },
+      source,
+    );
   });
 
   it("lowers the named Integer field used to order authored messages", () => {

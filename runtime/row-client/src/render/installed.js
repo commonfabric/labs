@@ -1,4 +1,18 @@
-import { editingRow, mountTemplate, templateViewer } from "./template.js";
+import {
+  editingRow,
+  formatTimestamp,
+  mountTemplate,
+  templateViewer,
+  textExcerpt,
+} from "./template.js";
+
+function searchMetadata(value, kind) {
+  if (kind === "text") return typeof value === "string" ? value : null;
+  if (kind === "count") {
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  }
+  return kind === "dateTime" ? formatTimestamp(value) || null : null;
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -206,7 +220,47 @@ function mountAuthored(
       effectSlots.delete(verb);
     };
   }
+  let searchSource;
+  const selections = new Map();
   const host = {
+    searchHits(fields) {
+      const hits = state.search?.hits;
+      if (hits !== searchSource) {
+        searchSource = hits;
+        selections.clear();
+      }
+      if (!selections.has(fields)) {
+        const selected = Object.entries(fields ?? {});
+        const rows = (hits ?? []).map((hit) => {
+          const { key, title, body, number, score } = hit;
+          const excerpt = textExcerpt(body, 180);
+          const itemKey = descriptor.itemRoute === "number"
+            ? key.match(/^\[([1-9]\d*)\]$/)?.[1] ?? ""
+            : key;
+          const row = {
+            $key: key,
+            title,
+            body,
+            excerpt,
+            position: number,
+            score,
+            itemKey,
+          };
+          for (const [name, [projection, field, kind]] of selected) {
+            const summary = Object.hasOwn(hit, projection)
+              ? hit[projection]
+              : null;
+            row[name] = searchMetadata(
+              summary && Object.hasOwn(summary, field) ? summary[field] : null,
+              kind,
+            );
+          }
+          return row;
+        });
+        selections.set(fields, rows);
+      }
+      return selections.get(fields);
+    },
     permitsAction: (local) => local ? Boolean(invokeLocal) : state.canWrite,
     toggleEditor(key, control) {
       if (

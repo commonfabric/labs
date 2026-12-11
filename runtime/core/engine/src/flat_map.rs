@@ -39,7 +39,11 @@ fn scalar(expr: &Expr, row: &Table) -> Option<&'static str> {
             FieldType::Boolean => Some("boolean"),
             FieldType::Json => None,
         },
-        Expr::Trim(inner) if scalar(inner, row) == Some("string") => Some("string"),
+        Expr::Text(inner, crate::expression::TextOperation::Trim)
+            if scalar(inner, row) == Some("string") =>
+        {
+            Some("string")
+        }
         Expr::Not(inner) if scalar(inner, row) == Some("boolean") => Some("boolean"),
         Expr::Eq(left, right) if scalar(left, row)? == scalar(right, row)? => Some("boolean"),
         Expr::If { test, yes, no } if scalar(test, row) == Some("boolean") => {
@@ -91,7 +95,9 @@ fn verified_callback(expr: &Expr, row: &Table) -> bool {
 fn use_callback_trim(expr: Expr) -> Expr {
     let visit = |child| Box::new(use_callback_trim(child));
     match expr {
-        Expr::Trim(value) => Expr::CallbackTrim(visit(*value)),
+        Expr::Text(value, crate::expression::TextOperation::Trim) => {
+            Expr::CallbackTrim(visit(*value))
+        }
         Expr::Not(value) => Expr::Not(visit(*value)),
         Expr::Eq(left, right) => Expr::Eq(visit(*left), visit(*right)),
         Expr::If { test, yes, no } => Expr::If {

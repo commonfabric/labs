@@ -164,32 +164,28 @@ const cast = handler<
   Pick<Poll, "roster" | "options" | "periodVotes" | "periodRound">
 >(
   (
-    event,
+    { optionId, color },
     { roster, options, periodVotes, periodRound },
     { issuer, utcDay },
   ) => {
     require(utcDay !== 0);
     require(roster.hasKey(issuer));
-    require(options.hasKey(event.optionId));
+    require(options.hasKey(optionId));
     require(
-      event.color === "red"
-        ? true
-        : event.color === "green"
-        ? true
-        : event.color === "yellow",
+      color === "red" ? true : color === "green" ? true : color === "yellow",
     );
     const round = periodRound.hasKey("active")
       ? periodRound.field("active", "round")!
       : 0;
-    const key = compositeKey(issuer, event.optionId, utcDay, round);
-    if (periodVotes.field(key, "color") === event.color) {
+    const key = compositeKey(issuer, optionId, utcDay, round);
+    if (periodVotes.field(key, "color") === color) {
       periodVotes.deleteKey(key);
     } else {
       periodVotes.putKey(key, {
-        optionId: event.optionId,
-        color: event.color,
+        optionId,
+        color,
         day: utcDay,
-        round: round,
+        round,
       });
     }
   },

@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::function::Arithmetic;
+use commonfabric_core_oplib::text::{Utf8Match, utf8_length, utf8_match};
 use serde_json::{Value, json};
 
 use super::{
@@ -30,6 +31,7 @@ pub(super) enum Expr {
     },
     Nearest(Box<crate::Nearest>),
     Join(Box<crate::join::Join>),
+    Grouped(Box<crate::grouped::Grouped>),
     #[cfg(feature = "flat-map")]
     FlatMap(Box<crate::flat_map::FlatMap>),
     Count(Box<Self>),
@@ -55,7 +57,7 @@ pub(super) enum Expr {
         columns: Vec<SortColumn>,
     },
     Key(Vec<Self>),
-    Trim(Box<Self>),
+    Text(Box<Self>, TextOperation),
     #[cfg(feature = "flat-map")]
     CallbackTrim(Box<Self>),
     Not(Box<Self>),
@@ -76,7 +78,9 @@ impl Expr {
                 value.is_null() || value.is_boolean() || value.is_i64() || value.is_string()
             }
             Self::Arg(_) => true,
-            Self::Trim(value) | Self::Not(value) => value.only_request_scalars(),
+            Self::Text(value, TextOperation::Trim) | Self::Not(value) => {
+                value.only_request_scalars()
+            }
             Self::Eq(left, right) | Self::Arithmetic(_, left, right) => {
                 left.only_request_scalars() && right.only_request_scalars()
             }
@@ -88,10 +92,20 @@ impl Expr {
         match self {
             Self::Literal(value) => value.is_string(),
             Self::Arg(_) => true,
-            Self::Trim(value) => value.is_explicit_effect_text(),
+            Self::Text(value, TextOperation::Trim) => value.is_explicit_effect_text(),
             _ => false,
         }
     }
+}
+
+pub(super) enum TextOperation {
+    Trim,
+    Length,
+    Match {
+        operation: Utf8Match,
+        needle: Box<Expr>,
+        position: Option<Box<Expr>>,
+    },
 }
 
 pub(super) enum Aggregate {
@@ -140,7 +154,7 @@ fn field<'a>(object: &'a Row, name: &str) -> Result<&'a Value> {
         .ok_or_else(|| invalid(format!("Missing expression field `{name}`")))
 }
 
-fn string<'a>(object: &'a Row, name: &str) -> Result<&'a str> {
+pub(super) fn string<'a>(object: &'a Row, name: &str) -> Result<&'a str> {
     field(object, name)?
         .as_str()
         .ok_or_else(|| invalid(format!("Expression field `{name}` must be a string")))
@@ -153,7 +167,7 @@ fn array<'a>(object: &'a Row, name: &str) -> Result<&'a [Value]> {
         .ok_or_else(|| invalid(format!("Expression field `{name}` must be an array")))
 }
 
-fn record(value: &Value) -> Result<&Row> {
+pub(super) fn record(value: &Value) -> Result<&Row> {
     value
         .as_object()
         .ok_or_else(|| invalid("Expected a plan object"))
@@ -199,16 +213,22 @@ pub(super) fn compile_view(tables: &Tables, expression: Value) -> Result<Expr> {
         )]));
     }
     if let Some(fields) = expression.as_object()
-        && fields.values().any(|value| value["$"] == "joinRows")
+        && fields
+            .values()
+            .any(|value| matches!(value["$"].as_str(), Some("joinRows" | "summarizeRows")))
     {
         return Ok(Expr::Object(
             fields
                 .iter()
                 .map(|(name, value)| {
-                    let field = if value["$"] == "joinRows" {
-                        Expr::Join(Box::new(crate::join::Join::compile(tables, value)?))
-                    } else {
-                        lower(tables, value, false)?
+                    let field = match value["$"].as_str() {
+                        Some("joinRows") => {
+                            Expr::Join(Box::new(crate::join::Join::compile(tables, value)?))
+                        }
+                        Some("summarizeRows") => Expr::Grouped(Box::new(
+                            crate::grouped::Grouped::compile(tables, value)?,
+                        )),
+                        _ => lower(tables, value, false)?,
                     };
                     Ok((name.clone(), field))
                 })
@@ -571,12 +591,33 @@ pub(super) fn lower(tables: &Tables, expression: &Value, item_scope: bool) -> Re
                     .collect::<Result<_>>()?,
             )
         }
-        "trim" | "not" => {
+        "stringMatch" => {
+            verify_keys(object, &["$", "method", "value", "needle", "position"])?;
+            Expr::Text(
+                member("value")?,
+                TextOperation::Match {
+                    operation: match string(object, "method")? {
+                        "includes" => Utf8Match::Includes,
+                        "startsWith" => Utf8Match::Prefix,
+                        "endsWith" => Utf8Match::Suffix,
+                        "indexOf" => Utf8Match::Find,
+                        _ => return Err(invalid("Unknown string match method")),
+                    },
+                    needle: member("needle")?,
+                    position: object
+                        .contains_key("position")
+                        .then(|| member("position"))
+                        .transpose()?,
+                },
+            )
+        }
+        "trim" | "not" | "stringLength" => {
             verify_keys(object, &["$", "value"])?;
-            if operator == "trim" {
-                Expr::Trim(member("value")?)
-            } else {
-                Expr::Not(member("value")?)
+            let value = member("value")?;
+            match operator {
+                "trim" => Expr::Text(value, TextOperation::Trim),
+                "not" => Expr::Not(value),
+                _ => Expr::Text(value, TextOperation::Length),
             }
         }
         "if" => {
@@ -610,10 +651,27 @@ fn trusted_time(context: &Context) -> Result<i64> {
         .ok_or_else(|| failure("invalid_value", "Trusted admission time is required"))
 }
 
+fn text(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .ok_or_else(|| failure("invalid_value", "Expected a string"))
+}
+
+fn string_budget(bytes: usize) -> Result<()> {
+    if bytes > commonfabric_core_oplib::collections::MAX_VALUE_BYTES {
+        return Err(failure(
+            "invalid_value",
+            "String operation exceeded its input budget",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
     let evaluate = |expression| eval(context, expression);
     match expression {
         Expr::Join(join) => join.evaluate(context),
+        Expr::Grouped(grouped) => grouped.evaluate(context),
         Expr::Literal(value) => Ok(value.clone()),
         Expr::Array(items) => Ok(Value::Array(
             items.iter().map(evaluate).collect::<Result<_>>()?,
@@ -624,12 +682,12 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 .map(|(name, value)| Ok((name.clone(), evaluate(value)?)))
                 .collect::<Result<_>>()?,
         )),
-        Expr::Actor => Ok(json!(context.actor.id)),
-        Expr::Time => Ok(json!(trusted_time(context)?)),
-        Expr::UtcDay => Ok(json!(trusted_time(context)? / 86_400_000)),
+        Expr::Actor => Ok(Value::String(context.actor.id.clone())),
+        Expr::Time => Ok(Value::from(trusted_time(context)?)),
+        Expr::UtcDay => Ok(Value::from(trusted_time(context)? / 86_400_000)),
         Expr::EventId => context
             .id
-            .map(|id| json!(id))
+            .map(Value::from)
             .ok_or_else(|| failure("invalid_value", "Event ID is required")),
         Expr::Arg(name) => context
             .args
@@ -651,7 +709,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 .as_deref()
                 .filter(|row| schema.allows_read(context.actor, key, row));
             match field {
-                None => Ok(json!(row.is_some())),
+                None => Ok(Value::Bool(row.is_some())),
                 Some(field) => Ok(row.map(|row| datum(key, row, field)).unwrap_or(Value::Null)),
             }
         }
@@ -698,7 +756,7 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
             });
             Ok(Value::Array(rows))
         }
-        Expr::Count(source) => Ok(json!(values(&evaluate(source)?)?.len())),
+        Expr::Count(source) => Ok(Value::from(values(&evaluate(source)?)?.len())),
         Expr::Quantify {
             table: name,
             field,
@@ -759,12 +817,52 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                     "Composite keys require scalar parts",
                 ));
             }
-            Ok(json!(Value::Array(parts).to_string()))
+            Ok(Value::String(Value::Array(parts).to_string()))
         }
-        Expr::Trim(value) => evaluate(value)?
-            .as_str()
-            .map(|value| json!(value.trim()))
-            .ok_or_else(|| failure("invalid_value", "Expected a string")),
+        Expr::Text(value, operation) => {
+            let value = evaluate(value)?;
+            let value = text(&value)?;
+            match operation {
+                TextOperation::Trim => Ok(Value::String(value.trim().to_owned())),
+                TextOperation::Length => {
+                    string_budget(value.len())?;
+                    Ok(Value::from(utf8_length(value)))
+                }
+                TextOperation::Match {
+                    operation,
+                    needle,
+                    position,
+                } => {
+                    let needle = evaluate(needle)?;
+                    let needle = text(&needle)?;
+                    let position = position
+                        .as_deref()
+                        .map(|expr| {
+                            evaluate(expr)?.as_f64().ok_or_else(|| {
+                                failure("invalid_value", "Expected a numeric string position")
+                            })
+                        })
+                        .transpose()?;
+                    string_budget(value.len().saturating_add(needle.len()))?;
+                    let position = position.map_or_else(
+                        || {
+                            if matches!(operation, Utf8Match::Suffix) {
+                                usize::MAX
+                            } else {
+                                0
+                            }
+                        },
+                        |at| at as usize,
+                    );
+                    let result = utf8_match(value, needle, position, *operation);
+                    Ok(if matches!(operation, Utf8Match::Find) {
+                        Value::from(result as i64)
+                    } else {
+                        Value::Bool(result >= 0)
+                    })
+                }
+            }
+        }
         #[cfg(feature = "flat-map")]
         Expr::CallbackTrim(value) => evaluate(value)?
             .as_str()
@@ -774,13 +872,13 @@ pub(super) fn eval(context: &Context, expression: &Expr) -> Result<Value> {
                 }))
             })
             .ok_or_else(|| failure("invalid_value", "Expected a string")),
-        Expr::Not(value) => Ok(json!(
-            commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?,)
+        Expr::Not(value) => Ok(Value::Bool(
+            commonfabric_core_reference::row_scalars::negate_bool(boolean(&evaluate(value)?)?),
         )),
         Expr::If { test, yes, no } => evaluate(if boolean(&evaluate(test)?)? { yes } else { no }),
-        Expr::Eq(left, right) => Ok(json!(evaluate(left)? == evaluate(right)?)),
-        Expr::Less(left, right) => Ok(json!(
-            integer(&evaluate(left)?)? < integer(&evaluate(right)?)?
+        Expr::Eq(left, right) => Ok(Value::Bool(evaluate(left)? == evaluate(right)?)),
+        Expr::Less(left, right) => Ok(Value::Bool(
+            integer(&evaluate(left)?)? < integer(&evaluate(right)?)?,
         )),
         Expr::Arithmetic(operation, left, right) => {
             let left = integer(&evaluate(left)?)?;
@@ -813,7 +911,7 @@ fn integer(value: &Value) -> Result<i64> {
 
 fn integer_result(value: Option<i64>) -> Result<Value> {
     value
-        .map(|value| json!(value))
+        .map(Value::from)
         .filter(|value| safe_integer(value).is_some())
         .ok_or_else(|| failure("invalid_value", "Integer result exceeds range"))
 }
@@ -844,7 +942,7 @@ fn aggregate(
             FoldError::Size => failure("range_error", "Number fold exceeds its row bound"),
             FoldError::Step => failure("invalid_value", "Invalid Number fold step"),
         })?;
-        return Ok(json!(total));
+        return Ok(Value::from(total));
     }
 
     if matches!(kind, Aggregate::GroupCount) {
@@ -866,7 +964,7 @@ fn aggregate(
         .map(|value| integer(value))
         .collect::<Result<Vec<_>>>()?;
     if matches!(kind, Aggregate::Max) {
-        return Ok(json!(numbers.into_iter().max().unwrap_or(0)));
+        return Ok(Value::from(numbers.into_iter().max().unwrap_or(0)));
     }
     integer_result(numbers.into_iter().try_fold(0_i64, i64::checked_add))
 }
@@ -897,8 +995,8 @@ fn rollup(rows: &[Value], key: &str, spec: &Rollup) -> Result<Value> {
         .into_iter()
         .map(|(name, (count, tie, totals))| {
             let mut row = Row::new();
-            row.insert("$key".to_owned(), json!(name));
-            row.insert("count".to_owned(), json!(count));
+            row.insert("$key".to_owned(), Value::from(name));
+            row.insert("count".to_owned(), Value::from(count));
             for (field, total) in spec.totals.iter().zip(totals) {
                 row.insert(field.clone(), integer_result(Some(total))?);
             }
@@ -921,7 +1019,7 @@ fn rollup(rows: &[Value], key: &str, spec: &Rollup) -> Result<Value> {
 
 fn datum(key: &str, row: &Row, name: &str) -> Value {
     if name == "$key" {
-        json!(key)
+        Value::from(key)
     } else {
         row.get(name).cloned().unwrap_or(Value::Null)
     }
@@ -1056,7 +1154,7 @@ fn rows_with_limit(context: &Context, name: &str, query: &Query, limit: usize) -
                     );
                 }
                 let mut row = row.clone();
-                row.insert("$key".into(), json!(key));
+                row.insert("$key".into(), Value::String(key.clone()));
                 Value::Object(row)
             })
             .collect(),

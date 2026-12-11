@@ -96,6 +96,19 @@ function hasProjectedKey(rows, field, key) {
   return keys.has(key);
 }
 
+let timestampFormat;
+
+export function formatTimestamp(value) {
+  if (typeof value !== "number" && typeof value !== "string") return "";
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  timestampFormat ??= new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  });
+  return timestampFormat.format(date);
+}
+
 export function textExcerpt(body, limit) {
   const text = typeof body === "string" ? body.replace(/\s+/g, " ").trim() : "";
   const characters = [];
@@ -521,6 +534,8 @@ function compileElement(template) {
     const composer = tag === "form" && action && !action.local
       ? host.bindComposer?.(action.verb, element)
       : undefined;
+    const hasSearchOutlet = attrs["data-public-search"] === "results" ||
+      attrs["data-public-search"] === "status";
     let renderedSearch;
     function showSearch() {
       const search = host.search?.();
@@ -544,7 +559,7 @@ function compileElement(template) {
             : `${count} ${count === 1 ? "match" : "matches"}`),
       );
       status.setAttribute("role", "status");
-      if (!count) return;
+      if (!count || attrs["data-public-search"] === "status") return;
       const list = add(element, "ul", "");
       for (const hit of search.hits) {
         const item = add(list, "li", "");
@@ -576,7 +591,7 @@ function compileElement(template) {
         element.disabled = !writable || host.saving() ||
           Boolean(read(attrs.disabled, scope));
       }
-      if (attrs["data-public-search"] === "results") showSearch();
+      if (hasSearchOutlet) showSearch();
       composer?.permit(host.allowAttachments());
       checkboxPort?.publish(Boolean(read(attrs.checked, scope)));
       bindProperties(
@@ -801,7 +816,9 @@ function compileList(template) {
     const editorGroup = {};
     const identity = (row) => row[template.key ?? "key"];
     function update(scope) {
-      let rows = read(template.rows, scope) ?? [];
+      let rows = template.rows.searchHits === true
+        ? host.searchHits?.(template.searchFields) ?? []
+        : read(template.rows, scope) ?? [];
       if (template.parentField) {
         if (!Array.isArray(rows)) rows = [];
         let groups = byParent.get(rows);

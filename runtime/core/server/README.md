@@ -256,6 +256,22 @@ and give it a single text field named `query`. A button marked
 These controls use the viewer's search subscription and clear results when its
 session or transport is interrupted.
 
+For authored matches, map `publicSearchHits()` at the template root and key each
+row with `hit.$key`. The ordered, bounded rows expose `title`, `body`,
+`excerpt`, `position`, and `score`. A pattern with a declared item route can
+open the existing checked record with an anchor using `href="#"` and
+`data-item-key={hit.itemKey}`. Use an empty `div` marked
+`data-public-search="status"` to place the pending and match status separately
+from the authored results.
+
+The hit mapper can name up to eight scalar addon fields with
+`publicSearchHits({ edition: ["archive", "edition", "text"] })`. The host checks
+the projection and field against the declared public archive summary. Scalar
+kinds are `text`, `count`, and `dateTime`. Missing or malformed values render as
+null. Topics can also bind its checked discussion count and activity date
+through the retained public activity projection. Archive details and discussion
+records continue to use the existing checked item read.
+
 Topics declares the same binding and retains its archive and activity
 projections. During the stopped upgrade to its current lock revision, the host
 builds the declared index and retires the previous derived index. Archived rows

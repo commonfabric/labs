@@ -41,7 +41,8 @@ export type TemplateNode =
     field?: string;
   }
   | {
-    rows: { slot: string } | { root: string };
+    rows: { slot: string } | { root: string } | { searchHits: true };
+    searchFields?: Record<string, SearchField>;
     parentField?: string;
     placementField?: string;
     order?: { slot: string };
@@ -81,6 +82,16 @@ function localLink(value: Value): boolean {
 }
 
 type Input = { type: string; required: boolean };
+type SearchField = readonly [string, string, "text" | "count" | "dateTime"];
+const baseSearchFields = [
+  "$key",
+  "title",
+  "body",
+  "excerpt",
+  "position",
+  "score",
+  "itemKey",
+];
 
 const textInput = { type: "string", required: true };
 type PresentationRows = Record<string, {
@@ -204,6 +215,9 @@ export function lowerTemplate(
   >,
   publicSearch: boolean,
   activityPaging: boolean,
+  itemRoute: boolean,
+  searchArchive: { output: string; fields: string[] } | undefined,
+  discussionActivity: string | undefined,
 ): TemplateNode[] {
   if (
     !ts.isCallExpression(input) || !ts.isIdentifier(input.expression) ||
@@ -309,6 +323,7 @@ export function lowerTemplate(
     candidate?: ts.Symbol;
     textForm?: string;
     collection?: string;
+    searchHit?: Readonly<Record<string, SearchField>>;
     child?: {
       verbs: ts.Symbol;
       methods: Map<string, string>;
@@ -588,7 +603,16 @@ export function lowerTemplate(
       }
       return scope.current === model ? { slot: name } : { root: name };
     }
-    if (parent === scope.current) return { slot: name };
+    if (parent === scope.current) {
+      if (
+        scope.searchHit &&
+        !baseSearchFields.includes(name) &&
+        !Object.hasOwn(scope.searchHit, name)
+      ) {
+        return refuse(expression, "Bind a declared public search hit field");
+      }
+      return { slot: name };
+    }
     if (parent === scope.candidate) return { match: name };
     return refuse(
       expression,
@@ -964,6 +988,58 @@ export function lowerTemplate(
       child.slot === field;
   }
 
+  function searchAddons(
+    value: ts.Expression | undefined,
+  ): Record<string, SearchField> {
+    if (!value) return {};
+    if (!ts.isObjectLiteralExpression(value) || value.properties.length > 8) {
+      return refuse(
+        value,
+        "Bind at most eight named public search metadata fields",
+      );
+    }
+    const fields: Record<string, SearchField> = Object.create(null);
+    for (const property of value.properties) {
+      if (
+        !ts.isPropertyAssignment(property) ||
+        (!ts.isIdentifier(property.name) &&
+          !ts.isStringLiteral(property.name)) ||
+        !ts.isArrayLiteralExpression(property.initializer) ||
+        property.initializer.elements.length !== 3
+      ) {
+        return refuse(
+          property,
+          "Bind a search field to a literal projection, field, and scalar kind",
+        );
+      }
+      const name = property.name.text;
+      const [projection, field, kind] = property.initializer.elements;
+      if (
+        !/^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ||
+        [...baseSearchFields, "constructor", "prototype"].includes(name) ||
+        Object.hasOwn(fields, name) ||
+        !ts.isStringLiteral(projection) || !ts.isStringLiteral(field) ||
+        !ts.isStringLiteral(kind) ||
+        (kind.text !== "text" && kind.text !== "count" &&
+          kind.text !== "dateTime") ||
+        !(
+          searchArchive?.output === projection.text &&
+            searchArchive.fields.includes(field.text) ||
+          discussionActivity === projection.text &&
+            (field.text === "commentCount" && kind.text === "count" ||
+              field.text === "lastActivityAt" && kind.text === "dateTime")
+        )
+      ) {
+        return refuse(
+          property,
+          "Choose a checked public search summary scalar",
+        );
+      }
+      fields[name] = [projection.text, field.text, kind.text];
+    }
+    return fields;
+  }
+
   function node(
     expression: ts.Expression,
     scope: Scope,
@@ -1125,6 +1201,24 @@ export function lowerTemplate(
           : refuse(initializer, "Use a static or scalar-bound attribute");
       }
     }
+    if (scope.searchHit) {
+      const itemKey = attrs["data-item-key"];
+      if (
+        action || Object.hasOwn(attrs, "data-editor-toggle") ||
+        Object.hasOwn(attrs, "data-editor-save") ||
+        Object.hasOwn(attrs, "data-activity-page") ||
+        Object.hasOwn(attrs, "data-public-search") ||
+        itemKey !== undefined &&
+          (!itemRoute || tag !== "a" || attrs.href !== "#" ||
+            !itemKey || typeof itemKey !== "object" || !("slot" in itemKey) ||
+            itemKey.slot !== "itemKey")
+      ) {
+        return refuse(
+          opening,
+          "Use search hits for read-only content and declared item links",
+        );
+      }
+    }
     const page = attrs["data-activity-page"];
     if (page !== undefined) {
       if (
@@ -1149,7 +1243,8 @@ export function lowerTemplate(
           searchControl === "form" && tag === "form" ||
           searchControl === "clear" && tag === "button" &&
             attrs.type === "button" ||
-          searchControl === "results" && tag === "div"
+          (searchControl === "results" || searchControl === "status") &&
+            tag === "div"
         )
       ) {
         return refuse(
@@ -1157,7 +1252,7 @@ export function lowerTemplate(
           "Bind a public search control to a declared public search lookup",
         );
       }
-      if (searchControl !== "results") {
+      if (searchControl === "form" || searchControl === "clear") {
         action = {
           verb: searchControl === "form"
             ? "searchPublicRows"
@@ -1483,6 +1578,24 @@ export function lowerTemplate(
           hole.expression.name.text === "map" && hole.arguments.length === 1
         ) {
           const list = hole.expression.expression;
+          const searchHits = ts.isCallExpression(list) &&
+            ts.isIdentifier(list.expression) &&
+            intrinsic(list.expression, "publicSearchHits");
+          if (
+            searchHits && (!publicSearch || list.arguments.length > 1 ||
+              scope.current !== model || scope.record || scope.child)
+          ) {
+            return refuse(
+              list,
+              "Map public search hits at the root of a declared public search template",
+            );
+          }
+          const searchFields = searchHits
+            ? searchAddons(list.arguments[0])
+            : undefined;
+          if (scope.searchHit) {
+            return refuse(list, "A public search hit has scalar fields");
+          }
           const nested = !adapter && !scope.child && scope.collection &&
             ts.isCallExpression(list) && ts.isIdentifier(list.expression) &&
             intrinsic(list.expression, "keptChildren");
@@ -1544,11 +1657,13 @@ export function lowerTemplate(
           ) {
             return refuse(list, "Bind rows and a literal public text field");
           }
-          const rows = scalar(
+          const rows = searchHits ? undefined : scalar(
             ranked || text || nested ? list.arguments[0] : list,
             scope,
           );
-          const collection = rows && typeof rows === "object"
+          const collection = searchHits
+            ? "$searchHits"
+            : rows && typeof rows === "object"
             ? ("slot" in rows
               ? rows.slot
               : nested && "root" in rows
@@ -1583,13 +1698,16 @@ export function lowerTemplate(
             mapper.body,
             {
               current: symbol(mapper.parameters[0].name),
-              ...(!nested && scope.current === model ? { collection } : {}),
+              ...(!searchHits && !nested && scope.current === model
+                ? { collection }
+                : {}),
+              ...(searchFields ? { searchHit: searchFields } : {}),
               ...(mapper.parameters[1]
                 ? { index: symbol(mapper.parameters[1].name) }
                 : {}),
             },
             true,
-            collection,
+            searchHits ? undefined : collection,
           );
           if (
             text && textField && ts.isStringLiteral(textField) &&
@@ -1609,7 +1727,14 @@ export function lowerTemplate(
             );
           }
           children.push({
-            rows: nested ? { root: collection } : { slot: collection },
+            rows: searchHits
+              ? { searchHits: true }
+              : nested
+              ? { root: collection }
+              : { slot: collection },
+            ...(searchFields && Object.keys(searchFields).length
+              ? { searchFields }
+              : {}),
             ...membership,
             ...(textField && ts.isStringLiteral(textField)
               ? { textKey: textField.text }
@@ -1660,7 +1785,10 @@ export function lowerTemplate(
         "Lazy disclosure requires details with a leading summary",
       );
     }
-    if (searchControl === "results" && children.length) {
+    if (
+      (searchControl === "results" || searchControl === "status") &&
+      children.length
+    ) {
       return refuse(opening, "Use an empty public search result outlet");
     }
     const result: Extract<TemplateNode, { tag: string }> = {

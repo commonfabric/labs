@@ -28,6 +28,7 @@ export function viewInputs(plan: Plan) {
       expr.forEach(visit);
     } else if (expr && typeof expr === "object") {
       switch (expr.$) {
+        case "summarizeRows":
         case "joinRows":
           for (const input of [expr.left, expr.right]) {
             if (input && typeof input === "object" && !Array.isArray(input)) {

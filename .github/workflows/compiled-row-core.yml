@@ -193,6 +193,8 @@ jobs:
           python3 -B server/tests/observer_session.py target/debug/commonfabric-row-server
           python3 -B tests/composition/kept_flat_map.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/flat-map/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B tests/composition/keyed_join.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/grouped_summary.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          python3 -B tests/composition/correlated_count.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
           python3 -B server/tests/source_debug.py target/debug/commonfabric-row-server
           python3 -B server/tests/topics_search.py target/debug/commonfabric-row-server
           python3 -B server/tests/nearest.py target/debug/commonfabric-row-server

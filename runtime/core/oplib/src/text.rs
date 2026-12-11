@@ -22,6 +22,73 @@ impl From<&str> for Text {
     }
 }
 
+/// A comparison of two well-formed UTF-8 strings.
+#[derive(Clone, Copy)]
+pub enum Utf8Match {
+    Find,
+    Includes,
+    Prefix,
+    Suffix,
+}
+
+/// Counts JavaScript code units without allocating a UTF-16 copy.
+pub fn utf8_length(value: &str) -> usize {
+    value
+        .bytes()
+        .map(|byte| usize::from(byte & 0xc0 != 0x80) + usize::from(byte >= 0xf0))
+        .sum()
+}
+
+/// Matches well-formed UTF-8, interpreting positions and results as UTF-16.
+#[inline(never)]
+pub fn utf8_match(value: &str, needle: &str, position: usize, kind: Utf8Match) -> isize {
+    let mut units = 0;
+    let mut boundary = 0;
+    if position >= value.len() {
+        boundary = value.len();
+        if matches!(kind, Utf8Match::Find) && needle.is_empty() {
+            return utf8_length(value) as isize;
+        }
+    } else {
+        let bytes = value.as_bytes();
+        while units < position && boundary < bytes.len() {
+            // A leading byte has zero, two, three, or four leading one bits.
+            let leading_ones = bytes[boundary].leading_ones();
+            boundary += leading_ones.max(1) as usize;
+            units += 1 + usize::from(leading_ones == 4);
+        }
+    }
+    let inside_pair = units > position;
+    if needle.is_empty() {
+        return (units - usize::from(inside_pair)) as isize;
+    }
+    match kind {
+        Utf8Match::Find | Utf8Match::Includes => {
+            match find(value.as_bytes(), needle.as_bytes(), boundary, false) {
+                Some(index) if matches!(kind, Utf8Match::Find) => {
+                    (units + utf8_length(&value[boundary..index])) as isize
+                }
+                Some(_) => 0,
+                None => -1,
+            }
+        }
+        Utf8Match::Prefix => {
+            if !inside_pair && value[boundary..].starts_with(needle) {
+                0
+            } else {
+                -1
+            }
+        }
+        Utf8Match::Suffix => {
+            if !inside_pair && value[..boundary].ends_with(needle) {
+                0
+            } else {
+                -1
+            }
+        }
+    }
+}
+
 impl Text {
     /// Encodes UTF-16, preserving each unpaired surrogate.
     pub fn from_utf16(units: &[u16]) -> Self {
@@ -114,6 +181,8 @@ impl Text {
         self.charge(fuel)?;
         Ok(if self.ascii {
             self.bytes.len()
+        } else if let Ok(value) = std::str::from_utf8(&self.bytes) {
+            utf8_length(value)
         } else {
             self.points()
                 .map(|(point, _)| usize::from(point > 0xffff) + 1)
@@ -219,6 +288,13 @@ impl Text {
         self.find(needle, from, false, fuel)
     }
 
+    fn utf8_pair<'a>(&'a self, needle: &'a Self) -> Option<(&'a str, &'a str)> {
+        Some((
+            std::str::from_utf8(&self.bytes).ok()?,
+            std::str::from_utf8(&needle.bytes).ok()?,
+        ))
+    }
+
     /// Finds the last matching UTF-16 range at or before the position.
     /// An omitted or NaN position starts from the end.
     pub fn last_index_of(
@@ -237,6 +313,9 @@ impl Text {
     pub fn starts_with(&self, needle: &Self, from: f64, fuel: &mut Fuel) -> Result<bool, Fault> {
         self.charge(fuel)?;
         needle.charge(fuel)?;
+        if let Some((value, text)) = self.utf8_pair(needle) {
+            return Ok(utf8_match(value, text, from as usize, Utf8Match::Prefix) >= 0);
+        }
         Ok(if self.ascii && needle.ascii {
             self.bytes[clamped(from, self.bytes.len())..].starts_with(&needle.bytes)
         } else {
@@ -254,6 +333,14 @@ impl Text {
     ) -> Result<bool, Fault> {
         self.charge(fuel)?;
         needle.charge(fuel)?;
+        if let Some((value, text)) = self.utf8_pair(needle) {
+            return Ok(utf8_match(
+                value,
+                text,
+                end.map_or(usize::MAX, |end| end as usize),
+                Utf8Match::Suffix,
+            ) >= 0);
+        }
         let end = |length| end.map_or(length, |position| clamped(position, length));
         Ok(if self.ascii && needle.ascii {
             self.bytes[..end(self.bytes.len())].ends_with(&needle.bytes)
@@ -272,6 +359,11 @@ impl Text {
     ) -> Result<Option<usize>, Fault> {
         self.charge(fuel)?;
         needle.charge(fuel)?;
+        if !backward && let Some((value, text)) = self.utf8_pair(needle) {
+            return Ok(
+                usize::try_from(utf8_match(value, text, from as usize, Utf8Match::Find)).ok(),
+            );
+        }
         Ok(if self.ascii && needle.ascii {
             find(
                 &self.bytes,

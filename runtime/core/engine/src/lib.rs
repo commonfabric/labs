@@ -15,6 +15,7 @@ pub use view_inputs::{ReadClass, ViewInputs};
 mod expression;
 #[cfg(feature = "flat-map")]
 mod flat_map;
+mod grouped;
 mod join;
 #[cfg(feature = "flat-map")]
 pub use flat_map::KeptFlatMap;
@@ -42,6 +43,8 @@ struct Failure {
     request_site: Option<usize>,
 }
 
+#[cold]
+#[inline(never)]
 fn failure(code: &'static str, message: impl Into<String>) -> Failure {
     Failure {
         code,
@@ -50,10 +53,14 @@ fn failure(code: &'static str, message: impl Into<String>) -> Failure {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn invalid(message: impl Into<String>) -> Failure {
     failure("invalid_plan", message)
 }
 
+#[cold]
+#[inline(never)]
 fn refused(message: impl Into<String>) -> Failure {
     failure("refused", message)
 }

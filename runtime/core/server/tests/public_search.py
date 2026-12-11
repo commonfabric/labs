@@ -41,7 +41,7 @@ def read_frame(response):
 
 def artifact(directory):
     source = SOURCE.read_text().replace("  type Verb,", "  UI,\n  type Verb,")
-    source = source.replace("  seedRows,", "  seedRows,\n  template,")
+    source = source.replace("  seedRows,", "  seedRows,\n  publicSearchHits,\n  template,")
     source = source.replace("pattern<Ledger, Visible>", "pattern<Ledger, Visible & { [UI]: unknown }>")
     display = """
     [UI]: template(
@@ -49,7 +49,7 @@ def artifact(directory):
         _view: Pick<Visible, "entries">,
         _verbs: Pick<Visible, "put" | "erase">,
       ) => (
-        <section aria-label="Workshop handbook">
+        <section aria-label="Workshop handbook" data-item-list="">
           <h2>Workshop handbook</h2>
           <form data-public-search="form">
             <label>
@@ -60,7 +60,20 @@ def artifact(directory):
           <button type="button" data-public-search="clear">
             Clear matches
           </button>
-          <div data-public-search="results" />
+          <div data-public-search="status" />
+          <section aria-label="Handbook matches">
+            {publicSearchHits({
+              edition: ["provenance", "edition", "text"],
+            }).map((hit) => (
+              <article key={hit.$key}>
+                <h3>{hit.title}</h3>
+                <p>{hit.excerpt}</p>
+                <span>{"Entry " + hit.position}</span>
+                {hit.edition && <p>{hit.edition}</p>}
+                <a href="#" data-item-key={hit.itemKey}>Read entry</a>
+              </article>
+            ))}
+          </section>
         </section>
       ),
     ),
@@ -69,6 +82,17 @@ def artifact(directory):
     path = directory / "workshop-public-search.tsx"
     path.write_text(source)
     return loader.compile_source(path, SOURCE.with_suffix(".lock.json"), "Workshop handbook")
+
+
+def item_links(value):
+    if isinstance(value, dict):
+        if "data-item-key" in value.get("attrs", {}):
+            yield value["attrs"]
+        for member in value.values():
+            yield from item_links(member)
+    elif isinstance(value, list):
+        for member in value:
+            yield from item_links(member)
 
 
 def install(operator, compiled):
@@ -80,6 +104,11 @@ def browser(binary, directory, compiled):
     operator = directory / "browser-op"
     with host(binary, directory / "browser.sqlite", operator, 0) as (_, port):
         install(operator, compiled)
+        with closing(sqlite3.connect(directory / "browser.sqlite")) as db, db:
+            db.execute("INSERT INTO row_item_archive VALUES(?,?,?,?)", (
+                NAMES[0], "customer-tool", json.dumps({"edition": "Paper catalog"}),
+                json.dumps({"edition": "Paper catalog", "notes": "Detail only"}),
+            ))
         subprocess.run(
             ["node", "runtime/row-client/test/public-search.cjs", f"http://127.0.0.1:{port}/"],
             check=True, timeout=60, cwd=SOURCE.parents[5],
@@ -100,6 +129,25 @@ def exercise(binary, directory, compiled):
             assert "template" in str(error)
         else:
             raise AssertionError("Unbound template search controls were accepted")
+        unsafe_metadata = json.loads(compiled)
+        section = unsafe_metadata["display"]["template"][0]["children"][-1]
+        mapped = section["children"][0]
+        mapped["searchFields"]["edition"] = ["provenance", "notes", "text"]
+        try:
+            loader.install(operator, "default", "undeclared-hit-fields", json.dumps(unsafe_metadata))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("A detail-only archive field appeared in search")
+        wrong_link = json.loads(compiled)
+        [link] = item_links(wrong_link["display"]["template"])
+        link["data-item-key"] = {"slot": "body"}
+        try:
+            loader.install(operator, "default", "unchecked-hit-link", json.dumps(wrong_link))
+        except ValueError as error:
+            assert "template" in str(error)
+        else:
+            raise AssertionError("An arbitrary field navigated as a ranked item")
         invalid = json.loads(compiled)
         invalid["display"]["publicSearchLookup"]["body"] = "title"
         try:
@@ -114,6 +162,7 @@ def exercise(binary, directory, compiled):
         ]):
             invalid = json.loads(compiled)
             invalid["display"]["publicItemArchive"]["summary"] = summary
+            del invalid["display"]["template"]
             try:
                 loader.install(operator, "default", f"invalid-summary-{index}", json.dumps(invalid))
             except ValueError as error:

@@ -24,6 +24,16 @@ async function run(origin) {
       await oldCard.locator(".topic-caption").innerText(),
       /1 comment · by Ada Example/,
     );
+    const boardCaption = await oldCard.locator(".topic-caption").innerText();
+    await page.getByRole("textbox", { name: "Search topics" }).fill("workshop");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page.getByRole("status").filter({ hasText: /^1 match$/ }).waitFor();
+    await oldCard.waitFor();
+    assert.equal(await page.locator(".topic-card").count(), 1);
+    assert.equal(
+      await oldCard.locator(".topic-caption").innerText(),
+      boardCaption,
+    );
     // The board supplies summaries. Full archived comments are fetched on Open.
     assert.equal(await page.getByText("Please include a ramp.").count(), 0);
     const archiveLoaded = page.waitForResponse((response) =>

@@ -1,5 +1,5 @@
 // Client presentation state over authorized projections and scoped read results.
-import { textExcerpt } from "./template.js";
+import { formatTimestamp, textExcerpt } from "./template.js";
 export const formModel = (formKey, saving, fields = {}) => ({
   formKey,
   saving,
@@ -99,17 +99,6 @@ export function chatModel(
   };
 }
 
-const archiveWhen = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
-
-function dateLabel(value) {
-  if (typeof value !== "number" && typeof value !== "string") return "";
-  const time = new Date(value);
-  return Number.isFinite(time.getTime()) ? archiveWhen.format(time) : "";
-}
-
 function archivalLink(link) {
   let safeUrl;
   if (typeof link.url === "string") {
@@ -134,7 +123,9 @@ function archivalLink(link) {
     kind: link.kind || "",
     safeUrl,
     hasWebUrl: Boolean(safeUrl),
-    linkByline: [link.addedByName, dateLabel(link.addedAt)].filter(Boolean)
+    linkByline: [link.addedByName, formatTimestamp(link.addedAt)].filter(
+      Boolean,
+    )
       .join(" · "),
   };
 }
@@ -217,7 +208,7 @@ export function topicModel(
         cardMeta: [
           comments,
           author ? "by " + author : "",
-          dateLabel(
+          formatTimestamp(
             topic.activity?.lastActivityAt ?? topic.archive?.lastActivityAt,
           ),
         ]
@@ -265,7 +256,9 @@ export function topicModel(
           : current.authorship
           ? "Started by " + current.authorship
           : "",
-        dateLabel(current.archive?.createdAt ?? current.discussion?.createdAt),
+        formatTimestamp(
+          current.archive?.createdAt ?? current.discussion?.createdAt,
+        ),
       ].filter(Boolean).join(" · "),
       canEdit: canWrite && current.canEdit === true,
       hasDiscussion: Boolean(current.discussion) ||
@@ -279,7 +272,7 @@ export function topicModel(
           canManage: false,
           commentId: "",
           commentTopicId: key,
-          commentTime: dateLabel(comment.createdAt),
+          commentTime: formatTimestamp(comment.createdAt),
         })),
         ...(current.discussion?.comments ?? []).map((comment) => ({
           $key: "local:" + comment.id,
@@ -290,9 +283,9 @@ export function topicModel(
           canManage: canWrite && comment.issuer === actor &&
             current.discussion.canManageComments,
           editLabel: comment.editedAt
-            ? "Edited " + dateLabel(comment.editedAt)
+            ? "Edited " + formatTimestamp(comment.editedAt)
             : "",
-          commentTime: dateLabel(comment.createdAt),
+          commentTime: formatTimestamp(comment.createdAt),
         })),
       ],
       archiveLinks: [

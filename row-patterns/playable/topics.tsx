@@ -17,6 +17,7 @@ import {
   publicItemRoute,
   publicRecordLookup,
   publicReferenceLookup,
+  publicSearchHits,
   publicSearchLookup,
   requestId,
   require,
@@ -723,34 +724,94 @@ export default pattern<Board, Output>((
                   </button>
                 )}
               </div>
-              {view.hasTopics
-                ? (
-                  <div className="topic-cards">
-                    {view.rows.map((topic) => (
-                      <article key={topic.$key} className="topic-card">
-                        <span className="topic-badge">{topic.badge}</span>
-                        <div className="topic-card-copy">
-                          <h3>{topic.cardTitle}</h3>
-                          {topic.snippet && (
-                            <p className="topic-snippet">{topic.snippet}</p>
+              {view.searching && view.hasTopics && (
+                <div className="topic-cards">
+                  {publicSearchHits({
+                    archiveAuthor: ["archive", "authorName", "text"],
+                    archiveComments: ["archive", "commentCount", "count"],
+                    archiveDate: ["archive", "lastActivityAt", "dateTime"],
+                    liveComments: ["activity", "commentCount", "count"],
+                    liveDate: ["activity", "lastActivityAt", "dateTime"],
+                  }).map((hit) => (
+                    <article key={hit.$key} className="topic-card">
+                      <span className="topic-badge">
+                        {"#" + hit.position}
+                      </span>
+                      <div className="topic-card-copy">
+                        <h3>{hit.title}</h3>
+                        {hit.excerpt && (
+                          <p className="topic-snippet">{hit.excerpt}</p>
+                        )}
+                        <p className="topic-caption">
+                          {hit.archiveComments === null &&
+                              hit.liveComments === null
+                            ? ""
+                            : ((hit.archiveComments ?? 0) +
+                              (hit.liveComments ?? 0)) +
+                              (((hit.archiveComments ?? 0) +
+                                  (hit.liveComments ?? 0)) === 1
+                                ? " comment"
+                                : " comments")}
+                          {hit.archiveAuthor && (
+                            <span>
+                              {hit.archiveComments === null &&
+                                  hit.liveComments === null
+                                ? ""
+                                : " · "}
+                              {"by " + hit.archiveAuthor}
+                            </span>
                           )}
-                          {topic.cardMeta && (
-                            <p className="topic-caption">{topic.cardMeta}</p>
+                          {(hit.liveDate ?? hit.archiveDate) && (
+                            <span>
+                              {hit.archiveComments === null &&
+                                  hit.liveComments === null &&
+                                  !hit.archiveAuthor
+                                ? ""
+                                : " · "}
+                              {hit.liveDate ?? hit.archiveDate}
+                            </span>
                           )}
-                        </div>
-                        <a
-                          href="#topics"
-                          data-item-key={topic.routeNumber}
-                          className="topic-link"
-                          aria-label={topic.label}
-                        >
-                          Open
-                        </a>
-                      </article>
-                    ))}
-                  </div>
-                )
-                : <p className="empty">{view.emptyNotice}</p>}
+                        </p>
+                      </div>
+                      <a
+                        href="#"
+                        data-item-key={hit.itemKey}
+                        className="topic-link"
+                        aria-label={"#" + hit.position + " " + hit.title}
+                      >
+                        Open
+                      </a>
+                    </article>
+                  ))}
+                </div>
+              )}
+              {!view.searching && view.hasTopics && (
+                <div className="topic-cards">
+                  {view.rows.map((topic) => (
+                    <article key={topic.$key} className="topic-card">
+                      <span className="topic-badge">{topic.badge}</span>
+                      <div className="topic-card-copy">
+                        <h3>{topic.cardTitle}</h3>
+                        {topic.snippet && (
+                          <p className="topic-snippet">{topic.snippet}</p>
+                        )}
+                        {topic.cardMeta && (
+                          <p className="topic-caption">{topic.cardMeta}</p>
+                        )}
+                      </div>
+                      <a
+                        href="#topics"
+                        data-item-key={topic.routeNumber}
+                        className="topic-link"
+                        aria-label={topic.label}
+                      >
+                        Open
+                      </a>
+                    </article>
+                  ))}
+                </div>
+              )}
+              {!view.hasTopics && <p className="empty">{view.emptyNotice}</p>}
               {(view.moreCards ? true : view.fewerCards) && (
                 <div className="actions">
                   {view.moreCards && (

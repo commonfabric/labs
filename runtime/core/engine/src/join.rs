@@ -2,64 +2,112 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Context, FieldType, Read, Result, Row, Tables, invalid, table};
+use super::{
+    Context, FieldType, Read, Result, Row, Tables,
+    expression::{record, string, verify_keys},
+    invalid, table,
+};
 
-const MAX_OUTPUT: usize = 4096;
+pub(super) const MAX_OUTPUT: usize = 4096;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Input {
     pub(super) table: String,
-    key: String,
+    pub(super) key: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
 enum Side {
     Left,
     Right,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Column {
     side: Side,
     field: String,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Join {
-    #[serde(rename = "$")]
-    _operator: String,
     pub(super) left: Input,
     pub(super) right: Input,
-    columns: BTreeMap<String, Column>,
+    columns: Vec<(String, Column)>,
     limit: usize,
+}
+
+impl Input {
+    pub(super) fn parse(value: &Value) -> Result<Self> {
+        let source = record(value)?;
+        verify_keys(source, &["table", "key"])?;
+        Ok(Self {
+            table: string(source, "table")?.into(),
+            key: string(source, "key")?.into(),
+        })
+    }
+}
+
+pub(super) fn checked_limit(value: &Value) -> Result<usize> {
+    value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| (1..=MAX_OUTPUT).contains(n))
+        .ok_or_else(|| invalid("Expected a bounded output limit"))
+}
+
+pub(super) fn checked_inputs<'a>(
+    tables: &'a Tables,
+    lhs: &Input,
+    rhs: &Input,
+) -> Result<(&'a super::Table, &'a super::Table)> {
+    let left = table(tables, &lhs.table)?;
+    let right = table(tables, &rhs.table)?;
+    let key_type = |schema: &super::Table, field: &str| match schema.fields.get(field) {
+        _ if field == "$key" => Some("string"),
+        Some(FieldType::String) => Some("string"),
+        Some(FieldType::Integer) => Some("integer"),
+        _ => None,
+    };
+    let key = key_type(left, &lhs.key);
+    if !matches!(left.read, Read::All)
+        || !matches!(right.read, Read::All)
+        || key.is_none()
+        || key != key_type(right, &rhs.key)
+    {
+        return Err(invalid("Join needs public rows with matching scalar keys"));
+    }
+    Ok((left, right))
 }
 
 impl Join {
     pub(super) fn compile(tables: &Tables, expr: &Value) -> Result<Self> {
-        let join: Self =
-            serde_json::from_value(expr.clone()).map_err(|_| invalid("Invalid join descriptor"))?;
-        let left = table(tables, &join.left.table)?;
-        let right = table(tables, &join.right.table)?;
-        let key_type = |schema: &super::Table, field: &str| match schema.fields.get(field) {
-            _ if field == "$key" => Some("string"),
-            Some(FieldType::String) => Some("string"),
-            Some(FieldType::Integer) => Some("integer"),
-            _ => None,
+        let object = record(expr)?;
+        verify_keys(object, &["$", "left", "right", "columns", "limit"])?;
+        let columns = record(&expr["columns"])?
+            .iter()
+            .map(|(name, value)| {
+                let column = record(value)?;
+                verify_keys(column, &["side", "field"])?;
+                let side = match string(column, "side")? {
+                    "left" => Side::Left,
+                    "right" => Side::Right,
+                    _ => return Err(invalid("Expected a join side")),
+                };
+                Ok((
+                    name.clone(),
+                    Column {
+                        side,
+                        field: string(column, "field")?.into(),
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let join = Self {
+            left: Input::parse(&expr["left"])?,
+            right: Input::parse(&expr["right"])?,
+            columns,
+            limit: checked_limit(&expr["limit"])?,
         };
-        let key = key_type(left, &join.left.key);
-        if !matches!(left.read, Read::All)
-            || !matches!(right.read, Read::All)
-            || key.is_none()
-            || key != key_type(right, &join.right.key)
-            || !(1..=MAX_OUTPUT).contains(&join.limit)
-            || !(1..=32).contains(&join.columns.len())
+        let (left, right) = checked_inputs(tables, &join.left, &join.right)?;
+        if !(1..=32).contains(&join.columns.len())
             || join.columns.iter().any(|(name, column)| {
                 let schema = match column.side {
                     Side::Left => left,
@@ -125,12 +173,12 @@ impl Join {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Key<'a> {
+pub(super) enum Key<'a> {
     Text(&'a str),
     Integer(i64),
 }
 
-fn key<'a>(id: &'a str, row: &'a Row, field: &str) -> Result<Key<'a>> {
+pub(super) fn key<'a>(id: &'a str, row: &'a Row, field: &str) -> Result<Key<'a>> {
     if field == "$key" {
         return Ok(Key::Text(id));
     }

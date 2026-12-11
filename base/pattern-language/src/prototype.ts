@@ -114,6 +114,36 @@ export declare function publicSearchLookup(
   body: string,
 ): void;
 
+/** An authorized match in the active public search subscription. */
+export interface PublicSearchHit {
+  readonly $key: string;
+  readonly title: string;
+  readonly body: string;
+  readonly excerpt: string;
+  readonly position: number;
+  readonly score: number;
+  readonly itemKey: string;
+}
+
+type PublicSearchField = readonly [
+  projection: string,
+  field: string,
+  kind: "text" | "count" | "dateTime",
+];
+
+/** Iterates current public matches in the template of a pattern with a search lookup. */
+export declare function publicSearchHits(): readonly PublicSearchHit[];
+export declare function publicSearchHits<
+  const Fields extends Readonly<Record<string, PublicSearchField>>,
+>(fields: Fields): readonly (
+  & PublicSearchHit
+  & {
+    readonly [Name in keyof Fields]: Fields[Name][2] extends "count"
+      ? number | null
+      : string | null;
+  }
+)[];
+
 /** Declares a field-locked indexed text relation with universally readable issuer rows. */
 export declare function publicTextIndex(
   relation: string,
@@ -141,6 +171,27 @@ export declare function joinRows<
   rightKey: keyof Right | "$key",
   limit: number,
   project: (left: Left, right: Right) => Result,
+): (Result & { readonly $key: string })[];
+
+export interface RowSummary<Row> {
+  readonly count: Integer;
+  sum(field: keyof Row): Integer;
+  min(field: keyof Row): Integer | null;
+  max(field: keyof Row): Integer | null;
+}
+
+/** Summarizes matching public rows for each row in a bounded left window. */
+export declare function summarizeRows<
+  Left extends object,
+  Right extends object,
+  Result extends object,
+>(
+  left: readonly Left[],
+  leftKey: keyof Left | "$key",
+  right: readonly Right[],
+  rightKey: keyof Right | "$key",
+  limit: number,
+  project: (left: Left, group: RowSummary<Right>) => Result,
 ): (Result & { readonly $key: string })[];
 
 /** Reads the locally bound request identifier inside a compiled handler. */

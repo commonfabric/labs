@@ -572,3 +572,25 @@ fn relation_quantifiers_use_only_visible_rows_and_check_inputs() {
         );
     }
 }
+
+#[test]
+fn string_scalars_follow_utf16_and_reject_invalid_operands() {
+    let mut source = plan();
+    source["view"] = json!({
+        "length": {"$":"stringLength", "value":"a🪴b"},
+        "offset": {"$":"stringMatch", "method":"indexOf", "value":"a🪴b", "needle":"b", "position":2},
+        "clampedEmpty": {"$":"stringMatch", "method":"indexOf", "value":"a🪴b", "needle":"", "position":2},
+        "prefix": {"$":"stringMatch", "method":"startsWith", "value":"a🪴b", "needle":"🪴", "position":1.9},
+        "suffix": {"$":"stringMatch", "method":"endsWith", "value":"a🪴b", "needle":"🪴", "position":2}
+    });
+    let read = |plan| evaluate(request("read", plan, json!({}), "ada", "reader"));
+    let valid = read(source.clone());
+    assert_eq!(
+        valid["view"],
+        json!({"length":4, "offset":3, "clampedEmpty":2, "prefix":true, "suffix":false})
+    );
+    source["view"]["offset"]["position"] = json!("2");
+    assert_eq!(read(source.clone())["error"]["code"], "invalid_value");
+    source["view"]["offset"]["method"] = json!("localeCompare");
+    assert_eq!(read(source)["error"]["code"], "invalid_plan");
+}

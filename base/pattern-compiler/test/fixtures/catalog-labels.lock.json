@@ -1,0 +1,69 @@
+{
+  "format": 1,
+  "lineage": "catalog-labels",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "3f8f87ef5448db787c169afc6b9f76b145875d8306b3c736ab46b095c5b5f979",
+      "name": "labels",
+      "write": "writer",
+      "read": "all",
+      "fields": [
+        {
+          "id": "ea7d653594ff9b3bffc9b4cf0c4c8b14349d44b526039464f255f817b308ef74",
+          "name": "end",
+          "storage": "end",
+          "type": "integer"
+        },
+        {
+          "id": "e27d8929bbfedf4574f8a4fd16e0d1ba3aa16b4525c7cb099ae92defdd82ddf6",
+          "name": "marked",
+          "storage": "marked",
+          "type": "boolean"
+        },
+        {
+          "id": "ae6a10b5518dfbbe5534175ad37826c9da2164a96a877b5272a00b410d89148f",
+          "name": "marker",
+          "storage": "marker",
+          "type": "string"
+        },
+        {
+          "id": "1cdc9c638e510498bcf3de250b9f58a8f6f26c41091ae41cfc4441eee359f2ba",
+          "name": "prefixed",
+          "storage": "prefixed",
+          "type": "boolean"
+        },
+        {
+          "id": "6d32761decf08dbcc9f54792c5d4f6466936994eef9b431c682eb225583b0722",
+          "name": "text",
+          "storage": "text",
+          "type": "string"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "e626b2e4d6e750ffdc329c76ddcef0f542ef633c00dc3e2907421866514474b9",
+      "path": [
+        "output",
+        "labels"
+      ]
+    },
+    {
+      "id": "c65731a56ff097b7711082fde4644a15c9c910959bc53bfd9c8048176d2fcebd",
+      "path": [
+        "verb",
+        "put"
+      ]
+    },
+    {
+      "id": "252cee5ca331773c8992278cf44a9ccd389546e05405e719e8c1df03619ccec8",
+      "path": [
+        "write",
+        "put",
+        "labels"
+      ]
+    }
+  ]
+}
