@@ -124,11 +124,29 @@ export const styles = css`
   }
 
   .layout {
+    position: relative;
     display: flex;
     flex-direction: column;
     flex: 1;
     min-height: 0;
     width: 100%;
+  }
+
+  /*
+  * The children of the selection slot, just below the end of the main
+  * selection, which features/selection-tip.ts places and shows. Hidden, it
+  * keeps its size, so its width can be read before it is first placed.
+  */
+  .selection-tip {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: 3;
+    visibility: hidden;
+  }
+
+  .selection-tip[data-shown] {
+    visibility: visible;
   }
 
   .code-editor {

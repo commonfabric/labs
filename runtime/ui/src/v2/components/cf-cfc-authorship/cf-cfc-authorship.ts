@@ -5,7 +5,7 @@ import {
   type CfcAuthorshipState,
   observeAuthorship,
 } from "@commonfabric/runtime-client";
-import { css, html } from "lit";
+import { css, html, nothing } from "lit";
 
 import { BaseElement } from "../../core/base-element.ts";
 import { initialsForName } from "../cf-avatar/index.ts";
@@ -73,6 +73,11 @@ const primitiveToString = (value: unknown): string | undefined => {
  *   integrity state.
  * @attr {string} kind - Integrity object kind, `authored-by` (the default) or
  *   `represents-principal`; any other kind never verifies.
+ * @attr {boolean} compact - Draws the badge as a small mark beside the
+ *   content, for a narrow place such as a comment card: a check once
+ *   verified, `!` while not, and an empty ring while loading. The verdict and
+ *   the author stay in the mark's tooltip and in the badge's text, which is
+ *   hidden from view and read by assistive technology.
  */
 export class CFCFCAuthorship extends BaseElement {
   static override styles = [
@@ -156,6 +161,69 @@ export class CFCFCAuthorship extends BaseElement {
         background: var(--cf-theme-color-muted, hsl(220, 18%, 96%));
       }
 
+      /*
+      * The compact badge: a mark the size of a capital letter, level with
+      * the content's first line, in place of the badge's pill.
+      */
+      .authorship .badge.compact {
+        min-width: 0;
+        margin-top: 0.15em;
+        padding: 0;
+        border: 0;
+        background: none;
+        gap: 0;
+      }
+
+      :host([compact]) .authorship {
+        gap: 0.4rem;
+      }
+
+      .badge.compact .label {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+      }
+
+      .mark {
+        box-sizing: border-box;
+        display: inline-grid;
+        place-items: center;
+        width: 0.95rem;
+        height: 0.95rem;
+        border-radius: 999px;
+        font-size: 0.6rem;
+        font-weight: 700;
+        line-height: 1;
+      }
+
+      .authorship.verified .mark {
+        color: var(--cf-theme-color-success-foreground, white);
+        background: var(
+          --cf-authorship-verified-border,
+          var(--cf-theme-color-success, hsl(155, 48%, 42%))
+        );
+      }
+
+      .authorship.unverified .mark {
+        color: var(--cf-theme-color-warning-foreground, white);
+        background: var(
+          --cf-authorship-unverified-border,
+          var(--cf-theme-color-warning, hsl(24, 82%, 54%))
+        );
+      }
+
+      .authorship.unknown .mark {
+        border: 1px solid var(--cf-theme-color-border, hsl(220, 14%, 72%));
+        color: var(--cf-theme-color-text-muted, hsl(220, 10%, 44%));
+      }
+
+      .authorship.loading .mark {
+        border: 1px dashed var(--cf-theme-color-border, hsl(220, 14%, 72%));
+      }
+
       .authorship.loading .state {
         color: var(--cf-theme-color-text-muted, hsl(220, 10%, 44%));
         font-weight: 400;
@@ -237,6 +305,7 @@ export class CFCFCAuthorship extends BaseElement {
       reflect: true,
     },
     kind: { type: String },
+    compact: { type: Boolean, reflect: true },
     verifyTextIntegrity: {
       type: Boolean,
       attribute: "verify-text-integrity",
@@ -257,6 +326,7 @@ export class CFCFCAuthorship extends BaseElement {
   declare avatar: unknown;
   declare badgePlacement: "start" | "end";
   declare kind: string | undefined;
+  declare compact: boolean;
   declare verifyTextIntegrity: boolean;
   declare allowLiteralText: boolean;
   declare textIntegrityState: "ok" | "blocked";
@@ -284,6 +354,7 @@ export class CFCFCAuthorship extends BaseElement {
     this.avatar = undefined;
     this.badgePlacement = "start";
     this.kind = DEFAULT_AUTHORSHIP_KIND;
+    this.compact = false;
     this.verifyTextIntegrity = false;
     this.allowLiteralText = false;
     this.textIntegrityState = "ok";
@@ -427,6 +498,14 @@ export class CFCFCAuthorship extends BaseElement {
     `;
   }
 
+  /** The compact badge's mark: what the verdict is, without the author. */
+  #renderMark(state: CfcAuthorshipBadgeState) {
+    const glyph = state === "verified" ? "✓" : state === "loading" ? "" : "!";
+    return html`
+      <span class="mark" part="mark" aria-hidden="true">${glyph}</span>
+    `;
+  }
+
   override render() {
     const state = this.authorshipState;
     const claimLabel = authorClaimLabel(this.authorClaim);
@@ -450,8 +529,14 @@ export class CFCFCAuthorship extends BaseElement {
         data-cfc-authorship-state="${state}"
         data-cfc-text-integrity-state="${this.textIntegrityState}"
       >
-        <div class="badge" part="badge">
-          ${this.renderAvatar(state)}
+        <div
+          class="badge ${this.compact ? "compact" : ""}"
+          part="badge"
+          title="${this.compact
+            ? authorLabel === "" ? stateLabel : `${stateLabel}: ${authorLabel}`
+            : nothing}"
+        >
+          ${this.compact ? this.#renderMark(state) : this.renderAvatar(state)}
           <span class="label" part="label">
             <span class="state" part="state">${stateLabel}</span>
             <span class="author" part="author">${authorLabel}</span>
