@@ -68,6 +68,7 @@ pub struct Enqueue<'a> {
 pub struct Attempt {
     id: String,
     pub payload: String,
+    pub sink: String,
     pub stream_allowed: bool,
 }
 
@@ -89,6 +90,8 @@ pub enum Dispatch {
 #[derive(Clone)]
 pub enum Outcome {
     Text(String),
+    Record(serde_json::Map<String, Value>),
+    InvalidResponse,
     Error,
     Unknown,
     Cancelled,
@@ -245,6 +248,7 @@ pub fn reserve(
     Ok(Dispatch::Send(Attempt {
         id: id.to_owned(),
         payload,
+        sink: name,
         stream_allowed,
     }))
 }
@@ -264,7 +268,15 @@ pub fn record(tx: &Transaction<'_>, id: &str, outcome: Outcome, sink: &Sink<'_>)
     let request: Label = serde_json::from_slice(&bytes)?;
     let (kind, body) = match outcome {
         Outcome::Text(body) if body.len() <= MAX_BYTES => ("text", Some(body)),
-        Outcome::Text(_) | Outcome::Error => ("error", None),
+        Outcome::Record(fields) => {
+            let body = serde_json::to_string(&fields)?;
+            if body.len() <= MAX_BYTES {
+                ("record", Some(body))
+            } else {
+                ("error", None)
+            }
+        }
+        Outcome::Text(_) | Outcome::InvalidResponse | Outcome::Error => ("error", None),
         Outcome::Unknown => ("unknown", None),
         Outcome::Cancelled => ("cancelled", None),
     };
@@ -351,6 +363,11 @@ pub fn status(tx: &Transaction<'_>, id: &str, actor: &str, now: u64) -> Result<V
             [id],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
         )?;
+        if kind == "record" {
+            let value: serde_json::Map<String, Value> =
+                serde_json::from_str(&body.ok_or(Error::Missing)?)?;
+            return Ok(json!({"kind":"record","value":value}));
+        }
         return Ok(json!({"kind":kind,"text":body}));
     }
     Ok(json!({"kind":if cancelled { "cancelled" } else { "pending" }}))

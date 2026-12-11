@@ -173,6 +173,9 @@ impl Store {
         if visit_child(&mut template, &link.site, |node| component = node.clone()) != 1 {
             return Err(child_link_refused());
         }
+        if component["child"].get("additionalVerbs").is_some() {
+            return Err(child_link_refused());
+        }
         let verb = component["child"]["verb"]
             .as_str()
             .ok_or_else(child_link_refused)?

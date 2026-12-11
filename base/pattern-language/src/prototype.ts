@@ -196,11 +196,17 @@ export declare function submit<Event>(
   bindings?: Partial<Event>,
 ): () => void;
 
+type ChildHandler = (state: never) => Verb<never>;
+type ChildVerbs =
+  | string
+  | ChildHandler
+  | readonly [ChildHandler, ChildHandler, ...ChildHandler[]];
+
 /** Applies a row-owned child at a keyed occurrence of a kept projection.
- *  Use a local parent verb name or bind the handler declared in the child module.
+ * Use a local verb name or bind one or more handlers declared in the child module.
  */
 export declare function childPattern<Row, Verbs, Element>(
-  verb: string | ((state: never) => Verb<never>),
+  verb: ChildVerbs,
   ownerArgument: string,
   render: (item: Row, verbs: Verbs) => Element,
 ): (input: { item: Row; key?: string }) => Element;
@@ -212,7 +218,7 @@ export declare function childPattern<
   Verbs,
   Element,
 >(
-  verb: string | ((state: never) => Verb<never>),
+  verb: ChildVerbs,
   ownerArgument: string,
   render: (item: Row, verbs: Verbs) => Element,
   state: {
@@ -224,6 +230,9 @@ export declare function childPattern<
 
 /** Schedules the opt-in local fixture connector at the handler's locked site. */
 export declare function scheduleLoopback(payload: string): void;
+
+/** Schedules the public loopback fixture with a typed record response. */
+export declare function scheduleLoopbackRecord(payload: string): void;
 
 /** Displays the text response to this browser's latest accepted loopback verb. */
 export declare function effectText<Event>(verb: (event: Event) => void): string;

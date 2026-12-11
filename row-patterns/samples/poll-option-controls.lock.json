@@ -1,0 +1,147 @@
+{
+  "format": 1,
+  "lineage": "compiled-row-local/poll-option-controls",
+  "revision": 1,
+  "relations": [
+    {
+      "id": "de9c4d15549af9b43631aedb9bba6ccf9331d3f0f6fe109c5c520724f34fa492",
+      "name": "marks",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "8601cacbd28564be4bdea98c2e17cdcc27cd7bf8c1b4128813dbd1e17ae91c24",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "414cf9316a0fd90851f456c137a77f60dfad67cef90f2484106e11bcc59bae56",
+          "name": "liked",
+          "storage": "liked",
+          "type": "boolean"
+        }
+      ]
+    },
+    {
+      "id": "a1893cf99c6fc9d2982a3889bea3002f7eee5d83a0a5fdbe89c631c40178e8e1",
+      "name": "options",
+      "write": "issuer",
+      "read": "issuer",
+      "fields": [
+        {
+          "id": "00fb94ef045127e8b2610438a7476429843b7d0aa83e0bf3b876196fa2ce9485",
+          "name": "issuer",
+          "storage": "issuer",
+          "type": "string"
+        },
+        {
+          "id": "c93ca1a137883d1dd05bc1f907a8a2b7b81f140a42a5748c3eb22e2b532afd54",
+          "name": "title",
+          "storage": "title",
+          "type": "string"
+        },
+        {
+          "id": "ea7246fb3de434e767bb487683523c12d891e6b1cf316703f94ba9da1a3558fb",
+          "name": "visible",
+          "storage": "visible",
+          "type": "boolean"
+        }
+      ]
+    }
+  ],
+  "declarations": [
+    {
+      "id": "0eb81591fe3570c1427f38909907c13805810b1fa60b244313f83501bed9614a",
+      "path": [
+        "output",
+        "options"
+      ]
+    },
+    {
+      "id": "a67fcfecaf8968fbf1743caee0faae2352f5de138add53f806d04c3576cbb19d",
+      "path": [
+        "output",
+        "shown"
+      ]
+    },
+    {
+      "id": "d4cec8d5d4689010cf00a99c0eb3443d30ea3f623d4ee3cd8eddfe81270b3daf",
+      "path": [
+        "verb",
+        "add"
+      ]
+    },
+    {
+      "id": "6415e572d9ea27e8e6c16f13be708a2a180197d8f74ced640bd872ca87a05a67",
+      "path": [
+        "verb",
+        "placeMark"
+      ]
+    },
+    {
+      "id": "b5974a4d3e069d95cd7e66f199fd08899dbc3d1eb3c40edaecff157ae9521dec",
+      "path": [
+        "verb",
+        "removeMark"
+      ]
+    },
+    {
+      "id": "35e87e63f4a2e99d66989d8d5e1e6f7f6e8317b3c10c058de487ee3ea63933d2",
+      "path": [
+        "verb",
+        "removeOption"
+      ]
+    },
+    {
+      "id": "55e14c6d22469ecb81916ca9c8098dbd4dfc12e0b67f42f156595135f644a5a0",
+      "path": [
+        "verb",
+        "setVisible"
+      ]
+    },
+    {
+      "id": "18ebbbe2a58cec926362db4d91cf174825e5ce94d77559b2216f432a6cd48275",
+      "path": [
+        "write",
+        "add",
+        "options"
+      ]
+    },
+    {
+      "id": "2dc349e37be7acf911cee80ea186304a02dad81d00a0fdf16e551a2ce754794b",
+      "path": [
+        "write",
+        "placeMark",
+        "marks"
+      ]
+    },
+    {
+      "id": "22c788ac61589227d84c6410933436950ccd0d362fb938406e83fc0d1a87e835",
+      "path": [
+        "write",
+        "removeMark",
+        "marks"
+      ]
+    },
+    {
+      "id": "7d83e85229ef89d0520921ce7104529fbe3d69e846b9d2b23e9f9ad69e815743",
+      "path": [
+        "write",
+        "setVisible",
+        "options"
+      ]
+    }
+  ],
+  "childSites": [
+    {
+      "id": "0b19f4c4f87feecc46c6c1f005f11054043da1829659a91d6917e8eb850ade1a",
+      "path": [
+        "shown",
+        "poll-option-controls.child.tsx",
+        "OptionControls"
+      ],
+      "site": "OptionControls"
+    }
+  ]
+}

@@ -164,6 +164,22 @@ open. An offline upgrade that changes the executable kept query is refused.
 - **Files owned.** `base/pattern-compiler/src/lower/views/`.
 - **Rules.** Every element and attribute is lowered or is an error.
 
+An imported child can bind two to eight handlers from its declaring module
+at one locked application. The parent exports each handler under an explicit
+verb name. Every action takes the same string owner argument, which the host
+supplies from the verified occurrence token. The native verifier checks each
+mutation against the owner key and the same state binding. Both actions use
+one sparse state row, and removal of the owning row retires it once.
+
+[Poll option controls](../../../row-patterns/samples/poll-option-controls.tsx)
+adapts the [original option card](../../../patterns/apps/lunch-poll/poll-option-card.tsx)'s
+separate voting and clear controls. The installed fixture exercises a single
+Like mark and a separate clear action over issuer-owned options. The original
+choice of all three colors, same-color withdrawal, shared tallies and resolved
+profile identity are outside this fixture. Changing an installed child's action
+interface and linking multiple verbs from a separately installed provider
+remain open. The previously supported single-verb provider link still works.
+
 ### M7.6 Composition
 
 - [ ] **Goal.** Inputs, outputs, bound queries with parameters, references

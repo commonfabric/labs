@@ -855,7 +855,7 @@ fn check_child_sites(lock: &Lock, program: &Program) -> Result<()> {
         }
     } else {
         let mut by_path: BTreeMap<_, _> = active.map(|site| (&site.path, site)).collect();
-        if program.child_bindings.values().all(|binding| {
+        if crate::template::child_occurrences(&program.child_bindings).all(|binding| {
             binding
                 .site_path
                 .as_ref()

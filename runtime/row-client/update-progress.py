@@ -91,7 +91,7 @@ P A child application has a permanent lock identity. An explicit rename preserve
 P An installed notification flatMap keeps bounded, keyed results in SQLite. The issuer window used 48 SQLite VM steps before and after 128 unrelated source rows. General joins and callback keys remain open.
 P Checked handlers lower to mutations and selected effects.
 P Authored templates, keyed rows and component bindings lower for the playable patterns.
-P Compiled parents can bind a row to an imported module or a pinned installed child fragment. General query and reference inputs remain open.
+P Compiled parents can bind a row to an imported module or a pinned installed child fragment. An imported child can expose two to eight actions on the same item. Separately installed providers still expose one action. General query and reference inputs remain open.
 O Full static label-derivation verification remains open.
 P An authored write report identifies the source read and destination, calls the portable checker and distinguishes declared results from runtime obligations. A private operator can locate a refused request guard in its original source after restart. Stored-row and CFC attribution remain open.
 P Four workloads compile from source; full census and target qualification remain open.
@@ -103,7 +103,7 @@ P Lunch Poll uses cf-button, Checklist and Topics Rename use cf-input, and Fabri
 P Lunch predicts votes. Installed Checklist predicts Done or Reopen when the authorized rows in the browser cover the input. Stale predictions are discarded. General offline replay remains open.
 P Each of the four packaged first screens transfers gzip JavaScript. Chromium records its decoded size and transferred bytes. Approved size and time ceilings remain open.
 O General trusted gesture evidence and guest-frame policy remain open.
-P Cold room trials measure real composer input over a 50 ms relay after SQLite parks. All four screens have byte measurements. Reference hardware and full original content remain open.
+P A named FabriChat room can fetch its authorized first frame while the shell loads. In a 50 ms relay trial with 120 messages, median time to trusted input fell from 232 to 210 ms. All four screens have byte measurements. Reference hardware and full original content remain open.
 P The shell shares the address grammar. The original and compiled renderers use the same input value and event interface. Bundle checks exclude runner, html and runtime-client from cf-input, cf-button and cf-checkbox. Package-wide dependency removal remains open.
 """,
     "m9": """
@@ -112,7 +112,7 @@ P The local outbox commits typed requests atomically; general sink ceilings rema
 P A loopback connector handles retries; production HTTP and model connectors remain open.
 X Derived requests await ruling D14 on the labels and timing of demand-triggered commits.
 P An authored browser text binding renders live loopback chunks before the single durable response. General sink labels and production connectors remain open.
-O Dialogs, agent tools and model-output authority remain open.
+P An authored public loopback handler can receive a validated answer and count, including after restart. Dialogs, agent tools and model-output authority remain open.
 O The two original effect workloads lack an end-to-end comparison.
 O The embedding connector has no qualified search workload yet.
 """,

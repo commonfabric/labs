@@ -902,11 +902,29 @@ async function verifyOfflineRoleChange(browser) {
       await chatRow(a, editedRoot).getByRole("button", { name: "2 replies" })
         .click();
       await count(a, editedChatReply, "🎉 1").waitFor();
-      const ownMessage = chatRow(a, editedRoot);
+      const ownKey = await chatRow(a, editedRoot).getAttribute("data-message");
+      const ownMessage = a.locator(
+        `.chat-message-row[data-message=${JSON.stringify(ownKey)}]`,
+      );
       const peerMessage = chatRow(c, editedRoot);
       assert.equal(
         await peerMessage.getByLabel("Attach a file").isVisible(),
         false,
+      );
+      assert.equal(await ownMessage.getByLabel("Attach a file").count(), 0);
+      await edit(a, editedRoot).click();
+      await ownMessage.getByLabel("Attach a file").waitFor();
+      assert.equal(await peerMessage.getByLabel("Attach a file").count(), 0);
+      await ownMessage.getByLabel("Attach a file").setInputFiles({
+        name: "canceled.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("discard this selection"),
+      });
+      await btn(a, "Cancel edit").click();
+      await edit(a, editedRoot).click();
+      assert.equal(
+        await ownMessage.getByLabel("Attach a file").inputValue(),
+        "",
       );
       const image = Buffer.from(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
@@ -925,6 +943,9 @@ async function verifyOfflineRoleChange(browser) {
         document.querySelector('img[alt="Preview of schedule.png"]')
           ?.naturalWidth === 1
       );
+      await btn(a, "Cancel edit").click();
+      assert.equal(await ownMessage.getByLabel("Attach a file").count(), 0);
+      await ownMessage.getByRole("link", { name: "schedule.png" }).waitFor();
       const link = peerMessage.getByRole("link", { name: "schedule.png" });
       const [download] = await Promise.all([
         c.waitForEvent("download"),

@@ -191,6 +191,7 @@ jobs:
           python3 -B server/tests/installed_pattern.py target/debug/commonfabric-row-server --browser
           python3 -B tests/composition/child_sites.py target/debug/commonfabric-row-server
           python3 -B tests/composition/child_occurrences.py target/debug/commonfabric-row-server
+          python3 -B tests/composition/child_verbs.py target/debug/commonfabric-row-server target/debug/commonfabric-core-engine --wasm target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm --browser
           python3 -B tests/composition/shared_occurrences.py target/debug/commonfabric-row-server
           python3 -B server/tests/effects_loopback.py target/debug/commonfabric-row-server --browser
           scratch=$(mktemp -d)

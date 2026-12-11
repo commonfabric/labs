@@ -64,6 +64,8 @@ def link_child(consumer, provider, provider_name, site):
     consumer, provider = json.loads(consumer), json.loads(provider)
     target = child_node(consumer["display"]["template"], site)
     origin = child_node(provider["display"]["template"], site)
+    if any("additionalVerbs" in node["child"] for node in (target, origin)):
+        raise ValueError("Pinned child imports support one verb")
     verb = target["child"]["verb"]
     mutation = consumer["plan"]["events"][verb]
     def code(node):

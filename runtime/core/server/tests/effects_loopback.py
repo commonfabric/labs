@@ -31,6 +31,22 @@ class Handler(socketserver.StreamRequestHandler):
         self.server.calls.put(request)
         text = request["text"]
         try:
+            if request.get("response") == "record":
+                if text == "held record" and first and not self.server.release.wait(6):
+                    return
+                if text == "wrong type":
+                    self.part({"record": {"answer": "unsafe", "count": "3"}})
+                elif text == "extra field":
+                    self.part({"record": {"answer": "unsafe", "count": 3, "extra": True}})
+                elif text == "text frame":
+                    self.part({"chunk": "unsafe"})
+                elif text == "overflow":
+                    self.part({"record": {"answer": "unsafe", "count": 2**32}})
+                elif text == "oversize":
+                    self.part({"record": {"answer": "x" * (32 * 1024), "count": 1}})
+                else:
+                    self.part({"record": {"answer": "echo:" + text, "count": len(text)}})
+                return
             if text == "authored stream":
                 self.part({"chunk": "<b>literal</b>"})
                 if not self.server.release.wait(6):
@@ -417,6 +433,70 @@ def scheduled(binary, root, idempotent):
             assert restored_replay["effectId"] == effect_id
             assert server.calls.empty()
 
+def scheduled_record(binary, root):
+    fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
+    source = root / "record-fixture.tsx"
+    source.write_text(
+        fixture.read_text().replace("scheduleLoopback", "scheduleLoopbackRecord")
+        .replace("  effectText,\n", "")
+        .replace('      <p aria-label="Loopback response" role="status">\n'
+                 '        {effectText(verbs.send)}\n      </p>\n', "")
+    )
+    lock = source.with_suffix(".lock.json")
+    lock_data = json.loads(fixture.with_suffix(".lock.json").read_text())
+    lock_data["declarations"][0]["path"] = ["effect", "send", "loopback-record"]
+    lock.write_text(json.dumps(lock_data))
+    artifact = loader.compile_source(source, lock, "Typed record fixture")
+    assert json.loads(artifact)["plan"]["events"]["send"][-1]["sink"] == "loopback-record"
+    database = root / "scheduled-record.sqlite"
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="row-record-op-") as path, sink() as server:
+        operator = Path(path)
+        with host(binary, database, server, operator=operator) as (port, process):
+            loader.install(operator, "default", "record-effect", artifact)
+            _, cookie = actor(port)
+            event = {"id": str(uuid.uuid4()), "workload": "record-effect", "action": "send",
+                     "args": {"text": "  held record  "}}
+            receipt = action(port, "/api/event", cookie, event)
+            key = receipt["effectId"]
+            first = server.calls.get(timeout=6)
+            assert first == {"key": key, "text": "held record", "response": "record"}
+            assert action(port, "/api/event", cookie, event) == receipt
+            with connect(database, "ro") as db:
+                assert db.execute("SELECT sink FROM crr_outbox WHERE id=?", (key,)).fetchone() == ("loopback-record/v1",)
+                assert db.execute("SELECT count(*) FROM crr_effect_attempt WHERE id=?", (key,)).fetchone() == (1,)
+            process.kill()
+            process.wait(timeout=5)
+            server.release.set()
+        with host(binary, database, server, operator=operator, port=port):
+            assert server.calls.get(timeout=6) == first
+            wanted = {"kind": "record", "value": {"answer": "echo:held record", "count": 11}}
+            assert terminal(port, cookie, key) == wanted
+            assert action(port, "/api/event", cookie, event) == receipt
+            _, other = actor(port)
+            action(port, effect_path(key), other, status=404)
+            failures = []
+            for text in ("wrong type", "extra field", "text frame", "overflow", "oversize"):
+                entry = {**event, "id": str(uuid.uuid4()), "args": {"text": text}}
+                refused = action(port, "/api/event", cookie, entry)
+                failed = refused["effectId"]
+                assert server.calls.get(timeout=6)["key"] == failed
+                assert terminal(port, cookie, failed) == {"kind": "error", "text": None}
+                assert action(port, "/api/event", cookie, entry) == refused
+                failures.append(failed)
+            with connect(database, "ro") as db:
+                assert db.execute(
+                    "SELECT count(*) FROM row_values WHERE workload='record-effect'"
+                ).fetchone() == (1 + len(failures),)
+                assert db.execute("SELECT kind,body FROM crr_effect_response WHERE id=?", (key,)).fetchone()[0] == "record"
+                for failed in failures:
+                    assert db.execute("SELECT kind,body FROM crr_effect_response WHERE id=?", (failed,)).fetchone() == ("error", None)
+        with host(binary, database, server, operator=operator, port=port):
+            assert action(port, effect_path(key), cookie) == wanted
+            assert all(action(port, effect_path(item), cookie) == {"kind": "error", "text": None} for item in failures)
+            assert server.calls.empty()
+    print("Typed loopback record: durable result and five refused shapes with no value")
+
+
 def scheduled_rechecks(binary, root):
     fixture = ROOT / "base/pattern-compiler/test/fixtures/loopback-effect.tsx"
     artifact = loader.compile_source(fixture, fixture.with_suffix(".lock.json"), "Local Loopback Fixture")
@@ -601,6 +681,7 @@ def check(binary, browser=False):
         crash_restore(binary, root, False)
         scheduled(binary, root, True)
         scheduled(binary, root, False)
+        scheduled_record(binary, root)
         scheduled_rechecks(binary, root)
         scheduled_egress_contention(binary, root)
         subscribed_chunks(binary, root)

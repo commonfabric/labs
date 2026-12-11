@@ -503,9 +503,7 @@ function bindFileDirectory(disclosure, slot, instance) {
   };
 }
 
-function createFileSlot(slot, message, instance) {
-  const list = document.createElement("ul");
-  list.setAttribute("aria-label", "Message attachments");
+function createMessageUpload(message, room) {
   const form = document.createElement("form");
   const label = document.createElement("label");
   label.textContent = "Attach a file";
@@ -519,9 +517,7 @@ function createFileSlot(slot, message, instance) {
   const status = document.createElement("span");
   status.setAttribute("role", "status");
   form.append(label, send, status);
-  slot.append(list, form);
 
-  const room = instance ? { instance } : {};
   let id;
   let pending = false;
   input.addEventListener("change", () => {
@@ -531,7 +527,7 @@ function createFileSlot(slot, message, instance) {
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const file = input.files[0];
-    if (!file || pending || form.hidden) return;
+    if (!file || pending || !form.isConnected) return;
     if (file.size === 0 || file.size > 2 * 1024 * 1024) {
       status.textContent = "Choose a non-empty file up to 2 MiB.";
       return;
@@ -570,9 +566,24 @@ function createFileSlot(slot, message, instance) {
     }
   });
 
+  return form;
+}
+
+function createFileSlot(slot, message, instance) {
+  const list = document.createElement("ul");
+  list.setAttribute("aria-label", "Message attachments");
+  slot.append(list);
+  const room = instance ? { instance } : {};
+  let upload;
   let signature;
-  return (files, writable) => {
-    form.hidden = !writable;
+  return (files, editing) => {
+    if (editing && !upload) {
+      upload = createMessageUpload(message, room);
+      slot.append(upload);
+    } else if (!editing && upload) {
+      upload.remove();
+      upload = undefined;
+    }
     const next = JSON.stringify(files);
     if (next === signature) return;
     signature = next;
@@ -710,7 +721,7 @@ export function composeChatBody(event, files) {
 export function renderChatFiles(
   content,
   view,
-  { instance, actor, canWrite, fresh },
+  { instance, actor, canWrite, fresh, editor },
 ) {
   if (view.composeFiles) {
     for (const slot of content.querySelectorAll("[data-chat-compose-files]")) {
@@ -745,10 +756,10 @@ export function renderChatFiles(
   for (const slot of content.querySelectorAll(".chat-files")) {
     const key = slot.closest("[data-message]")?.dataset.message;
     if (!key) continue;
-    const writable = canWrite && own.has(key);
+    const editing = fresh && canWrite && editor === key && own.has(key);
     if (!fileSlots.has(slot)) {
       fileSlots.set(slot, createFileSlot(slot, key, instance));
     }
-    fileSlots.get(slot)(byMessage.get(key) ?? [], writable);
+    fileSlots.get(slot)(byMessage.get(key) ?? [], editing);
   }
 }

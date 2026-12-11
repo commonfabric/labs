@@ -4,6 +4,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Audits and reports
 
+- [Opening a reply and editing attachments](development/2026-12-10-compiled-row-chat-reply-and-attachments.md) — 2026-12-10, thread visibility, attachment editing, cold room input and typed actions.
+
 - [Keeping a room favorite and undoing a check](development/2026-12-10-compiled-row-room-favorites-and-undo.md) — 2026-12-10, stable room links, navigation previews and conditional Checklist undo.
 
 - [Recording a lunch visit and recovering peer delivery](development/2026-12-10-compiled-row-visits-and-peer-recovery.md) — 2026-12-10, vote snapshots, stalled mirrors, destination restore and saturated local writes.

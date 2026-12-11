@@ -205,6 +205,14 @@ fn scheduled_intent_exists_only_after_a_successful_public_handler() {
         evaluate(turn.clone())["scheduledEffect"],
         json!({"site":"a".repeat(64),"payload":"explicit"})
     );
+    let mut typed = turn.clone();
+    typed["plan"]["events"]["send"][0]["sink"] = json!("loopback-record");
+    assert_eq!(
+        evaluate(typed.clone())["scheduledEffect"],
+        json!({"site":"a".repeat(64),"payload":"explicit","sink":"loopback-record"})
+    );
+    typed["plan"]["events"]["send"][0]["sink"] = json!("unknown");
+    assert!(CompiledPlan::compile(typed["plan"].take()).is_err());
     for (okay, text) in [(false, json!("explicit")), (true, json!(15))] {
         turn["args"] = json!({"ok":okay,"text":text});
         let refused = evaluate(turn.clone());

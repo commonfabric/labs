@@ -28,6 +28,12 @@ Shift+Enter inserts a newline, a whitespace-only main send preserves the refused
 draft, and Enter retries with a replacement body. It also checks that a remote
 message preserves a reply draft and an accepted send clears it.
 
+The compiled room moves focus into an opened thread. A writer opening an empty
+thread can type immediately. An existing discussion or a reader starts at the
+thread heading, and closing returns focus to the action that opened it. The
+[mobile browser regression](../runtime/core/server/tests/chat_reply_focus.py)
+checks General and a shared room, draft retention on reopen, and durable sends.
+
 The original
 [composer draft integration test](../patterns/integration/fabrichat-composer-drafts.test.ts)
 checks that a deleted-quote refusal preserves the padded draft and the retry
@@ -117,13 +123,14 @@ advances populated v4 rooms to v5 without rewriting prior rows or receipts. The
 cancellation, refusal and accepted edits by two authors, while a third browser
 observes the changes. Reload retains the thread and its reactions.
 
-On the local host, a writer can attach a file to a root or reply they authored.
-The room shows a named download link and an accessible preview for PNG, JPEG,
-and GIF. Each fetch checks the current session's room admission, including after
-revocation. Downloads carry no cache entry. The host commits the bytes,
-metadata, and room revision in one SQLite transaction. Files are limited to 2
-MiB each, 32 MiB and 256 attachments per room. Reusing the same upload ID with
-identical input is safe after an interrupted response.
+On the local host, a writer opens **Edit message** to attach a file to a root or
+reply they authored. Closing the editor discards a pending file selection.
+Attachments remain visible as named download links with accessible previews for
+PNG, JPEG, and GIF. Each fetch checks the current session's room admission,
+including after revocation. Downloads carry no cache entry. The host commits the
+bytes, metadata, and room revision in one SQLite transaction. Files are limited
+to 2 MiB each, 32 MiB and 256 attachments per room. Reusing the same upload ID
+with identical input is safe after an interrupted response.
 
 The [attachment acceptance](../runtime/core/server/tests/chat_files.py) checks
 live room metadata, exact download bytes, cross-room denial, revocation, quota,

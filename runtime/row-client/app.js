@@ -32,6 +32,7 @@ let instance;
 let predictions = 0;
 let actor;
 let replyRoot;
+let replyOpener;
 let reactionRoot;
 let chatEditor;
 let selectedTopic;
@@ -53,6 +54,12 @@ let addressDestination;
 let addressGeneration = 0;
 
 const hintedModules = new Set();
+const initialNavigation = performance.getEntriesByType("navigation")[0];
+let firstPreload =
+  navigator.onLine && initialNavigation?.type !== "back_forward"
+    ? document.querySelector("link[data-row-first]")?.href
+    : undefined;
+let firstFrameEpoch = 0;
 const startupPatterns = new Map(
   Array.from(
     document.querySelectorAll('nav[aria-label="Workspace"] [data-workload]'),
@@ -105,6 +112,7 @@ catalogDetails.addEventListener("toggle", async () => {
 });
 
 function clearTemplate() {
+  replyOpener = undefined;
   mounted?.dispose();
   mounted = undefined;
   rendered = undefined;
@@ -841,6 +849,44 @@ async function openTopic(key, navigate = true) {
   }
 }
 
+function toggleReply(root) {
+  if (replyRoot === root) {
+    const opener = replyOpener;
+    replyOpener = undefined;
+    replyRoot = undefined;
+    render();
+    const trigger = content.contains(opener) ? opener : content.querySelector(
+      `[data-message="${CSS.escape(root)}"] .chat-reply-link`,
+    );
+    trigger?.focus();
+    return;
+  }
+
+  const focused = document.activeElement;
+  replyOpener = content.contains(focused) && focused.matches(".chat-reply-link")
+    ? focused
+    : undefined;
+  replyRoot = root;
+  render();
+  const thread = content.querySelector(".chat-thread");
+  if (
+    actor?.role === "writer" && thread && !thread.querySelector(".chat-reply")
+  ) {
+    const composer = thread.querySelector(
+      ".chat-thread-composer textarea:enabled",
+    );
+    if (composer) {
+      composer.focus();
+      return;
+    }
+  }
+  const heading = thread?.querySelector("h3");
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus();
+  }
+}
+
 const templateHost = {
   getDraft(key, field) {
     return drafts.get(key)?.[field];
@@ -855,8 +901,7 @@ const templateHost = {
   },
   action(verb, args, key) {
     if (verb === "toggleReply") {
-      replyRoot = replyRoot === args.row ? undefined : args.row;
-      render();
+      toggleReply(args.row);
     } else if (verb === "searchTopics") {
       searchTopics(args.query);
     } else if (verb === "clearTopicSearch") {
@@ -1103,6 +1148,7 @@ function render() {
     });
     installed.chatFiles?.(content, view, {
       instance,
+      editor: chatEditor,
       actor: actor?.id,
       canWrite: state.fresh && context.canWrite,
       fresh: state.fresh,
@@ -1382,6 +1428,37 @@ function preloadRenderer(path) {
   document.head.append(link);
 }
 
+function discardFirstPreload() {
+  firstPreload = undefined;
+  firstFrameEpoch++;
+}
+
+async function firstFrame(params, current) {
+  const preload = firstPreload;
+  firstPreload = undefined;
+  const epoch = firstFrameEpoch;
+  const fresh = () =>
+    current() && epoch === firstFrameEpoch &&
+    location.href === initialNavigation?.name;
+  if (
+    fresh() &&
+    preload ===
+      new URL(`api/first?${params}&existing=true`, document.baseURI).href
+  ) {
+    try {
+      // The server marks this response no-store. The document can consume
+      // its one-shot preload without allowing a shared HTTP cache to keep it.
+      const frame = await request(preload, { cache: "default" });
+      if (fresh()) return frame;
+    } catch (error) {
+      if (fresh() && error.status !== 401) throw error;
+    }
+  }
+  return sessionLock(() =>
+    current() ? request(`api/first?${params}`) : undefined
+  );
+}
+
 async function boot(name, room, generation) {
   status("Connecting…");
   const current = () => generation === routeGeneration && navigator.onLine;
@@ -1400,7 +1477,7 @@ async function boot(name, room, generation) {
   try {
     let initial;
     try {
-      initial = await sessionLock(() => request(`api/first?${params}`));
+      initial = await firstFrame(params, current);
     } catch (error) {
       if (error.status !== 404 || error.message !== "Unknown asset") {
         throw error;
@@ -1423,7 +1500,7 @@ async function boot(name, room, generation) {
       if (linked !== undefined) showTopicScreen(linked);
       return;
     }
-    if (!current()) return;
+    if (!initial || !current()) return;
     await prepareRenderer(name, initial.descriptor, current);
     if (!current()) return;
     if (
@@ -1473,9 +1550,16 @@ async function boot(name, room, generation) {
   }
 }
 
-addEventListener("hashchange", route);
-if (addressSpace) addEventListener("popstate", route);
+function reroute() {
+  discardFirstPreload();
+  route();
+}
+
+addEventListener("hashchange", reroute);
+if (addressSpace) addEventListener("popstate", reroute);
+addEventListener("pagehide", discardFirstPreload);
 addEventListener("offline", () => {
+  discardFirstPreload();
   routeGeneration++;
   closeTopicSearch();
   closeTopicStream();
@@ -1484,6 +1568,7 @@ addEventListener("offline", () => {
   disconnected(workload, instance, "Offline");
 });
 addEventListener("online", () => {
+  discardFirstPreload();
   if (workload) void boot(workload, instance, ++routeGeneration);
 });
 route();

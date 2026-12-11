@@ -35,6 +35,7 @@ export type TemplateNode =
       siteId?: string;
       collection: string;
       verb: string;
+      additionalVerbs?: string[];
       owner: string;
       state?: {
         relation: string;
@@ -251,7 +252,7 @@ export function lowerTemplate(
     index?: ts.Symbol;
     candidate?: ts.Symbol;
     textForm?: string;
-    child?: { verbs: ts.Symbol; name: string; method: string; owner: string };
+    child?: { verbs: ts.Symbol; methods: Map<string, string>; owner: string };
   };
 
   function scalar(expression: ts.Expression, scope: Scope): Value {
@@ -400,13 +401,16 @@ export function lowerTemplate(
     if (
       !ts.isPropertyAccessExpression(expression) ||
       !ts.isIdentifier(expression.expression) ||
-      symbol(expression.expression) !== (scope.child?.verbs ?? boundVerbs) ||
-      (scope.child && expression.name.text !== scope.child.method) ||
-      !Object.hasOwn(actions, scope.child?.name ?? expression.name.text)
+      symbol(expression.expression) !== (scope.child?.verbs ?? boundVerbs)
     ) {
       return refuse(expression, "Bind a declared exported verb");
     }
-    return scope.child?.name ?? expression.name.text;
+    const method = expression.name.text;
+    const name = scope.child ? scope.child.methods.get(method) : method;
+    if (!name || !Object.hasOwn(actions, name)) {
+      return refuse(expression, "Bind a declared exported verb");
+    }
+    return name;
   }
 
   function childNode(
@@ -430,19 +434,46 @@ export function lowerTemplate(
       (call.arguments.length !== 3 && call.arguments.length !== 4)
     ) return refuse(opening, "Use a declared childPattern component");
     const [action, owner, render, state] = call.arguments;
-    const actionName = ts.isStringLiteral(action)
-      ? (name.getSourceFile() === call.getSourceFile()
-        ? action.text
-        : undefined)
-      : ts.isIdentifier(action) &&
-          symbol(action).valueDeclaration?.getSourceFile() ===
-            call.getSourceFile()
-      ? eventSymbols.get(symbol(action))
-      : undefined;
+    if (!ts.isStringLiteral(owner)) {
+      return refuse(owner, "Name one string owner argument");
+    }
+    const grouped = ts.isArrayLiteralExpression(action);
+    const handlers = grouped ? action.elements : [action];
+    if (grouped && (handlers.length < 2 || handlers.length > 8)) {
+      return refuse(
+        action,
+        "Bind between two and eight declared child handlers",
+      );
+    }
+    const methods = new Map<string, string>();
+    const wireNames = new Set<string>();
+    for (const part of handlers) {
+      const local = !grouped &&
+          ts.isStringLiteral(part) &&
+          name.getSourceFile() === call.getSourceFile()
+        ? part.text
+        : undefined;
+      const handler = ts.isIdentifier(part) ? symbol(part) : undefined;
+      const wire = local ??
+        (handler?.valueDeclaration?.getSourceFile() === call.getSourceFile()
+          ? eventSymbols.get(handler)
+          : undefined);
+      if (
+        !wire || wireNames.has(wire) ||
+        !Object.hasOwn(verbs, wire) ||
+        verbs[wire].args[owner.text]?.type !== "string" ||
+        verbs[wire].args[owner.text]?.required !== true
+      ) {
+        return refuse(
+          part,
+          "Bind distinct exported child handlers with the same string owner argument",
+        );
+      }
+      methods.set(handler?.getName() ?? wire, wire);
+      wireNames.add(wire);
+    }
+    const [actionName, ...additionalVerbs] = wireNames;
     if (
-      !actionName || !ts.isStringLiteral(owner) ||
-      !Object.hasOwn(verbs, actionName) ||
-      verbs[actionName].args[owner.text]?.type !== "string" ||
       !ts.isArrowFunction(render) || ts.isBlock(render.body) ||
       render.parameters.length !== 2 ||
       !ts.isIdentifier(render.parameters[0].name) ||
@@ -450,7 +481,7 @@ export function lowerTemplate(
     ) {
       return refuse(
         call,
-        "Bind one exported child verb with a string owner key",
+        "Render the current child item and its bound verbs",
       );
     }
     const property = checker.getPropertyOfType(parameters, collection);
@@ -589,6 +620,7 @@ export function lowerTemplate(
         ],
         collection,
         verb: actionName,
+        ...(additionalVerbs.length ? { additionalVerbs } : {}),
         owner: owner.text,
         ...(owned ? { state: owned } : {}),
       },
@@ -596,8 +628,7 @@ export function lowerTemplate(
         current: symbol(render.parameters[0].name),
         child: {
           verbs: symbol(render.parameters[1].name),
-          name: actionName,
-          method: ts.isIdentifier(action) ? symbol(action).name : actionName,
+          methods,
           owner: owner.text,
         },
       }),

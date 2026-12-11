@@ -608,6 +608,7 @@ function compileScope({ model, item }) {
 
 function compileChild({ child, item }) {
   const mount = compile(item);
+  const verbs = new Set([child.verb, ...(child.additionalVerbs ?? [])]);
   return (parent, before, initial, host) => {
     let scope = initial;
     const token = () => own(scope.$childBindings, child.site);
@@ -618,7 +619,7 @@ function compileChild({ child, item }) {
       action(verb, args, key, reset, local) {
         if (local) {
           host.action(verb, args, key, reset, true);
-        } else if (verb === child.verb && typeof token() === "string") {
+        } else if (verbs.has(verb) && typeof token() === "string") {
           host.action(verb, args, key, reset, false, {
             site: child.site,
             key: scope.$key,

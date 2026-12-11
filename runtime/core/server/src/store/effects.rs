@@ -7,7 +7,11 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use super::Store;
-use crate::{Failure, Result, authenticated, effects::Fixture};
+use crate::{
+    Failure, Result, authenticated,
+    effects::{Fixture, RECORD_SINK, TEXT_SINK},
+};
+use commonfabric_core_engine::ScheduledSink;
 
 impl Store {
     pub(crate) fn queue_effect(
@@ -83,8 +87,9 @@ impl Store {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
         let authorized = writer && scheduled_authorized(&tx, id, fixture, &self.programs)?;
-        let outcome = db_effects::reserve(&tx, id, &session.id, now, &fixture.sink(), authorized)
-            .map_err(failure)?;
+        let sink = held_sink(&tx, id, fixture)?;
+        let outcome =
+            db_effects::reserve(&tx, id, &session.id, now, &sink, authorized).map_err(failure)?;
         tx.commit()?;
         self.writer.sync_effects(&self.db, Some(id))?;
         Ok((session.id, outcome))
@@ -98,7 +103,8 @@ impl Store {
     ) -> Result<()> {
         let tx = self.db.transaction()?;
         self.writer.check_epoch(&tx)?;
-        db_effects::record(&tx, id, outcome, &fixture.sink()).map_err(failure)?;
+        let sink = held_sink(&tx, id, fixture)?;
+        db_effects::record(&tx, id, outcome, &sink).map_err(failure)?;
         tx.commit()?;
         #[cfg(test)]
         super::crash_tests::point("effect-egress");
@@ -213,7 +219,7 @@ pub(super) fn stage_scheduled(
         event.id,
         &intent.site,
     ))?;
-    let sink = fixture.sink();
+    let sink = fixture.scheduled_sink(intent.sink);
     let public = Label::default();
     let held = db_effects::enqueue(
         tx,
@@ -280,8 +286,9 @@ impl Store {
             return Ok(None);
         };
         let authorized = writer && scheduled_authorized(&tx, &id, fixture, &self.programs)?;
-        let outcome = db_effects::reserve(&tx, &id, &actor, now, &fixture.sink(), authorized)
-            .map_err(failure)?;
+        let sink = held_sink(&tx, &id, fixture)?;
+        let outcome =
+            db_effects::reserve(&tx, &id, &actor, now, &sink, authorized).map_err(failure)?;
         if matches!(outcome, db_effects::Dispatch::Refused) {
             let recorded: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM crr_effect_response WHERE id=?1)
@@ -305,6 +312,24 @@ impl Store {
         super::crash_tests::point("effect-reservation-journal");
         Ok(Some(ScheduledDispatch { id, actor, outcome }))
     }
+}
+
+fn held_sink<'a>(
+    tx: &Transaction<'_>,
+    id: &str,
+    fixture: &'a Fixture,
+) -> Result<db_effects::Sink<'a>> {
+    let name = tx
+        .query_row("SELECT sink FROM crr_outbox WHERE id=?", [id], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    let sink = match name.as_deref() {
+        Some(TEXT_SINK) => ScheduledSink::Loopback,
+        Some(RECORD_SINK) => ScheduledSink::LoopbackRecord,
+        _ => return Err(Failure::new(404, "Effect unavailable")),
+    };
+    Ok(fixture.scheduled_sink(sink))
 }
 
 fn scheduled_authorized(

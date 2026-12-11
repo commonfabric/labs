@@ -400,6 +400,8 @@ struct FirstQuery {
     topic: Option<String>,
     instance: Option<InstanceId>,
     #[serde(default)]
+    existing: bool,
+    #[serde(default)]
     role: session_role::Role,
 }
 
@@ -415,6 +417,9 @@ async fn first(
         ));
     }
     let token = cookie(&headers, &app.cookie_name);
+    if query.existing && token.is_none() {
+        return Err(Failure::new(401, "Open a local session first"));
+    }
     let (body, cookie) = app
         .with_store(move |db| {
             if !db.programs.contains_key(&query.workload) {
@@ -425,6 +430,8 @@ async fn first(
                     .principal(token.as_deref())?
                     .ok_or_else(|| Failure::new(404, "Unknown instance"))?;
                 (actor, None)
+            } else if query.existing {
+                (authenticated(db, token.as_deref())?, None)
             } else {
                 identify(db, token.as_deref(), query.role)?
             };
@@ -595,7 +602,8 @@ async fn asset(State(app): State<App>, request: Request) -> Result<Response> {
     Ok(file.response(request.headers()))
 }
 
-async fn address_shell(State(app): State<App>) -> Result<Response> {
+async fn address_shell(State(app): State<App>, request: Request) -> Result<Response> {
+    use std::fmt::Write;
     let page = &app.assets["/"];
     let shell = std::str::from_utf8(&page.body).map_err(Failure::internal)?;
     let space = if app.space_name.is_empty() {
@@ -603,10 +611,24 @@ async fn address_shell(State(app): State<App>) -> Result<Response> {
     } else {
         &app.space_name
     };
-    let head = format!(
+    let mut head = format!(
         "<head><base href=\"{}\" data-row-space=\"{space}\"><link rel=\"modulepreload\" href=\"./src/address.js\">",
         app.cookie_path,
     );
+    // Hint only simple canonical startup slugs. Hyphenated and encoded
+    // addresses use the browser's normal parser and fetch.
+    if request.uri().query().is_none()
+        && let Some(id) = request.uri().path().strip_prefix(&format!("/{space}/"))
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && app.db.has_startup_program(id)
+    {
+        write!(
+            &mut head,
+            r#"<link rel="preload" as="fetch" crossorigin data-row-first href="./api/first?workload={id}&amp;existing=true">"#,
+        ).expect("write HTML hint");
+    }
     // The host supplies the only base URL, rooted at its existing cookie scope.
     let policy =
         HeaderValue::from_str(&CONTENT_POLICY.replace("base-uri 'none'", "base-uri 'self'"))

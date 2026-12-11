@@ -145,6 +145,23 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
   commit, as any other write. The harness's CFC enforcement is under the
   correspondence procedure.
 
+The opt-in public `scheduleLoopbackRecord` handler site has a separate
+locked sink identity from the streaming text fixture. A complete response
+must contain a record with a string `answer` and unsigned 32-bit
+`count`, with no additional fields. The host reads at most 32 KiB plus
+one byte and limits `answer` to 8 KiB. A malformed complete response
+settles to `error` with no structured value or response integrity. A
+truncated response remains a transport failure under the existing
+idempotency contract. The caller reads a settled result through the
+existing authorized effect status route.
+
+The compiled-pattern test holds the first connector attempt across a
+process kill, verifies the same external idempotency key on reopen, and
+compares the retained value after a second reopen. A wrong field type,
+an extra field, a text frame, an overflowing count, and an oversized
+frame all fail decoding under T-EFFECT-14. Dialogs, model-origin tool admission,
+derived issuance, and production connectors remain outside this fixture.
+
 ### M9.7 A workload with effects, and its figures
 
 - [ ] **Goal.** One existing pattern that uses `generateObject` and one

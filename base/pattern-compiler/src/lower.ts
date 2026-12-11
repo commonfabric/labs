@@ -39,7 +39,12 @@ export type Instruction =
   | Put
   | { op: "delete"; table: string; key: Expr; when?: Expr }
   | { op: "require"; test: Expr }
-  | { op: "schedule"; sink: "loopback"; site: string; payload: Expr }
+  | {
+    op: "schedule";
+    sink: "loopback" | "loopback-record";
+    site: string;
+    payload: Expr;
+  }
   | {
     op: "if";
     test: Expr;
@@ -490,7 +495,9 @@ export class Lowering {
         (child) => children.delete(child),
         new Set(
           events.filter(([, steps]) =>
-            steps.some(({ op }) => op === "schedule")
+            steps.some((step) =>
+              step.op === "schedule" && step.sink === "loopback"
+            )
           ).map(([name]) => name),
         ),
       );
@@ -2194,10 +2201,15 @@ export class Lowering {
       ts.isExpressionStatement(step) && ts.isCallExpression(step.expression)
     ) {
       const call = step.expression;
-      if (this.#isCall(call, "scheduleLoopback", prototype)) {
+      const recordEffect = this.#isCall(
+        call,
+        "scheduleLoopbackRecord",
+        prototype,
+      );
+      if (recordEffect || this.#isCall(call, "scheduleLoopback", prototype)) {
         return [this.#located({
           op: "schedule",
-          sink: "loopback",
+          sink: recordEffect ? "loopback-record" : "loopback",
           site: "",
           payload: this.#expr(call.arguments[0], state, event),
         }, call)];

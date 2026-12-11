@@ -354,6 +354,7 @@ struct Mutation {
 
 enum Instruction {
     Schedule {
+        sink: ScheduledSink,
         site: String,
         payload: Expr,
     },
@@ -393,7 +394,6 @@ fn compile_steps(
                     payload,
                 } => {
                     if !can_schedule
-                        || sink != "loopback"
                         || site.len() != 64
                         || !site
                             .bytes()
@@ -403,6 +403,11 @@ fn compile_steps(
                             "Scheduled effects require a single public handler site",
                         ));
                     }
+                    let sink = match sink.as_str() {
+                        "loopback" => ScheduledSink::Loopback,
+                        "loopback-record" => ScheduledSink::LoopbackRecord,
+                        _ => return Err(invalid("Unknown scheduled sink")),
+                    };
                     let payload = compile(payload)?;
                     if !payload.is_explicit_effect_text() {
                         return Err(invalid(
@@ -410,7 +415,14 @@ fn compile_steps(
                         ));
                     }
                     can_schedule = false;
-                    (None, Instruction::Schedule { site, payload })
+                    (
+                        None,
+                        Instruction::Schedule {
+                            sink,
+                            site,
+                            payload,
+                        },
+                    )
                 }
                 SourceMutation::Put {
                     table: name,
@@ -487,8 +499,24 @@ fn compile_steps(
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledEffect {
+    #[serde(default, skip_serializing_if = "ScheduledSink::is_text")]
+    pub sink: ScheduledSink,
     pub site: String,
     pub payload: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScheduledSink {
+    #[default]
+    Loopback,
+    LoopbackRecord,
+}
+
+impl ScheduledSink {
+    fn is_text(&self) -> bool {
+        matches!(self, Self::Loopback)
+    }
 }
 
 /// The trusted host's stable identity and optional wall-clock admission time.
@@ -548,13 +576,18 @@ impl Mutation {
                 }
                 return Ok(());
             }
-            Instruction::Schedule { site, payload } => {
+            Instruction::Schedule {
+                sink,
+                site,
+                payload,
+            } => {
                 let payload = eval(&context, payload)?;
                 let payload = payload
                     .as_str()
                     .filter(|text| text.len() <= 32 * 1024)
                     .ok_or_else(|| failure("invalid_value", "Invalid scheduled effect text"))?;
                 *scheduled = Some(ScheduledEffect {
+                    sink: *sink,
                     site: site.clone(),
                     payload: payload.to_owned(),
                 });

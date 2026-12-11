@@ -250,6 +250,16 @@ fn legacy_child_site(site: &str, verb: &str) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// State and identity are shared by all verbs at one verified application.
+pub(crate) fn child_occurrences(
+    bindings: &BTreeMap<String, ChildBinding>,
+) -> impl Iterator<Item = &ChildBinding> {
+    let mut sites = BTreeSet::new();
+    bindings
+        .values()
+        .filter(move |binding| sites.insert(&binding.site))
+}
+
 impl ChildBinding {
     pub(crate) fn same_owner_binding(&self, prior: &Self) -> bool {
         self.site == prior.site
@@ -296,12 +306,42 @@ fn uses_relation(node: &Value, relation: &str) -> bool {
     }
 }
 
+fn child_verbs(child: &Value) -> Result<Vec<&str>> {
+    let first = child["verb"]
+        .as_str()
+        .filter(|name| safe_name(name))
+        .ok_or_else(invalid)?;
+    let mut verbs = vec![first];
+    if let Some(additional) = child.get("additionalVerbs") {
+        let additional = additional
+            .as_array()
+            .filter(|items| (1..=7).contains(&items.len()))
+            .ok_or_else(invalid)?;
+        if child.get("siteId").is_none() {
+            return Err(invalid());
+        }
+        for value in additional {
+            let name = value
+                .as_str()
+                .filter(|name| safe_name(name))
+                .ok_or_else(invalid)?;
+            if verbs.contains(&name) {
+                return Err(invalid());
+            }
+            verbs.push(name);
+        }
+    }
+    Ok(verbs)
+}
+
 fn child_binding(
     plan: &Value,
     display: &Value,
     collection: &str,
     child: &Value,
-) -> Result<(String, ChildBinding)> {
+    verb: &str,
+    siblings: &[&str],
+) -> Result<ChildBinding> {
     let info = child.as_object().ok_or_else(invalid)?;
     let identifier = |key| {
         child[key]
@@ -310,7 +350,6 @@ fn child_binding(
             .ok_or_else(invalid)
     };
     let site = identifier("site")?;
-    let verb = identifier("verb")?;
     let owner = identifier("owner")?;
     let (site_id, site_path) = match (child.get("siteId"), child.get("path")) {
         (None, None) => (legacy_child_site(site, verb), None),
@@ -383,7 +422,7 @@ fn child_binding(
                 .ok_or_else(invalid)?
                 .iter()
                 .any(|(name, steps)| {
-                    name != verb
+                    !siblings.contains(&name.as_str())
                         && if per_user {
                             uses_relation(steps, relation)
                         } else {
@@ -428,6 +467,7 @@ fn child_binding(
             "path",
             "collection",
             "verb",
+            "additionalVerbs",
             "owner",
             "state",
         ],
@@ -501,19 +541,16 @@ fn child_binding(
             return Err(invalid());
         }
     }
-    Ok((
-        verb.into(),
-        ChildBinding {
-            site: site.into(),
-            site_id,
-            site_path,
-            collection: collection.into(),
-            table: table.into(),
-            owner: owner.into(),
-            filter,
-            state,
-        },
-    ))
+    Ok(ChildBinding {
+        site: site.into(),
+        site_id,
+        site_path,
+        collection: collection.into(),
+        table: table.into(),
+        owner: owner.into(),
+        filter,
+        state,
+    })
 }
 
 fn check_child_placement(
@@ -530,13 +567,13 @@ fn check_child_placement(
             if inside.is_some() {
                 return Err(invalid());
             }
-            return check_child_placement(&value["item"], children, child["verb"].as_str());
+            return check_child_placement(&value["item"], children, child["site"].as_str());
         }
         if let Some(action) = object.get("action") {
             let verb = action["verb"].as_str().ok_or_else(invalid)?;
-            if let Some(owner_verb) = inside {
-                let binding = children.get(owner_verb).ok_or_else(invalid)?;
-                if verb != owner_verb
+            if let Some(site) = inside {
+                let binding = children.get(verb).ok_or_else(invalid)?;
+                if binding.site != site
                     || action.get("local").is_some()
                     || action["args"].get(&binding.owner).is_some()
                     || !matches!(value["tag"].as_str(), Some("button" | "cf-button"))
@@ -682,19 +719,26 @@ impl<'a> Validator<'a> {
                 {
                     return Err(invalid());
                 }
-                let (verb, binding) = child_binding(
-                    self.plan,
-                    self.display,
-                    slot(rows).ok_or_else(invalid)?,
-                    child,
-                )?;
+                let verbs = child_verbs(child)?;
                 if self
                     .children
                     .values()
-                    .any(|existing| existing.site == binding.site)
-                    || self.children.insert(verb, binding).is_some()
+                    .any(|existing| child["site"] == existing.site)
                 {
                     return Err(invalid());
+                }
+                for verb in &verbs {
+                    let binding = child_binding(
+                        self.plan,
+                        self.display,
+                        slot(rows).ok_or_else(invalid)?,
+                        child,
+                        verb,
+                        &verbs,
+                    )?;
+                    if self.children.insert((*verb).into(), binding).is_some() {
+                        return Err(invalid());
+                    }
                 }
                 let content = node["item"].get("item").ok_or_else(invalid)?;
                 return self.node(content, depth + 1, row_depth + 1);
@@ -908,7 +952,7 @@ pub(crate) fn check_display(
     validator.list(template, 0, 0)?;
     check_child_placement(template, &validator.children, None)?;
     let mut state_relations = std::collections::BTreeSet::new();
-    for binding in validator.children.values() {
+    for binding in child_occurrences(&validator.children) {
         if let Some(state) = &binding.state
             && (!state_relations.insert(&state.relation)
                 || validator

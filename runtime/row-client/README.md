@@ -166,15 +166,18 @@ stored identity are independent of the display descriptor.
 
 FabriChat and Topics use the fixed, host-provided presentation adapters in
 `src/render/presentation.js`. FabriChat uses the authorized room label and local
-thread selection, and mounts replies for the open thread. Topics uses local
-selection and its existing authenticated public search and older-topic detail
-endpoints. These capabilities are limited to the corresponding built-in catalog
-entries. Installed templates can bind their verified projections and verbs. The
-adapter verifier bounds template nesting. A large open FabriChat thread still
-shows its full authorized reply list. Checklist binds the original `cf-input`
-for an exported form argument. Lunch Poll also binds its three vote colors to
-the registered cf-button. FabriChat opens a thread with a lazily registered
-cf-checkbox and persists the placement setting for its sender.
+thread selection, and mounts replies for the open thread. Opening a new thread
+focuses the reply field for a writer. Opening an existing discussion or reading
+as an observer focuses its heading. Closing the thread returns focus to its
+message. Topics uses local selection and its existing authenticated public
+search and older-topic detail endpoints. These capabilities are limited to the
+corresponding built-in catalog entries. Installed templates can bind their
+verified projections and verbs. The adapter verifier bounds template nesting. A
+large open FabriChat thread still shows its full authorized reply list.
+Checklist binds the original `cf-input` for an exported form argument. Lunch
+Poll also binds its three vote colors to the registered cf-button. FabriChat
+opens a thread with a lazily registered cf-checkbox and persists the placement
+setting for its sender.
 
 A fresh profile can open `?role=reader` for a read-only session. Readers can
 view chat threads and navigate rooms available to the session. Topics search is
@@ -212,6 +215,16 @@ embedded pattern messages and reference hardware remain separate requirements.
 
 ```sh
 python3 -B runtime/core/server/tests/cold_room_probe.py /path/to/release --messages 30 --samples 20
+```
+
+A named shell can preload the first response for an existing session on a simple
+startup pattern path. The first endpoint still authenticates the scoped cookie.
+A new or expired session uses the ordinary serialized bootstrap, and navigation
+or reconnect drops an unused preload. The focused browser and API check covers
+those fallbacks and canonical encoded addresses.
+
+```sh
+python3 -B runtime/core/server/tests/cold_room_preload.py /path/to/release
 ```
 
 ## Compiled Lunch Poll over the delay proxy

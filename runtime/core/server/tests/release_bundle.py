@@ -10,6 +10,7 @@ from pathlib import Path
 import selectors
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from http_acceptance import Actor
@@ -121,6 +122,11 @@ def check(binary, browser=False):
                 subprocess.run(["node", ROOT / "runtime/row-client/test/first-screen-probe.cjs"],
                                cwd=start, env={**os.environ, "ROW_SMOKE_PORT": str(port), "ROW_REQUIRE_GZIP": "1"},
                                check=True)
+        if browser:
+            for suite in ("cold_room_preload.py", "chat_reply_focus.py"):
+                subprocess.run([
+                    sys.executable, "-B", Path(__file__).with_name(suite), moved,
+                ], cwd=ROOT, check=True)
         external = base / "external-tracker.html"
         external.write_text("<!doctype html><title>External tracker</title>")
         with host(executable, database, start, {**env, "CF_ROW_IMPLEMENTATION": str(external)}, port):

@@ -1130,7 +1130,7 @@ fn attach_child_bindings(
         None
     };
     let mint = secret.as_ref().map(SpaceIdentity::new);
-    for binding in program.child_bindings.values() {
+    for binding in crate::template::child_occurrences(&program.child_bindings) {
         let site = SiteId(binding.site_id);
         let Some(rows) = view[&binding.collection].as_array_mut() else {
             continue;
@@ -1234,9 +1234,7 @@ fn retire_children(
         let key = patch["key"]
             .as_str()
             .ok_or_else(|| Failure::internal("Invalid child owner key"))?;
-        for binding in program
-            .child_bindings
-            .values()
+        for binding in crate::template::child_occurrences(&program.child_bindings)
             .filter(|binding| patch["table"] == binding.table)
         {
             if let Some(state) = &binding.state {

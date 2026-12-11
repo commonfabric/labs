@@ -109,6 +109,10 @@ pub(crate) struct Space {
 }
 
 impl Space {
+    pub(crate) fn has_startup_program(&self, id: &str) -> bool {
+        self.programs.contains_key(id)
+    }
+
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

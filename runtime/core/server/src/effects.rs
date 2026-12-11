@@ -27,6 +27,11 @@ use uuid::Uuid;
 
 use crate::{App, Failure, Result, cookie};
 
+use commonfabric_core_engine::ScheduledSink;
+
+pub(crate) const TEXT_SINK: &str = "loopback-text/v1";
+pub(crate) const RECORD_SINK: &str = "loopback-record/v1";
+
 mod streams;
 pub(crate) use streams::subscribe;
 
@@ -102,8 +107,15 @@ impl Fixture {
     }
 
     pub(crate) fn sink(&self) -> db_effects::Sink<'_> {
+        self.scheduled_sink(ScheduledSink::Loopback)
+    }
+
+    pub(crate) fn scheduled_sink(&self, sink: ScheduledSink) -> db_effects::Sink<'_> {
         db_effects::Sink {
-            name: "loopback-text/v1",
+            name: match sink {
+                ScheduledSink::Loopback => TEXT_SINK,
+                ScheduledSink::LoopbackRecord => RECORD_SINK,
+            },
             endpoint: &self.address,
             ceiling: &self.ceiling,
             reply: &self.reply,
@@ -241,7 +253,7 @@ pub(crate) async fn dispatch(
         db_effects::Dispatch::Send(attempt) => attempt,
     };
     let (send, receive) = mpsc::channel(1);
-    let publish = attempt.stream_allowed;
+    let publish = attempt.stream_allowed && attempt.sink == TEXT_SINK;
     tokio::spawn(async move {
         let done = execute_attempt(
             &app,
@@ -342,7 +354,7 @@ async fn execute_attempt(
     send: Option<(&FrameSender, Option<&str>)>,
 ) -> Result<()> {
     let (cancel, mut cancelled) = watch::channel(false);
-    if attempt.stream_allowed {
+    if attempt.stream_allowed && attempt.sink == TEXT_SINK {
         fixture.streams.begin(&id);
     }
     *fixture
@@ -390,7 +402,7 @@ async fn execute_attempt(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .take();
-    if attempt.stream_allowed {
+    if attempt.stream_allowed && attempt.sink == TEXT_SINK {
         fixture.streams.end(&id);
     }
     done
@@ -403,6 +415,19 @@ enum Part {
     End,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordEnvelope {
+    record: RecordReply,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordReply {
+    answer: String,
+    count: u32,
+}
+
 async fn connect(
     app: &App,
     fixture: &Fixture,
@@ -412,10 +437,40 @@ async fn connect(
     write_started: &mut bool,
 ) -> std::result::Result<db_effects::Outcome, Box<dyn std::error::Error + Send + Sync>> {
     let mut socket = TcpStream::connect(fixture.endpoint).await?;
-    let mut request = serde_json::to_vec(&json!({"key":attempt.key(),"text":attempt.payload}))?;
+    let record = attempt.sink == RECORD_SINK;
+    let mut request = json!({"key":attempt.key(),"text":attempt.payload});
+    if record {
+        request["response"] = json!("record");
+    }
+    let mut request = serde_json::to_vec(&request)?;
     request.push(b'\n');
     *write_started = true;
     socket.write_all(&request).await?;
+    if record {
+        const MAX_FRAME: usize = 32 * 1024;
+        let mut frame = Vec::new();
+        let mut decoder = BufReader::new(socket.take(MAX_FRAME as u64 + 1));
+        decoder.read_until(b'\n', &mut frame).await?;
+        if frame.len() > MAX_FRAME {
+            return Ok(db_effects::Outcome::InvalidResponse);
+        }
+        if frame.last() != Some(&b'\n') {
+            return Ok(db_effects::Outcome::Error);
+        }
+        let result = if let Ok(RecordEnvelope {
+            record: RecordReply { answer, count },
+        }) = serde_json::from_slice::<RecordEnvelope>(&frame)
+            && answer.len() <= 8 * 1024
+        {
+            db_effects::Outcome::Record(serde_json::Map::from_iter([
+                ("answer".into(), json!(answer)),
+                ("count".into(), json!(count)),
+            ]))
+        } else {
+            db_effects::Outcome::InvalidResponse
+        };
+        return Ok(result);
+    }
     let mut decoder = BufReader::new(socket.take(128 * 1024)).lines();
     let mut text = String::new();
     while let Some(frame) = decoder.next_line().await? {

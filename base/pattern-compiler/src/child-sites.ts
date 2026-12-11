@@ -21,7 +21,9 @@ export interface ChildSite {
   previousPaths?: ChildPath[];
 }
 
-type Application = Pick<Child, "site" | "verb"> & { path: ChildPath };
+type Application = Pick<Child, "site" | "verb" | "additionalVerbs"> & {
+  path: ChildPath;
+};
 
 function fail(message: string): never {
   throw new FieldLockError(message);
@@ -66,7 +68,17 @@ export function bindChildSites(
     const pathKey = key(path);
     if (paths.has(pathKey)) fail(`Ambiguous child application at ${pathKey}`);
     paths.add(pathKey);
-    applications.push({ site: child.site, verb: child.verb, path });
+    applications.push({
+      site: child.site,
+      verb: child.verb,
+      ...(child.additionalVerbs
+        ? { additionalVerbs: child.additionalVerbs }
+        : {}),
+      path,
+    });
+    if (child.additionalVerbs && !draft && !lock) {
+      fail("A multi-verb child requires a locked application site");
+    }
     if (lock && !draft) {
       const locked = active.get(pathKey);
       if (!locked) {
@@ -120,6 +132,9 @@ export async function evolveChildSites(
         key(candidate) === pathKey
       )
     ).length;
+    if (adopt && app.additionalVerbs) {
+      fail("A multi-verb child has no legacy application identity to adopt");
+    }
     const id = adopt
       ? await sha256(`cf-fixture-child-binding/v1\0${app.site}\0${app.verb}`)
       : await newId(lock.lineage, ["child", ...app.path], generations + 1);

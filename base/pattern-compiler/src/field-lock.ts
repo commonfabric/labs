@@ -369,12 +369,12 @@ export function bindEffectSites(
         );
       }
       const key = JSON.stringify(["effect", verb, instruction.sink]);
-      if (seen.has(key)) {
+      if (seen.has(verb)) {
         return reject(
           `Ambiguous effect sites in ${verb} for ${instruction.sink}`,
         );
       }
-      seen.add(key);
+      seen.add(verb);
       const site = sites.get(key);
       if (!site && !draft) {
         return reject(`Lock the effect site in ${verb} before emitting a plan`);
