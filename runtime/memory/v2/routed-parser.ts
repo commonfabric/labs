@@ -9,7 +9,9 @@ import { isCanonicalEd25519DID } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { utf8ByteLength, utf8Compare } from "@commonfabric/text/utf8";
 
+import { MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES } from "./message-compression.ts";
 import {
+  ROUTED_BODY_LIMIT,
   ROUTED_DEFAULT_SLOT_LIMIT,
   ROUTED_HOLDINGS_LIMIT,
   ROUTED_PART_BYTES,
@@ -33,12 +35,24 @@ export const ROUTED_EXPANDED_LIMIT = 16 * 1024 * 1024;
 
 /**
  * The bounds a frame is decoded within unless its receiver gives its own:
- * every routed frame a client receives, and a toolshed's inputs other than
+ * every routed frame a client without `routedLargeMessagesV1` receives, the
+ * messages a toolshed sends such a client, and a toolshed's inputs other than
  * requests.
  */
 export const ROUTED_FRAME_BOUNDS: RoutedRequestBounds = {
   raw: ROUTED_RAW_LIMIT,
   expanded: ROUTED_EXPANDED_LIMIT,
+};
+
+/**
+ * The bounds on one routed message to a client that negotiated
+ * `routedLargeMessagesV1`, which the toolshed sends within and the client
+ * decodes within: the router's body bound on the wire, and what the direct
+ * path delivers expanded.
+ */
+export const ROUTED_LARGE_FRAME_BOUNDS: RoutedRequestBounds = {
+  raw: ROUTED_BODY_LIMIT,
+  expanded: MAX_DECOMPRESSED_MEMORY_MESSAGE_BYTES,
 };
 /** Maximum JSON nesting in any routed input; the router's `DEPTH_LIMIT`. */
 export const ROUTED_DEPTH_LIMIT = 64;

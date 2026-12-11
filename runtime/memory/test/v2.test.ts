@@ -256,6 +256,7 @@ describe("memory v2 flags", () => {
       elidedVerdicts: true,
       routedAuthV1: false,
       routedCompressionV1: false,
+      routedLargeMessagesV1: true,
       syncCrossingsV1: true,
       watchRemoveV1: true,
       syncPartsV1: true,
@@ -309,6 +310,7 @@ describe("memory v2 flags", () => {
       elidedVerdicts: true,
       routedAuthV1: false,
       routedCompressionV1: false,
+      routedLargeMessagesV1: true,
       syncCrossingsV1: true,
       watchRemoveV1: true,
       syncPartsV1: true,
@@ -363,6 +365,7 @@ describe("memory v2 flags", () => {
         elidedVerdicts: true,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -408,6 +411,7 @@ describe("memory v2 flags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -588,6 +592,7 @@ describe("parseMemoryProtocolFlags", () => {
       elidedVerdicts: false,
       routedAuthV1: false,
       routedCompressionV1: false,
+      routedLargeMessagesV1: false,
       syncCrossingsV1: false,
       watchRemoveV1: false,
       syncPartsV1: false,
@@ -634,6 +639,7 @@ describe("parseMemoryProtocolFlags", () => {
       elidedVerdicts: false,
       routedAuthV1: false,
       routedCompressionV1: false,
+      routedLargeMessagesV1: false,
       syncCrossingsV1: false,
       watchRemoveV1: false,
       syncPartsV1: false,
@@ -687,6 +693,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -727,7 +734,13 @@ describe("parseMemoryProtocolFlags", () => {
     );
   });
 
-  for (const flag of ["syncPartsV1", "watchSetPartsV1"] as const) {
+  for (
+    const flag of [
+      "syncPartsV1",
+      "watchSetPartsV1",
+      "routedLargeMessagesV1",
+    ] as const
+  ) {
     it(`accepts the ${flag} capability key`, () => {
       assertEquals(parseMemoryProtocolFlags({})?.[flag], false);
       assertEquals(parseMemoryProtocolFlags({ [flag]: true })?.[flag], true);
@@ -805,6 +818,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -864,6 +878,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -918,6 +933,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -980,6 +996,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -1035,6 +1052,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -1087,6 +1105,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -1122,6 +1141,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,
@@ -1168,6 +1188,7 @@ describe("parseMemoryProtocolFlags", () => {
         elidedVerdicts: false,
         routedAuthV1: false,
         routedCompressionV1: false,
+        routedLargeMessagesV1: false,
         syncCrossingsV1: false,
         watchRemoveV1: false,
         syncPartsV1: false,

@@ -10,8 +10,11 @@ import {
 import * as MemoryClient from "@commonfabric/memory/v2/client";
 import { DEFAULT_ROUTED_HOST_LIMITS } from "@commonfabric/memory/v2/routed-host";
 import {
+  compressRoutedPayload,
   decodeRoutedFrame,
   encodeRoutedFrame,
+  ROUTED_EXPANDED_LIMIT,
+  ROUTED_RAW_LIMIT,
 } from "@commonfabric/memory/v2/routed-parser";
 import {
   ROUTER_CHUNK_BYTES,
@@ -2337,6 +2340,115 @@ describe("WebSocketTransport failure signaling", () => {
         await transport.close();
       }
     });
+  });
+
+  describe("routed messages past 8 MiB on the wire or 16 MiB expanded", () => {
+    /** A response whose `ok` is `length` random characters of `alphabet`. */
+    const responseOf = (length: number, alphabet: string): string => {
+      const bytes = new Uint8Array(length);
+      for (let at = 0; at < length; at += 65_536) {
+        crypto.getRandomValues(bytes.subarray(at, at + 65_536));
+      }
+      const codes = new TextEncoder().encode(alphabet);
+      for (let at = 0; at < length; at++) {
+        bytes[at] = codes[bytes[at] % codes.length];
+      }
+      return encodeMemoryBoundary({
+        type: "response",
+        requestId: "large",
+        ok: new TextDecoder().decode(bytes),
+      });
+    };
+    const MiB = 1024 * 1024;
+    // Past the wire bound as text; and text that gzips to about a quarter,
+    // past the expanded bound though well within the wire bound.
+    const wide = responseOf(9 * MiB, "abcdefghijklmnopqrstuvwxyz");
+    const deep = responseOf(20 * MiB, "aaaaaaab");
+    const deepBytes = new TextEncoder().encode(deep);
+    const compressed = compressRoutedPayload(
+      deep,
+      deepBytes,
+      undefined,
+      deepBytes.length,
+    );
+
+    it("builds frames past only one bound each", () => {
+      expect(new TextEncoder().encode(wide).length).toBeGreaterThan(
+        ROUTED_RAW_LIMIT,
+      );
+      expect(compressed).toBeInstanceOf(Uint8Array);
+      expect(compressed.length).toBeLessThan(ROUTED_RAW_LIMIT);
+      expect(deepBytes.length).toBeGreaterThan(ROUTED_EXPANDED_LIMIT);
+    });
+
+    for (const framing of ["legacy", "streamed"] as const) {
+      for (const largeMessages of [true, false]) {
+        for (
+          const [name, frame, payload] of [
+            ["text past 8 MiB", wide, wide],
+            ["an envelope past 16 MiB expanded", compressed, deep],
+          ] as const
+        ) {
+          it(
+            `${
+              largeMessages ? "takes" : "closes with 4007 on"
+            } ${name} on ${framing} framing ${
+              largeMessages ? "once" : "unless"
+            } \`routedLargeMessagesV1\` was negotiated`,
+            async () => {
+              await withTransport(async (transport, socket) => {
+                const received: string[] = [];
+                const delivered = Promise.withResolvers<void>();
+                const closed = Promise.withResolvers<Error | undefined>();
+                transport.setReceiver((message) => {
+                  received.push(message);
+                  delivered.resolve();
+                });
+                transport.setCloseReceiver(closed.resolve);
+                try {
+                  const hello = transport.send("hello");
+                  const active = socket();
+                  active.openConnection();
+                  await hello;
+                  transport.setRoutedMessagesEnabled(
+                    true,
+                    framing === "streamed" ? 1 : undefined,
+                    undefined,
+                    undefined,
+                    true,
+                    undefined,
+                    largeMessages,
+                  );
+                  transport.setMessageCompressionEnabled(true);
+                  active.receive(
+                    typeof frame === "string" ? frame : frame.buffer,
+                  );
+                  // The frame is either handed on or closes the socket.
+                  const outcome = await Promise.race([
+                    delivered.promise.then(() => "delivered"),
+                    closed.promise.then(() => "closed"),
+                  ]);
+                  if (largeMessages) {
+                    expect(outcome).toBe("delivered");
+                    expect(received).toEqual([payload]);
+                    expect(active.readyState).toBe(DrivableWebSocket.OPEN);
+                  } else {
+                    expect(outcome).toBe("closed");
+                    expect((await closed.promise)?.message).toBe(
+                      "Unable to decode compressed memory websocket message",
+                    );
+                    expect(active.closeCode).toBe(4007);
+                    expect(received).toEqual([]);
+                  }
+                } finally {
+                  await transport.close();
+                }
+              });
+            },
+          );
+        }
+      }
+    }
   });
 
   for (const mode of ["raw", "compressed", "streamed", "credited"]) {

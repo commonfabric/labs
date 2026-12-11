@@ -52,10 +52,10 @@ export interface RoutedRequestBounds {
  * the toolshed splits for a client that takes one in parts (`syncPartsV1`),
  * and a watch set the SDK stages in parts (`watchSetPartsV1`). A message is
  * split only when it could not go whole, past the bytes a response (16 MiB
- * expanded when compressed, 8 MiB as text) or a request (its connection's
- * request bound) may take, or past the frame cap; a part is well under
- * those, so that the router can send other toolsheds' messages to the client
- * between one sync's parts. A toolshed sends a sync's parts back to back on
- * its socket.
+ * expanded when compressed, 8 MiB as text, or 256 MiB and 64 MiB to a client
+ * with `routedLargeMessagesV1`) or a request (its connection's request bound)
+ * may take, or past the frame cap; a part is well under those, so that the
+ * router can send other toolsheds' messages to the client between one sync's
+ * parts. A toolshed sends a sync's parts back to back on its socket.
  */
 export const ROUTED_PART_BYTES = 1024 * 1024;

@@ -1692,6 +1692,18 @@ export type MemoryProtocolFlags = {
    * for router credit.
    */
   routedCompressionV1?: boolean;
+
+  /**
+   * A routed client takes one message up to the router's body bound
+   * (`ROUTER_BODY_LIMIT`, 64 MiB) on the wire and 256 MiB expanded, as the
+   * direct path delivers, and a routed host sends it messages that large. A
+   * client offers it only with a transport that streams; the host reads it
+   * from the flags the router negotiated, so it holds only when every
+   * toolshed behind the router advertises it. A client without it, such as
+   * an SDK that predates it, is sent no message over 8 MiB on the wire or
+   * 16 MiB expanded.
+   */
+  routedLargeMessagesV1?: boolean;
 };
 
 /**
@@ -1750,6 +1762,7 @@ export type WireMemoryProtocolFlags = {
   branches?: boolean;
   routedAuthV1?: boolean;
   routedCompressionV1?: boolean;
+  routedLargeMessagesV1?: boolean;
 };
 
 export type HelloMessage = {
@@ -3492,6 +3505,10 @@ export const getMemoryProtocolFlags = (): MemoryProtocolFlags => ({
   syncCidReferencesV1: false,
   // Build-inherent: this build's server applies a watch set staged in parts.
   watchSetPartsV1: true,
+  // Build-inherent: this build's SDK takes, over a transport that streams,
+  // and its routed host sends a routed message up to the router's body
+  // bound.
+  routedLargeMessagesV1: true,
 });
 
 /**
@@ -3518,6 +3535,7 @@ type BooleanMemoryProtocolFlag = {
 const BOOLEAN_MEMORY_PROTOCOL_FLAGS: Record<BooleanMemoryProtocolFlag, true> = {
   routedAuthV1: true,
   routedCompressionV1: true,
+  routedLargeMessagesV1: true,
   genesisRoot: true,
   spaceKind: true,
   serverExecution: true,
@@ -3691,6 +3709,9 @@ export const parseMemoryProtocolFlags = (
     watchSetPartsV1: value.watchSetPartsV1 === true,
     routedAuthV1: value.routedAuthV1 === true,
     routedCompressionV1: value.routedCompressionV1 === true,
+    // Absent (an older peer) parses to false: a routed host then sends that
+    // client no message past 8 MiB on the wire or 16 MiB expanded.
+    routedLargeMessagesV1: value.routedLargeMessagesV1 === true,
   };
 };
 
@@ -3745,6 +3766,7 @@ export const wireMemoryProtocolFlags = (
   branches: flags.branches,
   routedAuthV1: flags.routedAuthV1,
   routedCompressionV1: flags.routedCompressionV1,
+  routedLargeMessagesV1: flags.routedLargeMessagesV1,
   syncCrossingsV1: flags.syncCrossingsV1,
   watchRemoveV1: flags.watchRemoveV1,
   syncPartsV1: flags.syncPartsV1,

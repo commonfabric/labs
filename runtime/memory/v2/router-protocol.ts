@@ -8,7 +8,6 @@ import { isPlainObject } from "@commonfabric/js-values/types";
 
 import {
   parseRoutedJson,
-  ROUTED_RAW_LIMIT,
   routedIdentifier,
   routedObject,
 } from "./routed-parser.ts";
@@ -30,7 +29,8 @@ export const ROUTER_CHUNK_COUNT = 2048;
  * Largest body a stream header may declare, in bytes: the router's
  * `BODY_LIMIT`. Each endpoint bounds what it takes below it: a toolshed by
  * its `limits.requestBytes`, the SDK by the router's
- * `hello.ok.routerRequestBytes`, and a response by `ROUTED_RAW_LIMIT`.
+ * `hello.ok.routerRequestBytes`, and a response by `ROUTED_RAW_LIMIT`, or
+ * this bound itself for a client that negotiated `routedLargeMessagesV1`.
  */
 export const ROUTER_BODY_LIMIT = 64 * 1024 * 1024;
 
@@ -518,8 +518,9 @@ export class RouterSender {
   /**
    * Constructs an instance with a socket-completion callback and the bound on
    * bytes queued behind other output; `null` disables that bound. A body sent
-   * while nothing is retained is admitted up to `ROUTED_RAW_LIMIT` either way,
-   * and no body larger than that is admitted.
+   * while nothing is retained is admitted either way, up to the
+   * `ROUTER_BODY_LIMIT` its header may declare; the caller holds each body to
+   * what its receiver takes.
    */
   constructor(
     send: (record: Uint8Array, done: (error?: Error | null) => void) => void,
@@ -629,9 +630,8 @@ export class RouterSender {
     const bounded = this.boundedBytes;
     try {
       requireRouted(
-        body.length <= ROUTED_RAW_LIMIT &&
-          (part || bounded === 0 || this.#limit === null ||
-            bounded + body.length <= this.#limit),
+        part || bounded === 0 || this.#limit === null ||
+          bounded + body.length <= this.#limit,
       );
       encodeRouterHeader({
         route,

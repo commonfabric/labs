@@ -35,8 +35,9 @@ import {
   isRoutedIdentifier,
   parseRoutedJson,
   ROUTED_DEFAULT_SLOT_LIMIT,
-  ROUTED_EXPANDED_LIMIT,
+  ROUTED_FRAME_BOUNDS,
   ROUTED_HOLDINGS_LIMIT,
+  ROUTED_LARGE_FRAME_BOUNDS,
   ROUTED_PART_BYTES,
   ROUTED_QUEUE_LIMIT,
   ROUTED_RAW_LIMIT,
@@ -382,10 +383,12 @@ type OutputLimit = {
   readonly bufferedBytes: number;
 
   /**
-   * The bound that refused the send: `ROUTED_RAW_LIMIT` for a message too
-   * large to send alone, else `limits.outputBytesPerSocket`, the bound on the
-   * larger queue measurement plus the attempted payload bytes, or for a part
-   * of a split sync the bound on the parts retained plus the part.
+   * The bound that refused the send: the most one message to the client may
+   * take (`ROUTED_RAW_LIMIT`, or `ROUTER_BODY_LIMIT` for a client that
+   * negotiated `routedLargeMessagesV1`) for a message too large to send
+   * alone, else `limits.outputBytesPerSocket`, the bound on the larger queue
+   * measurement plus the attempted payload bytes, or for a part of a split
+   * sync the bound on the parts retained plus the part.
    */
   readonly limitBytes: number;
 
@@ -393,11 +396,12 @@ type OutputLimit = {
   readonly endpoint: "data" | "control";
 
   /**
-   * `single-message` when the message exceeds `ROUTED_RAW_LIMIT`, which no
-   * socket may send; `queued-output` when it would fit alone but not behind
-   * the output the socket already retains; `sync-parts` when it is a part of
-   * a split sync that would fit alone but not behind the parts the socket
-   * retains, past their bound of eight times `limits.outputBytesPerSocket`.
+   * `single-message` when the message exceeds the most one message to the
+   * client may take, which no socket may send; `queued-output` when it would
+   * fit alone but not behind the output the socket already retains;
+   * `sync-parts` when it is a part of a split sync that would fit alone but
+   * not behind the parts the socket retains, past their bound of eight times
+   * `limits.outputBytesPerSocket`.
    */
   readonly classification: "single-message" | "queued-output" | "sync-parts";
 
@@ -859,18 +863,19 @@ export interface RoutedHostLimits {
   /**
    * Bytes of output one private socket may hold queued: the larger of its
    * retained logical bodies and its unflushed socket bytes, plus the message
-   * being sent. A message sent while nothing is queued is admitted up to
-   * `ROUTED_RAW_LIMIT` (8 MiB) regardless, since the router forwards a
-   * response of that size and the SDK accepts it; this bound decides what
-   * may queue behind other output. Retained output at half this bound pauses
-   * reads of new requests and their dispatch, released when retained output
-   * falls below a quarter of it, so a slow reader is back-pressured before a
-   * response can exceed the bound; a message that would take retained output
-   * past the bound is still refused as `queued-output`. The parts of split
-   * syncs are not counted here: they are bounded together by eight times this
-   * bound, and the pause counts them. `null` disables both bounds and leaves
-   * the 8 MiB ceiling in its place for the marks; the ceiling on one message
-   * always holds. At most `ROUTED_RAW_LIMIT`.
+   * being sent. A message sent while nothing is queued is admitted up to the
+   * most its client takes regardless: `ROUTED_RAW_LIMIT` (8 MiB), or
+   * `ROUTER_BODY_LIMIT` (64 MiB) for a client that negotiated
+   * `routedLargeMessagesV1`; this bound decides what may queue behind other
+   * output. Retained output at half this bound pauses reads of new requests
+   * and their dispatch, released when retained output falls below a quarter
+   * of it, so a slow reader is back-pressured before a response can exceed
+   * the bound; a message that would take retained output past the bound is
+   * still refused as `queued-output`. The parts of split syncs are not
+   * counted here: they are bounded together by eight times this bound, and
+   * the pause counts them. `null` disables both bounds and leaves
+   * `ROUTED_RAW_LIMIT` (8 MiB) in its place for the marks; the ceiling on one
+   * message always holds. At most `ROUTED_RAW_LIMIT`.
    */
   outputBytesPerSocket: number | null;
   /**
@@ -1996,6 +2001,9 @@ export class RoutedMemoryHost {
     // direct server's is.
     let sendCompression = false;
     let negotiatedMemoryFlags: Record<string, unknown> | undefined;
+    // The bounds on one message sent to the client, by whether it negotiated
+    // `routedLargeMessagesV1`.
+    let messageBounds = ROUTED_FRAME_BOUNDS;
     let failed = false;
     let closeReason: CloseReason | undefined;
     let outputLimit: OutputLimit | undefined;
@@ -2072,11 +2080,12 @@ export class RoutedMemoryHost {
     const accounting = new Map<string, Promise<void>>();
     let chain = Promise.resolve();
     // Retained output pauses reads of new requests and their dispatch at the
-    // high mark, half the socket's queued-output bound (half the 8 MiB message
-    // ceiling when that bound is disabled), and releases both below the low
-    // mark, a quarter of it. A slow but live reader is back-pressured first;
-    // the bound's `queued-output` refusal is reached only by a message that
-    // would take retained output past the bound itself.
+    // high mark, half the socket's queued-output bound (half of
+    // `ROUTED_RAW_LIMIT` when that bound is disabled), and releases both
+    // below the low mark, a quarter of it. A slow but live reader is
+    // back-pressured first; the bound's `queued-output` refusal is reached
+    // only by a message that would take retained output past the bound
+    // itself.
     const outputHighMark =
       (this.#limits.outputBytesPerSocket ?? ROUTED_RAW_LIMIT) / 2;
     const outputLowMark = outputHighMark / 2;
@@ -2449,7 +2458,7 @@ export class RoutedMemoryHost {
           "space" in message && typeof message.space === "string"
             ? message.space
             : undefined,
-          ROUTED_EXPANDED_LIMIT,
+          messageBounds.expanded,
           nativeGzip,
         )
         : payload;
@@ -2474,6 +2483,7 @@ export class RoutedMemoryHost {
           ),
         }),
         part ? "sync-parts" : "queued-output",
+        messageBounds.raw,
       );
       enqueueSource = source;
       try {
@@ -2714,6 +2724,12 @@ export class RoutedMemoryHost {
             ["routerEncodingNegotiation", "routerRequestCredit"],
           );
           negotiatedMemoryFlags = routedObject(body.negotiatedMemoryFlags);
+          // The negotiated flags, not the client's own: they hold only what
+          // every toolshed behind the router advertises, so the client was
+          // told it too.
+          messageBounds = negotiatedMemoryFlags.routedLargeMessagesV1 === true
+            ? ROUTED_LARGE_FRAME_BOUNDS
+            : ROUTED_FRAME_BOUNDS;
           // A redeemed ticket is dropped here: a context redeems one for
           // every data socket it opens, so tickets kept longer would count
           // against `limits.tickets`.
@@ -2738,16 +2754,16 @@ export class RoutedMemoryHost {
               context.spaces.get(space) === this.#options.ownership(space),
             // A sync that one message could not carry, past the frame cap or
             // the bytes a message may take, is split for a client that takes
-            // one in parts. A compressed message may take the 16 MiB its
-            // receiver expands it to, as text the 8 MiB on the socket; read
-            // at each send, since a client can turn compression off.
+            // one in parts. A compressed message may take what its receiver
+            // expands it to, as text what goes on the socket; read at each
+            // send, since a client can turn compression off.
             {
               bytes: ROUTED_PART_BYTES,
               values: this.#limits.frameSlots,
               get whole() {
                 return sendCompression
-                  ? ROUTED_EXPANDED_LIMIT
-                  : ROUTED_RAW_LIMIT;
+                  ? messageBounds.expanded
+                  : messageBounds.raw;
               },
             },
           );
@@ -3361,13 +3377,14 @@ export function sendBounded(
 
 /**
  * Checks output and records operands before terminating a full socket. A
- * message larger than `ROUTED_RAW_LIMIT` is refused on any socket: the router
- * accepts no larger response header and the SDK no larger frame. A smaller
- * message is admitted when the socket holds nothing (`bufferedBytes` is zero),
- * however large; otherwise `queueLimit`, when enabled, bounds the queued bytes
- * plus the message, so one socket's queue stays bounded while a response that
- * only fits alone still goes out. A part of a split sync is checked against
- * the parts retained and their own bound, and refused as `queued`.
+ * message larger than `messageLimit` is refused on any socket: the most its
+ * receiver takes, `ROUTED_RAW_LIMIT` unless a data socket's client negotiated
+ * `routedLargeMessagesV1`. A smaller message is admitted when the socket
+ * holds nothing (`bufferedBytes` is zero), however large; otherwise
+ * `queueLimit`, when enabled, bounds the queued bytes plus the message, so
+ * one socket's queue stays bounded while a response that only fits alone
+ * still goes out. A part of a split sync is checked against the parts
+ * retained and their own bound, and refused as `queued`.
  */
 function checkOutput(
   socket: WebSocket,
@@ -3379,8 +3396,9 @@ function checkOutput(
   messageType?: OutputLimit["messageType"],
   diagnostics?: () => RoutedOutputSnapshot,
   queued: "queued-output" | "sync-parts" = "queued-output",
+  messageLimit = ROUTED_RAW_LIMIT,
 ): void {
-  const tooLarge = size > ROUTED_RAW_LIMIT;
+  const tooLarge = size > messageLimit;
   if (
     tooLarge ||
     (bufferedBytes > 0 && queueLimit !== null &&
@@ -3392,7 +3410,7 @@ function checkOutput(
       Object.freeze({
         frameBytes: size,
         bufferedBytes,
-        limitBytes: tooLarge ? ROUTED_RAW_LIMIT : queueLimit as number,
+        limitBytes: tooLarge ? messageLimit : queueLimit as number,
         endpoint,
         classification: tooLarge ? "single-message" : queued,
         ...(messageType === undefined ? {} : { messageType }),

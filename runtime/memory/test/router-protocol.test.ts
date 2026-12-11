@@ -555,7 +555,7 @@ describe("router-protocol", () => {
     expect(errors).toHaveLength(0);
   });
 
-  it("admits a lone body up to the raw limit under any queue bound and never one past it", () => {
+  it("admits a lone body up to the largest a header may declare under any queue bound and never one past it", () => {
     for (const limit of [5, null]) {
       const errors: Error[] = [];
       const sender = new RouterSender(
@@ -563,9 +563,10 @@ describe("router-protocol", () => {
         (error) => errors.push(error),
         limit,
       );
-      // Alone, a body is bounded only by what the router and SDK accept.
-      sender.send(route, new Uint8Array(ROUTED_RAW_LIMIT));
-      expect(sender.bufferedBytes).toBe(ROUTED_RAW_LIMIT);
+      // Alone, a body is bounded only by what the router forwards; the host
+      // holds it to what its client takes.
+      sender.send(route, new Uint8Array(ROUTER_BODY_LIMIT));
+      expect(sender.bufferedBytes).toBe(ROUTER_BODY_LIMIT);
       // Behind it, the queue bound applies when enabled.
       if (limit === null) sender.send(route, "x");
       else expect(() => sender.send(route, "x")).toThrow();
@@ -574,7 +575,7 @@ describe("router-protocol", () => {
         (error) => errors.push(error),
         limit,
       );
-      expect(() => fresh.send(route, new Uint8Array(ROUTED_RAW_LIMIT + 1)))
+      expect(() => fresh.send(route, new Uint8Array(ROUTER_BODY_LIMIT + 1)))
         .toThrow();
     }
   });

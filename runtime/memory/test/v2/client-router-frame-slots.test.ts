@@ -60,7 +60,7 @@ describe("client-router-frame-slots", () => {
       try {
         expect(p.selections).toEqual([
           [false],
-          [true, undefined, undefined, limit, false],
+          [true, undefined, undefined, limit, false, undefined, false],
         ]);
       } finally {
         await client.close();
@@ -136,7 +136,7 @@ describe("client-router-frame-slots", () => {
     try {
       expect(p.selections).toEqual([
         [false],
-        [false, undefined, undefined, undefined, false],
+        [false, undefined, undefined, undefined, false, undefined, false],
       ]);
     } finally {
       await client.close();
@@ -153,11 +153,11 @@ describe("client-router-frame-slots", () => {
       await client.restoreConnection();
       expect(p.selections).toEqual([
         [false],
-        [true, undefined, undefined, null, false],
+        [true, undefined, undefined, null, false, undefined, false],
         [false],
-        [true, undefined, undefined, undefined, false],
+        [true, undefined, undefined, undefined, false, undefined, false],
         [false],
-        [true, undefined, undefined, 97, false],
+        [true, undefined, undefined, 97, false, undefined, false],
       ]);
     } finally {
       await client.close();

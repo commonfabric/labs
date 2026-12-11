@@ -273,6 +273,14 @@ certificate private key, compromise exposes that key too.
     remains separate; public upload and private response headers cannot carry
     private request ordinals. The exact records are specified in
     [Mode A header admission](../specs/memory-v2/routed-mode-a.md#private-request-body-admission).
+    On output, one message sent alone on a data socket is at most 8 MiB on
+    the wire, or 64 MiB to a client that negotiated `routedLargeMessagesV1`,
+    which the toolshed encodes from at most 256 MiB of text; output queued
+    behind other output is bounded by `limits.outputBytesPerSocket` (4 MiB by
+    default), and the parts of split syncs by eight times that. These bounds
+    are per data socket too: at 512 contexts, messages sent alone come to
+    4 GiB on the wire at 8 MiB and 32 GiB at 64 MiB, before the encoding
+    copies.
 
 ## Process isolation and operations
 

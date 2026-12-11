@@ -326,7 +326,11 @@ export type Transport = {
    * learned from the router's `hello.ok`: a request whose body would exceed
    * `requestBounds.raw` on the wire is rejected unsent with an error named
    * `MessageTooLargeError` (see `oversizedRequestError()`); an omitted value
-   * selects the transport's default bounds.
+   * selects the transport's default bounds. `largeMessages` says that
+   * `routedLargeMessagesV1` was negotiated: the transport takes each routed
+   * message it receives up to `ROUTED_LARGE_FRAME_BOUNDS`. A transport that
+   * supports router streaming must honor it, since the client offers the
+   * capability only over such a transport.
    */
   setRoutedMessagesEnabled?(
     enabled: boolean,
@@ -335,6 +339,7 @@ export type Transport = {
     frameSlots?: number | null,
     compressedBodies?: boolean,
     requestBounds?: RoutedRequestBounds,
+    largeMessages?: boolean,
   ): void;
 
   /**
@@ -2635,6 +2640,7 @@ export class Client {
             this.#transport.supportsMessageCompression === true,
           // End-to-end compression of streamed bodies through a router.
           routedCompressionV1: offerRoutedCompression,
+          routedLargeMessagesV1: this.#offersLargeMessages(expectedFlags),
           syncCidReferencesV1: this.#offersCidReferences,
         },
       };
@@ -2649,6 +2655,17 @@ export class Client {
     } finally {
       this.#helloPending = null;
     }
+  }
+
+  /**
+   * Whether this client's hello offers `routedLargeMessagesV1`: it streams,
+   * so its transport takes the larger messages once told.
+   */
+  #offersLargeMessages(
+    flags: { readonly routedLargeMessagesV1?: boolean },
+  ): boolean {
+    return flags.routedLargeMessagesV1 === true &&
+      this.#transport.supportsRouterStreaming === true;
   }
 
   /**
@@ -2837,6 +2854,11 @@ export class Client {
           helloOk.routerRequestBytes,
           helloOk.routerRequestExpandedBytes,
         );
+        // Offered in this hello and in the router's, on either framing: the
+        // toolshed cannot tell which framing the client chose.
+        const largeMessages = routed &&
+          this.#offersLargeMessages(expectedFlags) &&
+          helloOk.flags.routedLargeMessagesV1 === true;
         this.#transport.setRoutedMessagesEnabled?.(
           routed,
           transportVersion,
@@ -2844,6 +2866,7 @@ export class Client {
           routed ? helloOk.routerFrameSlots : undefined,
           compressedBodies,
           streamed ? requestBounds : undefined,
+          largeMessages,
         );
         this.#transport.setMessageCompressionEnabled?.(compression);
         this.#syncLabelTable = expectedFlags.syncLabelTableV1 &&

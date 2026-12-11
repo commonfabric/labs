@@ -75,7 +75,11 @@ export class DrivableWebSocket extends EventTarget {
   fail(error: Error): void {
     this.dispatchEvent(new ErrorEvent("error", { error }));
   }
-  close(): void {
+  /** The code the socket was closed with, if the closer gave one. */
+  closeCode?: number;
+
+  close(code?: number): void {
+    this.closeCode ??= code;
     this.readyState = DrivableWebSocket.CLOSED;
     this.dispatchEvent(new Event("close"));
   }

@@ -347,6 +347,14 @@ server sends parts only to a client that advertised it, and a client that did
 not refuses a sync carrying `more`. A server advertises it too, but splits a
 sync only where its transport bounds what one message may carry.
 
+`routedLargeMessagesV1` advertises that a client takes one message through a
+router up to the bounds the direct path delivers within: 64 MiB on the wire and
+256 MiB expanded, where a client without it takes 8 MiB and 16 MiB. It defaults
+to `false` when absent. A client offers it only over a transport that streams.
+A server advertises it too, and only a routed host acts on it: it sends a
+message past the smaller bounds only to a client that negotiated it.
+[Routed Mode A](routed-mode-a.md) gives the detail.
+
 `watchSetPartsV1` is a server capability: the server applies a
 `session.watch.set` staged in parts as one set (section 4.3.5). It defaults to
 `false` when absent. A client must not send `part` or `more` unless the server
