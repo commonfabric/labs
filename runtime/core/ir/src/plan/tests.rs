@@ -1116,24 +1116,92 @@ fn rejects_function_local_null_in_stored_schemas() {
             },
         ]);
         declare_type(&mut plan.executable, optional);
-        let mut bytes = encode_plan(&plan).unwrap();
-        let mut executable_bytes = encode_executable(&plan.executable).unwrap();
-
-        let null = TypeDef::FunctionLocal {
-            ty: FunctionType::Null,
-        };
-        plan.executable.types[leaf.0 as usize] = null;
-        let error = CodecError::FunctionLocalType(leaf);
-        assert_eq!(encode_plan(&plan), Err(error), "{name}");
-        assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
-
-        // Replace the encoded Bool leaf with the function-local type.
-        assert_eq!(bytes[73], 1);
-        bytes.splice(73..74, [25, 0]);
-        executable_bytes.splice(73..74, [25, 0]);
-        assert_eq!(decode_plan(&bytes), Err(error), "{name}");
-        assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
+        assert_rejects_stored_null(plan, leaf, name);
     }
+}
+
+#[test]
+fn rejects_function_local_null_on_internal_query_edges() {
+    let mut plan = generated_plan(1);
+    let leaf = TypeId(1);
+    let optional = TypeId(plan.executable.types.len() as u32);
+    let nested = TypeId(optional.0 + 1);
+    plan.executable.types.extend([
+        TypeDef::Optional { value: leaf },
+        TypeDef::Array { element: optional },
+    ]);
+    let invalid = QueryEdge {
+        row_type: nested,
+        ..edge(1)
+    };
+    let join = |left, right| Operator::Join {
+        left,
+        right,
+        on: vec![],
+        kind: JoinKind::Inner,
+        site: SITE,
+    };
+
+    for (name, operator) in [
+        (
+            "window input",
+            Operator::Window {
+                from: QueryEdge {
+                    row_type: optional,
+                    ..edge(1)
+                },
+                spec: window(),
+            },
+        ),
+        (
+            "join left input",
+            join(
+                QueryEdge {
+                    row_type: nested,
+                    ..edge(0)
+                },
+                edge(1),
+            ),
+        ),
+        ("join right input", join(edge(0), invalid.clone())),
+        (
+            "union second input",
+            Operator::Union {
+                sources: vec![edge(0), invalid.clone()],
+            },
+        ),
+        (
+            "apply second input",
+            Operator::Apply {
+                sources: vec![edge(0), invalid],
+                function: FunctionId(0),
+            },
+        ),
+    ] {
+        let mut plan = plan.clone();
+        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
+        assert_rejects_stored_null(plan, leaf, name);
+    }
+}
+
+/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
+fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
+    let mut bytes = encode_plan(&plan).unwrap();
+    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
+
+    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    };
+    let error = CodecError::FunctionLocalType(leaf);
+    assert_eq!(encode_plan(&plan), Err(error), "{name}");
+    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
+
+    // Replace the encoded Bool leaf with the function-local type.
+    assert_eq!(bytes[73], 1);
+    bytes.splice(73..74, [25, 0]);
+    executable_bytes.splice(73..74, [25, 0]);
+    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
+    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
 }
 
 #[test]

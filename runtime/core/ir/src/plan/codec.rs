@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::integer;
 
 use super::{
-    Constant, DebugInfo, ExecutablePlan, InputKind, Plan, PlanHash, RefKind, TemplateNode, Text,
-    TypeDef, TypeId,
+    Constant, DebugInfo, ExecutablePlan, InputKind, Operator, Plan, PlanHash, RefKind,
+    TemplateNode, Text, TypeDef, TypeId,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -163,7 +163,32 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
     }
     for query in plan.queries.values() {
         pending.extend(query.parameters.iter().map(|param| param.ty));
-        pending.extend(query.nodes.iter().map(|node| node.row_type));
+        for node in &query.nodes {
+            pending.push(node.row_type);
+            match &node.operator {
+                Operator::Lookup { from, .. }
+                | Operator::Filter { from, .. }
+                | Operator::Map { from, .. }
+                | Operator::Group { from, .. }
+                | Operator::Window { from, .. }
+                | Operator::PerRow { from, .. }
+                | Operator::PerRowRef { from, .. }
+                | Operator::Members { from, .. }
+                | Operator::Distinct { from, .. }
+                | Operator::TextSearch { from, .. }
+                | Operator::Nearest { from, .. } => pending.push(from.row_type),
+                Operator::Join { left, right, .. } => {
+                    pending.extend([left.row_type, right.row_type]);
+                }
+                Operator::Union { sources } | Operator::Apply { sources, .. } => {
+                    pending.extend(sources.iter().map(|edge| edge.row_type));
+                }
+                Operator::Scan { .. }
+                | Operator::Input { .. }
+                | Operator::PointRead { .. }
+                | Operator::CollectionPointRead { .. } => {}
+            }
+        }
         pending.push(query.output.row_type);
     }
     pending.extend(plan.views.values().map(|view| view.row_type));

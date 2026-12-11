@@ -2,12 +2,14 @@
 
 The
 [compiler and plan specification](../../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
-defines what a plan represents. This crate defines the version 1 bytes for
-PLAN-55. The plan codec checks the encoding and enforces the stored schema's
-value boundary. The core's plan verifier is responsible for cross-section
-references, instruction types, declared effects, and policy. The scalar
-`function` module provides the bootstrap function format used by the reference
-interpreter and verifier.
+defines what a plan represents. The `ir` codec enforces the canonical version 1
+wire format for PLAN-55 and validates that stored schemas exclude function-local
+types. Whole-plan verification of cross-section references, instruction types,
+declared effects, and policy is the responsibility of
+[`runtime/core/verify`](../verify) under
+[M1.5](../../../docs/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
+The scalar `function` module provides the bootstrap function format used by the
+reference interpreter and verifier.
 
 ## Frames
 
