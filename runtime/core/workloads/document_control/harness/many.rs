@@ -159,6 +159,8 @@ struct Chain {
 }
 
 fn mount(db: &mut Db, n: i64) -> Space<'static> {
+    db.park();
+    db.reopen();
     let space = Space::open(*id(n).as_bytes(), db.store.take().unwrap(), 0, |_| Ok(())).unwrap();
     space.store().take_work();
     space
