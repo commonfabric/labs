@@ -20,7 +20,7 @@
  *   any letter case;
  * - an import, static or dynamic, of `@noble/ed25519`, or of the Ed25519,
  *   NIST-curve, generic Edwards-curve, generic Weierstrass-curve or WebCrypto
- *   modules of `@noble/curves`.
+ *   modules of `@noble/curves`, or of `tweetnacl`.
  *
  * It reads the source as written, so an algorithm name that reaches the call
  * through a variable or another module is not followed. The check holds the
@@ -64,7 +64,7 @@ const REFUSED_ALGORITHMS = new Set([
 
 /** The module specifiers this check refuses, less any `npm:` prefix. */
 const REFUSED_MODULE =
-  /^@noble\/(?:ed25519(?:@[^/]*)?(?:\/.*)?|curves(?:@[^/]*)?\/(?:ed25519|nist|p256|webcrypto|abstract\/(?:edwards|weierstrass))(?:\.js)?)$/;
+  /^(?:tweetnacl(?:@[^/]*)?(?:\/.*)?|@noble\/(?:ed25519(?:@[^/]*)?(?:\/.*)?|curves(?:@[^/]*)?\/(?:ed25519|nist|p256|webcrypto|abstract\/(?:edwards|weierstrass))(?:\.js)?))$/;
 
 /** Paths the repository's conventions mark as tests. */
 const CONVENTIONAL_TEST =
@@ -195,7 +195,7 @@ export async function scan(root: string = REPO_ROOT): Promise<KeyCreation[]> {
     const source = await Deno.readTextFile(`${root}/${path}`);
     // Parsing is exact but not free; text naming none of what is refused
     // settles most files without it.
-    if (!/ed25519|p-256|256v1|256r1|@noble/i.test(source)) continue;
+    if (!/ed25519|p-256|256v1|256r1|@noble|tweetnacl/i.test(source)) continue;
     for (const creation of keyCreations(source, path)) found.push(creation);
   }
   return found;
