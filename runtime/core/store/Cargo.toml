@@ -4,10 +4,6 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# The parent workspace can remove this declaration when it adds this member.
-[workspace]
-resolver = "3"
-
 [features]
 default = ["server"]
 server = ["dep:libsqlite3-sys", "dep:rusqlite", "dep:sha2"]
