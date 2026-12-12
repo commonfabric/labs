@@ -170,6 +170,10 @@ impl Fixture {
         result
     }
 
+    pub fn wake_for_read(&mut self) -> &OpenSpace<'static> {
+        self.life.open_for_read(0, |_| Ok(())).unwrap()
+    }
+
     pub fn wake(&mut self) -> &mut OpenSpace<'static> {
         self.life.open_space(0, |_| Ok(())).unwrap()
     }
@@ -245,7 +249,7 @@ impl Fixture {
         viewer: Viewer,
         indexed: bool,
     ) -> (Result<QueryOutput, Refusal>, Work, EvalCounters) {
-        let live = self.life.open_space(0, |_| Ok(())).unwrap();
+        let live = self.life.open_for_read(0, |_| Ok(())).unwrap();
         self.engine.read(
             live,
             view,

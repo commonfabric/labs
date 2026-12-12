@@ -128,14 +128,43 @@ impl<'journal> SpaceLifecycle<'journal> {
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
     ) -> Result<&mut OpenSpace<'journal>, WakeError> {
-        if self.open.is_none() {
+        self.wake(journal_bound, journal, true)
+    }
+
+    /// Opens a read lease under the same lock and restore checks as a writer.
+    /// The first mutable lease restarts the WAL and claims the writer epoch.
+    pub fn open_for_read(
+        &mut self,
+        journal_bound: IngressId,
+        journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
+    ) -> Result<&OpenSpace<'journal>, WakeError> {
+        Ok(self.wake(journal_bound, journal, false)?)
+    }
+
+    fn wake(
+        &mut self,
+        journal_bound: IngressId,
+        journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
+        writing: bool,
+    ) -> Result<&mut OpenSpace<'journal>, WakeError> {
+        if let Some(open) = &mut self.open {
+            if writing && let Head::Reading(head) = &open.head {
+                let writer = Self::start_writer(open.admission.store_mut(), self.descriptor.batch)?;
+                open.admission.store().finish_wake_accounting()?;
+                if writer.durable() != head {
+                    return Err(binding::Error::Format("Space moved during the read lease").into());
+                }
+                open.head = Head::Writing(writer);
+            }
+        } else {
             let mut store =
                 Store::open_locked(&self.descriptor.path, self.descriptor.generation, true)?;
-            #[cfg(all(test, unix))]
-            fault::wake("sequencer")?;
-            store.restart_wal_for_wake()?;
-            let sequencer = SequencerState::open(&mut store, self.descriptor.batch)?;
-            let image = image_at_head(sequencer.durable());
+            let head = if writing {
+                Head::Writing(Self::start_writer(&mut store, self.descriptor.batch)?)
+            } else {
+                Head::Reading(store.read_head()?)
+            };
+            let image = image_at_head(head.durable());
             let admission =
                 EventAdmission::open(store, self.descriptor.admission, journal_bound, journal)?;
             admission.store().finish_wake_accounting()?;
@@ -143,12 +172,19 @@ impl<'journal> SpaceLifecycle<'journal> {
             fault::wake("admission")?;
             self.open = Some(Box::new(OpenSpace {
                 admission,
-                sequencer,
+                head,
                 labels: None,
                 image,
             }));
         }
         Ok(self.open.as_deref_mut().expect("open space"))
+    }
+
+    fn start_writer(store: &mut Store, limits: BatchLimits) -> binding::Result<SequencerState> {
+        #[cfg(all(test, unix))]
+        fault::wake("sequencer")?;
+        store.restart_wal_for_wake()?;
+        SequencerState::open(store, limits)
     }
 
     /// Parks an idle space. After checkpointing, the host persists its next
@@ -172,20 +208,34 @@ impl<'journal> SpaceLifecycle<'journal> {
     }
 }
 
+enum Head {
+    Reading(SpacePositions),
+    Writing(SequencerState),
+}
+
+impl Head {
+    fn durable(&self) -> &SpacePositions {
+        match self {
+            Self::Reading(head) => head,
+            Self::Writing(state) => state.durable(),
+        }
+    }
+}
+
 /// A lease on a space's live components. Request snapshots and image roots
 /// are scoped to the lease so all connections and caches can close on park.
 pub struct OpenSpace<'journal> {
     // The writer lock lives in admission's store and outlasts the caches.
     image: MemoryImage,
     labels: Option<LabelStore>,
-    sequencer: SequencerState,
+    head: Head,
     admission: EventAdmission<'journal>,
 }
 
 impl OpenSpace<'_> {
     /// Returns positions visible to requests and acknowledgments.
     pub fn durable(&self) -> &SpacePositions {
-        self.sequencer.durable()
+        self.head.durable()
     }
 
     /// Takes observed work, including WAL validation and checkpoint work on wake.
@@ -219,7 +269,7 @@ impl OpenSpace<'_> {
     /// Installs a plan through the store that holds this space's writer lock.
     pub fn install_plan(&mut self, plan: &ExecutablePlan) -> binding::Result<()> {
         self.admission.store_mut().install_plan(plan)?;
-        self.image = image_at_head(self.sequencer.durable());
+        self.image = image_at_head(self.head.durable());
         Ok(())
     }
 
@@ -252,8 +302,11 @@ impl OpenSpace<'_> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: BatchOptions<'_>,
     ) -> binding::Result<BatchReport> {
+        let Head::Writing(sequencer) = &mut self.head else {
+            return Err(binding::Error::Format("Submission needs a writer lease"));
+        };
         self.admission.commit_queued(events, |store, events| {
-            Sequencer::resume(store, &mut self.sequencer).submit_with_image(
+            Sequencer::resume(store, sequencer).submit_with_image(
                 events,
                 handler,
                 options,
@@ -322,5 +375,57 @@ impl SpaceLifecycle<'_> {
         self.park(schedule, record)?;
         release();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn epoch(space: &OpenSpace<'_>) -> u64 {
+        space
+            .read(|snapshot| crate::log::meta(snapshot.db(), "writer_epoch"))
+            .unwrap()
+            .0
+    }
+
+    #[test]
+    fn read_leases_keep_the_durable_epoch_until_the_first_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("read-lease");
+        let mut life = SpaceLifecycle::new(ParkedSpace::new(&path));
+        let initial = life.open_space(0, |_| Ok(())).unwrap();
+        let head = initial.durable().clone();
+        let before = epoch(initial);
+        life.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
+        for _ in 0..2 {
+            let read = life.open_for_read(0, |_| Ok(())).unwrap();
+            assert_eq!(read.durable(), &head);
+            assert_eq!(epoch(read), before);
+            let work = read.take_work();
+            assert_eq!(
+                (work.transactions, work.bytes_written, work.syncs),
+                (0, 0, 0)
+            );
+            assert!(matches!(
+                Store::open(&path),
+                Err(binding::Error::SpaceLocked)
+            ));
+        }
+        #[cfg(unix)]
+        {
+            fault::fail_wake("sequencer");
+            assert!(life.open_space(0, |_| Ok(())).is_err());
+            let read = life.open_for_read(0, |_| Ok(())).unwrap();
+            assert_eq!(epoch(read), before);
+        }
+        for _ in 0..2 {
+            let write = life.open_space(0, |_| Ok(())).unwrap();
+            assert_eq!(write.durable(), &head);
+            assert_eq!(epoch(write), before + 1);
+        }
+        life.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
+        let read = life.open_for_read(0, |_| Ok(())).unwrap();
+        assert_eq!(epoch(read), before + 1);
     }
 }

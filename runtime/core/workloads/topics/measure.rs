@@ -172,9 +172,10 @@ impl BoardCase {
     fn sample(&mut self, sample: usize) {
         let board = &mut self.board;
         let started = Instant::now();
-        let wake = board.wake().take_work();
+        let wake = board.wake_for_read().take_work();
         let work = combined(wake, read_window(board, READER));
         self.series[0].push(started, work);
+        assert_eq!((work.syncs, work.full_syncs), (0, 0));
 
         board.accepted(&[title(
             board.topics[self.topics - 1],
@@ -297,7 +298,7 @@ fn emit_board_diagnostics(cases: &[BoardCase]) {
                 json!({
                     "kind":"diagnostic", "operation":"activity_window", "read":phase, "axis":axis,
                     "sizes": SIZES, "median_rows_pages_bytes": counts, "median_ms":median_ms,
-                    "candidate":"ordered_page: visibility-key range followed by SQLite row fetches",
+                    "candidate":"ordered_page: covering visibility and order index",
                 })
             );
         }

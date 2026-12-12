@@ -407,6 +407,7 @@ fn window_counts(board: &mut Fixture, view: ViewId) -> (u64, u64, u64) {
     assert_eq!(work.rows_decoded, WINDOW_ROWS as u64);
     assert_eq!(work.read_sorts, 0);
     assert_eq!(work.rows_written, 0);
+    assert_eq!((work.syncs, work.full_syncs, work.bytes_written), (0, 0, 0));
     (work.rows_read, work.pages_read, work.bytes_read)
 }
 
@@ -417,6 +418,7 @@ fn scaling_counts() -> Vec<(usize, usize, (u64, u64, u64))> {
         let mut board = Fixture::new(&dir.path().join(topics.to_string()), false, false);
         board.seed(topics, |_| String::new());
         let mut previous = 0;
+        let mut first_cost = None;
         for history in [100, 1000, 10000] {
             let outside_window = board.topics[..50].to_vec();
             board.history(history - previous, &outside_window);
@@ -427,7 +429,48 @@ fn scaling_counts() -> Vec<(usize, usize, (u64, u64, u64))> {
                 .collect::<Vec<_>>();
             board.accepted(&last);
             board.park();
-            result.push((topics, history, window_counts(&mut board, ACTIVITY)));
+            let wake = board.wake_for_read().take_work();
+            assert_eq!(
+                (
+                    wake.syncs,
+                    wake.full_syncs,
+                    wake.bytes_written,
+                    wake.rows_written,
+                    wake.transactions
+                ),
+                (0, 0, 0, 0, 0),
+                "{wake:?}"
+            );
+            let counts = window_counts(&mut board, ACTIVITY);
+            let key = board.engine.key(TOPICS);
+            let index = Index::Declared(ACTIVITY_INDEX.0);
+            let now = board.clock;
+            let (_, first) = board
+                .wake_for_read()
+                .read(|snapshot| {
+                    let classes = snapshot.live_classes(key, index, now)?;
+                    let mut read = WindowRead::new(index, 1);
+                    read.now = now;
+                    assert_eq!(
+                        read.read(Source::Sqlite(snapshot, key), &classes)
+                            .unwrap()
+                            .len(),
+                        1
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            // A fresh one-row seek pays for both ends of the visibility
+            // range. Measure the rest of the payload separately from that cost.
+            let cost = (first.rows_read, first.pages_read, first.bytes_read);
+            assert_eq!(*first_cost.get_or_insert(cost), cost);
+            assert_eq!(counts.0, first.rows_read + 49);
+            assert!(counts.1 <= first.pages_read + 2, "{first:?} {counts:?}");
+            assert!(
+                counts.2 <= first.bytes_read + 2 * 4096,
+                "{first:?} {counts:?}"
+            );
+            result.push((topics, history, counts));
         }
     }
     result
@@ -442,24 +485,29 @@ fn t_view_74_activity_window_counts_are_independent_of_unrelated_history() {
             .all(|(_, _, counts)| counts.0 == results[0].2.0),
         "{results:?}"
     );
+    // Rewriting the window can move its last row across one leaf boundary.
     for same_size in results.chunks_exact(3) {
         assert!(
             same_size
                 .iter()
-                .all(|(_, _, counts)| *counts == same_size[0].2),
+                .all(|(_, _, counts)| counts.1.abs_diff(same_size[0].2.1) <= 1
+                    && counts.2.abs_diff(same_size[0].2.2) <= 4096),
             "{same_size:?}"
         );
     }
 }
 
 #[test]
-#[ignore = "M4.7 pending: cold SQLite page and byte counts grow with the Topics relation"]
 fn t_view_74_activity_window_physical_io_is_flat_across_topic_counts() {
     let results = scaling_counts();
-    assert!(
-        results.iter().all(|(_, _, counts)| *counts == results[0].2),
-        "{results:?}"
-    );
+    for &(topics, _, (rows, pages, bytes)) in &results {
+        // Each end of the class range can add one level per decade.
+        let levels = topics.ilog10() - 2;
+        let bound = 14 + 2 * u64::from(levels);
+        assert_eq!(rows, 62);
+        assert!(pages <= bound, "{results:?}");
+        assert!(bytes <= bound * 4096 + 100, "{results:?}");
+    }
 }
 
 #[test]

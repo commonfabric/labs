@@ -1,4 +1,4 @@
-//! Reads class-led windows and stores one copy of each field value.
+//! Reads class-led windows and stores rows with their visibility keys.
 
 #![forbid(unsafe_code)]
 
@@ -164,6 +164,66 @@ impl Seek {
                 .chain([integer(limit as i64)]),
         )
     }
+}
+
+/// Covers forward stored windows with the encoded row after the complete
+/// order key. All columns participate in the same atomic SQLite row update.
+/// Large fields use the same external blob slots as the primary table.
+pub(super) fn cover_windows(
+    db: &Database,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    relation: RelationKey,
+    schema: &Schema,
+) -> Result<()> {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let table = table(relation);
+    for (&id, definition) in &plan.relations[&relation.relation].indexes {
+        let IndexDef::Ordered { keys } = definition else {
+            continue;
+        };
+        if !plan.queries.values().any(|query| {
+            query.nodes.iter().any(|node| {
+                let Operator::Window { from, spec } = &node.operator else {
+                    return false;
+                };
+                let input = query.nodes.get(from.node.0 as usize);
+                spec.order == *keys
+                    && matches!(
+                        input.map(|n| &n.operator),
+                        Some(Operator::Scan { relation: source }) if *source == relation.relation
+                    )
+            })
+        }) {
+            continue;
+        }
+        let name = index_name(Index::Declared(id.0));
+        let physical = physical_index(&table, &name, false);
+        let access = &schema.indexes[&name];
+        let order = schema.order(access, false, 0);
+        let visibility = format!("v_{name}");
+        let mut payload = schema.value_columns();
+        payload.retain(|column| {
+            column != "id"
+                && column != &visibility
+                && !access
+                    .keys
+                    .iter()
+                    .any(|&(key, _)| schema.column(key).1 == *column)
+        });
+        let ddl = format!(
+            "CREATE INDEX {physical} ON {table} (v_{name}, {order}, {})",
+            payload.join(", ")
+        );
+        let current = db.query(
+            "SELECT sql FROM sqlite_schema WHERE type='index' AND name=?",
+            [&physical],
+            |row| row.get::<_, String>(0),
+        )?;
+        if current.first() != Some(&ddl) {
+            db.batch(&format!("DROP INDEX {physical}; {ddl}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn window_query<'a>(
