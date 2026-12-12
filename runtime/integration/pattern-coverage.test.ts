@@ -301,14 +301,16 @@ test("the process's own runtimes' hits are written when asked", async () => {
 
 test("the merged report is one the lane accepts", async () => {
   // A lane refuses a runner's report naming a file the checkout does not
-  // hold, so a mounted module's record and a vanished file's are left out.
+  // hold, so a mounted module's record is left out. The collector is the
+  // process's own and outlives this test, so it is given no record of a
+  // vanished file, which every later report would warn about; the runner's
+  // own tests cover that case.
   const real = "/system/favorites-manager/favorites-manager.tsx";
   const mounted = "/~cf/abc123/main.tsx";
-  const gone = "/apps/no-such-pattern/main.tsx";
   const warnings = await collectingWarnings(async (dir) => {
     const own = patternCoverageCollector();
     assert(own !== undefined, "a run that collects has a collector");
-    for (const fileName of [real, mounted, gone]) {
+    for (const fileName of [real, mounted]) {
       own.registerSpan({ ...span(fileName), id: 9 });
       own.hit(fileName, 9);
     }
@@ -319,9 +321,8 @@ test("the merged report is one the lane accepts", async () => {
       .split("\n").filter((line) => line.startsWith("SF:"));
     assert(named.includes(`SF:patterns${real}`));
     assert(!named.some((line) => line.includes("abc123")));
-    assert(!named.some((line) => line.includes("no-such-pattern")));
   });
-  assert(warnings.some((warning) => warning.includes("no-such-pattern")));
+  assertEquals(warnings, []);
 });
 
 test("a run that collects no coverage writes nothing when asked", async () => {
