@@ -47,7 +47,8 @@ interface Input {
   query: PerSession<string>;
 }
 
-export default pattern<Input>(({ recipes, query }) => {
+export default pattern((state: PatternState<Input>) => {
+  const { recipes, query } = state;
   // By words: the recipes that hold every word of the query, best first.
   const byWords = searchText(recipes, query, {
     fields: (r) => [r.name, r.method],
@@ -420,7 +421,8 @@ interface Input {
   query: PerSession<string>;
 }
 
-export default pattern<Input>(({ notes, room, query }) => {
+export default pattern((state: PatternState<Input>) => {
+  const { notes, room, query } = state;
   // A filter by equality with a parameter, and a map of each row alone:
   // the notes' index, read in the parts of this room.
   const inRoom = searchText(
