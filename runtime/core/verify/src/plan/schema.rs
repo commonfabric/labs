@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 pub(super) type Fields = PlanTable<FieldId, FieldType>;
 

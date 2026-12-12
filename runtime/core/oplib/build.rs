@@ -9,7 +9,7 @@ fn main() {
     const TOKENIZER: &str = "../../../base/pattern-language/src/tokenizer.ts";
     println!("cargo:rerun-if-changed={UCD}");
     println!("cargo:rerun-if-changed={TOKENIZER}");
-    #[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+    #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
     compact::generate();
 
     let data: Value = serde_json::from_str(&fs::read_to_string(UCD).unwrap()).unwrap();
@@ -91,6 +91,6 @@ fn reference_ranges<const N: usize>(source: &str, name: &str) -> Vec<[u32; N]> {
     ranges.to_vec()
 }
 
-#[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+#[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 #[path = "build/compact.rs"]
 mod compact;

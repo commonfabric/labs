@@ -24,19 +24,39 @@ use schema::Schema;
 
 type Check<T = ()> = Result<T, PlanRejection>;
 
-#[cfg(test)]
-macro_rules! discard_type {
-    ($ty:ty) => {
-        _
-    };
-}
-
 macro_rules! rejections {
     ($($variant:ident $(($($field:ty),+))?,)*) => {
-        /// The rule that prevented admission of a compiled-row plan.
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum PlanRejection {
-            $($variant $(($($field),+))?,)*
+        commonfabric_core_oplib::select_build! {
+            browser {
+                /// The rejected rule. Browser replies omit diagnostic payloads.
+                #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+                pub enum PlanRejection {
+                    $($variant,)*
+                }
+
+                // Accept the same typed arguments as the full constructors so
+                // both builds check the same rules in the same order.
+                #[allow(non_snake_case)]
+                pub(crate) mod reasons {
+                    use super::*;
+                    pub(crate) use PlanRejection::*;
+
+                    $($(
+                        pub(crate) fn $variant($(_: $field),+) -> PlanRejection {
+                            PlanRejection::$variant
+                        }
+                    )?)*
+                }
+            }
+            full {
+                /// The rule that prevented admission of a compiled-row plan.
+                #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+                pub enum PlanRejection {
+                    $($variant $(($($field),+))?,)*
+                }
+
+                pub(crate) use PlanRejection as reasons;
+            }
         }
 
         #[cfg(test)]
@@ -45,7 +65,7 @@ macro_rules! rejections {
 
             fn rule(self) -> &'static str {
                 match self {
-                    $(Self::$variant $(( $(discard_type!($field)),+ ))? => stringify!($variant),)*
+                    $(Self::$variant { .. } => stringify!($variant),)*
                 }
             }
         }
@@ -143,10 +163,10 @@ rejections! {
 impl From<CodecError> for PlanRejection {
     fn from(value: CodecError) -> Self {
         match value {
-            CodecError::FunctionLocalType(ty) => Self::StoredNull(ty),
+            CodecError::FunctionLocalType(ty) => reasons::StoredNull(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
-            other => Self::Encoding(other),
+            other => reasons::Encoding(other),
         }
     }
 }
@@ -359,7 +379,7 @@ pub fn verify_plan_with_imports<'a>(
 fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifacts> {
     require(
         plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
-        PlanRejection::UnsupportedExecutionProfile(plan.header.execution_profile),
+        reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
     let mut schema = Schema::new(plan, imports)?;
     let regexes = schema.constants()?;

@@ -1,6 +1,6 @@
 //! Interfaces, bindings, templates, and portable label references.
 
-use super::{PlanRejection::*, effects::*, query::QueryCheck, *};
+use super::{effects::*, query::QueryCheck, reasons::*, *};
 
 #[derive(Clone, Copy)]
 enum LabelParameters<'a> {

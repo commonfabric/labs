@@ -1,6 +1,6 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 impl<'a> Schema<'a> {
     pub fn imported(&self, hash: PlanHash) -> Check<&'a ExecutablePlan> {

@@ -4,7 +4,7 @@ use commonfabric_core_oplib::profile::{self, Regex, Shape};
 
 pub use commonfabric_core_oplib::profile::BootstrapLibraryOp;
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 /// SHA-256 of the versioned profile name `commonfabric.compiled-row.bootstrap.v1`.
 pub const BOOTSTRAP_EXECUTION_PROFILE: ProfileHash = ProfileHash([

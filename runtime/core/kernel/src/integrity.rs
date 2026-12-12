@@ -1,13 +1,18 @@
 //! Resolved atom patterns and verified derivations for integrity floors.
 
+#[cfg(any(feature = "serde", test))]
 use serde::Deserialize;
 
 use crate::{Atom, ExternalIngest, IngestKind, IntegrityAtom, RuntimeEnvironment};
 
 /// An integrity requirement after the caller has resolved any policy variables.
 /// A missing field imposes no pattern constraint on that field.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(
+    any(feature = "serde", test),
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
 pub enum IntegrityPattern {
     PolicyCertified {
         policy_id: Option<String>,
@@ -37,24 +42,30 @@ pub enum IntegrityPattern {
 }
 
 /// Field constraints on a pinned fetch source.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct PinnedSourcePattern {
     pub url: Option<String>,
     pub commit_sha: Option<String>,
 }
 
 /// A claim reached by an exchange rule or the acting principal's trust closure.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(
+    any(feature = "serde", test),
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
 pub enum DerivedIntegrity {
     Atom(IntegrityAtom),
     Concept(String),
 }
 
 /// One verified derivation from an exact, carried witness.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct IntegrityDerivation {
     pub witness: IntegrityAtom,
     pub conclusion: DerivedIntegrity,

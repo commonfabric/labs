@@ -195,7 +195,7 @@ impl<K: Ord, V> PlanMap<K, V> {
     }
 
     /// Sorts decoded entries by key and rejects duplicate keys.
-    pub(super) fn from_unique(mut entries: Vec<(K, V)>) -> Option<Self> {
+    pub fn from_unique(mut entries: Vec<(K, V)>) -> Option<Self> {
         sort_entries(&mut entries);
         if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;

@@ -1,8 +1,8 @@
 //! Conservative label bounds for verified functions and their observations.
 
 use super::{
-    PlanRejection::*,
     flows::{Flows, Join},
+    reasons::*,
     *,
 };
 

@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "serde", test, not(target_arch = "wasm32")))]
 use serde::{Deserialize, Serialize};
 
 pub mod clearance;
@@ -10,6 +11,8 @@ pub mod dictionary;
 mod factored;
 pub mod flows;
 mod integrity;
+#[cfg(any(target_arch = "wasm32", test))]
+mod order;
 pub mod ref_writes;
 pub mod trusted;
 
@@ -26,9 +29,25 @@ pub use integrity::{
     PinnedSourcePattern, integrity_satisfies_floor,
 };
 
+/// Canonicalizes a set of label components under its derived order.
+fn sort_unique<T: Ord>(values: &mut Vec<T>) {
+    #[cfg(target_arch = "wasm32")]
+    order::sort(values);
+    #[cfg(not(target_arch = "wasm32"))]
+    values.sort_unstable();
+    values.dedup();
+}
+
 /// Supported confidentiality and principal atoms from the pinned specification.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case")
+)]
 pub enum Atom {
     User(String),
     Service(String),
@@ -39,16 +58,32 @@ pub enum Atom {
 }
 
 /// Standard runtime principal environments from §4.1.2.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)
+)]
 pub enum RuntimeEnvironment {
     Local {
         device_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         platform: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         app_id: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         attestation: Option<String>,
     },
     Confidential {
@@ -59,9 +94,15 @@ pub enum RuntimeEnvironment {
     },
     Server {
         operator: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         image_hash: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         attestation: Option<String>,
     },
 }
@@ -73,17 +114,30 @@ pub type Clause = Vec<Atom>;
 pub type Confidentiality = Vec<Clause>;
 
 /// Integrity witnesses supported by the current kernel.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
 pub enum IntegrityAtom {
     PolicyCertified {
         policy_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         enforcer: Option<Atom>,
     },
     AuthoredBy {
         sender: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(
+            any(feature = "serde", test, not(target_arch = "wasm32")),
+            serde(skip_serializing_if = "Option::is_none")
+        )]
         message_id: Option<String>,
     },
     ExternalIngest(ExternalIngest),
@@ -98,8 +152,15 @@ pub enum IntegrityAtom {
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(untagged, deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(untagged, deny_unknown_fields)
+)]
 pub enum ExternalIngest {
     Channel {
         channel: String,
@@ -116,23 +177,44 @@ pub enum ExternalIngest {
 }
 
 /// The discriminator on a pinned fetch receipt.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(rename_all = "snake_case")
+)]
 pub enum IngestKind {
     Fetch,
 }
 
 /// The exact source revision observed by a fetch boundary.
-#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(deny_unknown_fields)
+)]
 pub struct PinnedSource {
     pub url: String,
     pub commit_sha: String,
 }
 
 /// A confidentiality conjunction and a set of integrity witnesses.
-#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    derive(Deserialize, Serialize)
+)]
+#[cfg_attr(
+    any(feature = "serde", test, not(target_arch = "wasm32")),
+    serde(deny_unknown_fields)
+)]
 pub struct Label {
     pub confidentiality: Confidentiality,
     pub integrity: Vec<IntegrityAtom>,
