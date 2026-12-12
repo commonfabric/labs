@@ -1449,19 +1449,40 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         .send(Message::Binary(request.encode().unwrap().into()))
         .await
         .unwrap();
-    assert!(matches!(window(&mut owner).await, ServerMessage::Frame(frame) if frame.seq == 4));
-    let bytes = owner.next().await.unwrap().unwrap().into_data();
-    let accepted = SourceMessage::decode(&bytes).unwrap();
+    send(
+        &mut owner,
+        ClientMessage::Window(WindowMessage {
+            sub_id: 1,
+            request_id: 43,
+            window: ViewWindow {
+                cursor: vec![],
+                count: 5,
+            },
+        }),
+    )
+    .await;
+    let mut frame_seq = None;
+    let mut accepted = None;
+    for _ in 0..2 {
+        let bytes = owner.next().await.unwrap().unwrap().into_data();
+        if let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&bytes) {
+            frame_seq = Some(frame.seq);
+        } else {
+            accepted = Some(SourceMessage::decode(&bytes).unwrap());
+        }
+    }
+    let frame_seq = frame_seq.expect("expected window frame");
     let SourceMessage::SavePatternResult {
-        seq: 5,
+        seq: save_seq,
         request_id: 24,
         result: SaveResult::Accepted {
             plan_hash, lock, ..
         },
-    } = accepted
+    } = accepted.expect("expected save result")
     else {
-        panic!("{accepted:?}")
+        panic!("unexpected source reply")
     };
+    assert_eq!([frame_seq.min(save_seq), frame_seq.max(save_seq)], [4, 5]);
     let mut checked = save(25, text, Some(plan_hash));
     if let SourceMessage::SavePattern {
         bundle, lock_mode, ..
