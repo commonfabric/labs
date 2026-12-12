@@ -107,13 +107,21 @@ describe("main()", () => {
   });
 
   it("prints `piece setsrc --json`'s `invalid-arguments` object once for arguments its handler refuses", async () => {
-    // The handler prints the object and throws the usage error on, and the
-    // parser's error handler meets that same error afterwards.
+    // The handler refuses the value, prints the object and throws the usage
+    // error on, and the parser's error handler meets that same error
+    // afterwards. The command line itself parses. The handler writes to
+    // stdout directly and the parser's handler through `console.log`, so
+    // both are read, as one stream.
 
     const log = console.log;
+    const writeSync = Deno.stdout.writeSync;
     const stdout: string[] = [];
     console.log = (...args: unknown[]) => {
       stdout.push(args.map(String).join(" "));
+    };
+    Deno.stdout.writeSync = (bytes: Uint8Array) => {
+      stdout.push(new TextDecoder().decode(bytes).trimEnd());
+      return bytes.length;
     };
     const exits: number[] = [];
     try {
@@ -121,9 +129,8 @@ describe("main()", () => {
         "piece",
         "setsrc",
         "--json",
-        "--no-index-version",
-        "--version-description",
-        "a description",
+        "--version-origin",
+        "wrong",
         "main.tsx",
       ], {
         exit: (code) => {
@@ -132,13 +139,14 @@ describe("main()", () => {
       });
     } finally {
       console.log = log;
+      Deno.stdout.writeSync = writeSync;
     }
 
     expect(exits).toEqual([1]);
     expect(stdout).toHaveLength(1);
     const printed = JSON.parse(stdout[0]);
     expect(printed.code).toBe("invalid-arguments");
-    expect(printed.message).toContain("--no-index-version");
+    expect(printed.message).toContain("--version-origin takes `agent`");
   });
 
   it("ends 0 when the command left the default", async () => {
