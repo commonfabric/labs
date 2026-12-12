@@ -4719,6 +4719,9 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
 #[path = "execution/static_derivations.rs"]
 mod static_derivations;
 
+#[path = "execution/application_support.rs"]
+mod application_support;
+
 #[path = "execution/slots.rs"]
 mod slots;
 
