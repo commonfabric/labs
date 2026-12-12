@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { stub } from "@std/testing/mock";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -8,6 +9,7 @@ import {
   decodeDebugFrame,
   decodeExecutablePlan,
   decodePlan,
+  deriveSiteId,
   encodeDebugFrame,
   encodeExecutablePlan,
   encodePlan,
@@ -15,12 +17,15 @@ import {
   type Literal,
   type LockDeclarations,
   parsePlanLock,
+  PlanCodecError,
   type PlanLock,
+  PlanLockAmbiguityError,
   PlanLockChangeError,
   reconcilePlanLock,
   serializePlanLock,
   type TypeDef,
 } from "../src/plan/mod.ts";
+import { text as wireText, utf8, Writer } from "../src/plan/wire.ts";
 
 // Seed 0 of ir::plan::tests::generated_plan at 4dfc58e3c2. The Rust
 // encode_executable, plan_hash, and encode_plan functions produced these bytes.
@@ -341,6 +346,16 @@ describe("plan-codec", () => {
         .toThrow("InvalidInteger");
     });
 
+    it("reports a truncated `u32` at the first missing byte", () => {
+      const header = RUST_EXECUTABLE.subarray(0, 5);
+      for (const length of [1, 4, 5]) {
+        const bytes = concat(header, new Uint8Array(length).fill(0x80));
+        expect(() => decodeExecutablePlan(bytes)).toThrow(
+          new PlanCodecError("UnexpectedEnd", bytes.length),
+        );
+      }
+    });
+
     it("orders maps and sets by the complete encoded key", () => {
       const base = emptyPlan();
       const bytes = encodeExecutablePlan({
@@ -460,6 +475,31 @@ describe("plan-codec", () => {
       }
     });
 
+    it("decodes surrogate-heavy text and validates code points across chunk boundaries", () => {
+      const value = "\ud800".repeat(2 ** 19) +
+        "\u{10000}a\udc00\ufeff\ud800\ud800".repeat(2 ** 10);
+      const bytes = withLiteral({ variant: "String" }, {
+        variant: "String",
+        value,
+      });
+      expect(decodeExecutablePlan(bytes).constants[0]).toMatchObject({
+        value: { variant: "String", value },
+      });
+
+      const boundary = "a".repeat(4093);
+      const valid = withLiteral({ variant: "String" }, {
+        variant: "String",
+        value: boundary + "\ud800xyz",
+      });
+      const payloadStart = LITERAL_TAG + 3;
+      const invalid = replace(valid, payloadStart + 4096, 3, [
+        0xed,
+        0xb0,
+        0x80,
+      ]);
+      expect(() => decodeExecutablePlan(invalid)).toThrow("InvalidText");
+    });
+
     it("requires strict UTF-8 and the correct debug hash", () => {
       const debug = decodeDebugFrame(RUST_DEBUG, RUST_PLAN_HASH);
       expect(() =>
@@ -492,6 +532,50 @@ describe("plan-codec", () => {
       const bom = { ...debug, compilerVersion: "\ufeff1.0" };
       const encoded = encodeDebugFrame(bom, RUST_PLAN_HASH);
       expect(decodeDebugFrame(encoded.bytes, RUST_PLAN_HASH)).toEqual(bom);
+    });
+
+    it("parses and verifies shared frames from the same byte snapshot", () => {
+      const full = concat(RUST_EXECUTABLE, RUST_DEBUG);
+      const shared = new Uint8Array(
+        new SharedArrayBuffer(full.length + 2),
+        1,
+        full.length,
+      );
+      shared.set(full);
+      const decodeText = TextDecoder.prototype.decode;
+      const plan = (() => {
+        using _decode = stub(TextDecoder.prototype, "decode", function (
+          this: TextDecoder,
+          ...args: Parameters<TextDecoder["decode"]>
+        ) {
+          const decoded = decodeText.apply(this, args);
+          shared[0] = 0;
+          shared[RUST_EXECUTABLE.length + 2] = 0;
+          return decoded;
+        });
+        return decodePlan(shared);
+      })();
+      expect(shared[0]).toBe(0);
+      expect(encodePlan(plan).bytes).toEqual(full);
+    });
+
+    it("verifies a standalone shared debug frame against its parsed bytes", () => {
+      const shared = new Uint8Array(new SharedArrayBuffer(RUST_DEBUG.length));
+      shared.set(RUST_DEBUG);
+      const decodeText = TextDecoder.prototype.decode;
+      const debug = (() => {
+        using _decode = stub(TextDecoder.prototype, "decode", function (
+          this: TextDecoder,
+          ...args: Parameters<TextDecoder["decode"]>
+        ) {
+          const decoded = decodeText.apply(this, args);
+          shared[2] = 0;
+          return decoded;
+        });
+        return decodeDebugFrame(shared, RUST_PLAN_HASH);
+      })();
+      expect(shared[2]).toBe(0);
+      expect(debug.compilerVersion).toBe("1.0");
     });
 
     it("preserves signed zeros and canonicalizes only binary64 NaN", () => {
@@ -687,6 +771,10 @@ describe("plan-codec", () => {
       expect(() => decodeExecutablePlan(new Uint8Array(maxBytes + 1)))
         .toThrow("LimitExceeded");
       expect(() =>
+        decodePlan(new Uint8Array(new SharedArrayBuffer(maxBytes + 1)))
+      )
+        .toThrow("LimitExceeded");
+      expect(() =>
         withLiteral({ variant: "Bytes" }, {
           variant: "Bytes",
           value: new Uint8Array(maxBytes),
@@ -704,6 +792,30 @@ describe("plan-codec", () => {
           types: Array.from({ length: 65_537 }, () => ({ variant: "Unit" })),
         })
       ).toThrow("LimitExceeded");
+    });
+
+    it("checks text bytes and their length prefix before encoding", () => {
+      const maxBytes = 16 * 1024 * 1024;
+      const writer = new Writer();
+      const almostFull = new Writer();
+      almostFull.bytes(new Uint8Array(maxBytes - 3));
+      const unexpectedEncoding = () => {
+        throw new Error("Text encoder reached for over-limit input");
+      };
+      using _encode = stub(TextEncoder.prototype, "encode", unexpectedEncoding);
+      using _encodeInto = stub(
+        TextEncoder.prototype,
+        "encodeInto",
+        unexpectedEncoding,
+      );
+      expect(() =>
+        wireText.write(writer, "\ud800".repeat(Math.ceil(maxBytes / 3)))
+      )
+        .toThrow("LimitExceeded at byte 0");
+      expect(() => utf8.write(almostFull, "éa"))
+        .toThrow(`LimitExceeded at byte ${maxBytes - 3}`);
+      expect(writer.position).toBe(0);
+      expect(almostFull.position).toBe(maxBytes - 3);
     });
 
     it("counts active records and variants toward the same nesting limit", () => {
@@ -836,9 +948,57 @@ describe("plan-codec", () => {
         emit(original, declarations),
       );
       expect(original.fields[original.relations.active.orders].active.amount)
-        .toBe(
+        .not.toBe(
           original.fields[original.relations.active.customers].active.amount,
         );
+    });
+
+    it("derives fresh IDs from the lineage, namespace, and path", () => {
+      const fresh = (lineage: string, paths: readonly string[]) =>
+        reconcilePlanLock(createPlanLock(lineage), {
+          relations: [],
+          handlers: paths,
+          views: ["orders/save"],
+        }, { updateLock: true }).lock;
+      const first = fresh(lineage, ["orders/save"]);
+      const id = first.handlers.active["orders/save"];
+      expect(id).toBeGreaterThan(0);
+      expect(id).toBeLessThanOrEqual(0xffff_ffff);
+      expect(id).not.toBe(first.views.active["orders/save"]);
+      expect(id).not.toBe(
+        fresh(lineage, ["orders/submit"]).handlers.active["orders/submit"],
+      );
+      expect(id).not.toBe(
+        fresh("22".repeat(32), ["orders/save"]).handlers.active["orders/save"],
+      );
+      expect(id).toBe(
+        fresh(lineage, ["a/remove", "orders/save"]).handlers
+          .active["orders/save"],
+      );
+    });
+
+    it("derives 32-byte wire site IDs that follow renames in the lock", () => {
+      const before = initialLock();
+      const from = "orders/row/create";
+      const to = "orders/row/insert";
+      const other = "orders/summaries/group";
+      const site = deriveSiteId(before, from);
+      const { lock: renamed } = reconcilePlanLock(before, {
+        ...declarations,
+        derivedSites: [to, other],
+      }, { updateLock: true, renames: [{ kind: "derivedSites", from, to }] });
+      expect(site).toHaveLength(32);
+      expect(site).not.toEqual(deriveSiteId(before, other));
+      expect(deriveSiteId(parsePlanLock(serializePlanLock(renamed)), to))
+        .toEqual(site);
+      expect(() => deriveSiteId(renamed, from)).toThrow("PLAN-12 missing site");
+
+      const source = decodeExecutablePlan(RUST_EXECUTABLE);
+      const bytes = encodeExecutablePlan({
+        ...source,
+        subPlans: new Map([[0, { ...source.subPlans.get(0)!, site }]]),
+      }).bytes;
+      expect(decodeExecutablePlan(bytes).subPlans.get(0)?.site).toEqual(site);
     });
 
     it("requires an explicit update and retains IDs across author-directed renames", () => {
@@ -881,7 +1041,40 @@ describe("plan-codec", () => {
       expect(lock.fields[id].retired).toEqual([]);
     });
 
-    it("retires removed IDs permanently within each namespace", () => {
+    it("requires an explicit rename or retirement when fields disappear and appear together", () => {
+      const { lock: before } = reconcilePlanLock(createPlanLock(lineage), {
+        relations: [{ name: "items", fields: ["price"] }],
+      }, { updateLock: true });
+      const relationId = before.relations.active.items;
+      const id = before.fields[relationId].active.price;
+      const scope = { kind: "fields", relationId } as const;
+      const changed = { relations: [{ name: "items", fields: ["cost"] }] };
+      try {
+        reconcilePlanLock(before, changed, { updateLock: true });
+        throw new Error("Expected a lock ambiguity");
+      } catch (error) {
+        if (!(error instanceof PlanLockAmbiguityError)) throw error;
+        expect(error.removed).toEqual([{ ...scope, name: "price", id }]);
+        expect(error.added).toEqual(["cost"]);
+        expect(error.message).toContain("`renames` to retain IDs or `retire`");
+      }
+      const { lock: renamed } = reconcilePlanLock(before, changed, {
+        updateLock: true,
+        renames: [{ ...scope, from: "price", to: "cost" }],
+      });
+      expect(renamed.fields[relationId].active.cost).toBe(id);
+      expect(renamed.fields[relationId].retired).toEqual([]);
+
+      const { lock: replaced } = reconcilePlanLock(before, changed, {
+        updateLock: true,
+        retire: [{ ...scope, name: "price" }],
+      });
+      expect(replaced.fields[relationId].active.cost).not.toBe(id);
+      expect(replaced.fields[relationId].retired).toEqual([id]);
+      expect(before.fields[relationId].active.price).toBe(id);
+    });
+
+    it("reserves retired IDs when declarations return", () => {
       const before = initialLock();
       const retained = before.relations.active.orders;
       const removed = before.relations.active.customers;
@@ -892,14 +1085,20 @@ describe("plan-codec", () => {
         ...declarations,
         relations: relation(["amount", "currency"]),
         derivedSites: ["orders/summaries/group", "orders/adjust/create"],
-      }, { updateLock: true });
+      }, {
+        updateLock: true,
+        retire: [
+          { kind: "fields", relationId: retained, name: "quantity" },
+          { kind: "derivedSites", name: "orders/row/create" },
+        ],
+      });
       const quantity = before.fields[retained].active.quantity;
       expect(after.relations.retired).toEqual([removed]);
       expect(after.fields[removed].retired).toEqual([
         before.fields[removed].active.amount,
       ]);
       expect(after.fields[retained].retired).toEqual([quantity]);
-      expect(after.fields[retained].active.currency).toBe(quantity + 1);
+      expect(after.fields[retained].active.currency).not.toBe(quantity);
       expect(after.derivedSites.active["orders/summaries/group"])
         .toBe(before.derivedSites.active["orders/summaries/group"]);
       const { lock: reopened } = reconcilePlanLock(
@@ -911,15 +1110,50 @@ describe("plan-codec", () => {
             declarations.relations[1],
           ],
         },
-        { updateLock: true },
+        {
+          updateLock: true,
+          retire: [{ kind: "derivedSites", name: "orders/adjust/create" }],
+        },
       );
-      expect(reopened.relations.active.customers).toBeGreaterThan(retained);
-      expect(reopened.fields[retained].active.quantity).toBe(quantity + 2);
+      expect(reopened.relations.active.customers).not.toBe(removed);
+      expect(reopened.fields[retained].active.quantity).not.toBe(quantity);
       expect(reopened.fields[removed].retired).toEqual(
         after.fields[removed].retired,
       );
       expect(reopened.derivedSites.active["orders/row/create"])
-        .toBeGreaterThan(after.derivedSites.active["orders/adjust/create"]);
+        .not.toBe(before.derivedSites.active["orders/row/create"]);
+    });
+
+    it("probes past active and retired IDs in other namespaces", () => {
+      const empty = createPlanLock(lineage);
+      const input = { relations: [], handlers: ["save"] };
+      const { lock: fresh } = reconcilePlanLock(empty, input, {
+        updateLock: true,
+      });
+      const candidate = fresh.handlers.active.save;
+      const next = (id: number) => id === 0xffff_ffff ? 1 : id + 1;
+      const occupied = {
+        ...empty,
+        policies: { active: {}, retired: [candidate] },
+        views: { active: { view: next(candidate) }, retired: [] },
+      };
+      const { lock } = reconcilePlanLock(occupied, {
+        ...input,
+        views: ["view"],
+      }, {
+        updateLock: true,
+      });
+      expect(lock.handlers.active.save).toBe(next(next(candidate)));
+      expect(() =>
+        parsePlanLock(JSON.stringify({ ...occupied, handlers: fresh.handlers }))
+      )
+        .toThrow(`Duplicate permanent ID ${candidate}`);
+      expect(() =>
+        parsePlanLock(JSON.stringify({
+          ...occupied,
+          handlers: { active: {}, retired: [candidate] },
+        }))
+      ).toThrow(`Duplicate permanent ID ${candidate}`);
     });
 
     it("fails closed for missing entries, duplicate sites, and colliding retired IDs", () => {
@@ -933,7 +1167,7 @@ describe("plan-codec", () => {
         expect(error.diff.added).toEqual([{
           kind: "handlers",
           name: "save",
-          id: 1,
+          id: lock.handlers.active.save,
         }]);
       }
       expect(() =>
@@ -950,25 +1184,40 @@ describe("plan-codec", () => {
       ).toThrow("Duplicate permanent ID");
     });
 
-    it("treats every lock name as data and fails on ID exhaustion", () => {
+    it("treats every lock name as data and reserves the maximum ID", () => {
       const empty = createPlanLock(lineage);
       expect(empty.handlers.active.constructor).toBeUndefined();
       const { lock } = reconcilePlanLock(empty, {
         relations: [{ name: "__proto__", fields: ["constructor"] }],
       }, { updateLock: true });
+      const id = lock.relations.active["__proto__"];
       expect(
         parsePlanLock(serializePlanLock(lock)).relations.active["__proto__"],
-      ).toBe(1);
-      expect(lock.fields[1].active["constructor"]).toBe(1);
+      )
+        .toBe(id);
+      expect(lock.fields[id].active["constructor"]).toBeGreaterThan(0);
+      const { lock: extended } = reconcilePlanLock({
+        ...lock,
+        handlers: { active: {}, retired: [0xffff_ffff] },
+      }, {
+        relations: [{ name: "__proto__", fields: ["constructor"] }],
+        handlers: ["save"],
+      }, { updateLock: true });
+      expect(extended.handlers.active.save).not.toBe(0xffff_ffff);
+    });
+
+    it("rejects duplicate JSON member names, including escaped spellings", () => {
+      const json = serializePlanLock(initialLock());
+      for (const duplicate of ['"save"', '"s\\u0061ve"']) {
+        expect(() =>
+          parsePlanLock(json.replace('"save":', `${duplicate}: 9, "save":`))
+        )
+          .toThrow('Duplicate JSON member "save"');
+      }
       expect(() =>
-        reconcilePlanLock({
-          ...lock,
-          handlers: { active: {}, retired: [0xffff_ffff] },
-        }, {
-          relations: [{ name: "__proto__", fields: ["constructor"] }],
-          handlers: ["save"],
-        }, { updateLock: true })
-      ).toThrow("exhausted permanent IDs");
+        parsePlanLock(json.replace('"version":', '"version": 2, "version":'))
+      )
+        .toThrow('Duplicate JSON member "version"');
     });
   });
 });

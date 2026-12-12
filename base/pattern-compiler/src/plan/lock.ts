@@ -1,6 +1,9 @@
 /** Permanent declaration IDs and deterministic JSON for the compiler lock. */
 
-import { utf8Compare } from "@commonfabric/text/utf8";
+import { sha256 } from "@commonfabric/content-hash";
+import { encode, utf8Compare } from "@commonfabric/text/utf8";
+
+import type { SiteId } from "./schema.ts";
 
 const MAX_ID = 0xffff_ffff;
 const LOCK_KINDS = [
@@ -59,9 +62,13 @@ export type LockRename = LockScope & {
   readonly to: string;
 };
 
-/** A newly assigned or retired declaration. */
-export type LockEntry = LockScope & {
+/** An author-confirmed removal of a declaration from its namespace. */
+export type LockRetirement = LockScope & {
   readonly name: string;
+};
+
+/** A newly assigned or retired declaration. */
+export type LockEntry = LockRetirement & {
   readonly id: number;
 };
 
@@ -79,6 +86,9 @@ export interface LockDiff {
 export interface LockOptions {
   readonly updateLock: boolean;
   readonly renames?: readonly LockRename[];
+
+  /** Confirms removals when the same namespace also gains new declarations. */
+  readonly retire?: readonly LockRetirement[];
 }
 
 /** The reconciled lock and its declaration changes. */
@@ -105,9 +115,42 @@ export class PlanLockChangeError extends Error {
     this.#diff = diff;
   }
 
-  /** The changes that would be made in update mode. */
+  /** Proposed changes, subject to the explicit decisions required by LIFE-3. */
   get diff(): LockDiff {
     return this.#diff;
+  }
+}
+
+/** LIFE-3 diagnostic for edits that could rename or replace declarations. */
+export class PlanLockAmbiguityError extends Error {
+  #removed: readonly LockEntry[];
+  #added: readonly string[];
+
+  /** Constructs an instance identifying the edits an author must classify. */
+  constructor(
+    scope: LockScope,
+    removed: readonly LockEntry[],
+    added: readonly string[],
+  ) {
+    super(
+      `LIFE-3 ambiguous change in ${describeScope(scope)}. ` +
+        `Removed ${JSON.stringify(removed.map(({ name }) => name))}, ` +
+        `added ${JSON.stringify(added)}. ` +
+        "Use `renames` to retain IDs or `retire` to confirm removals.",
+    );
+    this.name = "PlanLockAmbiguityError";
+    this.#removed = removed;
+    this.#added = added;
+  }
+
+  /** Removed entries awaiting an explicit decision. */
+  get removed(): readonly LockEntry[] {
+    return this.#removed;
+  }
+
+  /** Newly declared paths in the same namespace. */
+  get added(): readonly string[] {
+    return this.#added;
   }
 }
 
@@ -130,6 +173,7 @@ export function createPlanLock(lineage: string): PlanLock {
 
 /** Reads and validates a version 1 lock. */
 export function parsePlanLock(json: string): PlanLock {
+  checkUniqueMembers(json);
   return normalizeLock(JSON.parse(json));
 }
 
@@ -138,27 +182,50 @@ export function serializePlanLock(lock: PlanLock): string {
   return JSON.stringify(normalizeLock(lock), null, 2) + "\n";
 }
 
+/** Computes the 32-byte wire identity of a site recorded in the lock. */
+export function deriveSiteId(lock: PlanLock, declarationPath: string): SiteId {
+  if (!Object.hasOwn(lock.derivedSites.active, declarationPath)) {
+    throw new Error(`PLAN-12 missing site ${JSON.stringify(declarationPath)}`);
+  }
+  const id = lock.derivedSites.active[declarationPath];
+  return sha256(encode(JSON.stringify(["CRPL site v1", lock.lineage, id])));
+}
+
 /**
  * Resolves declaration IDs against a lock without mutating either input.
- * Fresh IDs advance past every active and retired ID in their namespace.
+ * Fresh IDs derive from the lineage and path and are reserved lineage-wide.
  */
 export function reconcilePlanLock(
   lock: PlanLock,
   declarations: LockDeclarations,
   options: LockOptions,
 ): LockResult {
-  const result = normalizeLock(lock);
+  const reserved = new Set<number>();
+  const result = normalizeLock(lock, reserved);
   const changes: MutableDiff = { added: [], retired: [], renamed: [] };
-  const renames = groupRenames(options.renames ?? []);
+  const renames = groupEdits(options.renames ?? []);
+  const retirements = groupEdits(options.retire ?? []);
   const reconcile = (
     scope: LockScope,
     previous: LockNamespace,
     names: Iterable<string>,
   ) => {
     const key = scopeKey(scope);
-    const edits = renames.get(key) ?? [];
+    const edits = {
+      updateLock: options.updateLock,
+      renames: renames.get(key),
+      retire: retirements.get(key),
+    };
     renames.delete(key);
-    return reconcileNamespace(scope, previous, names, edits, changes);
+    retirements.delete(key);
+    return reconcileNamespace(
+      scope,
+      previous,
+      names,
+      edits,
+      changes,
+      (name) => assignId(result.lineage, key, name, reserved),
+    );
   };
 
   const relations = new Map<string, readonly string[]>();
@@ -188,10 +255,18 @@ export function reconcilePlanLock(
     if (kind === "relations") continue;
     result[kind] = reconcile({ kind }, result[kind], declarations[kind] ?? []);
   }
-  const unrecognized = renames.values().next().value?.[0];
-  if (unrecognized) {
+  const unrecognizedRename = renames.values().next().value?.[0];
+  if (unrecognizedRename) {
     throw new Error(
-      `PLAN-11 unknown rename namespace ${describeScope(unrecognized)}`,
+      `PLAN-11 unknown rename namespace ${describeScope(unrecognizedRename)}`,
+    );
+  }
+  const unrecognizedRetirement = retirements.values().next().value?.[0];
+  if (unrecognizedRetirement) {
+    throw new Error(
+      `LIFE-3 unknown retirement namespace ${
+        describeScope(unrecognizedRetirement)
+      }`,
     );
   }
   if (
@@ -222,15 +297,16 @@ function scopeKey(scope: LockScope): string {
   return scope.kind === "fields" ? `fields/${scope.relationId}` : scope.kind;
 }
 
-function groupRenames(
-  renames: readonly LockRename[],
-): Map<string, LockRename[]> {
-  const groups = new Map<string, LockRename[]>();
-  for (const rename of renames) {
-    const key = scopeKey(rename);
+/** Groups explicit edits by the namespace whose declarations they change. */
+function groupEdits<T extends LockScope>(
+  edits: readonly T[],
+): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const edit of edits) {
+    const key = scopeKey(edit);
     const group = groups.get(key);
-    if (group) group.push(rename);
-    else groups.set(key, [rename]);
+    if (group) group.push(edit);
+    else groups.set(key, [edit]);
   }
   return groups;
 }
@@ -241,12 +317,14 @@ function duplicateName(scope: LockScope, name: string): Error {
   );
 }
 
+/** Applies explicit edits before classifying and assigning remaining paths. */
 function reconcileNamespace(
   scope: LockScope,
   previous: LockNamespace,
   names: Iterable<string>,
-  renames: readonly LockRename[],
+  options: LockOptions,
   changes: MutableDiff,
+  allocate: (name: string) => number,
 ): LockNamespace {
   const declared = new Set<string>();
   for (const name of names) {
@@ -258,7 +336,9 @@ function reconcileNamespace(
   const active = new Map(Object.entries(previous.active));
   const retired = [...previous.retired];
   for (
-    const rename of renames.toSorted((a, b) => utf8Compare(a.from, b.from))
+    const rename of (options.renames ?? []).toSorted((a, b) =>
+      utf8Compare(a.from, b.from)
+    )
   ) {
     const { from, to } = rename;
     const id = active.get(from);
@@ -277,29 +357,88 @@ function reconcileNamespace(
     changes.renamed.push({ ...scope, from, to, id });
   }
 
-  let highest = 0;
-  for (const id of retired) highest = Math.max(highest, id);
-  for (const [name, id] of active) {
-    highest = Math.max(highest, id);
-    if (!declared.has(name)) {
-      active.delete(name);
-      retired.push(id);
-      changes.retired.push({ ...scope, name, id });
-    }
-  }
-
-  for (const name of [...declared].sort(utf8Compare)) {
-    if (active.has(name)) continue;
-    if (highest === MAX_ID) {
+  const confirmed = new Set<string>();
+  for (const { name } of options.retire ?? []) {
+    if (confirmed.has(name) || !active.has(name) || declared.has(name)) {
       throw new Error(
-        `PLAN-10 exhausted permanent IDs for ${describeScope(scope)}`,
+        `LIFE-3 cannot retire ${describeScope(scope)} ${JSON.stringify(name)}`,
       );
     }
-    const id = ++highest;
+    confirmed.add(name);
+  }
+  const removed: LockEntry[] = [];
+  for (const [name, id] of active) {
+    if (!declared.has(name)) removed.push({ ...scope, name, id });
+  }
+  const added = [...declared].filter((name) => !active.has(name)).sort(
+    utf8Compare,
+  );
+  if (options.updateLock === true && added.length > 0) {
+    const unconfirmed = removed.filter(({ name }) => !confirmed.has(name));
+    if (unconfirmed.length > 0) {
+      throw new PlanLockAmbiguityError(scope, unconfirmed, added);
+    }
+  }
+  for (const entry of removed) {
+    active.delete(entry.name);
+    retired.push(entry.id);
+    changes.retired.push(entry);
+  }
+  for (const name of added) {
+    const id = allocate(name);
     active.set(name, id);
     changes.added.push({ ...scope, name, id });
   }
   return orderedNamespace(active, retired);
+}
+
+/** Assigns a PLAN-9 candidate, probing past all PLAN-10 reservations. */
+function assignId(
+  lineage: string,
+  namespace: string,
+  path: string,
+  reserved: Set<number>,
+): number {
+  const hash = sha256(encode(JSON.stringify([lineage, namespace, path])));
+  const candidate = new DataView(hash.buffer, hash.byteOffset).getUint32(0) ||
+    1;
+  let id = candidate;
+  while (reserved.has(id)) {
+    id = id === MAX_ID ? 1 : id + 1;
+    if (id === candidate) throw new Error("PLAN-10 exhausted permanent IDs");
+  }
+  reserved.add(id);
+  return id;
+}
+
+/** Rejects duplicate decoded names before parsing the complete JSON value. */
+function checkUniqueMembers(json: string): void {
+  const members: Set<string>[] = [];
+  for (let index = 0; index < json.length; index++) {
+    const token = json[index];
+    if (token === "{") members.push(new Set());
+    else if (token === "}") members.pop();
+    else if (token === '"') {
+      // Skip entire strings to keep braces and colons in their contents opaque.
+      const start = index++;
+      while (index < json.length && json[index] !== '"') {
+        index += json[index] === "\\" ? 2 : 1;
+      }
+      const keys = members.at(-1);
+      if (keys === undefined) continue;
+      // In valid JSON only a member name is followed by a colon.
+      let next = index + 1;
+      while (/^[ \t\n\r]$/.test(json[next] ?? "")) next++;
+      if (json[next] !== ":") continue;
+      const name: string = JSON.parse(json.slice(start, index + 1));
+      if (keys.has(name)) {
+        throw new Error(
+          `Duplicate JSON member ${JSON.stringify(name)} in plan lock`,
+        );
+      }
+      keys.add(name);
+    }
+  }
 }
 
 function checkLineage(lineage: unknown): asserts lineage is string {
@@ -354,17 +493,20 @@ function orderedNamespace(
   };
 }
 
-function normalizeNamespace(value: unknown): LockNamespace {
+/** Validates a namespace while reserving its IDs across the lineage. */
+function normalizeNamespace(
+  value: unknown,
+  reserved: Set<number>,
+): LockNamespace {
   const namespace = asRecord(value);
   checkKeys(namespace, ["active", "retired"]);
   const active = new Map<string, number>();
-  const used = new Set<number>();
   const addId = (id: unknown): number => {
     checkId(id);
-    if (used.has(id)) {
+    if (reserved.has(id)) {
       throw new Error(`Duplicate permanent ID ${id} in plan lock`);
     }
-    used.add(id);
+    reserved.add(id);
     return id;
   };
   for (const [name, id] of Object.entries(asRecord(namespace.active))) {
@@ -378,21 +520,27 @@ function normalizeNamespace(value: unknown): LockNamespace {
   return orderedNamespace(active, retired);
 }
 
-function normalizeLock(value: unknown): MutableLock {
+/** Validates and copies lock data in canonical order. */
+function normalizeLock(
+  value: unknown,
+  reserved = new Set<number>(),
+): MutableLock {
   const source = asRecord(value);
   checkKeys(source, ["version", "lineage", ...LOCK_KINDS, "fields"]);
   if (source.version !== 1) throw new Error("Unsupported plan lock version");
   checkLineage(source.lineage);
 
   const lock = { ...createPlanLock(source.lineage), fields: {} };
-  for (const kind of LOCK_KINDS) lock[kind] = normalizeNamespace(source[kind]);
+  for (const kind of LOCK_KINDS) {
+    lock[kind] = normalizeNamespace(source[kind], reserved);
+  }
 
   const active = new Set(Object.values(lock.relations.active));
   const fields = asRecord(source.fields);
   checkKeys(fields, [...active, ...lock.relations.retired].map(String));
   const normalizedFields = new Map<number, LockNamespace>();
   for (const [key, value] of Object.entries(fields)) {
-    const scope = normalizeNamespace(value);
+    const scope = normalizeNamespace(value, reserved);
     const relationId = Number(key);
     if (!active.has(relationId) && Object.keys(scope.active).length !== 0) {
       throw new Error(`Retired relation ${key} has active fields`);

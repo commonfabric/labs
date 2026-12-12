@@ -10,13 +10,7 @@ import {
   type PlanHash,
 } from "./schema.ts";
 import { findFunctionLocalType } from "./stored-types.ts";
-import {
-  compareBytes,
-  fixedBytes,
-  PlanCodecError,
-  Reader,
-  Writer,
-} from "./wire.ts";
+import { compareBytes, fixedBytes, Reader, Writer } from "./wire.ts";
 
 const MAGIC = Uint8Array.of(0x43, 0x52, 0x50, 0x4c, 1); // CRPL v1
 const DEBUG_DOMAIN = Uint8Array.of(0x43, 0x52, 0x44, 0x42, 1); // CRDB v1
@@ -122,12 +116,7 @@ function executableWriter(plan: ExecutablePlan): Writer {
 
 function executableReader(bytes: Uint8Array): Reader {
   const reader = new Reader(bytes);
-  for (const [offset, expected] of MAGIC.entries()) {
-    if (bytes[offset] !== expected) {
-      throw new PlanCodecError("InvalidMagic", offset);
-    }
-  }
-  reader.bytes(MAGIC.length);
+  reader.expectMagic(MAGIC);
   return reader;
 }
 
@@ -149,9 +138,10 @@ function debugDigest(
   if (!(planHash instanceof Uint8Array) || planHash.length !== 32) {
     cursor.fail("InvalidBytes", "expected a 32-byte plan hash");
   }
+  const hashView = new Uint8Array(planHash.buffer, planHash.byteOffset, 32);
   const hash = createHasher();
   hash.update(DEBUG_DOMAIN);
-  hash.update(planHash);
+  hash.update(new Uint8Array(hashView));
   hash.update(payload);
   return hash.digest();
 }

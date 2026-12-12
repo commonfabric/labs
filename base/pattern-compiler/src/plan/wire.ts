@@ -1,6 +1,7 @@
 /** Binary primitives and composition rules for the version 1 plan wire schema. */
 
 import { decodeULEB128, encodeULEB128 } from "@commonfabric/bytes/leb128";
+import { utf8ByteLength } from "@commonfabric/text/utf8";
 import { encodeWtf8 } from "@commonfabric/text/wtf8";
 
 const MAX_BYTES = 16 * 1024 * 1024;
@@ -87,6 +88,11 @@ export class Writer extends Frame {
     return this.#position;
   }
 
+  /** Bytes available for the rest of this frame. */
+  get remaining(): number {
+    return MAX_BYTES - this.#position;
+  }
+
   /** A view valid until the next write. */
   view(start = 0): Uint8Array {
     return this.#buffer.subarray(start, this.#position);
@@ -154,19 +160,32 @@ export class Writer extends Frame {
 
 /** A bounded frame reader. */
 export class Reader extends Frame {
-  #buffer: Uint8Array;
+  #buffer: Uint8Array<ArrayBuffer>;
   #position = 0;
 
+  /** Constructs an instance over one bounded snapshot of the supplied slice. */
   constructor(bytes: Uint8Array) {
     super();
-    if (bytes.length > MAX_BYTES) {
+    const length = bytes.length;
+    if (length > MAX_BYTES) {
       throw new PlanCodecError("LimitExceeded", MAX_BYTES, "frame bytes");
     }
-    this.#buffer = bytes;
+    // An explicit view length also bounds the copy of a growable shared buffer.
+    this.#buffer = new Uint8Array(
+      new Uint8Array(bytes.buffer, bytes.byteOffset, length),
+    );
   }
 
   get position(): number {
     return this.#position;
+  }
+
+  /** Consumes the frame marker, reporting the first missing or differing byte. */
+  expectMagic(magic: Uint8Array): void {
+    for (const expected of magic) {
+      if (this.#buffer[this.#position] !== expected) this.fail("InvalidMagic");
+      this.#position++;
+    }
   }
 
   bytes(count: number): Uint8Array {
@@ -192,6 +211,8 @@ export class Reader extends Frame {
     try {
       decoded = decodeULEB128(this.#buffer, start);
     } catch {
+      // Use the canonical integer reader to distinguish truncation from overflow.
+      u64.read(this);
       this.fail("InvalidInteger", "u32");
     }
     this.#position = decoded.nextIndex;
@@ -321,36 +342,55 @@ export const blob: Codec<Uint8Array> = {
   },
 };
 
+/** Decodes extended UTF-8 with bounded scratch storage for lone surrogates. */
 function decodeWtf8(bytes: Uint8Array): string {
-  // Scalar UTF-8 runs retain the platform's strict validation. Surrogate
-  // triples are decoded separately so they cannot replace scalar pairs.
+  const chunkSize = 4096;
+  let codeUnits: Uint16Array | undefined;
   const parts: string[] = [];
-  let start = 0;
-  let previousHigh = false;
-  for (let i = 0; i + 2 < bytes.length; i++) {
-    const second = bytes[i + 1];
-    const third = bytes[i + 2];
-    if (
-      bytes[i] !== 0xed || second < 0xa0 || second > 0xbf ||
-      (third & 0xc0) !== 0x80
-    ) {
-      continue;
+  let highSurrogateEnd = -1;
+  for (let start = 0; start < bytes.length;) {
+    const boundary = Math.min(start + chunkSize, bytes.length);
+    let end = boundary;
+    // Start the next chunk at a UTF-8 leading byte, including for malformed input.
+    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) {
+      if (boundary - end === 3) throw new TypeError("Invalid UTF-8 sequence");
+      end--;
     }
-    const high = second < 0xb0;
-    if (!high && previousHigh && i === start) {
-      throw new TypeError("Surrogate pair encoded as two code points");
+    let runStart = start;
+    let written = 0;
+    for (let i = start; i + 2 < end; i++) {
+      if (bytes[i] !== 0xed) continue;
+      const second = bytes[i + 1];
+      const third = bytes[i + 2];
+      if (second < 0xa0 || second > 0xbf || (third & 0xc0) !== 0x80) continue;
+      const high = second < 0xb0;
+      if (!high && i === highSurrogateEnd) {
+        throw new TypeError("Surrogate pair encoded as two code points");
+      }
+      codeUnits ??= new Uint16Array(Math.min(bytes.length, chunkSize));
+      if (i > runStart) {
+        const run = utf8Decoder.decode(bytes.subarray(runStart, i));
+        for (let j = 0; j < run.length; j++) {
+          codeUnits[written++] = run.charCodeAt(j);
+        }
+      }
+      codeUnits[written++] = 0xd000 | ((second & 0x3f) << 6) | (third & 0x3f);
+      i += 2;
+      runStart = i + 1;
+      if (high) highSurrogateEnd = runStart;
     }
-    if (i !== start) parts.push(utf8Decoder.decode(bytes.subarray(start, i)));
-    parts.push(
-      String.fromCharCode(0xd000 | ((second & 0x3f) << 6) | (third & 0x3f)),
-    );
-    previousHigh = high;
-    i += 2;
-    start = i + 1;
+    const tail = utf8Decoder.decode(bytes.subarray(runStart, end));
+    if (codeUnits !== undefined && written > 0) {
+      for (let i = 0; i < tail.length; i++) {
+        codeUnits[written++] = tail.charCodeAt(i);
+      }
+      // deno-lint-ignore cf-spread/no-spread-arguments -- each chunk holds at most 4096 code units
+      parts.push(String.fromCharCode(...codeUnits.subarray(0, written)));
+    } else {
+      parts.push(tail);
+    }
+    start = end;
   }
-  const tail = utf8Decoder.decode(bytes.subarray(start));
-  if (parts.length === 0) return tail;
-  parts.push(tail);
   return parts.join("");
 }
 
@@ -368,8 +408,17 @@ function textCodec(allowSurrogates: boolean): Codec<string> {
       if (
         typeof value !== "string" || (!allowSurrogates && !value.isWellFormed())
       ) writer.fail("InvalidText");
-      if (value.length > MAX_BYTES) writer.fail("LimitExceeded", "text bytes");
-      writer.blob(
+      if (value.length > writer.remaining) {
+        writer.fail("LimitExceeded", "text bytes");
+      }
+      // Lone surrogates and UTF-8 replacement characters both take three bytes.
+      const length = utf8ByteLength(value);
+      const prefix = encodeULEB128(length);
+      if (prefix.length + length > writer.remaining) {
+        writer.fail("LimitExceeded", "text bytes");
+      }
+      writer.bytes(prefix);
+      writer.bytes(
         allowSurrogates ? encodeWtf8(value) : utf8Encoder.encode(value),
       );
     },
