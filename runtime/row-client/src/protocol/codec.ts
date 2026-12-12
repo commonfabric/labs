@@ -13,6 +13,16 @@ import type {
   ServerMessage,
   ViewWindow,
 } from "./messages.ts";
+import {
+  lockModes,
+  readBundle,
+  readSaveResult,
+  readSourceResult,
+  writeBundle,
+  writeHash,
+  writeSaveResult,
+  writeSourceResult,
+} from "./source.ts";
 
 function optional<T>(read: FrameReader, decode: () => T): T | undefined {
   return read.bool() ? decode() : undefined;
@@ -110,11 +120,6 @@ function eventTime(nowMs: number): number {
   return nowMs;
 }
 
-function planHash(hash: string): string {
-  if (!/^[0-9a-f]{64}$/.test(hash)) throw new TypeError("Invalid plan hash");
-  return hash;
-}
-
 function dictionaries(read: FrameReader) {
   return { plans: read.blob(), identifiers: read.blob(), labels: read.blob() };
 }
@@ -133,8 +138,8 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.blob(message.parameters);
       writeWindow(writer, message.window);
       writer.list(
-        distinct(message.heldPlanHashes.map(planHash)).sort(),
-        (hash) => writer.bytes(Uint8Array.fromHex(hash)),
+        distinct([...message.heldPlanHashes]).sort(),
+        (hash) => writeHash(writer, hash),
       );
       writeOptional(writer, message.positions, (value) => {
         writePositions(writer, value);
@@ -166,6 +171,32 @@ export function encodeMessage(message: RowMessage): Bytes {
         (id) => writer.identifier(id),
       );
       writeOptional(writer, message.evidence, (value) => writer.blob(value));
+      break;
+    case "save":
+      writer.u8(8);
+      writer.u32(positive(message.requestId));
+      writer.identifier(message.space);
+      writeBundle(writer, message.bundle);
+      writer.u8(lockModes.indexOf(message.lockMode));
+      writeOptional(
+        writer,
+        message.expectedPlanHash,
+        (hash) => writeHash(writer, hash),
+      );
+      break;
+    case "source":
+      writer.u8(9);
+      writer.u32(positive(message.requestId));
+      writer.identifier(message.space);
+      writeHash(writer, message.planHash);
+      break;
+    case "saved":
+    case "bundle":
+      writer.u8(message.kind === "saved" ? 10 : 11);
+      writer.u64(positive(message.seq));
+      writer.u32(positive(message.requestId));
+      if (message.kind === "saved") writeSaveResult(writer, message.result);
+      else writeSourceResult(writer, message.result);
       break;
     case "first":
       writer.u8(4);
@@ -365,6 +396,43 @@ function readMessage(read: FrameReader): RowMessage {
         subId: read.u32(),
         hole: read.blob(),
         text: read.text(),
+      };
+    case 8: {
+      const requestId = positive(read.u32());
+      const space = read.identifier();
+      const bundle = readBundle(read);
+      const lockMode = lockModes[read.u8()];
+      if (!lockMode) throw new TypeError("Invalid lock mode");
+      const expectedPlanHash = optional(read, () => read.bytes(32).toHex());
+      return {
+        kind: "save",
+        requestId,
+        space,
+        bundle,
+        lockMode,
+        ...(expectedPlanHash && { expectedPlanHash }),
+      };
+    }
+    case 9:
+      return {
+        kind: "source",
+        requestId: positive(read.u32()),
+        space: read.identifier(),
+        planHash: read.bytes(32).toHex(),
+      };
+    case 10:
+      return {
+        kind: "saved",
+        seq: positive(read.u64()),
+        requestId: positive(read.u32()),
+        result: readSaveResult(read),
+      };
+    case 11:
+      return {
+        kind: "bundle",
+        seq: positive(read.u64()),
+        requestId: positive(read.u32()),
+        result: readSourceResult(read),
       };
     default:
       throw new TypeError("Invalid message tag");

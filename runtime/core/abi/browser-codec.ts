@@ -26,6 +26,14 @@ import type {
   TemplateNode,
 } from "../../row-client/src/render/mod.ts";
 
+// Session messages use the same codec on both sides of the host adapter.
+// Only view deliveries are stamped for the browser core.
+export {
+  decodeClientMessage,
+  decodeServerMessage,
+  encodeMessage,
+} from "../../row-client/src/protocol/mod.ts";
+
 function optional<T>(read: FrameReader, parse: () => T): T | undefined {
   return read.bool() ? parse() : undefined;
 }
@@ -540,6 +548,9 @@ export const browserCoreCodec: HostCoreCodec = {
   },
 
   encodeDelivery(bytes, ordinal, mode) {
+    if (bytes[5]! < 4 || bytes[5]! > 7) {
+      throw new TypeError("Expected a view delivery");
+    }
     const fragment = bytes.slice();
     fragment[5] = fragment[5]! |
       ({ live: 0, replacement: 0x10, replay: 0x20, windowRefusal: 0x30 })[mode];

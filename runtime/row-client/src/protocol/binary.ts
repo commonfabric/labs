@@ -85,9 +85,12 @@ export class FrameReader {
   }
 
   /** Returns a count-prefixed sequence of fields. */
-  list<T>(read: () => T): T[] {
+  list<T>(read: () => T, limit = maxCollection): T[] {
     const count = this.u32();
-    if (count > maxCollection || count > this.#bytes.length - this.#offset) {
+    if (
+      count > limit || count > maxCollection ||
+      count > this.#bytes.length - this.#offset
+    ) {
       throw new RangeError("Invalid collection length");
     }
     const values: T[] = [];

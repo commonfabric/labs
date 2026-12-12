@@ -21,6 +21,8 @@ use crate::{
 mod evidence;
 mod render;
 pub(super) mod server;
+#[cfg(feature = "tooling")]
+pub mod source;
 mod views;
 
 const MAX_ITEMS: usize = 65_536;

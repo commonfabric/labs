@@ -143,7 +143,134 @@ fn slots() {
     }
 }
 
+// Each frame is also pinned in tests/source.hex. The browser test compares
+// independent TypeScript values with these exact bytes.
+fn source() {
+    use SourceMessage::*;
+    use commonfabric_core_abi::source::{
+        Declaration, Diagnostic, LockMode, SaveResult, Severity, SourceBundle, SourceMessage,
+        SourceResult,
+    };
+
+    let plan_hash = [0xab; 32];
+    let space = vec![1, 0];
+    let lock = vec![0, 255];
+    let bundle = SourceBundle {
+        entry: "a.ts".into(),
+        modules: [
+            ("a.ts".into(), "a\r\n".into()),
+            ("\u{10000}.ts".into(), "\0".into()),
+            ("\u{e000}.ts".into(), String::new()),
+        ]
+        .into(),
+        lock: Some(lock.clone()),
+    };
+    let send = |m: SourceMessage| {
+        let bytes = m.encode().unwrap();
+        assert_eq!(SourceMessage::decode(&bytes), Some(m));
+        emit(bytes);
+    };
+    for (id, mode) in [
+        (1, LockMode::Init),
+        (2, LockMode::Update),
+        (3, LockMode::Check),
+    ] {
+        let mut input = bundle.clone();
+        if id == 1 {
+            input.lock = None;
+        }
+        send(SavePattern {
+            request_id: id,
+            space: space.clone(),
+            bundle: input,
+            lock_mode: mode,
+            expected_plan_hash: (id == 2).then_some(plan_hash),
+        });
+    }
+    send(FetchSource {
+        request_id: 4,
+        space,
+        plan_hash,
+    });
+    let diagnostic = |severity| Diagnostic {
+        file: "a.ts".into(),
+        line: 12,
+        column: 3,
+        rule: "D16".into(),
+        severity,
+        message: "limit 🪶".into(),
+    };
+    let compiler_version = "v1".to_string();
+    for (index, result) in [
+        SaveResult::Accepted {
+            plan_hash,
+            sub_plan_hashes: vec![[0xcd; 32]],
+            lock,
+            diagnostics: vec![diagnostic(Severity::Notice)],
+        },
+        SaveResult::Rejected {
+            diagnostics: vec![diagnostic(Severity::Error)],
+        },
+        SaveResult::Busy {
+            retry_after_ms: 250,
+        },
+        SaveResult::Mismatch {
+            expected_plan_hash: [0xcd; 32],
+            plan_hash,
+            compiler_version: compiler_version.clone(),
+        },
+        SaveResult::Refused,
+        SaveResult::Fault,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        send(SavePatternResult {
+            seq: index as u64 + 1,
+            request_id: 2,
+            result,
+        });
+    }
+    for (index, result) in [
+        SourceResult::Found {
+            bundle_hash: [0xef; 32],
+            bundle: bundle.clone(),
+            compiler_version: compiler_version.clone(),
+            declaration: Some(Declaration {
+                module: "\u{e000}.ts".into(),
+                export: "part".into(),
+            }),
+            debug: Some(vec![7, 8]),
+        },
+        SourceResult::Found {
+            bundle_hash: [0xef; 32],
+            bundle: SourceBundle {
+                lock: None,
+                ..bundle
+            },
+            compiler_version,
+            declaration: None,
+            debug: None,
+        },
+        SourceResult::NoSource,
+        SourceResult::Refused,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        send(SourceReply {
+            seq: index as u64 + 7,
+            request_id: 4,
+            plan_hash,
+            result,
+        });
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--source") {
+        return source();
+    }
     if std::env::args().nth(1).as_deref() == Some("--slots") {
         return slots();
     }

@@ -1,0 +1,479 @@
+//! CRAB session messages for saving and fetching source (CLIENT-86, CLIENT-87).
+//! Only the session host consumes these messages. The browser core receives view data.
+
+use std::collections::BTreeMap;
+
+use super::{blob, blob_out, count, identifier, list, optional, optional_blob, server};
+use crate::{
+    Error, Result,
+    wire::{self, Reader, Writer},
+};
+
+type Hash = [u8; 32];
+const MAX_MODULES: usize = 4096;
+
+/// Module names sort by their UTF-8 bytes. UTF-8 sources retain all bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceBundle {
+    pub entry: String,
+    pub modules: BTreeMap<String, String>,
+    pub lock: Option<Vec<u8>>,
+}
+
+/// The compiler's declaration ID policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LockMode {
+    Check,
+    Init,
+    Update,
+}
+
+/// One-based line and UTF-16 column within the named module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Diagnostic {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub rule: String,
+    pub severity: Severity,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Severity {
+    Error,
+    Notice,
+}
+
+/// A committed install returns the root hash, sub-plan hashes and resulting lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SaveResult {
+    Accepted {
+        plan_hash: Hash,
+        sub_plan_hashes: Vec<Hash>,
+        lock: Vec<u8>,
+        diagnostics: Vec<Diagnostic>,
+    },
+    Rejected {
+        diagnostics: Vec<Diagnostic>,
+    },
+    Busy {
+        retry_after_ms: u32,
+    },
+    Mismatch {
+        expected_plan_hash: Hash,
+        plan_hash: Hash,
+        compiler_version: String,
+    },
+    Refused,
+    Fault,
+}
+
+/// The declaration can be in a different module from the bundle's root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Declaration {
+    pub module: String,
+    pub export: String,
+}
+
+/// The refusal tag alone denotes the uniform reason "refused" (LABEL-96).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceResult {
+    Found {
+        bundle_hash: Hash,
+        bundle: SourceBundle,
+        compiler_version: String,
+        declaration: Option<Declaration>,
+        debug: Option<Vec<u8>>,
+    },
+    NoSource,
+    Refused,
+}
+
+/// Transport sequence numbers include these replies. Core ordinals exclude them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceMessage {
+    SavePattern {
+        request_id: u32,
+        space: Vec<u8>,
+        bundle: SourceBundle,
+        lock_mode: LockMode,
+        expected_plan_hash: Option<Hash>,
+    },
+    FetchSource {
+        request_id: u32,
+        space: Vec<u8>,
+        plan_hash: Hash,
+    },
+    SavePatternResult {
+        seq: u64,
+        request_id: u32,
+        result: SaveResult,
+    },
+    SourceReply {
+        seq: u64,
+        request_id: u32,
+        plan_hash: Hash,
+        result: SourceResult,
+    },
+}
+
+impl SourceMessage {
+    /// Returns a complete CRAB message, or None for invalid or oversized input.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let mut w = Writer::frame();
+        self.write(&mut w).ok()?;
+        Some(w.finish())
+    }
+
+    /// Accepts exactly one complete, canonical source protocol message.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(bytes).ok()?;
+        let message = Self::read(&mut r).ok()?;
+        r.finish().ok()?;
+        Some(message)
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            Self::SavePattern {
+                request_id,
+                space,
+                bundle,
+                lock_mode,
+                expected_plan_hash,
+            } => {
+                w.byte(8)?;
+                w.u32(positive(*request_id)?)?;
+                server::identifier(w, space)?;
+                bundle.write(w)?;
+                w.byte(match lock_mode {
+                    LockMode::Check => 0,
+                    LockMode::Init => 1,
+                    LockMode::Update => 2,
+                })?;
+                w.byte(u8::from(expected_plan_hash.is_some()))?;
+                if let Some(hash) = expected_plan_hash {
+                    w.bytes(hash)?;
+                }
+            }
+            Self::FetchSource {
+                request_id,
+                space,
+                plan_hash,
+            } => {
+                w.byte(9)?;
+                w.u32(positive(*request_id)?)?;
+                server::identifier(w, space)?;
+                w.bytes(plan_hash)?;
+            }
+            Self::SavePatternResult {
+                seq,
+                request_id,
+                result,
+            } => {
+                w.byte(10)?;
+                w.u64(positive(*seq)?)?;
+                w.u32(positive(*request_id)?)?;
+                result.write(w)?;
+            }
+            Self::SourceReply {
+                seq,
+                request_id,
+                plan_hash,
+                result,
+            } => {
+                w.byte(11)?;
+                w.u64(positive(*seq)?)?;
+                w.u32(positive(*request_id)?)?;
+                w.bytes(plan_hash)?;
+                match result {
+                    SourceResult::Found {
+                        bundle_hash,
+                        bundle,
+                        compiler_version,
+                        declaration,
+                        debug,
+                    } => {
+                        w.byte(0)?;
+                        w.bytes(bundle_hash)?;
+                        bundle.write(w)?;
+                        write_string(w, compiler_version)?;
+                        w.byte(u8::from(declaration.is_some()))?;
+                        if let Some(d) = declaration {
+                            bundle.require_module(&d.module)?;
+                            write_string(w, &d.module)?;
+                            write_string(w, &d.export)?;
+                        }
+                        write_blob(w, debug.as_deref())?;
+                    }
+                    SourceResult::NoSource => w.byte(1)?,
+                    SourceResult::Refused => w.byte(2)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read(r: &mut Reader) -> Result<Self> {
+        Ok(match r.byte()? {
+            8 => Self::SavePattern {
+                request_id: positive(r.u32()?)?,
+                space: identifier(r)?.to_vec(),
+                bundle: SourceBundle::read(r)?,
+                lock_mode: match r.byte()? {
+                    0 => LockMode::Check,
+                    1 => LockMode::Init,
+                    2 => LockMode::Update,
+                    _ => return Err(Error::Encoding),
+                },
+                expected_plan_hash: optional(r, |r| r.fixed())?,
+            },
+            9 => Self::FetchSource {
+                request_id: positive(r.u32()?)?,
+                space: identifier(r)?.to_vec(),
+                plan_hash: r.fixed()?,
+            },
+            10 => Self::SavePatternResult {
+                seq: positive(r.u64()?)?,
+                request_id: positive(r.u32()?)?,
+                result: SaveResult::read(r)?,
+            },
+            11 => Self::SourceReply {
+                seq: positive(r.u64()?)?,
+                request_id: positive(r.u32()?)?,
+                plan_hash: r.fixed()?,
+                result: match r.byte()? {
+                    0 => {
+                        let bundle_hash = r.fixed()?;
+                        let bundle = SourceBundle::read(r)?;
+                        let compiler_version = string(r)?;
+                        let declaration = optional(r, |r| {
+                            let module = string(r)?;
+                            bundle.require_module(&module)?;
+                            Ok(Declaration {
+                                module,
+                                export: string(r)?,
+                            })
+                        })?;
+                        SourceResult::Found {
+                            bundle_hash,
+                            bundle,
+                            compiler_version,
+                            declaration,
+                            debug: optional_blob(r)?.map(<[u8]>::to_vec),
+                        }
+                    }
+                    1 => SourceResult::NoSource,
+                    2 => SourceResult::Refused,
+                    _ => return Err(Error::Encoding),
+                },
+            },
+            _ => return Err(Error::Encoding),
+        })
+    }
+}
+
+fn positive<T: From<u8> + Ord>(value: T) -> Result<T> {
+    (value > T::from(0))
+        .then_some(value)
+        .ok_or(Error::Arguments)
+}
+
+fn string(r: &mut Reader) -> Result<String> {
+    let value = String::from_utf16(&wire::text(r.text_bytes()?)).map_err(|_| Error::Encoding)?;
+    if value.is_empty() {
+        return Err(Error::Encoding);
+    }
+    Ok(value)
+}
+
+fn write_string(w: &mut Writer, value: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 4 * 32_768 {
+        return Err(Error::Arguments);
+    }
+    w.text(&value.encode_utf16().collect::<Vec<_>>())
+}
+
+fn write_blob(w: &mut Writer, value: Option<&[u8]>) -> Result<()> {
+    w.byte(u8::from(value.is_some()))?;
+    if let Some(bytes) = value {
+        blob_out(w, bytes)?;
+    }
+    Ok(())
+}
+
+fn check_path(path: &str) -> Result<()> {
+    if path.len() > 1024
+        || path.contains(['\0', '\\', ':', '?', '#'])
+        || path
+            .split('/')
+            .any(|segment| matches!(segment, "" | "." | ".."))
+    {
+        return Err(Error::Arguments);
+    }
+    Ok(())
+}
+
+impl SourceBundle {
+    fn require_module(&self, path: &str) -> Result<()> {
+        self.modules
+            .contains_key(path)
+            .then_some(())
+            .ok_or(Error::Arguments)
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        self.require_module(&self.entry)?;
+        write_string(w, &self.entry)?;
+        if self.modules.len() > MAX_MODULES {
+            return Err(Error::Limit);
+        }
+        count(w, self.modules.len())?;
+        for (path, source) in &self.modules {
+            check_path(path)?;
+            write_string(w, path)?;
+            blob_out(w, source.as_bytes())?;
+        }
+        write_blob(w, self.lock.as_deref())
+    }
+
+    fn read(r: &mut Reader) -> Result<Self> {
+        let entry = string(r)?;
+        let mut modules = BTreeMap::new();
+        for _ in 0..r.count(MAX_MODULES, 10)? {
+            let path = string(r)?;
+            check_path(&path)?;
+            if modules
+                .last_key_value()
+                .is_some_and(|(last, _)| last >= &path)
+            {
+                return Err(Error::Encoding);
+            }
+            let source = str::from_utf8(blob(r)?).map_err(|_| Error::Encoding)?;
+            modules.insert(path, source.to_owned());
+        }
+        let bundle = Self {
+            entry,
+            modules,
+            lock: optional_blob(r)?.map(<[u8]>::to_vec),
+        };
+        bundle.require_module(&bundle.entry)?;
+        Ok(bundle)
+    }
+}
+
+impl SaveResult {
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Accepted { diagnostics, .. } if has_error(diagnostics) => Err(Error::Arguments),
+            Self::Rejected { diagnostics } if !has_error(diagnostics) => Err(Error::Arguments),
+            Self::Mismatch {
+                expected_plan_hash,
+                plan_hash,
+                ..
+            } if expected_plan_hash == plan_hash => Err(Error::Arguments),
+            _ => Ok(()),
+        }
+    }
+
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        self.check()?;
+        match self {
+            Self::Accepted {
+                plan_hash,
+                sub_plan_hashes,
+                lock,
+                diagnostics,
+            } => {
+                w.byte(0)?;
+                w.bytes(plan_hash)?;
+                count(w, sub_plan_hashes.len())?;
+                for hash in sub_plan_hashes {
+                    w.bytes(hash)?;
+                }
+                blob_out(w, lock)?;
+                write_diagnostics(w, diagnostics)
+            }
+            Self::Rejected { diagnostics } => {
+                w.byte(1)?;
+                write_diagnostics(w, diagnostics)
+            }
+            Self::Busy { retry_after_ms } => {
+                w.byte(2)?;
+                w.u32(*retry_after_ms)
+            }
+            Self::Mismatch {
+                expected_plan_hash,
+                plan_hash,
+                compiler_version,
+            } => {
+                w.byte(3)?;
+                w.bytes(expected_plan_hash)?;
+                w.bytes(plan_hash)?;
+                write_string(w, compiler_version)
+            }
+            Self::Refused => w.byte(4),
+            Self::Fault => w.byte(5),
+        }
+    }
+
+    fn read(r: &mut Reader) -> Result<Self> {
+        let result = match r.byte()? {
+            0 => Self::Accepted {
+                plan_hash: r.fixed()?,
+                sub_plan_hashes: list(r, |r| r.fixed())?,
+                lock: blob(r)?.to_vec(),
+                diagnostics: list(r, diagnostic)?,
+            },
+            1 => Self::Rejected {
+                diagnostics: list(r, diagnostic)?,
+            },
+            2 => Self::Busy {
+                retry_after_ms: r.u32()?,
+            },
+            3 => Self::Mismatch {
+                expected_plan_hash: r.fixed()?,
+                plan_hash: r.fixed()?,
+                compiler_version: string(r)?,
+            },
+            4 => Self::Refused,
+            5 => Self::Fault,
+            _ => return Err(Error::Encoding),
+        };
+        result.check()?;
+        Ok(result)
+    }
+}
+
+fn has_error(diagnostics: &[Diagnostic]) -> bool {
+    diagnostics.iter().any(|d| d.severity == Severity::Error)
+}
+
+fn write_diagnostics(w: &mut Writer, diagnostics: &[Diagnostic]) -> Result<()> {
+    count(w, diagnostics.len())?;
+    for d in diagnostics {
+        write_string(w, &d.file)?;
+        w.u32(positive(d.line)?)?;
+        w.u32(positive(d.column)?)?;
+        write_string(w, &d.rule)?;
+        w.byte(u8::from(d.severity == Severity::Notice))?;
+        write_string(w, &d.message)?;
+    }
+    Ok(())
+}
+
+fn diagnostic(r: &mut Reader) -> Result<Diagnostic> {
+    Ok(Diagnostic {
+        file: string(r)?,
+        line: positive(r.u32()?)?,
+        column: positive(r.u32()?)?,
+        rule: string(r)?,
+        severity: if super::boolean(r)? {
+            Severity::Notice
+        } else {
+            Severity::Error
+        },
+        message: string(r)?,
+    })
+}
