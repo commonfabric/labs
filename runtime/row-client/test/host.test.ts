@@ -225,11 +225,15 @@ function fixture(
   options?:
     & Pick<
       RowClientHostOptions,
-      "maxQueuedDeliveryBytes" | "shutdownTimeoutMs" | "releaseCore"
+      | "maxQueuedDeliveryBytes"
+      | "shutdownTimeoutMs"
+      | "releaseCore"
+      | "onLoadingChange"
     >
     & { callerOwnedCore?: boolean },
 ) {
-  const { callerOwnedCore, releaseCore, ...limits } = options ?? {};
+  const { callerOwnedCore, releaseCore, onLoadingChange, ...limits } =
+    options ?? {};
   const { document, root } = testDom();
   const transport = new MemoryTransport();
   const scheduler = new TestScheduler();
@@ -318,7 +322,10 @@ function fixture(
     entryCounter: { count: (entry) => entries.push(entry) },
     scheduler,
     clock: scheduler,
-    onLoadingChange: (...change) => loading.push(change),
+    onLoadingChange: (...change) => {
+      loading.push(change);
+      onLoadingChange?.(...change);
+    },
     renderer: {
       onRefused(notice) {
         notices.push(notice);
@@ -664,6 +671,86 @@ describe("host", () => {
         frame(7n, [committed("pending")]),
       ]);
       expect(f.transport.subscriptions()).toHaveLength(4);
+    });
+
+    it("delivers replacement view frames after the last recovering view unmounts offline", async () => {
+      const replacementLoading = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        onLoadingChange(subId, loading) {
+          if (subId === 2 && loading) replacementLoading.resolve();
+        },
+      });
+      f.show();
+      f.transport.receive(frame(3n));
+      const recoveringFirst = first(f.transport.subscriptions()[1]!, 4n);
+      const inFlight = Promise.withResolvers<Bytes>();
+      f.onDeliver((message) =>
+        message.seq === recoveringFirst.seq ? inFlight.promise : success()
+      );
+      f.transport.receive(recoveringFirst);
+      expect(f.deliveries.at(-1)).toEqual(recoveringFirst);
+
+      f.transport.setConnected(false);
+      f.host.unmount(1);
+      expect(f.targets).toEqual([]);
+      f.transport.setConnected(true);
+      f.open(2);
+      inFlight.resolve(success());
+      await replacementLoading.promise;
+
+      const replacement = first(f.transport.subscriptions().at(-1)!);
+      expect(replacement.subId).toBe(2);
+      const update = frame(2n, [], [
+        { subId: 2, positions: { space: 11n }, delta: Uint8Array.of(1) },
+      ]);
+      f.transport.receive(replacement);
+      f.transport.receive(update);
+      expect(f.deliveries.slice(-2)).toEqual([replacement, update]);
+      await f.host.close();
+      expect(f.errors).toEqual([]);
+    });
+
+    it("withholds committed outcomes for a recovering space while delivering fresh updates elsewhere", () => {
+      const f = fixture();
+      f.show();
+      f.open(2, "other space");
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const eventA = event("event A");
+      const eventB = event("event B", [], "other space");
+      f.submit({ event: eventA, changes: [] });
+      f.submit({ event: eventB, changes: [] }, 2);
+      f.transport.receive(frame(4n));
+      const [, , recoverA, recoverB] = f.transport.subscriptions();
+      f.transport.receive(first(recoverA!, 5n));
+
+      const freshA = {
+        subId: 1,
+        positions: { space: 11n },
+        delta: Uint8Array.of(1),
+      };
+      const writesB = {
+        subId: 2,
+        positions: { space: 12n },
+        delta: Uint8Array.of(2),
+      };
+      const outcomeA = committed("event A");
+      const outcomeB = committed("event B");
+      f.transport.receive(frame(6n, [outcomeA, outcomeB], [freshA, writesB]));
+      expect(f.deliveries.at(-1)).toEqual(frame(6n, [outcomeA], [freshA]));
+      expect(f.transport.events()).toEqual([eventA, eventB]);
+
+      f.transport.receive({
+        ...first(recoverB!, 7n),
+        positions: writesB.positions,
+        rows: writesB.delta,
+      });
+      expect(f.transport.events()).toEqual([eventA, eventB, eventB]);
+      const recordedOutcome = frame(8n, [outcomeB]);
+      f.transport.receive(recordedOutcome);
+      expect(f.deliveries.at(-1)).toEqual(recordedOutcome);
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      expect(f.transport.events()).toEqual([eventA, eventB, eventB]);
     });
 
     it("starts a new recovery when another gap overtakes queued baselines", async () => {
@@ -1077,8 +1164,10 @@ describe("host", () => {
       f.open(2);
       f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
       const unmounted = event("unmounted");
+      const unanswered = event("unanswered");
       const retained = event("retained");
       f.submit({ event: unmounted, changes: [] });
+      f.submit({ event: unanswered, changes: [] });
       f.submit({ event: retained, changes: [] }, 2);
       f.transport.receive(frame(3n, [
         {
@@ -1092,16 +1181,36 @@ describe("host", () => {
           retryAfterMs: 20,
         },
       ]));
+      const { pendingEventSpace } = f.host.accessForTestingOnly;
+      expect(pendingEventSpace(unmounted.clientEventId)).toBe(unmounted.space);
       f.host.unmount(1);
+      expect(pendingEventSpace(unmounted.clientEventId)).toBeUndefined();
+      expect(pendingEventSpace(unanswered.clientEventId)).toBe(
+        unanswered.space,
+      );
+      expect(pendingEventSpace(retained.clientEventId)).toBe(retained.space);
       expect(f.transport.sent.at(-1)).toEqual({
         kind: "unsubscribe",
         subId: 1,
       });
+      f.transport.receive(frame(4n, [
+        {
+          kind: "busy",
+          clientEventId: unanswered.clientEventId,
+          retryAfterMs: 5,
+        },
+      ]));
+      expect(pendingEventSpace(unanswered.clientEventId)).toBeUndefined();
       expect([...f.scheduler.timers.values()]).toEqual([1020]);
       f.scheduler.advance(10);
-      expect(f.transport.events()).toEqual([unmounted, retained]);
+      expect(f.transport.events()).toEqual([unmounted, unanswered, retained]);
       f.scheduler.advance(10);
-      expect(f.transport.events()).toEqual([unmounted, retained, retained]);
+      expect(f.transport.events()).toEqual([
+        unmounted,
+        unanswered,
+        retained,
+        retained,
+      ]);
     });
 
     it("terminates the worker and aborts a stalled delivery on close", async () => {

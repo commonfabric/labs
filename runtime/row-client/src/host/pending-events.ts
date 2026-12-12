@@ -30,8 +30,8 @@ interface Transmission {
   /** Whether the current send pass has transmitted the event. */
   sent: boolean;
 
-  /** Whether the server may still return an outcome for the event. */
-  transmitted: boolean;
+  /** Whether the server still owes an outcome for a send. */
+  awaitingReply: boolean;
 
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
@@ -41,6 +41,11 @@ interface Transmission {
 export class PendingEvents {
   readonly #events = new Map<string, Pending>();
   #replaying = false;
+
+  /** Returns the target space of an event retained for settlement. */
+  spaceFor(clientEventId: string): string | undefined {
+    return this.#events.get(clientEventId)?.space;
+  }
 
   /** Retains the canonical copy of an event the core has produced. */
   add(subId: number, event: EventMessage): void {
@@ -55,7 +60,7 @@ export class PendingEvents {
       transmission: {
         bytes: encodeMessage(event),
         sent: false,
-        transmitted: false,
+        awaitingReply: false,
       },
     });
   }
@@ -76,10 +81,13 @@ export class PendingEvents {
       if (outcome.kind === "busy") {
         const { transmission } = pending;
         if (transmission) {
+          transmission.awaitingReply = false;
           transmission.retryAt = Math.max(
             transmission.retryAt ?? 0,
             now + outcome.retryAfterMs,
           );
+        } else {
+          removed.add(outcome.clientEventId);
         }
       } else {
         removed.add(outcome.clientEventId);
@@ -119,12 +127,12 @@ export class PendingEvents {
     }
   }
 
-  /** Cancels retries for a retired view and retains sent IDs for settlement. */
+  /** Cancels retries for a retired view and retains IDs awaiting a reply. */
   retire(subId: number): void {
     for (const [id, pending] of this.#events) {
       const { transmission } = pending;
       if (pending.subId !== subId || !transmission) continue;
-      if (transmission.transmitted) pending.transmission = undefined;
+      if (transmission.awaitingReply) pending.transmission = undefined;
       else this.#events.delete(id);
     }
   }
@@ -151,7 +159,7 @@ export class PendingEvents {
       }
       if (!send(transmission.bytes)) return nextRetry;
       transmission.sent = true;
-      transmission.transmitted = true;
+      transmission.awaitingReply = true;
       transmission.retryAt = undefined;
     }
     this.#replaying = false;

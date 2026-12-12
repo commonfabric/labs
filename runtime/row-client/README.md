@@ -10,12 +10,13 @@ contract. M3.5 and M3.7 will wire it to the matching Rust `abi` encoding and
 verify cross-language parity with golden vectors.
 
 After a sequence gap, each recovering subscription can receive deltas once its
-replacement baseline is installed. Paint and event replay resume after all
-recovering subscriptions are resolved. A plan reload pauses event sends and
-retries for the affected space until its replacement baselines arrive.
-Unmounting a subscription cancels its sends and retries. The host keeps metadata
-for transmitted events until a terminal outcome arrives, so a `plan-changed`
-outcome can still reload mounted views in the same space.
+replacement baseline is installed. The host withholds committed outcomes for a
+space while any of its subscriptions is recovering. Paint and event replay
+resume after all recovering subscriptions are resolved. A plan reload pauses
+event sends and retries for the affected space until its replacement baselines
+arrive. Unmounting a subscription cancels its sends and retries. The host keeps
+metadata for unanswered sends, so a `plan-changed` outcome can still reload
+mounted views in the same space.
 
 The delivery queue holds at most 256 messages and defaults to a byte budget of
 two maximum-size CRAB frames. Set `maxQueuedDeliveryBytes` to change the byte

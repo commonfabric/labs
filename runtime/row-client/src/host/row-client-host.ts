@@ -157,6 +157,13 @@ export class RowClientHost {
     if (this.#closing) this.#removeTransportListener();
   }
 
+  /** Exposes the target space of events retained by the host. */
+  get accessForTestingOnly(): {
+    readonly pendingEventSpace: (clientEventId: string) => string | undefined;
+  } {
+    return { pendingEventSpace: (id) => this.#pending.spaceFor(id) };
+  }
+
   /** Opens a subscription. A subscription number identifies one view lifetime. */
   subscribe(view: ViewSubscription): void {
     if (this.#closing) return;
@@ -310,7 +317,6 @@ export class RowClientHost {
     this.#lastSeq = 0n;
     this.#recoveryEpoch++;
     const recovering = this.#recoveringSubs.size > 0;
-    this.#awaitingRecoveryAnchor = recovering;
     this.#recoveringSubs.clear();
     this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
@@ -318,6 +324,7 @@ export class RowClientHost {
       if (recovering) this.#recoveringSubs.add(sub.view.subId);
       this.#cancelRequest(sub, true);
     }
+    this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) return;
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
@@ -404,7 +411,7 @@ export class RowClientHost {
       (reply.kind !== "first" || request.kind === "subscribe");
   }
 
-  /** Filters view updates against the baselines installed by earlier jobs. */
+  /** Filters view updates and commits against the installed baselines. */
   #filterRecoveryDelivery(message: ServerMessage): ServerMessage | undefined {
     if (!this.#recoveringSubs.size) return message;
     if (message.kind === "stream" && this.#recoveringSubs.has(message.subId)) {
@@ -414,9 +421,22 @@ export class RowClientHost {
     const deltas = message.deltas.filter(({ subId }) =>
       !this.#recoveringSubs.has(subId)
     );
-    return deltas.length === message.deltas.length
+    const recoveringSpaces = new Set<string>();
+    for (const subId of this.#recoveringSubs) {
+      const sub = this.#subscriptions.get(subId);
+      if (sub) recoveringSpaces.add(sub.view.space);
+    }
+    // CLIENT-16 keeps outcomes with their writes. CLIENT-17 replay recovers
+    // these suppressed commits once the baselines have caught up.
+    const outcomes = message.outcomes.filter((outcome) => {
+      if (outcome.kind !== "committed") return true;
+      const space = this.#pending.spaceFor(outcome.clientEventId);
+      return space === undefined || !recoveringSpaces.has(space);
+    });
+    return deltas.length === message.deltas.length &&
+        outcomes.length === message.outcomes.length
       ? message
-      : { ...message, deltas };
+      : { ...message, deltas, outcomes };
   }
 
   #recover(gapSeq: bigint): void {
