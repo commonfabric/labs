@@ -208,6 +208,15 @@ pub struct Store {
     _lock: lock::SpaceLock,
 }
 
+fn installation_key(lineage: LineageId) -> String {
+    use std::fmt::Write;
+    let mut key = String::from("installation/");
+    for byte in lineage.0 {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    key
+}
+
 impl Store {
     /// Derives a stable mint from this database's private random instance key.
     pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
@@ -319,6 +328,105 @@ impl Store {
             .keys()
             .map(|s| crate::schema::index_id(s))
             .collect())
+    }
+
+    /// Supplies the image with exactly the durable visibility and order keys.
+    pub fn image_indexes(
+        &self,
+        key: RelationKey,
+    ) -> Result<BTreeMap<Index, Vec<crate::image::OrderKey>>> {
+        use crate::{
+            image::{OrderColumn, OrderKey},
+            schema::Column,
+        };
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .iter()
+            .map(|(id, access)| {
+                (
+                    index_id(id),
+                    access
+                        .keys
+                        .iter()
+                        .map(|&(column, descending)| OrderKey {
+                            column: match column {
+                                Column::Owner => OrderColumn::Owner,
+                                Column::Field(id) => OrderColumn::Field(id),
+                                Column::Id => OrderColumn::Id,
+                                Column::Occurrence => OrderColumn::Occurrence,
+                            },
+                            descending,
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// Reads the installation descriptor before any schema or label writes.
+    pub fn installation(&self, lineage: LineageId) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT v FROM meta WHERE k = ?",
+                [installation_key(lineage)],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// Returns retained executables for adopting an installation without a descriptor.
+    pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
+        self.db
+            .query("SELECT executable FROM plans", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?
+            .into_iter()
+            .map(|bytes| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
+            .collect()
+    }
+
+    /// Checks the stored field shapes independently of plan-local type numbering.
+    pub fn check_layout(&self, plan: &ExecutablePlan) -> Result<()> {
+        let lineage = plan.header.lineage;
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        if self
+            .catalog
+            .schemas
+            .keys()
+            .filter(|key| key.lineage == lineage)
+            .count()
+            != schemas.len()
+        {
+            return Err(Error::Format("Installed relation set differs"));
+        }
+        for (relation, mut schema) in schemas {
+            let prior = self.catalog.schema(RelationKey { lineage, relation })?;
+            schema.layout = prior.layout;
+            if &schema != prior {
+                return Err(Error::Format("Incompatible installed schema"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves a stable instance descriptor in the same space as its state.
+    pub fn record_installation(&mut self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
+        if let Some(existing) = self.installation(lineage)? {
+            if existing != descriptor {
+                return Err(Error::Format("Mismatched installation descriptor"));
+            }
+            return Ok(());
+        }
+        self.transact(|db, _| {
+            db.execute(
+                "INSERT INTO meta VALUES (?, ?)",
+                params![installation_key(lineage), descriptor],
+            )?;
+            Ok(())
+        })
     }
 
     /// Installs a plan. Existing keys retain their visibility classes.

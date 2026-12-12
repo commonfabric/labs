@@ -4,6 +4,7 @@ on:
   pull_request:
     paths: &core-paths
       - "runtime/core/**"
+      - "runtime/row-client/**"
       - "base/pattern-language/**"
       - "base/pattern-compiler/**"
       - "docs/specs/compiled-row-runtime/**"
@@ -27,6 +28,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: 🔧 Set up Deno for compiled workload tests
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
 
       - name: Install the workspace toolchain
         run: rustup show

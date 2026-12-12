@@ -63,6 +63,7 @@ impl BatchView<'_> {
 
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
+    pub(super) predecessors: &'a [(crate::log::LoggedEvent, Option<Vec<u8>>)],
     pub(super) base: BatchView<'a>,
     pub(super) positions: &'a SpacePositions,
     pub(super) transient_deletes: &'a BTreeSet<RowKey>,
@@ -71,6 +72,32 @@ pub struct OverlayView<'a> {
 }
 
 impl OverlayView<'_> {
+    /// Resolves an unambiguous client event within this principal and instance,
+    /// including decisions already made in the current turn.
+    pub fn predecessor(
+        &self,
+        principal: &[u8; 32],
+        instance: &[u8; 32],
+        id: &[u8],
+    ) -> Result<Option<crate::log::EventOutcome>> {
+        let mut pending = self.predecessors.iter().filter(|(event, retry)| {
+            &event.principal == principal
+                && event.target.starts_with(instance)
+                && retry.as_deref() == Some(id)
+        });
+        let durable = self.base.snapshot.db().query(
+            "SELECT outcome FROM events WHERE principal = ?1 AND retry_key = ?2
+                AND substr(target,1,32) = ?3 LIMIT 2",
+            rusqlite::params![principal, id, instance],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?;
+        match (pending.next(), pending.next(), durable.as_slice()) {
+            (Some((event, _)), None, []) => Ok(Some(event.outcome.clone())),
+            (None, None, [bytes]) => Ok(Some(crate::log::EventOutcome::decode(bytes)?)),
+            _ => Ok(None),
+        }
+    }
+
     /// Checks a pre-batch observation and rejects preceding batch mutations.
     pub(super) fn matches_guard(
         &self,

@@ -56,6 +56,7 @@ pub struct SpaceResources<'a, 'store> {
     pub labels: &'a mut LabelStore,
     /// Work on the read-only retry connection since the preceding batch was taken.
     pub admission_work: Work,
+    pub worlds: &'a mut crate::exec_core::Worlds,
 }
 
 /// One session's core-produced dictionaries and confirmed deltas.
@@ -212,6 +213,7 @@ fn serve<C: SpaceCore>(
     ingress: &mut IngressReservations<'_>,
 ) -> HostResult<()> {
     let mut subscribed = HashMap::new();
+    let mut worlds = crate::exec_core::Worlds::default();
     let result = (|| -> HostResult<()> {
         loop {
             let (turn, reserve) = queue.next();
@@ -234,6 +236,7 @@ fn serve<C: SpaceCore>(
                 sequencer: &mut sequencer,
                 labels,
                 subscribed: &mut subscribed,
+                worlds: &mut worlds,
             };
             match turn {
                 Turn::Stop => return Ok(()),
@@ -253,6 +256,7 @@ fn serve<C: SpaceCore>(
         sequencer: &mut Sequencer::resume(store, sequencing),
         labels,
         subscribed: &mut subscribed,
+        worlds: &mut worlds,
     }
     .release_all();
     result
@@ -260,6 +264,7 @@ fn serve<C: SpaceCore>(
 
 struct Worker<'a, 'store, C> {
     core: &'a mut C,
+    worlds: &'a mut crate::exec_core::Worlds,
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
     subscribed: &'a mut HashMap<SessionId, (ActingSession, HashSet<u32>)>,
@@ -389,6 +394,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                 sequencer: self.sequencer,
                 labels: self.labels,
                 admission_work,
+                worlds: self.worlds,
             },
             &admitted,
         )?;

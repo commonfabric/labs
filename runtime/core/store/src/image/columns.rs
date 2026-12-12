@@ -327,6 +327,7 @@ impl Column {
                 values: Sparse::default(),
                 by_target: Map::default(),
             }),
+            FieldKind::Handle => Self::new(FieldKind::Value(Kind::Ref)),
             FieldKind::Value(kind) => {
                 let width = match kind {
                     Kind::Number => Some(9),

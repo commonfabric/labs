@@ -765,7 +765,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
                 args.u32(id.0)?;
                 count(&mut args, captures.len())?;
                 for capture in captures {
-                    encode_value(&mut args, &capture.value, 0, &event.causes)?;
+                    encode_value(&mut args, &capture.value, 0, &event.causes, true)?;
                 }
             }
             Target::Verb(id) => {
@@ -787,7 +787,7 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         for ((row, field), value) in &event.session_values {
             row_target(&mut session, row, &event.causes)?;
             session.u32(field.0)?;
-            encode_value(&mut session, &value.value, 0, &event.causes)?;
+            encode_value(&mut session, &value.value, 0, &event.causes, true)?;
         }
     }
     blob_out(&mut output, &session.finish())?;
@@ -803,15 +803,21 @@ fn output_record(write: &mut Writer, fields: &BTreeMap<u32, Datum>, causes: &Cau
     count(write, fields.len())?;
     for (field, value) in fields {
         write.u32(*field)?;
-        encode_value(write, &value.value, 0, causes)?;
+        encode_value(write, &value.value, 0, causes, true)?;
     }
     Ok(())
 }
 
 fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
-    encode_value(write, value, depth, &Causes::new())
+    encode_value(write, value, depth, &Causes::new(), false)
 }
-fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes) -> Result<()> {
+fn encode_value(
+    write: &mut Writer,
+    value: &Value,
+    depth: usize,
+    causes: &Causes,
+    typed: bool,
+) -> Result<()> {
     use Value::*;
     if depth >= 32 {
         return Err(Error::Limit);
@@ -821,6 +827,11 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
         Bool(_) => 1,
         Int(_) => 2,
         Number(_) => 3,
+        // Rendering uses scalar display values. Event fields must retain the
+        // distinct types checked by the receiving plan, even inside records.
+        Principal(_) if typed => 23,
+        Opaque(_) if typed => 24,
+        Set(_) if typed => 25,
         Text(_) | Principal(_) => 4,
         Bytes(_) | Opaque(_) => 5,
         Null => 6,
@@ -844,7 +855,12 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
             write.byte(22)?;
             return write.bytes(id.as_bytes());
         }
-        Some(datum) => return encode_value(write, &datum.value, depth + 1, causes),
+        Some(datum) => {
+            if typed {
+                write.byte(26)?;
+            }
+            return encode_value(write, &datum.value, depth + 1, causes, typed);
+        }
         Object(_) => 11,
         Union { .. } => 12,
         Decimal { .. } => 13,
@@ -867,7 +883,7 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
         Array(values) | Set(values) => {
             count(write, values.len())?;
             for value in values {
-                encode_value(write, &value.value, depth + 1, causes)?;
+                encode_value(write, &value.value, depth + 1, causes, typed)?;
             }
             Ok(())
         }
@@ -875,7 +891,7 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
             count(write, fields.len())?;
             for (field, value) in fields {
                 write.u32(*field)?;
-                encode_value(write, &value.value, depth + 1, causes)?;
+                encode_value(write, &value.value, depth + 1, causes, typed)?;
             }
             Ok(())
         }
@@ -883,13 +899,13 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
             count(write, fields.len())?;
             for (name, value) in fields {
                 write.text(&name.to_utf16())?;
-                encode_value(write, &value.value, depth + 1, causes)?;
+                encode_value(write, &value.value, depth + 1, causes, typed)?;
             }
             Ok(())
         }
         Union { tag, payload } => {
             write.u32(*tag)?;
-            encode_value(write, &payload.value, depth + 1, causes)
+            encode_value(write, &payload.value, depth + 1, causes, typed)
         }
         Decimal { coefficient, scale } => {
             write.bytes(&coefficient.to_le_bytes())?;
@@ -899,8 +915,8 @@ fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes
         Map(entries) => {
             count(write, entries.len())?;
             for (key, value) in entries {
-                encode_value(write, &key.value, depth + 1, causes)?;
-                encode_value(write, &value.value, depth + 1, causes)?;
+                encode_value(write, &key.value, depth + 1, causes, typed)?;
+                encode_value(write, &value.value, depth + 1, causes, typed)?;
             }
             Ok(())
         }
@@ -949,7 +965,44 @@ pub fn event_arguments(
     bytes: &[u8],
     label: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<Datum> {
+    Core::resolved_arguments(bytes, label, &BTreeMap::new())
+}
+
+type Allocations = BTreeMap<(Vec<u8>, SiteId, u64), [u8; 32]>;
+type SessionValues = BTreeMap<(commonfabric_core_exec::RowKey, FieldId), Datum>;
+
+fn read_cause(read: &mut Reader) -> Result<commonfabric_core_exec::client::AllocationCause> {
+    Ok(commonfabric_core_exec::client::AllocationCause {
+        event: identifier(read)?.to_vec(),
+        site: SiteId(read.fixed()?),
+        ordinal: read.u64()?,
+    })
+}
+
+struct Inputs<'a>(&'a Allocations);
+
+impl Inputs<'_> {
+    fn row(&self, read: &mut Reader, tag: u8) -> Result<commonfabric_core_exec::RowKey> {
+        let relation = RelationId(read.u32()?);
+        let id = match tag {
+            10 => read.fixed()?,
+            20 => {
+                let cause = read_cause(read)?;
+                *self
+                    .0
+                    .get(&(cause.event, cause.site, cause.ordinal))
+                    .ok_or(Error::Arguments)?
+            }
+            _ => return Err(Error::Encoding),
+        };
+        Ok(commonfabric_core_exec::RowKey {
+            relation,
+            id: id_from_bytes(&id),
+        })
+    }
+
     fn input_value(
+        &self,
         read: &mut Reader,
         depth: usize,
         tag: u8,
@@ -961,7 +1014,7 @@ pub fn event_arguments(
         let child = |read: &mut Reader| -> Result<Datum> {
             let tag = read.byte()?;
             Ok(Datum::new(
-                input_value(read, depth + 1, tag, label)?,
+                self.input_value(read, depth + 1, tag, label)?,
                 label.clone(),
             ))
         };
@@ -969,13 +1022,25 @@ pub fn event_arguments(
             6 => Value::Null,
             7 => Value::Enum(read.u32()?),
             8 => Value::Array(list(read, child)?),
-            9 => fields_value(read, depth + 1, label)?,
-            10 => Value::Reference(commonfabric_core_exec::Reference::Row(
-                commonfabric_core_exec::RowKey {
-                    relation: RelationId(read.u32()?),
-                    id: id_from_bytes(&read.fixed()?),
-                },
-            )),
+            9 => self.fields_value(read, depth + 1, label)?,
+            10 | 20 => {
+                Value::Reference(commonfabric_core_exec::Reference::Row(self.row(read, tag)?))
+            }
+            21 => {
+                let tag = read.byte()?;
+                Value::Reference(commonfabric_core_exec::Reference::Field {
+                    row: self.row(read, tag)?,
+                    field: FieldId(read.u32()?),
+                    writable: boolean(read)?,
+                })
+            }
+            22 => Value::Reference(commonfabric_core_exec::Reference::Handle(id_from_bytes(
+                &read.fixed()?,
+            ))),
+            23 => Value::Principal(read_text(read)?),
+            24 => Value::Opaque(Bytes(blob(read)?.to_vec())),
+            25 => Value::Set(list(read, child)?),
+            26 => Value::Some(child(read)?),
             12 => Value::Union {
                 tag: read.u32()?,
                 payload: child(read)?,
@@ -996,6 +1061,7 @@ pub fn event_arguments(
         })
     }
     fn fields_value(
+        &self,
         read: &mut Reader,
         depth: usize,
         label: &commonfabric_core_kernel::TimedLabel,
@@ -1007,7 +1073,7 @@ pub fn event_arguments(
         for _ in 0..read.count(MAX_ITEMS, 5)? {
             let field = read.u32()?;
             let tag = read.byte()?;
-            let value = input_value(read, depth, tag, label)?;
+            let value = self.input_value(read, depth, tag, label)?;
             if fields
                 .insert(field, Datum::new(value, label.clone()))
                 .is_some()
@@ -1017,10 +1083,64 @@ pub fn event_arguments(
         }
         Ok(Value::Record(fields))
     }
-    let mut read = Reader::payload(bytes);
-    let value = fields_value(&mut read, 0, label).ok()?;
-    read.finish().ok()?;
-    Some(Datum::new(value, label.clone()))
+}
+
+impl Core {
+    /// Encodes a resolved browser invocation in the session protocol.
+    pub fn encode_event(event: &Event) -> Option<Vec<u8>> {
+        event_message(event).ok()
+    }
+
+    /// Decodes a provisional owning row using the same cause as a row argument.
+    pub fn allocation_cause(
+        bytes: &[u8],
+    ) -> Option<commonfabric_core_exec::client::AllocationCause> {
+        let mut read = Reader::payload(bytes);
+        let cause = read_cause(&mut read).ok()?;
+        read.finish().ok()?;
+        Some(cause)
+    }
+
+    /// Resolves row references only through authenticated predecessor outcomes.
+    pub fn resolved_arguments(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        allocations: &Allocations,
+    ) -> Option<Datum> {
+        let mut read = Reader::payload(bytes);
+        let value = Inputs(allocations).fields_value(&mut read, 0, label).ok()?;
+        read.finish().ok()?;
+        Some(Datum::new(value, label.clone()))
+    }
+
+    /// Decodes exactly one value per session field with the host-supplied label.
+    pub fn session_inputs(
+        bytes: &[u8],
+        label: &commonfabric_core_kernel::TimedLabel,
+        allocations: &Allocations,
+    ) -> Option<SessionValues> {
+        let mut fields = BTreeMap::new();
+        if bytes.is_empty() {
+            return Some(fields);
+        }
+        let mut read = Reader::payload(bytes);
+        let inputs = Inputs(allocations);
+        for _ in 0..read.count(MAX_ITEMS, 42).ok()? {
+            let tag = read.byte().ok()?;
+            let row = inputs.row(&mut read, tag).ok()?;
+            let field = FieldId(read.u32().ok()?);
+            let tag = read.byte().ok()?;
+            let value = inputs.input_value(&mut read, 0, tag, label).ok()?;
+            if fields
+                .insert((row, field), Datum::new(value, label.clone()))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        read.finish().ok()?;
+        Some(fields)
+    }
 }
 
 #[cfg(test)]
@@ -1035,6 +1155,14 @@ mod tests {
             (0, datum(Value::Date(12))),
             (1, datum(Value::Null)),
             (2, datum(Value::Time(1234))),
+            (
+                3,
+                datum(Value::Some(datum(Value::Principal("actor".into())))),
+            ),
+            (
+                4,
+                datum(Value::Set(vec![datum(Value::Opaque(Bytes(vec![0, 1])))])),
+            ),
         ]);
         let fields = BTreeMap::from([(1, datum(Value::Array(vec![datum(Value::Record(inner))])))]);
         let mut write = Writer::payload();
