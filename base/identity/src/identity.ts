@@ -443,18 +443,10 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
   static async generateMnemonic<ID extends PrincipalDID = DIDKey>(
     config: IdentityCreateConfig = {},
   ): Promise<[Identity<ID>, string]> {
-    const [signer, mnemonic] = await Ed25519Signer.generateMnemonic<DIDKey>({
-      ...config,
+    const [, mnemonic] = await Ed25519Signer.generateMnemonic({
       implementation: "noble",
     });
-    return [
-      Identity.#ed25519Principal(
-        signer,
-        signer.keyPair.privateKeyBytes,
-        config,
-      ),
-      mnemonic,
-    ];
+    return [await Identity.fromMnemonic(mnemonic, config), mnemonic];
   }
 
   /**
@@ -497,15 +489,12 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
     mnemonic: string,
     config: IdentityCreateConfig = {},
   ): Promise<Identity<ID>> {
-    const signer = await Ed25519Signer.fromMnemonic<DIDKey>(mnemonic, {
-      ...config,
+    // A noble signer gives up the phrase's entropy; `config` says what holds
+    // the key made from it.
+    const { keyPair } = await Ed25519Signer.fromMnemonic(mnemonic, {
       implementation: "noble",
     });
-    return Identity.#ed25519Principal(
-      signer,
-      signer.keyPair.privateKeyBytes,
-      config,
-    );
+    return await Identity.fromRaw(keyPair.privateKeyBytes.slice(), config);
   }
 
   /** The Ed25519 principal whose seed is the SHA-256 hash of `passphrase`. */

@@ -372,6 +372,24 @@ test("an Ed25519 principal without an ML-DSA-65 seed travels as its Ed25519 pair
     .toBeUndefined();
 });
 
+test("an identity made from a recovery phrase keeps its key as the implementation asked for does", async () => {
+  // What a browser stores is the key pair: handles that yield no key bytes
+  // for a WebCrypto key, and the seed itself for a noble one.
+  const [generated, mnemonic] = await Identity.generateMnemonic();
+  const read = await Identity.fromMnemonic(mnemonic);
+  const native = await isNativeEd25519Supported();
+  expect(generated.keyPair.hasMaterial).toBe(!native);
+  expect(read.keyPair.hasMaterial).toBe(!native);
+  const noble = await Identity.fromMnemonic(mnemonic, {
+    implementation: "noble",
+  });
+  expect(noble.keyPair.hasMaterial).toBe(true);
+  // Either way it is the same principal, and can compute the same secrets.
+  expect(read.did()).toBe(generated.did());
+  expect(noble.did()).toBe(generated.did());
+  expect(read.namedSecret("a")).toEqual(noble.namedSecret("a"));
+});
+
 test("Identity.fromKeyFile() takes the ML-DSA-65 seed from the file alone, ignoring one in its options", async () => {
   const unbound = await Identity.fromRaw(SEED);
   const options: IdentityCreateConfig = { mldsa65Seed: MLDSA65_SEED };
