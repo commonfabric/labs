@@ -158,7 +158,7 @@ export async function build(
   // The snapshot importer launches the native server directly.
   await Deno.writeTextFile(
     resolve(assets, "index.html"),
-    '<!doctype html><meta charset=utf-8><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
+    '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
   );
   const config = resolve(output, "server.json");
   await Deno.writeTextFile(

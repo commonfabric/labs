@@ -15,6 +15,9 @@ export interface CoreBridge {
   /** Delivers the complete server message in one entry. */
   deliver(buffer: Bytes): CoreReply;
 
+  /** Runs both entries in order in a single worker exchange. */
+  deliverAndTick?(buffer: Bytes, nowMs: number): Promise<[Bytes, Bytes]>;
+
   /** Submits one gesture with the host's current time in milliseconds. */
   submit(buffer: Bytes, nowMs: number): CoreReply;
 
@@ -26,7 +29,7 @@ export interface CoreBridge {
 }
 
 /** A core entry observed at the host call site. */
-export type CoreEntry = keyof CoreBridge;
+export type CoreEntry = Exclude<keyof CoreBridge, "deliverAndTick">;
 
 /** Caller-owned instrumentation for counting browser core entries. */
 export interface EntryCounter {

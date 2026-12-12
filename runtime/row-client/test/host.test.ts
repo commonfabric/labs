@@ -230,10 +230,11 @@ function fixture(
       | "shutdownTimeoutMs"
       | "releaseCore"
       | "onLoadingChange"
+      | "onTick"
     >
-    & { callerOwnedCore?: boolean },
+    & { callerOwnedCore?: boolean; paired?: boolean },
 ) {
-  const { callerOwnedCore, releaseCore, onLoadingChange, ...limits } =
+  const { callerOwnedCore, releaseCore, onLoadingChange, paired, ...limits } =
     options ?? {};
   const { document, root } = testDom();
   const transport = new MemoryTransport();
@@ -313,6 +314,13 @@ function fixture(
         : onSessionUnsubscribe();
     },
   };
+
+  if (paired) {
+    core.deliverAndTick = async (bytes, now) => [
+      await core.deliver(bytes),
+      await core.tick(now),
+    ];
+  }
 
   const host = new RowClientHost({
     document,
@@ -611,6 +619,113 @@ describe("host", () => {
   });
 
   describe("gestures and frames", () => {
+    it("renders an isolated worker delivery before the next animation frame", async () => {
+      const painted = Promise.withResolvers<void>();
+      const f = fixture(undefined, {
+        paired: true,
+        onTick: () => {
+          if (f.text() === "updated") painted.resolve();
+        },
+      });
+      f.show();
+      f.scheduler.paint();
+      f.entries.length = 0;
+      f.stage([setHole(1, 0, "updated")]);
+      f.transport.receive(frame(2n));
+      f.scheduler.advance(5);
+      expect(f.entries).toEqual(["deliver", "tick"]);
+      await painted.promise;
+      expect(f.times.at(-1)).toEqual({ entry: "tick", now: 1005 });
+      f.scheduler.paint();
+      expect(f.entries).toEqual(["deliver", "tick"]);
+      await f.host.close();
+    });
+
+    it("collects a burst into one worker tick and holds later changes for the next frame", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.show();
+      f.scheduler.paint();
+      f.entries.length = 0;
+      f.onDeliver(({ seq }) => {
+        f.stage([setHole(1, 0, String(seq))]);
+        return success();
+      });
+      for (const seq of [2n, 3n, 4n]) f.transport.receive(frame(seq));
+      f.scheduler.advance(0);
+      expect(f.entries).toEqual(["deliver", "deliver", "deliver"]);
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.paint();
+      expect(f.text()).toBe("4");
+      f.transport.receive(frame(5n));
+      f.transport.receive(frame(6n));
+      f.scheduler.advance(0);
+      expect(f.text()).toBe("4");
+      f.scheduler.paint();
+      expect(f.text()).toBe("6");
+      expect(f.entries).toEqual([
+        "deliver",
+        "deliver",
+        "deliver",
+        "tick",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      await f.host.close();
+    });
+
+    it("batches messages received while a paired worker call is outstanding", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.show();
+      f.scheduler.paint();
+      f.entries.length = 0;
+      const inFlight = Promise.withResolvers<Bytes>();
+      const delivered = Promise.withResolvers<void>();
+      f.onDeliver(({ seq }) => {
+        f.stage([setHole(1, 0, String(seq))]);
+        if (seq === 2n) return inFlight.promise;
+        if (seq === 4n) delivered.resolve();
+        return success();
+      });
+      f.transport.receive(frame(2n));
+      f.scheduler.advance(0);
+      f.transport.receive(frame(3n));
+      f.transport.receive(frame(4n));
+      inFlight.resolve(success());
+      await delivered.promise;
+      expect(f.text()).toBe("2");
+      expect(f.entries).toEqual(["deliver", "tick", "deliver", "deliver"]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("4");
+      expect(f.entries).toEqual([
+        "deliver",
+        "tick",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      await f.host.close();
+    });
+
+    it("discards a queued isolated delivery on a gap and cancels it on close", async () => {
+      const f = fixture(undefined, { paired: true });
+      f.show();
+      f.scheduler.paint();
+      f.transport.receive(frame(2n));
+      f.transport.receive(frame(4n));
+      f.scheduler.advance(0);
+      expect(f.deliveries.map(({ seq }) => seq)).toEqual([1n]);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 5n));
+      f.scheduler.paint();
+      f.scheduler.paint();
+      f.transport.receive(frame(6n));
+      expect(f.scheduler.timers.size).toBe(1);
+      await f.host.close();
+      expect(f.scheduler.timers.size).toBe(0);
+      expect(f.deliveries.map(({ seq }) => seq)).toEqual([1n, 5n]);
+      expect(f.errors).toEqual([]);
+    });
+
     it("applies a gesture before paint and enters once per message and animation frame for a 50-item batch", () => {
       const f = fixture();
       f.show();

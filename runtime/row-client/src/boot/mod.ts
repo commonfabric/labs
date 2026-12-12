@@ -162,7 +162,7 @@ export async function firstScreen(
     session,
     digest,
     html:
-      `<!doctype html><meta charset=utf-8><link rel="icon" href="data:,">${markup}<script id="first" type="application/json">${data}</script>`,
+      `<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,">${markup}<script id="first" type="application/json">${data}</script>`,
   };
 }
 

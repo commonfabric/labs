@@ -185,6 +185,7 @@ export class RowClientHost {
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
+  #cancelTurn: (() => void) | undefined;
   #cancelFrame: (() => void) | undefined;
   #tickQueued = false;
   #cancelDeadline: (() => void) | undefined;
@@ -385,6 +386,7 @@ export class RowClientHost {
     const { releaseCore, onError } = this.#options;
     try {
       this.#removeTransportListener();
+      this.#cancelTurn?.();
       this.#cancelFrame?.();
       this.#cancelDeadline?.();
       this.#cancelEventRetry?.();
@@ -538,6 +540,11 @@ export class RowClientHost {
       return;
     }
     const epoch = this.#recoveryEpoch;
+    const isolated = message.kind === "frame" &&
+      this.#options.core.deliverAndTick !== undefined &&
+      !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
+      !this.#cancelFrame && !this.#tickQueued && !this.#dirty &&
+      !message.deltas.some((delta) => delta.requestId !== undefined);
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
@@ -552,21 +559,28 @@ export class RowClientHost {
           delivery = ready;
           if (deferred) this.#deferFrame(deferred, deliveryBytes);
         }
-        return this.#deliver(delivery, epoch, () => {
-          if (
-            response ||
-            delivery.kind === "frame" &&
-              delivery.deltas.some((delta) => delta.requestId !== undefined)
-          ) return this.#resumeAfterBaseline(epoch);
-          this.#flushEvents();
-          this.#requestPaint();
-        }, delivery === message ? bytes : undefined);
+        return this.#deliver(
+          delivery,
+          epoch,
+          () => {
+            if (
+              response ||
+              delivery.kind === "frame" &&
+                delivery.deltas.some((delta) => delta.requestId !== undefined)
+            ) return this.#resumeAfterBaseline(epoch);
+            this.#flushEvents();
+            this.#requestPaint();
+          },
+          delivery === message ? bytes : undefined,
+          isolated && !this.#queue.length && !this.#dirty ? "paint" : "live",
+        );
       },
       true,
       deliveryBytes,
       message.kind === "frame" && this.#recoveringSubs.size
         ? message
         : undefined,
+      isolated,
     );
   }
 
@@ -658,12 +672,12 @@ export class RowClientHost {
     epoch: number,
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
-    replay = false,
+    action: "live" | "paint" | "replay" = "live",
   ): void | Promise<void> {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
-    const mode = replay ? "replay" : delivery.kind === "refusal" &&
+    const mode = action === "replay" ? "replay" : delivery.kind === "refusal" &&
         this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
       ? "windowRefusal"
       : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
@@ -673,7 +687,7 @@ export class RowClientHost {
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
       this.#apply(codec.decodeChanges(delivery.changes));
     }
-    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+    const accept = (payload: Bytes) => {
       this.#heldPlanHashes = [
         ...codec.decodeDelivery(
           payload,
@@ -683,6 +697,20 @@ export class RowClientHost {
       ];
       this.#applied = ordinal;
       this.#applyDelivery(delivery, epoch);
+    };
+    if (action === "paint" && core.deliverAndTick) {
+      const now = this.#clock.now();
+      this.#options.entryCounter.count("deliver");
+      this.#options.entryCounter.count("tick");
+      return core.deliverAndTick(fragment, now).then(([reply, tick]) => {
+        if (this.#closing) return;
+        accept(readCoreReply(reply));
+        this.#applyTick(readCoreReply(tick));
+        return done?.();
+      });
+    }
+    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+      accept(payload);
       this.#dirty = true;
       return done?.();
     });
@@ -700,7 +728,13 @@ export class RowClientHost {
       else this.#removeDeferredFrame(frame);
       if (!ready.deltas.length && !ready.outcomes.length) continue;
       this.#drainingDeferredFrame = true;
-      const delivery = this.#deliver(ready, epoch, undefined, undefined, true);
+      const delivery = this.#deliver(
+        ready,
+        epoch,
+        undefined,
+        undefined,
+        "replay",
+      );
       if (delivery instanceof Promise) {
         return delivery.then(() => {
           this.#drainingDeferredFrame = false;
@@ -1087,36 +1121,44 @@ export class RowClientHost {
     }
   }
 
-  #requestPaint(): void {
+  #requestPaint(reserve = false): void {
     if (
-      this.#closing || this.#recoveringSubs.size || !this.#dirty ||
+      this.#closing || this.#recoveringSubs.size ||
+      (!reserve && !this.#dirty) ||
       this.#cancelFrame || this.#tickQueued
     ) return;
     this.#cancelFrame = this.#scheduler.requestFrame(() => {
       this.#cancelFrame = undefined;
+      if (!this.#dirty) return;
       this.#tickQueued = true;
       this.#enqueue(() => {
         this.#tickQueued = false;
         if (this.#recoveringSubs.size) return;
         this.#dirty = false;
-        const { core, codec } = this.#options;
+        const { core } = this.#options;
         const now = this.#clock.now();
         return this.#enter("tick", () => core.tick(now), (payload) => {
-          const batch = codec.decodeChanges(payload);
-          this.#cancelDeadline?.();
-          this.#cancelDeadline = undefined;
-          if (batch.deadlineMs !== undefined) {
-            this.#cancelDeadline = this.#scheduler.delay(() => {
-              this.#cancelDeadline = undefined;
-              this.#dirty = true;
-              this.#requestPaint();
-            }, Math.max(0, batch.deadlineMs - this.#clock.now()));
-          }
-          this.#apply(batch);
-          this.#options.onTick?.(batch.changes.length);
+          this.#applyTick(payload);
         });
       });
     });
+  }
+
+  /** Reserves the current frame so later deliveries share the next tick. */
+  #applyTick(payload: Bytes): void {
+    if (this.#options.core.deliverAndTick) this.#requestPaint(true);
+    const batch = this.#options.codec.decodeChanges(payload);
+    this.#cancelDeadline?.();
+    this.#cancelDeadline = undefined;
+    if (batch.deadlineMs !== undefined) {
+      this.#cancelDeadline = this.#scheduler.delay(() => {
+        this.#cancelDeadline = undefined;
+        this.#dirty = true;
+        this.#requestPaint();
+      }, Math.max(0, batch.deadlineMs - this.#clock.now()));
+    }
+    this.#apply(batch);
+    this.#options.onTick?.(batch.changes.length);
   }
 
   #apply(batch: RenderBatch): void {
@@ -1155,11 +1197,24 @@ export class RowClientHost {
     connectionScoped = false,
     deliveryBytes = 0,
     recoveryFrame?: FrameMessage,
+    isolated = false,
   ): void {
     if (this.#closing) return;
     this.#queuedDeliveryBytes += deliveryBytes;
     this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
-    if (!this.#running) this.#drain();
+    if (this.#running) return;
+    // Give queued socket messages one turn to join an idle delivery. A
+    // second job starts the ordinary batch immediately.
+    if (isolated) {
+      this.#cancelTurn = this.#scheduler.delay(() => {
+        this.#cancelTurn = undefined;
+        this.#drain();
+      }, 0);
+      return;
+    }
+    this.#cancelTurn?.();
+    this.#cancelTurn = undefined;
+    this.#drain();
   }
 
   #drain(): void {
