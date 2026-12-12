@@ -273,10 +273,13 @@ export async function instantiatePieceOnServer(
  * the serving runtime commits to the store on its own. With `origin`, the
  * piece follows that origin from then on rather than being detached. With
  * `scope`, the change is to the session principal's instance of a piece
- * addressed at that scope. The receipt is that transaction's: the pointer
- * the piece now holds, the revision it appended, the origin it detached, the
- * origin it records, which a server that does not take one leaves out, and
- * the scope it changed. Unless `start` is `false`, the serving loop derives
+ * addressed at that scope. With `expectedPattern`, a piece that is not on
+ * that pattern when the update reads it, or whose source another write moves
+ * before it commits, is refused (`source-moved`); every server that serves
+ * `setsrc` takes the pin, so it is sent without asking. The receipt is that
+ * transaction's: the pointer the piece now holds, the revision it appended,
+ * the origin it detached, the origin it records, which a server that does not
+ * take one leaves out, and the scope it changed. Unless `start` is `false`, the serving loop derives
  * an updated space piece in the cycle after; a scoped one derives when this
  * connection asks for it.
  */
@@ -289,6 +292,7 @@ export async function setPieceSourceOnServer(
     program: RuntimeProgram;
     repository?: string;
     dangerouslyAllowIncompatibleSchema?: boolean;
+    expectedPattern?: PatternRef;
     origin?: string;
     start?: boolean;
   },
@@ -319,6 +323,9 @@ export async function setPieceSourceOnServer(
     program: wireProgram(input.program),
     ...(input.repository === undefined ? {} : { repository: input.repository }),
     ...(input.origin === undefined ? {} : { origin: input.origin }),
+    ...(input.expectedPattern === undefined
+      ? {}
+      : { expectedPattern: input.expectedPattern }),
     ...(input.dangerouslyAllowIncompatibleSchema === undefined ? {} : {
       dangerouslyAllowIncompatibleSchema:
         input.dangerouslyAllowIncompatibleSchema,

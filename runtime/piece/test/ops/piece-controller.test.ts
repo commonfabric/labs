@@ -5,12 +5,14 @@ import {
   type Cell,
   getPatternIdentityRef,
   getPieceReconciliation,
+  getPieceSourceSnapshot,
   isLink,
   isStream,
   type JSONSchema,
   parseLinkOrThrow,
   type Pattern,
   PIECE_SOURCE_MOVED,
+  PieceSourceMovedError,
   Runtime,
   type RuntimeProgram,
   setPatternSource,
@@ -421,19 +423,25 @@ describe("piece-controller", () => {
       // that commits, and throws the runtime's generic error. A pinned
       // caller has to read it as a row to refuse, not as an operational
       // failure of unknown state.
-      const translated = pinnedSourceMoved(
-        new Error(PIECE_SOURCE_MOVED),
-        pinned,
-      );
+      const translated = pinnedSourceMoved(new PieceSourceMovedError(), pinned);
       expect(translated).toBeInstanceOf(PieceSourceChangedError);
-      expect((translated as Error).message).toContain("moved off idA#Member");
+      expect((translated as Error).message).toContain(
+        "after this change read it on idA#Member",
+      );
     });
 
     it("leaves the same failure alone when the caller pinned nothing", () => {
       // Without a pin there is no proved reference to name, and the caller
       // asked for no such guarantee.
-      const error = new Error(PIECE_SOURCE_MOVED);
+      const error = new PieceSourceMovedError();
       expect(pinnedSourceMoved(error, undefined)).toBe(error);
+    });
+
+    it("passes through a failure that only quotes the stale-source text", () => {
+      // A compiler diagnostic over a candidate can quote the text; what
+      // decides is what threw.
+      const error = new Error(`Type error: '${PIECE_SOURCE_MOVED}'`);
+      expect(pinnedSourceMoved(error, pinned)).toBe(error);
     });
 
     it("passes every other failure through untouched", () => {
@@ -441,6 +449,115 @@ describe("piece-controller", () => {
       // into a refusal and hide it.
       const error = new Error("the runtime would not shut down");
       expect(pinnedSourceMoved(error, pinned)).toBe(error);
+    });
+  });
+
+  describe("getSourceSnapshotProgram()", () => {
+    let storageManager: ReturnType<typeof StorageManager.emulate>;
+    let runtime: Runtime;
+    let pieces: PiecesController;
+
+    beforeEach(async () => {
+      storageManager = StorageManager.emulate({ as: signer });
+      runtime = new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager,
+      });
+      const space = await runtime.createSpace();
+      pieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space as never }),
+        runtime,
+      );
+      await pieces.synced();
+    });
+
+    afterEach(async () => {
+      await runtime?.dispose();
+      await storageManager?.close();
+    });
+
+    /** `counterProgram()` under the name `name`, so its identity differs. */
+    function namedCounter(name: string): RuntimeProgram {
+      const program = counterProgram();
+      return {
+        ...program,
+        files: program.files.map((file) => ({
+          ...file,
+          contents: file.contents.replace("'Counter'", `'${name}'`),
+        })),
+      };
+    }
+
+    it("returns the piece's source state and the program of the pattern it names", async () => {
+      const program = namedCounter("First");
+      const piece = await pieces.create(program, { input: {} });
+
+      const { snapshot, program: read } = await piece
+        .getSourceSnapshotProgram();
+
+      expect(snapshot).toEqual(getPieceSourceSnapshot(piece.getCell()));
+      expect(snapshot.pattern).toEqual(getPatternIdentityRef(piece.getCell()));
+      expect(read?.files).toEqual(program.files);
+      expect(read?.mainExport).toBe(snapshot.pattern.symbol);
+    });
+
+    it("returns the state it read and that state's program when a write moves the piece while the program loads", async () => {
+      const first = namedCounter("First");
+      const piece = await pieces.create(first, { input: {} });
+      const before = getPatternIdentityRef(piece.getCell())!;
+      const second = runtime.patternManager.getArtifactEntryRef(
+        await runtime.patternManager.compilePattern(namedCounter("Second"), {
+          space: pieces.getSpace(),
+        }),
+      )!;
+
+      // The state is read before the call's first `await`; the pointer is
+      // moved straight after, before anything the call awaits can resolve.
+      const reading = piece.getSourceSnapshotProgram();
+      const tx = runtime.edit();
+      piece.getCell().withTx(tx).setMetaRaw(
+        "patternIdentity",
+        { ...second },
+        rawMetaWriteAuthorization,
+      );
+      const committed = tx.commit();
+      const { snapshot, program } = await reading;
+      expect((await committed.settled).error).toBeUndefined();
+
+      expect(getPatternIdentityRef(piece.getCell())).toEqual(second);
+      expect(snapshot.pattern).toEqual(before);
+      expect(program?.files).toEqual(first.files);
+    });
+
+    it("throws for a piece that carries no pattern identity", async () => {
+      const cell = runtime.getCell<unknown>(
+        pieces.getSpace(),
+        `no-pattern-${crypto.randomUUID()}`,
+      );
+      const piece = new PieceController(pieces, cell);
+
+      await expect(piece.getSourceSnapshotProgram()).rejects.toThrow(
+        "piece missing pattern identity",
+      );
+    });
+
+    it("leaves `getPatternSourceProgram()` the program of a piece whose source history does not validate, and throws for the state", async () => {
+      const program = namedCounter("Malformed");
+      const piece = await pieces.create(program, { input: {} });
+      const tx = runtime.edit();
+      piece.getCell().withTx(tx).setMetaRaw(
+        "pieceSourceHistory",
+        [{ revisionId: "" }],
+        rawMetaWriteAuthorization,
+      );
+      expect((await tx.commit().settled).error).toBeUndefined();
+
+      expect((await piece.getPatternSourceProgram())?.files).toEqual(
+        program.files,
+      );
+      await expect(piece.getSourceSnapshotProgram()).rejects.toThrow(
+        "piece source history is invalid",
+      );
     });
   });
 
@@ -829,6 +946,23 @@ describe("piece-controller", () => {
       );
       const piece = await pieces.create(counterProgram(), { input: { n: 0 } });
       expect(new PieceController(pieces, piece.getCell()).id).toBe(piece.id);
+    });
+
+    it("refuses a pinned check and a pinned update of a cell running no pattern as moved, and an unpinned one as missing its identity", async () => {
+      // A pin names a pattern the piece must be on, and a document running
+      // none is definitely not on it: the caller hears the pin refusal, not
+      // an operational failure.
+      const plain = await documentHolding("plain", { n: 0 });
+      const piece = new PieceController(pieces, plain);
+      const expectedPattern = { identity: "A".repeat(43), symbol: "default" };
+
+      await expect(piece.checkPattern(counterProgram(), { expectedPattern }))
+        .rejects.toThrow(PieceSourceChangedError);
+      await expect(piece.setPattern(counterProgram(), { expectedPattern }))
+        .rejects.toThrow(PieceSourceChangedError);
+      await expect(piece.checkPattern(counterProgram())).rejects.toThrow(
+        "piece missing pattern identity",
+      );
     });
 
     it("refuses to read the source program of a cell running no pattern", async () => {

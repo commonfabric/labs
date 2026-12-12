@@ -124,6 +124,7 @@ describe("piece check storage", () => {
                   piece: pieceId,
                 },
                 { mainPath, rootPath: directory },
+                {},
                 { loadPieces: () => Promise.resolve(reader.pieces) },
               );
             await reader.runtime.patternManager.flushCompileCacheWrites();

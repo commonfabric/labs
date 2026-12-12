@@ -1813,6 +1813,43 @@ and takes what the origin serves the next time it is opened. An embedder that
 deploys its own copy of a first-party pattern uses this to keep the piece on the
 pattern's later releases.
 
+A caller that wrote its change against the source it read pins the update to
+that source, so a piece another writer changed in between is left as it is.
+`--expect <identity>#<symbol>` names the pattern the piece must still run, as
+`cf piece inspect --pattern-identity --json` and `cf piece getsrc --json` report
+it (`patternIdentity` and `symbol`). When the update reads the piece, the pin is
+compared with the pattern it runs: a write between the caller's read and that
+point that left the pattern as it was, such as a detach, passes it. From that
+read until the update commits, any write to the piece's source refuses the
+update, even one that left the piece on the pinned pattern, since the
+transaction that commits compares all of the source state it read. Both hold in
+this process and on every serving deployment. A refused update leaves the
+piece's source as it was, prints one line on stderr, and ends the command with
+exit status 3, as a refused `follow` does, so a script can tell it from a
+failure. One exception: a serving deployment that runs a runtime from before
+`setsrc --expect` existed still refuses an update whose source another write
+changed inside its window, but answers `setup-failed`, which the command reports
+as a failure, ending with exit status 1 rather than 3. The program a refused
+update carried may still be stored in the space: a serving deployment stores it
+before it checks the pin, and an update refused inside its window has compiled
+and stored it. That changes nothing the piece runs. `--check` takes the pin too,
+and refuses a piece off it with exit status 3.
+
+`--json` prints the receipt on stdout as JSON in place of the success line:
+`piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,
+`origin` when the update records one, and `refresh`, which is
+`{ "status": "completed" }`, or `{ "status": "failed", "warning": … }` when the
+piece did not start after the commit. A receipt on stdout means the source was
+committed, whatever the exit status: a failed refresh exits 1 over a durable
+commit, so a caller that retries on a non-zero exit reads the receipt first.
+`cf piece getsrc --json` prints the source state the saved files were read at
+under the same names, without `revisionId` for a piece that keeps no source log
+and without `origin` for a detached one. The state is read once and the files
+are those of the pattern it names, so the identity it prints is the pin for a
+later `setsrc --expect` over those files. Reading that state reads the source
+log, so a log that does not validate fails `getsrc --json`; plain `getsrc` reads
+the files by the pattern pointer alone and still saves them.
+
 Preflight uses setup's stored-argument validation: optional fields holding
 `undefined` count as absent, and unreadable linked values defer to reactive
 reads. A compatible verdict therefore does not prove that every linked value has

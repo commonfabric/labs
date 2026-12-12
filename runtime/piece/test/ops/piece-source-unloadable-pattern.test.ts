@@ -14,6 +14,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { PieceSourceChangedError } from "../../src/ops/piece-controller.ts";
 import { PiecesController } from "../../src/ops/pieces-controller.ts";
 import {
   readPieceSourceMetadata,
@@ -225,6 +226,27 @@ describe("piece-controller", () => {
         "repoint",
       ]);
       expect(piece.getCell().getMetaRaw("displacedPattern")).toBeUndefined();
+    });
+
+    it("refuses a pinned `setPattern()` off its pin as moved before reporting that the current pattern does not load", async () => {
+      const piece = await strandedPiece();
+      const created = await pieces.create(versionProgram("v1"), { input: {} });
+      // The pin a caller read before the piece moved onto the pattern this
+      // runtime cannot load.
+      const pin = getPatternIdentityRef(created.getCell())!;
+
+      const refusal = await piece.setPattern(versionProgram("v2"), {
+        expectedPattern: pin,
+      }).then(() => undefined, (error) => error);
+
+      expect(refusal).toBeInstanceOf(PieceSourceChangedError);
+      expect(refusal.message).toBe(
+        `The piece is on ${RETIRED_BUNDLE_IDENTITY}#default, not the ` +
+          `${pin.identity}#${pin.symbol} this write was proved against.`,
+      );
+      expect(getPatternIdentityRef(piece.getCell())?.identity).toBe(
+        RETIRED_BUNDLE_IDENTITY,
+      );
     });
 
     it("returns an incompatible `checkPattern()` report naming the pattern that does not load", async () => {
