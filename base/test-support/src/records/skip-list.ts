@@ -7,6 +7,7 @@
  */
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { type ResultsDeclaration, unqualifiedName } from "./results.ts";
 
 /** Variable naming the file holding this invocation's skip list. */
 export const SKIP_LIST_VARIABLE = "CF_TEST_SKIP_LIST";
@@ -49,4 +50,28 @@ export function parseSkipList(text: string): SkipList | undefined {
   }
   // Each file is an own property, whatever it is named, `__proto__` too.
   return Object.fromEntries(entries);
+}
+
+/**
+ * The skip list a set of unit requests comes to, each a unit and the
+ * identities' names inside it not to run, for a runner whose results
+ * `results` declares. A skip list holds the names the runner knows its
+ * tests by, so where the declaration qualifies names by file, each unit is
+ * the file and its names lose it again.
+ *
+ * @throws where the declaration qualifies names and a name does not open
+ * with its unit.
+ */
+export function skipListOf(
+  units: readonly { unit: string; skip: readonly string[] }[],
+  results?: Pick<ResultsDeclaration, "qualifiedByFile">,
+): SkipList {
+  const skips: SkipList = {};
+  for (const { unit, skip } of units) {
+    if (skip.length === 0) continue;
+    skips[unit] = results?.qualifiedByFile
+      ? skip.map((name) => unqualifiedName(unit, name))
+      : [...skip];
+  }
+  return skips;
 }

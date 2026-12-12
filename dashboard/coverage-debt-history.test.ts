@@ -81,6 +81,7 @@ describe("coverage-debt-history", () => {
       source: replaced.source ?? fakeCoverageStore(runs),
       runs: replaced.lists ?? fakeCoverageRuns(runs),
       store,
+      defaultBranch: "main",
     });
   }
 
@@ -105,35 +106,35 @@ describe("coverage-debt-history", () => {
     const run: CoverageRun = { day: "2026-09-02", runId: 1, lines: 78166 };
 
     it("returns the repository-wide uncovered-line count", () => {
-      expect(workspaceDebtOf(reportOf(run))).toBe(78166);
-      expect(workspaceDebtOf(reportOf({ ...run, cold: false })))
+      expect(workspaceDebtOf(reportOf(run), "main")).toBe(78166);
+      expect(workspaceDebtOf(reportOf({ ...run, cold: false }), "main"))
         .toBe(78166);
     });
 
     it("returns `undefined` for a run whose compile cache missed", () => {
       // A cold run reaches branches only a cold compile takes, so its debt sits
       // below a warm run's.
-      expect(workspaceDebtOf(reportOf({ ...run, cold: true })))
+      expect(workspaceDebtOf(reportOf({ ...run, cold: true }), "main"))
         .toBeUndefined();
     });
 
     it("returns `undefined` when no figure is the workspace one", () => {
-      expect(workspaceDebtOf(reportOf({ ...run, lines: undefined })))
+      expect(workspaceDebtOf(reportOf({ ...run, lines: undefined }), "main"))
         .toBeUndefined();
     });
 
     it("returns `undefined` for a run that is not a push to main", () => {
-      expect(workspaceDebtOf(reportOf({ ...run, event: "pull_request" })))
+      expect(workspaceDebtOf(reportOf({ ...run, event: "pull_request" }), "main"))
         .toBeUndefined();
-      expect(workspaceDebtOf(reportOf({ ...run, branch: "topic" })))
+      expect(workspaceDebtOf(reportOf({ ...run, branch: "topic" }), "main"))
         .toBeUndefined();
-      expect(workspaceDebtOf(reportOf({ ...run, fork: true })))
+      expect(workspaceDebtOf(reportOf({ ...run, fork: true }), "main"))
         .toBeUndefined();
     });
 
     it("returns `undefined` for a report with no context", () => {
       const { records } = reportOf(run);
-      expect(workspaceDebtOf({ context: undefined, records })).toBeUndefined();
+      expect(workspaceDebtOf({ context: undefined, records }, "main")).toBeUndefined();
     });
   });
 
@@ -160,7 +161,7 @@ describe("coverage-debt-history", () => {
         COVERAGE_OBJECT_GLOB,
       );
       const reports = await source.read(coverageObjectName(run));
-      expect(reports.map(workspaceDebtOf)).toEqual([78166]);
+      expect(reports.map((report) => workspaceDebtOf(report, "main"))).toEqual([78166]);
     });
   });
 
@@ -499,6 +500,7 @@ describe("coverage-debt-history", () => {
         source: fakeCoverageStore([early]),
         runs: fakeCoverageRuns([early]),
         store,
+        defaultBranch: "main",
       });
       const history = await refreshCoverageDebt({
         days: 4,
@@ -506,6 +508,7 @@ describe("coverage-debt-history", () => {
         source: fakeCoverageStore([early, late]),
         runs: fakeCoverageRuns([early, late]),
         store,
+        defaultBranch: "main",
       });
       expect(history.samples).toEqual([sample("2026-09-01", 78352, 78300)]);
       expect(store.get("2026-09-01")?.pending).toBeUndefined();
@@ -674,6 +677,7 @@ describe("coverage-debt-history", () => {
         source: fakeCoverageStore([run]),
         runs: fakeCoverageRuns([run]),
         store,
+        defaultBranch: "main",
       });
       expect(store.get("2026-09-01")).toEqual({
         runs: [{ runId: 73, attempt: 1, uncoveredLines: 78166 }],

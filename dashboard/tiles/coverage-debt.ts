@@ -266,6 +266,7 @@ export function makeCoverageDebt(
         runs: options.runs ??
           coverageRunsOf(dataset, ctx.runLists ?? (lists ??= new RunLists())),
         store,
+        defaultBranch: dataset.defaultBranch,
       });
       const view = coverageDebtView(history.samples, now);
       // A history that stopped because the tile could not read it says

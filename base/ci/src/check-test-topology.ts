@@ -70,7 +70,7 @@ import type { Capability } from "./ci-capabilities.ts";
 import { dayOf } from "./test-selection/build.ts";
 import type { HandRecorded, Repository } from "./repository.ts";
 import { loadAliases, workingTreeRoot } from "./working-tree.ts";
-import { claimsFor } from "./test-topology.ts";
+import { claimsFor, platformProblem } from "./test-topology.ts";
 import { type Suite, unavailableUnits } from "./test-topology/suite.ts";
 
 /** What the command line takes, for a command line it cannot act on. */
@@ -110,17 +110,22 @@ function claimsOf(
   return { exact, containers };
 }
 
-/** Every capability a suite needs that `registry` does not declare. */
+/**
+ * Every capability a suite needs that `registry` does not declare, and every
+ * suite a lane runs that names no platform or more than one.
+ */
 export function checkCapabilities(
   suites: readonly Suite[],
   registry: ReadonlyMap<string, Capability>,
 ): Finding[] {
   return suites.flatMap((suite) =>
-    suite.needs.filter((need) => !registry.has(need)).map((need) => ({
-      fails: true,
-      message: `${suite.id} needs ${need}, which the registry does not ` +
-        "declare, so every lane it is packed into fails before running it",
-    }))
+    [
+      ...suite.needs.filter((need) => !registry.has(need)).map((need) =>
+        `${suite.id} needs ${need}, which the registry does not declare, ` +
+        "so every lane it is packed into fails before running it"
+      ),
+      ...[platformProblem(suite, registry) ?? []].flat(),
+    ].map((message) => ({ fails: true, message }))
   );
 }
 

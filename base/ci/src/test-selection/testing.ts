@@ -13,6 +13,7 @@ import {
   type StoredReport,
   type TestRecord,
 } from "@commonfabric/test-support/records";
+import { type Capability, platform } from "../ci-capabilities.ts";
 import { commonfabricStore } from "../record-store.ts";
 import type { Repository } from "../repository.ts";
 import { type AggregateState, Fold, type FoldResult } from "./build.ts";
@@ -96,10 +97,18 @@ export const TEST_DIALS: Dials = deriveDials({
   NAMED_UNSCHEDULABLE: 8,
 });
 
+/** The platform the tests' suites run on, whole on every push. */
+export const TEST_PLATFORM: Capability = platform(
+  "hearth",
+  "the bakery's runners",
+  "every-push",
+);
+
 /**
  * A repository named `commonfabric/bakery`, with the tests' dials, whose
- * tree holds no suite, member, or test surface, as `overrides` does not
- * say otherwise. A test spreads it and replaces what its case is about.
+ * tree holds no suite, member, or test surface, and whose capabilities are
+ * `TEST_PLATFORM` alone, as `overrides` does not say otherwise. A test
+ * spreads it and replaces what its case is about.
  */
 export function testRepository(
   overrides: Partial<Repository> = {},
@@ -109,10 +118,11 @@ export function testRepository(
     name,
     store: commonfabricStore(name),
     workflow: "bakery.yml",
+    defaultBranch: "main",
     dials: TEST_DIALS,
     aliases: "bakery-aliases",
     topology: () => Promise.resolve([]),
-    capabilities: new Map(),
+    capabilities: new Map([[TEST_PLATFORM.id, TEST_PLATFORM]]),
     coverage: {
       members: () => Promise.resolve([]),
       excluded: new Map(),
@@ -200,8 +210,9 @@ export async function foldReports(
   resolver: AliasResolver,
   today: string,
   dials: Dials,
+  defaultBranch: string,
 ): Promise<FoldResult> {
-  const fold = new Fold(aggregate, resolver, today, dials);
+  const fold = new Fold(aggregate, resolver, today, dials, defaultBranch);
   await fold.addUnordered(ReadableStream.from(reports));
   return fold.finish();
 }

@@ -77,12 +77,7 @@ describe("the test topology", () => {
         // A suite whose runner is a script of its own runs no Deno
         // subcommand and names no task.
         if (invocation.command[0] !== Deno.execPath()) continue;
-        // What the command runs, which for a gate is what the recorder
-        // was handed rather than the recorder's own task.
-        const separator = invocation.command.indexOf("--");
-        const run = separator < 0
-          ? invocation.command.slice(1)
-          : invocation.command.slice(separator + 2);
+        const run = invocation.command.slice(1);
         if (!SUBCOMMANDS.has(run[0]!)) {
           missing.push(`${suite.id}: ${run[0]} is no subcommand of Deno`);
           continue;

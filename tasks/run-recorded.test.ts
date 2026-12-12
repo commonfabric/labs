@@ -9,7 +9,8 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import { runRecorded, type Spawn, spawnInherited } from "./run-recorded.ts";
+import type { Spawn } from "@commonfabric/ci/records-local";
+import { runRecorded } from "./run-recorded.ts";
 
 /** A spawner that records what it was asked to start and ends as told. */
 function fakeSpawn(
@@ -177,24 +178,6 @@ describe("run-recorded", () => {
       const spool = await readSpool(spoolDir);
       expect(spool.records.map((record) => [record.test, record.outcome]))
         .toEqual([[{ k: "gate", s: "repo", n: "probe-script" }, "fail"]]);
-    });
-  });
-
-  describe("spawnInherited()", () => {
-    it("resolves to the exit code of the command it started", async () => {
-      const status = await spawnInherited(
-        Deno.execPath(),
-        ["eval", "Deno.exit(Deno.env.get('PROBE') === 'set' ? 3 : 4)"],
-        dir,
-        { PROBE: "set" },
-      );
-      expect(status.code).toBe(3);
-      expect(status.signal).toBeNull();
-    });
-
-    it("rejects for a command that does not exist", async () => {
-      await expect(spawnInherited("/no/such/binary", [], dir, {})).rejects
-        .toThrow(Deno.errors.NotFound);
     });
   });
 });

@@ -74,6 +74,12 @@ export interface CiDataset {
   /** Where the repository's records and manifests are. */
   store: RecordStore;
 
+  /**
+   * The branch whose head the repository's full run tests, whose runs are
+   * the ones its figures come from.
+   */
+  defaultBranch: string;
+
   /** The workflow whose runs on `main` upload coverage measurements. */
   coverageWorkflow: string;
 
@@ -90,6 +96,7 @@ export const LABS_DATASET: CiDataset = {
   name: "labs",
   repo: "commonfabric/labs",
   store: commonfabricStore("commonfabric/labs"),
+  defaultBranch: "main",
   coverageWorkflow: CI_WORKFLOW,
   selectionWorkflow: TEST_SELECTION_WORKFLOW,
 };
@@ -99,6 +106,7 @@ export const CFS_DATASET: CiDataset = {
   name: "cfs",
   repo: "commonfabric/cfs",
   store: commonfabricStore("commonfabric/cfs"),
+  defaultBranch: "main",
   coverageWorkflow: CFS_CI_WORKFLOW,
 };
 

@@ -255,7 +255,10 @@ Toolshed binary is kept under, `.ci-cache/binaries/<name>` with the exact key
 `lane-binary-<name>-<binary cache key>`, and the compiler fingerprint keys the
 pattern compile byte cache. Each binary has an entry of its own because a lane
 builds only the ones it needs, and one entry holding both would keep whichever
-the first lane to save happened to build.
+the first lane to save happened to build. A lane restores only what it will
+read: its `🗺️ Plan the lane` step names every capability the lane opens as its
+`capabilities` output, and each of these steps, and the step resolving its key,
+runs only where that list holds the capability reading the cache.
 
 A lane uses a binary it restores without asking what it was built from, so the
 binary cache key has to cover everything a binary is made from. It is a SHA-256

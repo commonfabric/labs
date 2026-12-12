@@ -4,8 +4,10 @@ import { dirname, fromFileUrl } from "@std/path";
 import { DOC_DEMOS } from "../check-verb-session-sync.ts";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
+import { GOVERNED_SOURCE } from "../check-cfc-correspondence.ts";
 import { collectGuestBundles } from "../iframe-guest-bundles.ts";
 import { matchesPatternFilter } from "../pattern-files.ts";
+import { repositoryFiles } from "../repository-files.ts";
 import {
   parseVintagePath,
   vintageRecordName,
@@ -111,7 +113,7 @@ describe("the repository's gate suites", () => {
     for (const suite of [byId("repo-gates"), byId("repo-history-gates")]) {
       for (const gate of [...WORKING_TREE_GATES, ...HISTORY_GATES]) {
         if (!suite.units.includes(gate.name)) continue;
-        const [verb, named] = gate.run;
+        const [, verb, named] = gate.run;
         const line = verb === "task" ? tasks[named!] ?? "" : "";
         if (!line.includes("api.github.com")) continue;
         asking.push(gate.name);
@@ -196,6 +198,17 @@ describe("the repository's gate suites", () => {
     );
     expect(reached("runtime/runner/src/builtins/sqlite/query-node.ts"))
       .toEqual(CAUSE_ASSIGNMENT_GATES);
+    // Every file the CFC rule governs reaches the gate scanning it, by
+    // name within its directory, and a file beside them named otherwise
+    // does not.
+    expect(reached("runtime/runner/test/cfc-boundary.test.ts"))
+      .toContain("check-cfc-correspondence");
+    expect(reached("runtime/memory/v2/cfc-label-tree.ts"))
+      .toContain("check-cfc-correspondence");
+    expect(reached("runtime/runner/test/acl-manager.test.ts"))
+      .not.toContain("check-cfc-correspondence");
+    expect(reached("runtime/memory/v2/acl-heads.ts"))
+      .not.toContain("check-cfc-correspondence");
     // An ordinary source file reaches no gate. What runs for it is what
     // the score chose, which is what keeps this feature a fraction of a
     // lane rather than the bulk of one.
@@ -311,9 +324,9 @@ describe("the repository's gate suites", () => {
     for (const gate of gates) {
       for (const entry of gate.reachedBy) {
         const at = entry.replace(/^!/, "");
-        // An entry carrying a `**` segment names no one path, and the
-        // bounds test is what holds it to reaching something.
-        if (at.includes("**/")) continue;
+        // An entry carrying a `*` names no one path, and the bounds test
+        // is what holds it to reaching something.
+        if (at.includes("*")) continue;
         // A path recorded as absent is declared missing, and is held to it.
         if (REACHED_BY_ABSENT_PATHS.has(entry)) {
           found.push(`${entry} ${await kindOf(at)}`);
@@ -327,8 +340,8 @@ describe("the repository's gate suites", () => {
     expect(found).toEqual(declared);
   });
 
-  it("is reached by the inputs the gates that enumerate their own name", () => {
-    // Two gates hold their inputs as constants, and the declarations
+  it("is reached by the inputs the gates that enumerate their own name", async () => {
+    // Three gates hold their inputs as constants, and the declarations
     // here are a second copy of the same facts. Comparing the copies is
     // what catches a gate that grows an input its declaration does not
     // name, which the two tests above cannot see.
@@ -350,29 +363,40 @@ describe("the repository's gate suites", () => {
       found.push(reachedBy("check-bench-workflow", file));
       declared.push(`check-bench-workflow runs for ${file}`);
     }
+    const governed = (await repositoryFiles(root))
+      .filter((file) => GOVERNED_SOURCE.some((pattern) => pattern.test(file)));
+    expect(governed).toContain(
+      "runtime/runtime-client/src/backends/host-read-gate.ts",
+    );
+    for (const file of governed) {
+      found.push(reachedBy("check-cfc-correspondence", file));
+      declared.push(`check-cfc-correspondence runs for ${file}`);
+    }
     expect(found).toEqual(declared);
   });
 
-  it("runs a gate through the recorder that names its identity", async () => {
+  it("asks the lane to record a gate's exit status under the gate's identity", async () => {
     const [invocation] = await byId("repo-gates").command(
       [{ unit: "deno-lint", skip: [] }],
       context,
     );
-    // The wrapper is what turns a command's exit code into a record, so
-    // the gate's identity is written on the command line rather than
-    // being inferred from anything.
-    expect(invocation!.command).toContain("run-recorded");
-    expect(invocation!.command).toContain("lint");
-    expect(invocation!.command).toContain("deno-lint");
+    // The lane turns the command's exit status into a record, so the
+    // gate's identity is stated with the command rather than inferred
+    // from anything.
+    expect(invocation!.exitStatus).toEqual({
+      k: "lint",
+      s: "repo",
+      n: "deno-lint",
+    });
+    expect(invocation!.command).toEqual([Deno.execPath(), "lint"]);
     expect(invocation!.cwd).toBe("/repo");
   });
 
   it("runs the two Deno subcommands as subcommands", async () => {
     // `fmt` and `lint` are subcommands of Deno rather than tasks this
     // repository defines, so a command asking for either as a task
-    // prints the list of tasks that do exist and exits one. The tail of
-    // the command line is what the recorder runs, and it is the whole of
-    // what decides this.
+    // prints the list of tasks that do exist and exits one. The command
+    // line is the whole of what decides this.
 
     const suite = byId("repo-gates");
     for (
@@ -583,26 +607,28 @@ describe("the repository's gate suites", () => {
   });
 
   it("records a pattern gate's invocation under the suite's name", async () => {
-    // The wrapper is what turns the command's exit code into a record,
-    // so the identity is written on the command line rather than
-    // inferred. `run-recorded <kind> <scope> <name> -- <command>` puts
-    // that name three words along.
-    for (const id of ["cfcheck", "pattern-compat"]) {
+    // The lane turns the command's exit status into a record under the
+    // identity the invocation names, so the command itself is the task
+    // alone, with nothing wrapped around it.
+    const kinds = {
+      cfcheck: "typecheck",
+      "pattern-compat": "gate",
+      "pattern-vintage": "gate",
+    };
+    for (const [id, kind] of Object.entries(kinds)) {
       const suite = byId(id);
       const [invocation] = await suite.command(
         [{ unit: suite.units[0]!, skip: [] }],
         context,
       );
-      const command = invocation!.command;
-      const wrapper = command.indexOf("run-recorded");
-      expect(wrapper).toBeGreaterThan(0);
-      expect(command[wrapper + 3]).toBe(id);
-      expect(command[wrapper + 4]).toBe("--");
+      expect(invocation!.exitStatus).toEqual({ k: kind, s: "repo", n: id });
+      expect(invocation!.command.slice(1, 3)).toEqual(["task", id]);
+      expect(invocation!.command).not.toContain("run-recorded");
     }
   });
 
   it("holds a pattern gate's own record to the suite", () => {
-    // The wrapper records the whole invocation under the suite's name,
+    // The lane records the whole invocation under the suite's name,
     // and that duration is the run's rather than any one pattern's.
     expect(
       byId("pattern-compat").locate({
@@ -718,7 +744,6 @@ describe("the repository's gate suites", () => {
       [{ unit: vintage.units[0]!, skip: [] }],
       context,
     );
-    expect(some!.command).toContain("run-recorded");
     expect(some!.command.slice(-2)).toEqual(["--only", vintage.units[0]!]);
     expect(await vintage.command([], context)).toEqual([]);
   });
@@ -750,12 +775,11 @@ describe("the repository's gate suites", () => {
     expect(
       await byId("typecheck").command([{ unit: "nowhere", skip: [] }], context),
     ).toEqual([]);
-    expect(
-      await byId("repo-gates").command(
-        [{ unit: "nowhere", skip: [] }],
-        context,
-      ),
-    ).toEqual([]);
+    // A gate suite is a command suite, which refuses a unit it does not
+    // hold rather than leaving it unrun.
+    await expect(
+      byId("repo-gates").command([{ unit: "nowhere", skip: [] }], context),
+    ).rejects.toThrow("holds no unit nowhere");
     expect(
       await byId("pattern-compat").command(
         [{ unit: "nowhere", skip: [] }],

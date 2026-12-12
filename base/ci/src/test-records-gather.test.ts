@@ -280,6 +280,17 @@ describe("test-records-gather", () => {
         await Deno.remove(dir, { recursive: true });
       });
 
+      it("names each test by its file as well where the declaration qualifies names", async () => {
+        const { records } = await collectRecords({
+          spoolDir: dir,
+          results: { kind: "unit", scope: "bakery", qualifiedByFile: true },
+        });
+        expect(records.map((record) => record.test.n)).toEqual([
+          "runtime/bakery/oven.test.ts::oven > bakes",
+          "runtime/bakery/oven.test.ts::oven > burns",
+        ]);
+      });
+
       it("returns a record for each test, under the kind and scope it is given", async () => {
         const { records } = await collectRecords({
           spoolDir: dir,

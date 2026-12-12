@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { join, relative } from "@std/path";
 
 import {
   coverageRecords,
@@ -33,7 +34,12 @@ import {
   runPartitions,
   type StoredRun,
 } from "./post-main-report.ts";
-import { TEST_DIALS, testRepository } from "./test-selection/testing.ts";
+import { platform } from "./ci-capabilities.ts";
+import {
+  TEST_DIALS,
+  TEST_PLATFORM,
+  testRepository,
+} from "./test-selection/testing.ts";
 
 //
 // Fixtures
@@ -46,12 +52,36 @@ const BAKERY_MEMBERS: CoverageMember[] = [{
   sources: ["runtime/bakery"],
 }];
 
+/** The root the reporter is told its checkout is at, where none exists. */
+const ROOT = "/bakery";
+
+/**
+ * Two alias directories outside every tree, removed when this file's tests
+ * end: one holding no alias line, and one renaming `kneads` to `kneads the
+ * dough` from the first of September, after `manifest` below was published.
+ */
+const NO_ALIASES = await Deno.makeTempDir({ prefix: "bakery-aliases-" });
+const RENAMED = await Deno.makeTempDir({ prefix: "bakery-aliases-" });
+await Deno.writeTextFile(
+  join(RENAMED, "bakery.test.ts.jsonl"),
+  JSON.stringify({
+    date: "2026-09-01",
+    from: { k: "unit", s: "bakery", n: "kneads" },
+    to: { k: "unit", s: "bakery", n: "kneads the dough" },
+  }) + "\n",
+);
+globalThis.addEventListener("unload", () => {
+  Deno.removeSync(NO_ALIASES, { recursive: true });
+  Deno.removeSync(RENAMED, { recursive: true });
+});
+
 /**
  * The repository these cases report on. Its figures count the TypeScript
- * under its one member, and its tree declares no suite unless a case says
- * otherwise.
+ * under its one member, its tree declares no suite unless a case says
+ * otherwise, and its checkout holds no alias line.
  */
 const BAKERY: Repository = testRepository({
+  aliases: relative(ROOT, NO_ALIASES),
   coverage: {
     members: () => Promise.resolve(BAKERY_MEMBERS),
     excluded: new Map(),
@@ -68,7 +98,11 @@ const BAKERY: Repository = testRepository({
 });
 
 /** What `BAKERY`'s pull requests are planned under. */
-const PLANNING = { dials: TEST_DIALS, excluded: BAKERY.coverage.excluded };
+const PLANNING = {
+  dials: TEST_DIALS,
+  excluded: BAKERY.coverage.excluded,
+  capabilities: BAKERY.capabilities,
+};
 
 /**
  * The bakery as GitHub answers about it, in an environment naming no other
@@ -265,7 +299,7 @@ const bakeryUnit = "runtime/bakery/test/bakery.test.ts";
 const suites: Suite[] = [{
   id: "workspace-unit",
   recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-  needs: ["deno"],
+  needs: ["deno", TEST_PLATFORM.id],
   units: [bakeryUnit],
   unavailable: [],
   whole: [],
@@ -354,6 +388,9 @@ interface World {
    * the case gives that run's records.
    */
   theirRecords?: readonly (TestRecord | RunContext)[];
+
+  /** The checkout's alias directory; `NO_ALIASES` where a case gives none. */
+  aliases?: string;
 }
 
 /**
@@ -511,8 +548,9 @@ async function reporting(
       repository: {
         ...BAKERY,
         topology: () => Promise.resolve(world.suites ?? []),
+        aliases: relative(ROOT, world.aliases ?? NO_ALIASES),
       },
-      root: "/bakery",
+      root: ROOT,
       env: (name) => environment[name],
       git: (...args: string[]) => {
         if (args[0] === "log") return Promise.resolve(`${world.subject}\n`);
@@ -573,28 +611,37 @@ describe("post-main-report", () => {
       }) as WorkflowRun;
 
     it("takes a finished push to the default branch", () => {
-      expect(isReportable(run({}))).toBe(true);
-      expect(isReportable(run({ conclusion: "failure" }))).toBe(true);
+      expect(isReportable(run({}), "main")).toBe(true);
+      expect(isReportable(run({ conclusion: "failure" }), "main")).toBe(true);
     });
 
     // A workflow_run payload describes the run it names, so these are the
     // triggering run's own facts and mean what they say.
     it("leaves a pull request's run and another branch alone", () => {
-      expect(isReportable(run({ event: "pull_request" }))).toBe(false);
-      expect(isReportable(run({ head_branch: "a-branch" }))).toBe(false);
+      expect(isReportable(run({ event: "pull_request" }), "main")).toBe(false);
+      expect(isReportable(run({ head_branch: "a-branch" }), "main")).toBe(
+        false,
+      );
+    });
+
+    it("takes the default branch the repository names, and no other", () => {
+      expect(isReportable(run({ head_branch: "trunk" }), "trunk")).toBe(true);
+      expect(isReportable(run({}), "trunk")).toBe(false);
     });
 
     // A run killed at its bound is the shape a hanging test takes, and
     // every note needs evidence rather than the absence of it, so what
     // such a run did record is worth reading.
     it("takes a run killed at its bound", () => {
-      expect(isReportable(run({ conclusion: "cancelled" }))).toBe(true);
-      expect(isReportable(run({ conclusion: "timed_out" }))).toBe(true);
+      expect(isReportable(run({ conclusion: "cancelled" }), "main")).toBe(true);
+      expect(isReportable(run({ conclusion: "timed_out" }), "main")).toBe(true);
     });
 
     it("leaves a run that never started alone", () => {
-      expect(isReportable(run({ conclusion: "skipped" }))).toBe(false);
-      expect(isReportable(run({ conclusion: "action_required" }))).toBe(false);
+      expect(isReportable(run({ conclusion: "skipped" }), "main")).toBe(false);
+      expect(isReportable(run({ conclusion: "action_required" }), "main")).toBe(
+        false,
+      );
     });
   });
 
@@ -720,6 +767,22 @@ describe("post-main-report", () => {
       expect(unlabelled.selected.has(testIdentityKey(kneads))).toBe(false);
     });
 
+    it("plans a platform run whole only nightly whole where the labels ask for every test", () => {
+      const kiln = platform("kiln", "the kiln's runners", "nightly");
+      const view = (full: boolean) =>
+        manifestView(
+          manifest,
+          suites.map((suite) => ({ ...suite, needs: ["deno", kiln.id] })),
+          new Set(),
+          new Set(),
+          [],
+          { ...DEFAULT_RUN, full, capabilities: new Map([[kiln.id, kiln]]) },
+        );
+      expect(view(true).selected.has(testIdentityKey(kneads))).toBe(true);
+      expect(view(true).withheld.size).toBe(0);
+      expect(view(false).selected.has(testIdentityKey(kneads))).toBe(false);
+    });
+
     it("reports what the packing reached and what was held back", () => {
       const view = manifestView(
         manifest,
@@ -809,7 +872,7 @@ describe("post-main-report", () => {
       const gate = {
         k: "gate",
         s: "bakery",
-        n: "coverage-gate workspace-unit",
+        n: "coverage-gate workspace-unit/runtime/bakery",
       };
       const withGate = {
         ...manifest,
@@ -1192,7 +1255,11 @@ describe("post-main-report", () => {
 
       const gate = {
         line: "record" as const,
-        test: { k: "gate", s: "bakery", n: "coverage-gate workspace-unit" },
+        test: {
+          k: "gate",
+          s: "bakery",
+          n: "coverage-gate workspace-unit/runtime/bakery",
+        },
         outcome: "fail" as const,
         durationMs: 3,
       };
@@ -1550,7 +1617,7 @@ describe("post-main-report", () => {
         await capturing(() =>
           main([], {
             repository: BAKERY,
-            root: "/bakery",
+            root: ROOT,
             env: (name) => env[name],
             git: NO_GIT,
           })
@@ -1570,7 +1637,7 @@ describe("post-main-report", () => {
         await capturing(() =>
           main(["--dry-run"], {
             repository: BAKERY,
-            root: "/bakery",
+            root: ROOT,
             env: (name) => env[name],
             git: NO_GIT,
           })
@@ -1816,6 +1883,32 @@ describe("post-main-report", () => {
         );
       });
 
+      describe("a test renamed after the manifest was published", () => {
+        // The runs record `kneads` as `kneads the dough`, and the manifest
+        // holding it back predates the rename.
+
+        const renamed = (aliases: string) =>
+          reporting(theirs({
+            records: {
+              1: [record("kneads the dough", "fail"), record("proves", "pass")],
+              2: [record("kneads the dough", "pass"), record("proves", "pass")],
+            },
+            aliases,
+          }));
+
+        it("reads the manifest under the checkout's alias lines", async () => {
+          const written = await renamed(RENAMED);
+          expect(written[0]!.body).toContain("[unit] bakery: kneads the dough");
+          expect(written[0]!.body).toContain("too flaky to judge a change by");
+        });
+
+        it("reads the manifest's old name where no alias line renames it", async () => {
+          const written = await renamed(NO_ALIASES);
+          expect(written[0]!.body).toContain("[unit] bakery: kneads the dough");
+          expect(written[0]!.body).not.toContain("too flaky");
+        });
+      });
+
       describe("a measured set whose coverage rose", () => {
         // The change reaches `runtime/bakery`, whose one measured set
         // carries 10 uncovered lines at the parent and 40 here.
@@ -1831,7 +1924,7 @@ describe("post-main-report", () => {
         const gate = {
           k: "gate",
           s: "bakery",
-          n: "coverage-gate workspace-unit",
+          n: "coverage-gate workspace-unit/runtime/bakery",
         };
 
         /**
@@ -1899,13 +1992,16 @@ describe("post-main-report", () => {
       /** The moment the commit under report was made, in UTC. */
       const madeAt = "2026-09-07T06:30:00.000Z";
 
-      /** The run under report's records, with or without the excusal. */
-      const here = (excused: boolean): TestRecord[] => [
+      /**
+       * The run under report's records, with or without the excusal, naming
+       * `kneads` as `name`.
+       */
+      const here = (excused: boolean, name = "kneads"): TestRecord[] => [
         laneMeasurement,
-        ...(excused ? [excusing("kneads")] : []),
-        record("kneads", "fail"),
-        record("kneads", "fail"),
-        record("kneads", "fail"),
+        ...(excused ? [excusing(name)] : []),
+        record(name, "fail"),
+        record(name, "fail"),
+        record(name, "fail"),
         record("proves", "pass"),
       ];
 
@@ -1971,6 +2067,41 @@ describe("post-main-report", () => {
         expect(resolved).toEqual([]);
         await reporting(laned({ resolved }));
         expect(resolved).toEqual([madeAt]);
+      });
+
+      describe("a test renamed after the manifest was published", () => {
+        // The runs record `kneads` as `kneads the dough`, and the manifest
+        // carrying its counts predates the rename.
+
+        const renamed = (aliases: string) =>
+          reporting(laned({
+            records: {
+              1: here(true, "kneads the dough"),
+              2: [
+                record("kneads the dough", "pass"),
+                record("kneads the dough", "pass"),
+                record("kneads the dough", "pass"),
+                record("proves", "pass"),
+              ],
+            },
+            aliases,
+          }));
+
+        it("labels the note with the counts the manifest keeps under the old name", async () => {
+          const written = await renamed(RENAMED);
+          expect(written[0]!.body).toContain("[unit] bakery: kneads the dough");
+          expect(written[0]!.body).toContain(
+            "disagree with itself 20 times in 20 runs",
+          );
+        });
+
+        it("posts the note without counts where no alias line renames it", async () => {
+          const written = await renamed(NO_ALIASES);
+          expect(written[0]!.body).toContain(
+            "A known flaky test that failed every time",
+          );
+          expect(written[0]!.body).not.toContain("disagree with itself");
+        });
       });
 
       describe("posts the note without the store's counts", () => {

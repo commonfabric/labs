@@ -187,11 +187,16 @@ export function daysEndingAt(now: number, count: number): string[] {
 
 /**
  * The repository-wide uncovered-line count one stored report records, or
- * `undefined` where it is not a run of `main`, carries no such figure, or was
- * measured on a cold compile cache.
+ * `undefined` where it is not a run of `defaultBranch`, carries no such
+ * figure, or was measured on a cold compile cache.
  */
-export function workspaceDebtOf(report: StoredReportGroup): number | undefined {
-  if (report.context === undefined || !isMainRun(report.context)) {
+export function workspaceDebtOf(
+  report: StoredReportGroup,
+  defaultBranch: string,
+): number | undefined {
+  if (
+    report.context === undefined || !isMainRun(report.context, defaultBranch)
+  ) {
     return undefined;
   }
   const figures = coverageFiguresOf(report.records);
@@ -325,10 +330,11 @@ function uploadOf(objectName: string): Upload | undefined {
 async function figureOf(
   objectName: string,
   source: CoverageDebtSource,
+  defaultBranch: string,
 ): Promise<number | undefined> {
   let figure: number | undefined;
   for (const report of await source.read(objectName)) {
-    figure = workspaceDebtOf(report) ?? figure;
+    figure = workspaceDebtOf(report, defaultBranch) ?? figure;
   }
   return figure;
 }
@@ -340,6 +346,7 @@ async function readDay(
   store: CoverageDebtStore,
   runs: CoverageRunLookup,
   listed: () => Promise<Map<number, CoverageRunState>>,
+  defaultBranch: string,
 ): Promise<DayReading> {
   try {
     const known = store.get(day)?.figures ?? {};
@@ -377,7 +384,7 @@ async function readDay(
       if (run.conclusion !== "success") continue;
       figures[name] = Object.hasOwn(known, name)
         ? known[name]
-        : (await figureOf(name, source)) ?? null;
+        : (await figureOf(name, source, defaultBranch)) ?? null;
       const uncoveredLines = figures[name];
       if (uncoveredLines !== null) measured.push({ ...upload, uncoveredLines });
     }
@@ -414,6 +421,9 @@ export async function refreshCoverageDebt(options: {
   source: CoverageDebtSource;
   runs: CoverageRunLookup;
   store: CoverageDebtStore;
+
+  /** The branch whose runs' figures count. */
+  defaultBranch: string;
 }): Promise<CoverageDebtHistory> {
   const { store, source } = options;
   await store.load();
@@ -436,7 +446,15 @@ export async function refreshCoverageDebt(options: {
     const batch = wanted.slice(at, at + FETCH_CONCURRENCY);
     const readings = await Promise.all(
       batch.map((day) =>
-        readDay(day, open.includes(day), source, store, options.runs, listed)
+        readDay(
+          day,
+          open.includes(day),
+          source,
+          store,
+          options.runs,
+          listed,
+          options.defaultBranch,
+        )
       ),
     );
     readings.forEach((reading, index) => {

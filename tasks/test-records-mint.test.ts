@@ -16,12 +16,12 @@ import {
   runMintCommand,
   usernameOfDisplayName,
 } from "./test-records-mint.ts";
-import { generateIdentity, open } from "./test-records-crypto.ts";
+import { generateIdentity, open } from "@commonfabric/ci/records-crypto";
 import {
-  LABS_STORE,
   parsePersonalKeyFile,
   type Revocation,
-} from "./test-records-config.ts";
+} from "@commonfabric/ci/personal-key";
+import { LABS_KEY_NAMES, LABS_STORE } from "./test-records-config.ts";
 import {
   afterEach,
   beforeEach,
@@ -651,7 +651,7 @@ describe("test-records-mint", () => {
 
       const box = JSON.parse(await Deno.readTextFile(path));
       const keyText = new TextDecoder().decode(await open(identity, box));
-      const key = parsePersonalKeyFile(keyText);
+      const key = parsePersonalKeyFile(LABS_KEY_NAMES, keyText);
       expect(key?.cf_username).toBe("octocat");
       expect(path).toContain("test-records-key-");
       expect(await Deno.readTextFile(githubOutput)).toMatch(
@@ -833,6 +833,7 @@ describe("test-records-mint", () => {
         ),
       );
       const key = parsePersonalKeyFile(
+        LABS_KEY_NAMES,
         new TextDecoder().decode(await open(identity, box)),
       );
       expect(key?.cf_username).toBe("octocat");

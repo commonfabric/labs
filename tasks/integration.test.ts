@@ -7,6 +7,7 @@ import {
   readSpool,
   RECORD_SCHEMA_VERSION,
   type ResultLine,
+  resultsFiles,
 } from "@commonfabric/test-support/records";
 import { shuffledPaths } from "@commonfabric/test-support/shuffle";
 import { test } from "@commonfabric/test-support/test";
@@ -22,7 +23,6 @@ import {
   offsetPorts,
   type PackageOutcome,
   precompilePatternTests,
-  readPatternTestList,
   runCommand,
   runFilteredIntegration,
   runIntegration,
@@ -33,7 +33,8 @@ import {
 } from "./integration.ts";
 import { PATTERN_TREES } from "./pattern-files.ts";
 import { serverExecutionCiLane } from "./server-execution-ci.ts";
-import type { RunRecording } from "./test-records.ts";
+import type { RunRecording } from "@commonfabric/ci/records-local";
+import { LABS_LOCAL } from "./local-recording.ts";
 
 test("selectPatternTestFiles returns the files slash-separated and sorted", () => {
   assertEquals(
@@ -45,15 +46,6 @@ test("selectPatternTestFiles returns the files slash-separated and sorted", () =
       "patterns/showcase/dice/dice.test.tsx",
       "patterns/system/notes/note.test.tsx",
     ],
-  );
-});
-
-test("readPatternTestList reads the path on each line that has one", () => {
-  assertEquals(
-    readPatternTestList(
-      "patterns/showcase/dice/dice.test.tsx\n\n  patterns/chat.test.tsx\n",
-    ),
-    ["patterns/showcase/dice/dice.test.tsx", "patterns/chat.test.tsx"],
   );
 });
 
@@ -513,6 +505,8 @@ test("runPackageIntegration runs a matching filtered test with the run's seed", 
 /**
  * A host whose package command writes `lines` into the spool it is handed,
  * as one test file's results, or writes nothing for no `lines`, and fails.
+ * It marks each line with the variant it is handed, as a results writer
+ * does.
  */
 function reportingHost(
   lines?: readonly ResultLine[],
@@ -521,10 +515,16 @@ function reportingHost(
   return fakeHost({
     env,
     run: async (cmd, options) => {
+      const variant = options.env?.CF_TEST_RECORDS_VARIANT || undefined;
       if (lines !== undefined) {
         await Deno.writeTextFile(
           `${spoolOf({ cmd, options })}/results-counter.ndjson`,
-          lines.map((line) => JSON.stringify(line) + "\n").join(""),
+          lines.map((line) =>
+            JSON.stringify(
+              variant === undefined ? line : { ...line, variant },
+            ) +
+            "\n"
+          ).join(""),
         );
       }
       return { success: false, code: 1 };
@@ -693,6 +693,7 @@ test("runPackageIntegration runs the CLI suite's script against the server", asy
     expect(fake.ran[0].options.env).toEqual({
       LOG_LEVEL: "warn",
       CF_TEST_RECORDS_DIR: spoolOf(fake.ran[0]!),
+      CF_TEST_ROOT: Deno.realPathSync(rootDir),
       CF_TEST_RECORDS_VARIANT: "",
       API_URL: "http://localhost:8000",
       CF_CLI_INTEGRATION_USE_LOCAL: "1",
@@ -851,7 +852,7 @@ test("runPackageIntegration runs the pattern tests a list names through the cf b
     const fake = patternHost({ CF_BINARY: "/bin/cf" });
     const { result: outcome } = await capturing(() =>
       runPackage("pattern-tests", rootDir, fake, {
-        only: readPatternTestList(OTHER_PATTERN),
+        only: [OTHER_PATTERN],
       })
     );
     expect(outcome.success).toBe(true);
@@ -876,7 +877,7 @@ test("runPackageIntegration precompiles the pattern tests where there is a cache
     });
     await capturing(() =>
       runPackage("pattern-tests", rootDir, fake, {
-        only: readPatternTestList(OTHER_PATTERN),
+        only: [OTHER_PATTERN],
       })
     );
     expect(fake.ran.map(({ cmd }) => cmd.slice(0, 3))).toEqual([
@@ -927,7 +928,7 @@ test("runPackageIntegration counts a pattern test whose run cannot spawn as fail
     });
     const { result: outcome, lines } = await capturing(() =>
       runPackage("pattern-tests", rootDir, fake, {
-        only: readPatternTestList(OTHER_PATTERN),
+        only: [OTHER_PATTERN],
       })
     );
     expect(outcome.success).toBe(false);
@@ -1436,21 +1437,6 @@ test("runIntegration fails a run whose selection names no pattern test, and says
   }
 });
 
-test("runIntegration runs the pattern tests a --files list names", async () => {
-  const rootDir = await makePatternRoot();
-  try {
-    await Deno.writeTextFile(`${rootDir}/list`, `${OTHER_PATTERN}\n`);
-    const fake = fakeHost({ cwd: rootDir });
-    const { result } = await capturing(() =>
-      runIntegration(["pattern-tests", `--files=${rootDir}/list`], fake.host)
-    );
-    expect(result).toBe(0);
-    expect(fake.ran.map(({ cmd }) => cmd.at(-1))).toEqual([OTHER_PATTERN]);
-  } finally {
-    await Deno.remove(rootDir, { recursive: true });
-  }
-});
-
 test("runIntegration reports a run that stops on an error, and still finishes recording", async () => {
   // No package directory is named `generated-patterns` in an empty root.
   const rootDir = await makeRoot([]);
@@ -1506,26 +1492,20 @@ test("runIntegration summarizes a package from the results its tests wrote, and 
   }
 });
 
-test("runIntegration fails, saying why, when the --files list cannot be read", async () => {
-  const fake = fakeHost();
-  const { result, lines } = await capturing(() =>
-    runIntegration(["--files=/no/such/list"], fake.host)
-  );
-  expect(result).toBe(1);
-  expect(lines[0]).toMatch(/^Integration run failed: NotFound: /);
-  expect(fake.finished).toEqual([{ mode: "off" }]);
-});
-
-test("runIntegration reads a relative --files list in its working directory", async () => {
+test("runIntegration runs the pattern tests named after --, and no others", async () => {
   const rootDir = await makePatternRoot();
   try {
-    await Deno.writeTextFile(`${rootDir}/list`, `${OTHER_PATTERN}\n`);
     const fake = fakeHost({ cwd: rootDir });
     const { result } = await capturing(() =>
-      runIntegration(["pattern-tests", "--files=list"], fake.host)
+      runIntegration(["pattern-tests", "--", OTHER_PATTERN], fake.host)
     );
     expect(result).toBe(0);
+    // The two other pattern tests in the root do not run, and the path is
+    // read in the working directory.
     expect(fake.ran.map(({ cmd }) => cmd.at(-1))).toEqual([OTHER_PATTERN]);
+    expect(fake.ran.map(({ cmd }) => cmd.at(-2))).toEqual([
+      `${rootDir}/patterns`,
+    ]);
   } finally {
     await Deno.remove(rootDir, { recursive: true });
   }
@@ -1535,6 +1515,8 @@ test("runIntegration reads a relative --files list in its working directory", as
 function ownedRecording(dir: string): RunRecording {
   return {
     mode: "own",
+    repository: LABS_LOCAL,
+    checkout: `${dir}/tree`,
     spool: { dir, close() {} },
     context: {
       schema: RECORD_SCHEMA_VERSION,
@@ -1559,7 +1541,7 @@ function ownedRecording(dir: string): RunRecording {
   };
 }
 
-test("runIntegration points its children at the spool of a recording it owns", async () => {
+test("runIntegration points its children at the spool and root of a recording it owns", async () => {
   const rootDir = await makeRoot(["generated-patterns"]);
   const spool = await Deno.makeTempDir();
   try {
@@ -1567,6 +1549,7 @@ test("runIntegration points its children at the spool of a recording it owns", a
     const fake = fakeHost({ cwd: rootDir, recording });
     await capturing(() => runIntegration(["generated-patterns"], fake.host));
     expect(fake.env.get("CF_TEST_RECORDS_DIR")).toBe(spool);
+    expect(fake.env.get("CF_TEST_ROOT")).toBe(`${spool}/tree`);
     expect(fake.finished).toEqual([recording]);
   } finally {
     await Deno.remove(rootDir, { recursive: true });
@@ -1585,6 +1568,7 @@ test("runIntegration leaves the spool of an enclosing run in place", async () =>
     });
     await capturing(() => runIntegration(["generated-patterns"], fake.host));
     expect(fake.env.get("CF_TEST_RECORDS_DIR")).toBe(spool);
+    expect(fake.env.get("CF_TEST_ROOT")).toBeUndefined();
   } finally {
     await Deno.remove(rootDir, { recursive: true });
     await Deno.remove(spool, { recursive: true });
@@ -1635,13 +1619,15 @@ test("runPackageIntegration records a server-execution posture other than the de
 });
 
 test("runPackageIntegration records what the package's tests wrote where the run owns its spool", async () => {
-  // A run that owns its spool ships it, and a spool ships only records, so the
-  // results become records there under the package's scope. A run that joined
-  // another's spool leaves them for that run.
+  // A run that owns its spool records the results there under the package's
+  // scope and its variant, and takes them out, so that shipping the spool
+  // does not record them again; results already there are not its own. A
+  // run that joined another's spool leaves them for that run.
 
   const rootDir = await makeRoot(["runner"]);
   const spool = await Deno.makeTempDir();
   try {
+    await Deno.writeTextFile(`${spool}/results-earlier.ndjson`, "");
     await capturing(() =>
       runPackage(
         "runner",
@@ -1655,6 +1641,7 @@ test("runPackageIntegration records what the package's tests wrote where the run
       [{ k: "integration", s: "runner", n: "counts" }, "pass"],
       [{ k: "integration", s: "runner", n: "resets" }, "fail"],
     ]);
+    expect(await resultsFiles(spool)).toEqual(["results-earlier.ndjson"]);
 
     const joined = await Deno.makeTempDir();
     try {
@@ -1666,6 +1653,7 @@ test("runPackageIntegration records what the package's tests wrote where the run
         )
       );
       expect((await readSpool(joined)).records).toEqual([]);
+      expect(await resultsFiles(joined)).toEqual(["results-counter.ndjson"]);
     } finally {
       await Deno.remove(joined, { recursive: true });
     }

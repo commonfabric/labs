@@ -27,16 +27,18 @@
  * No run can fix its number of lanes ahead of time, because the number
  * depends on how much work there is and the job matrix has to exist
  * before anything starts. So one job asks `--lane-count`, which reads a
- * pull request's labels and answers with the count and the arguments
- * every lane takes, and those are the whole of what passes from it to
- * them.
+ * pull request's labels and answers, for each platform the suites run on,
+ * with the count and the arguments every lane of it takes, and those are
+ * the whole of what passes from it to them. Each platform's lanes are
+ * packed over that platform's share of the topology alone.
  *
  * A job prints its lane's plan in a step of its own, with `--dry-run`,
- * and then runs the lane with `--described`, which packs the same plan
- * again and names it in one line rather than printing it twice.
+ * which also names the capabilities the lane will open as a step output
+ * (`LANE_CAPABILITIES_OUTPUT`), and then runs the lane with `--described`,
+ * which packs the same plan again and names it in one line rather than
+ * printing it twice.
  */
 
-import { walk } from "@std/fs";
 import * as path from "@std/path";
 import {
   enclosingNames,
@@ -47,6 +49,7 @@ import {
   readRegistered,
   readWholeRuns,
   recordsDir,
+  ROOT_VARIABLE,
   type TestIdentity,
   testIdentityKey,
   type TestRecord,
@@ -60,9 +63,14 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   logTail,
   openCapabilities,
+  resolveCapabilities,
   takeGithubToken,
 } from "./ci-capabilities.ts";
-import { capabilitiesBySuite, wholeUnits } from "./test-topology.ts";
+import {
+  capabilitiesBySuite,
+  platformShares,
+  wholeUnits,
+} from "./test-topology.ts";
 import {
   type CommandContext,
   type Invocation,
@@ -138,7 +146,8 @@ import { loadAliases, workingTreeRoot } from "./working-tree.ts";
 import { outcomesOf, verdictOf } from "./test-selection/report.ts";
 import { duration } from "./test-selection/duration.ts";
 import {
-  relativeLcovSourcePaths,
+  collectCoverageFiles,
+  readRunnerReport,
   writeLcovReport,
 } from "./write-coverage-lcov.ts";
 import {
@@ -147,6 +156,7 @@ import {
   excusedMeasurementName,
   hooksMeasurementName,
   laneMeasurementName,
+  PARTIAL_MEASUREMENT_NAME,
   RERUN_MEASUREMENT_NAME,
 } from "./lane-measurement.ts";
 
@@ -160,8 +170,32 @@ export interface LaneOptions {
    */
   of?: number;
 
-  /** Run everything the topology holds, which is what `main` does. */
+  /**
+   * The platform whose lanes this is, which the topology's suites name
+   * among their needs. Where the suites run on one, a lane need not name
+   * it; the count names none.
+   */
+  platform?: string;
+
+  /** Run everything the platform's share of the topology holds. */
   full: boolean;
+
+  /**
+   * The run is of a push to the default branch, whose commit before the
+   * push is `base`. Only the job counting the lanes reads it: it hands
+   * the lanes of a platform run whole on every push `--full`, and those of
+   * any other the words a pull request's change against `base` takes.
+   */
+  push?: boolean;
+
+  /**
+   * The lane runs part of a platform's share where the default branch's
+   * run would otherwise run it whole: the count says so of a push's lanes
+   * of a platform run whole only nightly. The lane records that, so no
+   * reader takes the run as one that ran the platform whole, and nothing
+   * it measured of a set it ran in part becomes a baseline.
+   */
+  partial?: boolean;
 
   /**
    * What multiplies `DISCRETIONARY_SECONDS`, the seconds a pull request
@@ -177,7 +211,10 @@ export interface LaneOptions {
    */
   labels?: string[];
 
-  /** Print the plan and run nothing. */
+  /**
+   * Print the plan, name the capabilities it opens as a step output, and
+   * run nothing.
+   */
   dryRun: boolean;
 
   /**
@@ -218,6 +255,14 @@ export interface LaneOptions {
   root: string;
 }
 
+/**
+ * The step output a `--dry-run` writes, under GitHub Actions, naming every
+ * capability the lane's share opens as a JSON array, in the order they
+ * open, so that the lane's job can run a step preparing for one only where
+ * it is in the array.
+ */
+export const LANE_CAPABILITIES_OUTPUT = "capabilities";
+
 /** Where coverage goes when the command line names nowhere else. */
 export const DEFAULT_COVERAGE_DIR = "coverage";
 
@@ -230,16 +275,15 @@ export const DEFAULT_COVERAGE_DIR = "coverage";
  */
 export const COVERAGE_PROFILE_SUFFIX = "-raw";
 
-/**
- * Where a lane puts the LCOV reports a suite's runner writes itself, under
- * its coverage directory: reports no measured set is scored from, which
- * feed only the repository-wide figure. They sit among the reports rather
- * than among the profiles, outside the measured sets' layout.
- */
-export const UNSCORED_COVERAGE_DIR = "lcov/unscored";
-
 /** Where a lane puts the reports it converts, under its coverage directory. */
 export const COVERAGE_REPORT_DIR = "lcov/sets";
+
+/**
+ * Where a lane that converts nothing keeps the reports a runner wrote
+ * itself, under its coverage directory, each at the path it had among the
+ * profiles. No gate scores a set from them.
+ */
+export const RUNNER_REPORT_DIR = "lcov/runner";
 
 /**
  * What a lane calls each report. One directory per measured set rather
@@ -291,9 +335,11 @@ export function profileRoot(options: LaneOptions): string {
 /** The flags that take no value, and the option each sets. */
 const SWITCHES = new Map<
   string,
-  "full" | "dryRun" | "described" | "laneCount"
+  "full" | "push" | "partial" | "dryRun" | "described" | "laneCount"
 >([
   ["--full", "full"],
+  ["--push", "push"],
+  ["--partial", "partial"],
   ["--dry-run", "dryRun"],
   ["--described", "described"],
   ["--lane-count", "laneCount"],
@@ -327,6 +373,9 @@ export function parseLaneArgs(
         break;
       case "--of":
         options.of = Number(value);
+        break;
+      case "--platform":
+        options.platform = value;
         break;
       case "--scale": {
         const scale = Number(value);
@@ -371,6 +420,27 @@ export function parseLaneArgs(
   // A full run spends nothing on tests chosen by score, so a scale beside
   // it would be one nothing honored.
   if (options.full && options.scale !== undefined) return undefined;
+  // A push decides for itself which platforms run whole, and measures the
+  // others against the commit before it. The count answers for every
+  // platform at once.
+  if (
+    options.push &&
+    (!options.laneCount || options.full || options.scale !== undefined ||
+      options.labels !== undefined || options.base === undefined)
+  ) {
+    return undefined;
+  }
+  // The count answers for every platform at once.
+  if (options.laneCount && options.platform !== undefined) return undefined;
+  // Only a lane of a push's run, planned as a pull request would plan the
+  // change since the commit before it, runs part of what its run would
+  // otherwise run whole, and the count decides which those are.
+  if (
+    options.partial &&
+    (options.full || options.laneCount || options.base === undefined)
+  ) {
+    return undefined;
+  }
   // A dry run does nothing but describe, so one told the plan was
   // described already has nothing to do.
   if (options.described && options.dryRun) return undefined;
@@ -871,6 +941,12 @@ export function batchesOf(
   ).map(({ batch }) => batch);
 }
 
+/** How a command a lane waited for exited. */
+export interface LaneExit extends Deno.CommandStatus {
+  /** Whether a signal the lane was sent reached the command while it ran. */
+  stopped: boolean;
+}
+
 /**
  * Whether a lane has been told to stop, and the commands it passes that
  * on to.
@@ -884,6 +960,8 @@ export function batchesOf(
 export class LaneStop {
   #signal: Deno.Signal | undefined;
   #running = new Set<Deno.ChildProcess>();
+  // The commands a signal reached while they were running.
+  #stopped = new WeakSet<Deno.ChildProcess>();
 
   /** The first signal the lane was sent, or undefined if none was. */
   get signal(): Deno.Signal | undefined {
@@ -898,14 +976,15 @@ export class LaneStop {
 
   /**
    * Waits for `child` to exit, passing on whatever the lane is sent
-   * meanwhile. A child that starts after the lane was told to stop is sent
-   * the first signal the lane was sent.
+   * meanwhile, and says how it exited and whether a signal reached it
+   * before it did (`stopped`). A child that starts after the lane was told
+   * to stop is sent the first signal the lane was sent.
    */
-  async wait(child: Deno.ChildProcess): Promise<Deno.CommandStatus> {
+  async wait(child: Deno.ChildProcess): Promise<LaneExit> {
     if (this.#signal !== undefined) this.#passOn(child, this.#signal);
     this.#running.add(child);
     try {
-      return await child.status;
+      return { ...await child.status, stopped: this.#stopped.has(child) };
     } finally {
       this.#running.delete(child);
     }
@@ -918,16 +997,22 @@ export class LaneStop {
     } catch {
       // Deno refuses to signal a child that has exited, and one that has
       // exited has nothing left to stop.
+      return;
     }
+    this.#stopped.add(child);
   }
 }
 
-/** Runs one invocation, with the capabilities' environment around it. */
+/**
+ * Runs one invocation, with the capabilities' environment around it, and
+ * says whether it succeeded, how long it took, and whether the lane's stop
+ * reached it (`stopped`).
+ */
 export async function runInvocation(
   invocation: Invocation,
   env: Record<string, string>,
   stop: LaneStop = new LaneStop(),
-): Promise<{ ok: boolean; seconds: number }> {
+): Promise<{ ok: boolean; seconds: number; stopped: boolean }> {
   const [command, ...args] = invocation.command;
   const startedAt = performance.now();
   const status = await stop.wait(
@@ -943,6 +1028,7 @@ export async function runInvocation(
   return {
     ok: status.success,
     seconds: (performance.now() - startedAt) / 1000,
+    stopped: status.stopped,
   };
 }
 
@@ -998,7 +1084,7 @@ export function spoolRecords(
  */
 export type BatchCoverage =
   & Required<Pick<CommandContext, "coverageDir">>
-  & Pick<CommandContext, "measuredMembers" | "unscoredCoverageDir">;
+  & Pick<CommandContext, "measuredMembers">;
 
 /**
  * What a lane measures, given what the coverage gate decided.
@@ -1017,14 +1103,7 @@ export function batchCoverage(
   if (!measuresSuite(gate, suiteId, options.full)) return undefined;
   const coverageDir = path.join(profileRoot(options), suiteId);
   return options.full
-    ? {
-      coverageDir,
-      unscoredCoverageDir: path.join(
-        coverageRoot(options),
-        UNSCORED_COVERAGE_DIR,
-        suiteId,
-      ),
-    }
+    ? { coverageDir }
     : { coverageDir, measuredMembers: measuredMembersOf(gate, suiteId) };
 }
 
@@ -1037,7 +1116,8 @@ export function batchCoverage(
  * green, so nothing else downstream would know. The report still merges
  * into the repository-wide figure, which is a trend; what this stops is
  * the set's own number becoming the baseline every later pull request is
- * held to.
+ * held to. A partial lane writes it too beside a set it ran only in part,
+ * since that number is short in the same way.
  */
 export const COVERAGE_FAILURE_MARKER = "measured-through-a-failure.txt";
 
@@ -1051,21 +1131,24 @@ export const COVERAGE_FAILURE_MARKER = "measured-through-a-failure.txt";
 export const COVERAGE_INCOMPARABLE_FILE = "coverage-incomparable.txt";
 
 /**
- * Marks each measured set whose units a lane saw fail, beside the report
- * it wrote for that set.
+ * Marks each measured set whose units a lane saw fail, and each whose
+ * report directory `partly` names as one it ran in part, beside the
+ * report it wrote for that set, so that no baseline is taken from it.
  */
 export async function markMeasuredFailures(
   options: LaneOptions,
   suites: readonly Suite[],
   failed: ReadonlySet<string>,
+  partly: ReadonlySet<string> = new Set(),
 ): Promise<string[]> {
-  if (failed.size === 0) return [];
+  if (failed.size === 0 && partly.size === 0) return [];
   const root = coverageRoot(options);
   const marked: string[] = [];
   for (const ref of measuredSets(suites)) {
-    const hit = ref.set.units.filter((unit) =>
-      failed.has(`${ref.suite}\t${unit}`)
-    );
+    const hit = [
+      ...ref.set.units.filter((unit) => failed.has(`${ref.suite}\t${unit}`)),
+      ...(partly.has(measuredSetDirectory(ref)) ? ["(ran in part)"] : []),
+    ];
     if (hit.length === 0) continue;
     const at = path.join(
       root,
@@ -1104,8 +1187,10 @@ export async function writeIncomparable(
 }
 
 /**
- * Converts every profile directory a lane wrote into one report beside
- * it, and says whether every conversion accounted for what it was given.
+ * Converts every coverage directory a lane wrote into one report, the
+ * profiles it holds converted and the reports a runner wrote there joined
+ * to them, and says whether every conversion accounted for what it was
+ * given.
  *
  * Every directory is converted rather than only the ones a measured set
  * names, because the repository-wide figure the full run publishes is the
@@ -1138,30 +1223,23 @@ export async function convertCoverage(
 }
 
 /**
- * Rewrites every report a runner wrote itself to name each file of the
- * checkout by its path relative to the checkout, as the conversion's own
- * reports do. A job that reads the reports from a checkout in another
- * directory then finds the same files.
+ * Leaves every report a runner wrote among a lane's profiles under
+ * {@link RUNNER_REPORT_DIR}, each file of the checkout named relative to
+ * it as a conversion would name it, for a lane that converts nothing.
+ *
+ * @throws where a report cannot be read or names a file the checkout does
+ * not hold.
  */
-export async function relativizeUnscoredCoverage(
-  options: LaneOptions,
-): Promise<void> {
-  const at = path.join(coverageRoot(options), UNSCORED_COVERAGE_DIR);
-  try {
-    for await (
-      const entry of walk(at, { exts: [".lcov"], includeDirs: false })
-    ) {
-      await Deno.writeTextFile(
-        entry.path,
-        relativeLcovSourcePaths(
-          await Deno.readTextFile(entry.path),
-          options.root,
-        ),
-      );
-    }
-  } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return;
-    throw error;
+export async function keepRunnerReports(options: LaneOptions): Promise<void> {
+  const profiles = profileRoot(options);
+  for (const at of (await collectCoverageFiles(profiles)).reports) {
+    const kept = path.join(
+      coverageRoot(options),
+      RUNNER_REPORT_DIR,
+      path.relative(profiles, at),
+    );
+    await Deno.mkdir(path.dirname(kept), { recursive: true });
+    await Deno.writeTextFile(kept, await readRunnerReport(at, options.root));
   }
 }
 
@@ -1322,21 +1400,32 @@ export async function runBatch(
     });
     for (const invocation of invocations) {
       if (stop.signal !== undefined) break;
+      const { results } = invocation;
       const outcome = await runInvocation(invocation, {
         ...env,
         // Each execution writes into a spool of its own, so a repeat
         // cannot read the previous run's fragments and a failure part
-        // way through keeps what finished.
+        // way through keeps what finished. Its tests are named relative
+        // to the working tree the lane tests.
         CF_TEST_RECORDS_DIR: batchSpool,
+        [ROOT_VARIABLE]: options.root,
         ...invocation.env,
       }, stop);
       seconds += outcome.seconds;
       if (!outcome.ok) ok = false;
+      // A command a stop cut short neither passed nor failed its check. One
+      // that exited by itself did, whenever the stop arrived.
+      if (invocation.exitStatus !== undefined && !outcome.stopped) {
+        spoolRecords(batchSpool, [{
+          line: "record",
+          test: invocation.exitStatus,
+          outcome: outcome.ok ? "pass" : "fail",
+          durationMs: Math.round(outcome.seconds * 1000),
+        }]);
+      }
       const collected = await collectRecords({
         spoolDir: batchSpool,
-        ...(invocation.results === undefined
-          ? {}
-          : { results: invocation.results }),
+        ...(results === undefined ? {} : { results }),
         surfaces: batch.suite.recordSurfaces,
         ...(batch.suite.variant === undefined
           ? {}
@@ -1381,10 +1470,10 @@ export async function runBatch(
       for (const [record, message] of collected.failures) {
         failures.set(record, message);
       }
-      for (const [file, names] of await readRegistered(batchSpool)) {
+      for (const [file, names] of await readRegistered(batchSpool, results)) {
         register(file, names);
       }
-      for (const marked of await readWholeRuns(batchSpool)) {
+      for (const marked of await readWholeRuns(batchSpool, results)) {
         for (const [file, names] of Object.entries(marked.tests)) {
           // A file is placed by the kind and scope its tests record under
           // and the file itself, so one that registered no test still says
@@ -2541,14 +2630,17 @@ function packingOf(
 export interface LanePlan extends PlanOver {
   /** The manifest as the store gave it, or why there is none. */
   fetched: ManifestFetch;
+
+  /** The platform whose share it is. */
+  platform: string;
 }
 
 /**
- * The plan every lane of a run computes over this tree: the manifest
- * this commit belongs to, the tree read against it, and what the tree
- * holds packed into `options.of` lanes, or into as many as the job ahead
- * of the lanes would count where that is not given, under `dials`, which
- * the caller derived once from the repository's.
+ * The plan every lane of a platform computes over this tree: the manifest
+ * this commit belongs to, the tree read against it, and the platform's
+ * share of what the tree holds packed into `options.of` lanes, or into as
+ * many as the job ahead of the lanes would count where that is not given,
+ * under `dials`, which the caller derived once from the repository's.
  *
  * A lane runs its own share of this, and the job that counts a run's
  * lanes counts them from it. Anything that describes what a lane would do
@@ -2561,6 +2653,41 @@ export async function lanePlan(
   deps: Pick<LaneDeps, "manifest" | "repository">,
   dials: Dials,
 ): Promise<LanePlan> {
+  // A lane names its platform where the suites run on several.
+  const names = [
+    ...platformShares(suites, deps.repository.capabilities).keys(),
+  ];
+  const platform = options.platform ??
+    (names.length === 1 ? names[0] : undefined);
+  if (platform === undefined) {
+    throw new Error(
+      `ci-lane: the suites run on the platforms ${names.join(", ") || "none"}` +
+        ", so a lane names the one it runs with --platform",
+    );
+  }
+  const fetched = await laneManifest(options, deps);
+  return {
+    fetched,
+    platform,
+    ...await platformPlan(
+      { ...options, platform },
+      suites,
+      fetched.manifest,
+      deps.repository,
+      dials,
+    ),
+  };
+}
+
+/**
+ * The manifest every lane of a run reads, as `resolveManifest()` gives it.
+ *
+ * @throws where the store could not be read.
+ */
+async function laneManifest(
+  options: LaneOptions,
+  deps: Pick<LaneDeps, "manifest" | "repository">,
+): Promise<ManifestFetch> {
   const fetched = await resolveManifest(options, deps);
   // Every lane of a run packs its share of one plan, and the plan is only
   // one plan if every lane read the same manifest. A manifest never
@@ -2576,52 +2703,80 @@ export async function lanePlan(
         "other lanes of this run packed from",
     );
   }
-  const { manifest } = fetched;
-  return {
-    fetched,
-    ...planOver({
-      suites,
-      manifest,
-      // A full run reads the manifest for what things cost and nothing
-      // else, and a run with no diff has touched nothing.
-      changed: options.full
-        ? new Set()
-        : await changedFiles(options.root, options.base),
-      landed: options.full
-        ? new Set()
-        : await landedFiles(options.root, options.base, manifest?.commit),
-      full: options.full,
-      scale: options.scale,
-      dials,
-      excluded: deps.repository.coverage.excluded,
-      ...(options.of === undefined ? {} : { lanes: options.of }),
-    }),
-  };
+  return fetched;
 }
 
-/** What the job ahead of the lanes hands them. */
+/** A lane's options once the platform it runs is settled. */
+export type PlannedLane = LaneOptions & { platform: string };
+
+/**
+ * What the lanes of `options.platform` pack over `manifest`: the
+ * platform's share of `suites`, planned as `options` says.
+ *
+ * @throws where no suite runs on that platform.
+ */
+export async function platformPlan(
+  options: PlannedLane,
+  suites: readonly Suite[],
+  manifest: Manifest | undefined,
+  repository: Repository,
+  dials: Dials,
+): Promise<PlanOver> {
+  const { platform } = options;
+  const shares = platformShares(suites, repository.capabilities);
+  const share = shares.get(platform);
+  if (share === undefined) {
+    throw new Error(
+      `no suite runs on ${platform}; the platforms are ` +
+        ([...shares.keys()].join(", ") || "none"),
+    );
+  }
+  return planOver({
+    suites: share.suites,
+    manifest,
+    // A full run reads the manifest for what things cost and nothing
+    // else, and a run with no diff has touched nothing.
+    changed: options.full
+      ? new Set()
+      : await changedFiles(options.root, options.base),
+    landed: options.full
+      ? new Set()
+      : await landedFiles(options.root, options.base, manifest?.commit),
+    full: options.full,
+    scale: options.scale,
+    dials,
+    excluded: repository.coverage.excluded,
+    ...(options.of === undefined ? {} : { lanes: options.of }),
+  });
+}
+
+/** What the job ahead of one platform's lanes hands them. */
 export interface RunLanes {
-  /** How many lanes the run has. */
+  /**
+   * How many lanes the platform takes, and none where its share of the run
+   * holds nothing to run, so that a workflow skips its lanes.
+   */
   of: number;
 
   /**
-   * What every lane is told besides its own number and `of`, as words
-   * for a command line: the base a pull request's change is measured
-   * against, and `--full` or the scale its labels asked for. The job that
-   * judges the run's coverage gates is told the same.
+   * What every lane of the platform is told besides its own number, `of`
+   * and `--platform`, as words for a command line: the base a change is
+   * measured against, `--full` or the scale its labels asked for, and
+   * `--partial` for a push's lanes of a platform run whole only nightly.
    */
   args: string[];
 }
 
 /**
- * How many lanes a run takes, and what to tell each of them: as many as
- * it needs, up to `dials.LANES_MAX`, or `dials.FULL_LANES_MAX` for the
- * full run.
+ * How many lanes a run takes on each platform, by the platform's name, and
+ * what to tell each of them: as many as the platform's share needs, up to
+ * `dials.LANES_MAX`, or `dials.FULL_LANES_MAX` for a share run whole.
  *
  * This is the whole of what the job ahead of the lanes decides. The lanes
  * then read the same tree against the same manifest and take their own
  * share, so nothing about what runs passes through a job output and there
- * is no second packing to disagree with theirs.
+ * is no second packing to disagree with theirs. The job judging the run's
+ * coverage gates is handed the whole of it.
  *
  * Everything else goes to the error stream, because this answers on the
  * standard one and a job reads the answer from there: notes about what
@@ -2631,51 +2786,88 @@ export interface RunLanes {
 export async function runLanes(
   options: LaneOptions,
   deps: LaneDeps,
-): Promise<RunLanes> {
+): Promise<Record<string, RunLanes>> {
   const dials = deriveDials(deps.repository.dials);
   // The count is what this answers, so a count the command line gave is
   // not one to pack into.
   const { of: _given, ...counting } = options;
-  const { fetched, laid, capped } = await lanePlan(
-    counting,
-    await deps.repository.topology(options.root),
-    deps,
-    dials,
-  );
-  const lanes = laid.lanes.length;
-  if (capped) {
-    const most = options.full ? "FULL_LANES_MAX" : "LANES_MAX";
-    const short = [
-      ...(laid.overflowed > 0 ? ["a lane may run past its budget"] : []),
-      ...(laid.discretionarySeconds < laid.discretionaryTargetSeconds
-        ? [
-          `its tests chosen by score get ` +
-          `${duration(laid.discretionarySeconds)} of the ` +
-          `${duration(laid.discretionaryTargetSeconds)} it asked for`,
-        ]
-        : []),
-    ];
-    console.error(
-      `ci-lane: this run needs more than ${lanes} lanes and takes ` +
-        `${lanes}, the most ${most} allows` +
-        (short.length === 0 ? "" : `, so ${short.join(", and ")}`),
+  const suites = await deps.repository.topology(options.root);
+  const fetched = await laneManifest(options, deps);
+  // A push measures the change it brought against the commit before it,
+  // which a first or forced push, or a checkout too shallow to hold it,
+  // does not have as an ancestor; a platform is run whole then.
+  const before = counting.push && counting.base !== undefined &&
+    await gitOutput(
+      options.root,
+      ["merge-base", "--is-ancestor", counting.base, "HEAD"],
+      "",
+    ).then(() => true, () => false);
+  const count: Record<string, RunLanes> = {};
+  for (
+    const [platform, { fullRun }] of platformShares(
+      suites,
+      deps.repository.capabilities,
+    )
+  ) {
+    // A push runs whole a platform run whole on every push, and plans any
+    // other as a pull request would plan the change the push brought.
+    const { base: _base, scale: _scale, ...whole } = counting;
+    const planned: PlannedLane = !counting.push
+      ? { ...counting, platform }
+      : fullRun === "every-push" || !before
+      ? { ...whole, platform, full: true }
+      : { ...counting, platform, partial: true };
+    const { laid, capped } = await platformPlan(
+      planned,
+      suites,
+      fetched.manifest,
+      deps.repository,
+      dials,
     );
+    const lanes = laid.lanes.length;
+    if (capped) {
+      const most = planned.full ? "FULL_LANES_MAX" : "LANES_MAX";
+      const short = [
+        ...(laid.overflowed > 0 ? ["a lane may run past its budget"] : []),
+        ...(laid.discretionarySeconds < laid.discretionaryTargetSeconds
+          ? [
+            `its tests chosen by score get ` +
+            `${duration(laid.discretionarySeconds)} of the ` +
+            `${duration(laid.discretionaryTargetSeconds)} it asked for`,
+          ]
+          : []),
+      ];
+      console.error(
+        `ci-lane: this run needs more than ${lanes} lanes on ${platform} ` +
+          `and takes ${lanes}, the most ${most} allows` +
+          (short.length === 0 ? "" : `, so ${short.join(", and ")}`),
+      );
+    }
+    // Where the store gave no manifest, nothing was calibrated, and the
+    // prologue is the figure the lanes' budget was derived from.
+    describeLanes(
+      platform,
+      laid,
+      fetched.manifest?.calibration.prologue ?? dials.LANE_PROLOGUE_SECONDS,
+      dials,
+    );
+    // A plan holding nothing still packs a lane, which a workflow need not
+    // start. Whoever packs the plan again from the count packs that lane.
+    const idle = laid.gates.length === 0 &&
+      laid.lanes.every((lane) => lane.selections.length === 0);
+    count[platform] = {
+      of: idle ? 0 : lanes,
+      args: [
+        ...(planned.base === undefined ? [] : ["--base", planned.base]),
+        ...(planned.full
+          ? ["--full"]
+          : ["--scale", String(planned.scale ?? 1)]),
+        ...(planned.partial ? ["--partial"] : []),
+        ...(options.at === undefined ? [] : ["--at", options.at]),
+      ],
+    };
   }
-  // Where the store gave no manifest, nothing was calibrated, and the
-  // prologue is the figure the lanes' budget was derived from.
-  describeLanes(
-    laid,
-    fetched.manifest?.calibration.prologue ?? dials.LANE_PROLOGUE_SECONDS,
-    dials,
-  );
-  return {
-    of: lanes,
-    args: [
-      ...(options.base === undefined ? [] : ["--base", options.base]),
-      ...(options.full ? ["--full"] : ["--scale", String(options.scale ?? 1)]),
-      ...(options.at === undefined ? [] : ["--at", options.at]),
-    ],
-  };
+  return count;
 }
 
 /**
@@ -2685,6 +2877,7 @@ export async function runLanes(
  * projected to take here is what it projects for itself.
  */
 export function describeLanes(
+  platform: string,
   laid: Plan,
   prologue: number,
   dials: Dials,
@@ -2694,7 +2887,7 @@ export function describeLanes(
     maxOf(laid.lanes.map((lane) => lane.projectedSeconds)),
   );
   say([
-    `## The run's ${laid.lanes.length} lane(s)`,
+    `## The run's ${laid.lanes.length} lane(s) on ${platform}`,
     "",
     `Each is packed against ${duration(laid.budgetSeconds)} of work, and ` +
     `the job around it takes about ${duration(prologue)} more to set up ` +
@@ -2778,9 +2971,22 @@ export async function runLane(
   // Ahead of everything this lane reads, plans, opens or spawns, so that
   // no child of it inherits the token except through the capability.
   const githubToken = takeGithubToken();
+  // Where the kernel says so, which signals the shell handed the lane
+  // ignored or blocked, read before the lane's own listeners replace them.
+  const signals = options.described && Deno.build.os === "linux"
+    ? Deno.readTextFileSync("/proc/self/status")
+      .match(/^Sig(?:Ign|Blk):\s*\S+/gm)?.join(" ").replaceAll("\t", "")
+    : undefined;
+  // Listening for both signals before the lane starts anything, its
+  // planning's `git` included, leaves both at their defaults in everything
+  // it starts. A dry run, which runs nothing, keeps what it was handed, so
+  // that an interrupt ends it there and then.
+  const stop = options.dryRun
+    ? new LaneStop()
+    : deps.stop?.() ?? new LaneStop();
   const dials = deriveDials(deps.repository.dials);
   const suites = await deps.repository.topology(options.root);
-  const { seen, fetched, laid, coverage } = await lanePlan(
+  const { seen, fetched, platform, laid, coverage } = await lanePlan(
     options,
     suites,
     deps,
@@ -2802,7 +3008,8 @@ export async function runLane(
   if (options.described) {
     // Enough to tell the plan this runs from the one described, should
     // the two ever differ, and what it was projected to take beside the
-    // batches' own timings.
+    // batches' own timings, and the signals the lane was handed ignored
+    // or blocked.
     console.log(
       `ci-lane: running lane ${options.lane} of ${laid.lanes.length} as ` +
         `described: ` +
@@ -2812,7 +3019,8 @@ export async function runLane(
         `${duration(laid.budgetSeconds)}, ` +
         (fetched.absent === undefined
           ? `against ${fetched.objectName}`
-          : `unselected: ${fetched.absent}`),
+          : `unselected: ${fetched.absent}`) +
+        (signals === undefined ? "" : `; ${signals}`),
     );
   } else {
     // A mandatory identity is placed however much it costs, and this is
@@ -2851,8 +3059,18 @@ export async function runLane(
       ),
     );
   }
-  if (options.dryRun) return true;
-  const stop = deps.stop?.() ?? new LaneStop();
+  if (options.dryRun) {
+    // Every capability the share opens, those the asked-for ones are built
+    // on included, so that a workflow runs a step preparing for one, such
+    // as restoring a cache, only in a lane that will open it.
+    setStepOutput(
+      LANE_CAPABILITIES_OUTPUT,
+      JSON.stringify(
+        resolveCapabilities(needs, deps.repository.capabilities),
+      ),
+    );
+    return true;
+  }
 
   // Where the job keeps its own temporary files, where the lane runs in one.
   const temp = Deno.env.get("RUNNER_TEMP") || undefined;
@@ -2881,6 +3099,11 @@ export async function runLane(
     }
   };
   const spool = (deps.spool ?? recordsDir)();
+  // A lane running part of what the default branch's run would run whole
+  // says so, so that no reader takes the run as one that ran everything.
+  if (options.partial) {
+    spoolRecords(spool, [measurementRecord(PARTIAL_MEASUREMENT_NAME, 0, true)]);
+  }
   // Where the work the packer projected starts: opening the capabilities
   // is part of it, and what came before is the prologue.
   const startedAt = performance.now();
@@ -2916,6 +3139,7 @@ export async function runLane(
     ),
   );
   let ok = true;
+  let threw = false;
   const conflicts: TestRecord[] = [];
   // Units a failure was seen in, as `suite\tunit` keys. A set holding one
   // of these measured its member through a failing test, so its number is
@@ -2954,6 +3178,15 @@ export async function runLane(
   // The batches the lane has not begun, and where it heard it was to stop.
   let notStarted = [...batches];
   let stoppedIn: string | undefined;
+  /**
+   * Fails the lane for `error`, saying why, without displacing anything the
+   * lane is already ending with.
+   */
+  const failLane = (error: unknown) => {
+    ok = false;
+    notes.push(describeFailure(error));
+    console.log(`ci-lane: ${describeFailure(error)}`);
+  };
   try {
     for (const batch of batches) {
       // Two capabilities may export the same name and mean different
@@ -3111,25 +3344,22 @@ export async function runLane(
     // through said, and it is the one that most needs what the server
     // wrote. Recorded before the finally below reads it.
     ok = false;
+    threw = true;
     throw error;
   } finally {
-    /** Fails the lane for `error` without displacing what the loop threw. */
-    const failLane = (error: unknown) => {
-      ok = false;
-      notes.push(describeFailure(error));
-      console.log(`ci-lane: ${describeFailure(error)}`);
-    };
     // Closing a server waits for it to exit, so after this its log is
     // whole and nothing writes into the work directory.
     await opened.close().catch(failLane);
-    // On every path, a lane that stops or throws included, since the job
-    // uploads what the lane leaves however it ends.
-    await relativizeUnscoredCoverage(options).catch(failLane);
     // Only for a lane that failed -- a green run has nothing to explain,
     // and the logs are large.
     if (!ok) {
       await describeCapabilityLogs(opened.logs);
       await leaveWorkDir(true);
+    }
+    // A lane that threw or was told to stop converts nothing below, and
+    // nothing runs between here and that decision.
+    if (threw || stop.signal !== undefined) {
+      await keepRunnerReports(options).catch(failLane);
     }
   }
   // A lane that has passed so far keeps its directory until its coverage
@@ -3142,12 +3372,18 @@ export async function runLane(
   // tracked file fails the lane: every line of that file reads as
   // uncovered downstream, so a gate scored from it would fail somebody
   // for a report that was never complete. A lane told to stop converts
-  // nothing: the job ends it seconds after asking, and a conversion takes
-  // minutes.
+  // nothing, keeping the reports a runner wrote above instead: the job ends
+  // it seconds after asking, and a conversion takes minutes. A runner's
+  // report the conversion refuses fails the lane, which still does
+  // everything below.
   const converted = stop.signal === undefined
     ? await convertCoverage(options, deps.repository.coverage.sources.tracks)
-    : { ok: true, reports: [] };
-  if (!converted.ok) {
+      .catch((error) => {
+        failLane(error);
+        return undefined;
+      })
+    : undefined;
+  if (converted?.ok === false) {
     ok = false;
     notes.push("Converting a coverage profile lost a tracked file.");
   }
@@ -3165,8 +3401,29 @@ export async function runLane(
   // What the job's upload step reads, which a lane that passed would
   // otherwise not reach.
   if (kept && temp !== undefined) setStepOutput("kept", "true");
-  const marked = await markMeasuredFailures(options, suites, failedUnits);
-  await writeIncomparable(options, opened.incomparable);
+  // A partial lane ran whole only the sets whose gates the plan chose, and
+  // measured part of what the repository-wide figure counts.
+  const gated = new Set(coverage.sets.map(measuredSetDirectory));
+  const marked = await markMeasuredFailures(
+    options,
+    suites,
+    failedUnits,
+    options.partial
+      ? new Set(
+        (converted?.reports ?? []).filter((report) => !gated.has(report)),
+      )
+      : new Set(),
+  );
+  await writeIncomparable(options, [
+    ...opened.incomparable,
+    ...(options.partial
+      ? [{
+        capability: platform,
+        why:
+          "the lane ran part of the platform's share, as a pull request would",
+      }]
+      : []),
+  ]);
   // What the lane's work came to against what it was projected to come
   // to and the most it could come to inside the lane's bound, which is the
   // bound less the prologue the budget was derived with. Read last, so that
@@ -3191,7 +3448,7 @@ export async function runLane(
       ok,
     ),
   ]);
-  describeCoverage(coverage, converted.reports, marked);
+  describeCoverage(coverage, converted?.reports ?? [], marked);
   const summary: RunSummary = {
     tests: [...tests.values()],
     commands,
@@ -3402,7 +3659,8 @@ export function describeCoverage(
   );
   section(
     lines,
-    "Measured through a failing test, so no baseline is published:",
+    "Measured through a failing test, or in part, so no baseline is " +
+      "published:",
     marked,
   );
   say(lines);
@@ -3450,9 +3708,12 @@ export async function main(
   const options = parseLaneArgs(args, root);
   if (options === undefined) {
     console.error(
-      "usage: lane [--lane N] [--of M] [--full] [--scale <n>] " +
-        "[--dry-run] [--described] [--lane-count [--label <name>]...] " +
-        "[--base <ref>] [--at <iso>] [--coverage-dir <dir>]",
+      "usage: lane [--platform <name>] [--lane N] [--of M] " +
+        "[--full | --scale <n> [--base <ref> --partial]] " +
+        "[--dry-run | --described] [--base <ref>] [--at <iso>] " +
+        "[--coverage-dir <dir>]\n" +
+        "       lane --lane-count [--full | --push | --label <name>...] " +
+        "[--scale <n>] [--base <ref>] [--at <iso>]",
     );
     return 2;
   }

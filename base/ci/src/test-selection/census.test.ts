@@ -697,7 +697,7 @@ describe("what a measured set's gate offers a change", () => {
   const gateIdentity = {
     k: "gate",
     s: "bakery",
-    n: "coverage-gate workspace-unit",
+    n: "coverage-gate workspace-unit/runtime/bakery",
   };
 
   const manifest = manifestOf([

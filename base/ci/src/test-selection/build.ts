@@ -62,7 +62,10 @@ import {
   value,
 } from "./score.ts";
 import { claimsFor } from "../test-topology.ts";
-import { hooksMeasurement } from "../lane-measurement.ts";
+import {
+  hooksMeasurement,
+  PARTIAL_MEASUREMENT_NAME,
+} from "../lane-measurement.ts";
 import {
   isLaneObservation,
   type LaneObservation,
@@ -489,6 +492,7 @@ export function dayOf(startedAt: string): string {
 export function provenance(
   context: RunContext | undefined,
   objectName: string,
+  defaultBranch: string,
 ): { place: Observation["place"]; source: string } | undefined {
   if (context === undefined) return undefined;
   if (context.env === "local") {
@@ -501,7 +505,7 @@ export function provenance(
   const branch = context.branch ?? "";
   if (branch.length === 0) return undefined;
   // A baseline is a run of code the tree itself carries.
-  const place = isMainRun(context) ? "main" : "pr";
+  const place = isMainRun(context, defaultBranch) ? "main" : "pr";
   return { place, source: branch };
 }
 
@@ -544,10 +548,15 @@ export interface ReadReport {
  * Reads one stored object. A report a decision must not read contributes
  * nothing: `provenance()` says which those are, and a group whose start
  * time is not a time has no place in the order the rules read along.
+ *
+ * A group of the default branch whose lane did not run its platform whole
+ * (`PARTIAL_MEASUREMENT_NAME`) is read as a pull request's, since what that
+ * lane left out was not run rather than stopped being recorded.
  */
 export function readReport(
   report: StoredReport,
   resolver: AliasResolver,
+  defaultBranch: string,
 ): ReadReport {
   const observations: Observation[] = [];
   const surfaces = new Map<string, Surface>();
@@ -555,7 +564,17 @@ export function readReport(
   const lanes: LaneObservation[] = [];
   const declinedDays: string[] = [];
   for (const group of report.reports) {
-    const where = provenance(group.context, report.objectName);
+    const placed = provenance(
+      group.context,
+      report.objectName,
+      defaultBranch,
+    );
+    const where: typeof placed = placed?.place === "main" &&
+        group.records.some(({ test }) =>
+          isLaneMeasurement(test) && test.n === PARTIAL_MEASUREMENT_NAME
+        )
+      ? { ...placed, place: "pr" }
+      : placed;
     if (
       where === undefined || group.context === undefined ||
       !Number.isFinite(Date.parse(group.context.startedAt))
@@ -1211,6 +1230,7 @@ export class Fold {
    */
   readonly #rawPairs: Set<string>;
   readonly #resolver: AliasResolver;
+  readonly #defaultBranch: string;
   readonly #today: string;
   readonly #dials: Dials;
   readonly #resolved: number;
@@ -1219,14 +1239,16 @@ export class Fold {
   #intact = true;
 
   /**
-   * `spool` gives the spool each batch `addUnordered()` folds is read aside
-   * into.
+   * `defaultBranch` is the branch a report's run is of for it to count as a
+   * run of the default branch (`provenance()`), and `spool` gives the
+   * spool each batch `addUnordered()` folds is read aside into.
    */
   constructor(
     aggregate: AggregateState,
     resolver: AliasResolver,
     today: string,
     dials: Dials,
+    defaultBranch: string,
     spool: () => ObservationSpool = () => new ObservationSpool(),
   ) {
     this.#spool = spool;
@@ -1294,6 +1316,7 @@ export class Fold {
       ),
     );
     this.#resolver = resolver;
+    this.#defaultBranch = defaultBranch;
     this.#today = today;
     this.#dials = dials;
   }
@@ -1407,12 +1430,16 @@ export class Fold {
       const name = report.objectName;
       if (this.knows(name) || batch.objects.has(name)) continue;
       for (const group of report.reports) {
-        const read = readReport({
-          objectName: name,
-          context: group.context,
-          records: group.records,
-          reports: [group],
-        }, this.#resolver);
+        const read = readReport(
+          {
+            objectName: name,
+            context: group.context,
+            records: group.records,
+            reports: [group],
+          },
+          this.#resolver,
+          this.#defaultBranch,
+        );
         observations.add(read.observations);
         this.#remember(read, batch);
       }

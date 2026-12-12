@@ -34,7 +34,6 @@
 import { BINARY_NAMES, type BinaryName } from "../build-binaries.ts";
 import type { CachedBinaryName } from "../ci-capabilities.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
-import { recordedCommand } from "./gates.ts";
 import {
   claimsIdentity,
   type Invocation,
@@ -81,12 +80,13 @@ function binarySuite(
             // One invocation per binary rather than one for all of them:
             // a build that fails takes its own identity down and leaves
             // the others to report for themselves.
-            command: recordedCommand("gate", `${PREFIX} ${request.unit}`, [
-              "task",
-              "build-binaries",
-              request.unit,
-            ]),
+            command: [Deno.execPath(), "task", "build-binaries", request.unit],
             cwd: context.root,
+            exitStatus: {
+              k: "gate",
+              s: "repo",
+              n: `${PREFIX} ${request.unit}`,
+            },
             // A lane is packed to finish inside `LANE_BOUND_SECONDS`, which
             // the corpus compile a shipped build pays for would take this
             // build past, so it keeps the compiler-input fingerprint and

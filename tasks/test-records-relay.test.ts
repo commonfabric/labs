@@ -63,7 +63,27 @@ describe("test-records-relay", () => {
       expect(code).toBe(2);
       expect(new TextDecoder().decode(stdout)).toBe("");
       expect(new TextDecoder().decode(stderr)).toBe(
-        "usage: records-relay --artifacts <dir> [--run-json <file>]\n",
+        "usage: records-relay --artifacts <dir> [--run-json <file>]\n" +
+          "       records-relay --decide <payload> --listing <file>\n",
+      );
+    });
+
+    it("decides with no network, printing the lines a workflow's output takes", async () => {
+      // The program is given no network at all, so a decision reaching the
+      // store, or anything else, would fail it.
+      const payload = join(dir, "payload.json");
+      await Deno.writeTextFile(payload, JSON.stringify(FORK_PAYLOAD));
+      const listing = join(dir, "listing");
+      await Deno.writeTextFile(listing, "test-records-tests-1-a2\n");
+      const { code, stdout } = await run([
+        "--decide",
+        payload,
+        "--listing",
+        listing,
+      ]);
+      expect(code).toBe(0);
+      expect(new TextDecoder().decode(stdout)).toBe(
+        "ships=false\nattempt=2\n",
       );
     });
 

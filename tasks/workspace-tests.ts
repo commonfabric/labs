@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-run --allow-env --allow-net
+#!/usr/bin/env -S deno run --unstable-lazy-dynamic-imports --allow-read --allow-write --allow-run --allow-env --allow-net
 
 /** The root `deno task test` runner, which `runRootTestTask()` carries out. */
 
@@ -14,6 +14,7 @@ import {
   recordingArguments,
   RECORDS_DIR_VARIABLE,
   recordsDir,
+  ROOT_VARIABLE,
   SKIP_LIST_VARIABLE,
   type TestRecord,
 } from "@commonfabric/test-support/records";
@@ -22,9 +23,11 @@ import { withoutPackageParent } from "./package-layout.ts";
 import { DENO_TEST_TASK } from "./run-member-tests.ts";
 import {
   finishRunRecording,
+  recordingChildEnv,
   type RunRecording,
   startRunRecording,
-} from "./test-records.ts";
+} from "@commonfabric/ci/records-local";
+import { LABS_LOCAL } from "./local-recording.ts";
 import {
   type FailedCommand,
   passed,
@@ -146,7 +149,9 @@ export async function readMemberRecords(
   dir: string,
   scope: string,
 ): Promise<{ records: TestRecord[]; failures: Map<TestRecord, string> }> {
-  const results = await readResults(dir, { kind: "unit", scope });
+  const results = await readResults(dir, {
+    place: () => ({ kind: "unit", scope }),
+  });
   const spooled = await readSpool(dir);
   for (const warning of [...results.warnings, ...spooled.warnings]) {
     console.warn(`test records: ${warning}`);
@@ -525,6 +530,7 @@ export async function runTests(
         log,
         {
           [RECORDS_DIR_VARIABLE]: memberSpool,
+          [ROOT_VARIABLE]: Deno.realPathSync(workspaceCwd),
           ...(skipList === undefined ? {} : { [SKIP_LIST_VARIABLE]: skipList }),
         },
         await memberRecordingArguments(
@@ -611,7 +617,7 @@ export interface RootTestHost {
 const DENO_HOST: RootTestHost = {
   env: Deno.env,
   pinShuffleSeed,
-  startRecording: startRunRecording,
+  startRecording: () => startRunRecording(LABS_LOCAL),
   finishRecording: finishRunRecording,
   run: main,
 };
@@ -647,8 +653,8 @@ export async function runRootTestTask(
   const recording = await host.startRecording();
   // The producers of this process and every child join an owned run through
   // the inherited environment. A run that joined one already has it there.
-  if (recording.mode === "own") {
-    host.env.set(RECORDS_DIR_VARIABLE, recording.spool.dir);
+  for (const [name, value] of Object.entries(recordingChildEnv(recording))) {
+    host.env.set(name, value);
   }
   try {
     return await host.run() ? 0 : 1;

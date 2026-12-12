@@ -812,10 +812,12 @@ const handlers: Record<
 
   async writeCoverage() {
     if (patternCoverage && patternCoveragePath) {
+      // The working directory is the checkout, as it is for a single-user
+      // test's report.
       await writePatternCoverageLcov(
         patternCoverage,
         patternCoveragePath,
-        { root: patternCoverageRoot },
+        { root: patternCoverageRoot, checkoutRoot: Deno.cwd() },
       );
     }
     return {};
