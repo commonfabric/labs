@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
+use commonfabric_core_ir::bundle::{SourceBundle, SourceManifest};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, LineageId, PlanHash, encode_executable, executable_hash,
 };
@@ -131,6 +132,67 @@ fn one_bundle_per_compile_and_one_reference_per_plan() {
         assert_eq!(saved.compiler_version, record.compiler_version);
         assert_eq!(saved.bytes, record.bytes);
     }
+}
+
+#[test]
+fn format_six_and_ir_address_the_same_manifest() {
+    let mut files = files();
+    for n in [31, 32, 255, 256, 1024] {
+        files.modules.insert("x".repeat(n), vec![]);
+    }
+    for n in 0..8 {
+        files.modules.insert(format!("é/{n}.ts"), vec![]);
+    }
+    let record = files.record("compiler").unwrap();
+    let source = SourceBundle {
+        entry: files.entry.clone(),
+        modules: files
+            .modules
+            .iter()
+            .map(|(name, bytes)| (name.clone(), String::from_utf8(bytes.clone()).unwrap()))
+            .collect(),
+        lock: Some(files.lock.clone()),
+        debug_hash: Some([42; 32]),
+    };
+    assert_eq!(record.bundle_hash, source.hash().unwrap().0);
+    let manifest = SourceManifest::decode(&record.bytes).unwrap();
+    assert_eq!(manifest, source.manifest().unwrap());
+
+    // Format 6 uses the MessagePack tuple with binary digests, including
+    // when the map and paths cross the fixed-width length boundaries.
+    let digest = |bytes: &[u8]| serde_bytes::ByteArray::<32>::new(Sha256::digest(bytes).into());
+    let hashes: BTreeMap<_, _> = files
+        .modules
+        .iter()
+        .map(|(path, bytes)| (path, digest(bytes)))
+        .collect();
+    let bytes = rmp_serde::to_vec(&(hashes, &files.entry, digest(&files.lock))).unwrap();
+    assert_eq!(record.bytes, bytes);
+}
+
+#[test]
+fn invalid_utf8_and_noncanonical_manifests_leave_no_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let plan = plan();
+    let mut files = files();
+    let record = files.record("compiler").unwrap();
+    let mut trailing = record.bytes.clone();
+    trailing.push(0);
+    assert!(
+        store
+            .install_plans_with_source(&[root(&plan)], &bundle(trailing), Some(&files))
+            .is_err()
+    );
+    files.modules.insert("b.ts".into(), vec![0xff]);
+    assert!(files.record("compiler").is_err());
+    assert!(
+        store
+            .install_plans_with_source(&[root(&plan)], &record, Some(&files))
+            .is_err()
+    );
+    assert!(references(&store).is_empty());
+    assert!(store.retained_plans().unwrap().is_empty());
 }
 
 #[test]
