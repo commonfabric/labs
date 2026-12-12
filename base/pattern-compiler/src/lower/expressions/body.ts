@@ -1,0 +1,2867 @@
+/** Structured SSA construction for functions shared by queries and handlers. */
+
+import ts from "typescript";
+
+import {
+  type Body,
+  bodyOf,
+  memberKey,
+  symbolAt,
+  unwrap,
+} from "../../check/symbols.ts";
+import type {
+  Arithmetic,
+  Arm,
+  Block,
+  Branch,
+  Comparison,
+  Constant,
+  ContextValue,
+  EffectSummary,
+  Exit,
+  FieldUse,
+  Function as PlanFunction,
+  FunctionId,
+  FunctionKind,
+  Instruction,
+  Literal,
+  Operation,
+  QueryId,
+  RelationId,
+  TypeDef,
+  TypeId,
+  ValueId,
+} from "../../plan/schema.ts";
+import { type ExpressionLowerContext, fieldAt, refuse } from "./context.ts";
+import { library, profile, type Shape } from "./profile.ts";
+import {
+  initializer,
+  isMember,
+  type Member,
+  method,
+  nameOf,
+} from "./syntax.ts";
+
+/** Overrides for building a function over an operator's exact input types. */
+export interface FunctionOptions {
+  readonly kind?: FunctionKind;
+  readonly parameters?: readonly TypeId[];
+  readonly result?: TypeId;
+}
+
+/** A value in the slot numbering of its defining block. */
+interface Value {
+  readonly frame: Frame;
+  readonly id: ValueId;
+  readonly type: TypeId;
+}
+
+/** The operations and explicit imports of a single structured block. */
+interface Frame {
+  readonly parent?: Frame;
+  readonly parameters: TypeId[];
+  readonly instructions: Instruction[];
+  readonly arguments: ValueId[];
+  readonly result?: TypeId;
+
+  exit?: Exit;
+}
+
+/** A mutable slot or an immutable lexical binding. */
+type Binding = Value | { readonly local: number; readonly type: TypeId };
+
+/** A loop or switch destination in the source. */
+interface Control {
+  readonly break: Frame;
+  readonly continue?: Frame;
+}
+
+/** Additional scope used by an operator-generated function. */
+export interface BodyScope {
+  expression(node: ts.Expression, expected?: TypeId): Value;
+  emit(operation: Operation, type: TypeId): Value;
+  literal(literal: Literal, type?: TypeId): Value;
+  slot(value: Value): ValueId;
+  bind(node: ts.Expression, value: Value): void;
+  bindParameter(node: ts.BindingName, value: Value): void;
+  member(value: Value, name: string, node: ts.Node): Value;
+  callBody(body: Body, args: readonly Value[], result: TypeId): Value;
+  compare(
+    left: Value,
+    right: Value,
+    operator: Comparison["variant"],
+    node: ts.Node,
+  ): Value;
+  arrayTransform(
+    array: Value,
+    name: string,
+    callback: Body,
+    result: TypeId,
+  ): Value;
+  arrayIndex(array: Value, index: Value, type: TypeId, absent?: boolean): Value;
+  when(
+    condition: Value,
+    type: TypeId,
+    yes: () => Value,
+    no: () => Value,
+  ): Value;
+}
+
+const arithmetic = new Map<ts.SyntaxKind, Arithmetic["variant"]>([
+  [ts.SyntaxKind.PlusToken, "Add"],
+  [ts.SyntaxKind.MinusToken, "Subtract"],
+  [ts.SyntaxKind.AsteriskToken, "Multiply"],
+  [ts.SyntaxKind.SlashToken, "Divide"],
+  [ts.SyntaxKind.PercentToken, "Remainder"],
+  [ts.SyntaxKind.AsteriskAsteriskToken, "Power"],
+]);
+const comparisons = new Map<ts.SyntaxKind, Comparison["variant"]>([
+  [ts.SyntaxKind.EqualsEqualsEqualsToken, "Equal"],
+  [ts.SyntaxKind.ExclamationEqualsEqualsToken, "NotEqual"],
+  [ts.SyntaxKind.LessThanToken, "Less"],
+  [ts.SyntaxKind.LessThanEqualsToken, "LessEqual"],
+  [ts.SyntaxKind.GreaterThanToken, "Greater"],
+  [ts.SyntaxKind.GreaterThanEqualsToken, "GreaterEqual"],
+]);
+const compound = new Map([
+  [ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.PlusToken],
+  [ts.SyntaxKind.MinusEqualsToken, ts.SyntaxKind.MinusToken],
+  [ts.SyntaxKind.AsteriskEqualsToken, ts.SyntaxKind.AsteriskToken],
+  [ts.SyntaxKind.SlashEqualsToken, ts.SyntaxKind.SlashToken],
+  [ts.SyntaxKind.PercentEqualsToken, ts.SyntaxKind.PercentToken],
+]);
+
+/** Gets the authored signature and rejects callable modifiers outside the IR. */
+function signature(
+  context: ExpressionLowerContext,
+  body: Body,
+  options: FunctionOptions,
+) {
+  const async = ts.getModifiers(body)?.find((modifier) =>
+    modifier.kind === ts.SyntaxKind.AsyncKeyword
+  );
+  if (async) {
+    refuse(async, "A function must run to completion inside one core entry.");
+  }
+  if ("asteriskToken" in body && body.asteriskToken) {
+    refuse(body.asteriskToken, "A generator cannot suspend a core entry.");
+  }
+  const sig = context.checker.getSignatureFromDeclaration(body);
+  if (!sig) refuse(body, "The callable has no checked signature.");
+  return {
+    parameters: options.parameters ??
+      body.parameters.map((parameter) =>
+        context.internType(context.checker.getTypeAtLocation(parameter))
+      ),
+    result: options.result ??
+      context.internType(context.checker.getReturnTypeOfSignature(sig)),
+  };
+}
+
+/** Builds a plan function with a typed source signature and explicit captures. */
+export function buildFunction(
+  context: ExpressionLowerContext,
+  body: Body,
+  options: FunctionOptions = {},
+  captures: readonly { symbol: ts.Symbol; type: TypeId }[] = [],
+  active = new Set<Body>(),
+): PlanFunction {
+  if (active.has(body)) {
+    refuse(
+      body,
+      "Recursive helpers require a declaration-assigned function ID.",
+    );
+  }
+  active.add(body);
+  try {
+    const types = signature(context, body, options);
+    const builder = new Builder(
+      context,
+      options.kind ?? { variant: "Pure" },
+      [...types.parameters, ...captures.map(({ type }) => type)],
+      types.result,
+      active,
+      body,
+    );
+    builder.source(body, captures);
+    return builder.finish();
+  } finally {
+    active.delete(body);
+  }
+}
+
+/** Builds an operator function from already typed parameters and a generated expression. */
+export function buildExpression(
+  context: ExpressionLowerContext,
+  node: ts.Node,
+  parameters: readonly TypeId[],
+  result: TypeId,
+  build: (scope: BodyScope, args: readonly Value[]) => Value,
+): PlanFunction {
+  const builder = new Builder(
+    context,
+    { variant: "Pure" },
+    parameters,
+    result,
+    new Set(),
+    node,
+  );
+  builder.result(build(builder, builder.parameters()));
+  return builder.finish();
+}
+
+/** Builds blocks and effects together so callers use the same lowering rules. */
+class Builder implements BodyScope {
+  readonly #root: Frame;
+  #frame: Frame;
+  readonly #bindings = new Map<ts.Symbol | ts.Expression, Binding>();
+  readonly #locals: TypeId[] = [];
+  readonly #controls: Control[] = [];
+  readonly #calls = new Set<FunctionId>();
+  readonly #relations = new Set<number>();
+  readonly #queries = new Set<QueryId>();
+  readonly #pointReads = new Map<RelationId, QueryId>();
+  #loopDepth = 0;
+  readonly #fields = new Map<string, FieldUse>();
+  readonly #through = new Map<number, Set<number>>();
+  readonly #contextUses = new Map<ContextValue["variant"], ContextValue>();
+  readonly #created = new Set<number>();
+  readonly #active: Set<Body>;
+  readonly #context: ExpressionLowerContext;
+  readonly #kind: FunctionKind;
+  readonly #returnType: TypeId;
+  readonly #node: ts.Node;
+  #inlineReturn?: Frame;
+
+  /** Constructs an instance for one authored or operator-generated function. */
+  constructor(
+    context: ExpressionLowerContext,
+    kind: FunctionKind,
+    parameters: readonly TypeId[],
+    result: TypeId,
+    active: Set<Body>,
+    node: ts.Node,
+  ) {
+    this.#context = context;
+    this.#kind = kind;
+    this.#returnType = result;
+    this.#active = active;
+    this.#node = node;
+    this.#root = this.#frame = {
+      parameters: [...parameters],
+      instructions: [],
+      arguments: [],
+    };
+  }
+
+  /** Returns the entry block's parameter slots. */
+  parameters(): readonly Value[] {
+    return this.#root.parameters.map((type, id) => ({
+      type,
+      id,
+      frame: this.#root,
+    }));
+  }
+
+  /** Lowers an authored function, including parameter destructuring. */
+  source(
+    body: Body,
+    captures: readonly { symbol: ts.Symbol; type: TypeId }[],
+  ): void {
+    const args = this.parameters();
+    captures.forEach(({ symbol }, index) =>
+      this.#bindings.set(symbol, args[body.parameters.length + index])
+    );
+    this.#bindParameters(body, args);
+    if (ts.isBlock(body.body)) {
+      this.#statements(body.body.statements);
+      if (!this.#frame.exit && this.#def(this.#returnType).variant !== "Unit") {
+        refuse(
+          body.body,
+          "The function can fall through without its declared result.",
+        );
+      }
+    } else {
+      const value = this.expression(body.body, this.#returnType);
+      this.result(value);
+    }
+  }
+
+  /** Completes the entry block with a typed result. */
+  result(value: Value): void {
+    this.#frame.exit = { variant: "Return", value: this.slot(value) };
+  }
+
+  /** Produces the function and the verifier's declared dependency summary. */
+  finish(): PlanFunction {
+    const effects: EffectSummary = {
+      reads: {
+        relations: this.#relations,
+        fields: new Set(this.#fields.values()),
+        throughParameters: this.#through,
+        queries: this.#queries,
+        inputs: new Set(),
+      },
+      writes: new Set(),
+      writesThroughParameters: new Map(),
+      creates: new Set(),
+      createsInstances: this.#created,
+      removes: new Set(),
+      sends: new Set(),
+      effects: new Set(),
+      context: new Set(this.#contextUses.values()),
+    };
+    return {
+      kind: this.#kind,
+      signature: this.#type({
+        variant: "Signature",
+        parameters: this.#root.parameters,
+        result: this.#returnType,
+      }),
+      locals: this.#locals,
+      body: this.#block(this.#root, { variant: "Return", value: undefined }),
+      effects,
+      calls: this.#calls,
+      resultLabel: { variant: "Dynamic" },
+    };
+  }
+
+  /** Binds a symbol or a particular source expression to an operator argument. */
+  bind(node: ts.Expression, value: Value): void {
+    this.#bindings.set(
+      ts.isIdentifier(node)
+        ? symbolAt(this.#context.checker, node) ?? node
+        : node,
+      value,
+    );
+  }
+
+  /** Binds a parameter pattern to the value an operator supplies. */
+  bindParameter(node: ts.BindingName, value: Value): void {
+    this.#bindName(node, value, false);
+  }
+
+  /** Imports a value into the current block and gives its block-relative slot. */
+  slot(value: Value): ValueId {
+    return this.#import(this.#frame, value).id;
+  }
+
+  /** Appends one result-producing instruction. */
+  emit(operation: Operation, type: TypeId): Value {
+    const frame = this.#frame;
+    const id = frame.parameters.length + frame.instructions.length;
+    frame.instructions.push({ operation, result: type });
+    return { frame, id, type };
+  }
+
+  /** Adds a portable typed constant. */
+  literal(literal: Literal, type = this.#literalType(literal)): Value {
+    return this.emit({
+      variant: "Constant",
+      constant: this.#context.internConstant({
+        variant: "Value",
+        ty: type,
+        value: literal,
+      }),
+    }, type);
+  }
+
+  /** Reads a statically named member using the receiver's declared layout. */
+  member(value: Value, name: string, node: ts.Node): Value {
+    const base = this.#def(value.type);
+    if (name === "length" && base.variant === "Array") {
+      const length = this.emit(
+        { variant: "ArrayLen", array: this.slot(value) },
+        this.#int(),
+      );
+      return this.emit({
+        variant: "Convert",
+        from: { variant: "Int" },
+        to: { variant: "Number" },
+        loss: { variant: "Round", rounding: { variant: "HalfEven" } },
+        value: this.slot(length),
+      }, this.#number());
+    }
+    if (name === "length" && base.variant === "String") {
+      return this.#lib(profile.stringLength, [value], this.#number());
+    }
+    const row = base.variant === "Reference" && base.kind.variant === "RowRef"
+      ? base.kind.rowType
+      : value.type;
+    const field = fieldAt(this.#context, row, name);
+    if (!field || !["Record", "Row", "Reference"].includes(base.variant)) {
+      refuse(node, `The receiver has no encoded field \`${name}\`.`, name);
+    }
+    const layout = this.#def(row);
+    if (layout.variant !== "Record" && layout.variant !== "Row") {
+      refuse(node, "The receiver has no record or row layout.", name);
+    }
+    const declared = layout.fields.get(field.fieldId);
+    if (!declared || declared.ty !== field.typeId) {
+      refuse(node, "The field binding disagrees with the plan type.", name);
+    }
+    const type = declared.optional
+      ? this.#optional(field.typeId)
+      : field.typeId;
+    if (base.variant === "Record") {
+      return this.emit({
+        variant: "RecordGet",
+        record: this.slot(value),
+        field: field.fieldId,
+      }, type);
+    }
+    if (base.variant === "Row") {
+      for (const { relation } of this.#context.relationsForType?.(row) ?? []) {
+        this.#relations.add(relation);
+        this.#fields.set(`${relation}:${field.fieldId}`, {
+          relation,
+          field: field.fieldId,
+        });
+      }
+    } else {
+      if (
+        value.frame !== this.#root ||
+        value.id >= this.#root.parameters.length || this.#loopDepth
+      ) {
+        const target = this.#pointRead(value, row, node);
+        return this.member(target, name, node);
+      }
+      const fields = this.#through.get(value.id) ?? new Set();
+      fields.add(field.fieldId);
+      this.#through.set(value.id, fields);
+    }
+    return this.emit({
+      variant: "RowGet",
+      row: this.slot(value),
+      field: field.fieldId,
+    }, type);
+  }
+
+  /** Emits a core array read with explicit bounds semantics. */
+  arrayIndex(array: Value, index: Value, type: TypeId, absent = false): Value {
+    return this.emit({
+      variant: "ArrayGet",
+      array: this.slot(array),
+      index: this.slot(index),
+      outOfRange: { variant: absent ? "Absent" : "Fault" },
+    }, type);
+  }
+
+  /** Builds two value-producing arms with a shared result type. */
+  when(
+    condition: Value,
+    type: TypeId,
+    yes: () => Value,
+    no: () => Value,
+  ): Value {
+    return this.#if(condition, type, yes, no)!;
+  }
+
+  /** Invokes a statically resolved helper with typed lexical captures. */
+  callBody(body: Body, args: readonly Value[], result: TypeId): Value {
+    const captures = this.#captures(body);
+    const functionBody = buildFunction(
+      this.#context,
+      body,
+      {
+        kind: this.#kind,
+        parameters: args.map(({ type }) => type),
+        result,
+      },
+      captures,
+      this.#active,
+    );
+    const id = this.#context.addFunction(functionBody);
+    this.#cover(id, functionBody.effects);
+    return this.emit({
+      variant: "Call",
+      function: id,
+      arguments: [...args, ...captures.map(({ value }) => value)].map((value) =>
+        this.slot(value)
+      ),
+    }, result);
+  }
+
+  /** Lowers an expression with an optional plan type supplied by its consumer. */
+  expression(original: ts.Expression, expected?: TypeId): Value {
+    const node = ts.isNonNullExpression(original) ? original : unwrap(original);
+    const key = ts.isIdentifier(node)
+      ? symbolAt(this.#context.checker, node) ?? node
+      : node;
+    const known = this.#bindings.get(key) ?? this.#bindings.get(node);
+    let value: Value;
+    if (known) {
+      value = this.#load(known);
+      const natural = this.#def(value.type);
+      const narrowed = this.#context.checker.getTypeAtLocation(node);
+      if (
+        natural.variant === "Optional" && expected !== value.type &&
+        (expected === natural.value ||
+          (!narrowed.isUnion() && !(narrowed.flags & ts.TypeFlags.Undefined)))
+      ) {
+        value = this.#requirePresent(value, natural.value);
+      }
+    } else {
+      value = this.#expression(node, expected);
+    }
+    return expected === undefined ? value : this.#coerce(node, value, expected);
+  }
+
+  /** Compares two core values, preserving optional absence and reference identity. */
+  compare(
+    left: Value,
+    right: Value,
+    op: Comparison["variant"],
+    node: ts.Node,
+  ): Value {
+    const l = this.#def(left.type);
+    const r = this.#def(right.type);
+    if (l.variant === "Optional" || r.variant === "Optional") {
+      if (op !== "Equal" && op !== "NotEqual") {
+        refuse(node, "An optional comparison must test equality.");
+      }
+      const equality = this.#optionalEqual(left, right, node);
+      return op === "Equal" ? equality : this.#not(equality);
+    }
+    if (left.type !== right.type) {
+      if (
+        l.variant === "Unit" || r.variant === "Unit" ||
+        l.variant === "FunctionLocal" || r.variant === "FunctionLocal"
+      ) {
+        return this.literal({ variant: "Bool", value: op === "NotEqual" });
+      }
+      refuse(node, "The verifier requires matching comparison types.");
+    }
+    if (
+      l.variant === "Int" || l.variant === "Number" || l.variant === "Decimal"
+    ) {
+      const variant = l.variant === "Int"
+        ? "IntCompare"
+        : l.variant === "Number"
+        ? "NumberCompare"
+        : "DecimalCompare";
+      return this.emit({
+        variant,
+        op: { variant: op },
+        left: this.slot(left),
+        right: this.slot(right),
+      }, this.#bool());
+    }
+    if (l.variant === "String") {
+      const less = () =>
+        this.#lib(profile.stringLess, [left, right], this.#bool());
+      const greater = () =>
+        this.#lib(profile.stringGreater, [left, right], this.#bool());
+      if (op === "Less") return less();
+      if (op === "Greater") return greater();
+      if (op === "LessEqual") return this.#not(greater());
+      if (op === "GreaterEqual") return this.#not(less());
+      const differs = this.#if(
+        less(),
+        this.#bool(),
+        () => this.literal({ variant: "Bool", value: true }),
+        greater,
+      )!;
+      return op === "Equal" ? this.#not(differs) : differs;
+    }
+    if (op !== "Equal" && op !== "NotEqual") {
+      refuse(node, `Ordering is undefined for \`${l.variant}\`.`);
+    }
+    if (l.variant === "Unit" || l.variant === "FunctionLocal") {
+      return this.literal({ variant: "Bool", value: op === "Equal" });
+    }
+    if (
+      l.variant === "Principal" || l.variant === "Date" || l.variant === "Time"
+    ) {
+      // These scalar types have the same equality as a local set key.
+      const set = this.emit(
+        { variant: "SetNew", values: [this.slot(left)] },
+        this.#type({ variant: "Set", element: left.type }),
+      );
+      const equal = this.emit({
+        variant: "SetHas",
+        set: this.slot(set),
+        value: this.slot(right),
+      }, this.#bool());
+      return op === "Equal" ? equal : this.#not(equal);
+    }
+    const variant = l.variant === "Bool"
+      ? "BoolEq"
+      : l.variant === "Enum"
+      ? "EnumEq"
+      : l.variant === "Reference"
+      ? "RefEq"
+      : undefined;
+    if (!variant) {
+      refuse(
+        node,
+        `The profile has no equality instruction for \`${l.variant}\`.`,
+      );
+    }
+    const equal = this.emit({
+      variant,
+      left: this.slot(left),
+      right: this.slot(right),
+    }, this.#bool());
+    return op === "Equal" ? equal : this.#not(equal);
+  }
+
+  /** Lowers array callbacks with a verifier-typed loop and native short circuit. */
+  arrayTransform(
+    array: Value,
+    name: string,
+    callback: Body,
+    result: TypeId,
+  ): Value {
+    const source = this.#def(array.type);
+    if (source.variant !== "Array") {
+      refuse(callback, "Array callback requires an array receiver.", name);
+    }
+    const mode = name === "some" || name === "every" || name === "find";
+    const defaultValue = name === "find"
+      ? this.#none(result)
+      : mode
+      ? this.literal({ variant: "Bool", value: name === "every" })
+      : this.emit({ variant: "ArrayNew", elements: [] }, result);
+    const local = this.#local(defaultValue.type, defaultValue);
+    this.#iterate(array, source.element, (item, index, control) => {
+      const args = [item, this.#numberFromInt(index), array].slice(
+        0,
+        callback.parameters.length,
+      );
+      const desired = name === "map"
+        ? this.#arrayElement(result, callback)
+        : name === "flatMap"
+        ? result
+        : this.#bool();
+      const computed = this.#inline(callback, args, desired);
+      if (name === "map") {
+        this.#push(this.#load(local), computed);
+      } else if (name === "flatMap") {
+        this.#iterate(
+          computed,
+          this.#arrayElement(result, callback),
+          (entry) => this.#push(this.#load(local), entry),
+        );
+      } else {
+        const condition = name === "every" ? this.#not(computed) : computed;
+        this.#if(condition, undefined, () => {
+          if (name === "filter") this.#push(this.#load(local), item);
+          else {
+            this.#store(
+              local,
+              name === "find"
+                ? this.#coerce(callback, item, result)
+                : this.literal({ variant: "Bool", value: name === "some" }),
+            );
+            this.#leave(control, "Leave");
+          }
+        }, () => {});
+      }
+    });
+    return this.#load(local);
+  }
+
+  #expression(node: ts.Expression, expected?: TypeId): Value {
+    if (ts.isIdentifier(node)) {
+      if (this.#undefined(node)) return this.#undefinedValue(expected);
+      const context = this.#contextValue(node);
+      if (context) return context;
+      const pattern = this.#context.resolvePattern?.(node);
+      if (pattern) {
+        return this.emit(
+          { variant: "PatternRef", subPlan: pattern.subPlan },
+          pattern.type,
+        );
+      }
+      const initial = initializer(this.#context, node);
+      if (initial && !ts.isFunctionLike(unwrap(initial))) {
+        return this.expression(initial, expected);
+      }
+      refuse(node, `No value binding for \`${node.text}\`.`, node.text);
+    }
+    if (
+      node.kind === ts.SyntaxKind.TrueKeyword ||
+      node.kind === ts.SyntaxKind.FalseKeyword
+    ) {
+      return this.literal({
+        variant: "Bool",
+        value: node.kind === ts.SyntaxKind.TrueKeyword,
+      });
+    }
+    if (node.kind === ts.SyntaxKind.NullKeyword) {
+      return this.emit(
+        { variant: "Null" },
+        this.#type({ variant: "FunctionLocal", ty: { variant: "Null" } }),
+      );
+    }
+    if (ts.isNumericLiteral(node)) {
+      return this.literal({ variant: "Number", value: Number(node.text) });
+    }
+    if (ts.isBigIntLiteral(node)) {
+      return this.#bigint(node, BigInt(node.text.slice(0, -1)));
+    }
+    if (ts.isStringLiteralLike(node)) return this.#string(node.text, expected);
+    if (ts.isTemplateExpression(node)) {
+      let result = this.#string(node.head.text);
+      for (const { expression, literal } of node.templateSpans) {
+        result = this.#lib(profile.stringConcat, [
+          result,
+          this.#stringify(this.expression(expression), expression),
+          this.#string(literal.text),
+        ], this.#text());
+      }
+      return result;
+    }
+    if (ts.isArrayLiteralExpression(node)) {
+      const type = expected === undefined ? undefined : this.#def(expected);
+      return this.#array(
+        node,
+        type?.variant === "Optional"
+          ? type.value
+          : expected ?? this.#authored(node),
+      );
+    }
+    if (ts.isObjectLiteralExpression(node)) {
+      return this.#record(node, expected ?? this.#authored(node));
+    }
+    if (isMember(node)) return this.#access(node, expected);
+    if (ts.isCallExpression(node)) return this.#callExpression(node, expected);
+    if (ts.isBinaryExpression(node)) return this.#binary(node, expected);
+    if (ts.isConditionalExpression(node)) {
+      const result = expected ?? this.#authored(node);
+      return this.#if(
+        this.#truth(this.expression(node.condition), node.condition),
+        result,
+        () => this.expression(node.whenTrue, result),
+        () => this.expression(node.whenFalse, result),
+      )!;
+    }
+    if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+      return this.#unary(node);
+    }
+    if (ts.isTypeOfExpression(node)) {
+      return this.#typeof(this.expression(node.expression), node);
+    }
+    if (ts.isVoidExpression(node)) {
+      this.expression(node.expression);
+      return this.#undefinedValue(expected);
+    }
+    if (ts.isNonNullExpression(node)) {
+      return this.#requirePresent(
+        this.expression(node.expression),
+        expected ?? this.#authored(node),
+      );
+    }
+    refuse(node, "This expression has no compiled-row operation.");
+  }
+
+  #pointRead(reference: Value, row: TypeId, node: ts.Node): Value {
+    const targets = this.#context.relationsForType?.(row) ?? [];
+    if (targets.length !== 1) {
+      refuse(
+        node,
+        "An indirect reference read needs one statically determined relation.",
+      );
+    }
+    const { relation, scope } = targets[0];
+    if (scope === "User" || scope === "Session") {
+      refuse(node, "A scoped point read needs a declaration-supplied binding.");
+    }
+    let query = this.#pointReads.get(relation);
+    if (query === undefined) {
+      const edge = { node: 0, rowType: row };
+      query = this.#context.addQuery({
+        parameters: [{
+          id: 0,
+          ty: reference.type,
+          source: { variant: "Caller" },
+        }],
+        nodes: [{
+          rowType: row,
+          operator: {
+            variant: "PointRead",
+            relation,
+            reference: { variant: "Parameter", id: 0 },
+          },
+        }],
+        output: edge,
+        viewerDependent: false,
+        inputs: new Set([{ variant: "Relation", relation }]),
+        identity: { variant: "Input", from: 0 },
+        rowSetMode: { variant: "Strict" },
+        evaluation: { variant: "Incremental" },
+        guards: [],
+      });
+      this.#pointReads.set(relation, query);
+    }
+    this.#queries.add(query);
+    this.#relations.add(relation);
+    const site = this.#context.resolveSiteId(node, "row-member");
+    this.#context.recordCollectionRead(site, { variant: "Point" });
+    this.#context.recordWork(site, {
+      rowsReturned: true,
+      changesSinceRead: false,
+      relationsScanned: new Set(),
+      referenceHops: 1,
+      otherSpaces: 0,
+      firstResultRoundTrips: 0,
+    });
+    return this.#requirePresent(
+      this.emit({
+        variant: "Query",
+        query,
+        arguments: [this.slot(reference)],
+        cardinality: { variant: "OptionalRow" },
+      }, this.#optional(row)),
+      row,
+    );
+  }
+
+  #type(definition: TypeDef): TypeId {
+    return this.#context.internTypeDef(definition);
+  }
+  #def(type: TypeId): TypeDef {
+    return this.#context.typeDef(type);
+  }
+  #bool(): TypeId {
+    return this.#type({ variant: "Bool" });
+  }
+  #number(): TypeId {
+    return this.#type({ variant: "Number" });
+  }
+  #int(): TypeId {
+    return this.#type({ variant: "Int" });
+  }
+  #unit(): TypeId {
+    return this.#type({ variant: "Unit" });
+  }
+  #text(): TypeId {
+    return this.#type({ variant: "String" });
+  }
+  #optional(value: TypeId): TypeId {
+    return this.#type({ variant: "Optional", value });
+  }
+  #arrayType(element: TypeId): TypeId {
+    return this.#type({ variant: "Array", element });
+  }
+  #authored(node: ts.Node): TypeId {
+    return this.#context.internType(
+      this.#context.checker.getTypeAtLocation(node),
+    );
+  }
+
+  #literalType(value: Literal): TypeId {
+    switch (value.variant) {
+      case "Bool":
+      case "Number":
+      case "String":
+      case "Int":
+      case "Unit":
+        return this.#type({ variant: value.variant });
+      default:
+        return refuse(
+          this.#node,
+          "A composite literal requires its exact plan type.",
+        );
+    }
+  }
+
+  #string(value: string, expected?: TypeId): Value {
+    const definition = expected === undefined ? undefined : this.#def(expected);
+    if (definition?.variant === "Enum") {
+      for (const [tag, text] of definition.cases) {
+        if (value === text) {
+          return this.literal({ variant: "Enum", tag }, expected);
+        }
+      }
+    }
+    if (definition?.variant === "Optional") {
+      return this.#string(value, definition.value);
+    }
+    return this.literal({ variant: "String", value });
+  }
+
+  #bigint(node: ts.Node, value: bigint): Value {
+    if (BigInt.asIntN(64, value) !== value) {
+      refuse(node, "An Int literal must fit in signed 64 bits.");
+    }
+    return this.literal({ variant: "Int", value });
+  }
+
+  #numberFromInt(value: Value): Value {
+    return this.emit({
+      variant: "Convert",
+      from: { variant: "Int" },
+      to: { variant: "Number" },
+      loss: { variant: "Round", rounding: { variant: "HalfEven" } },
+      value: this.slot(value),
+    }, this.#number());
+  }
+
+  #arrayElement(type: TypeId, node: ts.Node): TypeId {
+    const definition = this.#def(type);
+    if (definition.variant !== "Array") {
+      refuse(node, "The plan type must be an array.");
+    }
+    return definition.element;
+  }
+
+  #undefined(node: ts.Expression): boolean {
+    return ts.isIdentifier(node) && node.text === "undefined" &&
+      !symbolAt(this.#context.checker, node)?.valueDeclaration;
+  }
+
+  #undefinedValue(expected?: TypeId): Value {
+    return expected !== undefined && this.#def(expected).variant === "Optional"
+      ? this.#none(expected)
+      : this.literal({ variant: "Unit" });
+  }
+
+  #none(type: TypeId): Value {
+    return this.emit({ variant: "OptionalNone" }, type);
+  }
+  #present(value: Value): Value {
+    return this.emit(
+      { variant: "OptionalIsSome", value: this.slot(value) },
+      this.#bool(),
+    );
+  }
+  #get(value: Value, type: TypeId): Value {
+    return this.emit({ variant: "OptionalGet", value: this.slot(value) }, type);
+  }
+  #not(value: Value): Value {
+    return this.emit({ variant: "Not", value: this.slot(value) }, this.#bool());
+  }
+
+  #coerce(node: ts.Node, value: Value, expected: TypeId): Value {
+    if (value.type === expected) return value;
+    const type = this.#def(expected);
+    if (type.variant === "Optional") {
+      if (this.#def(value.type).variant === "Unit") return this.#none(expected);
+      return this.emit({
+        variant: "OptionalSome",
+        value: this.slot(this.#coerce(node, value, type.value)),
+      }, expected);
+    }
+    if (type.variant === "Union") {
+      for (const [tag, payload] of type.cases) {
+        if (payload === value.type) {
+          return this.emit({
+            variant: "UnionNew",
+            tag,
+            value: this.slot(value),
+          }, expected);
+        }
+      }
+    }
+    refuse(
+      node,
+      `Cannot use \`${
+        this.#def(value.type).variant
+      }\` where \`${type.variant}\` is required.`,
+    );
+  }
+
+  #requirePresent(value: Value, result: TypeId): Value {
+    if (value.type === result) return value;
+    const type = this.#def(value.type);
+    if (type.variant !== "Optional" || type.value !== result) {
+      refuse(
+        this.#node,
+        "This value cannot be narrowed to the required payload.",
+      );
+    }
+    return this.#if(
+      this.#present(value),
+      result,
+      () => this.#get(value, result),
+      () => this.#fault("Expected a present value."),
+    )!;
+  }
+
+  #optionalEqual(left: Value, right: Value, node: ts.Node): Value {
+    const type = this.#def(left.type);
+    if (type.variant !== "Optional") {
+      return this.#optionalEqual(right, left, node);
+    }
+    const rightType = this.#def(right.type);
+    if (rightType.variant === "Unit") return this.#not(this.#present(left));
+    return this.#if(
+      this.#present(left),
+      this.#bool(),
+      () => this.compare(this.#get(left, type.value), right, "Equal", node),
+      () =>
+        rightType.variant === "Optional"
+          ? this.#not(this.#present(right))
+          : this.literal({ variant: "Bool", value: false }),
+    )!;
+  }
+
+  #truth(value: Value, node: ts.Node): Value {
+    const type = this.#def(value.type);
+    switch (type.variant) {
+      case "Bool":
+        return value;
+      case "Number": {
+        const nan = this.#lib(46, [value], this.#bool());
+        return this.#if(
+          nan,
+          this.#bool(),
+          () => this.literal({ variant: "Bool", value: false }),
+          () =>
+            this.compare(
+              value,
+              this.literal({ variant: "Number", value: 0 }),
+              "NotEqual",
+              node,
+            ),
+        )!;
+      }
+      case "Int":
+        return this.compare(
+          value,
+          this.literal({ variant: "Int", value: 0n }),
+          "NotEqual",
+          node,
+        );
+      case "String":
+        return this.compare(value, this.#string(""), "NotEqual", node);
+      case "Optional":
+        return this.#if(
+          this.#present(value),
+          this.#bool(),
+          () => this.#truth(this.#get(value, type.value), node),
+          () => this.literal({ variant: "Bool", value: false }),
+        )!;
+      case "Unit":
+      case "FunctionLocal":
+        return this.literal({ variant: "Bool", value: false });
+      case "Reference":
+      case "Array":
+      case "Record":
+      case "Row":
+      case "Set":
+      case "Map":
+        return this.literal({ variant: "Bool", value: true });
+      default:
+        return refuse(
+          node,
+          `Truth testing has no lowering for \`${type.variant}\`.`,
+        );
+    }
+  }
+
+  #typeof(value: Value, node: ts.Node): Value {
+    const type = this.#def(value.type);
+    if (type.variant === "Optional") {
+      return this.#if(
+        this.#present(value),
+        this.#text(),
+        () => this.#typeof(this.#get(value, type.value), node),
+        () => this.#string("undefined"),
+      )!;
+    }
+    switch (type.variant) {
+      case "Unit":
+        return this.#string("undefined");
+      case "Bool":
+        return this.#string("boolean");
+      case "Number":
+      case "Time":
+      case "Date":
+        return this.#string("number");
+      case "Int":
+        return this.#string("bigint");
+      case "String":
+      case "Enum":
+      case "Principal":
+        return this.#string("string");
+      case "FunctionLocal":
+      case "Array":
+      case "Row":
+      case "Reference":
+      case "Record":
+      case "Map":
+      case "Set":
+        return this.#string("object");
+      default:
+        return refuse(
+          node,
+          `No authored typeof representation for \`${type.variant}\`.`,
+        );
+    }
+  }
+
+  #stringify(value: Value, node: ts.Node): Value {
+    switch (this.#def(value.type).variant) {
+      case "String":
+        return value;
+      case "Number":
+        return this.#lib(profile.numberToString, [value], this.#text());
+      case "Int":
+        return this.#lib(profile.intToString, [value], this.#text());
+      case "Bool":
+        return this.#if(
+          value,
+          this.#text(),
+          () => this.#string("true"),
+          () => this.#string("false"),
+        )!;
+      case "Unit":
+        return this.#string("undefined");
+      case "FunctionLocal":
+        return this.#string("null");
+      default:
+        return refuse(node, "This value has no portable string conversion.");
+    }
+  }
+
+  #array(node: ts.ArrayLiteralExpression, type: TypeId): Value {
+    const element = this.#arrayElement(type, node);
+    const arrays: Value[] = [];
+    let elements: ValueId[] = [];
+    const flush = () => {
+      if (elements.length) {
+        arrays.push(this.emit({ variant: "ArrayNew", elements }, type));
+        elements = [];
+      }
+    };
+    for (const item of node.elements) {
+      if (ts.isSpreadElement(item)) {
+        flush();
+        arrays.push(this.expression(item.expression, type));
+      } else {
+        elements.push(this.slot(this.expression(item, element)));
+      }
+    }
+    if (!arrays.length) {
+      return this.emit({ variant: "ArrayNew", elements }, type);
+    }
+    flush();
+    return this.emit({
+      variant: "ArrayConcat",
+      arrays: arrays.map((array) => this.slot(array)),
+    }, type);
+  }
+
+  #record(node: ts.ObjectLiteralExpression, type: TypeId): Value {
+    const layout = this.#def(type);
+    if (layout.variant === "Optional") {
+      return this.#coerce(node, this.#record(node, layout.value), type);
+    }
+    if (layout.variant !== "Record" && layout.variant !== "Row") {
+      refuse(node, "Expected a record layout.");
+    }
+    const entries = new Map<number, Value>();
+    for (const property of node.properties) {
+      if (ts.isSpreadAssignment(property)) {
+        const source = this.expression(property.expression);
+        for (
+          const symbol of this.#context.checker.getPropertiesOfType(
+            this.#context.checker.getTypeAtLocation(property.expression),
+          )
+        ) {
+          const field = fieldAt(this.#context, type, symbol.name);
+          if (field) {
+            entries.set(
+              field.fieldId,
+              this.member(source, symbol.name, property),
+            );
+          }
+        }
+        continue;
+      }
+      if (
+        !ts.isPropertyAssignment(property) &&
+        !ts.isShorthandPropertyAssignment(property)
+      ) {
+        refuse(property, "A record property must supply a data value.");
+      }
+      const name = nameOf(property.name);
+      const field = name === undefined
+        ? undefined
+        : fieldAt(this.#context, type, name);
+      const declared = field && layout.fields.get(field.fieldId);
+      if (!field || !declared) {
+        refuse(property, "The property needs a statically known plan field.");
+      }
+      const expected = declared.optional
+        ? this.#optional(declared.ty)
+        : declared.ty;
+      let value: Value;
+      if (ts.isShorthandPropertyAssignment(property)) {
+        const symbol = this.#context.checker.getShorthandAssignmentValueSymbol(
+          property,
+        );
+        const binding = symbol && this.#bindings.get(symbol);
+        value = binding
+          ? this.#coerce(property, this.#load(binding), expected)
+          : this.expression(property.name, expected);
+      } else value = this.expression(property.initializer, expected);
+      entries.set(field.fieldId, value);
+    }
+    for (const [id, field] of layout.fields) {
+      const value = entries.get(id);
+      if (!value && !field.optional) {
+        refuse(node, `Record field ${id} has no value.`);
+      }
+      if (
+        value && value.type !== field.ty &&
+        (!field.optional || value.type !== this.#optional(field.ty))
+      ) refuse(node, `Record field ${id} has an incompatible value.`);
+    }
+    return this.emit({
+      variant: "RecordNew",
+      fields: [...entries].map(([field, value]) => ({
+        field,
+        value: this.slot(value),
+      })),
+    }, type);
+  }
+
+  #access(node: Member, expected?: TypeId): Value {
+    const direct = this.#contextValue(node);
+    if (direct) return direct;
+    if (ts.isOptionalChain(node)) {
+      return this.#chain(node, expected ?? this.#authored(node));
+    }
+    const value = this.#readMember(node, this.expression(node.expression));
+    const type = this.#def(value.type);
+    if (
+      type.variant === "Optional" && expected !== value.type &&
+      (expected === type.value || (ts.isPropertyAccessExpression(node) &&
+        !this.#context.checker.getTypeAtLocation(node).isUnion()))
+    ) {
+      return this.#requirePresent(value, type.value);
+    }
+    return value;
+  }
+
+  #readMember(node: Member, receiver: Value): Value {
+    const type = this.#def(receiver.type);
+    if (
+      ts.isElementAccessExpression(node) &&
+      (type.variant === "Array" || type.variant === "String")
+    ) {
+      const index = this.expression(node.argumentExpression, this.#number());
+      return type.variant === "Array"
+        ? this.arrayIndex(receiver, index, this.#optional(type.element), true)
+        : this.#lib(
+          profile.stringIndex,
+          [receiver, index],
+          this.#optional(this.#text()),
+        );
+    }
+    const name = memberKey(node, this.#context.checker);
+    if (name === undefined) {
+      refuse(node, "A record field requires a static key.");
+    }
+    return this.member(receiver, name, node);
+  }
+
+  #chain(node: Member | ts.CallExpression, result: TypeId): Value {
+    const links: (Member | ts.CallExpression)[] = [];
+    let base: ts.Expression = node;
+    while (
+      (isMember(base) || ts.isCallExpression(base)) && ts.isOptionalChain(base)
+    ) {
+      links.unshift(base);
+      base = base.expression;
+    }
+    const visit = (index: number, value: Value): Value => {
+      const link = links[index];
+      if (!link) return this.#coerce(node, value, result);
+      const type = this.#def(value.type);
+      const advance = (receiver: Value): Value => {
+        const next = links[index + 1];
+        if (
+          isMember(link) && next && ts.isCallExpression(next) &&
+          !next.questionDotToken
+        ) {
+          return visit(index + 2, this.#methodCall(next, link, receiver));
+        }
+        if (ts.isCallExpression(link)) {
+          refuse(link, "An optional call needs a statically resolved method.");
+        }
+        return visit(index + 1, this.#readMember(link, receiver));
+      };
+      if (!link.questionDotToken) return advance(value);
+      if (type.variant !== "Optional") return advance(value);
+      if (this.#def(result).variant !== "Optional") {
+        refuse(node, "An optional chain requires an optional result.");
+      }
+      return this.#if(
+        this.#present(value),
+        result,
+        () => advance(this.#get(value, type.value)),
+        () => this.#none(result),
+      )!;
+    };
+    return visit(0, this.expression(base));
+  }
+
+  #binary(node: ts.BinaryExpression, expected?: TypeId): Value {
+    const token = node.operatorToken.kind;
+    const update = compound.get(token);
+    if (token === ts.SyntaxKind.EqualsToken || update !== undefined) {
+      const target = this.#assignmentTarget(node.left);
+      const prior = update === undefined ? undefined : this.#load(target);
+      const right = this.expression(
+        node.right,
+        token === ts.SyntaxKind.EqualsToken ? target.type : undefined,
+      );
+      const value = prior
+        ? this.#arithmetic(prior, right, update!, node)
+        : right;
+      this.#store(target, value);
+      return value;
+    }
+    if (token === ts.SyntaxKind.QuestionQuestionToken) {
+      const left = this.expression(node.left);
+      const type = this.#def(left.type);
+      if (type.variant === "Unit" || type.variant === "FunctionLocal") {
+        return this.expression(node.right, expected);
+      }
+      if (type.variant !== "Optional") return left;
+      const result = expected ?? this.#authored(node);
+      return this.#if(
+        this.#present(left),
+        result,
+        () => this.#coerce(node, this.#get(left, type.value), result),
+        () => this.expression(node.right, result),
+      )!;
+    }
+    if (
+      token === ts.SyntaxKind.AmpersandAmpersandToken ||
+      token === ts.SyntaxKind.BarBarToken
+    ) {
+      const left = this.expression(node.left);
+      const result = expected ?? this.#authored(node);
+      const condition = this.#truth(left, node.left);
+      const skip = () => this.#coerce(node.left, left, result);
+      const right = () => this.expression(node.right, result);
+      const and = token === ts.SyntaxKind.AmpersandAmpersandToken;
+      return this.#if(
+        condition,
+        result,
+        and ? right : skip,
+        and ? skip : right,
+      )!;
+    }
+    const comparison = comparisons.get(token);
+    if (comparison) {
+      const literalLeft = ts.isStringLiteralLike(unwrap(node.left));
+      const literalRight = ts.isStringLiteralLike(unwrap(node.right));
+      const leftType = literalLeft && !literalRight
+        ? this.#authored(node.right)
+        : undefined;
+      const left = this.expression(
+        node.left,
+        leftType === undefined ? undefined : this.#enumHint(leftType),
+      );
+      const right = this.expression(
+        node.right,
+        literalRight ? this.#enumHint(left.type) : undefined,
+      );
+      return this.compare(left, right, comparison, node);
+    }
+    if (arithmetic.has(token)) {
+      return this.#arithmetic(
+        this.expression(node.left),
+        this.expression(node.right),
+        token,
+        node,
+      );
+    }
+    refuse(
+      node.operatorToken,
+      "This binary operator is outside the execution profile.",
+    );
+  }
+
+  #enumHint(type: TypeId): TypeId | undefined {
+    const def = this.#def(type);
+    if (def.variant === "Enum") return type;
+    if (def.variant === "Optional") return this.#enumHint(def.value);
+  }
+
+  #arithmetic(
+    left: Value,
+    right: Value,
+    token: ts.SyntaxKind,
+    node: ts.Node,
+  ): Value {
+    const op = arithmetic.get(token);
+    const type = this.#def(left.type);
+    if (
+      op === "Add" &&
+      (type.variant === "String" || this.#def(right.type).variant === "String")
+    ) {
+      return this.#lib(profile.stringConcat, [
+        this.#stringify(left, node),
+        this.#stringify(right, node),
+      ], this.#text());
+    }
+    if (
+      !op || right.type !== left.type ||
+      (type.variant !== "Number" && type.variant !== "Int")
+    ) {
+      refuse(
+        node,
+        "Arithmetic requires two operands of one supported numeric type.",
+      );
+    }
+    if (type.variant === "Int" && op === "Power") {
+      return this.#lib(66, [left, right], left.type);
+    }
+    return this.emit({
+      variant: type.variant === "Int" ? "IntArithmetic" : "NumberArithmetic",
+      op: { variant: op },
+      left: this.slot(left),
+      right: this.slot(right),
+    }, left.type);
+  }
+
+  #unary(node: ts.PrefixUnaryExpression | ts.PostfixUnaryExpression): Value {
+    const op = node.operator;
+    if (
+      op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken
+    ) {
+      const target = this.#assignmentTarget(node.operand);
+      const prior = this.#load(target);
+      const one = this.#def(prior.type).variant === "Int"
+        ? this.literal({ variant: "Int", value: 1n })
+        : this.literal({ variant: "Number", value: 1 });
+      const value = this.#arithmetic(
+        prior,
+        one,
+        op === ts.SyntaxKind.PlusPlusToken
+          ? ts.SyntaxKind.PlusToken
+          : ts.SyntaxKind.MinusToken,
+        node,
+      );
+      this.#store(target, value);
+      return ts.isPrefixUnaryExpression(node) ? value : prior;
+    }
+    if (op === ts.SyntaxKind.MinusToken && ts.isBigIntLiteral(node.operand)) {
+      return this.#bigint(node, -BigInt(node.operand.text.slice(0, -1)));
+    }
+    const value = this.expression(node.operand);
+    if (op === ts.SyntaxKind.ExclamationToken) {
+      return this.#not(this.#truth(value, node.operand));
+    }
+    const type = this.#def(value.type);
+    if (op === ts.SyntaxKind.PlusToken && type.variant === "Number") {
+      return value;
+    }
+    if (op === ts.SyntaxKind.MinusToken) {
+      const variant = type.variant === "Int"
+        ? "IntNegate"
+        : type.variant === "Number"
+        ? "NumberNegate"
+        : type.variant === "Decimal"
+        ? "DecimalNegate"
+        : undefined;
+      if (variant) {
+        return this.emit({ variant, value: this.slot(value) }, value.type);
+      }
+    }
+    refuse(
+      node,
+      "This unary operator is outside the execution profile.",
+      ts.SyntaxKind[op],
+    );
+  }
+
+  #callExpression(node: ts.CallExpression, expected?: TypeId): Value {
+    if (ts.isOptionalChain(node)) {
+      return this.#chain(node, expected ?? this.#authored(node));
+    }
+    const name = this.#context.symbols.callName(node);
+    const callee = unwrap(node.expression);
+    if (name === "hasIntegrity") {
+      // RULING-NEEDED: LABEL-80
+      const policy = this.#context.resolveIntegrity?.(node);
+      if (policy === undefined || node.arguments.length !== 1) {
+        refuse(node, "The integrity requirement has no plan policy.", name);
+      }
+      return this.emit({
+        variant: "LabelMeets",
+        value: this.slot(this.expression(node.arguments[0])),
+        requirement: policy,
+      }, this.#bool());
+    }
+    if (
+      name === "isUnavailable" || name === "isPending" || name === "isRefused"
+    ) {
+      if (node.arguments.length !== 1) {
+        refuse(node, "Expected one guarded input.", name);
+      }
+      const value = this.expression(node.arguments[0]);
+      if (
+        value.frame !== this.#root ||
+        value.id >= this.#root.parameters.length ||
+        this.#def(value.type).variant !== "Available"
+      ) {
+        refuse(
+          node,
+          "The guard needs an availability-aware entry parameter.",
+          name,
+        );
+      }
+      if (name === "isUnavailable") {
+        refuse(
+          node,
+          "The bootstrap profile has no availability-presence test.",
+          name,
+        );
+      }
+      const reason = this.emit(
+        { variant: "ReasonOf", input: value.id },
+        this.#type({ variant: "UnavailableReason" }),
+      );
+      return this.emit({
+        variant: "ReasonIs",
+        value: this.slot(reason),
+        reason: { variant: name === "isPending" ? "Pending" : "Refused" },
+      }, this.#bool());
+    }
+    if (name === "toVector" && node.arguments.length === 1) {
+      const numbers = this.expression(
+        node.arguments[0],
+        this.#arrayType(this.#number()),
+      );
+      return this.emit(
+        { variant: "ToVector", numbers: this.slot(numbers) },
+        this.#type({ variant: "Vector", source: { variant: "Numbers" } }),
+      );
+    }
+    const context = this.#contextValue(callee, true);
+    if (context) {
+      if (node.arguments.length) {
+        refuse(node, "The replayable context operation takes no arguments.");
+      }
+      return context;
+    }
+    if (isMember(callee)) {
+      const member = method(this.#context, callee);
+      if (member === "PatternRef.bind") {
+        return this.#patternCall(node, callee.expression, true);
+      }
+      if (member) return this.#methodCall(node, callee);
+    }
+    const calleeType = this.#context.checker.getTypeAtLocation(callee);
+    if (
+      ["PatternRef", "Pattern", "PerRowRef"].some((kind) =>
+        this.#context.symbols.isType(calleeType, kind)
+      )
+    ) {
+      return this.#patternCall(node, callee, false, expected);
+    }
+    const body = bodyOf(this.#context.checker, callee);
+    const args = node.arguments;
+    if (body) {
+      if (args.length !== body.parameters.length) {
+        refuse(node, "A helper needs one argument for each parameter.");
+      }
+      const types = signature(this.#context, body, {});
+      return this.callBody(
+        body,
+        args.map((argument, index) =>
+          this.expression(argument, types.parameters[index])
+        ),
+        types.result,
+      );
+    }
+    const symbol = symbolAt(this.#context.checker, callee);
+    if (this.#context.symbols.librarySymbol(symbol) && args.length === 1) {
+      const operation = symbol?.name === "Number"
+        ? [38, this.#number()]
+        : symbol?.name === "BigInt"
+        ? [63, this.#int()]
+        : undefined;
+      if (operation) {
+        const value = this.expression(args[0]);
+        if (!this.#matches(value.type, "Scalar")) {
+          refuse(
+            node,
+            "The numeric conversion requires a scalar.",
+            symbol?.name,
+          );
+        }
+        return this.#lib(operation[0], [value], operation[1]);
+      }
+      if (symbol?.name === "String") {
+        return this.#stringify(this.expression(args[0]), node);
+      }
+    }
+    refuse(
+      node,
+      "This call has no compiled-row implementation.",
+      name ??
+        (isMember(callee)
+          ? memberKey(callee, this.#context.checker)
+          : ts.isIdentifier(callee)
+          ? callee.text
+          : undefined),
+    );
+  }
+
+  #contextValue(node: ts.Expression, call = false): Value | undefined {
+    const name = this.#context.resolveContext?.(node);
+    if (!name || call !== (name === "random")) return;
+    if (this.#kind.variant !== "Handler") {
+      refuse(node, "Pure functions receive context as bound parameters.", name);
+    }
+    const variant = name === "issuer"
+      ? "Principal"
+      : name === "time"
+      ? "Time"
+      : name === "random"
+      ? "Random"
+      : undefined;
+    if (!variant) {
+      refuse(
+        node,
+        "This context member must arrive as a bound parameter.",
+        name,
+      );
+    }
+    const value: ContextValue = { variant };
+    this.#contextUses.set(variant, value);
+    return this.emit(
+      { variant: "Context", value },
+      variant === "Random" ? this.#number() : this.#type({ variant }),
+    );
+  }
+
+  #patternCall(
+    node: ts.CallExpression,
+    callee: ts.Expression,
+    bind: boolean,
+    expected?: TypeId,
+  ): Value {
+    const plan = this.#context.resolvePattern?.(bind ? callee : node);
+    if (!plan) {
+      refuse(
+        node,
+        "The pattern reference has no declaration-site contract.",
+        bind ? "bind" : "instance.create_ref",
+      );
+    }
+    const ref = this.expression(callee);
+    const [argument] = node.arguments;
+    if (
+      node.arguments.length !== 1 || !ts.isObjectLiteralExpression(argument)
+    ) {
+      refuse(
+        node,
+        "Pattern bindings require a statically named input record.",
+      );
+    }
+    const bindings = new Map<number, number>();
+    for (const property of argument.properties) {
+      if (!ts.isPropertyAssignment(property)) {
+        refuse(property, "Expected a named pattern input.");
+      }
+      const name = nameOf(property.name);
+      const field = name === undefined ? undefined : plan.inputs.get(name);
+      if (!field || bindings.has(field.fieldId)) {
+        refuse(property, "Unknown or repeated pattern input.");
+      }
+      const type = field.optional ? this.#optional(field.typeId) : field.typeId;
+      bindings.set(
+        field.fieldId,
+        this.slot(this.expression(property.initializer, type)),
+      );
+    }
+    if (bind) {
+      return this.emit({
+        variant: "PatternBind",
+        reference: this.slot(ref),
+        bindings,
+      }, ref.type);
+    }
+    if (this.#kind.variant !== "Handler") {
+      refuse(
+        node,
+        "Creating an instance requires a handler.",
+        "instance.create_ref",
+      );
+    }
+    const reference = this.#def(ref.type);
+    if (
+      reference.variant !== "Reference" ||
+      reference.kind.variant !== "PatternRef"
+    ) {
+      refuse(
+        node,
+        "Instance creation needs an encoded pattern reference.",
+        "instance.create_ref",
+      );
+    }
+    const created = this.#type({
+      variant: "Reference",
+      kind: { variant: "Instance", interface: reference.kind.interface },
+    });
+    if (expected !== undefined && expected !== created) {
+      refuse(node, "The expected instance has a different contract.");
+    }
+    this.#created.add(plan.subPlan);
+    return this.emit({
+      variant: "InstanceCreateRef",
+      subPlan: plan.subPlan,
+      reference: this.slot(ref),
+      bindings,
+    }, created);
+  }
+
+  #methodCall(
+    node: ts.CallExpression,
+    callee: Member,
+    receiver?: Value,
+  ): Value {
+    const key = method(this.#context, callee);
+    const name = memberKey(callee, this.#context.checker);
+    if (!key) {
+      refuse(node, "This method has no compiled-row implementation.", name);
+    }
+    const staticMember = key.startsWith("Math.") ||
+      key.startsWith("NumberConstructor.") ||
+      key.startsWith("ObjectConstructor.");
+    const args = node.arguments;
+    if (key.startsWith("Array.")) {
+      const array = receiver ?? this.expression(callee.expression);
+      const element = this.#arrayElement(array.type, node);
+      if (name === "push") {
+        let length: Value | undefined;
+        for (const argument of args) {
+          length = this.#push(array, this.expression(argument, element));
+        }
+        return this.#numberFromInt(
+          length ??
+            this.emit(
+              { variant: "ArrayLen", array: this.slot(array) },
+              this.#int(),
+            ),
+        );
+      }
+      if (name === "at" && args.length === 1) {
+        const number = this.expression(args[0], this.#number());
+        if (this.#data(element)) {
+          return this.#lib(
+            profile.arrayAt,
+            [array, number],
+            this.#optional(element),
+          );
+        }
+        const zero = this.literal({ variant: "Number", value: 0 });
+        const position = this.#if(
+          this.#lib(46, [number], this.#bool()),
+          this.#number(),
+          () => zero,
+          () => this.#lib(52, [number], this.#number()),
+        )!;
+        const index = this.#if(
+          this.compare(position, zero, "Less", node),
+          this.#number(),
+          () =>
+            this.#arithmetic(
+              this.#numberFromInt(
+                this.emit(
+                  { variant: "ArrayLen", array: this.slot(array) },
+                  this.#int(),
+                ),
+              ),
+              position,
+              ts.SyntaxKind.PlusToken,
+              node,
+            ),
+          () => position,
+        )!;
+        return this.arrayIndex(array, index, this.#optional(element), true);
+      }
+      if (name === "pop" && !args.length) {
+        return this.emit(
+          { variant: "ArrayPop", array: this.slot(array) },
+          this.#optional(element),
+        );
+      }
+      if (name === "slice" && args.length <= 2) {
+        return this.emit({
+          variant: "ArraySlice",
+          array: this.slot(array),
+          start: this.slot(
+            args[0]
+              ? this.expression(args[0], this.#number())
+              : this.literal({ variant: "Number", value: 0 }),
+          ),
+          end: args[1]
+            ? this.slot(this.expression(args[1], this.#number()))
+            : undefined,
+        }, array.type);
+      }
+      if (name === "concat") {
+        return this.emit({
+          variant: "ArrayConcat",
+          arrays: [
+            this.slot(array),
+            ...args.map((arg) => {
+              const def = this.#def(this.#authored(arg));
+              return this.slot(
+                def.variant === "Array"
+                  ? this.expression(arg, array.type)
+                  : this.emit({
+                    variant: "ArrayNew",
+                    elements: [this.slot(this.expression(arg, element))],
+                  }, array.type),
+              );
+            }),
+          ],
+        }, array.type);
+      }
+      if (name === "sort" || name === "toSorted") {
+        if (args.length === 1) {
+          const compare = bodyOf(this.#context.checker, args[0]);
+          if (!compare || compare.parameters.length !== 2) {
+            refuse(
+              node,
+              "A sort comparator needs two statically typed row parameters.",
+              name,
+            );
+          }
+          const captures = this.#captures(compare);
+          const fn = buildFunction(
+            this.#context,
+            compare,
+            { parameters: [element, element], result: this.#number() },
+            captures,
+            this.#active,
+          );
+          const id = this.#context.addFunction(fn);
+          this.#cover(id, fn.effects);
+          const copy = name === "sort" ? array : this.emit({
+            variant: "ArraySlice",
+            array: this.slot(array),
+            start: this.slot(this.literal({ variant: "Number", value: 0 })),
+            end: undefined,
+          }, array.type);
+          return this.emit({
+            variant: "ArraySort",
+            array: this.slot(copy),
+            compare: id,
+            captures: captures.map(({ value }) => this.slot(value)),
+          }, array.type);
+        }
+      }
+      if (
+        name &&
+        ["map", "flatMap", "filter", "some", "every", "find"].includes(name)
+      ) {
+        const callback = args.length === 1 &&
+          bodyOf(this.#context.checker, args[0]);
+        if (!callback || callback.parameters.length > 3) {
+          refuse(node, "Expected a static array callback.", name);
+        }
+        const result = name === "filter"
+          ? array.type
+          : name === "find"
+          ? this.#optional(element)
+          : name === "some" || name === "every"
+          ? this.#bool()
+          : this.#authored(node);
+        return this.arrayTransform(array, name, callback, result);
+      }
+      receiver = array;
+    }
+    if (key === "ObjectConstructor.keys") {
+      refuse(
+        node,
+        "The profile exposes encoded field IDs. Listing authored property names requires a source layout.",
+        name,
+      );
+    }
+    const operation = library.get(key);
+    if (!operation) {
+      refuse(
+        node,
+        "The execution profile has no operation for this method.",
+        name,
+      );
+    }
+    const regex = operation.regex ? this.#regex(callee.expression) : undefined;
+    const values = staticMember || operation.regex
+      ? []
+      : [receiver ?? this.expression(callee.expression)];
+    const count = values.length + args.length;
+    const required = operation.required.length;
+    if (
+      count < required ||
+      (!operation.rest && count > required + (operation.optional?.length ?? 0))
+    ) {
+      refuse(node, "The arguments do not match the execution profile.", name);
+    }
+    const shape = (index: number) =>
+      operation.required[index] ?? operation.optional?.[index - required] ??
+        operation.rest!;
+    args.forEach((argument) => {
+      const hint = shape(values.length);
+      const expected = ["Bool", "Int", "Number", "String"].includes(hint)
+        ? this.#type({ variant: hint as "Bool" | "Int" | "Number" | "String" })
+        : undefined;
+      values.push(this.expression(argument, expected));
+    });
+    for (const [index, value] of values.entries()) {
+      if (!this.#matches(value.type, shape(index))) {
+        refuse(node, "An operand has no compatible profile type.", name);
+      }
+    }
+    if (key === "ObjectConstructor.assign") {
+      return this.#assignRecord(node, values);
+    }
+    if (
+      (key === "Array.includes" || key === "Array.indexOf" ||
+        key === "Array.lastIndexOf") &&
+      this.#arrayElement(values[0].type, node) !== values[1].type
+    ) refuse(node, "The search value must match the array's item type.", name);
+    return this.#lib(
+      operation.id,
+      values,
+      this.#shapeResult(operation.result, values[0]?.type, node),
+      regex,
+    );
+  }
+
+  #assignRecord(node: ts.CallExpression, values: readonly Value[]): Value {
+    const [target, ...sources] = values;
+    const layout = this.#def(target.type);
+    if (
+      layout.variant !== "Record" ||
+      !ts.isObjectLiteralExpression(unwrap(node.arguments[0]))
+    ) {
+      refuse(node, "Object.assign requires a fresh record target.", "assign");
+    }
+    const fields = new Map<number, Value>();
+    for (const source of sources) {
+      const record = this.#def(source.type);
+      if (record.variant !== "Record") {
+        refuse(node, "Expected a record source.", "assign");
+      }
+      for (const [field, definition] of record.fields) {
+        const targetField = layout.fields.get(field);
+        if (
+          definition.optional || !targetField ||
+          definition.ty !== targetField.ty
+        ) {
+          refuse(
+            node,
+            "The patch must supply required fields of the target layout.",
+            "assign",
+          );
+        }
+        fields.set(
+          field,
+          this.emit(
+            { variant: "RecordGet", record: this.slot(source), field },
+            definition.ty,
+          ),
+        );
+      }
+    }
+    return this.emit({
+      variant: "RecordWith",
+      record: this.slot(target),
+      fields: [...fields].map(([field, value]) => ({
+        field,
+        value: this.slot(value),
+      })),
+    }, target.type);
+  }
+
+  #matches(id: TypeId, shape: Shape): boolean {
+    const def = this.#def(id);
+    if (shape === "Scalar") {
+      return ["Bool", "Number", "Int", "String", "Unit"].includes(def.variant);
+    }
+    if (shape === "Array" || shape === "ScalarArray") {
+      return def.variant === "Array" &&
+        (shape === "Array"
+          ? this.#data(def.element)
+          : this.#matches(def.element, "Scalar"));
+    }
+    if (shape === "Record") return def.variant === "Record" && this.#data(id);
+    return def.variant === shape;
+  }
+
+  #data(id: TypeId): boolean {
+    const def = this.#def(id);
+    switch (def.variant) {
+      case "Array":
+        return this.#data(def.element);
+      case "Optional":
+        return this.#data(def.value);
+      case "Record":
+        return [...def.fields.values()].every((field) => this.#data(field.ty));
+      default:
+        return ["Bool", "Number", "Int", "String", "FunctionLocal"].includes(
+          def.variant,
+        );
+    }
+  }
+
+  #shapeResult(
+    shape: Shape,
+    receiver: TypeId | undefined,
+    node: ts.Node,
+  ): TypeId {
+    switch (shape) {
+      case "Bool":
+      case "Number":
+      case "Int":
+      case "String":
+        return this.#type({ variant: shape });
+      case "OptionalString":
+        return this.#optional(this.#text());
+      case "OptionalNumber":
+        return this.#optional(this.#number());
+      case "Strings":
+        return this.#arrayType(this.#text());
+      case "Array":
+      case "Record":
+        if (receiver !== undefined) return receiver;
+        break;
+      case "OptionalItem":
+        if (receiver !== undefined) {
+          return this.#optional(this.#arrayElement(receiver, node));
+        }
+        break;
+    }
+    return refuse(node, "The library result has no concrete type.");
+  }
+
+  #regex(node: ts.Expression): number {
+    const expression = unwrap(initializer(this.#context, node) ?? node);
+    if (!ts.isRegularExpressionLiteral(expression)) {
+      refuse(node, "A regex operation requires a regex literal.");
+    }
+    const text = expression.text;
+    const slash = text.lastIndexOf("/");
+    const flags = text.slice(slash + 1);
+    if (/[^gimsu]/u.test(flags)) {
+      refuse(
+        expression,
+        "The regex uses a flag outside the bootstrap profile.",
+      );
+    }
+    const constant: Constant = {
+      variant: "Regex",
+      source: text.slice(1, slash),
+      global: flags.includes("g"),
+      ignoreCase: flags.includes("i"),
+      multiline: flags.includes("m"),
+      dotAll: flags.includes("s"),
+      unicode: flags.includes("u"),
+    };
+    return this.#context.internConstant(constant);
+  }
+
+  #lib(
+    op: number,
+    args: readonly Value[],
+    result: TypeId,
+    regex?: number,
+  ): Value {
+    return this.emit({
+      variant: "Library",
+      op,
+      arguments: args.map((arg) => this.slot(arg)),
+      regex,
+    }, result);
+  }
+
+  #push(array: Value, value: Value): Value {
+    return this.emit({
+      variant: "ArrayPush",
+      array: this.slot(array),
+      value: this.slot(value),
+    }, this.#int());
+  }
+
+  #bindParameters(body: Body, args: readonly Value[]): void {
+    body.parameters.forEach((parameter, index) => {
+      if (parameter.initializer || parameter.dotDotDotToken || !args[index]) {
+        refuse(parameter, "Expected a fixed parameter without a default.");
+      }
+      this.#bindName(parameter.name, args[index], true);
+    });
+  }
+
+  #bindName(name: ts.BindingName, value: Value, mutable: boolean): void {
+    if (ts.isIdentifier(name)) {
+      const symbol = symbolAt(this.#context.checker, name);
+      if (!symbol) refuse(name, "The local declaration has no checked symbol.");
+      this.#bindings.set(
+        symbol,
+        mutable && this.#isAssigned(symbol, name)
+          ? this.#local(value.type, value)
+          : value,
+      );
+      return;
+    }
+    name.elements.forEach((element, index) => {
+      if (ts.isOmittedExpression(element)) return;
+      if (element.dotDotDotToken) {
+        refuse(element, "Rest destructuring has no fixed field layout.");
+      }
+      let entry: Value;
+      if (ts.isArrayBindingPattern(name)) {
+        const item = this.#arrayElement(value.type, element);
+        entry = this.arrayIndex(
+          value,
+          this.literal({ variant: "Int", value: BigInt(index) }),
+          this.#optional(item),
+          true,
+        );
+      } else {
+        const property = element.propertyName ??
+          (ts.isIdentifier(element.name) ? element.name : undefined);
+        const key = property && nameOf(property);
+        if (key === undefined) {
+          refuse(element, "Destructuring requires a static property name.");
+        }
+        entry = this.member(value, key, element);
+      }
+      const def = this.#def(entry.type);
+      if (element.initializer && def.variant === "Optional") {
+        const fallback = element.initializer;
+        const original = entry;
+        entry = this.#if(
+          this.#present(original),
+          def.value,
+          () => this.#get(original, def.value),
+          () => this.expression(fallback, def.value),
+        )!;
+      }
+      this.#bindName(element.name, entry, mutable);
+    });
+  }
+
+  #isAssigned(symbol: ts.Symbol, declaration: ts.Node): boolean {
+    let scope: ts.Node = declaration;
+    while (
+      scope.parent && !ts.isFunctionLike(scope) && !ts.isSourceFile(scope)
+    ) scope = scope.parent;
+    let assigned = false;
+    const visit = (node: ts.Node): void => {
+      if (assigned) return;
+      const target = ts.isBinaryExpression(node) &&
+          (node.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+            compound.has(node.operatorToken.kind))
+        ? unwrap(node.left)
+        : (ts.isPrefixUnaryExpression(node) ||
+            ts.isPostfixUnaryExpression(node)) &&
+            (node.operator === ts.SyntaxKind.PlusPlusToken ||
+              node.operator === ts.SyntaxKind.MinusMinusToken)
+        ? node.operand
+        : undefined;
+      if (
+        target && ts.isIdentifier(target) &&
+        symbolAt(this.#context.checker, target) === symbol
+      ) assigned = true;
+      else ts.forEachChild(node, visit);
+    };
+    visit(scope);
+    return assigned;
+  }
+
+  #assignmentTarget(node: ts.Expression): Extract<Binding, { local: number }> {
+    const name = unwrap(node);
+    const symbol = ts.isIdentifier(name)
+      ? symbolAt(this.#context.checker, name)
+      : undefined;
+    const binding = symbol && this.#bindings.get(symbol);
+    if (!binding || !("local" in binding)) {
+      refuse(node, "This assignment requires a mutable local slot.");
+    }
+    return binding;
+  }
+
+  #local(type: TypeId, initial?: Value): Extract<Binding, { local: number }> {
+    const binding = { local: this.#locals.length, type };
+    this.#locals.push(type);
+    if (initial) this.#store(binding, initial);
+    return binding;
+  }
+
+  #store(binding: Extract<Binding, { local: number }>, value: Value): void {
+    if (binding.type !== value.type) {
+      refuse(this.#node, "A local assignment changed its slot type.");
+    }
+    // A resultless instruction occupies a verifier slot and has no
+    // interpreter value. Keep it last in a block with a typed result.
+    const { arm } = this.#arm(this.#unit(), () => {
+      const unit = this.literal({ variant: "Unit" });
+      this.#frame.instructions.push({
+        operation: {
+          variant: "LocalSet",
+          local: binding.local,
+          value: this.slot(value),
+        },
+        result: undefined,
+      });
+      return unit;
+    });
+    this.emit({ variant: "Block", arm }, this.#unit());
+  }
+
+  #load(binding: Binding): Value {
+    if ("local" in binding) {
+      return this.emit(
+        { variant: "LocalGet", local: binding.local },
+        binding.type,
+      );
+    }
+    return binding;
+  }
+
+  #captures(body: Body): { symbol: ts.Symbol; type: TypeId; value: Value }[] {
+    const bindings = new Map<ts.Symbol, Binding>();
+    const visit = (node: ts.Node): void => {
+      if (ts.isIdentifier(node)) {
+        const symbol = symbolAt(this.#context.checker, node);
+        const binding = symbol && this.#bindings.get(symbol);
+        if (symbol && binding) bindings.set(symbol, binding);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(body.body);
+    return [...bindings].map(([symbol, binding]) => ({
+      symbol,
+      type: binding.type,
+      value: this.#load(binding),
+    }));
+  }
+
+  #cover(id: FunctionId, effects: EffectSummary): void {
+    this.#calls.add(id);
+    effects.reads.queries.forEach((query) => this.#queries.add(query));
+    effects.reads.relations.forEach((relation) =>
+      this.#relations.add(relation)
+    );
+    effects.reads.fields.forEach((field) =>
+      this.#fields.set(`${field.relation}:${field.field}`, field)
+    );
+    for (const fields of effects.reads.throughParameters.values()) {
+      for (const [index, type] of this.#root.parameters.entries()) {
+        for (const field of fields) {
+          if (!this.#hasReferenceField(type, field)) continue;
+          const declared = this.#through.get(index) ?? new Set();
+          declared.add(field);
+          this.#through.set(index, declared);
+        }
+      }
+    }
+    effects.createsInstances.forEach((site) => this.#created.add(site));
+    effects.context.forEach((context) =>
+      this.#contextUses.set(context.variant, context)
+    );
+  }
+
+  #hasReferenceField(
+    id: TypeId,
+    field: number,
+    seen = new Set<TypeId>(),
+  ): boolean {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    const def = this.#def(id);
+    switch (def.variant) {
+      case "Reference": {
+        if (def.kind.variant !== "RowRef") return false;
+        const row = this.#def(def.kind.rowType);
+        return row.variant === "Row" && row.fields.has(field);
+      }
+      default:
+        return false;
+    }
+  }
+
+  #frameValue(frame: Frame, id: number): Value | undefined {
+    const type = id < frame.parameters.length
+      ? frame.parameters[id]
+      : frame.instructions[id - frame.parameters.length]?.result;
+    return type === undefined ? undefined : { frame, id, type };
+  }
+
+  #child(result?: TypeId): Frame {
+    const parent = this.#frame;
+    if (this.#depth(this.#root) >= 12) {
+      refuse(this.#node, "The function exceeds the core block nesting limit.");
+    }
+    const frame: Frame = {
+      parent,
+      parameters: [],
+      instructions: [],
+      arguments: [],
+      result,
+    };
+    // Keep enclosing values as typed block arguments. A verifier refinement
+    // applies to the exact argument slot passed by an if or switch.
+    for (
+      let id = 0;
+      id < parent.parameters.length + parent.instructions.length;
+      id++
+    ) {
+      const value = this.#frameValue(parent, id);
+      if (!value) continue;
+      frame.arguments.push(id);
+      frame.parameters.push(value.type);
+    }
+    return frame;
+  }
+
+  #import(frame: Frame, value: Value): Value {
+    if (value.frame === frame) return value;
+    if (!frame.parent) {
+      refuse(this.#node, "An SSA value escaped its lexical block.");
+    }
+    const parent = this.#import(frame.parent, value);
+    const index = frame.arguments.indexOf(parent.id);
+    if (index < 0) {
+      refuse(this.#node, "The block uses a value defined after its entry.");
+    }
+    return { frame, id: index, type: value.type };
+  }
+
+  #block(frame: Frame, fallback: Exit): Block {
+    if (
+      frame.parameters.length + frame.instructions.length > 4096 ||
+      this.#locals.length > 256
+    ) {
+      refuse(
+        this.#node,
+        "The function exceeds the core block or local-slot limit.",
+      );
+    }
+    return {
+      parameters: frame.parameters,
+      instructions: frame.instructions,
+      result: frame.result,
+      exit: frame.exit ?? fallback,
+    };
+  }
+
+  #arm(
+    result: TypeId | undefined,
+    run: () => Value | void,
+  ): { arm: Arm; terminates: boolean } {
+    const frame = this.#child(result ?? this.#unit());
+    this.#frame = frame;
+    try {
+      let value = run();
+      if (!frame.exit && !value) {
+        if (result !== undefined) {
+          refuse(this.#node, "A value-producing branch reached its end.");
+        }
+        value = this.literal({ variant: "Unit" });
+      }
+      const exit: Exit = {
+        variant: "Yield",
+        value: value ? this.slot(value) : undefined,
+      };
+      return {
+        arm: { arguments: frame.arguments, body: this.#block(frame, exit) },
+        terminates: frame.exit !== undefined,
+      };
+    } finally {
+      this.#frame = frame.parent!;
+    }
+  }
+
+  #emitOptional(
+    operation: Operation,
+    type: TypeId | undefined,
+  ): Value | undefined {
+    const value = this.emit(operation, type ?? this.#unit());
+    if (type !== undefined) return value;
+  }
+
+  #if(
+    condition: Value,
+    result: TypeId | undefined,
+    yes: () => Value | void,
+    no: () => Value | void,
+  ): Value | undefined {
+    const left = this.#arm(result, yes);
+    const right = this.#arm(result, no);
+    const value = this.#emitOptional({
+      variant: "If",
+      condition: this.slot(condition),
+      yes: left.arm,
+      no: right.arm,
+    }, result);
+    if (left.terminates && right.terminates) {
+      this.#fault("Unreachable after terminating branches.");
+    }
+    return value;
+  }
+
+  #switch(
+    value: Value,
+    type: TypeId | undefined,
+    cases: ReadonlyMap<number, () => Value | void>,
+    fallback?: () => Value | void,
+  ): Value | undefined {
+    const arms = new Map<number, Arm>();
+    let terminates = true;
+    for (const [tag, run] of cases) {
+      const result = this.#arm(type, run);
+      arms.set(tag, result.arm);
+      terminates &&= result.terminates;
+    }
+    const otherwise = fallback && this.#arm(type, fallback);
+    terminates &&= otherwise?.terminates ?? true;
+    const result = this.#emitOptional({
+      variant: "Switch",
+      value: this.slot(value),
+      arms,
+      default: otherwise?.arm,
+    }, type);
+    if (terminates) this.#fault("Unreachable after terminating switch arms.");
+    return result;
+  }
+
+  #inline(body: Body, args: readonly Value[], type: TypeId): Value {
+    signature(this.#context, body, {
+      parameters: args.map(({ type }) => type),
+      result: type,
+    });
+    if (!ts.isBlock(body.body)) {
+      this.#bindParameters(body, args);
+      return this.expression(body.body, type);
+    }
+    const previous = this.#inlineReturn;
+    const block = body.body;
+    const { arm } = this.#arm(type, () => {
+      this.#inlineReturn = this.#frame;
+      try {
+        this.#bindParameters(body, args);
+        this.#statements(block.statements);
+        if (!this.#frame.exit && this.#def(type).variant === "Unit") {
+          return this.literal({ variant: "Unit" });
+        }
+      } finally {
+        this.#inlineReturn = previous;
+      }
+    });
+    return this.emit({ variant: "Block", arm }, type);
+  }
+
+  #depth(target: Frame): number {
+    let depth = 0;
+    for (
+      let frame: Frame | undefined = this.#frame;
+      frame;
+      frame = frame.parent, depth++
+    ) {
+      if (frame === target) return depth;
+    }
+    return refuse(
+      this.#node,
+      "The branch target does not enclose the current block.",
+    );
+  }
+
+  #target(
+    target: Frame,
+    kind: Branch["kind"]["variant"],
+    value?: Value,
+  ): Branch {
+    const args = kind === "Continue"
+      ? target.parameters.map((type, id) =>
+        this.slot({ frame: target, id, type })
+      )
+      : value
+      ? [this.slot(value)]
+      : [];
+    return {
+      depth: this.#depth(target),
+      kind: { variant: kind },
+      arguments: args,
+    };
+  }
+
+  #leave(target: Frame, kind: Branch["kind"]["variant"], value?: Value): void {
+    if (kind === "Leave" && !value && target.result === this.#unit()) {
+      value = this.literal({ variant: "Unit" });
+    }
+    this.#frame.exit = {
+      variant: "Branch",
+      target: this.#target(target, kind, value),
+    };
+  }
+
+  #fault(reason: string | Value): void {
+    this.#frame.exit = {
+      variant: "Fault",
+      reason: this.slot(
+        typeof reason === "string" ? this.#string(reason) : reason,
+      ),
+    };
+  }
+
+  #loop(run: (loop: Frame) => void): void {
+    const loop = this.#child(this.#unit());
+    this.#frame = loop;
+    this.#loopDepth++;
+    try {
+      run(loop);
+      if (!loop.exit) this.#leave(loop, "Continue");
+    } finally {
+      this.#loopDepth--;
+      this.#frame = loop.parent!;
+    }
+    this.#emitOptional({
+      variant: "Loop",
+      initial: loop.arguments,
+      body: this.#block(loop, loop.exit!),
+    }, undefined);
+  }
+
+  #iterate(
+    array: Value,
+    element: TypeId,
+    run: (item: Value, index: Value, loop: Frame) => void,
+  ): void {
+    const bound = this.emit(
+      { variant: "ArrayLen", array: this.slot(array) },
+      this.#int(),
+    );
+    const cursor = this.#local(
+      this.#int(),
+      this.literal({ variant: "Int", value: 0n }),
+    );
+    this.#loop((loop) => {
+      const index = this.#load(cursor);
+      const proceed = this.compare(index, bound, "Less", this.#node);
+      this.#if(proceed, undefined, () => {
+        const item = this.arrayIndex(array, index, element);
+        this.#store(
+          cursor,
+          this.#arithmetic(
+            index,
+            this.literal({ variant: "Int", value: 1n }),
+            ts.SyntaxKind.PlusToken,
+            this.#node,
+          ),
+        );
+        run(item, index, loop);
+      }, () => this.#leave(loop, "Leave"));
+    });
+  }
+
+  #statements(nodes: readonly ts.Statement[]): void {
+    for (const node of nodes) {
+      if (this.#frame.exit) break;
+      this.#statement(node);
+    }
+  }
+
+  #variable(node: ts.VariableDeclaration, mutable: boolean): void {
+    if (!node.initializer) {
+      const name = node.name;
+      const symbol = ts.isIdentifier(name) &&
+        symbolAt(this.#context.checker, name);
+      if (!mutable || !symbol || !node.type) {
+        refuse(node, "An uninitialized local needs a declared mutable type.");
+      }
+      // Initializing a slot here would assign on paths where the source did
+      // not. Leave its definite assignment to checked TS and the core.
+      this.#bindings.set(symbol, this.#local(this.#authored(node)));
+      return;
+    }
+    if (isFunctionValue(node.initializer)) {
+      if (mutable || !ts.isIdentifier(node.name)) {
+        refuse(node, "A helper must have a static name.");
+      }
+      return;
+    }
+    const desired = node.type ? this.#authored(node) : undefined;
+    const value = this.expression(node.initializer, desired);
+    this.#bindName(node.name, value, mutable);
+  }
+
+  #statement(node: ts.Statement): void {
+    if (ts.isBlock(node)) this.#statements(node.statements);
+    else if (ts.isVariableStatement(node)) {
+      const flags = node.declarationList.flags;
+      if (!(flags & ts.NodeFlags.BlockScoped) || flags & ts.NodeFlags.Using) {
+        refuse(node, "Expected a const or let declaration.");
+      }
+      node.declarationList.declarations.forEach((decl) =>
+        this.#variable(decl, !(flags & ts.NodeFlags.Const))
+      );
+    } else if (ts.isExpressionStatement(node)) this.expression(node.expression);
+    else if (ts.isReturnStatement(node)) {
+      const target = this.#inlineReturn;
+      const type = target?.result ?? this.#returnType;
+      const value = node.expression
+        ? this.expression(node.expression, type)
+        : this.#def(type).variant === "Unit"
+        ? target ? this.literal({ variant: "Unit" }) : undefined
+        : refuse(node, "The return must supply the declared result.");
+      if (target) this.#leave(target, "Leave", value);
+      else {this.#frame.exit = {
+          variant: "Return",
+          value: value && this.slot(value),
+        };}
+    } else if (ts.isThrowStatement(node)) {
+      const thrown = unwrap(node.expression);
+      let reason = node.expression;
+      if (
+        ts.isNewExpression(thrown) && thrown.arguments?.length === 1 &&
+        symbolAt(this.#context.checker, thrown.expression)?.name === "Error" &&
+        this.#context.symbols.librarySymbol(
+          symbolAt(this.#context.checker, thrown.expression),
+        )
+      ) reason = thrown.arguments[0];
+      this.#fault(this.expression(reason, this.#text()));
+    } else if (ts.isIfStatement(node)) {
+      this.#if(
+        this.#truth(this.expression(node.expression), node.expression),
+        undefined,
+        () => this.#statement(node.thenStatement),
+        () => {
+          if (node.elseStatement) this.#statement(node.elseStatement);
+        },
+      );
+    } else if (ts.isForStatement(node) || ts.isWhileStatement(node)) {
+      this.#for(node);
+    } else if (ts.isForOfStatement(node)) this.#forOf(node);
+    else if (ts.isSwitchStatement(node)) this.#switchStatement(node);
+    else if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
+      const breaking = ts.isBreakStatement(node);
+      const target = breaking
+        ? this.#controls.at(-1)?.break
+        : this.#controls.findLast((control) => control.continue)?.continue;
+      if (node.label || !target) {
+        refuse(
+          node,
+          "The branch requires an enclosing unlabeled loop or switch.",
+        );
+      }
+      this.#leave(target, "Leave");
+    } else if (ts.isFunctionDeclaration(node)) {
+      if (!node.body) refuse(node, "Expected a helper implementation.");
+    } else if (!ts.isEmptyStatement(node)) {
+      refuse(node, "This statement has no compiled-row lowering.");
+    }
+  }
+
+  #for(node: ts.ForStatement | ts.WhileStatement): void {
+    const initializer = ts.isForStatement(node) ? node.initializer : undefined;
+    if (initializer) {
+      if (ts.isVariableDeclarationList(initializer)) {
+        if (
+          !(initializer.flags & ts.NodeFlags.BlockScoped) ||
+          initializer.flags & ts.NodeFlags.Using
+        ) {
+          refuse(initializer, "The loop needs const or let declarations.");
+        }
+        initializer.declarations.forEach((declaration) =>
+          this.#variable(declaration, !(initializer.flags & ts.NodeFlags.Const))
+        );
+      } else this.expression(initializer);
+    }
+    const condition = ts.isForStatement(node)
+      ? node.condition
+      : node.expression;
+    this.#loop((loop) => {
+      const iteration = () => {
+        const { arm } = this.#arm(undefined, () => {
+          this.#withControl(
+            { break: loop, continue: this.#frame },
+            () => this.#statement(node.statement),
+          );
+        });
+        this.#emitOptional({ variant: "Block", arm }, undefined);
+        if (ts.isForStatement(node) && node.incrementor) {
+          this.expression(node.incrementor);
+        }
+      };
+      if (condition) {
+        this.#if(
+          this.#truth(this.expression(condition), condition),
+          undefined,
+          iteration,
+          () => this.#leave(loop, "Leave"),
+        );
+      } else iteration();
+    });
+  }
+
+  #forOf(node: ts.ForOfStatement): void {
+    if (node.awaitModifier) {
+      refuse(node.awaitModifier, "A loop cannot suspend.");
+    }
+    const array = this.expression(node.expression);
+    const element = this.#arrayElement(array.type, node.expression);
+    this.#iterate(array, element, (item, _, loop) => {
+      const { arm } = this.#arm(undefined, () => {
+        if (ts.isVariableDeclarationList(node.initializer)) {
+          const [declaration] = node.initializer.declarations;
+          this.#bindName(
+            declaration.name,
+            item,
+            !(node.initializer.flags & ts.NodeFlags.Const),
+          );
+        } else this.#store(this.#assignmentTarget(node.initializer), item);
+        this.#withControl(
+          { break: loop, continue: this.#frame },
+          () => this.#statement(node.statement),
+        );
+      });
+      this.#emitOptional({ variant: "Block", arm }, undefined);
+    });
+  }
+
+  #withControl(control: Control, run: () => void): void {
+    this.#controls.push(control);
+    try {
+      run();
+    } finally {
+      this.#controls.pop();
+    }
+  }
+
+  #switchStatement(node: ts.SwitchStatement): void {
+    const selector = this.expression(node.expression);
+    const layout = this.#def(selector.type);
+    const clauses = node.caseBlock.clauses;
+    if (layout.variant === "Enum") {
+      const cases = new Map<number, () => void>();
+      let fallback: (() => void) | undefined;
+      let breaks = false;
+      const result = this.#arm(undefined, () => {
+        const target = this.#frame;
+        const run = (index: number) => () =>
+          this.#withControl(
+            { break: target },
+            () =>
+              this.#statements(
+                clauses.slice(index).flatMap((
+                  clause,
+                ) => [...clause.statements]),
+              ),
+          );
+        clauses.forEach((clause, index) => {
+          if (ts.isDefaultClause(clause)) fallback = run(index);
+          else {
+            const value = unwrap(clause.expression);
+            const tag = ts.isStringLiteralLike(value)
+              ? [...layout.cases].find(([, name]) => name === value.text)?.[0]
+              : undefined;
+            if (tag === undefined || cases.has(tag)) {
+              refuse(clause, "The case must name a distinct enum arm.");
+            }
+            cases.set(tag, run(index));
+          }
+        });
+        if (!fallback && cases.size !== layout.cases.size) fallback = () => {};
+        for (const clause of clauses) {
+          const visit = (child: ts.Node): void => {
+            if (ts.isBreakStatement(child)) breaks = true;
+            if (
+              !ts.isIterationStatement(child, false) &&
+              !ts.isSwitchStatement(child) && !ts.isFunctionLike(child)
+            ) ts.forEachChild(child, visit);
+          };
+          clause.statements.forEach(visit);
+        }
+        this.#switch(selector, undefined, cases, fallback);
+      });
+      this.#emitOptional({ variant: "Block", arm: result.arm }, undefined);
+      if (result.terminates && !breaks) {
+        this.#fault("Unreachable after a terminating switch.");
+      }
+      return;
+    }
+    // The tests run in source order. After matching, subsequent case bodies
+    // run without re-evaluating their tests, including a default in the middle.
+    const { arm } = this.#arm(undefined, () => {
+      const target = this.#frame;
+      const matched = this.#local(
+        this.#int(),
+        this.literal({ variant: "Int", value: -1n }),
+      );
+      const none = this.literal({ variant: "Int", value: -1n });
+      clauses.forEach((clause, index) => {
+        if (!ts.isCaseClause(clause)) return;
+        this.#if(
+          this.compare(this.#load(matched), none, "Equal", clause),
+          undefined,
+          () => {
+            const test = this.compare(
+              selector,
+              this.expression(clause.expression, selector.type),
+              "Equal",
+              clause,
+            );
+            this.#if(test, undefined, () =>
+              this.#store(
+                matched,
+                this.literal({ variant: "Int", value: BigInt(index) }),
+              ), () => {});
+          },
+          () => {},
+        );
+      });
+      const fallback = clauses.findIndex(ts.isDefaultClause);
+      if (fallback >= 0) {
+        this.#if(
+          this.compare(this.#load(matched), none, "Equal", node),
+          undefined,
+          () =>
+            this.#store(
+              matched,
+              this.literal({ variant: "Int", value: BigInt(fallback) }),
+            ),
+          () => {},
+        );
+      }
+      clauses.forEach((clause, index) => {
+        const candidate = this.#load(matched);
+        this.#if(
+          this.compare(candidate, none, "NotEqual", clause),
+          undefined,
+          () => {
+            this.#if(
+              this.compare(
+                candidate,
+                this.literal({ variant: "Int", value: BigInt(index) }),
+                "LessEqual",
+                clause,
+              ),
+              undefined,
+              () =>
+                this.#withControl(
+                  { break: target },
+                  () => this.#statements(clause.statements),
+                ),
+              () => {},
+            );
+          },
+          () => {},
+        );
+      });
+    });
+    this.#emitOptional({ variant: "Block", arm }, undefined);
+  }
+}
+
+/** Recognizes a callable initializer that is compiled at each static use. */
+function isFunctionValue(node: ts.Expression): boolean {
+  const value = unwrap(node);
+  return ts.isArrowFunction(value) || ts.isFunctionExpression(value);
+}
