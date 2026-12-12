@@ -8,6 +8,9 @@ pub(super) type Fields = PlanTable<FieldId, FieldType>;
 
 pub(super) struct Schema<'a> {
     work_left: Cell<usize>,
+    pub callers: Vec<Vec<FunctionId>>,
+    pub runtime_reads: Vec<Cell<bool>>,
+    pub parameter_reads: Vec<Cell<u64>>,
     pub imports: PlanMap<PlanHash, &'a ExecutablePlan>,
     pub plan: &'a ExecutablePlan,
     relations_by_row: Vec<Vec<RelationId>>,
@@ -32,6 +35,9 @@ impl<'a> Schema<'a> {
         });
         let mut schema = Self {
             work_left: Cell::new(1_048_576),
+            callers: vec![Vec::new(); plan.functions.len()],
+            runtime_reads: vec![Cell::new(false); plan.functions.len()],
+            parameter_reads: vec![Cell::new(0); plan.functions.len()],
             imports: imports.iter().map(|plan| (plan.hash, &plan.plan)).collect(),
             plan,
             relations_by_row: vec![Vec::new(); plan.types.len()],

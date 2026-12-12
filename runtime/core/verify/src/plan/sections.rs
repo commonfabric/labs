@@ -817,7 +817,7 @@ impl Schema<'_> {
                 }
             }
         }
-        self.static_flows()
+        Ok(())
     }
 
     fn confidentiality(&self, value: &Confidentiality) -> Check {

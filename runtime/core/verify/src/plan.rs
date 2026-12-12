@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, error::Error, fmt};
 use commonfabric_core_ir::plan::*;
 
 mod body;
+mod derivations;
 mod effects;
 mod flows;
 mod imports;
@@ -15,6 +16,7 @@ mod schema;
 mod sections;
 pub use sections::safe_property;
 
+use derivations::VerifiedLabels;
 pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
 use schema::Schema;
 
@@ -155,12 +157,12 @@ impl fmt::Display for PlanRejection {
 
 impl Error for PlanRejection {}
 
-/// A checked executable plan. All labels use the dynamic reference rule.
+/// A checked executable plan and its verified label derivations.
 #[derive(Debug)]
 pub struct VerifiedPlan<'a> {
     plan: &'a ExecutablePlan,
     hash: PlanHash,
-    regexes: Regexes<'a>,
+    checks: Checks<'a>,
 }
 
 type RegexSearch = dyn Fn(
@@ -176,23 +178,31 @@ struct CompiledRegex {
 
 type CompiledRegexes = BTreeMap<ConstantId, CompiledRegex>;
 
-enum Regexes<'a> {
-    Owned(CompiledRegexes),
-    Borrowed(&'a CompiledRegexes),
+struct Artifacts {
+    regexes: CompiledRegexes,
+    labels: VerifiedLabels,
 }
 
-impl Regexes<'_> {
-    fn get(&self) -> &CompiledRegexes {
+enum Checks<'a> {
+    Owned(Artifacts),
+    Borrowed(&'a Artifacts),
+}
+
+impl Checks<'_> {
+    fn get(&self) -> &Artifacts {
         match self {
-            Self::Owned(regexes) => regexes,
-            Self::Borrowed(regexes) => regexes,
+            Self::Owned(checks) => checks,
+            Self::Borrowed(checks) => checks,
         }
     }
 }
 
-impl fmt::Debug for Regexes<'_> {
+impl fmt::Debug for Checks<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_list().entries(self.get().keys()).finish()
+        formatter
+            .debug_list()
+            .entries(self.get().regexes.keys())
+            .finish()
     }
 }
 
@@ -209,36 +219,45 @@ impl<'a> VerifiedPlan<'a> {
 
     /// Returns the compiled search for a regexp constant, yielding a UTF-16 match offset.
     pub fn regexp(&self, id: ConstantId) -> Option<&RegexSearch> {
-        self.regexes
+        self.checks
             .get()
+            .regexes
             .get(&id)
             .map(|regex| regex.search.as_ref())
     }
 
-    /// Returns the verified classification of a function's labels.
+    /// Returns the verified result derivation, relative to the incoming branch label.
     pub fn function_labels(&self, function: FunctionId) -> Option<LabelExpr> {
-        self.plan.functions.get(function.0 as usize)?;
-        Some(LabelExpr::Dynamic)
+        self.site_label(&LabelTarget::FunctionResult { function })
     }
 
-    /// Returns the verified classification of a declared label site.
+    /// Returns the checked declaration. Stored labels and live authority still
+    /// participate in the runtime checks of LABEL-69.
     pub fn site_label(&self, site: &LabelTarget) -> Option<LabelExpr> {
-        let declared = match site {
+        let expression = self.plan.labels.get(site).or_else(|| match site {
             LabelTarget::FunctionResult { function } => {
-                return self.function_labels(*function);
+                Some(&self.plan.functions.get(function.0 as usize)?.result_label)
             }
-            LabelTarget::EffectRequest { effect } => self.plan.effects.contains_key(effect),
-            _ => self.plan.labels.contains_key(site),
-        };
-        declared.then_some(LabelExpr::Dynamic)
+            LabelTarget::EffectRequest { effect } => {
+                Some(&self.plan.effects.get(effect)?.request_label)
+            }
+            _ => None,
+        })?;
+        Some(if self.checks.get().labels.sites.contains(site) {
+            expression.clone()
+        } else {
+            LabelExpr::Dynamic
+        })
     }
 
     /// Returns the verified classification of a view's labels.
     pub fn view_label(&self, view: ViewId) -> Option<LabelExpr> {
-        self.plan
-            .views
-            .contains_key(&view)
-            .then_some(LabelExpr::Dynamic)
+        let definition = self.plan.views.get(&view)?;
+        Some(if self.checks.get().labels.views.contains(&view) {
+            definition.label.clone()
+        } else {
+            LabelExpr::Dynamic
+        })
     }
 }
 
@@ -247,7 +266,7 @@ impl<'a> VerifiedPlan<'a> {
 pub struct InstalledPlan {
     plan: ExecutablePlan,
     hash: PlanHash,
-    regexes: Regexes<'static>,
+    checks: Checks<'static>,
 }
 
 impl InstalledPlan {
@@ -281,12 +300,8 @@ impl InstalledPlan {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
-        let regexes = Regexes::Owned(check_plan(&plan, imports)?);
-        Ok(Self {
-            plan,
-            hash,
-            regexes,
-        })
+        let checks = Checks::Owned(check_plan(&plan, imports)?);
+        Ok(Self { plan, hash, checks })
     }
 
     /// Borrows the checked executable and its verified classifications.
@@ -294,7 +309,7 @@ impl InstalledPlan {
         VerifiedPlan {
             plan: &self.plan,
             hash: self.hash,
-            regexes: Regexes::Borrowed(self.regexes.get()),
+            checks: Checks::Borrowed(self.checks.get()),
         }
     }
 }
@@ -310,20 +325,16 @@ pub fn verify_plan_with_imports<'a>(
     imports: &[&InstalledPlan],
 ) -> Check<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
-    let regexes = Regexes::Owned(check_plan(plan, imports)?);
-    Ok(VerifiedPlan {
-        plan,
-        hash,
-        regexes,
-    })
+    let checks = Checks::Owned(check_plan(plan, imports)?);
+    Ok(VerifiedPlan { plan, hash, checks })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<CompiledRegexes> {
+fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifacts> {
     require(
         plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
         PlanRejection::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let schema = Schema::new(plan, imports)?;
+    let mut schema = Schema::new(plan, imports)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -331,7 +342,8 @@ fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Compil
     schema.queries_and_views()?;
     schema.bindings_and_templates()?;
     schema.policies_and_labels()?;
-    Ok(regexes)
+    let labels = schema.static_flows()?;
+    Ok(Artifacts { regexes, labels })
 }
 
 fn require(condition: bool, rejection: PlanRejection) -> Check {

@@ -124,6 +124,7 @@ struct Body<'s, 'p> {
 struct InstructionCheck<'a, 's, 'p> {
     body: &'a Body<'s, 'p>,
     slots: &'a [Value],
+    entry: bool,
     result: Option<TypeId>,
 }
 
@@ -256,6 +257,7 @@ impl<'p> Body<'_, 'p> {
             let check = InstructionCheck {
                 body: self,
                 slots: &slots,
+                entry: frames.len() == 1,
                 result: instruction.result,
             };
             let mut provenance =
@@ -290,6 +292,7 @@ impl<'p> Body<'_, 'p> {
         let check = InstructionCheck {
             body: self,
             slots: &slots,
+            entry: frames.len() == 1,
             result: block.result,
         };
         match &block.exit {
@@ -364,6 +367,15 @@ impl<'p> Body<'_, 'p> {
         locals: &mut Locals,
         frames: &mut Vec<Frame<'p>>,
     ) -> Check<Provenance> {
+        if matches!(
+            operation,
+            Operation::Embedding { .. }
+                | Operation::ReasonOf { .. }
+                | Operation::LabelMeets { .. }
+                | Operation::RequireIntegrity { .. }
+        ) {
+            self.schema.runtime_reads[self.id.0 as usize].set(true);
+        }
         let provenance = match operation {
             Operation::LocalGet { local } => {
                 let ty = self
@@ -518,6 +530,12 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     }
 
     fn value(&self, id: ValueId) -> Check<Value> {
+        // Nested blocks receive explicit arguments, checked in the outer
+        // block. Only entry slots name the function's actual parameters.
+        if self.entry && (id.0 as usize) < self.body.function.body.parameters.len() {
+            let reads = &self.schema().parameter_reads[self.body.id.0 as usize];
+            reads.set(reads.get() | (1 << id.0));
+        }
         self.slots
             .get(id.0 as usize)
             .copied()
