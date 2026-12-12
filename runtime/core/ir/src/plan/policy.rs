@@ -10,8 +10,10 @@ pub mod atom_kind {
     pub const EXPIRES: u32 = 3;
     pub const TTL: u32 = 4;
 
-    /// An authorized writer whose `Int` parameter is the locked `VerbId`.
+    /// An authorized writer whose `Int` parameter is the locked `HandlerId`.
     pub const HANDLER: u32 = 5;
+    pub const AUTHORED_BY: u32 = 6;
+    pub const REPRESENTS_PRINCIPAL: u32 = 7;
 }
 
 record! {

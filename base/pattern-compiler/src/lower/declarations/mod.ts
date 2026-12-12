@@ -77,6 +77,8 @@ import {
   bindingDeclaration,
   bindingName,
   brand,
+  handlerEventSource,
+  moduleIdentity,
   outputPolicyNode,
   properties,
   type Property,
@@ -107,6 +109,8 @@ export interface LowerDeclarationsOptions {
   >;
   /** Additional permanent sites discovered by later lowering stages. */
   readonly sites?: ReadonlyMap<string, ts.Node>;
+  /** Reserves the input IDs that bind handlers to owned singleton fields. */
+  readonly handlerState?: boolean;
 }
 
 /** The declared bindings used to build executable label derivations. */
@@ -187,12 +191,16 @@ export interface DeclarationSymbols {
   readonly fieldByPath: ReadonlyMap<string, FieldUse>;
   readonly inputByName: ReadonlyMap<string, InputId>;
   readonly inputByPath: ReadonlyMap<string, InputId>;
+  readonly handlerStateByPath: ReadonlyMap<string, InputId>;
   readonly policyById: ReadonlyMap<PolicyId, PolicyDef>;
   readonly exportFieldByPath: ReadonlyMap<string, ExportFieldId>;
   readonly exportQueryByPath: ReadonlyMap<string, ExportQueryId>;
   readonly verbByPath: ReadonlyMap<string, VerbId>;
   readonly handlerBySymbol: ReadonlyMap<ts.Symbol, VerbId>;
   readonly siteByPath: ReadonlyMap<string, SiteId>;
+  readonly rowTypes: ReadonlyMap<RelationId, TypeId>;
+  readonly rowFieldNames: ReadonlyMap<RelationId, ReadonlyMap<string, number>>;
+  readonly handlerCalls: ReadonlyMap<number, ts.CallExpression>;
   readonly keptByPath: ReadonlyMap<string, KeptDeclaration>;
 }
 
@@ -214,6 +222,18 @@ export interface LoweredDeclarations {
   internType(type: ts.Type, location?: ts.Node): TypeId;
   /** Interns an already typed plan constant. */
   internConstant(value: Constant): ConstantId;
+  /** Interns an executable type constructed by a later lowering pass. */
+  internTypeDef(value: TypeDef): TypeId;
+  /** Finds a named member of an authored structural record. */
+  recordField(type: TypeId, name: string): number | undefined;
+  /** Gives an event record a row layout distinct from stored and projected rows. */
+  eventRow(record: TypeId): TypeId;
+
+  /** Interns the event with the requirements at its declared paths. */
+  eventType(call: ts.CallExpression, event: SourceType): TypeId;
+
+  /** Whole-event requirements indexed by handler. */
+  readonly callerRequirements: ReadonlyMap<VerbId, PolicyId>;
 }
 
 /** Lowers the authored pattern declarations against one lineage's lock. */
@@ -269,10 +289,14 @@ export function lowerDeclarations(
   const owners = new Map<string, string>();
   const fieldByPath = new Map<string, FieldUse>();
   const inputByPath = new Map<string, InputId>();
+  const handlerStateByPath = new Map<string, InputId>();
   const exportFieldByPath = new Map<string, ExportFieldId>();
   const exportQueryByPath = new Map<string, ExportQueryId>();
   const verbByPath = new Map<string, VerbId>();
   const handlerBySymbol = new Map<ts.Symbol, VerbId>();
+  const handlerCalls = new Map<number, ts.CallExpression>();
+  const rowTypesByRelation = new Map<RelationId, TypeId>();
+  const rowFieldNames = new Map<RelationId, ReadonlyMap<string, number>>();
   const siteByPath = new Map<string, SiteId>();
   const keptByPath = new Map<string, KeptDeclaration>();
   const relationAliases: [string, RelationId][] = [];
@@ -333,7 +357,25 @@ export function lowerDeclarations(
   const patternOrder = () =>
     [...patterns.values()].sort((a, b) => utf8Compare(a.path, b.path));
 
+  const eventPaths = new Map<ts.CallExpression, string>();
+  const callerRequirements = new Map<VerbId, PolicyId>();
+  const eventRows = new Map<TypeId, TypeId>();
+  const embeddings = new Set<string>();
+  const findRequests = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) && authoring.callName(node) === "embed" &&
+      node.arguments.length === 1
+    ) {
+      const request = checker.getTypeAtLocation(node.arguments[0]);
+      const field = request.getProperty("sink");
+      const sink = field && checker.getTypeOfSymbol(field);
+      if (sink?.isStringLiteral()) embeddings.add(sink.value);
+    }
+    ts.forEachChild(node, findRequests);
+  };
+  for (const file of modules) findRequests(file);
   const tables = typeTables({
+    embeddings,
     symbols: authoring,
     effectByName: options.effectByName ?? new Map(),
     reference,
@@ -387,10 +429,14 @@ export function lowerDeclarations(
         rowByRelation,
         fieldByPath,
         inputByPath,
+        handlerStateByPath,
         exportFieldByPath,
         exportQueryByPath,
         verbByPath,
         handlerBySymbol,
+        handlerCalls,
+        rowTypesByRelation,
+        rowFieldNames,
         siteByPath,
         keptByPath,
       ]
@@ -432,13 +478,35 @@ export function lowerDeclarations(
       fieldByPath,
       inputByName: uniqueNames(inputAliases),
       inputByPath,
+      handlerStateByPath,
       policyById: policies,
       exportFieldByPath,
       exportQueryByPath,
       verbByPath,
       handlerBySymbol,
+      handlerCalls,
+      rowTypes: rowTypesByRelation,
+      rowFieldNames,
       siteByPath,
       keptByPath,
+    },
+    internTypeDef: tables.addType,
+    recordField: (type, name) => tables.recordFields.get(type)?.get(name),
+    callerRequirements,
+    eventType(call, event) {
+      return lowerType(event, eventPaths.get(call)!);
+    },
+    eventRow(record) {
+      const prior = eventRows.get(record);
+      if (prior !== undefined) return prior;
+      const type = tables.types[record];
+      if (type.variant !== "Record") {
+        throw new TypeError("An event requires a record type.");
+      }
+      const row = tables.types.push({ variant: "Row", fields: type.fields }) -
+        1;
+      eventRows.set(record, row);
+      return row;
     },
     internType(
       type,
@@ -484,6 +552,7 @@ export function lowerDeclarations(
         if (symbol) {
           const key = modulePath(file) + "#" + name;
           handlers.set(key, symbol);
+          eventPaths.set(node, key + "/event");
           nodeByPath.set(key, node);
         }
       });
@@ -513,6 +582,14 @@ export function lowerDeclarations(
     }
     for (const row of sortedRows()) {
       discoverRowFields(row);
+    }
+    for (const [call, path] of eventPaths) {
+      const event = handlerEventSource(checker, call);
+      if (
+        !event ||
+        event.type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)
+      ) continue;
+      at(event.node, () => discoverEvent(event, path), "LANG-27");
     }
     for (const output of outputShapes) {
       at(output.node, () => checkOutputArrays(output, output.path));
@@ -846,21 +923,8 @@ export function lowerDeclarations(
     return pathOfBinding(declaration);
   }
 
-  /** Gives module paths a common relative root, independent of checkout path. */
   function modulePath(file: ts.SourceFile): string {
-    const root = primaryFile.fileName.replaceAll("\\", "/").split("/").slice(
-      0,
-      -1,
-    );
-    for (const module of modules) {
-      const parent = module.fileName.replaceAll("\\", "/").split("/").slice(
-        0,
-        -1,
-      );
-      while (root.some((part, index) => parent[index] !== part)) root.pop();
-    }
-    return file.fileName.replaceAll("\\", "/").split("/").slice(root.length)
-      .join("/");
+    return moduleIdentity(primaryFile, file);
   }
 
   function scopeOf(source: SourceType): Scope {
@@ -1097,7 +1161,7 @@ export function lowerDeclarations(
       source: subject,
       fields: rowFields(subject, path),
       scope: row.scope,
-      storage: false,
+      storage: true,
     };
     addRow(external, true);
     statementTargets.set(subject.path, path);
@@ -1129,6 +1193,36 @@ export function lowerDeclarations(
         `Nested field \`${path}\` crosses an array boundary that the plan cannot represent.`,
         source.node,
       );
+    }
+  }
+
+  /** Keeps integrity requirements on event records and refuses unsupported roles. */
+  function discoverEvent(
+    source: SourceType,
+    path: string,
+    active = new Set<ts.Type>(),
+  ): void {
+    const type = checker.getNonNullableType(source.type);
+    if (active.has(type)) return;
+    if (
+      policySources(source.type, authoring).some(({ role }) =>
+        role !== "requirement"
+      )
+    ) {
+      throw new PolicyError(
+        "Only integrity requirements are portable on a handler event.",
+        source.node,
+      );
+    }
+    collectPolicy(source, path);
+    if (terminal(type) || rowPath(type, path)) return;
+    const seen = new Set(active).add(type);
+    if (type.isUnion() || arrayElement(type, checker)) {
+      checkOutputArrays(source, path, true);
+      return;
+    }
+    for (const field of properties({ ...source, type }, authoring)) {
+      discoverEvent(field, childPath(path, field.name), seen);
     }
   }
 
@@ -1435,8 +1529,13 @@ export function lowerDeclarations(
       handlers: [...handlers.keys()],
       exports: [
         ...exports.keys(),
+        ...(options.handlerState
+          ? [...stateFields.keys()].filter((path) => !rowCollections.has(path))
+            .map((path) => `state:${path}`)
+          : []),
         ...Object.keys(initial.exports.active).filter((path) =>
-          !/^(input|output|query|verb):/u.test(path)
+          !/^(input|output|query|verb):/u.test(path) &&
+          (!options.handlerState || !path.startsWith("state:"))
         ),
       ],
       policies: [...policySites].flatMap(([path, sources]) =>
@@ -1623,7 +1722,11 @@ export function lowerDeclarations(
     ) {
       const id = lock.handlers.active[key];
       handlerBySymbol.set(symbol, id);
-      handlerIds.set(nodeByPath.get(key)!, id);
+      const call = nodeByPath.get(key) as ts.CallExpression;
+      handlerIds.set(call, id);
+      handlerCalls.set(id, call);
+      const requirement = policyAt(eventPaths.get(call)!, "requirement");
+      if (requirement !== undefined) callerRequirements.set(id, requirement);
     }
     /** Resolves a handler factory or a verb bound to that factory. */
     const resolveHandler = (query: ts.TypeQueryNode): VerbId | undefined => {
@@ -1696,7 +1799,9 @@ export function lowerDeclarations(
       if (!row.collection && row.storage) {
         for (const field of row.fields) relationAliases.push([field.name, id]);
       }
-      rowTypes.set(row.path, tables.reserveRow(row.fields.length));
+      const type = tables.reserveRow(row.fields.length);
+      rowTypes.set(row.path, type);
+      rowTypesByRelation.set(id, type);
     }
     for (const [symbol, paths] of rowPathsBySymbol) {
       for (const path of paths) {
@@ -1723,6 +1828,13 @@ export function lowerDeclarations(
         case "verb":
           verbByPath.set(path, id);
           break;
+      }
+    }
+    if (options.handlerState) {
+      for (const [name, id] of Object.entries(lock.exports.active)) {
+        if (name.startsWith("state:")) {
+          handlerStateByPath.set(name.slice(6), id);
+        }
       }
     }
     for (const path of Object.keys(lock.derivedSites.active)) {
@@ -1770,6 +1882,13 @@ export function lowerDeclarations(
     const namespace = lock.fields[relation].active;
     const fieldId = (path: string) => namespace[lockFieldName(row, path)];
     const fields = new Map<number, FieldDef>();
+    rowFieldNames.set(
+      relation,
+      new Map(row.fields.map((field) => [
+        field.name,
+        fieldId(field.path),
+      ])),
+    );
     const getShape = (
       source: SourceType,
       path: string,
@@ -1850,7 +1969,9 @@ export function lowerDeclarations(
         : { variant: "Record" },
       scope: row.scope,
       fields,
-      ownerColumn: row.ownerPath === undefined
+      ownerColumn: row.subject
+        ? fieldId(row.fields.find((field) => field.name === "issuer")!.path)
+        : row.ownerPath === undefined
         ? undefined
         : fieldId(row.ownerPath),
       policies: {
@@ -1905,8 +2026,11 @@ export function lowerDeclarations(
       const type = base.variant === "Optional"
         ? tables.types[base.value]
         : base;
-      if (type.variant === "Reference") {
-        ty = base.variant === "Optional" ? base.value : ty;
+      if (
+        type.variant === "Reference" &&
+        (base.variant !== "Optional" || type.kind.variant !== "RowRef")
+      ) {
+        if (base.variant === "Optional") ty = base.value;
         kind = { variant: "Reference", reads: new Set(), writes: new Set() };
       } else if (type.variant === "Signature") {
         ty = tables.addType({

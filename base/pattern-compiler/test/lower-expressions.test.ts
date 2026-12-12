@@ -36,6 +36,8 @@ import type {
   WorkCounts,
 } from "../src/plan/schema.ts";
 
+import { runNativePlan } from "./harness/native.ts";
+
 const lunchPoll = Deno.readTextFileSync(
   new URL("../../pattern-language/survey/lunch-poll/main.tsx", import.meta.url),
 );
@@ -108,36 +110,10 @@ async function runNative(
   plan: ExecutablePlan,
   runs: readonly (NativeRun & { entry: number })[],
 ): Promise<readonly { value?: unknown; fault?: string }[]> {
-  const process = new Deno.Command("cargo", {
-    args: [
-      "run",
-      "--quiet",
-      "--locked",
-      "-p",
-      "commonfabric-core-reference",
-      "--example",
-      "compiler-query-fixture",
-    ],
-    cwd: new URL("../../../runtime/core/", import.meta.url),
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
-  const write = async () => {
-    const input = process.stdin.getWriter();
-    try {
-      await input.write(new TextEncoder().encode(JSON.stringify({
-        plan: encodeExecutablePlan(plan).bytes.toHex(),
-        runs,
-      })));
-    } finally {
-      await input.close();
-    }
-  };
-  const [result] = await Promise.all([process.output(), write()]);
-  const decoder = new TextDecoder();
-  if (!result.success) throw new Error(decoder.decode(result.stderr));
-  return JSON.parse(decoder.decode(result.stdout));
+  return await runNativePlan({
+    plan: encodeExecutablePlan(plan).bytes.toHex(),
+    runs,
+  });
 }
 
 /** A stand-alone declaration adapter with real TypeScript symbols and plan tables. */
@@ -1441,7 +1417,7 @@ describe("compiled-row expression lowering", () => {
     const helper = test.function("selectedProfile");
     const ops = operations(helper.body);
     expect(ops.some(({ variant }) => variant === "SetHas")).toBe(true);
-    expect(ops.some(({ variant }) => variant === "Query")).toBe(true);
+    expect(ops.some(({ variant }) => variant === "RowResolve")).toBe(true);
     for (const name of ["own", "joined", "isHost"]) {
       const { definition } = success(test.query(name));
       expect(definition.viewerDependent).toBe(true);

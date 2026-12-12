@@ -46,7 +46,9 @@ export function method(
   if (owner === "Array" || owner === "ReadonlyArray") {
     if (
       context.checker.isArrayType(receiver) ||
-      context.checker.isTupleType(receiver)
+      context.checker.isTupleType(receiver) ||
+      receiver.isIntersection() &&
+        receiver.types.some((part) => context.checker.isArrayType(part))
     ) return `Array.${name}`;
     return;
   }

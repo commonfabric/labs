@@ -89,6 +89,10 @@ pub enum IntegrityAtom {
     RuntimeImage {
         image_hash: String,
     },
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
+    RepresentsPrincipal {
+        subject: String,
+    },
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.

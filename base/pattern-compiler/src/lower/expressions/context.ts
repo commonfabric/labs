@@ -11,12 +11,14 @@ import type {
   FieldId,
   Function as PlanFunction,
   FunctionId,
+  HandlerId,
   IndexDef,
   InputId,
   ParameterSource,
   PolicyId,
   QueryDef,
   QueryId,
+  RelationDef,
   RelationId,
   SearchIndexId,
   SiteId,
@@ -66,6 +68,7 @@ export interface PatternBinding {
  * owns these tables and discards them when a lowering error aborts the plan.
  */
 export interface ExpressionLowerContext {
+  readonly folds?: ReadonlyMap<ts.Symbol, readonly ts.Statement[]>;
   readonly program: ts.Program;
   readonly checker: ts.TypeChecker;
   readonly symbols: Symbols;
@@ -74,6 +77,10 @@ export interface ExpressionLowerContext {
   typeDef(id: TypeId): TypeDef;
   internConstant(constant: Constant): ConstantId;
   resolveRelation(node: ts.Symbol | ts.Expression): RelationBinding | undefined;
+  relationDef?(relation: RelationId): RelationDef | undefined;
+  resolveSend?(
+    node: ts.Expression,
+  ): { readonly handler: HandlerId; readonly event: TypeId } | undefined;
   resolveSiteId(node: ts.Node, kind: string): SiteId;
   addFunction(body: PlanFunction): FunctionId;
   addQuery(definition: QueryDef): QueryId;

@@ -218,7 +218,7 @@ class ViewLowerer {
           ts.isElementAccessExpression(callee)) &&
         memberKey(callee, this.#context.checker) === "map"
       ) {
-        return this.#list(value, callee, scope);
+        return this.#list(value, callee, scope, holes);
       }
     }
     if (
@@ -360,6 +360,7 @@ class ViewLowerer {
     call: ts.CallExpression,
     callee: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     scope: ViewScope,
+    holes: Holes,
   ): TemplateNode {
     const { checker, symbols } = this.#context;
     const declarations = symbolAt(checker, callee)?.declarations;
@@ -413,6 +414,21 @@ class ViewLowerer {
       result = statement.expression;
     } else {
       result = callback.body;
+    }
+    const values = resolveValue(checker, callee.expression);
+    if (
+      ts.isArrayLiteralExpression(values) && callback.parameters.length === 1 &&
+      values.elements.every(ts.isStringLiteralLike)
+    ) {
+      return {
+        variant: "Fragment",
+        children: values.elements.map((value) =>
+          this.#expression(result, {
+            ...scope,
+            literal: { parameter: callback.parameters[0], value },
+          }, holes)
+        ),
+      };
     }
     const source = this.#context.bindListSource(
       callee.expression,

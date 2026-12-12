@@ -188,6 +188,11 @@ tagged! {
         95 => ContextNumber { value: ValueId },
         96 => RequireIntegrity { value: ValueId, meets: ValueId },
         97 => SearchRanks { keys: ValueId, target: ValueId, spec: SearchSpec },
+        98 => RowScan { relation: RelationId },
+        99 => RowResolve { relation: RelationId, row: ValueId },
+        100 => RowMoveAfter { row: ValueId, previous: ValueId },
+        // Snapshot response to a derived embedding request, in error, pending, result order.
+        101 => Embedding { sink: String, text: ValueId },
     }
 }
 

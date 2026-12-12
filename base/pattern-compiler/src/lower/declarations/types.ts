@@ -33,6 +33,7 @@ export interface TypeContext {
     path: string,
     optional: boolean,
   ) => FieldType;
+  readonly embeddings?: ReadonlySet<string>;
   readonly effectByName: ReadonlyMap<string, number>;
 }
 
@@ -117,6 +118,8 @@ export function typeTables(context: TypeContext) {
   const typeIds = new Map<string, TypeId>();
   const constantIds = new Map<string, ConstantId>();
   const active = new Set<ts.Type>();
+  const recordFields = new Map<TypeId, ReadonlyMap<string, number>>();
+  const records = new Map<string, TypeId>();
 
   const intern = <T>(
     value: T,
@@ -227,6 +230,9 @@ export function typeTables(context: TypeContext) {
           cases: new Map(values.map((value, index) => [index, value])),
         });
       }
+      if (parts.every((part) => part.isNumberLiteral())) {
+        return addType({ variant: "Number" });
+      }
       const representations = parts.map((part) =>
         part.isIntersection() ? part.types : [part]
       );
@@ -319,6 +325,16 @@ export function typeTables(context: TypeContext) {
       }
       const sink = context.effectByName.get(origin.value);
       if (sink === undefined) {
+        if (context.embeddings?.has(origin.value)) {
+          return addType({
+            variant: "Vector",
+            source: {
+              variant: "Embedding",
+              sink: origin.value,
+              repeatable: true,
+            },
+          });
+        }
         return invalid(type, "Unresolved vector effect source in");
       }
       return addType({
@@ -369,15 +385,21 @@ export function typeTables(context: TypeContext) {
       ) ||
       checker.getIndexInfosOfType(type).length
     ) return invalid(type);
-    return addType({
-      variant: "Record",
-      fields: new Map(
-        properties(resolved, symbols).map((field, slot) => [
-          slot,
-          context.fieldType(field, childPath(path, field.name), field.optional),
-        ]),
-      ),
-    });
+    const named = properties(resolved, symbols);
+    const fields = new Map(named.map((field, slot) => [
+      slot,
+      context.fieldType(field, childPath(path, field.name), field.optional),
+    ]));
+    const definition: TypeDef = { variant: "Record", fields };
+    const names = named.map(({ name }) => name);
+    const key = canonicalKey([definition, names]);
+    let id = records.get(key);
+    if (id === undefined) {
+      id = types.push(definition) - 1;
+      records.set(key, id);
+      recordFields.set(id, new Map(names.map((name, slot) => [name, slot])));
+    }
+    return id;
   };
 
   const literal = (
@@ -508,6 +530,7 @@ export function typeTables(context: TypeContext) {
   return {
     types,
     constants,
+    recordFields,
     addType,
     addConstant,
     lower,

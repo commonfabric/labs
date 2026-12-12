@@ -14,6 +14,7 @@ import {
   unwrap,
 } from "../../check/symbols.ts";
 import {
+  atomKinds,
   type AtomParameter,
   type Confidentiality,
   type IntegrityExpr,
@@ -63,16 +64,6 @@ export class PolicyError extends Error {
     return this.#node;
   }
 }
-
-/** Portable atom IDs from the plan IR registry in runtime/core/ir/src/plan/policy.rs. */
-const atomKinds = {
-  User: 0,
-  Service: 1,
-  DisplayableToUser: 2,
-  Expires: 3,
-  TTL: 4,
-  Handler: 5,
-} as const;
 
 const noIntegrity: IntegrityExpr = { variant: "None" };
 const emptyPolicy: PolicyDef = {
@@ -317,6 +308,11 @@ export function lowerPolicy(
     type: ts.Type,
   ): AtomParameter | undefined => {
     switch (name) {
+      case "AuthoredBy":
+      case "RepresentsPrincipal":
+        return symbols.isType(type, "Principal")
+          ? { variant: "Context", value: { variant: "Principal" } }
+          : principal(type);
       case "User":
         return principal(type);
       case "Service":
@@ -428,7 +424,11 @@ export function lowerPolicy(
       checker.getTypeOfSymbol(discriminator);
     if (!name || !name.isStringLiteral()) return fail(type);
     const prefix = "https://commonfabric.org/cfc/atom/";
-    const kind = name.value.startsWith(prefix)
+    const kind = key === "kind" && name.value === "authored-by"
+      ? "AuthoredBy"
+      : key === "kind" && name.value === "represents-principal"
+      ? "RepresentsPrincipal"
+      : name.value.startsWith(prefix)
       ? name.value.slice(prefix.length)
       : undefined;
     const location = type.getSymbol()?.declarations?.find(ts.isTypeLiteralNode);
@@ -503,10 +503,14 @@ export function lowerPolicy(
     const parameter = subject && !(subject.flags & ts.SymbolFlags.Optional) &&
       principal(checker.getTypeOfSymbol(subject));
     if (!parameter) return fail(entry);
-    // The policy slot distinguishes what this user principal attests.
     return {
       ...emptyPolicy,
-      [source.role]: makeAtom(atomKinds.User, parameter),
+      [source.role]: makeAtom(
+        source.role === "authorship"
+          ? atomKinds.AuthoredBy
+          : atomKinds.RepresentsPrincipal,
+        parameter,
+      ),
     };
   }
   if (source.role === "requirement") {

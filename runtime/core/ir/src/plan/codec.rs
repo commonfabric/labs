@@ -233,7 +233,12 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
         for node in &query.nodes {
             pending.push(node.row_type);
             match &node.operator {
-                Operator::Lookup { from, .. }
+                Operator::Project { from, sources, .. } => {
+                    pending.push(from.row_type);
+                    pending.extend(sources.iter().map(|edge| edge.row_type));
+                }
+                Operator::Sort { from, .. }
+                | Operator::Lookup { from, .. }
                 | Operator::Filter { from, .. }
                 | Operator::Map { from, .. }
                 | Operator::Group { from, .. }

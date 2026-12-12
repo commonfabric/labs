@@ -88,6 +88,21 @@ impl<'a> Schema<'a> {
                 } => {
                     schema.effect(*sink)?;
                 }
+                TypeDef::Vector {
+                    source: VectorSource::Embedding { sink, repeatable },
+                } => {
+                    require(
+                        *repeatable && !sink.is_empty() && sink != "numbers",
+                        InvalidBinding,
+                    )?;
+                    schema.charge(plan.effects.len())?;
+                    require(
+                        plan.effects.values().all(|effect| {
+                            effect.sink != Text::from(sink.as_str()) || effect.repeatable
+                        }),
+                        InvalidBinding,
+                    )?;
+                }
                 TypeDef::Available { value } => {
                     require(
                         !matches!(
@@ -615,6 +630,11 @@ impl<'a> Schema<'a> {
             }
         }
         if let RowKind::Statement { subject } = relation.kind {
+            require(
+                !matches!(relation.source, RelationSource::Stored)
+                    || relation.owner_column.is_some(),
+                InvalidRelationShape,
+            )?;
             let field = self.row_field(relation.row_type, subject)?;
             require(
                 !field.optional && matches!(self.reference(field.ty)?, RefKind::RowRef { .. }),
@@ -624,7 +644,13 @@ impl<'a> Schema<'a> {
         if let Some(owner) = relation.owner_column {
             let field = self.row_field(relation.row_type, owner)?;
             require(
-                !field.optional && matches!(self.reference(field.ty)?, RefKind::RowRef { .. }),
+                !field.optional
+                    && match relation.kind {
+                        RowKind::Statement { .. } => self.ty(field.ty)? == &TypeDef::Principal,
+                        RowKind::Record => {
+                            matches!(self.reference(field.ty)?, RefKind::RowRef { .. })
+                        }
+                    },
                 InvalidRelationShape,
             )?;
         }

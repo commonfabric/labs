@@ -31,6 +31,9 @@ pub enum IntegrityPattern {
     Concept {
         uri: String,
     },
+    RepresentsPrincipal {
+        subject: String,
+    },
 }
 
 /// Field constraints on a pinned fetch source.
@@ -113,6 +116,10 @@ pub fn integrity_satisfies_floor(
 impl IntegrityPattern {
     pub(crate) fn matches(&self, witness: &IntegrityAtom) -> bool {
         match (self, witness) {
+            (
+                Self::RepresentsPrincipal { subject },
+                IntegrityAtom::RepresentsPrincipal { subject: actual },
+            ) => subject == actual,
             (
                 Self::PolicyCertified {
                     policy_id,

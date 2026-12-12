@@ -35,3 +35,17 @@ export {
   type RowLabelTable,
   type RowReadOptions,
 } from "./plain-eval/rows.ts";
+
+export {
+  type CompiledPattern,
+  compilePattern,
+  type CompilePatternOptions,
+  type CompilePatternResult,
+  compilePatternSource,
+  type CompileWork,
+  type RejectedPattern,
+} from "./lower/mod.ts";
+export {
+  type HandlerLowerContext,
+  lowerHandlers,
+} from "./lower/handlers/mod.ts";

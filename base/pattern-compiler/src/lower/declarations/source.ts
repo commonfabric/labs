@@ -2,9 +2,11 @@
 
 import ts from "typescript";
 
+import { dirname, relative } from "@std/path/posix";
+
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { symbolAt, type Symbols } from "../../check/symbols.ts";
+import { bodyOf, symbolAt, type Symbols } from "../../check/symbols.ts";
 
 export interface SourceType {
   readonly type: ts.Type;
@@ -15,6 +17,19 @@ export interface Property extends SourceType {
   readonly name: string;
   readonly symbol: ts.Symbol;
   readonly optional: boolean;
+}
+
+/** Assigns a logical entry name and resolves imports from its fixed directory. */
+export function moduleIdentity(
+  entry: ts.SourceFile,
+  file: ts.SourceFile,
+): string {
+  if (entry === file) return "entry";
+  return "./" +
+    relative(
+      dirname(entry.fileName.replaceAll("\\", "/")),
+      file.fileName.replaceAll("\\", "/"),
+    );
 }
 
 export function authoredModules(program: ts.Program, checker: ts.TypeChecker) {
@@ -233,4 +248,18 @@ export function bigintLiteral(type: ts.Type): bigint | undefined {
   if (!(type.flags & ts.TypeFlags.BigIntLiteral)) return undefined;
   const value = (type as ts.BigIntLiteralType).value;
   return BigInt(value.base10Value) * (value.negative ? -1n : 1n);
+}
+
+/** Resolves the factory's event contract even when the body ignores its event. */
+export function handlerEventSource(
+  checker: ts.TypeChecker,
+  call: ts.CallExpression,
+) {
+  const annotated = call.typeArguments?.[0];
+  if (annotated) {
+    return { node: annotated, type: checker.getTypeFromTypeNode(annotated) };
+  }
+  const body = call.arguments[0] && bodyOf(checker, call.arguments[0]);
+  const event = body?.parameters[0];
+  return event && { node: event, type: checker.getTypeAtLocation(event) };
 }

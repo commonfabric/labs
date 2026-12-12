@@ -33,6 +33,9 @@ const OPTIONAL_NUMBER: TypeId = TypeId(37);
 const VECTOR_KEYS: TypeId = TypeId(38);
 const VECTOR_RANK: TypeId = TypeId(39);
 const VECTOR_RANKS: TypeId = TypeId(40);
+const REFERENCES: TypeId = TypeId(41);
+const MODEL: TypeId = TypeId(42);
+const RESPONSE: TypeId = TypeId(43);
 const OCCURRENCES: RelationId = RelationId(1);
 const ORDER: FieldId = FieldId(1);
 const CONTRACT: InterfaceId = InterfaceId(0);
@@ -345,7 +348,7 @@ fn compounds(
     (vector, u)
 }
 
-fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation; 9] {
+fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation; 10] {
     use Operation::*;
     let event = v(0);
     let row = v(2);
@@ -357,6 +360,22 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
             relation: RELATION,
             site: SiteId([3; 32]),
             record: event,
+        },
+        Some(OTHER),
+    );
+    let input = body.add(constant(2), Some(TEXT));
+    body.add(
+        Embedding {
+            sink: "test".into(),
+            text: input,
+        },
+        Some(RESPONSE),
+    );
+    body.add(RowScan { relation: RELATION }, Some(REFERENCES));
+    let resolved = body.add(
+        RowResolve {
+            relation: RELATION,
+            row,
         },
         Some(OTHER),
     );
@@ -543,6 +562,10 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
             reference,
             value: integer,
         },
+        RowMoveAfter {
+            row: new_row,
+            previous: resolved,
+        },
         RowRemove { row: new_row },
         CollectionMove {
             collection,
@@ -726,6 +749,38 @@ fn inventory_types(plan: &mut ExecutablePlan) {
             VECTOR_RANKS,
             TypeDef::Array {
                 element: VECTOR_RANK,
+            },
+        ),
+        (REFERENCES, TypeDef::Array { element: OTHER }),
+        (
+            MODEL,
+            TypeDef::Vector {
+                source: VectorSource::Embedding {
+                    repeatable: true,
+                    sink: "test".into(),
+                },
+            },
+        ),
+        (
+            RESPONSE,
+            TypeDef::Record {
+                fields: BTreeMap::from([
+                    (
+                        0,
+                        FieldType {
+                            optional: true,
+                            ..field(TEXT)
+                        },
+                    ),
+                    (1, field(BOOL)),
+                    (
+                        2,
+                        FieldType {
+                            optional: true,
+                            ..field(MODEL)
+                        },
+                    ),
+                ]),
             },
         ),
     ] {
@@ -1238,6 +1293,15 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
 #[test]
 fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     let mut fixture = Fixture::new();
+    fixture.world.embeddings.insert(
+        "test".into(),
+        EmbeddingBinding {
+            model: [1; 32],
+            dimension: 2,
+            ceiling: fixture.secret.clone(),
+            response: fixture.public.clone(),
+        },
+    );
     let (plan, handler, args, imported) = install(&mut fixture);
     let mut operations = BTreeSet::new();
     let mut exits = BTreeSet::new();
@@ -1252,7 +1316,7 @@ fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     assert_eq!(exits, inventory("Exit"));
     let run = fixture.run(&plan, handler, args, 100_000);
     assert_eq!(*run.result.unwrap().value, Value::Int(17));
-    assert_eq!(run.changes.len(), 14);
+    assert_eq!(run.changes.len(), 15);
 }
 
 #[test]

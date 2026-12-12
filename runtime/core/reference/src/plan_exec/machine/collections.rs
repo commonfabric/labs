@@ -193,7 +193,7 @@ impl Machine<'_, '_, '_> {
                         compare, captures, ..
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
-                        let items = self.sort(items, *compare, &captures, calls)?;
+                        let items = self.sort(items, *compare, &captures, calls, |item| item)?;
                         self.mutate(&slot, Value::Array(items))?;
                         return Ok(Some(slot));
                     }
@@ -221,13 +221,14 @@ impl Machine<'_, '_, '_> {
     }
 
     /// A stable merge sort runs the plan comparator on the same fuel and branch label.
-    fn sort(
+    pub(super) fn sort<T: Clone>(
         &mut self,
-        items: &[Datum],
+        items: &[T],
         compare: FunctionId,
         captures: &[Slot],
         calls: usize,
-    ) -> Step<Vec<Datum>> {
+        datum: impl Fn(&T) -> &Datum,
+    ) -> Step<Vec<T>> {
         let mut sorted = items.to_vec();
         let mut width = 1;
         while width < sorted.len() {
@@ -238,6 +239,7 @@ impl Machine<'_, '_, '_> {
                 let mut left = pair[..split].iter().peekable();
                 let mut right = pair[split..].iter().peekable();
                 while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+                    let (a, b) = (datum(a), datum(b));
                     self.operand(&a.label)?;
                     self.operand(&b.label)?;
                     self.branch_on()?;

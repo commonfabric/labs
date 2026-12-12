@@ -191,7 +191,65 @@ impl<'p> Machine<'p, '_, '_> {
                 .ok_or(RunFault::InvalidPlan.into())
         };
         match &node.operator {
-            Operator::Scan { relation } => self.scan(*relation),
+            Operator::Scan { relation } => self.scan(
+                *relation,
+                matches!(
+                    self.plan.types[node.row_type.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ),
+            ),
+            Operator::Sort { from, compare } => {
+                let input = rows(from)?;
+                self.reserve_query_values(input.len(), 256)?;
+                let mut ordered = self.sort(input, *compare, &[], calls, |row| &row.record)?;
+                for (index, row) in ordered.iter_mut().enumerate() {
+                    row.order = self.query_order(QueryOrder::Ordinal(index as u64))?;
+                }
+                Ok(ordered)
+            }
+            Operator::Project {
+                from,
+                sources,
+                arguments,
+                function,
+                filter,
+                first,
+            } => {
+                let mut args = self.query_arrays(sources, nodes)?;
+                for argument in arguments {
+                    args.push(self.query_argument(argument, parameters, calls)?);
+                }
+                let mut output = Vec::new();
+                for row in rows(from)? {
+                    self.charge(args.len() as u64 + 1)?;
+                    let mut bound = args.clone();
+                    bound.push(row.record.clone());
+                    let result = self.query_function(*function, bound, calls)?;
+                    let record = if *filter {
+                        self.use_read_label(&result.label)?;
+                        match *result.value {
+                            Value::Bool(false) => continue,
+                            Value::Bool(true) => row.record.clone(),
+                            _ => return Err(RunFault::InvalidValue.into()),
+                        }
+                    } else {
+                        result
+                    };
+                    self.push_query_row(
+                        &mut output,
+                        QueryRow {
+                            record,
+                            ..row.clone()
+                        },
+                    )?;
+                    if *first {
+                        break;
+                    }
+                }
+                Ok(output)
+            }
             Operator::Input { input, arguments } if arguments.is_empty() => {
                 let binding = self.plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
                 if !matches!(
@@ -737,16 +795,20 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     /// Materializes only this relation's rows, including the run's writes and removals.
-    fn scan(&mut self, relation: RelationId) -> Step<Vec<QueryRow>> {
+    pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
+        Ok(Value::Array(
+            self.scan(relation, true)?
+                .into_iter()
+                .map(|row| row.record)
+                .collect(),
+        ))
+    }
+
+    fn scan(&mut self, relation: RelationId, references: bool) -> Step<Vec<QueryRow>> {
         let label = self.relation_existence(relation)?;
         self.use_read_label(&label)?;
         let world = self.environment.world;
-        let start = RowKey {
-            relation,
-            id: "cfrow1:0000000000000000000000000000000000000000000000000000000000000000"
-                .parse()
-                .expect("zero row ID"),
-        };
+        let start = RowKey::start(relation);
         let mut rows = Vec::new();
         let snapshot = world
             .rows
@@ -758,7 +820,7 @@ impl<'p> Machine<'p, '_, '_> {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(key).expect("current snapshot row").clone();
                 let occurrence = self.observe_occurrence_order(key)?;
-                let row = self.materialize_row(key, &row, occurrence)?;
+                let row = self.scan_row(key, &row, occurrence, references)?;
                 self.push_query_row(&mut rows, row)?;
             }
         }
@@ -779,16 +841,88 @@ impl<'p> Machine<'p, '_, '_> {
                 self.reserve_query_values(count, 64)?;
                 let row = self.row(&key).expect("current overlay row").clone();
                 let occurrence = self.observe_occurrence_order(&key)?;
-                let row = self.materialize_row(&key, &row, occurrence)?;
+                let row = self.scan_row(&key, &row, occurrence, references)?;
                 self.push_query_row(&mut rows, row)?;
             }
         }
         self.charge_sort(rows.len())?;
+        if let Some(positions) = self.staged_positions(relation)? {
+            for row in &mut rows {
+                let occurrence = Some(positions[&row.id]);
+                row.order = self.query_order(QueryOrder::Scan {
+                    occurrence,
+                    id: row.id,
+                })?;
+            }
+        }
         rows.sort_unstable_by_key(|row| match *row.order {
             QueryOrder::Scan { occurrence, id } => scan_order(occurrence, id),
             _ => unreachable!("scan order"),
         });
         Ok(rows)
+    }
+
+    fn staged_positions(&mut self, relation: RelationId) -> Step<Option<BTreeMap<Id, u64>>> {
+        let mut sequence = None;
+        self.charge(self.changes.len() as u64)?;
+        for i in 0..self.changes.len() {
+            let entry = &self.changes[i];
+            if let crate::plan_exec::Change::Create(key, _)
+            | crate::plan_exec::Change::MoveAfter(key, _) = &entry.change
+                && key.relation == relation
+            {
+                let label = entry.label.clone();
+                self.use_read_label(&label)?;
+                if sequence.is_none() {
+                    let world = self.environment.world;
+                    let count = world
+                        .rows
+                        .range(RowKey::start(relation)..)
+                        .take_while(|(key, _)| key.relation == relation)
+                        .count();
+                    self.charge_sort(count)?;
+                    self.reserve_query_values(count, 128)?;
+                    sequence = Some(world.ordered_keys(relation));
+                }
+                let keys = sequence.as_mut().expect("initialized above");
+                if matches!(self.changes[i].change, crate::plan_exec::Change::Create(..)) {
+                    self.reserve_query_values(1, 128)?;
+                } else {
+                    self.charge(keys.len() as u64)?;
+                }
+                self.changes[i].change.reorder(keys);
+            }
+        }
+        Ok(sequence.map(|keys| {
+            keys.into_iter()
+                .enumerate()
+                .map(|(i, key)| (key.id, i as u64))
+                .collect()
+        }))
+    }
+
+    fn scan_row(
+        &mut self,
+        key: &RowKey,
+        row: &Row,
+        occurrence: Option<u64>,
+        references: bool,
+    ) -> Step<QueryRow> {
+        if !references {
+            return self.materialize_row(key, row, occurrence);
+        }
+        self.use_read_label(&row.existence)?;
+        Ok(QueryRow {
+            id: key.id,
+            record: Datum::new(
+                Value::Reference(crate::plan_exec::Reference::Row(key.clone())),
+                self.operation_label()?,
+            ),
+            order: self.query_order(QueryOrder::Scan {
+                occurrence,
+                id: key.id,
+            })?,
+        })
     }
 
     fn observe_occurrence_order(&mut self, key: &RowKey) -> Step<Option<u64>> {
@@ -1266,7 +1400,9 @@ impl OrderPosition<'_> {
 /// Returns the edges whose rows a local operator consumes.
 fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     match operator {
-        Operator::Lookup { from, .. }
+        Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
+        Operator::Sort { from, .. }
+        | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }
         | Operator::Group { from, .. }

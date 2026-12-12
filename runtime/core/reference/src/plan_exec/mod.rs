@@ -87,6 +87,26 @@ pub fn interpret(
     )
 }
 
+/// Evaluates a verified query against the supplied snapshot and viewer.
+pub fn interpret_query(
+    plan: &ExecutablePlan,
+    query: QueryId,
+    arguments: Vec<Datum>,
+    environment: &Environment<'_>,
+    labels: &mut LabelDictionary,
+    budget: u64,
+) -> Result<Run, PolicyError> {
+    machine::execute(
+        plan,
+        machine::Entry::Query(query),
+        arguments,
+        environment,
+        labels,
+        budget,
+        false,
+    )
+}
+
 /// Runs a handler with arguments in its verified signature order.
 pub fn interpret_handler(
     plan: &ExecutablePlan,
@@ -96,17 +116,14 @@ pub fn interpret_handler(
     labels: &mut LabelDictionary,
     budget: u64,
 ) -> Result<Run, PolicyError> {
-    let function = plan
-        .handlers
-        .get(&handler)
-        .map(|definition| definition.function);
-    interpret(
+    machine::execute(
         plan,
-        function.unwrap_or(FunctionId(u32::MAX)),
+        machine::Entry::Handler(handler),
         arguments,
         environment,
         labels,
         budget,
+        false,
     )
 }
 

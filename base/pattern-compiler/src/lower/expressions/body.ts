@@ -18,11 +18,13 @@ import type {
   Constant,
   ContextValue,
   EffectSummary,
+  EventTarget,
   Exit,
   FieldUse,
   Function as PlanFunction,
   FunctionId,
   FunctionKind,
+  HandlerId,
   Instruction,
   Literal,
   Operation,
@@ -33,6 +35,7 @@ import type {
   TypeId,
   ValueId,
 } from "../../plan/schema.ts";
+import { parameterPath } from "../bindings.ts";
 import { type ExpressionLowerContext, fieldAt, refuse } from "./context.ts";
 import { library, profile, type Shape } from "./profile.ts";
 import {
@@ -49,6 +52,22 @@ export interface FunctionOptions {
   readonly kind?: FunctionKind;
   readonly parameters?: readonly TypeId[];
   readonly result?: TypeId;
+  readonly handler?: HandlerParameters;
+}
+
+/** A handler's flattened state arguments and unforgeable context parameter. */
+export interface HandlerParameters {
+  readonly fields: ReadonlyMap<string, HandlerParameter>;
+  readonly state: ts.ParameterDeclaration | undefined;
+}
+
+/** One typed state binding at the handler's entry. */
+export interface HandlerParameter {
+  readonly parameter?: number;
+  readonly input?: number;
+  readonly field?: FieldUse;
+  readonly collection?: RelationId;
+  readonly writable?: boolean;
 }
 
 /** A value in the slot numbering of its defining block. */
@@ -80,12 +99,15 @@ interface Control {
 
 /** Additional scope used by an operator-generated function. */
 export interface BodyScope {
+  statements(nodes: readonly ts.Statement[]): void;
   expression(node: ts.Expression, expected?: TypeId): Value;
+  condition(node: ts.Expression): Value;
   emit(operation: Operation, type: TypeId): Value;
   literal(literal: Literal, type?: TypeId): Value;
   slot(value: Value): ValueId;
   bind(node: ts.Expression, value: Value): void;
   bindOccurrence(node: ts.Expression, value: Value): void;
+  bindComputation(node: ts.Expression, emit: () => Value): void;
   bindParameter(node: ts.BindingName, value: Value): void;
   member(value: Value, name: string, node: ts.Node): Value;
   mapValues(array: Value, result: TypeId, map: (item: Value) => Value): Value;
@@ -188,7 +210,7 @@ export function buildFunction(
       active,
       body,
     );
-    builder.source(body, captures);
+    builder.source(body, captures, options.handler);
     return builder.finish();
   } finally {
     active.delete(body);
@@ -219,13 +241,25 @@ export function buildExpression(
 class Builder implements BodyScope {
   readonly #root: Frame;
   #frame: Frame;
+  readonly #computations = new Map<ts.Expression, () => Value>();
   readonly #bindings = new Map<ts.Symbol | ts.Expression, Binding>();
   readonly #locals: TypeId[] = [];
   readonly #controls: Control[] = [];
   readonly #calls = new Set<FunctionId>();
   readonly #relations = new Set<number>();
   readonly #queries = new Set<QueryId>();
-  readonly #pointReads = new Map<RelationId, QueryId>();
+  readonly #writtenFields = new Map<string, FieldUse>();
+  readonly #writesThrough = new Map<number, Set<number>>();
+  readonly #createdRows = new Set<RelationId>();
+  readonly #removedRows = new Set<RelationId>();
+  readonly #sends = new Map<HandlerId, EventTarget>();
+  readonly #readsInputs = new Set<number>();
+  #handler?: HandlerParameters;
+  readonly #stateAliases = new Map<
+    ts.ParameterDeclaration,
+    ts.ParameterDeclaration
+  >();
+
   #loopDepth = 0;
   readonly #fields = new Map<string, FieldUse>();
   readonly #through = new Map<number, Set<number>>();
@@ -272,12 +306,18 @@ class Builder implements BodyScope {
   source(
     body: Body,
     captures: readonly { symbol: ts.Symbol; type: TypeId }[],
+    handler?: HandlerParameters,
   ): void {
     const args = this.parameters();
     captures.forEach(({ symbol }, index) =>
       this.#bindings.set(symbol, args[body.parameters.length + index])
     );
-    this.#bindParameters(body, args);
+    this.#handler = handler;
+    if (handler) {
+      const event = body.parameters[0];
+      if (event) this.#bindName(event.name, args[0], true);
+      if (handler.state) this.#bindState(handler.state);
+    } else this.#bindParameters(body, args);
     if (ts.isBlock(body.body)) {
       this.#statements(body.body.statements);
       if (!this.#frame.exit && this.#def(this.#returnType).variant !== "Unit") {
@@ -287,7 +327,9 @@ class Builder implements BodyScope {
         );
       }
     } else {
-      const value = this.expression(body.body, this.#returnType);
+      const value = this.#def(this.#returnType).variant === "Unit"
+        ? (this.expression(body.body), this.literal({ variant: "Unit" }))
+        : this.expression(body.body, this.#returnType);
       this.result(value);
     }
   }
@@ -305,14 +347,14 @@ class Builder implements BodyScope {
         fields: new Set(this.#fields.values()),
         throughParameters: this.#through,
         queries: this.#queries,
-        inputs: new Set(),
+        inputs: this.#readsInputs,
       },
-      writes: new Set(),
-      writesThroughParameters: new Map(),
-      creates: new Set(),
+      writes: new Set(this.#writtenFields.values()),
+      writesThroughParameters: this.#writesThrough,
+      creates: this.#createdRows,
       createsInstances: this.#created,
-      removes: new Set(),
-      sends: new Set(),
+      removes: this.#removedRows,
+      sends: new Set(this.#sends.values()),
       effects: new Set(),
       context: new Set(this.#contextUses.values()),
     };
@@ -379,6 +421,50 @@ class Builder implements BodyScope {
   /** Reads a statically named member using the receiver's declared layout. */
   member(value: Value, name: string, node: ts.Node): Value {
     const base = this.#def(value.type);
+    if (name === "size" && base.variant === "Set") {
+      return this.#numberFromInt(
+        this.emit({ variant: "SetSize", set: this.slot(value) }, this.#int()),
+      );
+    }
+    if (base.variant === "Union") {
+      const result = this.#authored(node);
+      const layout = this.#def(result);
+      return this.#switch(
+        value,
+        result,
+        new Map([...base.cases].map(([tag, payload]) => [tag, () => {
+          if (!fieldAt(this.#context, payload, name)) {
+            return this.#fault("Missing union field.");
+          }
+          const item = this.emit({
+            variant: "UnionGet",
+            union: this.slot(value),
+            tag,
+          }, payload);
+          const field = this.member(item, name, node);
+          if (
+            layout.variant === "Enum" &&
+            this.#def(field.type).variant === "String"
+          ) {
+            const cases = [...layout.cases.values()];
+            const select = (index: number): Value | void => {
+              if (index === cases.length) {
+                return this.#fault("Unknown discriminant.");
+              }
+              const key = cases[index];
+              return this.#if(
+                this.compare(field, this.#string(key), "Equal", node),
+                result,
+                () => this.#string(key, result),
+                () => select(index + 1),
+              );
+            };
+            return select(0);
+          }
+          return this.#coerce(node, field, result);
+        }])),
+      )!;
+    }
     if (name === "length" && base.variant === "Array") {
       const length = this.emit(
         { variant: "ArrayLen", array: this.slot(value) },
@@ -423,7 +509,20 @@ class Builder implements BodyScope {
         ? read
         : this.requireIntegrity(read, declared.requiresIntegrity);
     }
-    if (base.variant === "Row") {
+    if (
+      base.variant === "Row" || value.frame !== this.#root ||
+      value.id >= this.#root.parameters.length || this.#loopDepth ||
+      (this.#kind.variant === "Pure" &&
+        this.#context.relationsForType?.(row).length === 1)
+    ) {
+      if (base.variant !== "Row") {
+        if (
+          value.frame === this.#root && value.id < this.#root.parameters.length
+        ) {
+          this.#referenceEffect(this.#through, value.id, field.fieldId);
+        }
+        value = this.#pointRead(value, row, node);
+      }
       for (const { relation } of this.#context.relationsForType?.(row) ?? []) {
         this.#relations.add(relation);
         this.#fields.set(`${relation}:${field.fieldId}`, {
@@ -432,13 +531,6 @@ class Builder implements BodyScope {
         });
       }
     } else {
-      if (
-        value.frame !== this.#root ||
-        value.id >= this.#root.parameters.length || this.#loopDepth
-      ) {
-        const target = this.#pointRead(value, row, node);
-        return this.member(target, name, node);
-      }
       const fields = this.#through.get(value.id) ?? new Set();
       fields.add(field.fieldId);
       this.#through.set(value.id, fields);
@@ -512,14 +604,34 @@ class Builder implements BodyScope {
       this.#active,
     );
     const id = this.#context.addFunction(functionBody);
-    this.#cover(id, functionBody.effects);
+    const values = [...args, ...captures.map(({ value }) => value)];
+    const effects = functionBody.effects;
+    for (
+      const parameter of new Set([
+        ...effects.reads.throughParameters.keys(),
+        ...effects.writesThroughParameters.keys(),
+      ])
+    ) {
+      const value = values[parameter];
+      if (
+        value.frame === this.#root && value.id < this.#root.parameters.length
+      ) continue;
+      const type = this.#def(value.type);
+      if (type.variant === "Reference" && type.kind.variant === "RowRef") {
+        values[parameter] = this.#pointRead(value, type.kind.rowType, body);
+      }
+    }
+    this.#cover(id, effects, values);
     return this.emit({
       variant: "Call",
       function: id,
-      arguments: [...args, ...captures.map(({ value }) => value)].map((value) =>
-        this.slot(value)
-      ),
+      arguments: values.map((value) => this.slot(value)),
     }, result);
+  }
+
+  /** Keeps a derived operation in its original control-flow arm. */
+  bindComputation(node: ts.Expression, emit: () => Value): void {
+    this.#computations.set(node, emit);
   }
 
   /** Lowers an expression with an optional plan type supplied by its consumer. */
@@ -542,9 +654,15 @@ class Builder implements BodyScope {
         value = this.#requirePresent(value, natural.value);
       }
     } else {
-      value = this.#expression(node, expected);
+      value = this.#computations.get(node)?.() ??
+        this.#expression(node, expected);
     }
     return expected === undefined ? value : this.#coerce(node, value, expected);
+  }
+
+  /** Evaluates an authored expression with JavaScript truthiness. */
+  condition(node: ts.Expression): Value {
+    return this.#truth(this.expression(node), node);
   }
 
   /** Compares two core values, preserving optional absence and reference identity. */
@@ -657,56 +775,110 @@ class Builder implements BodyScope {
     if (source.variant !== "Array") {
       refuse(callback, "Array callback requires an array receiver.", name);
     }
-    const mode = name === "some" || name === "every" || name === "find";
-    const defaultValue = name === "find"
+    const mode = name === "some" || name === "every" ||
+      (name === "find" || name === "findLast");
+    const defaultValue = (name === "find" || name === "findLast")
       ? this.#none(result)
       : mode
       ? this.literal({ variant: "Bool", value: name === "every" })
       : this.emit({ variant: "ArrayNew", elements: [] }, result);
     const local = this.#local(defaultValue.type, defaultValue);
-    this.#iterate(array, source.element, (item, index, control) => {
-      const args = [item, this.#numberFromInt(index), array].slice(
-        0,
-        callback.parameters.length,
-      );
-      const desired = name === "map"
-        ? this.#arrayElement(result, callback)
-        : name === "flatMap"
-        ? result
-        : this.#bool();
-      const computed = this.#inline(callback, args, desired);
-      if (name === "map") {
-        this.#push(this.#load(local), computed);
-      } else if (name === "flatMap") {
-        this.#iterate(
-          computed,
-          this.#arrayElement(result, callback),
-          (entry) => this.#push(this.#load(local), entry),
+    this.#iterate(
+      array,
+      source.element,
+      (item, index, control) => {
+        const args = [item, this.#numberFromInt(index), array].slice(
+          0,
+          callback.parameters.length,
         );
-      } else {
-        const condition = name === "every" ? this.#not(computed) : computed;
-        this.#if(condition, undefined, () => {
-          if (name === "filter") this.#push(this.#load(local), item);
-          else {
-            this.#store(
-              local,
-              name === "find"
-                ? this.#coerce(callback, item, result)
-                : this.literal({ variant: "Bool", value: name === "some" }),
-            );
-            this.#leave(control, "Leave");
-          }
-        }, () => {});
-      }
-    });
+        const desired = name === "map"
+          ? this.#arrayElement(result, callback)
+          : name === "flatMap"
+          ? result
+          : this.#bool();
+        const computed = this.#inline(callback, args, desired);
+        if (name === "map") {
+          this.#push(this.#load(local), computed);
+        } else if (name === "flatMap") {
+          this.#iterate(
+            computed,
+            this.#arrayElement(result, callback),
+            (entry) => this.#push(this.#load(local), entry),
+          );
+        } else {
+          const condition = name === "every" ? this.#not(computed) : computed;
+          this.#if(condition, undefined, () => {
+            if (name === "filter") this.#push(this.#load(local), item);
+            else {
+              this.#store(
+                local,
+                (name === "find" || name === "findLast")
+                  ? this.#coerce(callback, item, result)
+                  : this.literal({ variant: "Bool", value: name === "some" }),
+              );
+              this.#leave(control, "Leave");
+            }
+          }, () => {});
+        }
+      },
+      false,
+      name === "findLast",
+    );
     return this.#load(local);
   }
 
   #expression(node: ts.Expression, expected?: TypeId): Value {
+    if (
+      ts.isNewExpression(node) && ts.isIdentifier(node.expression) &&
+      this.#context.symbols.librarySymbol(
+        symbolAt(this.#context.checker, node.expression),
+      )
+    ) {
+      const checker = this.#context.checker;
+      const args = checker.getTypeArguments(
+        checker.getTypeAtLocation(node) as ts.TypeReference,
+      );
+      const values = node.arguments ?? [];
+      if (
+        node.expression.text === "Map" && args.length === 2 && !values.length
+      ) {
+        const [key, value] = args.map((type) => this.#context.internType(type));
+        return this.emit(
+          { variant: "MapNew", entries: [] },
+          this.#type({ variant: "Map", key, value }),
+        );
+      }
+      if (
+        node.expression.text === "Set" && args.length === 1 &&
+        values.length <= 1
+      ) {
+        const element = this.#context.internType(args[0]);
+        const set = this.emit(
+          { variant: "SetNew", values: [] },
+          this.#type({ variant: "Set", element }),
+        );
+        if (values.length) {
+          this.#iterate(
+            this.expression(values[0], this.#arrayType(element)),
+            element,
+            (item) => {
+              this.emit({
+                variant: "SetAdd",
+                set: this.slot(set),
+                value: this.slot(item),
+              }, set.type);
+            },
+          );
+        }
+        return set;
+      }
+    }
+    const context = this.#contextValue(node);
+    if (context) return context;
+    const state = this.#stateField(node);
+    if (state) return this.#readState(state, node);
     if (ts.isIdentifier(node)) {
       if (this.#undefined(node)) return this.#undefinedValue(expected);
-      const context = this.#contextValue(node);
-      if (context) return context;
       const pattern = this.#context.resolvePattern?.(node);
       if (pattern) {
         return this.emit(
@@ -716,7 +888,14 @@ class Builder implements BodyScope {
       }
       const initial = initializer(this.#context, node);
       if (initial && !ts.isFunctionLike(unwrap(initial))) {
-        return this.expression(initial, expected);
+        const result = this.expression(initial);
+        const type = this.#def(result.type);
+        const checked = this.#context.checker.getTypeAtLocation(node);
+        if (
+          type.variant === "Optional" && !checked.isUnion() &&
+          !(checked.flags & ts.TypeFlags.Undefined)
+        ) return this.#requirePresent(result, type.value);
+        return this.#coerce(node, result, expected ?? result.type);
       }
       refuse(node, `No value binding for \`${node.text}\`.`, node.text);
     }
@@ -808,34 +987,6 @@ class Builder implements BodyScope {
     if (scope === "User" || scope === "Session") {
       refuse(node, "A scoped point read needs a declaration-supplied binding.");
     }
-    let query = this.#pointReads.get(relation);
-    if (query === undefined) {
-      const edge = { node: 0, rowType: row };
-      query = this.#context.addQuery({
-        parameters: [{
-          id: 0,
-          ty: reference.type,
-          source: { variant: "Caller" },
-        }],
-        nodes: [{
-          rowType: row,
-          operator: {
-            variant: "PointRead",
-            relation,
-            reference: { variant: "Parameter", id: 0 },
-          },
-        }],
-        output: edge,
-        viewerDependent: false,
-        inputs: new Set([{ variant: "Relation", relation }]),
-        identity: { variant: "Input", from: 0 },
-        rowSetMode: { variant: "Strict" },
-        evaluation: { variant: "Incremental" },
-        guards: [],
-      });
-      this.#pointReads.set(relation, query);
-    }
-    this.#queries.add(query);
     this.#relations.add(relation);
     const site = this.#context.resolveSiteId(node, "row-member");
     this.#context.recordCollectionRead(site, { variant: "Point" });
@@ -847,14 +998,15 @@ class Builder implements BodyScope {
       otherSpaces: 0,
       firstResultRoundTrips: 0,
     });
-    return this.#requirePresent(
-      this.emit({
-        variant: "Query",
-        query,
-        arguments: [this.slot(reference)],
-        cardinality: { variant: "OptionalRow" },
-      }, this.#optional(row)),
-      row,
+    return this.#resolveRow(reference, relation);
+  }
+
+  /** Checks live membership before using a reference from a computed value. */
+  #resolveRow(value: Value, relation: RelationId): Value {
+    this.#relations.add(relation);
+    return this.emit(
+      { variant: "RowResolve", relation, row: this.slot(value) },
+      value.type,
     );
   }
 
@@ -1185,8 +1337,19 @@ class Builder implements BodyScope {
     }, type);
   }
 
-  #record(node: ts.ObjectLiteralExpression, type: TypeId): Value {
+  #record(
+    node: ts.ObjectLiteralExpression,
+    type: TypeId,
+    statement = false,
+  ): Value {
     const layout = this.#def(type);
+    if (layout.variant === "Union") {
+      const payload = this.#authored(node);
+      if (this.#def(payload).variant === "Union") {
+        refuse(node, "A record must select one union case.");
+      }
+      return this.#coerce(node, this.#record(node, payload), type);
+    }
     if (layout.variant === "Optional") {
       return this.#coerce(node, this.#record(node, layout.value), type);
     }
@@ -1229,17 +1392,22 @@ class Builder implements BodyScope {
       const expected = declared.optional
         ? this.#optional(declared.ty)
         : declared.ty;
-      let value: Value;
-      if (ts.isShorthandPropertyAssignment(property)) {
-        const symbol = this.#context.checker.getShorthandAssignmentValueSymbol(
-          property,
-        );
-        const binding = symbol && this.#bindings.get(symbol);
-        value = binding
-          ? this.#coerce(property, this.#load(binding), expected)
-          : this.expression(property.name, expected);
-      } else value = this.expression(property.initializer, expected);
+      const value = ts.isShorthandPropertyAssignment(property)
+        ? this.#shorthand(property, expected)
+        : this.expression(property.initializer, expected);
       entries.set(field.fieldId, value);
+    }
+    if (statement) {
+      const issuer = fieldAt(this.#context, type, "issuer");
+      if (!issuer || entries.has(issuer.fieldId)) {
+        refuse(node, "A statement issuer must come from the event context.");
+      }
+      const value = { variant: "Principal" } as const;
+      this.#contextUses.set(value.variant, value);
+      entries.set(
+        issuer.fieldId,
+        this.emit({ variant: "Context", value }, issuer.typeId),
+      );
     }
     for (const [id, field] of layout.fields) {
       const value = entries.get(id);
@@ -1258,6 +1426,22 @@ class Builder implements BodyScope {
         value: this.slot(value),
       })),
     }, type);
+  }
+
+  #shorthand(
+    property: ts.ShorthandPropertyAssignment,
+    expected: TypeId,
+  ): Value {
+    const symbol = this.#context.checker.getShorthandAssignmentValueSymbol(
+      property,
+    );
+    const binding = symbol && this.#bindings.get(symbol);
+    if (!binding) return this.expression(property.name, expected);
+    const value = this.#load(binding);
+    const type = this.#def(value.type);
+    return type.variant === "Optional" && type.value === expected
+      ? this.#requirePresent(value, expected)
+      : this.#coerce(property, value, expected);
   }
 
   #access(node: Member, expected?: TypeId): Value {
@@ -1345,8 +1529,8 @@ class Builder implements BodyScope {
     const token = node.operatorToken.kind;
     const update = compound.get(token);
     if (token === ts.SyntaxKind.EqualsToken || update !== undefined) {
-      const target = this.#assignmentTarget(node.left);
-      const prior = update === undefined ? undefined : this.#load(target);
+      const target = this.#writeTarget(node.left);
+      const prior = update === undefined ? undefined : target.read();
       const right = this.expression(
         node.right,
         token === ts.SyntaxKind.EqualsToken ? target.type : undefined,
@@ -1354,7 +1538,7 @@ class Builder implements BodyScope {
       const value = prior
         ? this.#arithmetic(prior, right, update!, node)
         : right;
-      this.#store(target, value);
+      target.write(value);
       return value;
     }
     if (token === ts.SyntaxKind.QuestionQuestionToken) {
@@ -1379,7 +1563,12 @@ class Builder implements BodyScope {
       const left = this.expression(node.left);
       const result = expected ?? this.#authored(node);
       const condition = this.#truth(left, node.left);
-      const skip = () => this.#coerce(node.left, left, result);
+      const leftDef = this.#def(left.type);
+      const skip = () =>
+        token === ts.SyntaxKind.BarBarToken && leftDef.variant === "Optional" &&
+          leftDef.value === result
+          ? this.#requirePresent(left, result)
+          : this.#coerce(node.left, left, result);
       const right = () => this.expression(node.right, result);
       const and = token === ts.SyntaxKind.AmpersandAmpersandToken;
       return this.#if(
@@ -1449,7 +1638,9 @@ class Builder implements BodyScope {
     ) {
       refuse(
         node,
-        "Arithmetic requires two operands of one supported numeric type.",
+        `Arithmetic requires two operands of one supported numeric type, received ${type.variant} and ${
+          this.#def(right.type).variant
+        }.`,
       );
     }
     if (type.variant === "Int" && op === "Power") {
@@ -1468,8 +1659,8 @@ class Builder implements BodyScope {
     if (
       op === ts.SyntaxKind.PlusPlusToken || op === ts.SyntaxKind.MinusMinusToken
     ) {
-      const target = this.#assignmentTarget(node.operand);
-      const prior = this.#load(target);
+      const target = this.#writeTarget(node.operand);
+      const prior = target.read();
       const one = this.#def(prior.type).variant === "Int"
         ? this.literal({ variant: "Int", value: 1n })
         : this.literal({ variant: "Number", value: 1 });
@@ -1481,7 +1672,7 @@ class Builder implements BodyScope {
           : ts.SyntaxKind.MinusToken,
         node,
       );
-      this.#store(target, value);
+      target.write(value);
       return ts.isPrefixUnaryExpression(node) ? value : prior;
     }
     if (op === ts.SyntaxKind.MinusToken && ts.isBigIntLiteral(node.operand)) {
@@ -1570,6 +1761,21 @@ class Builder implements BodyScope {
       const unavailable = matches(0);
       return name === "isReady" ? this.#not(unavailable) : unavailable;
     }
+    if (name === "embed" && node.arguments.length === 1) {
+      const request = node.arguments[0];
+      const type = this.#context.checker.getTypeAtLocation(request);
+      const field = type.getProperty("sink");
+      const sink = field && this.#context.checker.getTypeOfSymbol(field);
+      if (!sink?.isStringLiteral() || !sink.value || sink.value === "numbers") {
+        refuse(node, "Embedding requires a named sink.");
+      }
+      const text = this.member(this.expression(request), "text", request);
+      return this.emit({
+        variant: "Embedding",
+        sink: sink.value,
+        text: this.slot(text),
+      }, this.#authored(node));
+    }
     if (name === "toVector" && node.arguments.length === 1) {
       const numbers = this.expression(
         node.arguments[0],
@@ -1602,11 +1808,69 @@ class Builder implements BodyScope {
     ) {
       return this.#patternCall(node, callee, false, expected);
     }
+    const send = this.#kind.variant === "Handler" &&
+      this.#context.resolveSend?.(callee);
+    if (send) {
+      const layout = this.#def(send.event);
+      if (layout.variant !== "Row") {
+        throw new TypeError("Invalid handler event layout.");
+      }
+      if (
+        node.arguments.length > 1 ||
+        (!node.arguments.length && layout.fields.size)
+      ) {
+        refuse(node, "Supply one event record matching the bound handler.");
+      }
+      const supplied = node.arguments[0];
+      const event =
+        !supplied || !layout.fields.size && this.#undefined(supplied)
+          ? this.emit({ variant: "RecordNew", fields: [] }, send.event)
+          : this.expression(supplied, send.event);
+      this.#sends.set(send.handler, {
+        variant: "Handler",
+        handler: send.handler,
+      });
+      this.#effect(() => ({
+        variant: "Send",
+        handler: send.handler,
+        event: this.slot(event),
+      }));
+      return this.literal({ variant: "Unit" });
+    }
     const body = bodyOf(this.#context.checker, callee);
     const args = node.arguments;
     if (body) {
       if (args.length !== body.parameters.length) {
         refuse(node, "A helper needs one argument for each parameter.");
+      }
+      const aliases = args.map((argument) => this.#stateParameter(argument));
+      if (aliases.some(Boolean) || this.#capturesState(body.body)) {
+        if (this.#active.has(body)) {
+          refuse(
+            node,
+            "A recursive state helper requires a declared recursive call contract.",
+          );
+        }
+        this.#active.add(body);
+        body.parameters.forEach((parameter, index) => {
+          const state = aliases[index];
+          if (state) this.#stateAliases.set(parameter, state);
+        });
+        try {
+          const sig = this.#context.checker.getSignatureFromDeclaration(body)!;
+          const result = this.#context.internType(
+            this.#context.checker.getReturnTypeOfSignature(sig),
+          );
+          const values = args.map((argument, index) =>
+            aliases[index] ? undefined : this.expression(argument)
+          );
+          return this.#inline(body, values, result);
+        } finally {
+          this.#active.delete(body);
+          body.parameters.forEach((parameter) =>
+            this.#stateAliases.delete(parameter)
+          );
+        }
       }
       const types = signature(this.#context, body, {});
       return this.callBody(
@@ -1659,7 +1923,7 @@ class Builder implements BodyScope {
     }
     const variant = name === "issuer"
       ? "Principal"
-      : name === "time"
+      : name === "time" || name === "utcDay"
       ? "Time"
       : name === "random"
       ? "Random"
@@ -1673,10 +1937,23 @@ class Builder implements BodyScope {
     }
     const value: ContextValue = { variant };
     this.#contextUses.set(variant, value);
-    return this.emit(
+    const ambient = this.emit(
       { variant: "Context", value },
       variant === "Random" ? this.#number() : this.#type({ variant }),
     );
+    if (variant !== "Time") return ambient;
+    const seconds = this.emit({
+      variant: "ContextNumber",
+      value: this.slot(ambient),
+    }, this.#number());
+    if (name !== "utcDay") return seconds;
+    const day = this.#arithmetic(
+      seconds,
+      this.literal({ variant: "Number", value: 86_400 }),
+      ts.SyntaxKind.SlashToken,
+      node,
+    );
+    return this.#lib(library.get("Math.floor")!.id, [day], this.#number());
   }
 
   #patternCall(
@@ -1774,6 +2051,157 @@ class Builder implements BodyScope {
       key.startsWith("NumberConstructor.") ||
       key.startsWith("ObjectConstructor.");
     const args = node.arguments;
+    const collection = this.#stateField(callee.expression)?.collection;
+    if (collection !== undefined) {
+      if (key === "Array.push" || key === "Collection.push") {
+        return this.#insertRows(node, collection);
+      }
+      if (
+        (key === "Collection.remove" && args.length === 1) ||
+        (key === "Collection.moveAfter" && args.length === 2)
+      ) {
+        return this.#editRow(node, collection, args[0], args[1]);
+      }
+      if (key.startsWith("Collection.")) {
+        refuse(
+          node,
+          "This ordering edit needs a verified occurrence reference and an occurrence-order column.",
+          name,
+        );
+      }
+    }
+    if (key === "ArrayConstructor.from" && args.length === 1) {
+      const set = this.expression(args[0]);
+      const type = this.#def(set.type);
+      if (type.variant === "Set") {
+        return this.emit(
+          { variant: "SetValues", set: this.slot(set) },
+          this.#arrayType(type.element),
+        );
+      }
+      refuse(node, "Array.from requires a local set.");
+    }
+    if (key === "Map.get" || key === "Map.set" || key === "Set.has") {
+      const base = receiver ?? this.expression(callee.expression);
+      const type = this.#def(base.type);
+      if (
+        type.variant === "Map" && args.length === (key === "Map.set" ? 2 : 1)
+      ) {
+        const entry = {
+          map: this.slot(base),
+          key: this.slot(this.expression(args[0], type.key)),
+        };
+        return key === "Map.get"
+          ? this.emit(
+            { variant: "MapGet", ...entry },
+            this.#optional(type.value),
+          )
+          : this.emit({
+            variant: "MapSet",
+            ...entry,
+            value: this.slot(this.expression(args[1], type.value)),
+          }, base.type);
+      }
+      if (type.variant === "Set" && args.length === 1) {
+        return this.emit({
+          variant: "SetHas",
+          set: this.slot(base),
+          value: this.slot(this.expression(args[0], type.element)),
+        }, this.#bool());
+      }
+      refuse(node, "Invalid local collection operation.");
+    }
+    if (key === "Writable.get" || key === "Writable.set") {
+      const reference = receiver ?? this.expression(callee.expression);
+      const definition = this.#def(reference.type);
+      if (
+        definition.variant !== "Reference" ||
+        definition.kind.variant !== "Writable" ||
+        reference.frame !== this.#root ||
+        reference.id >= this.#root.parameters.length
+      ) {
+        refuse(node, "A writable field needs an authenticated entry binding.");
+      }
+      const { rowType, field } = definition.kind;
+      const row = this.#def(rowType);
+      if (row.variant !== "Row") throw new TypeError("Invalid writable row.");
+      const declared = row.fields.get(field)!;
+      const type = declared.optional
+        ? this.#optional(declared.ty)
+        : declared.ty;
+      if (key === "Writable.get" && args.length === 0) {
+        this.#referenceEffect(this.#through, reference.id, field);
+        const value = this.emit({
+          variant: "FieldGet",
+          reference: this.slot(reference),
+        }, type);
+        return declared.requiresIntegrity === undefined
+          ? value
+          : this.requireIntegrity(value, declared.requiresIntegrity);
+      }
+      if (
+        key === "Writable.set" && args.length === 1 &&
+        this.#kind.variant === "Handler"
+      ) {
+        const value = this.expression(args[0], type);
+        this.#referenceEffect(this.#writesThrough, reference.id, field);
+        this.#effect(() => ({
+          variant: "FieldSet",
+          reference: this.slot(reference),
+          value: this.slot(value),
+        }));
+        return this.literal({ variant: "Unit" });
+      }
+      refuse(
+        node,
+        "Expected get() or a handler set(value) on a writable field.",
+      );
+    }
+    if (
+      key === "ObjectConstructor.assign" && args.length > 1 &&
+      !ts.isObjectLiteralExpression(unwrap(args[0])) &&
+      this.#kind.variant === "Handler"
+    ) {
+      const target = this.expression(args[0]);
+      const type = this.#def(target.type);
+      if (type.variant === "Reference" && type.kind.variant === "RowRef") {
+        const updates = args.slice(1).flatMap((arg) => {
+          const patch = unwrap(arg);
+          if (!ts.isObjectLiteralExpression(patch)) {
+            refuse(
+              arg,
+              "A stored row patch requires a statically known object literal.",
+              "Object.assign",
+            );
+          }
+          return patch.properties.map((property) => {
+            if (
+              !ts.isPropertyAssignment(property) &&
+              !ts.isShorthandPropertyAssignment(property)
+            ) {
+              refuse(
+                property,
+                "A row patch requires explicit field and value pairs.",
+                "Object.assign",
+              );
+            }
+            const name = nameOf(property.name);
+            if (name === undefined) {
+              refuse(property, "A patch field needs a static name.");
+            }
+            const write = this.#rowWriteTarget(target, name, property);
+            return {
+              write,
+              value: ts.isPropertyAssignment(property)
+                ? this.expression(property.initializer, write.type)
+                : this.#shorthand(property, write.type),
+            };
+          });
+        });
+        updates.forEach(({ write, value }) => write.write(value));
+        return target;
+      }
+    }
     if (key.startsWith("Array.")) {
       const array = receiver ?? this.expression(callee.expression);
       const element = this.#arrayElement(array.type, node);
@@ -1824,6 +2252,23 @@ class Builder implements BodyScope {
           () => position,
         )!;
         return this.arrayIndex(array, index, this.#optional(element), true);
+      }
+      if (
+        name === "includes" && args.length === 1 &&
+        this.#def(element).variant === "Reference"
+      ) {
+        const value = this.expression(args[0], element);
+        const found = this.#local(
+          this.#bool(),
+          this.literal({ variant: "Bool", value: false }),
+        );
+        this.#iterate(array, element, (item, _, loop) => {
+          this.#if(this.compare(item, value, "Equal", node), undefined, () => {
+            this.#store(found, this.literal({ variant: "Bool", value: true }));
+            this.#leave(loop, "Leave");
+          }, () => {});
+        });
+        return this.#load(found);
       }
       if (name === "pop" && !args.length) {
         return this.emit(
@@ -1883,7 +2328,10 @@ class Builder implements BodyScope {
             this.#active,
           );
           const id = this.#context.addFunction(fn);
-          this.#cover(id, fn.effects);
+          this.#cover(id, fn.effects, [
+            ...Array<Value | undefined>(2),
+            ...captures.map(({ value }) => value),
+          ], element);
           const copy = name === "sort" ? array : this.emit({
             variant: "ArraySlice",
             array: this.slot(array),
@@ -1919,7 +2367,8 @@ class Builder implements BodyScope {
       }
       if (
         name &&
-        ["map", "flatMap", "filter", "some", "every", "find"].includes(name)
+        ["map", "flatMap", "filter", "some", "every", "find", "findLast"]
+          .includes(name)
       ) {
         const callback = args.length === 1 &&
           bodyOf(this.#context.checker, args[0]);
@@ -1928,7 +2377,7 @@ class Builder implements BodyScope {
         }
         const result = name === "filter"
           ? array.type
-          : name === "find"
+          : (name === "find" || name === "findLast")
           ? this.#optional(element)
           : name === "some" || name === "every"
           ? this.#bool()
@@ -2150,12 +2599,38 @@ class Builder implements BodyScope {
     }, this.#int());
   }
 
-  #bindParameters(body: Body, args: readonly Value[]): void {
+  /** Captures scalar state at parameter binding time. Collections remain live. */
+  #bindState(parameter: ts.ParameterDeclaration): void {
+    if (ts.isIdentifier(parameter.name)) return;
+    if (!ts.isObjectBindingPattern(parameter.name)) {
+      refuse(parameter, "Expected named state members.");
+    }
+    for (const element of parameter.name.elements) {
+      const key = element.propertyName ?? element.name;
+      const name = ts.isIdentifier(key) || ts.isStringLiteralLike(key)
+        ? key.text
+        : undefined;
+      const field = name && this.#handler!.fields.get(name);
+      if (!field || element.dotDotDotToken || element.initializer) {
+        refuse(element, "Expected a fixed state member without a default.");
+      }
+      if (field.collection === undefined) {
+        this.#bindName(element.name, this.#readState(field, element), true);
+      }
+    }
+  }
+
+  #bindParameters(body: Body, args: readonly (Value | undefined)[]): void {
     body.parameters.forEach((parameter, index) => {
-      if (parameter.initializer || parameter.dotDotDotToken || !args[index]) {
+      if (this.#stateAliases.has(parameter)) {
+        this.#bindState(parameter);
+        return;
+      }
+      const value = args[index];
+      if (parameter.initializer || parameter.dotDotDotToken || !value) {
         refuse(parameter, "Expected a fixed parameter without a default.");
       }
-      this.#bindName(parameter.name, args[index], true);
+      this.#bindName(parameter.name, value, true);
     });
   }
 
@@ -2237,11 +2712,311 @@ class Builder implements BodyScope {
     return assigned;
   }
 
+  #capturesState(node: ts.Node): boolean {
+    if (!this.#handler?.state) return false;
+    return ts.isExpression(node) && this.#stateParameter(node) !== undefined ||
+      (ts.forEachChild(
+        node,
+        (child) => this.#capturesState(child) || undefined,
+      ) ?? false);
+  }
+
+  #stateParameter(node: ts.Expression): ts.ParameterDeclaration | undefined {
+    const state = this.#handler?.state;
+    if (!state) return;
+    const checker = this.#context.checker;
+    if (parameterPath(checker, node, state)?.length === 0) return state;
+    for (const [alias, target] of this.#stateAliases) {
+      if (parameterPath(checker, node, alias)?.length === 0) return target;
+    }
+  }
+
+  #stateField(node: ts.Expression): HandlerParameter | undefined {
+    const handler = this.#handler;
+    if (!handler) return;
+    const checker = this.#context.checker;
+    const path = parameterPath(checker, node, handler.state) ??
+      [...this.#stateAliases.keys()].map((alias) =>
+        parameterPath(checker, node, alias)
+      ).find((path) => path !== undefined);
+    return path?.length === 1 ? handler.fields.get(path[0]) : undefined;
+  }
+
+  #readState(state: HandlerParameter, node: ts.Node): Value {
+    if (state.collection !== undefined) {
+      const relation = state.collection;
+      const def = this.#context.relationDef?.(relation);
+      if (def?.source.variant !== "Stored") {
+        refuse(node, "Expected a stored relation.");
+      }
+      this.#relations.add(relation);
+      const site = this.#context.resolveSiteId(node, "scan");
+      this.#context.recordCollectionRead(site, { variant: "Set" });
+      this.#context.recordWork(site, {
+        rowsReturned: true,
+        changesSinceRead: false,
+        relationsScanned: new Set([relation]),
+        referenceHops: 0,
+        otherSpaces: 0,
+        firstResultRoundTrips: 0,
+      });
+      return this.emit(
+        { variant: "RowScan", relation },
+        this.#arrayType(
+          this.#type({
+            variant: "Reference",
+            kind: { variant: "RowRef", rowType: def.rowType },
+          }),
+        ),
+      );
+    }
+    if (state.parameter === undefined) {
+      refuse(node, "Missing handler state binding.");
+    }
+    const value = this.parameters()[state.parameter];
+    if (state.input !== undefined) this.#readsInputs.add(state.input);
+    if (!state.writable) return value;
+    const ref = this.#def(value.type);
+    if (ref.variant !== "Reference" || ref.kind.variant !== "Writable") {
+      throw new TypeError("Invalid writable state argument.");
+    }
+    const { rowType, field } = ref.kind;
+    const row = this.#def(rowType);
+    if (row.variant !== "Row") throw new TypeError("Invalid writable row.");
+    const definition = row.fields.get(field)!;
+    const type = definition.optional
+      ? this.#optional(definition.ty)
+      : definition.ty;
+    this.#referenceEffect(this.#through, state.parameter, field);
+    const read = this.emit(
+      { variant: "FieldGet", reference: this.slot(value) },
+      type,
+    );
+    return definition.requiresIntegrity === undefined
+      ? read
+      : this.requireIntegrity(read, definition.requiresIntegrity);
+  }
+
+  #referenceEffect(
+    summary: Map<number, Set<number>>,
+    parameter: number,
+    field: number,
+  ): void {
+    const fields = summary.get(parameter) ?? new Set();
+    fields.add(field);
+    summary.set(parameter, fields);
+  }
+
+  #writeTarget(node: ts.Expression) {
+    const target = unwrap(node);
+    if (isMember(target)) {
+      if (this.#kind.variant !== "Handler") {
+        refuse(node, "Only a handler can write stored fields.");
+      }
+      const state = this.#stateField(target);
+      if (state) {
+        if (!state.writable || state.parameter === undefined) {
+          refuse(node, "This state member has no writable field reference.");
+        }
+        const parameter = state.parameter;
+        const reference = this.parameters()[parameter];
+        const ref = this.#def(reference.type);
+        if (ref.variant !== "Reference" || ref.kind.variant !== "Writable") {
+          throw new TypeError("Invalid writable state argument.");
+        }
+        const { rowType, field } = ref.kind;
+        const row = this.#def(rowType);
+        if (row.variant !== "Row") throw new TypeError("Invalid writable row.");
+        const declared = row.fields.get(field)!;
+        return {
+          type: declared.optional ? this.#optional(declared.ty) : declared.ty,
+          read: () => this.#readState(state, node),
+          write: (value: Value) => {
+            this.#referenceEffect(this.#writesThrough, parameter, field);
+            this.#effect(() => ({
+              variant: "FieldSet",
+              reference: this.slot(reference),
+              value: this.slot(value),
+            }));
+          },
+        };
+      }
+      const name = memberKey(target, this.#context.checker);
+      if (name === undefined) {
+        refuse(node, "A written field needs a static name.");
+      }
+      return this.#rowWriteTarget(
+        this.expression(target.expression),
+        name,
+        node,
+      );
+    }
+    const binding = this.#assignmentTarget(node);
+    return {
+      type: binding.type,
+      read: () => this.#load(binding),
+      write: (value: Value) => this.#store(binding, value),
+    };
+  }
+
+  #rowWriteTarget(reference: Value, name: string, node: ts.Node) {
+    const type = this.#def(reference.type);
+    if (type.variant !== "Reference" || type.kind.variant !== "RowRef") {
+      refuse(node, "This assignment requires a writable row reference.");
+    }
+    const row = type.kind.rowType;
+    const field = fieldAt(this.#context, row, name);
+    if (!field) refuse(node, `No declared row field named ${name}.`);
+    const direct = reference.frame === this.#root &&
+      reference.id < this.#root.parameters.length && !this.#loopDepth;
+    if (!direct) {
+      const targets = this.#context.relationsForType?.(row) ?? [];
+      if (targets.length !== 1) {
+        refuse(node, "A computed row write needs one stored relation.");
+      }
+      const relation = targets[0].relation;
+      reference = this.#resolveRow(reference, relation);
+      this.#writtenFields.set(`${relation}:${field.fieldId}`, {
+        relation,
+        field: field.fieldId,
+      });
+    }
+    return {
+      type: field.optional ? this.#optional(field.typeId) : field.typeId,
+      read: () => this.member(reference, name, node),
+      write: (value: Value) => {
+        if (direct) {
+          this.#referenceEffect(
+            this.#writesThrough,
+            reference.id,
+            field.fieldId,
+          );
+        }
+        this.#effect(() => ({
+          variant: "RowSet",
+          row: this.slot(reference),
+          field: field.fieldId,
+          value: this.slot(value),
+        }));
+      },
+    };
+  }
+
+  #effect(operation: () => Operation): void {
+    // Keep the resultless instruction last so both slot readers agree.
+    const type = this.#unit();
+    const { arm } = this.#arm(type, () => {
+      const unit = this.literal({ variant: "Unit" });
+      this.#frame.instructions.push({
+        result: undefined,
+        operation: operation(),
+      });
+      return unit;
+    });
+    this.emit({ variant: "Block", arm }, type);
+  }
+
+  #insertRows(node: ts.CallExpression, relation: RelationId): Value {
+    if (this.#kind.variant !== "Handler") {
+      refuse(node, "Only a handler can allocate a stored row.");
+    }
+    const definition = this.#context.relationDef?.(relation);
+    if (!definition || definition.source.variant !== "Stored") {
+      refuse(node, "This collection has no stored allocation target.", "push");
+    }
+    if (
+      !ts.isExpressionStatement(node.parent) && !ts.isArrowFunction(node.parent)
+    ) {
+      refuse(
+        node,
+        "Using the length returned by stored push requires a read of the updated collection.",
+        "push",
+      );
+    }
+    // Evaluate every argument before applying the first insertion.
+    const rows = node.arguments.map((argument) => {
+      const value = unwrap(argument);
+      if (!ts.isObjectLiteralExpression(value)) {
+        refuse(argument, "Stored push requires a new row literal.", "push");
+      }
+      return {
+        value,
+        record: this.#record(
+          value,
+          definition.rowType,
+          definition.kind.variant === "Statement",
+        ),
+      };
+    });
+    for (const { value, record } of rows) {
+      const site = this.#context.resolveSiteId(value, "row-create");
+      this.#createdRows.add(relation);
+      this.emit(
+        {
+          variant: "RowCreate",
+          relation,
+          site,
+          record: this.slot(record),
+        },
+        this.#type({
+          variant: "Reference",
+          kind: { variant: "RowRef", rowType: definition.rowType },
+        }),
+      );
+    }
+    return this.literal({ variant: "Unit" });
+  }
+
+  #editRow(
+    node: ts.CallExpression,
+    relation: RelationId,
+    argument: ts.Expression,
+    anchor?: ts.Expression,
+  ): Value {
+    if (this.#kind.variant !== "Handler") {
+      refuse(node, "Only a handler can edit a stored collection.");
+    }
+    const row = (arg: ts.Expression) => {
+      const value = this.expression(arg);
+      const type = this.#def(value.type);
+      if (
+        type.variant !== "Reference" || type.kind.variant !== "RowRef" ||
+        this.#context.relationDef?.(relation)?.rowType !== type.kind.rowType ||
+        this.#context.relationsForType?.(type.kind.rowType).length !== 1
+      ) {
+        refuse(arg, "Expected a row reference to the stored collection.");
+      }
+      return this.#resolveRow(value, relation);
+    };
+    const reference = row(argument);
+    // Reordering removes a membership and restores it at the new position.
+    this.#removedRows.add(relation);
+    if (anchor) {
+      const previous = row(anchor);
+      this.#effect(() => ({
+        variant: "RowMoveAfter",
+        row: this.slot(reference),
+        previous: this.slot(previous),
+      }));
+    } else {
+      this.#effect(() => ({ variant: "RowRemove", row: this.slot(reference) }));
+    }
+    return this.literal({ variant: "Unit" });
+  }
+
   #assignmentTarget(node: ts.Expression): Extract<Binding, { local: number }> {
     const name = unwrap(node);
     const symbol = ts.isIdentifier(name)
       ? symbolAt(this.#context.checker, name)
       : undefined;
+    if (
+      symbol?.valueDeclaration && ts.isBindingElement(symbol.valueDeclaration)
+    ) {
+      refuse(
+        node,
+        "Assign to the field through its row and keep the destructured binding read-only.",
+      );
+    }
     const binding = symbol && this.#bindings.get(symbol);
     if (!binding || !("local" in binding)) {
       refuse(node, "This assignment requires a mutable local slot.");
@@ -2260,21 +3035,11 @@ class Builder implements BodyScope {
     if (binding.type !== value.type) {
       refuse(this.#node, "A local assignment changed its slot type.");
     }
-    // A resultless instruction occupies a verifier slot and has no
-    // interpreter value. Keep it last in a block with a typed result.
-    const { arm } = this.#arm(this.#unit(), () => {
-      const unit = this.literal({ variant: "Unit" });
-      this.#frame.instructions.push({
-        operation: {
-          variant: "LocalSet",
-          local: binding.local,
-          value: this.slot(value),
-        },
-        result: undefined,
-      });
-      return unit;
-    });
-    this.emit({ variant: "Block", arm }, this.#unit());
+    this.#effect(() => ({
+      variant: "LocalSet",
+      local: binding.local,
+      value: this.slot(value),
+    }));
   }
 
   #load(binding: Binding): Value {
@@ -2305,7 +3070,12 @@ class Builder implements BodyScope {
     }));
   }
 
-  #cover(id: FunctionId, effects: EffectSummary): void {
+  #cover(
+    id: FunctionId,
+    effects: EffectSummary,
+    args?: readonly (Value | undefined)[],
+    element?: TypeId,
+  ): void {
     this.#calls.add(id);
     effects.reads.queries.forEach((query) => this.#queries.add(query));
     effects.reads.relations.forEach((relation) =>
@@ -2314,39 +3084,60 @@ class Builder implements BodyScope {
     effects.reads.fields.forEach((field) =>
       this.#fields.set(`${field.relation}:${field.field}`, field)
     );
-    for (const fields of effects.reads.throughParameters.values()) {
-      for (const [index, type] of this.#root.parameters.entries()) {
-        for (const field of fields) {
-          if (!this.#hasReferenceField(type, field)) continue;
-          const declared = this.#through.get(index) ?? new Set();
-          declared.add(field);
-          this.#through.set(index, declared);
+    for (
+      const [declared, uses] of [
+        [this.#through, effects.reads.throughParameters],
+        [this.#writesThrough, effects.writesThroughParameters],
+      ] as const
+    ) {
+      for (const [parameter, fields] of uses) {
+        const arg = args?.[parameter];
+        if (
+          arg && arg.frame === this.#root &&
+          arg.id < this.#root.parameters.length
+        ) {
+          for (const field of fields) {
+            this.#referenceEffect(declared, arg.id, field);
+          }
+        } else if (fields.size) {
+          const targetType = arg?.type ?? element;
+          const type = targetType === undefined
+            ? undefined
+            : this.#def(targetType);
+          const targets =
+            type?.variant === "Reference" && type.kind.variant === "RowRef"
+              ? this.#context.relationsForType?.(type.kind.rowType)
+              : undefined;
+          if (targets?.length !== 1) {
+            refuse(
+              this.#node,
+              "A computed helper argument needs one stored relation.",
+            );
+          }
+          const { relation } = targets[0];
+          const uses = declared === this.#through
+            ? this.#fields
+            : this.#writtenFields;
+          if (declared === this.#through) this.#relations.add(relation);
+          for (const field of fields) {
+            uses.set(`${relation}:${field}`, { relation, field });
+          }
         }
       }
+    }
+    effects.reads.inputs.forEach((input) => this.#readsInputs.add(input));
+    effects.writes.forEach((field) =>
+      this.#writtenFields.set(`${field.relation}:${field.field}`, field)
+    );
+    effects.creates.forEach((relation) => this.#createdRows.add(relation));
+    effects.removes.forEach((relation) => this.#removedRows.add(relation));
+    for (const target of effects.sends) {
+      if (target.variant === "Handler") this.#sends.set(target.handler, target);
     }
     effects.createsInstances.forEach((site) => this.#created.add(site));
     effects.context.forEach((context) =>
       this.#contextUses.set(context.variant, context)
     );
-  }
-
-  #hasReferenceField(
-    id: TypeId,
-    field: number,
-    seen = new Set<TypeId>(),
-  ): boolean {
-    if (seen.has(id)) return false;
-    seen.add(id);
-    const def = this.#def(id);
-    switch (def.variant) {
-      case "Reference": {
-        if (def.kind.variant !== "RowRef") return false;
-        const row = this.#def(def.kind.rowType);
-        return row.variant === "Row" && row.fields.has(field);
-      }
-      default:
-        return false;
-    }
   }
 
   #frameValue(frame: Frame, id: number): Value | undefined {
@@ -2494,9 +3285,13 @@ class Builder implements BodyScope {
     return result;
   }
 
-  #inline(body: Body, args: readonly Value[], type: TypeId): Value {
+  #inline(
+    body: Body,
+    args: readonly (Value | undefined)[],
+    type: TypeId,
+  ): Value {
     signature(this.#context, body, {
-      parameters: args.map(({ type }) => type),
+      parameters: args.flatMap((arg) => arg ? [arg.type] : []),
       result: type,
     });
     if (!ts.isBlock(body.body)) {
@@ -2596,6 +3391,7 @@ class Builder implements BodyScope {
     element: TypeId,
     run: (item: Value, index: Value, loop: Frame) => void,
     liveLength = false,
+    reverse = false,
   ): void {
     const length = () =>
       this.emit(
@@ -2616,7 +3412,20 @@ class Builder implements BodyScope {
         this.#node,
       );
       this.#if(proceed, undefined, () => {
-        const item = this.arrayIndex(array, index, element);
+        const position = reverse
+          ? this.#arithmetic(
+            this.#arithmetic(
+              initialLength!,
+              this.literal({ variant: "Int", value: 1n }),
+              ts.SyntaxKind.MinusToken,
+              this.#node,
+            ),
+            index,
+            ts.SyntaxKind.MinusToken,
+            this.#node,
+          )
+          : index;
+        const item = this.arrayIndex(array, position, element);
         this.#store(
           cursor,
           this.#arithmetic(
@@ -2626,9 +3435,14 @@ class Builder implements BodyScope {
             this.#node,
           ),
         );
-        run(item, index, loop);
+        run(item, position, loop);
       }, () => this.#leave(loop, "Leave"));
     });
+  }
+
+  /** Executes local collection folds in declaration order. */
+  statements(nodes: readonly ts.Statement[]): void {
+    this.#statements(nodes);
   }
 
   #statements(nodes: readonly ts.Statement[]): void {
@@ -2657,6 +3471,11 @@ class Builder implements BodyScope {
       }
       return;
     }
+    if (
+      !mutable && ts.isIdentifier(node.name) &&
+      this.#kind.variant === "Handler" &&
+      this.#context.resolveSend?.(node.initializer)
+    ) return;
     const desired = node.type ? this.#authored(node) : undefined;
     const value = this.expression(node.initializer, desired);
     this.#bindName(node.name, value, mutable);

@@ -1984,6 +1984,66 @@ fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
 }
 
 #[test]
+fn resolving_a_live_input_row_keeps_its_write_contract() {
+    let mut plan = fixture();
+    let caller = &mut plan.functions[0];
+    caller.effects.reads.relations.insert(RELATION);
+    caller.effects.writes.insert(FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    });
+    caller
+        .effects
+        .writes_through_parameters
+        .insert(REF_PARAM, BTreeSet::from([FIELD]));
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    caller.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::RowResolve {
+                relation: RELATION,
+                row: ValueId(1),
+            },
+        ),
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(3),
+                field: FIELD,
+                value: ValueId(4),
+            },
+        ),
+    ];
+    mutation(&plan, UndeclaredReferenceWrite, |changed| {
+        changed.functions[0]
+            .effects
+            .writes_through_parameters
+            .clear();
+        changed
+            .handlers
+            .get_mut(&HANDLE)
+            .unwrap()
+            .effects
+            .writes_through_parameters
+            .clear();
+    });
+    mutation(&plan, UndeclaredReferenceWrite, |changed| {
+        let InputKind::Reference { writes, .. } =
+            &mut changed.inputs.get_mut(&InputId(0)).unwrap().kind
+        else {
+            unreachable!()
+        };
+        writes.clear();
+    });
+}
+
+#[test]
 fn array_writes_join_proven_reference_origins_through_tracked_aliases() {
     let (mut plan, _) = Observation::Remove.fixture(0);
     let array = TypeId(plan.types.len() as u32);
@@ -3762,5 +3822,164 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
         key.body.exit = Exit::Return {
             value: Some(ValueId(1)),
         };
+    });
+}
+
+#[test]
+fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
+    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+        let mut plan = fixture();
+        let claim = PolicyAtom {
+            kind,
+            parameters: vec![AtomParameter::Context {
+                value: ContextValue::Principal,
+            }],
+            guards: BTreeMap::new(),
+            evidence: BTreeMap::new(),
+        };
+        plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Atom {
+            atom: claim.clone(),
+        };
+        for parameters in [
+            vec![],
+            vec![AtomParameter::Int { value: 0 }],
+            vec![AtomParameter::Context {
+                value: ContextValue::Time,
+            }],
+            vec![claim.parameters[0].clone(); 2],
+        ] {
+            mutation(&plan, InvalidPolicy, |plan| {
+                plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Atom {
+                    atom: PolicyAtom {
+                        parameters,
+                        ..claim.clone()
+                    },
+                };
+            });
+        }
+        mutation(&plan, InvalidPolicy, |plan| {
+            let policy = plan.policies.get_mut(&POLICY).unwrap();
+            if kind == atom_kind::AUTHORED_BY {
+                policy.represented_principal = Some(claim);
+            } else {
+                policy.authorship = Some(claim);
+            }
+        });
+    }
+}
+
+#[test]
+fn stored_statements_require_a_non_optional_principal_issuer() {
+    let mut plan = fixture();
+    let issuer = FieldId(1);
+    let subject = FieldId(2);
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.kind = RowKind::Statement { subject };
+    relation.owner_column = Some(issuer);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    for (id, ty) in [(issuer, principal), (subject, ROW_REF)] {
+        fields.insert(id, field(ty));
+        relation.fields.insert(
+            id,
+            FieldDef {
+                ty: field(ty),
+                default: None,
+                ..relation.fields[&FIELD].clone()
+            },
+        );
+    }
+    mutation(&plan, InvalidRelationShape, |changed| {
+        changed.relations.get_mut(&RELATION).unwrap().owner_column = None;
+    });
+    for (ty, optional) in [(INT, false), (principal, true)] {
+        mutation(&plan, InvalidRelationShape, |changed| {
+            let TypeDef::Row { fields } = &mut changed.types[ROW.0 as usize] else {
+                unreachable!()
+            };
+            let shape = FieldType {
+                optional,
+                ..field(ty)
+            };
+            fields.insert(issuer, shape.clone());
+            changed
+                .relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&issuer)
+                .unwrap()
+                .ty = shape;
+        });
+    }
+}
+
+#[test]
+fn embedding_uses_the_repeatable_sink_declared_by_its_response() {
+    let mut plan = fixture();
+    let vector = TypeId(plan.types.len() as u32);
+    let response = TypeId(vector.0 + 1);
+    let sink = "embedder".to_string();
+    plan.types.push(TypeDef::Vector {
+        source: VectorSource::Embedding {
+            sink: sink.clone(),
+            repeatable: true,
+        },
+    });
+    plan.types.push(TypeDef::Record {
+        fields: BTreeMap::from([
+            (
+                0,
+                FieldType {
+                    optional: true,
+                    ..field(STRING)
+                },
+            ),
+            (1, field(BOOL)),
+            (
+                2,
+                FieldType {
+                    optional: true,
+                    ..field(vector)
+                },
+            ),
+        ]),
+    });
+    let constant = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: STRING,
+        value: Literal::String {
+            value: Text::from("search"),
+        },
+    });
+    plan.functions[2].body.instructions = vec![
+        instruction(Some(STRING), Operation::Constant { constant }),
+        instruction(
+            Some(response),
+            Operation::Embedding {
+                sink,
+                text: ValueId(0),
+            },
+        ),
+    ];
+    mutation(&plan, ResultType, |changed| {
+        changed.functions[2].body.instructions[1].operation = Operation::Embedding {
+            sink: "other".into(),
+            text: ValueId(0),
+        };
+    });
+    mutation(&plan, InvalidBinding, |changed| {
+        changed.types[vector.0 as usize] = TypeDef::Vector {
+            source: VectorSource::Embedding {
+                sink: "embedder".into(),
+                repeatable: false,
+            },
+        };
+    });
+    mutation(&plan, InvalidBinding, |changed| {
+        changed.effects.get_mut(&EFFECT).unwrap().sink = Text::from("embedder");
     });
 }

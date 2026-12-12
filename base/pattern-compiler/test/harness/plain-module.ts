@@ -21,6 +21,9 @@ type EmbeddingResponse = NonNullable<
 /** Fresh arguments and the viewer's optional integrity decision for one run. */
 export interface ProbeInputs {
   readonly args: readonly unknown[];
+  /** Authenticated context for UI callbacks that call a bound handler. */
+  readonly eventContext?: Context;
+
   readonly integrityGuard?: PlainEvalIntegrityGuard;
   readonly embeddings?: readonly (language.EmbeddingRequest<string> & {
     readonly response: EmbeddingResponse;
@@ -178,14 +181,20 @@ function loadModules(
   program: ts.Program,
   entry: string,
   embeddings: ProbeInputs["embeddings"],
+  eventContext: Context = {},
 ): Exports {
-  const authoringBindings = embeddings === undefined ? authoring : {
+  const authoringBindings = {
     ...authoring,
-    embed: createEmbedForTestingOnly((request) =>
-      embeddings.find(({ sink, text }) =>
-        sink === request.sink && text === request.text
-      )?.response
-    ),
+    handler:
+      (body: Callback) => (state: unknown, context: Context = eventContext) =>
+        authoring.handler(body)(state, context),
+    embed: embeddings === undefined
+      ? authoring.embed
+      : createEmbedForTestingOnly((request) =>
+        embeddings.find(({ sink, text }) =>
+          sink === request.sink && text === request.text
+        )?.response
+      ),
   };
   const evaluated = new Map<string, Record<string, unknown>>();
   const symbols = new Symbols(program);
@@ -261,8 +270,9 @@ export function runPlainProbe(
   entry: string,
   probe: Probe,
 ): unknown {
-  const { args, integrityGuard, embeddings } = probe.inputs?.() ?? { args: [] };
-  const exports = loadModules(program, entry, embeddings);
+  const { args, integrityGuard, embeddings, eventContext } = probe.inputs?.() ??
+    { args: [] };
+  const exports = loadModules(program, entry, embeddings, eventContext);
   return evaluatePlain(args, (...values) => {
     if (probe.observe) return probe.observe(exports, ...values);
     const target = exports[probe.name];

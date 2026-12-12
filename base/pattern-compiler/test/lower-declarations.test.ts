@@ -693,7 +693,7 @@ describe("lowerDeclarations", () => {
       result.symbols.relationByName.get("items")!,
     )!;
     const note = result.symbols.fieldByPath.get(
-      "fixture.tsx#Shelf.items.note",
+      "entry#Shelf.items.note",
     )!;
     const scoped = result.relations.get(note.relation)!;
     expect(scoped.scope).toEqual({ variant: "PerUser" });
@@ -712,7 +712,7 @@ describe("lowerDeclarations", () => {
   it("keeps externally assigned site IDs when declarations are verified", () => {
     const source = renamedFixture("title");
     const first = lower(source);
-    const path = "fixture.tsx#Shelf/application:RowCard";
+    const path = "entry#Shelf/application:RowCard";
     const { lock } = reconcilePlanLock(first.lock, {
       relations: Object.entries(first.lock.relations.active).map((
         [name, id],
@@ -846,7 +846,7 @@ describe("lowerDeclarations", () => {
     `);
     expect(result.diagnostics).toEqual([]);
     const id = (name: string) =>
-      result.lock.exports.active[`output:fixture.tsx#App.${name}`];
+      result.lock.exports.active[`output:entry#App.${name}`];
     const policies = Object.fromEntries(
       [...result.labels].flatMap(([target, label]) =>
         target.variant === "Output" && label.variant === "Declared"
@@ -875,11 +875,11 @@ describe("lowerDeclarations", () => {
       },
     });
     expect(policies[id("author")].authorship).toMatchObject({
-      kind: 0,
+      kind: 6,
       parameters: [{ variant: "Context", value: { variant: "Principal" } }],
     });
     expect(policies[id("profile")].representedPrincipal).toMatchObject({
-      kind: 0,
+      kind: 7,
       parameters: [{ variant: "Context", value: { variant: "Principal" } }],
     });
     expect(result.types[result.outputFields.get(id("profile"))!.ty]).toEqual({
@@ -969,8 +969,8 @@ describe("lowerDeclarations", () => {
       export const App = pattern<{}, Output>(() => ({ fromHandler: "", fromVerb: "" }));
     `);
     expect(result.diagnostics).toEqual([]);
-    const id = result.lock.handlers.active["fixture.tsx#write"];
-    expect(id).not.toBe(result.lock.handlers.active["fixture.tsx#another"]);
+    const id = result.lock.handlers.active["entry#write"];
+    expect(id).not.toBe(result.lock.handlers.active["entry#another"]);
     expect(result.policies.size).toBe(2);
     for (const policy of result.policies.values()) {
       expect(policy.authorizedWriters?.clauses).toEqual(
@@ -1006,6 +1006,34 @@ describe("lowerDeclarations", () => {
     expect(result.policies.size).toBe(0);
   });
 
+  it("encodes both principal claims in integrity requirements", () => {
+    for (
+      const [name, kind] of [["authored-by", 6], [
+        "represents-principal",
+        7,
+      ]] as const
+    ) {
+      for (const subject of ["Principal", "CurrentPrincipal"]) {
+        const result = lower(`
+          interface Input{verified:RequiresIntegrity<string,readonly [{kind:"${name}";subject:${subject}}]>}
+          export const App=pattern<Input>((state)=>({verified:state.verified}));
+        `);
+        expect(result.diagnostics).toEqual([]);
+        expect([...result.policies.values()][0].integrity).toMatchObject({
+          variant: "Atom",
+          atom: {
+            kind,
+            parameters: [{
+              variant: "Context",
+              value: { variant: "Principal" },
+            }],
+          },
+        });
+        encode(result);
+      }
+    }
+  });
+
   it("joins union output policies independent of branch and declaration order", () => {
     const one = `
       type FirstReader = { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:first" };
@@ -1038,7 +1066,9 @@ describe("lowerDeclarations", () => {
           atom: { parameters: [{ variant: "Principal", value }] },
         })),
       });
-    const [floor] = result.policies.values();
+    const floor = result.policies.get(
+      result.lock.policies.active["entry#App/output.text:floor"],
+    )!;
     const subjects = [...floor.confidentiality.clauses].flatMap(
       ({ alternatives }) =>
         [...alternatives].flatMap((atom) => atom.parameters),
@@ -1179,9 +1209,35 @@ describe("lowerDeclarations", () => {
   }
 
   for (
+    const [source, file] of [[lunchPoll, "lunch-poll/main.tsx"], [
+      topics,
+      "topics/main.ts",
+    ]]
+  ) {
+    it(`preserves the profile integrity subject in ${file}`, () => {
+      const result = lowerDeclarations(programFor(source, "/" + file), {
+        lineage,
+        updateLock: true,
+      });
+      expect(result.diagnostics).toEqual([]);
+      expect([...result.policies.values()].map((p) => p.integrity))
+        .toContainEqual({
+          variant: "Atom",
+          atom: {
+            kind: 7,
+            parameters: [{
+              variant: "Context",
+              value: { variant: "Principal" },
+            }],
+            guards: new Map(),
+            evidence: new Map(),
+          },
+        });
+    });
+  }
+
+  for (
     const [name, source, extension, atom] of [
-      ["lunch-poll", lunchPoll, "tsx", "represents-principal"],
-      ["topics", topics, "ts", "represents-principal"],
       ["mixed-list", mixedList, "tsx", "StoredTitle"],
     ]
   ) {

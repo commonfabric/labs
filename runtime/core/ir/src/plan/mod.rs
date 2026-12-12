@@ -221,6 +221,8 @@ tagged! {
     VectorSource {
         0 => Numbers,
         1 => Effect { sink: EffectId },
+        // Derived requests declare a repeatable sink. The installation binds its model.
+        2 => Embedding { sink: String, repeatable: bool },
     }
 }
 

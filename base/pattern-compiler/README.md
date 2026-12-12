@@ -97,3 +97,45 @@ The compiler groups an option-correlated filter once, collects each group's
 members in source order, and left joins those groups to the outer options. An
 unmatched option receives an empty array. Checked bigint reductions retain their
 source order and intermediate overflow behavior.
+
+## Compiling a pattern
+
+Use `compilePattern(program, options)` with an existing strict TypeScript
+program, or `compilePatternSource(files, entry, options)` with source strings
+and the pinned authoring declarations. A successful compile returns the
+executable plan, its canonical bytes, a separate debug frame, the reconciled
+lock, and work recorded at source sites. A source refusal returns diagnostics
+with end-exclusive spans.
+
+Run the file-based compiler from the workspace root.
+
+```sh
+deno run --allow-read --allow-write \
+  --allow-env='TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV' \
+  base/pattern-compiler/src/cli/compile.ts entry.tsx \
+  --out-plan entry.plan --out-debug entry.debug --out-lock entry.lock
+```
+
+Use `--lock entry.lock` on subsequent compiles. Supplying both `--lock` and
+`--out-lock` allows the compiler to update permanent IDs. The `.plan` file holds
+the executable frame. The optional debug file is bound to that frame's hash.
+
+The compiler takes one pattern entry. Stored collections supply ordered row
+references to handlers and derived queries. A handler can find a row, edit its
+fields, remove it, or move it after another live row. A scan in the same event
+sees the earlier edits. Statement creation uses the locked allocation site and
+records the event principal in the issuer column. Only that principal can edit
+or remove the statement.
+
+An integrity requirement can ask for `authored-by` or `represents-principal`.
+The reference interpreter checks the requested subject against the evidence on
+the stored value. Handler authorization, authorship, and representation have
+separate policy slots.
+
+Conditional searches with computed targets rank the rows when the selected
+branch runs. For `embed`, the reference interpreter asks the snapshot reader for
+the named sink and text. The reader supplies a pending response, an error, or a
+vector identified by its model digest. The compiler reports `VIEW-11` when a
+projection recomputes over an unbounded input.
+
+The compiler diagnoses unsupported composition bindings at their source.
