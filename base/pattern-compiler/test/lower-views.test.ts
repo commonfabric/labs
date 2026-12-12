@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import ts from "typescript";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import fabrichat from "../../pattern-language/survey/fabrichat/main.tsx" with {
@@ -47,7 +48,7 @@ import api from "../../static/assets/types/commonfabric.d.ts" with {
 import dom from "../../static/assets/types/dom.d.ts" with { type: "text" };
 // @ts-types="./fixtures/source-text.d.ts"
 import es from "../../static/assets/types/es2023.d.ts" with { type: "text" };
-import { Symbols, walk } from "../src/check/symbols.ts";
+import { resolveValue, symbolAt, Symbols, walk } from "../src/check/symbols.ts";
 import {
   lowerView,
   type ViewLowerContext,
@@ -56,13 +57,20 @@ import {
 import {
   type Binding,
   type Constant,
+  type ContractField,
   decodeExecutablePlan,
+  type EffectSummary,
   encodeExecutablePlan,
   type EventArgument,
   type EventBinding,
   type ExecutablePlan,
   type FieldType,
+  type Function,
+  type HandlerDef,
+  type InputDef,
+  type MinimumInterface,
   type QueryDef,
+  type RelationDef,
   type SubPlanUse,
   type TemplateDef,
   type TemplateNode,
@@ -79,6 +87,8 @@ const jsxDeclarations = `
       "$value"?: object;
       placeholder?: string;
       "aria-label"?: string;
+      "aria-hidden"?: boolean;
+      tabIndex?: -1 | 0 | 1;
       "oncf-input"?: Binding;
       "oncf-submit"?: Binding;
     };
@@ -170,27 +180,208 @@ function viewsOf(file: ts.SourceFile): ts.Expression[] {
   return views;
 }
 
+const unit = 3;
+const int = 4;
+const emptyRow = 5;
+const rowRef = 6;
 const types: readonly TypeDef[] = [
   { variant: "String" },
   { variant: "Bool" },
   { variant: "Number" },
   { variant: "Unit" },
+  { variant: "Int" },
+  { variant: "Row", fields: new Map() },
+  { variant: "Reference", kind: { variant: "RowRef", rowType: emptyRow } },
 ];
 const literalTypes = { string: 0, bool: 1, number: 2 };
+const header: ExecutablePlan["header"] = {
+  formatVersion: 1,
+  languageVersion: 1,
+  executionProfile: sha256(
+    new TextEncoder().encode("commonfabric.compiled-row.bootstrap.v1"),
+  ),
+  lineage: new Uint8Array(32),
+};
 
-/** Declares the empty argument and dependency sections of a fixture event. */
+const noEffects: EffectSummary = {
+  reads: {
+    relations: new Set(),
+    fields: new Set(),
+    throughParameters: new Map(),
+    queries: new Set(),
+    inputs: new Set(),
+  },
+  writes: new Set(),
+  writesThroughParameters: new Map(),
+  creates: new Set(),
+  createsInstances: new Set(),
+  removes: new Set(),
+  sends: new Set(),
+  effects: new Set(),
+  context: new Set(),
+};
+
+/** Defines an empty plan whose tables can be populated by a fixture. */
+function emptyPlan(): ExecutablePlan {
+  return {
+    header,
+    types,
+    constants: [],
+    queries: new Map(),
+    views: new Map(),
+    templates: new Map(),
+    subPlans: new Map(),
+    relations: new Map(),
+    inputs: new Map(),
+    functions: [],
+    handlers: new Map(),
+    rules: new Map(),
+    effects: new Map(),
+    policies: new Map(),
+    labels: new Map(),
+    interface: {
+      outputs: new Map(),
+      queries: new Map(),
+      verbs: new Map(),
+      provides: new Map(),
+      requires: new Map(),
+      relationWork: new Map(),
+      collectionReads: new Map(),
+    },
+  };
+}
+
 function gesture(
-  handler: number,
-  args = new Map<number, EventArgument>(),
+  target: EventBinding["target"],
+  argumentRowType: number,
+  args: ReadonlyMap<number, EventArgument>,
 ): EventBinding {
   return {
-    target: { variant: "Handler", handler },
-    argumentRowType: 3,
+    target,
+    argumentRowType,
     arguments: args,
     lookups: [],
     sessionReads: new Set(),
     prediction: { variant: "ConfirmedOnly" },
   };
+}
+
+/** Maps authored scalar and row-reference values to fixture plan types. */
+function fixtureType(type: ts.Type): number {
+  const types = type.isUnion()
+    ? type.types.filter((part) => !(part.flags & ts.TypeFlags.Undefined))
+    : [type];
+  for (
+    const [flags, ty] of [
+      [ts.TypeFlags.BooleanLike, literalTypes.bool],
+      [ts.TypeFlags.NumberLike, literalTypes.number],
+      [ts.TypeFlags.BigIntLike, int],
+      [ts.TypeFlags.StringLike, literalTypes.string],
+    ] as const
+  ) {
+    if (
+      types.length > 0 && types.every((part) =>
+        (part.flags & flags) !== 0 ||
+        (part.isIntersection() &&
+          part.types.some((member) => (member.flags & flags) !== 0))
+      )
+    ) return ty;
+  }
+  return rowRef;
+}
+
+function field(ty: number): FieldType {
+  return { ty, optional: false, requiresIntegrity: undefined };
+}
+
+/** Stands in for storage underlying one projected query row. */
+function relation(
+  rowType: number,
+  fields: ReadonlyMap<number, FieldType>,
+): RelationDef {
+  return {
+    rowType,
+    kind: { variant: "Record" },
+    scope: { variant: "PerSpace" },
+    fields: new Map([...fields].map(([id, ty]) => [id, {
+      ty,
+      storage: { variant: "Column" },
+      nestedPath: undefined,
+      default: undefined,
+      floor: undefined,
+      writeCeiling: undefined,
+    }])),
+    ownerColumn: undefined,
+    policies: {
+      existence: undefined,
+      declaredFloor: undefined,
+      writeCeiling: undefined,
+      authorship: undefined,
+      representedPrincipal: undefined,
+      authorizedWriters: undefined,
+    },
+    allowSkip: false,
+    indexes: new Map(),
+    source: { variant: "Stored" },
+  };
+}
+
+/** Declares the input contract used by a child application. */
+function contract(
+  inputs: MinimumInterface["inputs"] = new Map(),
+  queries: MinimumInterface["queries"] = new Map(),
+): MinimumInterface {
+  return {
+    inputs,
+    queries,
+    outputs: new Map(),
+    verbs: new Map(),
+    allowSkip: false,
+  };
+}
+
+/**
+ * Finds arguments supplied by an inline call or by a component's typed detail.
+ * Direct detail handlers use one argument column per detail field.
+ */
+function eventFields(checker: ts.TypeChecker, expr: ts.Expression) {
+  const value = resolveValue(checker, expr);
+  if (ts.isArrowFunction(value) && ts.isCallExpression(value.body)) {
+    const [argument] = value.body.arguments;
+    const parameter = value.parameters[0];
+    if (argument && ts.isObjectLiteralExpression(argument)) {
+      return argument.properties.flatMap((property) => {
+        if (ts.isShorthandPropertyAssignment(property)) {
+          return [{
+            type: checker.getTypeAtLocation(property.name),
+            name: undefined,
+          }];
+        }
+        if (!ts.isPropertyAssignment(property)) return [];
+        const input = property.initializer;
+        const name = parameter && ts.isPropertyAccessExpression(input) &&
+            ts.isPropertyAccessExpression(input.expression) &&
+            input.expression.name.text === "detail" &&
+            symbolAt(checker, input.expression.expression) ===
+              symbolAt(checker, parameter.name)
+          ? input.name.text
+          : undefined;
+        return [{ type: checker.getTypeAtLocation(input), name }];
+      });
+    }
+  }
+  const parameter = checker.getTypeAtLocation(expr).getCallSignatures()[0]
+    ?.parameters[0];
+  const detail = parameter &&
+    checker.getTypeOfSymbolAtLocation(parameter, expr).getProperty("detail");
+  return detail
+    ? checker.getTypeOfSymbolAtLocation(detail, expr).getProperties().map((
+      member,
+    ) => ({
+      name: member.name,
+      type: checker.getTypeOfSymbolAtLocation(member, expr),
+    }))
+    : [];
 }
 
 /**
@@ -209,17 +400,34 @@ function fixture(source: string, fileName = "/fixture.tsx") {
   const rowTypes: TypeDef[] = [...types];
   const rows = new Map<number, Map<number, FieldType>>();
   const subPlans = new Map<number, SubPlanUse>();
+  const functions: Function[] = [];
+  const handlers = new Map<number, HandlerDef>();
+  const inputs = new Map<number, InputDef>();
+  const interfaces = new Map<number, MinimumInterface>();
+  const imports: ExecutablePlan[] = [];
   const valueUses: { expr: string; scope: ViewScope; field: number }[] = [];
   const listUses: { expr: string; scope: ViewScope; callback: string }[] = [];
-  const eventUses: { name: string; expr: string; scope: ViewScope }[] = [];
+  const eventUses: {
+    name: string;
+    expr: string;
+    scope: ViewScope;
+    binding: EventBinding;
+  }[] = [];
   const patternUses: { tag: string; props: string[]; scope: ViewScope }[] = [];
 
   const internConstant = (constant: Constant) => constants.push(constant) - 1;
   const key = { variant: "Input", from: 0 } as const;
+  const internType = (type: TypeDef) => rowTypes.push(type) - 1;
+  const project = (view: number, ty: number) => {
+    const row = rows.get(view)!;
+    const id = row.size;
+    row.set(id, field(ty));
+    return id;
+  };
   const allocateView = () => {
     const view = queries.size;
     const fields = new Map<number, FieldType>();
-    const rowType = rowTypes.push({ variant: "Row", fields }) - 1;
+    const rowType = internType({ variant: "Row", fields });
     rows.set(view, fields);
     queries.set(view, {
       parameters: [],
@@ -269,9 +477,7 @@ function fixture(source: string, fileName = "/fixture.tsx") {
         : type.flags & ts.TypeFlags.NumberLike
         ? literalTypes.number
         : literalTypes.string;
-      const row = rows.get(scope.view)!;
-      const field = row.size;
-      row.set(field, { ty, optional: false, requiresIntegrity: undefined });
+      const field = project(scope.view, ty);
       valueUses.push({ expr: expr.getText(), scope, field });
       return { field, ty };
     },
@@ -306,12 +512,85 @@ function fixture(source: string, fileName = "/fixture.tsx") {
       };
     },
     bindEventHandler(name, expr, scope) {
-      eventUses.push({ name, expr: expr.getText(), scope });
       const type = checker.getTypeAtLocation(expr);
       if (type.getCallSignatures().length === 0 && !name.startsWith("$")) {
         return;
       }
-      return gesture(eventUses.length - 1);
+      const fields = new Map<number, FieldType>();
+      const args = new Map<number, EventArgument>();
+      let target: EventBinding["target"];
+      const argumentRowType = internType({ variant: "Row", fields });
+      if (name.startsWith("$")) {
+        const ty = name === "$checked"
+          ? literalTypes.bool
+          : literalTypes.string;
+        fields.set(0, field(ty));
+        args.set(0, { variant: "Payload", name: name.slice(1) });
+        const input = inputs.size;
+        inputs.set(input, {
+          ty: internType({
+            variant: "Reference",
+            kind: { variant: "Writable", rowType: argumentRowType, field: 0 },
+          }),
+          kind: {
+            variant: "Reference",
+            reads: new Set(),
+            writes: new Set([0]),
+          },
+          default: undefined,
+          requiresIntegrity: undefined,
+        });
+        target = {
+          variant: "FieldRef",
+          reference: { variant: "Input", input },
+        };
+      } else {
+        for (const { type, name } of eventFields(checker, expr)) {
+          const ty = fixtureType(type);
+          const id = fields.size;
+          fields.set(id, field(ty));
+          args.set(
+            id,
+            name === undefined
+              ? { variant: "Column", field: project(scope.view, ty) }
+              : ty === rowRef
+              ? { variant: "Handle", name }
+              : { variant: "Payload", name },
+          );
+        }
+        const handler = handlers.size;
+        const parameters = [argumentRowType];
+        handlers.set(handler, {
+          function: functions.length,
+          argumentRowType,
+          result: unit,
+          state: new Map(),
+          exportedVerb: undefined,
+          effects: noEffects,
+        });
+        functions.push({
+          signature: internType({
+            variant: "Signature",
+            parameters,
+            result: unit,
+          }),
+          kind: { variant: "Handler" },
+          locals: [],
+          body: {
+            parameters,
+            result: undefined,
+            instructions: [],
+            exit: { variant: "Return", value: undefined },
+          },
+          effects: noEffects,
+          calls: new Set(),
+          resultLabel: { variant: "Dynamic" },
+        });
+        target = { variant: "Handler", handler };
+      }
+      const binding = gesture(target, argumentRowType, args);
+      eventUses.push({ name, expr: expr.getText(), scope, binding });
+      return binding;
     },
     bindSubPattern(tag, props, scope) {
       patternUses.push({
@@ -323,18 +602,110 @@ function fixture(source: string, fileName = "/fixture.tsx") {
       if (!symbols.isType(type, "PatternRef")) return;
       const dynamic = ts.isPropertyAccessExpression(tag);
       const query = scope.item?.query;
+      if (dynamic && query === undefined) return;
       const subPlan = subPlans.size;
-      const bindings: ReadonlyMap<number, Binding> = new Map();
+      const interfaceId = interfaces.size;
+      const bindings = new Map<number, Binding>();
+      const childInputs = new Map<number, InputDef>();
+      const childContract = new Map<number, ContractField>();
+      for (const [id, prop] of props.entries()) {
+        const initializer = prop.initializer;
+        const expr = initializer && ts.isJsxExpression(initializer)
+          ? initializer.expression
+          : undefined;
+        const ty = expr
+          ? fixtureType(checker.getTypeAtLocation(expr))
+          : initializer
+          ? literalTypes.string
+          : literalTypes.bool;
+        const definition: InputDef = {
+          ty,
+          kind: ty === rowRef
+            ? { variant: "Reference", reads: new Set(), writes: new Set() }
+            : { variant: "Value" },
+          default: undefined,
+          requiresIntegrity: undefined,
+        };
+        childInputs.set(id, definition);
+        childContract.set(id, {
+          name: { current: prop.name.getText(), former: new Set() },
+          ty: field(ty),
+        });
+        if (query === undefined) {
+          const input = inputs.size;
+          inputs.set(input, definition);
+          bindings.set(id, { variant: "Input", input });
+        } else {
+          bindings.set(id, {
+            variant: "Column",
+            field: project(scope.view, ty),
+          });
+        }
+      }
+      const minimum = contract(childContract);
+      interfaces.set(interfaceId, minimum);
+      let target: SubPlanUse["target"];
+      if (dynamic) {
+        target = { variant: "Reference", interface: interfaceId };
+      } else {
+        const child = emptyPlan();
+        const imported = {
+          ...child,
+          inputs: childInputs,
+          interface: {
+            ...child.interface,
+            provides: new Map([[interfaceId, minimum]]),
+          },
+        };
+        imports.push(imported);
+        target = {
+          variant: "Plan",
+          hash: encodeExecutablePlan(imported).planHash,
+        };
+      }
       subPlans.set(subPlan, {
         site: new Uint8Array(32).fill(subPlan),
-        target: dynamic
-          ? { variant: "Reference", interface: 0 }
-          : { variant: "Plan", hash: new Uint8Array(32) },
+        target,
         mode: query === undefined
           ? { variant: "Once" }
           : { variant: "PerRow", query },
         bindings,
       });
+      if (query !== undefined) {
+        const owner = queries.get(query)!;
+        const ownerRef = internType({
+          variant: "Reference",
+          kind: { variant: "RowRef", rowType: owner.output.rowType },
+        });
+        const instance = internType({
+          variant: "Reference",
+          kind: {
+            variant: "PerRowRef",
+            interface: interfaceId,
+            owner: ownerRef,
+          },
+        });
+        const from = owner.output;
+        let operator: QueryDef["nodes"][number]["operator"];
+        if (dynamic) {
+          const pattern = project(
+            query,
+            internType({
+              variant: "Reference",
+              kind: { variant: "PatternRef", interface: interfaceId },
+            }),
+          );
+          operator = { variant: "PerRowRef", from, pattern, subPlan };
+        } else {
+          operator = { variant: "PerRow", from, subPlan };
+        }
+        queries.set(queries.size, {
+          ...owner,
+          nodes: [...owner.nodes, { rowType: instance, operator }],
+          output: { node: owner.nodes.length, rowType: instance },
+          identity: { variant: "Untraced" },
+        });
+      }
       return {
         variant: dynamic
           ? "PerRowRef"
@@ -343,6 +714,31 @@ function fixture(source: string, fileName = "/fixture.tsx") {
           : "PerRow",
         subPlan,
         bindings,
+      };
+    },
+    bindMemberView(_expr, scope) {
+      const interfaceId = interfaces.size;
+      const view = 0;
+      interfaces.set(
+        interfaceId,
+        contract(
+          new Map(),
+          new Map([[view, {
+            name: { current: "view", former: new Set() },
+            parameters: [],
+            rowType: emptyRow,
+          }]]),
+        ),
+      );
+      const ty = internType({
+        variant: "Reference",
+        kind: { variant: "Instance", interface: interfaceId },
+      });
+      return {
+        field: project(scope.view, ty),
+        ty,
+        interface: interfaceId,
+        view,
       };
     },
   };
@@ -361,42 +757,30 @@ function fixture(source: string, fileName = "/fixture.tsx") {
     return result;
   };
 
+  const skeleton = emptyPlan();
   const plan = (): ExecutablePlan => ({
-    header: {
-      formatVersion: 1,
-      languageVersion: 1,
-      executionProfile: new Uint8Array(32),
-      lineage: new Uint8Array(32),
-    },
+    ...skeleton,
     types: rowTypes,
     constants,
     queries,
     views,
     templates,
     subPlans,
-    relations: new Map(),
-    inputs: new Map(),
-    functions: [],
-    handlers: new Map(),
-    rules: new Map(),
-    effects: new Map(),
-    policies: new Map(),
-    labels: new Map(),
-    interface: {
-      outputs: new Map(),
-      queries: new Map(),
-      verbs: new Map(),
-      provides: new Map(),
-      requires: new Map(),
-      relationWork: new Map(),
-      collectionReads: new Map(),
-    },
+    relations: new Map([...rows].map(([id, fields]) => [
+      id,
+      relation(queries.get(id)!.output.rowType, fields),
+    ])),
+    inputs,
+    functions,
+    handlers,
+    interface: { ...skeleton.interface, requires: interfaces },
   });
 
   return {
     file,
     lower,
     plan,
+    imports,
     templates,
     context,
     valueUses,
@@ -407,9 +791,9 @@ function fixture(source: string, fileName = "/fixture.tsx") {
 }
 
 /** Lowers a fixture's single returned view. */
-function lowerFixture(source: string, overrides?: Partial<ViewLowerContext>) {
+function lowerFixture(source: string) {
   const setup = fixture(source);
-  const result = setup.lower(viewsOf(setup.file)[0], overrides);
+  const result = setup.lower(viewsOf(setup.file)[0]);
   expect(result.diagnostics).toEqual([]);
   if (!("template" in result)) throw new Error("Expected a template");
   const template = setup.templates.get(result.template)!;
@@ -564,50 +948,62 @@ describe("lower-views", () => {
   });
 
   it("emits native and component events with the binder's arguments", () => {
-    const { root, eventUses } = lowerFixture(`
+    const { root, eventUses, holes } = lowerFixture(`
       declare const claimHere: () => void, castHere: (arg: object) => void,
         addHere: () => void, setOptionDraft: (s: object) => () => void;
       declare const option: object, color: string, state: object;
       const output = { [UI]: <form onSubmit={claimHere}>
-        <button onClick={claimHere} onKeyDown={() => castHere({ option, color })} />
+        <button onClick={claimHere} onDoubleClick={claimHere} onFocus={claimHere}
+          onBlur={claimHere} onChange={claimHere} onInput={claimHere}
+          onKeyDown={() => castHere({ option, color })} onKeyUp={claimHere}
+          onPointerDown={claimHere} onMouseDown={claimHere}
+          onGotPointerCapture={claimHere} onLostPointerCapture={claimHere} />
         <cf-vstack><cf-input aria-label="Option" oncf-input={setOptionDraft(state)}
           oncf-submit={addHere} /></cf-vstack>
       </form> };
     `);
     const form = variant(root, "Element");
     expect([...form.events.keys()]).toEqual(["submit"]);
-    expect([...variant(form.children[0], "Element").events.keys()]).toEqual([
+    const button = variant(form.children[0], "Element");
+    expect([...button.events.keys()]).toEqual([
       "click",
+      "dblclick",
+      "focus",
+      "blur",
+      "change",
+      "input",
       "keydown",
+      "keyup",
+      "pointerdown",
+      "mousedown",
+      "gotpointercapture",
+      "lostpointercapture",
     ]);
     const control = variant(
       variant(form.children[1], "Component").children[0],
       "Component",
     );
     expect([...control.events.keys()]).toEqual(["cf-input", "cf-submit"]);
-    expect(control.properties.get("ariaLabel")?.variant).toBe("Constant");
-    expect(eventUses.map(({ name, expr }) => [name, expr])).toEqual([
-      ["onSubmit", "claimHere"],
-      ["onClick", "claimHere"],
+    expect(control.properties.get("aria-label")).toEqual({
+      variant: "Hole",
+      hole: 0,
+    });
+    expect(holes.get(0)?.sink).toEqual({ variant: "Attribute" });
+    expect(
+      eventUses.filter(({ expr }) => expr !== "claimHere")
+        .map(({ name, expr }) => [name, expr]),
+    ).toEqual([
       ["onKeyDown", "() => castHere({ option, color })"],
       ["oncf-input", "setOptionDraft(state)"],
       ["oncf-submit", "addHere"],
     ]);
 
-    const argument = new Map<number, EventArgument>([[7, {
-      variant: "Compute",
-      function: 9,
-    }]]);
-    const { root: button } = lowerFixture(
-      `
-      declare const castHere: (arg: object) => void, option: object, color: string;
-      const output = { [UI]: <button onClick={() => castHere({ option, color })} /> };
-    `,
-      { bindEventHandler: () => gesture(4, argument) },
-    );
-    expect(variant(button, "Element").events.get("click")).toEqual(
-      gesture(4, argument),
-    );
+    const keyDown = eventUses.find(({ name }) => name === "onKeyDown")!.binding;
+    expect(button.events.get("keydown")).toEqual(keyDown);
+    expect([...keyDown.arguments.values()]).toEqual([
+      { variant: "Column", field: 0 },
+      { variant: "Column", field: 1 },
+    ]);
   });
 
   it("mounts the listener only in the enabled branch of a conditional event", () => {
@@ -627,7 +1023,7 @@ describe("lower-views", () => {
   });
 
   it("mounts declared patterns once and pattern references per owning row", () => {
-    const { root, templates, plan, patternUses } = lowerFixture(`
+    const { root, templates, plan, patternUses, imports } = lowerFixture(`
       import type { PatternRef } from "@commonfabric/pattern-language";
       declare const Child: PatternRef<{ flavor: string }, object>;
       declare const rows: { kind: typeof Child; flavor: string }[];
@@ -649,6 +1045,17 @@ describe("lower-views", () => {
       ["PerRow", "Plan"],
       ["PerRow", "Reference"],
     ]);
+    expect(applications.map(({ bindings }) => [...bindings.values()])).toEqual([
+      [{ variant: "Input", input: 0 }],
+      [{ variant: "Column", field: 0 }],
+      [{ variant: "Column", field: 1 }],
+    ]);
+    expect(imports.map(({ inputs }) => inputs.size)).toEqual([1, 1]);
+    expect(
+      [...plan().queries.values()].flatMap(({ nodes }) =>
+        nodes.map(({ operator }) => operator.variant)
+      ),
+    ).toEqual(["Scan", "Scan", "Scan", "PerRow", "Scan", "PerRowRef"]);
     expect(patternUses.map(({ tag, props, scope }) => [tag, props, scope.view]))
       .toEqual([
         ["Child", ['flavor="plain"'], 0],
@@ -658,23 +1065,18 @@ describe("lower-views", () => {
   });
 
   it("mounts a member value through its declared interface", () => {
-    const { root, holes } = lowerFixture(
-      `
+    const { root, holes, plan } = lowerFixture(`
       import type { InstanceRef } from "@commonfabric/pattern-language";
       declare const member: InstanceRef<{ title: string }>;
       const output = { [UI]: <article>{member}</article> };
-    `,
-      {
-        bindMemberView: () => ({ field: 8, ty: 12, interface: 2, view: 3 }),
-      },
-    );
+    `);
     expect(variant(root, "Element").children).toEqual([
-      { variant: "MemberView", member: 0, interface: 2, view: 3 },
+      { variant: "MemberView", member: 0, interface: 0, view: 0 },
     ]);
-    expect(holes.get(0)).toEqual({
-      field: 8,
-      ty: 12,
-      sink: { variant: "Text" },
+    expect(holes.get(0)?.field).toBe(0);
+    expect(plan().types[holes.get(0)!.ty]).toEqual({
+      variant: "Reference",
+      kind: { variant: "Instance", interface: 0 },
     });
   });
 
@@ -694,10 +1096,84 @@ describe("lower-views", () => {
       property: "cell",
     });
     expect(input.events.has("cf-input")).toBe(true);
+    expect([...input.events.get("cf-input")!.arguments.values()]).toEqual([
+      { variant: "Payload", name: "value" },
+    ]);
     expect(eventUses.map(({ name, expr }) => [name, expr])).toEqual([[
       "$value",
       "draft",
     ]]);
+  });
+
+  it("keeps signed numbers static and projects HTML attributes through attribute sinks", () => {
+    const { root, holes, plan } = lowerFixture(`
+      const output = { [UI]: <>
+        <cf-input tabIndex={-1} aria-label="Name" aria-hidden={false} data-mode="edit" role="searchbox" />
+        <cf-input tabIndex={+1} />
+        <cf-input tabIndex={-0} />
+      </> };
+    `);
+    const controls = variant(root, "Fragment").children.map((node) =>
+      variant(node, "Component")
+    );
+    const constants = plan().constants;
+    expect(controls.map(({ properties }) => {
+      const property = properties.get("tabIndex");
+      const constant = property?.variant === "Constant" &&
+        constants[property.value];
+      return constant && constant.variant === "Value" && constant.value;
+    })).toEqual([
+      { variant: "Number", value: -1 },
+      { variant: "Number", value: 1 },
+      { variant: "Number", value: -0 },
+    ]);
+    for (
+      const [index, name] of ["aria-label", "aria-hidden", "data-mode", "role"]
+        .entries()
+    ) {
+      expect(controls[0].properties.get(name)).toEqual({
+        variant: "Hole",
+        hole: index,
+      });
+      expect(holes.get(index)?.sink).toEqual({ variant: "Attribute" });
+    }
+    expect(holes.get(1)?.ty).toBe(literalTypes.bool);
+  });
+
+  it("renders Boolean and undefined children as empty and preserves optional object guards", () => {
+    const { root, templates, valueUses } = lowerFixture(`
+      declare const ready: boolean, optional: boolean | undefined,
+        missing: undefined, row: { title: string } | undefined;
+      const output = { [UI]: <div>{ready}{optional}{missing}{row && <b>{row.title}</b>}</div> };
+    `);
+    const children = variant(root, "Element").children;
+    expect(children.slice(0, 3)).toEqual(
+      Array.from({ length: 3 }, () => ({ variant: "Fragment", children: [] })),
+    );
+    const region = variant(children[3], "Region");
+    expect(templates.get(region.arms.get(0)!)!.root).toEqual(
+      { variant: "Fragment", children: [] },
+    );
+    expect(valueUses.map(({ expr }) => expr)).toEqual(["row", "row.title"]);
+  });
+
+  it("recognizes readonly arrays, tuples, and pattern collections by their map declarations", () => {
+    const { listUses } = lowerFixture(`
+      import type { Collection } from "@commonfabric/pattern-language";
+      declare const rows: readonly { title: string }[];
+      declare const tuple: readonly [string, string];
+      declare const collection: Collection<{ title: string }>;
+      const output = { [UI]: <>
+        {rows["map"](row => <b>{row.title}</b>)}
+        {tuple.map(title => <b>{title}</b>)}
+        {collection.map(row => <b>{row.title}</b>)}
+      </> };
+    `);
+    expect(listUses.map(({ expr }) => expr)).toEqual([
+      "rows",
+      "tuple",
+      "collection",
+    ]);
   });
 
   describe("diagnostics", () => {
@@ -739,6 +1215,36 @@ describe("lower-views", () => {
         ],
         ["<button onClick='run' />", "onClick", "LANG-56", "onClick"],
         ["<button onClick={42} />", "42", "LANG-56", "onClick"],
+        [
+          "<button onClickCapture={action} />",
+          "onClickCapture",
+          "LANG-56",
+          "capture event onClickCapture",
+        ],
+        [
+          "<cf-input oncf-inputCapture={action} />",
+          "oncf-inputCapture",
+          "LANG-56",
+          "capture event oncf-inputCapture",
+        ],
+        [
+          "<cf-input value={true} />",
+          "value={true}",
+          "PLAN-65",
+          "Invalid JSX prop value",
+        ],
+        [
+          '<cf-input tabIndex="1" />',
+          'tabIndex="1"',
+          "PLAN-65",
+          "Invalid JSX prop tabIndex",
+        ],
+        [
+          "<cf-input value />",
+          "value",
+          "PLAN-65",
+          "Invalid JSX prop value",
+        ],
         ["<cf-unknown />", "cf-unknown", "LANG-55", "<cf-unknown>"],
         ["<Unknown />", "Unknown", "LANG-55", "<Unknown>"],
         ["<svg:rect />", "svg:rect", "LANG-55", "<svg:rect>"],
@@ -754,11 +1260,43 @@ describe("lower-views", () => {
           "LANG-53",
           "map call",
         ],
+        [
+          "<div>{custom.map(() => <b />)}</div>",
+          "custom.map(() => <b />)",
+          "LANG-53",
+          "standard Array or ReadonlyArray",
+        ],
+        [
+          '<div>{custom["map"](() => <b />)}</div>',
+          'custom["map"](() => <b />)',
+          "LANG-53",
+          "standard Array or ReadonlyArray",
+        ],
+        [
+          "<div>{count && <b />}</div>",
+          "count && <b />",
+          "PLAN-65",
+          "renderable falsy value",
+        ],
+        [
+          "<div>{bigCount && <b />}</div>",
+          "bigCount && <b />",
+          "PLAN-65",
+          "renderable falsy value",
+        ],
+        [
+          "<div>{mixed}</div>",
+          "mixed",
+          "PLAN-65",
+          "mixes Boolean and renderable values",
+        ],
       ]
     ) {
       it(`reports the source span in ${expression}`, () => {
         const prefix = "const output = { [UI]: ";
-        const source = `// view\n${prefix}${expression} };`;
+        const source =
+          `declare const rows: string[], custom: { map(callback: () => unknown): unknown }, count: number, bigCount: 0n | 1n, mixed: string | boolean;
+${prefix}${expression} };`;
         const { file, lower } = fixture(source);
         const result = lower(viewsOf(file)[0]);
         const [problem] = result.diagnostics;
@@ -767,14 +1305,15 @@ describe("lower-views", () => {
           span,
           source.indexOf(prefix) + prefix.length,
         );
+        const lineStart = source.indexOf("\n") + 1;
         expect(problem).toMatchObject({
           file: file.fileName,
           rule,
-          start: { offset, line: 2, column: offset - 7 },
+          start: { offset, line: 2, column: offset - lineStart + 1 },
           end: {
             offset: offset + span.length,
             line: 2,
-            column: offset - 7 + span.length,
+            column: offset - lineStart + 1 + span.length,
           },
         });
         expect("template" in result).toBe(false);
@@ -807,7 +1346,10 @@ describe("lower-views", () => {
       ] as const
     ) {
       it(`lowers and round-trips all ${name} views`, () => {
-        const { file, lower, plan } = fixture(source, `/${name}/main.tsx`);
+        const { file, lower, plan, eventUses } = fixture(
+          source,
+          `/${name}/main.tsx`,
+        );
         const expressions = viewsOf(file);
         expect(expressions.length).toBe(count);
         for (const expression of expressions) {
@@ -819,6 +1361,61 @@ describe("lower-views", () => {
         expect(decoded.templates).toEqual(executable.templates);
         expect(decoded.views).toEqual(executable.views);
         expect(encodeExecutablePlan(decoded).bytes).toEqual(encoded);
+        for (const { binding, scope } of eventUses) {
+          const argRow = decoded.types[binding.argumentRowType];
+          expect(argRow.variant).toBe("Row");
+          if (argRow.variant !== "Row") {
+            throw new Error("Expected an argument row");
+          }
+          expect(binding.arguments.size).toBe(argRow.fields.size);
+          if (binding.target.variant === "Handler") {
+            const handler = decoded.handlers.get(binding.target.handler)!;
+            expect(handler.argumentRowType).toBe(binding.argumentRowType);
+            expect(decoded.functions[handler.function].kind.variant).toBe(
+              "Handler",
+            );
+          }
+          const row = decoded.types[decoded.views.get(scope.view)!.rowType];
+          if (row.variant !== "Row") throw new Error("Expected a view row");
+          for (const [id, arg] of binding.arguments) {
+            const ty = argRow.fields.get(id)!.ty;
+            if (arg.variant === "Handle") {
+              expect(decoded.types[ty].variant).toBe("Reference");
+            } else if (arg.variant === "Payload") {
+              expect(["String", "Bool", "Number", "Int"]).toContain(
+                decoded.types[ty].variant,
+              );
+            } else if (arg.variant === "Column") {
+              expect(row.fields.get(arg.field)?.ty).toBe(ty);
+            }
+          }
+        }
+        if (
+          name === "lunch-poll" || name === "fabrichat" ||
+          name === "mixed-board"
+        ) {
+          const inputs = eventUses.filter(({ name }) => name === "oncf-input");
+          expect(inputs.length).toBeGreaterThan(0);
+          for (const { binding } of inputs) {
+            expect([...binding.arguments.values()]).toEqual([
+              { variant: "Payload", name: "value" },
+            ]);
+          }
+        }
+        if (name === "mixed-board") {
+          const rename = eventUses.find(({ name }) => name === "oncf-submit")!;
+          expect([...rename.binding.arguments.values()]).toEqual([
+            { variant: "Column", field: expect.any(Number) },
+            { variant: "Payload", name: "value" },
+          ]);
+          const drops = eventUses.filter(({ name }) => name === "oncf-drop");
+          expect(drops.length).toBeGreaterThan(0);
+          for (const { binding } of drops) {
+            expect([...binding.arguments.values()]).toEqual([
+              { variant: "Handle", name: "sourceCell" },
+            ]);
+          }
+        }
         for (const [id, view] of decoded.views) {
           expect(decoded.templates.get(view.template!)?.view).toBe(id);
           expect(decoded.queries.get(view.query)?.output.rowType).toBe(

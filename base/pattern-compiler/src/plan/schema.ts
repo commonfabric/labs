@@ -903,6 +903,7 @@ const eventArgument = tagged({
   Compute: [1, { function: u32 }],
   Handle: [2, { name: text }],
   Constant: [3, { value: u32 }],
+  Payload: [4, { name: text }],
 });
 
 /** Event argument. */

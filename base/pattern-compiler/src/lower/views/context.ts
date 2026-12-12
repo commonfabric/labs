@@ -126,7 +126,8 @@ export interface ViewLowerContext {
   ): LoweredListBinding | undefined;
   /**
    * Resolves an authored event attribute to its core target. For a component's
-   * two-way attribute, the expression is the writable field.
+   * two-way attribute, the expression is the writable field. Use Payload
+   * for scalar event fields and Handle for references supplied by the host.
    */
   bindEventHandler(
     eventAttrName: string,

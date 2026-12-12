@@ -3,7 +3,12 @@
 import ts from "typescript";
 
 import { diagnostic } from "../../check/diagnostic.ts";
-import { memberKey, resolveValue, unwrap } from "../../check/symbols.ts";
+import {
+  memberKey,
+  resolveValue,
+  symbolAt,
+  unwrap,
+} from "../../check/symbols.ts";
 import type {
   Attribute,
   ConstantId,
@@ -26,6 +31,7 @@ import {
   acceptsStatic,
   activeTag,
   attributeTarget,
+  captureEvent,
   eventName,
   nativeTag,
 } from "./surface.ts";
@@ -80,6 +86,12 @@ class LowerFailure extends Error {
 type Holes = Map<HoleId, Hole>;
 type Opening = ts.JsxOpeningElement | ts.JsxSelfClosingElement;
 type Scalar = string | boolean | number;
+
+const emptyChildTypes = ts.TypeFlags.BooleanLike | ts.TypeFlags.Undefined |
+  ts.TypeFlags.Null | ts.TypeFlags.Never;
+const textChildTypes = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+  ts.TypeFlags.BigIntLike | ts.TypeFlags.Undefined | ts.TypeFlags.Null |
+  ts.TypeFlags.Never;
 
 /** An intrinsic attribute and its selected expression in an event region. */
 interface Prop {
@@ -193,6 +205,7 @@ class ViewLowerer {
     if (conjunction(value)) {
       return this.#whenTrue(
         value.left,
+        value,
         scope,
         holes,
         (arm, armHoles) => this.#expression(value.right, arm, armHoles),
@@ -223,6 +236,18 @@ class ViewLowerer {
 
     const { checker, symbols } = this.#context;
     const type = checker.getTypeAtLocation(expr);
+    if (scalarType(type, emptyChildTypes)) return empty();
+    if (
+      type.isUnion() &&
+      type.types.some((part) => scalarType(part, ts.TypeFlags.BooleanLike))
+    ) {
+      return fail(
+        expr,
+        "PLAN-65",
+        "JSX child mixes Boolean and renderable values.",
+        "Use a conditional expression that renders only the renderable values.",
+      );
+    }
     if (symbols.isType(type, "InstanceRef")) {
       const member = this.#context.bindMemberView?.(expr, scope);
       if (!member) {
@@ -240,7 +265,7 @@ class ViewLowerer {
         view: member.view,
       };
     }
-    if (!textType(type)) {
+    if (!scalarType(type, textChildTypes)) {
       return fail(
         expr,
         "PLAN-65",
@@ -268,6 +293,7 @@ class ViewLowerer {
   /** Preserves the guards and short-circuit order in a conjunction. */
   #whenTrue(
     condition: ts.Expression,
+    conjunctionSite: ts.BinaryExpression,
     scope: ViewScope,
     holes: Holes,
     yes: (scope: ViewScope, holes: Holes) => TemplateNode,
@@ -276,9 +302,19 @@ class ViewLowerer {
     if (conjunction(left)) {
       return this.#whenTrue(
         left.left,
+        conjunctionSite,
         scope,
         holes,
-        (arm, armHoles) => this.#whenTrue(left.right, arm, armHoles, yes),
+        (arm, armHoles) =>
+          this.#whenTrue(left.right, conjunctionSite, arm, armHoles, yes),
+      );
+    }
+    if (!emptyWhenFalsy(this.#context.checker.getTypeAtLocation(condition))) {
+      return fail(
+        conjunctionSite,
+        "PLAN-65",
+        "The left operand of JSX && can produce a renderable falsy value.",
+        "Use an explicit Boolean condition or render the falsy value in a conditional expression.",
       );
     }
     return this.#region(
@@ -325,6 +361,23 @@ class ViewLowerer {
     callee: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     scope: ViewScope,
   ): TemplateNode {
+    const { checker, symbols } = this.#context;
+    const declarations = symbolAt(checker, callee)?.declarations;
+    if (
+      !declarations?.length ||
+      !declarations.every((declaration) =>
+        symbols.isLibraryDeclaration(declaration) &&
+        ts.isInterfaceDeclaration(declaration.parent) &&
+        ["Array", "ReadonlyArray"].includes(declaration.parent.name.text)
+      )
+    ) {
+      return fail(
+        call,
+        "LANG-53",
+        "JSX map requires the standard Array or ReadonlyArray map method.",
+        "Map a collection with a traceable element identity.",
+      );
+    }
     const callback = call.arguments[0] && unwrap(call.arguments[0]);
     if (
       ts.isOptionalChain(call) || ts.isOptionalChain(callee) ||
@@ -513,10 +566,11 @@ class ViewLowerer {
       };
     }
 
-    const component = tag.startsWith("cf-") &&
-      this.#context.checker.getJsxIntrinsicTagNamesAt(opening).some((symbol) =>
-        symbol.name === tag
-      );
+    const component = tag.startsWith("cf-")
+      ? this.#context.checker.getJsxIntrinsicTagNamesAt(opening).find((
+        symbol,
+      ) => symbol.name === tag)
+      : undefined;
     if (!component && !nativeTag(tag)) {
       return fail(
         tagName,
@@ -526,7 +580,16 @@ class ViewLowerer {
       );
     }
     const props = attributes.map((attribute): Prop => {
-      const event = eventName(attribute.name.getText(), component);
+      const name = attribute.name.getText();
+      if (captureEvent(name)) {
+        return fail(
+          attribute.name,
+          "LANG-56",
+          `JSX capture event ${name} is unsupported.`,
+          "Bind the event without a capture phase.",
+        );
+      }
+      const event = eventName(name, component !== undefined);
       if (!event) return { attribute };
       const initializer = attribute.initializer;
       if (
@@ -542,13 +605,15 @@ class ViewLowerer {
       }
       return { attribute, event, expression: initializer.expression };
     });
-    return this.#intrinsic(tag, component, props, children, scope, holes);
+    const declaredProps = component &&
+      this.#context.checker.getTypeOfSymbolAtLocation(component, opening);
+    return this.#intrinsic(tag, declaredProps, props, children, scope, holes);
   }
 
   /** Represents conditional listener presence by mounting distinct templates. */
   #intrinsic(
     tag: string,
-    component: boolean,
+    component: ts.Type | undefined,
     props: readonly Prop[],
     children: readonly ts.JsxChild[],
     scope: ViewScope,
@@ -629,7 +694,7 @@ class ViewLowerer {
   /** Lowers one checked intrinsic attribute or a component's two-way binding. */
   #attribute(
     tag: string,
-    component: boolean,
+    component: ts.Type | undefined,
     attribute: ts.JsxAttribute,
     attributes: Map<string, Attribute>,
     events: Map<string, EventBinding>,
@@ -637,7 +702,7 @@ class ViewLowerer {
     holes: Holes,
   ): void {
     const authored = attribute.name.getText();
-    const target = attributeTarget(tag, authored, component);
+    const target = attributeTarget(tag, authored, component !== undefined);
     if (!target || !/^[a-z_][a-z0-9_.-]*$/i.test(target.name)) {
       return fail(
         attribute.name,
@@ -664,6 +729,28 @@ class ViewLowerer {
       : ts.isStringLiteral(initializer)
       ? jsxText(initializer)
       : resolved && literal(resolved);
+    if (
+      component && (value !== undefined || (resolved &&
+        (resolved.kind === ts.SyntaxKind.NullKeyword ||
+          absent(resolved, this.#context.checker))))
+    ) {
+      const { checker } = this.#context;
+      const declared = checker.getPropertyOfType(component, authored);
+      if (declared) {
+        const expected = checker.getTypeOfSymbolAtLocation(declared, attribute);
+        const actual = staticPropType(checker, value, resolved);
+        if (!checker.isTypeAssignableTo(actual, expected)) {
+          return fail(
+            attribute,
+            "PLAN-65",
+            `Invalid JSX prop ${authored} on <${tag}>: ${
+              checker.typeToString(actual)
+            } is not assignable to ${checker.typeToString(expected)}.`,
+            "Supply a value of the declared prop type.",
+          );
+        }
+      }
+    }
     if (target.event) {
       if (!expr) {
         return fail(
@@ -820,8 +907,36 @@ class ViewLowerer {
 function literal(expr: ts.Expression): Scalar | undefined {
   if (ts.isStringLiteralLike(expr)) return expr.text;
   if (ts.isNumericLiteral(expr)) return Number(expr.text);
+  if (ts.isPrefixUnaryExpression(expr) && ts.isNumericLiteral(expr.operand)) {
+    if (expr.operator === ts.SyntaxKind.MinusToken) {
+      return -Number(expr.operand.text);
+    }
+    if (expr.operator === ts.SyntaxKind.PlusToken) {
+      return Number(expr.operand.text);
+    }
+  }
   if (expr.kind === ts.SyntaxKind.TrueKeyword) return true;
   if (expr.kind === ts.SyntaxKind.FalseKeyword) return false;
+}
+
+/** Types the literal actually emitted for a static component property. */
+function staticPropType(
+  checker: ts.TypeChecker,
+  value: Scalar | undefined,
+  resolved: ts.Expression | undefined,
+): ts.Type {
+  switch (typeof value) {
+    case "string":
+      return checker.getStringLiteralType(value);
+    case "number":
+      return checker.getNumberLiteralType(value);
+    case "boolean":
+      return value ? checker.getTrueType() : checker.getFalseType();
+    case "undefined":
+      return resolved
+        ? checker.getTypeAtLocation(resolved)
+        : checker.getUndefinedType();
+  }
 }
 
 /** Recognizes a short-circuit conjunction in a view child or event. */
@@ -836,13 +951,24 @@ function absent(expr: ts.Expression, checker: ts.TypeChecker): boolean {
     !checker.getSymbolAtLocation(expr)?.valueDeclaration;
 }
 
-/** Checks the scalar types accepted by the text sink. */
-function textType(type: ts.Type): boolean {
-  const flags = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
-    ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
-    ts.TypeFlags.Undefined |
-    ts.TypeFlags.Null | ts.TypeFlags.Never;
-  return scalarType(type, flags);
+/** Checks whether a falsy guard can disappear from JSX without losing text. */
+function emptyWhenFalsy(type: ts.Type): boolean {
+  if (type.isUnion()) return type.types.every(emptyWhenFalsy);
+  if (type.isIntersection()) {
+    const primitive = type.types.find((part) =>
+      (part.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike)) !== 0
+    );
+    return primitive
+      ? emptyWhenFalsy(primitive)
+      : type.types.every(emptyWhenFalsy);
+  }
+  if (type.isNumberLiteral()) return type.value !== 0;
+  if (type.isLiteral() && typeof type.value === "object") {
+    return type.value.base10Value !== "0";
+  }
+  return (type.flags &
+    (emptyChildTypes | ts.TypeFlags.Object | ts.TypeFlags.StringLike)) !== 0;
 }
 
 /** Checks scalar types through optional and branded values. */

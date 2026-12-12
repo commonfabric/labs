@@ -66,6 +66,12 @@ const TWO_WAY_EVENTS = new Map([
   ["cf-switch/$checked", "cf-change"],
 ]);
 
+/** Whether an authored event requests the capture phase. */
+export function captureEvent(name: string): boolean {
+  return /^on(?:[A-Z][A-Za-z0-9]*|cf-[a-z0-9-]+)Capture$/.test(name) &&
+    name !== "onGotPointerCapture" && name !== "onLostPointerCapture";
+}
+
 /** A named target and the browser operation it permits. */
 export interface AttributeTarget {
   readonly name: string;
@@ -91,6 +97,7 @@ export function eventName(
   name: string,
   component: boolean,
 ): string | undefined {
+  if (name === "onDoubleClick") return "dblclick";
   if (/^on[A-Z][A-Za-z0-9]*$/.test(name)) return name.slice(2).toLowerCase();
   if (component && /^oncf-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) {
     return name.slice(2);
@@ -119,22 +126,20 @@ export function attributeTarget(
     };
   }
   if (component) {
-    const event = TWO_WAY_EVENTS.get(`${tag}/${authored}`);
-    const property = event || (tag === "cf-drag-source" && authored === "$cell")
-      ? authored.slice(1)
-      : authored === "class"
-      ? "className"
-      : authored === "aria-label"
-      ? "ariaLabel"
-      : authored;
-    if (/^(?:aria|data)-[a-z0-9-]+$/.test(property)) {
+    if (/^(?:aria|data)-[a-z0-9-]+$/.test(authored) || authored === "role") {
       return {
-        name: property,
+        name: authored,
         sink: { variant: "Attribute" },
         presence: false,
         constant: false,
       };
     }
+    const event = TWO_WAY_EVENTS.get(`${tag}/${authored}`);
+    const property = event || (tag === "cf-drag-source" && authored === "$cell")
+      ? authored.slice(1)
+      : authored === "class"
+      ? "className"
+      : authored;
     if (!/^[a-z_][a-z0-9_]*$/i.test(property)) return;
     return {
       name: property,

@@ -83,12 +83,15 @@ export type Change =
     readonly reason: unknown;
   };
 
-/** The declared handle values produced by one DOM event. */
+/** The declared handles and scalar payload produced by one DOM event. */
 export interface RenderEvent {
   readonly instance: InstanceRef;
   readonly bindingIndex: number;
   readonly eventType: string;
   readonly handles: Readonly<Record<string, unknown>>;
+  readonly payload?: Readonly<
+    Record<string, string | boolean | number | bigint>
+  >;
 }
 
 /** A rejected command or sink write, with addresses in place of data values. */

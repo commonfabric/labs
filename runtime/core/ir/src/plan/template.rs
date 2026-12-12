@@ -81,6 +81,7 @@ tagged! {
         1 => Compute { function: FunctionId },
         2 => Handle { name: Text },
         3 => Constant { value: ConstantId },
+        4 => Payload { name: Text },
     }
 }
 
