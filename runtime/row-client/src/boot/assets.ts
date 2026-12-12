@@ -1,13 +1,19 @@
-/** Packages the registered shell, dedicated worker and core in one response. */
+/** Packages the shell, dedicated worker and core for a prefilled navigation. */
+
+// deno-lint-ignore no-external-import -- Native zlib exposes byte-aligned flushes and incremental CRCs.
+import { constants, crc32, deflateRawSync, gzipSync } from "node:zlib";
+
+import { sha256 } from "@commonfabric/content-hash";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { readCoreReply } from "../protocol/binary.ts";
-import { bindWasmCore } from "../worker/mod.ts";
 import {
   type Bytes,
   decodeServerMessage,
   encodeMessage,
+  FrameWriter,
 } from "../protocol/mod.ts";
+import { bindWasmCore } from "../worker/mod.ts";
 
 /** Bundles a browser entry and checks its transitive runtime dependencies. */
 async function bundle(entry: string): Promise<Bytes> {
@@ -47,45 +53,171 @@ export async function buildShell() {
   return { js, worker };
 }
 
-/** Compresses the entire navigation, including the inline base64 overhead. */
-export function shellResponse(
-  screen: { html: string; session: string; digest: string },
-  config: {
-    generation: string;
-    live: string;
-    viewer: number;
-    viewers: string[];
-    wasm: string;
-    worker: string;
+interface Screen {
+  html: string;
+  session: string;
+  digest: string;
+}
+
+interface Navigation {
+  generation: string;
+  live: string;
+  viewer: number;
+  viewers: string[];
+}
+
+/** Appends fixed DEFLATE blocks inside one gzip member for HTTP decoders. */
+function gzipWithSuffix(suffix: Bytes) {
+  const size = suffix.length;
+  const blocks = deflateRawSync(suffix, { level: 9 });
+  // For a fixed suffix, CRC32 is affine in the incoming CRC. Tabulate the
+  // effect of each bit once so the trailer only needs the prefix at runtime.
+  const base = crc32(suffix);
+  const effects = Array.from(
+    { length: 32 },
+    (_, bit) => crc32(suffix, 2 ** bit) ^ base,
+  );
+  return (prefix: Bytes) => {
+    // Z_SYNC_FLUSH ends on a byte boundary and leaves the final block flag
+    // clear. The independent suffix supplies the final block.
+    const head = gzipSync(prefix, {
+      level: 5,
+      finishFlush: constants.Z_SYNC_FLUSH,
+    });
+    const seed = crc32(prefix);
+    let sum = base;
+    for (let bit = 0; bit < 32; bit++) {
+      if (seed & (1 << bit)) sum ^= effects[bit];
+    }
+    const body = new Uint8Array(head.length + blocks.length + 8);
+    body.set(head);
+    body.set(blocks, head.length);
+    const trailer = new DataView(body.buffer, body.length - 8);
+    trailer.setUint32(0, sum, true);
+    trailer.setUint32(4, prefix.length + size, true);
+    return body;
+  };
+}
+
+/** Keeps embedded JSON inside the script element even for arbitrary strings. */
+function scriptData(value: object) {
+  return JSON.stringify(value).replaceAll("<", "\\u003c");
+}
+
+/** Splits the boot object between per-session fields and static assets. */
+function prepareResponse(
+  assets: { wasm: string; worker: string } | {
+    wasmUrl: string;
+    workerUrl: string;
   },
-  js: string,
+  script: string,
 ) {
-  const data = JSON.stringify({
-    session: screen.session,
-    digest: screen.digest,
-    ...config,
-  }).replaceAll("<", "\\u003c");
-  const html = screen.html + '<script id="boot" type="application/json">' +
-    data + '</script><script id="client" type="module">' +
-    js.replace(/<\/script/gi, "<\\/script") + "</script>";
-  return new Response(
-    new Response(html).body!.pipeThrough(new CompressionStream("gzip")),
-    {
+  const encoder = new TextEncoder();
+  const gzip = gzipWithSuffix(encoder.encode(
+    "," + scriptData(assets).slice(1) + "</script>" + script,
+  ));
+  return (screen: Screen, config: Navigation) => {
+    const data = scriptData({
+      session: screen.session,
+      digest: screen.digest,
+      ...config,
+    });
+    const prefix = screen.html + '<script id="boot" type="application/json">' +
+      data.slice(0, -1);
+    return new Response(gzip(encoder.encode(prefix)), {
       headers: {
         "content-type": "text/html;charset=utf-8",
         "content-encoding": "gzip",
         "cache-control": "private, no-store",
         "referrer-policy": "no-referrer",
       },
-    },
+    });
+  };
+}
+
+/** Embeds both worker inputs and the main module in the document. */
+function inlineResponse(wasm: string, worker: string, js: string) {
+  return prepareResponse(
+    { wasm, worker },
+    '<script id="client" type="module">' +
+      js.replace(/<\/script/gi, "<\\/script") + "</script>",
   );
 }
 
+/** Builds a standalone response for a single prefilled screen. */
+export function shellResponse(
+  screen: Screen,
+  { wasm, worker, ...config }: Navigation & { wasm: string; worker: string },
+  js: string,
+) {
+  return inlineResponse(wasm, worker, js)(screen, config);
+}
+
+/** Prepares one build and its optional immutable HTTP resources at startup. */
+export function prepareShell(
+  wasm: Bytes,
+  worker: Bytes,
+  js: Bytes,
+  cacheAssets: boolean,
+) {
+  const assets = new Map<string, (request: Request) => Response>();
+
+  /** Exposes only known build outputs under the hash of their decoded bytes. */
+  function publish(bytes: Bytes, extension: "js" | "wasm") {
+    const hash = sha256(bytes).toHex();
+    const path = "/assets/" + hash + "." + extension;
+    const body = gzipSync(bytes, { level: 9 });
+    const tag = '"' + hash + '"';
+    const headers = {
+      "cache-control": "public, max-age=31536000, immutable",
+      "content-encoding": "gzip",
+      "content-type": extension === "wasm"
+        ? "application/wasm"
+        : "text/javascript",
+      "etag": "W/" + tag,
+    };
+    assets.set(path, (request) => {
+      const matches = request.headers.get("if-none-match")?.split(",").some(
+        (value) =>
+          value.trim() === "*" || value.trim().replace(/^W\//, "") === tag,
+      );
+      return matches
+        ? new Response(null, { status: 304, headers })
+        : new Response(body, { headers });
+    });
+    return path;
+  }
+
+  const response = cacheAssets
+    ? prepareResponse(
+      { wasmUrl: publish(wasm, "wasm"), workerUrl: publish(worker, "js") },
+      '<script id="client" type="module" src="' + publish(js, "js") +
+        '"></script>',
+    )
+    : inlineResponse(
+      wasm.toBase64(),
+      worker.toBase64(),
+      new TextDecoder().decode(js),
+    );
+  return { response, assets };
+}
+
 /** Resolves an admitted rows-only server image with the same core the browser runs. */
-export async function resolveFirst(bytes: Bytes, wasm: WebAssembly.Module) {
-  const message = decodeServerMessage(bytes);
+export async function resolveFirst(
+  bytes: Bytes,
+  wasm: WebAssembly.Module,
+  bindings?: Bytes,
+) {
+  let message = decodeServerMessage(bytes);
   if (message.kind !== "first" || message.seq !== 1n || message.changes) {
     throw new Error("Expected cold rows");
+  }
+  if (bindings?.length) {
+    const metadata = new FrameWriter("payload");
+    metadata.bytes(message.identifiers);
+    metadata.bytes(bindings);
+    message = { ...message, identifiers: metadata.finish() };
+    bytes = encodeMessage(message);
   }
   const core = bindWasmCore(
     (await WebAssembly.instantiate(wasm, {})).exports,

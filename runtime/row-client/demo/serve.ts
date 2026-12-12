@@ -1,18 +1,17 @@
 #!/usr/bin/env -S deno run -A
 
-/** Serves prefilled development sessions directly or through a loopback proxy. */
+/**
+ * Serves prefilled development sessions directly or through a loopback proxy.
+ * Pass `--cache-assets` to serve the browser build at immutable URLs.
+ */
 
 import { parseArgs } from "@std/cli/parse-args";
 import { dirname, join } from "@std/path";
 
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
-import { resolveFirst, shellResponse } from "../src/boot/assets.ts";
+import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
-import {
-  decodeServerMessage,
-  encodeMessage,
-  FrameWriter,
-} from "../src/protocol/mod.ts";
+import { encodeMessage, FrameWriter } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
 import { openSession } from "./session.ts";
 
@@ -66,6 +65,7 @@ async function handler(
   native: string,
   dir: string,
   origins: ReadonlyMap<string, string>,
+  cacheAssets: boolean,
 ) {
   const authorities = new Set(origins.values());
   const { root, plans } = JSON.parse(
@@ -75,10 +75,24 @@ async function handler(
   const bytes = await Deno.readFile(
     join(assets, "commonfabric_core_wasm.wasm"),
   );
-  const wasm = bytes.toBase64();
   const module = await WebAssembly.compile(bytes);
-  const worker = (await Deno.readFile(join(assets, "worker.js"))).toBase64();
-  const js = await Deno.readTextFile(join(assets, "main.js"));
+  const shell = prepareShell(
+    bytes,
+    await Deno.readFile(join(assets, "worker.js")),
+    await Deno.readFile(join(assets, "main.js")),
+    cacheAssets,
+  );
+  // Instance columns belong to the compiler lock and are common to all sessions.
+  const libraries: { hash: string; inputs: number[][] }[] = plans.slice(1);
+  const columns = new FrameWriter("payload");
+  if (libraries.length) {
+    columns.list(libraries, ({ hash, inputs }) => {
+      columns.bytes(Uint8Array.fromHex(hash));
+      columns.list(inputs, (entry) => entry.forEach((n) => columns.u32(n)));
+    });
+    columns.u32(0);
+  }
+  const bindings = columns.finish();
   const sessions = new Map<string, ReturnType<typeof relay>>();
   return async (request: Request, port: number) => {
     const host = request.headers.get("host");
@@ -90,6 +104,8 @@ async function handler(
       return new Response(null, { status: 403 });
     }
     const url = new URL(request.url);
+    const asset = shell.assets.get(url.pathname);
+    if (asset) return asset(request);
     if (url.pathname !== "/") {
       // A proxy can preserve Host or rewrite it to the listener. Only the
       // listener itself has an implicit HTTP origin.
@@ -123,23 +139,6 @@ async function handler(
       (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
       headers,
     );
-    const first = decodeServerMessage(frame);
-    if (first.kind !== "first") throw new Error("Expected first delivery");
-    // Instance columns are compiler lock metadata, outside executable bytes.
-    const metadata = new FrameWriter("payload");
-    metadata.bytes(first.identifiers);
-    const libraries: { hash: string; inputs: number[][] }[] = plans.slice(1);
-    if (libraries.length) {
-      metadata.list(libraries, ({ hash, inputs }) => {
-        metadata.bytes(Uint8Array.fromHex(hash));
-        metadata.list(inputs, (entry) => entry.forEach((n) => metadata.u32(n)));
-      });
-      metadata.u32(0);
-    }
-    const initial = encodeMessage({
-      ...first,
-      identifiers: metadata.finish(),
-    });
     const generation = crypto.randomUUID();
     const live = "/live/" + generation;
     const session = relay(socket, () => sessions.delete(live));
@@ -150,16 +149,14 @@ async function handler(
         window.document as unknown as Document,
         generation,
         encodeMessage({ ...sub, includeChanges: true }),
-        await resolveFirst(initial, module),
+        await resolveFirst(frame, module, bindings),
       );
-      const response = shellResponse(screen, {
+      const response = shell.response(screen, {
         generation,
         live,
         viewer,
         viewers,
-        wasm,
-        worker,
-      }, js);
+      });
       response.headers.set(
         "set-cookie",
         session.cookie + "; HttpOnly; SameSite=Strict; Max-Age=30; Path=" +
@@ -175,11 +172,29 @@ async function handler(
   };
 }
 
+/** Prefers an executable release build unless the fixture selects its own server. */
+function nativeServer() {
+  const override = Deno.env.get("ROW_FIXTURE_SERVER");
+  if (override !== undefined) return override;
+  const target = new URL("../../core/target/", import.meta.url);
+  const release = new URL("release/commonfabric-row-server", target);
+  try {
+    const info = Deno.statSync(release);
+    if (info.isFile && (info.mode === null || (info.mode & 0o111) !== 0)) {
+      return release;
+    }
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return new URL("debug/commonfabric-row-server", target);
+}
+
 /** Reserves the configured port for the shell and keeps the native port private. */
 async function serve() {
   const args = parseArgs(Deno.args, {
     string: ["dev-origin", "dev-principals", "_"],
     collect: ["dev-origin"],
+    boolean: ["cache-assets"],
     unknown(arg) {
       if (arg.startsWith("-")) throw new Error("Unknown shell option.");
       return true;
@@ -203,11 +218,7 @@ async function serve() {
     JSON.stringify({ ...config, listen: "127.0.0.1:0" }),
   );
   const child = new Deno.Command(
-    Deno.env.get("ROW_FIXTURE_SERVER") ??
-      new URL(
-        "../../core/target/debug/commonfabric-row-server",
-        import.meta.url,
-      ),
+    nativeServer(),
     {
       args: principals === undefined
         ? [local]
@@ -247,7 +258,12 @@ async function serve() {
     }),
   );
   try {
-    const handle = await handler(await ready.promise, dirname(path), origins);
+    const handle = await handler(
+      await ready.promise,
+      dirname(path),
+      origins,
+      args["cache-assets"],
+    );
     const server = Deno.serve({
       hostname: "127.0.0.1",
       port: Number(match[1]),

@@ -15,14 +15,16 @@ registerRowComponents();
 selectViewer(root, config.viewers, config.viewer);
 
 const started = performance.now();
-const workerUrl = URL.createObjectURL(
+const workerUrl = config.workerUrl ?? URL.createObjectURL(
   new Blob([Uint8Array.fromBase64(config.worker)], {
     type: "text/javascript",
   }),
 );
 const worker = openWorkerCore(
-  Uint8Array.fromBase64(config.wasm),
-  new URL(workerUrl),
+  config.wasmUrl
+    ? new URL(config.wasmUrl, location.href)
+    : Uint8Array.fromBase64(config.wasm),
+  new URL(workerUrl, location.href),
   () => {
     performance.measure("row-worker", { start: started });
   },
@@ -80,7 +82,7 @@ const host = new RowClientHost({
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
     worker.close();
-    URL.revokeObjectURL(workerUrl);
+    if (!config.workerUrl) URL.revokeObjectURL(workerUrl);
   },
   transport: firstTransport(first.request, first.first, {
     listen(target) {

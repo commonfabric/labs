@@ -3,11 +3,47 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { developmentOrigins } from "../demo/origins.ts";
-import { root, unitOnly } from "./browser.ts";
+import { chrome, root, unitOnly } from "./browser.ts";
+
+/** Runs a shell on a fresh loopback port until the visit finishes. */
+async function withShell(
+  args: string[],
+  visit: (local: string) => Promise<void>,
+) {
+  const child = new Deno.Command(Deno.execPath(), {
+    cwd: root,
+    args: ["run", "--frozen", "-A", ...args],
+    stderr: "piped",
+    stdout: "null",
+  }).spawn();
+  const ready = Promise.withResolvers<string>();
+  let log = "";
+  const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
+    new WritableStream({
+      write(chunk) {
+        log += chunk;
+        const match = /Row shell listening on (127\.0\.0\.1:\d+)\n/.exec(
+          log,
+        );
+        if (match) ready.resolve(match[1]);
+      },
+      close() {
+        ready.reject(new Error(log));
+      },
+    }),
+  );
+  try {
+    await visit(await ready.promise);
+  } finally {
+    if (log.includes("Row shell listening on")) child.kill("SIGTERM");
+    await Promise.all([child.status, drain]);
+  }
+}
 
 describe("serve", () => {
   const host = "example.ts.net:8093";
@@ -112,42 +148,16 @@ describe("serve", () => {
     });
 
     it("serves a prefilled navigation and upgrades only the authorized socket with its cookie", async () => {
-      const child = new Deno.Command(Deno.execPath(), {
-        cwd: root,
-        args: [
-          "run",
-          "--frozen",
-          "-A",
-          "runtime/row-client/scripts/home-browser.ts",
-          "--serve",
-          "--port",
-          "0",
-          "--dev-origin",
-          origin,
-          "--dev-origin",
-          second,
-        ],
-        stderr: "piped",
-        stdout: "null",
-      }).spawn();
-      const ready = Promise.withResolvers<string>();
-      let log = "";
-      const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
-        new WritableStream({
-          write(chunk) {
-            log += chunk;
-            const match = /Row shell listening on (127\.0\.0\.1:\d+)\n/.exec(
-              log,
-            );
-            if (match) ready.resolve(match[1]);
-          },
-          close() {
-            ready.reject(new Error(log));
-          },
-        }),
-      );
-      try {
-        const local = await ready.promise;
+      await withShell([
+        "runtime/row-client/scripts/home-browser.ts",
+        "--serve",
+        "--port",
+        "0",
+        "--dev-origin",
+        origin,
+        "--dev-origin",
+        second,
+      ], async (local) => {
         const base = "http://" + local;
         using client = Deno.createHttpClient({ allowHost: true });
         const request = (path: string, headers: HeadersInit) => {
@@ -209,9 +219,80 @@ describe("serve", () => {
           expect(await upgrade(allowed)).toBe(101);
           expect([403, 404]).toContain(await upgrade(allowed));
         }
+      });
+    });
+
+    it("reuses the immutable modules and core across fresh navigations", async () => {
+      // deno-lint-ignore cf-imports/no-inline-module-import -- The compiler reads the environment outside the unit runner's grants.
+      const { build } = await import("../scripts/build-browser.ts");
+      const dir = await Deno.makeTempDir();
+      try {
+        const [entry, ...args] = await build(
+          fromFileUrl(new URL("./fixture.tsx", import.meta.url)),
+          dir,
+          "127.0.0.1:0",
+        );
+        await withShell(
+          [entry, "--cache-assets", ...args],
+          (local) =>
+            chrome(async (page) => {
+              const base = "http://" + local;
+              const ready = page.locator('body[data-ready="true"]');
+              const first = await page.goto(base);
+              await ready.waitFor({ state: "attached" });
+              expect(first?.headers()["cache-control"]).toBe(
+                "private, no-store",
+              );
+              const html = await first!.text();
+              const paths =
+                html.match(/\/assets\/[a-f0-9]{64}\.(?:js|wasm)/g) ?? [];
+              expect(new Set(paths).size).toBe(3);
+              using client = Deno.createHttpClient({ allowHost: true });
+              const options = {
+                client,
+                headers: { host: "evil.example" },
+              };
+              const denied = await fetch(base + paths[0], options);
+              await denied.body?.cancel();
+              expect(denied.status).toBe(403);
+              for (const path of paths) {
+                const asset = await fetch(base + path, {
+                  headers: { "if-none-match": '"stale"' },
+                });
+                expect(asset.status).toBe(200);
+                expect(asset.headers.get("cache-control")).toBe(
+                  "public, max-age=31536000, immutable",
+                );
+                expect(asset.headers.get("content-type")).toBe(
+                  path.endsWith(".wasm")
+                    ? "application/wasm"
+                    : "text/javascript",
+                );
+                expect(asset.headers.has("set-cookie")).toBe(false);
+                expect(path).toContain(sha256(await asset.bytes()).toHex());
+                const validated = await fetch(base + path, {
+                  headers: { "if-none-match": asset.headers.get("etag")! },
+                });
+                expect(validated.status).toBe(304);
+                expect(validated.body).toBeNull();
+              }
+              const next = await page.reload();
+              await ready.waitFor({ state: "attached" });
+              expect(await next!.headerValue("set-cookie")).not.toBe(
+                await first!.headerValue("set-cookie"),
+              );
+              const transfers = () =>
+                (performance.getEntriesByType(
+                  "resource",
+                ) as PerformanceResourceTiming[])
+                  .filter((entry) => entry.name.includes("/assets/"))
+                  .map((entry) => entry.transferSize);
+              expect(await page.evaluate(transfers)).toEqual([0, 0]);
+              expect(await page.workers()[0].evaluate(transfers)).toEqual([0]);
+            }),
+        );
       } finally {
-        if (log.includes("Row shell listening on")) child.kill("SIGTERM");
-        await Promise.all([child.status, drain]);
+        await Deno.remove(dir, { recursive: true });
       }
     });
   });

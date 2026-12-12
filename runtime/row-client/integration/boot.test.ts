@@ -1,6 +1,7 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
+import { prepareShell } from "../src/boot/assets.ts";
 import { ceilings, checkBudget, firstTransport } from "../src/boot/mod.ts";
 import {
   decodeClientMessage,
@@ -10,6 +11,44 @@ import {
 import { inventory } from "../scripts/check-ui-replaced-imports.ts";
 
 describe("first screen", () => {
+  it("decodes each session and the complete inline module as one gzip member", async () => {
+    const wasm = new Uint8Array(100_000).fill(255);
+    const worker = Uint8Array.of(1, 2);
+    const js = new TextEncoder().encode('console.log("</script>")');
+    const shell = prepareShell(wasm, worker, js, false);
+    expect(shell.assets.size).toBe(0);
+    for (
+      const html of [
+        "<main>é</main>",
+        "<main>" + "界".repeat(40000) + "</main>",
+      ]
+    ) {
+      const generation = crypto.randomUUID();
+      const screen = { html, session: crypto.randomUUID(), digest: "digest" };
+      const config = {
+        generation,
+        live: "/live/" + generation,
+        viewer: 0,
+        viewers: ["</script>"],
+      };
+      const response = shell.response(screen, config);
+      expect(response.headers.get("content-encoding")).toBe("gzip");
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      const body = response.body!.pipeThrough(new DecompressionStream("gzip"));
+      const data = JSON.stringify({
+        session: screen.session,
+        digest: screen.digest,
+        ...config,
+        wasm: wasm.toBase64(),
+        worker: worker.toBase64(),
+      }).replaceAll("<", "\\u003c");
+      expect(await new Response(body).text()).toBe(
+        html + '<script id="boot" type="application/json">' + data +
+          '</script><script id="client" type="module">console.log("<\\/script>")</script>',
+      );
+    }
+  });
+
   it("T-CLIENT-20 drains early frames after HTTP and sends a running subscription without changes", () => {
     const subscription: SubscribeMessage = {
       kind: "subscribe",
