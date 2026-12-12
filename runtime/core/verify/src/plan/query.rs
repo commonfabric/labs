@@ -6,6 +6,12 @@ use schema::Fields;
 fn operator_work(operator: &Operator) -> usize {
     match operator {
         Operator::Input { arguments, .. } => arguments.len(),
+        Operator::ApplyWithArguments {
+            sources, arguments, ..
+        } => sources.len() + arguments.len(),
+        Operator::IndexedSearch { sources, .. } => {
+            sources.iter().map(|source| 1 + source.parts.len()).sum()
+        }
         Operator::Join { on, .. } => on.len(),
         Operator::Group { aggregates, .. } => aggregates.len(),
         Operator::Window { spec, .. } => spec.order.len(),
@@ -17,9 +23,12 @@ fn operator_work(operator: &Operator) -> usize {
 fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
     match operator {
         Operator::Join { left, right, .. } => vec![left, right],
-        Operator::Union { sources } | Operator::Apply { sources, .. } => {
-            sources.iter_mut().collect()
+        Operator::IndexedSearch { sources, .. } => {
+            sources.iter_mut().map(|source| &mut source.from).collect()
         }
+        Operator::Union { sources }
+        | Operator::Apply { sources, .. }
+        | Operator::ApplyWithArguments { sources, .. } => sources.iter_mut().collect(),
         Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }
@@ -30,7 +39,8 @@ fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
         | Operator::Members { from, .. }
         | Operator::Distinct { from, .. }
         | Operator::TextSearch { from, .. }
-        | Operator::Nearest { from, .. } => vec![from],
+        | Operator::Nearest { from, .. }
+        | Operator::RecomputedSearch { from, .. } => vec![from],
         Operator::Scan { .. }
         | Operator::Input { .. }
         | Operator::PointRead { .. }
@@ -72,17 +82,11 @@ impl Schema<'_> {
             check.edge(&query.output, query.nodes.len())?;
             check.identity(&query.identity)?;
             for guard in &query.guards {
-                let mut ty = query
-                    .parameters
-                    .iter()
-                    .find(|p| p.id == guard.parameter)
-                    .ok_or(UnknownParameter(guard.parameter))?
-                    .ty;
-                for &field in &guard.path {
-                    ty = self.row_field(ty, field)?.ty;
-                }
+                let ty = check.parameter_path(guard.parameter, &guard.path)?;
                 let (parameters, _) = self.pure(guard.consumer)?;
-                require(parameters.contains(&ty), FunctionSignature)?;
+                require(parameters.iter().any(|p| *p == ty
+                    || matches!(self.ty(*p), Ok(TypeDef::Available { value }) if *value == ty)),
+                    FunctionSignature)?;
                 check.function_dependencies(guard.consumer)?;
             }
         }
@@ -211,6 +215,19 @@ impl Schema<'_> {
         Ok(())
     }
 
+    pub(super) fn search_vector_type(&self, ty: TypeId) -> Check<TypeId> {
+        let ty = match self.ty(ty)? {
+            TypeDef::Optional { value } => *value,
+            _ => ty,
+        };
+        require(matches!(self.ty(ty)?, TypeDef::Vector { .. }), OperandType)?;
+        Ok(ty)
+    }
+
+    pub(super) fn equality_key(&self, ty: TypeId) -> Check<bool> {
+        Ok(self.ordered(ty)? || matches!(self.ty(ty)?, TypeDef::Principal))
+    }
+
     fn ordered(&self, ty: TypeId) -> Check<bool> {
         Ok(matches!(
             self.ty(ty)?,
@@ -250,6 +267,7 @@ impl QueryCheck<'_, '_> {
         let mut viewer = false;
         for parameter in &self.query.parameters {
             match parameter.source {
+                ParameterSource::Input { input } => self.input(ViewInput::Binding { input })?,
                 ParameterSource::Viewer => {
                     viewer = true;
                     self.input(ViewInput::Viewer)?;
@@ -341,13 +359,8 @@ impl QueryCheck<'_, '_> {
 
     pub fn argument(&self, argument: &QueryArgument, row: Option<TypeId>) -> Check<TypeId> {
         match argument {
-            QueryArgument::Parameter { id } => self
-                .query
-                .parameters
-                .iter()
-                .find(|p| p.id == *id)
-                .map(|p| p.ty)
-                .ok_or(UnknownParameter(*id)),
+            QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
+            QueryArgument::GuardedParameter { .. } => Err(InvalidAvailability),
             QueryArgument::Constant { id } => self.schema.value_constant(*id),
             QueryArgument::Column { field } => {
                 let ty = self
@@ -357,7 +370,31 @@ impl QueryCheck<'_, '_> {
                 Ok(ty.ty)
             }
             QueryArgument::Compute { function } => self.function(*function, row.as_slice()),
+            QueryArgument::ComputeWithParameter { id, function } => {
+                self.function(*function, &[self.parameter_path(*id, &[])?])
+            }
         }
+    }
+
+    fn parameter_path(&self, id: ParameterId, path: &[FieldId]) -> Check<TypeId> {
+        let mut ty = self
+            .query
+            .parameters
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or(UnknownParameter(id))?
+            .ty;
+        self.schema.charge(path.len())?;
+        for &field in path {
+            let field = match self.schema.ty(ty)? {
+                TypeDef::Row { fields } => fields.get(&field),
+                TypeDef::Record { fields } => fields.get(&field.0),
+                _ => return Err(QueryOperatorType),
+            }
+            .ok_or(UnknownField(field))?;
+            ty = field.ty;
+        }
+        Ok(ty)
     }
 
     fn arguments(
@@ -379,14 +416,19 @@ impl QueryCheck<'_, '_> {
 
     pub fn window(&self, row: TypeId, spec: &Window) -> Check {
         self.schema.order(row, &spec.order)?;
+        let slice = spec.anchor == WindowAnchor::Slice;
+        require(!slice || spec.direction == Direction::Ascending, QueryOrder)?;
         for arg in spec.offset.iter().chain([&spec.count]) {
-            require(
-                matches!(
-                    self.schema.ty(self.argument(arg, None)?)?,
-                    TypeDef::Int | TypeDef::Number
-                ),
-                QueryOperatorType,
-            )?;
+            let ty = self.schema.ty(self.argument(arg, None)?)?;
+            let valid = match ty {
+                TypeDef::Int | TypeDef::Number => true,
+                TypeDef::Unit => slice,
+                TypeDef::Optional { value } if slice => {
+                    matches!(self.schema.ty(*value)?, TypeDef::Int | TypeDef::Number)
+                }
+                _ => false,
+            };
+            require(valid, QueryOperatorType)?;
         }
         if let WindowAnchor::Cursor { value } = &spec.anchor {
             require(
@@ -461,7 +503,8 @@ impl QueryCheck<'_, '_> {
                 ..
             }
             | Operator::TextSearch { from, .. }
-            | Operator::Nearest { from, .. } => trace(from),
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => trace(from),
             Operator::Map {
                 from,
                 sub_key: Some(sub),
@@ -478,6 +521,9 @@ impl QueryCheck<'_, '_> {
                 right: right.node,
                 site: *site,
             },
+            Operator::IndexedSearch { sources, .. } if sources.len() == 1 => {
+                trace(&sources[0].from)
+            }
             Operator::Group {
                 from, key, site, ..
             } if traced(from) => ElementIdentity::Group {
@@ -679,7 +725,17 @@ impl QueryCheck<'_, '_> {
                 for key in on {
                     let l = lookup(left, key.left, UnknownField(key.left))?;
                     let r = lookup(right, key.right, UnknownField(key.right))?;
-                    require(l.ty == r.ty && s.ordered(l.ty)?, QueryOperatorType)?;
+                    require(
+                        l.ty == r.ty
+                            && (s.equality_key(l.ty)?
+                                || matches!(
+                                    s.ty(l.ty)?,
+                                    TypeDef::Reference {
+                                        kind: RefKind::RowRef { .. }
+                                    }
+                                )),
+                        QueryOperatorType,
+                    )?;
                 }
                 self.join_fields(s.row(out)?, left, right, kind)?;
             }
@@ -692,7 +748,14 @@ impl QueryCheck<'_, '_> {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
                 require(
-                    s.ordered(key)? || matches!(s.ty(key)?, TypeDef::Record { .. }),
+                    s.ordered(key)?
+                        || matches!(
+                            s.ty(key)?,
+                            TypeDef::Record { .. }
+                                | TypeDef::Reference {
+                                    kind: RefKind::RowRef { .. }
+                                }
+                        ),
                     QueryOperatorType,
                 )?;
                 let columns = s.row(out)?;
@@ -768,9 +831,49 @@ impl QueryCheck<'_, '_> {
                     interface: *interface,
                 })?;
             }
-            Operator::Apply { sources, function } => {
+            Operator::Apply { sources, function }
+            | Operator::ApplyWithArguments {
+                sources, function, ..
+            } => {
+                let arguments = match &node.operator {
+                    Operator::ApplyWithArguments { arguments, .. } => arguments.as_slice(),
+                    _ => &[],
+                };
                 let (params, result) = s.pure(*function)?;
-                require(params.len() == sources.len(), FunctionSignature)?;
+                require(
+                    params.len() == sources.len() + arguments.len(),
+                    FunctionSignature,
+                )?;
+                for (&parameter, argument) in params[sources.len()..].iter().zip(arguments) {
+                    let ty = match argument {
+                        QueryArgument::GuardedParameter {
+                            id,
+                            path,
+                            available,
+                        } => {
+                            require(
+                                self.query.guards.iter().any(|guard| {
+                                    guard.consumer == *function
+                                        && guard.parameter == *id
+                                        && guard.path == *path
+                                }),
+                                InvalidAvailability,
+                            )?;
+                            let ty = self.parameter_path(*id, path)?;
+                            if *available {
+                                require(
+                                    matches!(s.ty(parameter)?, TypeDef::Available { value } if *value == ty),
+                                    InvalidAvailability,
+                                )?;
+                                parameter
+                            } else {
+                                ty
+                            }
+                        }
+                        _ => self.argument(argument, None)?,
+                    };
+                    require(parameter == ty, FunctionSignature)?;
+                }
                 for (&parameter, source) in params.iter().zip(sources) {
                     require(
                         matches!(s.ty(parameter)?, TypeDef::Array { element } if *element == edge(source)?),
@@ -785,7 +888,107 @@ impl QueryCheck<'_, '_> {
             }
             Operator::Distinct { from, key, .. } => {
                 equal(edge(from)?)?;
-                require(s.ordered(self.function(*key, &[out])?)?, QueryOperatorType)?;
+                let key = self.function(*key, &[out])?;
+                require(
+                    s.ordered(key)? && (matches!(s.ty(out)?, TypeDef::Row { .. }) || key == out),
+                    QueryOperatorType,
+                )?;
+            }
+            Operator::IndexedSearch {
+                sources,
+                target,
+                rows,
+                function,
+                ..
+            } => {
+                require(!sources.is_empty(), QueryOperatorType)?;
+                let target = self.argument(target, None)?;
+                let (params, result) = s.pure(*function)?;
+                require(params.len() == 3 && params[2] == target, FunctionSignature)?;
+                let TypeDef::Array { element: keys } = s.ty(params[1])? else {
+                    return Err(QueryOperatorType);
+                };
+                for source in sources {
+                    let row = edge(&source.from)?;
+                    let Operator::Scan { relation } =
+                        self.query.nodes[source.from.node.0 as usize].operator
+                    else {
+                        return Err(QueryOperatorType);
+                    };
+                    let index = lookup(
+                        &s.relation(relation)?.indexes,
+                        source.index,
+                        UnknownIndex(source.index),
+                    )?;
+                    let IndexDef::Search {
+                        key,
+                        filter,
+                        parts,
+                        spec,
+                        ..
+                    } = index
+                    else {
+                        return Err(QueryOperatorType);
+                    };
+                    require(self.function(*key, &[row])? == *keys, QueryOperatorType)?;
+                    match spec {
+                        SearchSpec::Text { .. } => {
+                            require(matches!(s.ty(target)?, TypeDef::String), QueryOperatorType)?
+                        }
+                        SearchSpec::Vector { .. } => require(
+                            s.search_vector_type(*keys)? == s.search_vector_type(target)?,
+                            QueryOperatorType,
+                        )?,
+                    }
+                    if let Some(filter) = filter {
+                        self.predicate(*filter, row)?;
+                    }
+                    require(parts.len() == source.parts.len(), QueryOperatorType)?;
+                    for (&key, value) in parts.iter().zip(&source.parts) {
+                        require(
+                            self.function(key, &[row])? == self.argument(value, None)?,
+                            QueryOperatorType,
+                        )?;
+                    }
+                    require(
+                        source
+                            .project
+                            .map(|id| self.function(id, &[row]))
+                            .transpose()?
+                            .unwrap_or(row)
+                            == *rows,
+                        QueryOperatorType,
+                    )?;
+                }
+                require(
+                    matches!(s.ty(params[0])?, TypeDef::Array { element } if element == rows),
+                    QueryOperatorType,
+                )?;
+                self.search_hits(result, out)?;
+                self.function_dependencies(*function)?;
+            }
+            Operator::RecomputedSearch {
+                from,
+                target,
+                function,
+                ..
+            } => {
+                let row = edge(from)?;
+                let target = self.argument(target, None)?;
+                let (params, result) = s.pure(*function)?;
+                require(
+                    params.len() == 2
+                        && params[1] == target
+                        && matches!(s.ty(params[0])?, TypeDef::Array { element } if *element == row),
+                    FunctionSignature,
+                )?;
+                require(
+                    matches!(s.ty(target)?, TypeDef::String)
+                        || s.search_vector_type(target).is_ok(),
+                    QueryOperatorType,
+                )?;
+                self.search_hits(result, out)?;
+                self.function_dependencies(*function)?;
             }
             Operator::TextSearch {
                 from, index, text, ..
@@ -861,6 +1064,32 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// Checks the executor's (source position, authored hit, score or distance) tuple.
+    fn search_hits(&self, result: TypeId, out: TypeId) -> Check {
+        let s = self.schema;
+        let TypeDef::Array { element } = s.ty(result)? else {
+            return Err(QueryOperatorType);
+        };
+        let TypeDef::Record { fields } = s.ty(*element)? else {
+            return Err(QueryOperatorType);
+        };
+        require(
+            fields.len() == 3
+                && (0..3).all(|id| {
+                    fields.get(&id).is_some_and(|field| {
+                        !field.optional
+                            && field.requires_integrity.is_none()
+                            && match id {
+                                0 => matches!(s.ty(field.ty), Ok(TypeDef::Int)),
+                                1 => field.ty == out,
+                                _ => matches!(s.ty(field.ty), Ok(TypeDef::Number)),
+                            }
+                    })
+                }),
+            QueryOperatorType,
+        )
+    }
+
     fn incremental(
         &self,
         query: QueryId,
@@ -870,7 +1099,10 @@ impl QueryCheck<'_, '_> {
         let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
         match operator {
-            Operator::Apply { .. } => Err(QueryIncremental),
+            Operator::Apply { .. }
+            | Operator::ApplyWithArguments { .. }
+            | Operator::IndexedSearch { .. }
+            | Operator::RecomputedSearch { .. } => Err(QueryIncremental),
             Operator::Lookup { from, field } => {
                 let source = s.relation(source(from)?)?;
                 require(source.indexes.values().any(|index| matches!(index, IndexDef::Inverse { reference } if reference == field)), QueryIncremental)
@@ -990,6 +1222,12 @@ impl QueryCheck<'_, '_> {
             AggregateKind::Exists => matches!(s.ty(out.ty)?, TypeDef::Bool) && !out.optional,
             AggregateKind::Min | AggregateKind::Max => {
                 value == Some(out.ty) && s.ordered(out.ty)?
+            }
+            AggregateKind::Collect => {
+                value.is_none()
+                    && aggregate.empty.is_none()
+                    && !out.optional
+                    && matches!(s.ty(out.ty)?, TypeDef::Array { element } if *element == row)
             }
             AggregateKind::Sum | AggregateKind::Average => {
                 value == Some(out.ty)

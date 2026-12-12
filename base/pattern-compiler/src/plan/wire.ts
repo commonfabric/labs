@@ -160,6 +160,10 @@ export class Writer extends Frame {
 
 /** A bounded frame reader. */
 export class Reader extends Frame {
+  /** Inspects the next tag without consuming it. */
+  peekTag(): number | undefined {
+    return this.#buffer[this.#position];
+  }
   #buffer: Uint8Array<ArrayBuffer>;
   #position = 0;
 

@@ -347,6 +347,11 @@ export function isUnavailable(value: unknown): value is Unavailable {
     unavailableValue in value && value[unavailableValue] === true;
 }
 
+/** Tests whether a value carries no unavailable reason. */
+export function isReady<T>(value: T | Unavailable): value is T {
+  return !isUnavailable(value);
+}
+
 /** Tests whether a request has yet to settle. */
 export function isPending(value: unknown): value is Unavailable<"pending"> {
   return isUnavailable(value) && value.reason === "pending";

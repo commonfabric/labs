@@ -331,6 +331,8 @@ tagged! {
         2 => Vector { site: SiteId, key: FieldId, metric: Metric, filter: Option<FunctionId> },
         3 => Inverse { reference: FieldId },
         4 => Owner,
+        5 => Search { site: SiteId, key: FunctionId, filter: Option<FunctionId>,
+                      parts: Vec<FunctionId>, spec: SearchSpec },
     }
 }
 
@@ -484,16 +486,64 @@ tagged! {
     }
 }
 
-record! {
-    #[derive(Default)]
-    InterfaceDef {
-        outputs: BTreeMap<ViewId, ExportOutput>,
-        queries: BTreeMap<ExportQueryId, ExportQuery>,
-        verbs: BTreeMap<VerbId, ExportVerb>,
-        provides: BTreeMap<InterfaceId, MinimumInterface>,
-        requires: BTreeMap<InterfaceId, MinimumInterface>,
-        relation_work: BTreeMap<RelationId, WorkCounts>,
-        collection_reads: BTreeMap<HandlerId, BTreeMap<InputId, CollectionRead>>,
+/// Portable exports and work by relation, handler input, and expression site.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InterfaceDef {
+    pub outputs: BTreeMap<ViewId, ExportOutput>,
+    pub queries: BTreeMap<ExportQueryId, ExportQuery>,
+    pub verbs: BTreeMap<VerbId, ExportVerb>,
+    pub provides: BTreeMap<InterfaceId, MinimumInterface>,
+    pub requires: BTreeMap<InterfaceId, MinimumInterface>,
+    pub relation_work: BTreeMap<RelationId, WorkCounts>,
+    pub collection_reads: BTreeMap<HandlerId, BTreeMap<InputId, CollectionRead>>,
+    pub collection_read_sites: BTreeMap<SiteId, CollectionRead>,
+    pub relation_work_sites: BTreeMap<SiteId, WorkCounts>,
+}
+
+impl Wire for InterfaceDef {
+    fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+        writer.nested(|writer| {
+            self.outputs.write(writer)?;
+            self.queries.write(writer)?;
+            self.verbs.write(writer)?;
+            self.provides.write(writer)?;
+            self.requires.write(writer)?;
+            self.relation_work.write(writer)?;
+            self.collection_reads.write(writer)
+        })?;
+        if !self.collection_read_sites.is_empty() || !self.relation_work_sites.is_empty() {
+            writer.tag(0xfe)?;
+            self.collection_read_sites.write(writer)?;
+            self.relation_work_sites.write(writer)?;
+        }
+        Ok(())
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+        let mut interface = reader.nested(|reader| {
+            Ok(Self {
+                outputs: BTreeMap::read(reader)?,
+                queries: BTreeMap::read(reader)?,
+                verbs: BTreeMap::read(reader)?,
+                provides: BTreeMap::read(reader)?,
+                requires: BTreeMap::read(reader)?,
+                relation_work: BTreeMap::read(reader)?,
+                collection_reads: BTreeMap::read(reader)?,
+                ..Self::default()
+            })
+        })?;
+        // A complete plan's debug suffix starts with 0 or 1.
+        if reader.peek_tag() == Some(0xfe) {
+            reader.tag()?;
+            interface.collection_read_sites = BTreeMap::read(reader)?;
+            interface.relation_work_sites = BTreeMap::read(reader)?;
+            if interface.collection_read_sites.is_empty()
+                && interface.relation_work_sites.is_empty()
+            {
+                return Err(CodecError::InvalidInteger);
+            }
+        }
+        Ok(interface)
     }
 }
 
@@ -593,6 +643,8 @@ tagged! {
         0 => None,
         1 => Point,
         2 => Set,
+        3 => TextSearch { relations: BTreeSet<RelationId>, indexed: bool },
+        4 => VectorSearch { relations: BTreeSet<RelationId>, indexed: bool },
     }
 }
 

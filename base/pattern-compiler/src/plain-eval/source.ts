@@ -40,6 +40,19 @@ function compare(
   }
 }
 
+/** Evaluates addition with the language's checked signed 64-bit bigint result. */
+function add(left: unknown, right: unknown): unknown {
+  if (typeof left === "bigint" && typeof right === "bigint") {
+    const sum = left + right;
+    if (BigInt.asIntN(64, sum) !== sum) {
+      throw new RangeError("IntegerOverflow");
+    }
+    return sum;
+  }
+  // The native operator handles string concatenation and JavaScript coercions.
+  return (left as number) + (right as number);
+}
+
 /** Supplies the default comparator while preserving an explicit comparator. */
 function sortArguments(...args: unknown[]): unknown[] {
   if (args[0] === undefined) {
@@ -236,6 +249,13 @@ const transformExpression: ts.TransformerFactory<ts.SourceFile> =
       }
       if (ts.isBinaryExpression(visited)) {
         const kind = visited.operatorToken.kind;
+        if (kind === ts.SyntaxKind.PlusToken) {
+          return factory.createCallExpression(
+            factory.createPropertyAccessExpression(helpers, "add"),
+            undefined,
+            [visited.left, visited.right],
+          );
+        }
         if (
           kind === LessThanToken || kind === LessThanEqualsToken ||
           kind === GreaterThanToken || kind === GreaterThanEqualsToken
@@ -338,6 +358,7 @@ export function evaluatePlainSource<Inputs extends readonly unknown[]>(
     }
     const bindHelpers = new Function(`"use strict";\n${outputText}`)();
     const expression = bindHelpers({
+      add,
       compare,
       sortArguments,
       hasIntegrity,

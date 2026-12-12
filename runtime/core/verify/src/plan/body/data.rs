@@ -422,8 +422,90 @@ impl InstructionCheck<'_, '_, '_> {
                 self.result(&TypeDef::Number)?;
                 0
             }
+            Operation::SearchRanks { keys, target, spec } => {
+                let (_, element) = self.array(*keys)?;
+                match spec {
+                    SearchSpec::Text { weights, .. } => {
+                        self.operand(*target, &TypeDef::String)?;
+                        require(
+                            matches!(s.ty(element)?, TypeDef::Array { element }
+                            if matches!(s.ty(*element), Ok(TypeDef::String))),
+                            OperandType,
+                        )?;
+                        if let Some(weights) = weights {
+                            s.charge(weights.len())?;
+                            require(
+                                weights.iter().all(|weight| {
+                                    let weight = f64::from_bits(weight.bits());
+                                    weight.is_finite() && weight > 0.0
+                                }),
+                                OperandType,
+                            )?;
+                        }
+                    }
+                    SearchSpec::Vector { .. } => {
+                        let vector = |ty| -> Check<TypeId> {
+                            let ty = match s.ty(ty)? {
+                                TypeDef::Optional { value } => *value,
+                                _ => ty,
+                            };
+                            require(matches!(s.ty(ty)?, TypeDef::Vector { .. }), OperandType)?;
+                            Ok(ty)
+                        };
+                        require(
+                            vector(element)? == vector(self.value(*target)?.ty)?,
+                            OperandType,
+                        )?;
+                    }
+                }
+                let TypeDef::Array { element } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                let TypeDef::Record { fields } = s.ty(*element)? else {
+                    return Err(ResultType);
+                };
+                let field = |fields: &BTreeMap<u32, FieldType>, id| -> Check<TypeId> {
+                    let ty = fields.get(&id).ok_or(ResultType)?;
+                    require(!ty.optional && ty.requires_integrity.is_none(), ResultType)?;
+                    Ok(ty.ty)
+                };
+                let text = matches!(spec, SearchSpec::Text { .. });
+                require(fields.len() == if text { 3 } else { 2 }, ResultType)?;
+                require(
+                    matches!(s.ty(field(fields, 0)?)?, TypeDef::Int)
+                        && matches!(s.ty(field(fields, 1)?)?, TypeDef::Number),
+                    ResultType,
+                )?;
+                if text {
+                    let TypeDef::Array { element } = s.ty(field(fields, 2)?)? else {
+                        return Err(ResultType);
+                    };
+                    let TypeDef::Record { fields } = s.ty(*element)? else {
+                        return Err(ResultType);
+                    };
+                    require(fields.len() == 3, ResultType)?;
+                    for id in 0..3 {
+                        require(
+                            matches!(s.ty(field(fields, id)?)?, TypeDef::Number),
+                            ResultType,
+                        )?;
+                    }
+                }
+                0
+            }
             Operation::ReasonIs { value, .. } => {
-                self.operand(*value, &TypeDef::UnavailableReason)?;
+                let ty = self.value(*value)?.ty;
+                let ty = match s.ty(ty)? {
+                    TypeDef::Optional { value } => *value,
+                    _ => ty,
+                };
+                require(
+                    matches!(
+                        s.ty(ty)?,
+                        TypeDef::UnavailableReason | TypeDef::Available { .. }
+                    ),
+                    OperandType,
+                )?;
                 self.result(&TypeDef::Bool)?;
                 0
             }

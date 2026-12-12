@@ -140,7 +140,16 @@ impl Machine<'_, '_, '_> {
         field: &FieldType,
         label: &TimedLabel,
     ) -> Step<()> {
-        if let Some(requirement) = field.requires_integrity {
+        self.check_integrity(field.requires_integrity, label)
+    }
+
+    /// Withholds a required-integrity argument or field at the read boundary.
+    pub(super) fn check_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        if let Some(requirement) = requirement {
             self.operand(label)?;
             self.branch_on()?;
             let floor = self
@@ -154,6 +163,22 @@ impl Machine<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Turns a withheld guard operand into the corresponding reason.
+    pub(super) fn guarded_integrity(
+        &mut self,
+        requirement: Option<PolicyId>,
+        value: Datum,
+    ) -> Step<Datum> {
+        match self.check_integrity(requirement, &value.label) {
+            Ok(()) => Ok(value),
+            Err(super::Failure::Run(RunFault::ReadRefused)) => Ok(Datum::new(
+                Value::Reason(UnavailableReason::Refused),
+                self.operation_label()?,
+            )),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn read(&mut self, request: Read) -> Step<Datum> {

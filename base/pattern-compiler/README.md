@@ -5,8 +5,9 @@ pass the JavaScript or TypeScript function expression as source to
 `evaluatePlainSource` and list its unguarded inputs in parameter order. The
 harness forwards those inputs unchanged when they are all available. It
 evaluates `<`, `<=`, `>`, `>=`, and default array sorts using LANG-75 code-point
-ordering for strings, including unpaired surrogates. Source expressions are
-trusted test code and execute with the test process's access.
+ordering for strings, including unpaired surrogates. Signed 64-bit bigint
+addition faults when its result overflows. Source expressions are trusted test
+code and execute with the test process's access.
 
 ```ts
 import { evaluatePlainSource } from "@commonfabric/pattern-compiler";
@@ -30,9 +31,10 @@ unavailable inputs. The harness skips the expression and returns the
 highest-ranked unavailable input, keeping source order among equally ranked
 reasons. Error, obsolete, and refused rank together, then pending, then syncing.
 A callback may capture a guarded input or inspect a guarded field using
-`isPending`, `isSyncing`, `isRefused`, `hasError`, or `isObsolete`. Pass a field
-to `evaluatePlain` directly when the expression uses it unguarded. Evaluation
-preserves JavaScript's distinction between `null` and `undefined`.
+`isPending`, `isSyncing`, `isRefused`, `hasError`, `isObsolete`,
+`isUnavailable`, or `isReady`. Pass a field to `evaluatePlain` directly when the
+expression uses it unguarded. Evaluation preserves JavaScript's distinction
+between `null` and `undefined`.
 
 For integrity reads, use
 `createPlainEvalContext({ rowLabels, meetsIntegrity })`. Supply labels keyed by
@@ -75,3 +77,23 @@ Event binding projects captured values from the view row. For event-supplied
 arguments, bind scalar values with `Payload` and references with `Handle`. DOM
 event names are normalized to their browser spellings. Capture-phase bindings
 receive a source diagnostic.
+
+## Derived queries
+
+For indexed search, the compiler declares a `Search` index on each source
+relation. Every `IndexedSearch` source references the relation's scan node and
+its index and supplies that branch's partition arguments and projection. The
+collection read records the indexed relations and charges zero relation scans at
+the search site. Recomputed search records only relations that feed its receiver
+and charges the full relation scans in that receiver's graph.
+
+Both search forms carry each hit's source position and numerical measure
+alongside the authored result. Search windows order by descending score or
+ascending distance, followed by source order and row identity. The cursor
+carries those keys across recomputation. Slices with dynamic bounds use the same
+relative-index rules as array slices.
+
+The compiler groups an option-correlated filter once, collects each group's
+members in source order, and left joins those groups to the outer options. An
+unmatched option receives an empty array. Checked bigint reductions retain their
+source order and intermediate overflow behavior.

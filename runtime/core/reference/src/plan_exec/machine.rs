@@ -14,6 +14,7 @@ use super::{Datum, Environment, FaultObservation, PolicyError, Run, RunFault, St
 mod collections;
 mod operations;
 mod query;
+mod search;
 mod state;
 
 const MAX_CALLS: usize = 16;
@@ -521,6 +522,18 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     self.charge(1)?;
                     frames.push(nested);
+                    continue;
+                }
+                if let Operation::ReasonOf { input } = operation {
+                    let root = frames
+                        .iter()
+                        .rfind(|frame| frame.path.is_empty())
+                        .ok_or(RunFault::InvalidPlan)?;
+                    let result = self.reason_of(root, *input)?;
+                    self.complete(
+                        frames.last_mut().ok_or(RunFault::InvalidPlan)?,
+                        Some(result),
+                    )?;
                     continue;
                 }
                 let result = self.operation(frame, instruction, calls)?;

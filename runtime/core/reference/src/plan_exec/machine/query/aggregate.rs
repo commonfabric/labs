@@ -38,14 +38,34 @@ impl Machine<'_, '_, '_> {
         let mut output = Vec::new();
         for (id, key, mut members) in groups {
             let order = members[0].order.clone();
-            // Binary64 sums use identifier order (VIEW-25).
-            self.charge_sort(members.len())?;
-            members.sort_by_key(|row| row.id);
+            // Scalar aggregates use identifier order (VIEW-25). Collected rows
+            // retain the input order, including duplicate occurrences.
+            let collects = aggregates
+                .values()
+                .any(|a| a.kind == AggregateKind::Collect);
+            let scalar = aggregates
+                .values()
+                .any(|a| a.kind != AggregateKind::Collect);
+            let source_order = if collects && scalar {
+                self.reserve_query_values(members.len(), 8)?;
+                Some(members.clone())
+            } else {
+                None
+            };
+            if scalar {
+                self.charge_sort(members.len())?;
+                members.sort_by_key(|row| row.id);
+            }
             self.reserve_query_values(aggregates.len() + 1, 64)?;
             let mut fields = BTreeMap::from([(key_field.0, key)]);
             for (field, aggregate) in aggregates {
                 let ty = columns.get(field).ok_or(RunFault::InvalidPlan)?.ty;
-                let value = self.aggregate(aggregate, ty, &members, calls)?;
+                let rows = if aggregate.kind == AggregateKind::Collect {
+                    source_order.as_deref().unwrap_or(&members)
+                } else {
+                    &members
+                };
+                let value = self.aggregate(aggregate, ty, rows, calls)?;
                 fields.insert(field.0, value);
             }
             let label = self.operation_label()?;
@@ -77,7 +97,10 @@ impl Machine<'_, '_, '_> {
             {
                 continue;
             }
-            if let Some(function) = aggregate.value {
+            if aggregate.kind == AggregateKind::Collect {
+                self.reserve_query_values(1, 32)?;
+                values.push(row.record.clone());
+            } else if let Some(function) = aggregate.value {
                 let value = self.query_function(function, vec![row.record.clone()], calls)?;
                 self.query_key(&value)?;
                 if *value.value == Value::Undefined {
@@ -96,10 +119,30 @@ impl Machine<'_, '_, '_> {
                 _ => return Err(RunFault::InvalidPlan.into()),
             },
             AggregateKind::Exists => Value::Bool(count != 0),
+            AggregateKind::Collect => Value::Array(values),
             _ if values.is_empty() => match aggregate.empty {
                 Some(constant) => return self.constant(constant),
                 None => Value::Undefined,
             },
+            AggregateKind::Min | AggregateKind::Max
+                if matches!(self.plan.types.get(ty.0 as usize), Some(TypeDef::Number)) =>
+            {
+                let mut numbers = values.iter().map(|value| numeric::as_number(&value.value));
+                let mut best = numbers.next().ok_or(RunFault::InvalidValue)??;
+                for number in numbers {
+                    self.charge(1)?;
+                    let number = number?;
+                    if best.is_nan() || number.is_nan() {
+                        best = f64::NAN;
+                    } else if (aggregate.kind == AggregateKind::Min
+                        && number.total_cmp(&best).is_lt())
+                        || (aggregate.kind == AggregateKind::Max && number.total_cmp(&best).is_gt())
+                    {
+                        best = number;
+                    }
+                }
+                numeric::number(best)
+            }
             AggregateKind::Min | AggregateKind::Max => {
                 let mut best = &values[0];
                 for value in &values[1..] {

@@ -305,6 +305,21 @@ impl InstructionCheck<'_, '_, '_> {
                 self.result(&TypeDef::Bool)?;
                 0
             }
+            Operation::ContextNumber { value } => {
+                let value = self.value(*value)?;
+                require(
+                    matches!(s.ty(value.ty)?, TypeDef::Date | TypeDef::Time),
+                    OperandType,
+                )?;
+                self.result(&TypeDef::Number)?;
+                0
+            }
+            Operation::RequireIntegrity { value, meets } => {
+                let value = self.value(*value)?;
+                self.operand(*meets, &TypeDef::Bool)?;
+                self.exact_result(Some(value.ty))?;
+                value.provenance.origins
+            }
             Operation::ReasonOf { input } => {
                 let ty = parameter_type(&self.body.function.body.parameters, *input)?;
                 require(

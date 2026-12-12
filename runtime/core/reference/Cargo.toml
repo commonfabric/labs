@@ -9,3 +9,6 @@ commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-oplib = { path = "../oplib" }
 commonfabric-core-verify = { path = "../verify" }
 commonfabric-core-kernel = { path = "../kernel" }
+
+[dev-dependencies]
+serde_json = "1"

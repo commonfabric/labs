@@ -243,12 +243,19 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                 | Operator::Members { from, .. }
                 | Operator::Distinct { from, .. }
                 | Operator::TextSearch { from, .. }
-                | Operator::Nearest { from, .. } => pending.push(from.row_type),
+                | Operator::Nearest { from, .. }
+                | Operator::RecomputedSearch { from, .. } => pending.push(from.row_type),
                 Operator::Join { left, right, .. } => {
                     pending.extend([left.row_type, right.row_type]);
                 }
-                Operator::Union { sources } | Operator::Apply { sources, .. } => {
+                Operator::Union { sources }
+                | Operator::Apply { sources, .. }
+                | Operator::ApplyWithArguments { sources, .. } => {
                     pending.extend(sources.iter().map(|edge| edge.row_type));
+                }
+                Operator::IndexedSearch { rows, sources, .. } => {
+                    pending.push(*rows);
+                    pending.extend(sources.iter().map(|source| source.from.row_type));
                 }
                 Operator::Scan { .. }
                 | Operator::Input { .. }
@@ -539,6 +546,11 @@ impl<'a> Reader<'a> {
         let bytes = tail.get(..count).ok_or(CodecError::UnexpectedEnd)?;
         self.offset += count;
         Ok(bytes)
+    }
+
+    /// Reads the next tag without consuming bytes.
+    pub(super) fn peek_tag(&self) -> Option<u8> {
+        self.bytes.get(self.offset).copied()
     }
 
     pub(super) fn tag(&mut self) -> Result<u8> {

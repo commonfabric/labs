@@ -19,6 +19,8 @@ pub struct Row {
 #[derive(Clone, Default)]
 pub struct World {
     pub rows: BTreeMap<RowKey, Row>,
+    /// Authenticated value bindings, including arrays supplied to query inputs.
+    pub inputs: BTreeMap<InputId, Datum>,
     pub tombstones: BTreeMap<RowKey, TimedLabel>,
     /// Declared existence labels of the relations.
     pub existence: BTreeMap<RelationId, TimedLabel>,

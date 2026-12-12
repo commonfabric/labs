@@ -92,6 +92,22 @@ impl Schema<'_> {
             self.relation(id)?;
             self.work(work)?;
         }
+        for work in interface.relation_work_sites.values() {
+            self.work(work)?;
+        }
+        for (&site, read) in &interface.collection_read_sites {
+            if let CollectionRead::TextSearch { relations, .. }
+            | CollectionRead::VectorSearch { relations, .. } = read
+            {
+                require(
+                    interface.relation_work_sites.contains_key(&site),
+                    UndeclaredRead,
+                )?;
+                for &relation in relations {
+                    self.relation(relation)?;
+                }
+            }
+        }
         for (&handler, reads) in &interface.collection_reads {
             let handler = self.handler(handler)?;
             for &input in reads.keys() {
