@@ -1,0 +1,98 @@
+//! Matches independently locked exports and translates dictionary-local values.
+
+use std::collections::BTreeSet;
+
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+
+use crate::{
+    Datum, Reference, Refusal, Value,
+    instances::{FieldMap, Shape},
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod read;
+#[cfg(not(target_arch = "wasm32"))]
+pub use read::*;
+
+/// Resolves DATA-34 once. A strict export can satisfy an optional reader.
+pub fn bind(reader: &Shape, source: &Shape) -> Result<FieldMap, Refusal> {
+    let invalid = Refusal::InvalidInput;
+    if reader.parameters != source.parameters || (source.allow_skip && !reader.allow_skip) {
+        return Err(invalid);
+    }
+    let mut used = BTreeSet::new();
+    reader
+        .fields
+        .iter()
+        .map(|(&local, want)| {
+            let name = &want.name.as_ref().ok_or(invalid)?.current;
+            let mut candidates = source.fields.iter().filter(|(_, f)| {
+                f.name
+                    .as_ref()
+                    .is_some_and(|n| &n.current == name || n.former.contains(name))
+            });
+            let (&remote, have) = candidates.next().ok_or(invalid)?;
+            if candidates.next().is_some()
+                || !used.insert(remote)
+                || want.kind != have.kind
+                || (!want.optional && have.optional)
+            {
+                return Err(invalid);
+            }
+            Ok((local, remote))
+        })
+        .collect()
+}
+
+/// Re-interns the resolved expression, preserving deadlines and evidence.
+pub fn translate(
+    label: &TimedLabel,
+    from: &LabelDictionary,
+    to: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    to.intern(from.resolve(label).map_err(|_| Refusal::Refused)?.clone())
+        .map_err(|_| Refusal::Refused)
+}
+
+/// Rebuilds a value without carrying over aliases, cursors, or nested foreign IDs.
+pub fn transfer(
+    value: &Datum,
+    from: &LabelDictionary,
+    to: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
+    fn visit(
+        value: &Datum,
+        from: &LabelDictionary,
+        to: &mut LabelDictionary,
+        depth: u8,
+        remaining: &mut usize,
+    ) -> Result<Datum, Refusal> {
+        if depth >= 32 || *remaining == 0 {
+            return Err(Refusal::Limit);
+        }
+        *remaining -= 1;
+        let mut data = (*value.value).clone();
+        let mut convert = |child: &mut Datum| -> Result<(), Refusal> {
+            *child = visit(child, from, to, depth + 1, remaining)?;
+            Ok(())
+        };
+        match &mut data {
+            Value::Record(fields) => fields.values_mut().try_for_each(convert)?,
+            Value::Object(fields) => fields.iter_mut().map(|(_, v)| v).try_for_each(convert)?,
+            Value::Array(items) | Value::Set(items) => items.iter_mut().try_for_each(convert)?,
+            Value::Map(items) => {
+                for (k, v) in items {
+                    convert(k)?;
+                    convert(v)?;
+                }
+            }
+            Value::Union { payload, .. } | Value::Some(payload) => convert(payload)?,
+            Value::Reference(Reference::Pattern { bindings, .. }) => {
+                bindings.values_mut().try_for_each(convert)?
+            }
+            _ => {}
+        }
+        Ok(Datum::new(data, translate(&value.label, from, to)?))
+    }
+    visit(value, from, to, 0, &mut 1_000_000)
+}
