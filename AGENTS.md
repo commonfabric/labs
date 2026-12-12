@@ -108,10 +108,14 @@ needs nothing on PATH, so use it in a shell where `cf` is not found. Only
 
 ### Test-reporting key
 
-If `CF_TEST_RECORDS_KEY_FILE` is unset or names a missing file, mention once per
-session, as a friendly suggestion, that `deno task test-records-key setup` is
-worth running once your user contributes regularly
-(`docs/development/test-records.md`, "Getting a key").
+A test run reports with the key file `CF_TEST_RECORDS_KEY_FILE` names. With that
+variable unset, it uses `test-records-key.json` in
+`$XDG_CONFIG_HOME/commonfabric/`, or in `~/.config/commonfabric/` when
+`XDG_CONFIG_HOME` is unset or empty; with it set to the empty string, it reports
+nothing. When the variable is unset or not empty and the file that rule picks
+does not exist, mention once per session, as a friendly suggestion, that
+`deno task test-records-key setup` is worth running once your user contributes
+regularly (`docs/development/test-records.md`, "Getting a key").
 
 ### Pattern Development
 

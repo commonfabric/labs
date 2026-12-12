@@ -9,7 +9,10 @@
 
 import { expect } from "@std/expect";
 import { join, resolve } from "@std/path";
-import { recordsSpooledBy } from "@commonfabric/test-support/records";
+import {
+  recordsSpooledBy,
+  type TestRecord,
+} from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   createTestCommand,
@@ -17,6 +20,7 @@ import {
 } from "../commands/test-command.ts";
 import { runTests } from "../lib/test-runner.ts";
 
+const ROOT = resolve(import.meta.dirname!, "../../..");
 const FIXTURES = resolve(import.meta.dirname!, "fixtures/data-files");
 const FIXTURE = join(FIXTURES, "single.test.tsx");
 const DATA_FILE = join(FIXTURES, "data", "cities.json");
@@ -69,8 +73,8 @@ async function runRootTestCommand(): Promise<void> {
 
 describe("pattern test recording", () => {
   it("spools nothing for a caller that did not ask for records", async () => {
-    const spooled = await recordsSpooledBy(() =>
-      runTests(FIXTURE, { root: FIXTURES, dataFilePaths: [DATA_FILE] })
+    const spooled = await recordsSpooledBy(
+      () => runTests(FIXTURE, { root: FIXTURES, dataFilePaths: [DATA_FILE] }),
     );
     expect(spooled).toEqual([]);
   });
@@ -81,7 +85,7 @@ describe("pattern test recording", () => {
   });
 
   it("spools one record per file for the top-level command", async () => {
-    const spooled = await recordsSpooledBy(runRootTestCommand);
+    const spooled = await recordsSpooledBy(runRootTestCommand, ROOT);
     expect(spooled).toHaveLength(1);
     expect(spooled[0].test.k).toBe("pattern");
     expect(spooled[0].test.s).toBe("patterns");
@@ -91,21 +95,48 @@ describe("pattern test recording", () => {
     expect(spooled[0].outcome).toBe("pass");
   });
 
-  it("spools nothing for a file inside no repository", async () => {
-    // A temporary directory has no .git above it, which is how a test's own
-    // fixture tree looks to the runner.
-    const dir = await Deno.makeTempDir({ prefix: "test_runner_records_" });
-    try {
-      const file = join(dir, "outside.test.tsx");
-      await Deno.writeTextFile(file, PASSING_PATTERN);
-      let passed = 0;
-      const spooled = await recordsSpooledBy(async () => {
-        ({ passed } = await runTests(file, { recordResults: true }));
-      });
+  describe("a file outside the checkout the runner was loaded from", () => {
+    // A repository that vendors this one runs its own pattern tests through
+    // this runner, so the file is named by the root the run gives, not by
+    // where the runner's code lies or by any `.git` above either.
+    const outside = async (
+      root: (dir: string) => string | undefined,
+    ): Promise<{ passed: number; spooled: TestRecord[] }> => {
+      const dir = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "test_runner_records_" }),
+      );
+      try {
+        await Deno.mkdir(join(dir, "tests"));
+        const file = join(dir, "tests", "outside.test.tsx");
+        await Deno.writeTextFile(file, PASSING_PATTERN);
+        let passed = 0;
+        const spooled = await recordsSpooledBy(async () => {
+          ({ passed } = await runTests(file, { recordResults: true }));
+        }, root(dir));
+        return { passed, spooled };
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    };
+
+    it("spools the file relative to the root it is given", async () => {
+      const { passed, spooled } = await outside((dir) => dir);
       expect(passed).toBe(1);
-      expect(spooled).toEqual([]);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
-    }
+      expect(spooled.map((record) => record.test.n)).toEqual([
+        "tests/outside.test.tsx",
+      ]);
+    });
+
+    it("refuses to run where it is to record and is given no root", async () => {
+      await expect(outside(() => undefined)).rejects.toThrow(
+        "recording or skipping tests needs CF_TEST_ROOT",
+      );
+    });
+
+    it("refuses to run where the root it is given does not hold the file", async () => {
+      await expect(outside(() => ROOT)).rejects.toThrow(
+        /the test file .*outside\.test\.tsx is not inside /,
+      );
+    });
   });
 });

@@ -11,6 +11,7 @@
     "./fake-clock": "./src/fake-clock.ts",
     "./fixture-runner": "./src/fixture-runner.ts",
     "./isolated-deno": "./src/isolated-deno.ts",
+    "./lint-test-registration": "./src/lint-test-registration.ts",
     "./records": "./src/records/mod.ts",
     "./remove-directory": "./src/remove-directory.ts",
     "./shuffle": "./src/shuffle.ts",
@@ -26,7 +27,7 @@
     // its own path allows exactly the one binary the tests start.
     // Repository tools are outside the workspace, so list their regression
     // tests here to keep them in the normal workspace test suite.
-    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --frozen=true --allow-env=CF_COMPILE_CACHE_FILE,CF_TEST_RECORDS_DIR,CF_TEST_SHUFFLE_SEED,CF_TEST_SKIP_LIST,UPDATE_GOLDENS --allow-read --allow-write --allow-run=git,\"$(deno eval \"console.log(Deno.execPath())\")\" src/*.test.ts src/records/*.test.ts test/*.test.ts test/records/*.test.ts",
+    "deno-test": "deno test --shuffle=$(deno task -q test-seed) --no-check --frozen=true --allow-env=CF_COMPILE_CACHE_FILE,CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SHUFFLE_SEED,CF_TEST_SKIP_LIST,UPDATE_GOLDENS --allow-read --allow-write --allow-run=git,\"$(deno eval \"console.log(Deno.execPath())\")\" src/*.test.ts src/records/*.test.ts test/*.test.ts test/records/*.test.ts",
     "check": "deno check src/**/*.ts test/stuck-net.ts",
     "fmt": "deno fmt src/ test/",
     "lint": "deno lint src/ test/"

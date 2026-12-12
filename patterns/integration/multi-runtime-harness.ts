@@ -61,6 +61,7 @@ import {
   writePatternCoverageLcov,
 } from "@commonfabric/runner";
 import {
+  CHECKOUT_ROOT,
   patternCoverageCollector,
   patternCoverageDir,
   PATTERNS_ROOT,
@@ -472,6 +473,7 @@ class WorkerClient {
       if (data) collector.ingest(data as unknown as PatternCoverageData);
       await writePatternCoverageLcov(collector, join(directory, coverageFile), {
         root: PATTERNS_ROOT,
+        checkoutRoot: CHECKOUT_ROOT,
         testName: PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME,
       });
     }

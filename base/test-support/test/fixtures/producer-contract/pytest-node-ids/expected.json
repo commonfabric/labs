@@ -1,0 +1,49 @@
+{
+  "records": [
+    {
+      "line": "record",
+      "test": {
+        "k": "unit",
+        "s": "tools",
+        "n": "tests/tools/test_parse.py::TestParse::test_empty"
+      },
+      "outcome": "pass",
+      "durationMs": 4,
+      "file": "tests/tools/test_parse.py"
+    },
+    {
+      "line": "record",
+      "test": {
+        "k": "unit",
+        "s": "tools",
+        "n": "tests/tools/test_parse.py::TestParse::test_nested[deep]"
+      },
+      "outcome": "fail",
+      "durationMs": 7,
+      "file": "tests/tools/test_parse.py"
+    }
+  ],
+  "listed": [
+    {
+      "line": "record",
+      "test": {
+        "k": "unit",
+        "s": "tools",
+        "n": "tests/tools/test_parse.py::test_slow"
+      },
+      "outcome": "skip",
+      "durationMs": 0,
+      "file": "tests/tools/test_parse.py"
+    }
+  ],
+  "failures": {
+    "tests/tools/test_parse.py::TestParse::test_nested[deep]": "AssertionError: assert 1 == 2"
+  },
+  "registered": {
+    "tests/tools/test_parse.py": [
+      "tests/tools/test_parse.py::TestParse::test_empty",
+      "tests/tools/test_parse.py::TestParse::test_nested[deep]",
+      "tests/tools/test_parse.py::test_slow"
+    ]
+  }
+}

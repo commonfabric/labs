@@ -141,7 +141,9 @@ What would run, and what it would cost: how many identities this tree
 holds, how many are withheld, and per lane the number of tests, the
 projected seconds against the budget, the capabilities it would open, and
 a count by why each test was chosen. Given a lane number it answers "what
-would lane three do?", and given none it prints all of them.
+would lane three do?", and given none it prints all of them. It and `explain`
+answer for the platform `--platform <name>` names, which they need only where
+the suites run on more than one.
 
 The plan is the one a lane computes, taken from the lane's own code rather
 than worked out again here, so the two cannot disagree. It is the plan for
@@ -193,23 +195,52 @@ change:
 deno task ci lane --lane-count --base <ref> [--label <name>]...
 ```
 
-and for the run on the default branch:
+for a push to the default branch, naming the commit before it:
+
+```
+deno task ci lane --lane-count --push --base <before>
+```
+
+and for a run of everything, such as the nightly run:
 
 ```
 deno task ci lane --lane-count --full
 ```
 
-It answers on its standard output with one line of JSON and nothing else:
-the count as `of`, and as `args` the arguments every lane takes besides its
-own number, which are `--full`, or the base and the scale. On its error
-stream and in the job summary it also gives what each lane of that count is
-projected to take, both its work and the whole job with the prologue. It
-packs those lanes the way the lanes will pack themselves, so the table is
-what each lane projects for itself. The lanes then read the same tree
-against the same manifest and work out their own shares. What travels
-through job outputs is only the count and those arguments, never which lane
-runs which test. A lane run without `--of`, as on a workstation, counts its
-run's lanes the same way.
+It answers on its standard output with one line of JSON and nothing else: an
+object naming each platform the suites run on, and for each the count as `of`
+and as `args` the arguments every lane of it takes besides its own number:
+`--full`, or the base and the scale. A lane names its platform with
+`--platform`, which it need not do where the suites run on only one, as labs'
+do; naming none where they run on several fails the lane.
+On its error stream and in the job summary it also gives what each lane of each
+platform is projected to take, both its work and the whole job with the
+prologue. It packs those lanes the way the lanes will pack themselves, so the
+table is what each lane projects for itself. The lanes then read the same tree
+against the same manifest and work out their own shares. What travels through
+job outputs is only the count and those arguments, never which lane runs which
+test. A lane run without `--of`, as on a workstation, counts its run's lanes the
+same way. A platform whose plan holds nothing to run counts no lanes, so a
+workflow starts none of them.
+
+A platform is a capability carrying a full-run policy, and every suite a lane
+runs names exactly one among its needs; labs' suites all name `linux`, added
+where `tasks/test-topology.ts` loads them. Each platform's plan is computed over
+its share of the topology: its suites, and the coverage gates over them. The
+dials bound each platform's lanes apart. `--full`, which the nightly run, a
+called run and a pull request labelled `ci: full` are counted with, runs every
+platform whole. A push to the default branch is counted with `--push --base
+<before>`, naming the commit before the push: it runs whole each platform whose
+policy is `every-push`, and plans one whose policy is `nightly` as a pull
+request would plan the change the push brought, at the default scale, adding
+`--partial`. Only a lane told `--partial` records that it ran part of its
+platform's share, marks the coverage it measured as not comparable with a whole
+run's, and publishes no baseline for a set it ran in part. Where `<before>` is
+not an ancestor of the pushed commit (a first or forced push, or a checkout too
+shallow to hold it), the count runs a `nightly` platform whole as well. The
+count hands each platform's lanes those decided words, `--full` or a base and a
+scale, so a lane never decides its platform's policy itself. Labs' suites all
+run on `every-push` Linux, so its push's lanes are all `--full`.
 
 A change's tests have two parts: the work its change makes mandatory, and
 `DISCRETIONARY_SECONDS` of tests chosen by score, which the value, density
@@ -287,17 +318,22 @@ workflow. A run's lanes come from two jobs.
 - **`plan`** runs first in every run. On a pull request it checks out the
   whole history, since the change is the diff against the merge base, and
   runs `tasks/ci.ts lane --lane-count --base origin/<base>` with a `--label`
-  for each label the pull request carries. On a push to the default branch,
-  and on a run `.github/workflows/test-order-tomorrow.yml` calls, it runs
-  `tasks/ci.ts lane --lane-count --full`. It writes the count as its `of`
-  output, the list of lane numbers from one to that count as its `lanes`
-  output, and the lanes' arguments as its `args` output. A label the count
-  cannot read fails it, and with it the run.
-- **`tests`** runs every lane, once `plan` has succeeded. It takes its matrix
-  from `lanes`. Each of its jobs is named `Tests (N/M)`, where `M` is `of`.
-  Each runs `deno task ci lane --lane N --of M` with `plan`'s
-  `args`. A lane packs the same plan from the manifest and the tree as every
-  other lane of its run, and runs its own share of it.
+  for each label the pull request carries. On a push to the default branch it
+  runs `tasks/ci.ts lane --lane-count --push --base <before>` over a checkout
+  one commit deep, which does not hold `<before>`, so a platform run whole only
+  nightly would run whole there too; labs has none. On a run
+  `.github/workflows/test-order-tomorrow.yml` calls, it runs
+  `tasks/ci.ts lane --lane-count --full`. It writes the `linux` entry's count
+  as its `of` output, the list of lane numbers from one to that count as its
+  `lanes` output, the entry's arguments as its `args` output, and the whole
+  count as its `count` output. A label the count cannot read fails it, and with
+  it the run.
+- **`tests`** runs every lane, once `plan` has succeeded and counted at least
+  one. It takes its matrix from `lanes`. Each of its jobs is named
+  `Tests (N/M)`, where `M` is `of`. Each runs
+  `deno task ci lane --lane N --of M` with `plan`'s `args`. A lane packs the
+  same plan from the manifest and the tree as every other lane of its run, and
+  runs its own share of it.
 - Each job of `tests` mounts its checkout a second time, at
   `$HOME/checkout 🦆`, and runs the lane from there. A test that turns a file
   URL into a path without decoding it, which works in the workspace's plain
@@ -307,7 +343,9 @@ workflow. A run's lanes come from two jobs.
   workspace, resolve them to the same files.
 - Each job of `tests` plans before it runs. Its `🗺️ Plan the lane` step runs
   the lane with `--dry-run`, which prints the lane's share, what it is
-  projected to take, and what was withheld, in a step of their own. The
+  projected to take, and what was withheld, in a step of their own, and names
+  every capability the lane will open as the step's `capabilities` output, a
+  JSON array the job's cache steps are conditioned on. The
   withheld table says of each identity whether it ran anyway because the
   change reaches it. GitHub folds away the top of a step thousands of
   lines long, which is what the lane's own step becomes, so a plan printed
@@ -345,6 +383,13 @@ workflow. A run's lanes come from two jobs.
   without converting its coverage, which takes longer than GitHub waits. Its
   closing summary says which pass it was running and which batches it did not
   start, and does not report anything it stopped as having run no test.
+  Every process a running lane starts, its planning's `git` included, has
+  SIGINT and SIGTERM at their defaults, whatever the shell handed the lane: the
+  lane listens for both before it plans or starts anything, and a signal a
+  process handles is at its default in the processes it starts. A dry run
+  keeps what it was handed. On Linux the `--described` line ends with the
+  `SigIgn` and `SigBlk` masks `/proc/self/status` gave for the lane before it
+  listened, which say what the shell handed it.
 
 Only the `🧪 Run the lane` step is given `GITHUB_TOKEN` in its
 environment, and `tasks/ci-workflow.test.ts` fails a lane job in which the
@@ -385,7 +430,8 @@ A pull request's labels say how much it runs:
   `0.1` or `.5`, runs the mandatory work and `n` times `DISCRETIONARY_SECONDS`
   of tests chosen by score, over as many lanes as that takes. `ci: 0x` runs
   the mandatory work and nothing chosen by score, in the fewest lanes that
-  hold it, which is one lane where nothing is mandatory. `ci: 1x` is the
+  hold it, which is none where nothing is mandatory, and `Status` passes such
+  a run having started no lane. `ci: 1x` is the
   same as no label.
 - `ci: full` runs everything. It is `FULL_RUN_LABEL` in
   `base/ci/src/test-selection/policy.ts`. The lanes run every test as the run
@@ -436,12 +482,14 @@ holds `coverage/`: each report at
 `lcov/sets/<suite>/<member>/coverage.lcov`, where a `/` in the member's path is
 written `__`, the `coverage-incomparable.txt` file where a capability the lane
 opened said its coverage cannot be compared with other runs', and the markers
-beside the reports of measured sets the lane saw fail. In the full run it also
-holds the reports a suite's runner writes itself, such as the authored-pattern
-reports, under `lcov/unscored/<suite>`. The raw profiles the reports are converted
-from stay behind in `coverage-raw/`, outside the uploaded directory, because
-the upload walks every directory under its path.
-`test-records-tests-<lane>-a<attempt>` holds its test records.
+beside the reports of measured sets the lane saw fail. Each report joins the
+profiles the lane converted to the LCOV reports a suite's runner wrote itself
+into the same directory, such as the authored-pattern reports; a lane that
+converts nothing copies those runner reports to `lcov/runner/` instead. The
+raw profiles, and the reports as the runners wrote them, stay behind in
+`coverage-raw/`, outside the uploaded directory, because the upload walks every
+directory under its path. `test-records-tests-<lane>-a<attempt>` holds its test
+records.
 
 The lane step is bounded at 60 minutes and its job at 70, by the lane job's own
 pair of timeout anchors, above the full run's thirty-minute lane bound. Those
@@ -462,7 +510,8 @@ failed, and not in a run that was cancelled. It reads what every lane uploaded:
    recorded test that no suite of the topology claims. The download holds the
    artifacts of every attempt at the run, and the check reads only each job's
    latest attempt, so re-running a lane replaces what an earlier attempt at it
-   recorded.
+   recorded. A run whose count started no lane has no records, and the step
+   checks nothing; a run whose lanes ran and shipped nothing fails it.
 2. It judges [the coverage gates](#the-coverage-gate) the lanes' plan chose,
    over every lane's coverage reports, and records each one. On a pull request
    it reads the pull request's description as it stands, through the API, and
@@ -600,11 +649,14 @@ A **measured set** is one suite's units over one workspace member's lines.
 `deno task test-selection coverage` lists them.
 
 Each set has a **coverage gate**: a test of its own, of kind `gate`, owned by
-the set's member and named for its suite, such as `["gate", "memory",
-"coverage-gate workspace-unit"]`. The gates make up the `coverage-gate` suite of
-the topology, one unit per set. No lane runs a gate. Running one means running
-every unit of its set with coverage turned on, which the lanes do, and judging
-what they measured, which `Status`, the job that joins the lanes, does.
+the set's member and named for its suite and member, such as `["gate", "memory",
+"coverage-gate workspace-unit/runtime/memory"]`. Naming the member as well as
+the suite keeps apart the gates of two members that record under one scope.
+The gates make up the `coverage-gate` suite of the topology, one unit per set,
+and building that suite throws where two sets would come to one identity. No
+lane runs a gate. Running one means running every unit of its set with coverage
+turned on, which the lanes do, and judging what they measured, which `Status`,
+the job that joins the lanes, does.
 
 A change that touches a member's tree reaches its set, and that makes the set's
 gate one the plan may choose. It is chosen by its score, in the same passes as
@@ -642,18 +694,18 @@ gate that has caught rises scores higher, and is chosen more often.
 Run it yourself the way `Status` does:
 
 ```
-deno task ci coverage-gate --base origin/main --reports <directory> \
-  [--full | --scale <n>] [--of <lanes>] [--body <description>] \
-  [--tests-failed] [--comment <file> --pr <number>]
-deno task ci coverage-gate --full --default-branch [--of <lanes>] \
+deno task ci coverage-gate --count <count> --reports <directory> \
+  [--body <description>] [--tests-failed] [--comment <file> --pr <number>]
+deno task ci coverage-gate --count <count> --default-branch \
   --reports <directory> [--body <description>] [--tests-failed]
 ```
 
-where the directory holds the lanes' uploaded coverage. The first is a pull
-request's, and `--full` says its run ran every test, which chooses every gate.
-`--of` and `--scale` are the lane count and the scale `plan` handed the lanes,
-which `Status` passes on so that it packs the plan they packed; without them it
-counts the lanes the way `plan` does, at a scale of one.
+where `<count>` is what `deno task ci lane --lane-count` printed for the run, as
+`plan` hands it on, and the directory holds the lanes' uploaded coverage. The
+gate packs each platform's plan from that platform's count and words, as its
+lanes packed it, and judges every gate any of them chose. The first is a pull
+request's, whose every platform's words name the base its change is measured
+against; a platform its run runs whole chooses every gate.
 The second is a push's, and reads the parent commit's run through GitHub's API,
 which takes `GITHUB_TOKEN`. It prints a row per set — the baseline, this run's
 count, the change, and the outcome — and stops with a non-zero status where a
@@ -664,7 +716,7 @@ the event that started the run. A re-run repeats that event, so reading the
 description as it stands is what makes an acceptance written after the push
 count on a re-run. A description `Status` cannot read fails the step. `Status`
 passes `--tests-failed` when `tests`, the job that runs the lanes, did not
-succeed.
+succeed, unless it was skipped because the count found nothing to run.
 
 The gate never reads which gates were chosen from what a lane reported, so a
 lane cannot make it judge a set or skip one. On a pull request it fails where it
@@ -761,7 +813,8 @@ says how each reader finds them.
 The measurements also carry a `cold` mark where any lane left a
 `coverage-incomparable.txt` beside its coverage, which a lane does where a
 capability it opened reported that the coverage measured under it cannot be
-compared with that of a run that found it as most runs do. The dashboard leaves
+compared with that of a run that found it as most runs do, and where a lane
+told `--partial` ran part of its platform's share. The dashboard leaves
 such a run out of its trend. [Incomparable coverage and cold
 runs](COVERAGE.md#incomparable-coverage-and-cold-runs) says which capability
 reports it here, and why its run's figure differs.
@@ -772,7 +825,9 @@ report goes on merging into the repository-wide figure while the set
 publishes nothing. What the marker stops is a number the run did not
 clear becoming the bar every later pull request is held to: the run can
 stay green through such a failure, so nothing else downstream would know
-the number is short by whatever the failing test would have reached.
+the number is short by whatever the failing test would have reached. A lane
+told `--partial` writes the same marker beside every report it wrote for a set
+whose gate its plan did not choose, since it ran that set only in part.
 
 ## Every dial
 
@@ -831,7 +886,7 @@ measurement to look at rather than a setting to fix.
 | `LANE_PROLOGUE_SECONDS` | 40 | seconds | chosen | Up when checkout, setup, and cache restore take longer than this and eat into the safety margin; down when they take less. Nothing measures it. |
 | `LANE_SAFETY_SECONDS` | 30 | seconds | chosen | Up when lanes overrun their bound on slow runners; down when they finish early every time and the headroom is buying nothing. |
 | `LANE_BUDGET_SECONDS` | 230 | seconds | derived | Nothing edits this. It is the bound less the prologue and the safety margin, so a budget that does not fit inside its own bound cannot be written down. |
-| `FULL_LANE_BOUND_SECONDS` | 1800 | seconds | chosen | Up when the run on `main` uses more jobs than it needs; down when `main` takes too long to say something broke. |
+| `FULL_LANE_BOUND_SECONDS` | 1800 | seconds | chosen | Up when the run on the default branch uses more jobs than it needs; down when it takes too long to say something broke. |
 | `FULL_LANE_BUDGET_SECONDS` | 1730 | seconds | derived | Nothing edits this. It is the full run's bound less the same prologue and safety margin a pull request's lane pays, since a lane of either run is the same job doing the same setup on the same runner. |
 | `DISCRETIONARY_SECONDS` | 1725 | seconds | chosen | Up when regressions reach the default branch past pull requests that did not run the test chosen by score that would have caught them; down when pull requests take more lanes than runner minutes allow. The label `ci: <n>x` multiplies it by n for one pull request. |
 | `LANES_MAX` | 30 | lanes | chosen | The most lanes a run other than the full run takes. Up when the lane-count job says such a run needs more lanes than this, and the organization's runner limit has room; down when one run crowds out the runs behind it. A pull request needing more lanes than this takes this many, and then runs fewer tests chosen by score, and its mandatory work may put its lanes past their budget. |
@@ -847,7 +902,7 @@ measurement to look at rather than a setting to fix.
 | `FRESHNESS_FLOOR` | 0.3 | multiplier | chosen | Up when a very old new real test failure should keep more of its worth; down when age should be allowed to retire one almost completely. |
 | `NEW_REAL_TEST_FAILURE_WEIGHT_LOCAL` | 2 | multiplier | chosen | Up when evidence from a workstation should count for more; down if local records ever arrive in volume and stop being the scarce signal they are today. |
 | `NEW_REAL_TEST_FAILURE_WEIGHT_PR` | 1 | multiplier | chosen | Neither. It is the unit the other two are expressed against, so move those instead. |
-| `NEW_REAL_TEST_FAILURE_WEIGHT_MAIN` | 1.5 | multiplier | chosen | Up when an escape should pull harder on what gets selected next; down when the failures on `main` are mostly environmental rather than real. |
+| `NEW_REAL_TEST_FAILURE_WEIGHT_MAIN` | 1.5 | multiplier | chosen | Up when an escape should pull harder on what gets selected next; down when the failures on the default branch are mostly environmental rather than real. |
 | `BREADTH_SATURATION` | 2 | sources | chosen | Where the `breadth` term reaches half its ceiling. Up when the term should go on telling eight sources from four; down when one source should already be worth nearly all it can give. |
 | `ENVIRONMENTAL_MIN_SOURCES` | 5 | sources | chosen | How many distinct sources a failure must span inside `NEW_REAL_TEST_FAILURE_BREADTH_WINDOW_DAYS` before it reads as the environment. Up when a genuinely broad regression is written off; down when a broken runner's failures still count as new real test failures. |
 | `MASS_FAILURE_MIN_IDENTITIES` | 50 | identities | chosen | How many identities one run must newly break before none of those failures is a new real test failure. Up when a breakage that reached many tests still escaped the pull requests that ran some of them; down when one broken run still credits a new real test failure to a whole suite. |
@@ -872,8 +927,8 @@ measurement to look at rather than a setting to fix.
 | `FLAKE_ANCHOR_RATE` | 0.01 | share of runs | chosen | With `FLAKE_ANCHOR_EXECUTIONS`, the point the count's line passes through. Down to make the count climb faster with the rate; up to make it climb slower. |
 | `FLAKE_ANCHOR_EXECUTIONS` | 5 | runs of one item | chosen | What an item at `FLAKE_ANCHOR_RATE` runs. Up when intermittent regressions still get through; down when executions crowd a lane. |
 | `MAX_EXECUTIONS` | 10 | runs of one item | chosen | Where the line stops. Up when the flakiest items a change forces in still are not proven by what runs; down when they crowd a lane. |
-| `RERUN_EXECUTIONS` | 3 | runs of one unit | chosen | The most times the full run runs a unit again where a test in it failed every time. Up when flaky tests on `main` fail every rerun and go on being counted as new real test failures; down when a real break's reruns take time that tells nobody anything. |
-| `RERUN_BUDGET_SECONDS` | 300 | seconds | chosen | What one lane of the full run may spend rerunning its failures. Up when failures go without reruns for want of it; down when a broken `main` holds every lane this much longer than it needs. |
+| `RERUN_EXECUTIONS` | 3 | runs of one unit | chosen | The most times the full run runs a unit again where a test in it failed every time. Up when flaky tests on the default branch fail every rerun and go on being counted as new real test failures; down when a real break's reruns take time that tells nobody anything. |
+| `RERUN_BUDGET_SECONDS` | 300 | seconds | chosen | What one lane of the full run may spend rerunning its failures. Up when failures go without reruns for want of it; down when a broken default branch holds every lane this much longer than it needs. |
 | `COVERAGE_COMMENT_LINES` | 25 | lines | chosen | Up when coverage comments are too noisy; down when debt is climbing unnoticed. |
 | `LOCAL_COVERAGE_MAX_SECONDS` | 30 | seconds | chosen | Up when too many sets are reported as expensive for the report to be worth reading; down when one is quietly eating a lane. Nothing is excluded either way; it only decides what the summary mentions. |
 | `EXCLUDED_FROM_COVERAGE_GATE` | 8 | workspace members | chosen | Not a quantity. A member comes off when it gains a measured set, as when its tests come to fit the run's budget. A member goes on when its own tests stop being what covers it. |
@@ -1423,9 +1478,9 @@ The second is the identities that have left the tree:
 
 ```
 test selection: 6 identities have left the tree: no suite claims them, or
-main has stopped recording them in a unit it still runs, and no run of them
-has been recorded inside the window a state keeps counters for. Their
-states are dropped from the aggregate.
+the default branch has stopped recording them in a unit it still runs, and
+no run of them has been recorded inside the window a state keeps counters
+for. Their states are dropped from the aggregate.
 test selection: those 6 were recorded by 2 surface(s): unit:utils 4,
 unit:memory 2
 ```
@@ -1465,8 +1520,8 @@ tests somebody deleted. The surfaces named beside it say which suite.
 The third is the tests renamed or deleted in a file the tree still holds:
 
 ```
-test selection: main has stopped recording 3 identities in units it still
-runs, so the tree no longer holds them under those names. They are left out
+test selection: the default branch has stopped recording 3 identities in
+units it still runs, so the tree no longer holds them under those names. They are left out
 of the manifest, and their states stay in the aggregate until no run of them
 is left inside the window a state keeps counters for.
 test selection: those 3 were recorded by 1 surface(s): unit:memory 3
@@ -1524,10 +1579,10 @@ reproducing the publisher against the store by hand.
 
 What decides an identity's unit is its own records. Where a suite's units
 are files, the answer is the file on the record. The test module,
-`@commonfabric/test-support/test`, names the repository-relative file
-beside every result it writes, so every record of a test registered through
-it has one. A record from another producer has a file only where that
-producer wrote one. Where a suite's units are
+`@commonfabric/test-support/test`, names the file, relative to the run's
+root (`CF_TEST_ROOT`), beside every result it writes, so every record of a
+test registered through it has one. A record from another producer has a
+file only where that producer wrote one. Where a suite's units are
 not files — a dispatch arm, a pattern key — the answer is the recorded
 name instead, and a name no suite recognizes leaves the identity without a
 unit the same way. What
@@ -1668,7 +1723,17 @@ openings took in the window, the same percentile a test's own cost is read at.
 It is not the slowest opening, because the charge is paid by every lane that
 opens the capability: read at the slowest, one slow runner would set what every
 lane pays. The percentile is the observation at its rank rather than a value
-between two, so over nine or fewer openings it is the slowest of them.
+between two, so over nine or fewer openings it is the slowest of them. A
+suite's fits need no split by platform, since a suite runs on one.
+
+A lane told `--partial`, which the count tells a push's lanes of a platform run
+whole only nightly, records `ci-lane partial` (`PARTIAL_MEASUREMENT_NAME`), and
+the publisher reads a run of the default branch whose lane recorded it as a pull
+request's. A pull request's lanes record nothing of the kind, since their run is
+not the default branch's. So such a platform's flakes, where its tests run, and
+what it last recorded come from the runs that ran it whole. Its push lanes run
+whole only the sets whose gates their plan chose, so only those figures become
+baselines.
 
 A unit's hooks are charged at the ninetieth percentile of what they took each
 time a pass opened the unit in the window, which is the percentile a test is
@@ -2305,15 +2370,14 @@ initialization, a global something else installs, a cache another case
 fills. The selection that dropped the other case dropped the setup with
 it.
 
-`CF_TEST_SKIP_LIST` reproduces such a selection locally.
-[The record guide](test-records.md#the-environment-surface) describes the
-variable; the file it names is keyed by repository-relative test file and
+`CF_TEST_SKIP_LIST` reproduces such a selection locally. [The record
+guide](test-records.md#the-environment-surface) describes the variable; the file
+it names is keyed by test file, relative to the root `CF_TEST_ROOT` names, and
 holds the names this invocation is not to run. A name is a case's whole
-`describe` chain, joined with ` > `, which is the name its record carries.
-A name that names a `describe` skips every case inside it. A name that
-matches nothing is skipped over in silence, so a case
-that goes on running is as likely to be a misspelled name as an
-independent case:
+`describe` chain, joined with ` > `, which is the name its record carries. A
+name that names a `describe` skips every case inside it. A name that matches
+nothing is skipped over in silence, so a case that goes on running is as likely
+to be a misspelled name as an independent case:
 
 ```json
 {
@@ -2324,12 +2388,14 @@ independent case:
 ```
 
 The test module, `@commonfabric/test-support/test`, is what reads the
-list, so the invocation needs only the variable beside whatever preloads
-and flags the package's own test task already passes, and runs from that
+list, so the invocation needs only the variable, and `CF_TEST_ROOT` naming
+the checkout the list's files are relative to, beside whatever preloads and
+flags the package's own test task already passes, and runs from that
 package's directory:
 
 ```bash
-CF_TEST_SKIP_LIST=/tmp/skips.json deno test --no-check --allow-all \
+CF_TEST_ROOT="$(git rev-parse --show-toplevel)" \
+  CF_TEST_SKIP_LIST=/tmp/skips.json deno test --no-check --allow-all \
   test/glaze.test.ts
 ```
 
@@ -2430,7 +2496,9 @@ an entry the tree no longer holds fails. It also fails every identity the
 repository's `recordedByHand()` names, which is a step recording outside the
 lanes; this repository's is `workflowRecords` in `tasks/ci-repository.ts`,
 which reads each step under `.github` that wraps a command in
-`deno task run-recorded`. A unit the run's records never
-reached is reported rather than failed. Every run for a pull request or a
-push runs the check in `Status` against that run's records. A run another
-workflow calls has no `Status` job and runs no check.
+`deno task run-recorded`; a lane records a command's exit from the identity its
+invocation names in `exitStatus`, so no step needs the wrapper. A unit the run's
+records never reached is reported rather than failed. It also fails a suite a
+lane runs that names no platform among its needs, or more than one. Every run
+for a pull request or a push runs the check in `Status` against that run's
+records. A run another workflow calls has no `Status` job and runs no check.

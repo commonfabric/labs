@@ -298,7 +298,7 @@ describe("coverage-debt", () => {
       const view = coverageDebtView([], NOW);
       expect(view.status).toBe("unknown");
       expect(view.value).toBe("—");
-      expect(view.sub).toContain("no main run");
+      expect(view.sub).toBe("no run has measured coverage yet");
     });
 
     it("returns gray with too few days to state a rate", () => {
@@ -338,13 +338,14 @@ describe("coverage-debt", () => {
   });
 
   describe("coverageRunsOf()", () => {
-    it("returns the `main` runs of the CI workflow back to the time asked for", async () => {
-      const at = (back: number) => new Date(NOW - back * DAY_MS).toISOString();
-      const listed = (
-        id: number,
-        back: number,
-        fields: Partial<GitHubRun> = {},
-      ): GitHubRun => ({
+    /** A passing push to `main`, `back` days ago, but for `fields`. */
+    function listed(
+      id: number,
+      back: number,
+      fields: Partial<GitHubRun> = {},
+    ): GitHubRun {
+      const at = new Date(NOW - back * DAY_MS).toISOString();
+      return {
         id,
         event: "push",
         head_branch: "main",
@@ -353,13 +354,47 @@ describe("coverage-debt", () => {
         conclusion: "success",
         run_attempt: 1,
         display_title: `run ${id}`,
-        created_at: at(back),
-        run_started_at: at(back),
-        updated_at: at(back),
+        created_at: at,
+        run_started_at: at,
+        updated_at: at,
         html_url: `https://github.com/commonfabric/labs/actions/runs/${id}`,
         head_commit: null,
         ...fields,
-      });
+      };
+    }
+
+    it("returns the runs of the dataset's default branch, whatever its name", async () => {
+      const workflowRuns = [
+        listed(3, 0, { head_branch: "trunk" }),
+        listed(2, 0),
+        listed(1, 3, { head_branch: "trunk" }),
+      ];
+      const paths: string[] = [];
+      const request: RunRequest = <T>(path: string) => {
+        paths.push(path);
+        const branch = new URL(path, "https://api.github.com").searchParams
+          .get("branch");
+        const runs = workflowRuns.filter((run) =>
+          branch === null || run.head_branch === branch
+        );
+        return Promise.resolve(
+          { workflow_runs: runs, total_count: runs.length } as T,
+        );
+      };
+      const lookup = coverageRunsOf(
+        { ...LABS_DATASET, defaultBranch: "trunk" },
+        new RunLists(),
+        request,
+      );
+
+      const runs = await lookup.list(NOW - 2 * DAY_MS);
+
+      expect(runs.map((run) => run.id)).toEqual([3, 1]);
+      expect(paths.some((path) => path.includes("branch=trunk"))).toBe(true);
+      expect(paths.some((path) => path.includes("branch=main"))).toBe(false);
+    });
+
+    it("returns the `main` runs of the CI workflow back to the time asked for", async () => {
       const workflowRuns = [
         listed(5, 0),
         listed(4, 0, { event: "pull_request", head_branch: "topic" }),
@@ -551,7 +586,7 @@ describe("coverage-debt", () => {
         expect(await tile.collect(context)).toEqual({
           status: "unknown",
           value: "—",
-          sub: "no main run has measured coverage yet",
+          sub: "no run has measured coverage yet",
         });
         expect([...prefixes]).toEqual(["cfs/test-records/submissions/ci"]);
         expect([...Deno.readDirSync(directory)].map((entry) => entry.name))

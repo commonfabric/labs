@@ -1,0 +1,149 @@
+name: Publish a test-selection manifest
+description: >-
+  The steps of a repository's test-selection publisher: build the manifest
+  from the public store with no credential, then take the store's credential
+  from the repository's Workload Identity Federation provider and create it,
+  and summarize the run. Deno must be on the path, and the job must be
+  granted `id-token: write`. `base/ci/README.md` says what it may run from.
+
+inputs:
+  dispatcher:
+    description: >-
+      The repository's dispatcher script, relative to the working directory,
+      whose `publish` tool runs the publisher with the repository's value
+      (`tasks/ci.ts` in labs).
+    required: true
+  bootstrap:
+    description: "`true` to start the score history from nothing."
+    required: false
+    default: "false"
+  days:
+    description: Days of submissions to read; the publisher's default where empty.
+    required: false
+    default: ""
+  project-id:
+    description: The Google Cloud project the provider belongs to.
+    required: true
+  workload-identity-provider:
+    description: The provider the publisher's identity is federated through.
+    required: true
+  service-account:
+    description: The service account that may create manifests.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The store is public to read, so building the manifest needs no
+    # credential, and this step is not given the access token. The
+    # token is minted after it, because a token lasts an hour and a run
+    # that folds the whole history again takes longer than that.
+    #
+    # The dispatch inputs reach the shell through the environment rather
+    # than through expansion into the script. An expansion is substituted
+    # before the shell parses the line, so a crafted value would run as
+    # part of this step, and every step of this job can ask for the
+    # federated identity's token.
+    # The window is quoted, then checked against the one shape it may
+    # take before it becomes an argument.
+    - name: 📊 Build the manifest
+      shell: bash
+      env:
+        DISPATCHER: ${{ inputs.dispatcher }}
+        PUBLISH_BOOTSTRAP: ${{ inputs.bootstrap }}
+        PUBLISH_DAYS: ${{ inputs.days }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ "${PUBLISH_BOOTSTRAP:-}" = "true" ]; then
+          args+=(--bootstrap)
+        fi
+        if [ -n "${PUBLISH_DAYS:-}" ]; then
+          case "$PUBLISH_DAYS" in
+            *[!0-9]*|"")
+              echo "::error::days must be a positive whole number"
+              exit 1
+              ;;
+          esac
+          if [ "$((10#$PUBLISH_DAYS))" -lt 1 ]; then
+            # A window of no days reads as a typo rather than a request,
+            # and the failure belongs here, where the input was given,
+            # rather than several steps later inside the publisher.
+            echo "::error::days must be at least 1"
+            exit 1
+          fi
+          args+=(--days "$PUBLISH_DAYS")
+        fi
+        # The standard error joins the standard output in the log. The
+        # publisher says on it what stopped a run — which stored
+        # aggregates it could not read, what stopped it in each, and
+        # what to do about it — and the summary below, which is where a
+        # person reads a failed run, is built from this log alone.
+        #
+        # Git is what names the checked-out commit, which the manifest
+        # records as the commit its topology was read at.
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com --allow-write --allow-run=git \
+          "$DISPATCHER" publish --dry-run --out selection \
+          "${args[@]}" 2>&1 | tee publish.log
+
+    - name: 🔑 Authenticate to Google Cloud
+      id: auth
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      with:
+        project_id: ${{ inputs.project-id }}
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ inputs.service-account }}
+        token_format: access_token
+        create_credentials_file: false
+
+    - name: 📤 Create the manifest
+      shell: bash
+      env:
+        DISPATCHER: ${{ inputs.dispatcher }}
+        TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
+      run: |
+        set -euo pipefail
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com \
+          "$DISPATCHER" publish --create selection \
+          2>&1 | tee -a publish.log
+
+    # A job summary is taken whole or not at all: GitHub refuses one
+    # past 1024 KiB, and what it held is lost rather than shortened. So
+    # the log goes through the same cut every task in the tree writes a
+    # summary through, and the rest stays in the job log, which holds
+    # the run's output in full either way. The room asked for leaves
+    # the heading and the fences out of it.
+    - name: 📝 Summarize
+      if: always()
+      shell: bash
+      env:
+        SUMMARY_BYTES: 1000000
+        STEP_SUMMARY: ${{ github.action_path }}/../../../base/ci/src/step-summary.ts
+      run: |
+        set -euo pipefail
+        # Built whole before any of it is appended, so a step that dies
+        # partway adds nothing rather than a heading and an opening
+        # fence with no text and no closing fence under them.
+        {
+          echo "## Test selection"
+          echo ""
+          if [ -s publish.log ]; then
+            # A `grep` that matched nothing is a log of nothing but
+            # folded lines; one that could not read the file is a
+            # failure, and says so by failing.
+            grep -v '^test selection: folded [0-9]* of ' publish.log \
+              > summary.log || [ $? -eq 1 ]
+            echo '```'
+            deno run --frozen "$STEP_SUMMARY" --room "$SUMMARY_BYTES" \
+              < summary.log
+            echo '```'
+          else
+            # The publish step died before it printed anything, or
+            # never ran. An empty block here would read as a run with
+            # nothing to report, which is the one thing it is not.
+            echo "The publisher printed nothing. The job log has why."
+          fi
+        } > body.md
+        cat body.md >> "$GITHUB_STEP_SUMMARY"

@@ -17,11 +17,11 @@ import {
 } from "./check-test-topology.ts";
 import { AliasResolver } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
-import type { Capability } from "./ci-capabilities.ts";
+import { type Capability, platform } from "./ci-capabilities.ts";
 import { MEASURED_BATCH_SUFFIX } from "./lane-measurement.ts";
 import type { HandRecorded, Repository } from "./repository.ts";
 import { workingTreeRoot } from "./working-tree.ts";
-import { testRepository } from "./test-selection/testing.ts";
+import { TEST_PLATFORM, testRepository } from "./test-selection/testing.ts";
 import type { Suite } from "./test-topology/suite.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 
@@ -29,7 +29,7 @@ import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 function suite(partial: Partial<Suite> & { id: string }): Suite {
   return {
     recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-    needs: [],
+    needs: [TEST_PLATFORM.id],
     units: [],
     unavailable: [],
     whole: [],
@@ -256,18 +256,23 @@ describe("the capabilities the drift guard holds suites to", () => {
     };
   }
 
-  const registry = new Map([["oven", capability("oven")]]);
+  const registry = new Map([
+    ["oven", capability("oven")],
+    [TEST_PLATFORM.id, TEST_PLATFORM],
+  ]);
 
   it("passes a suite needing only what the registry declares", () => {
     expect(
-      checkCapabilities([suite({ id: "bake", needs: ["oven"] })], registry),
+      checkCapabilities([
+        suite({ id: "bake", needs: ["oven", TEST_PLATFORM.id] }),
+      ], registry),
     ).toEqual([]);
   });
 
   it("fails each capability a suite needs that the registry does not declare", () => {
     const findings = checkCapabilities([
-      suite({ id: "bake", needs: ["oven", "proofer"] }),
-      suite({ id: "cool", needs: ["rack"] }),
+      suite({ id: "bake", needs: ["oven", "proofer", TEST_PLATFORM.id] }),
+      suite({ id: "cool", needs: ["rack", TEST_PLATFORM.id] }),
     ], registry);
     expect(findings.map((finding) => [finding.fails, finding.message]))
       .toEqual([
@@ -291,7 +296,7 @@ describe("the capabilities the drift guard holds suites to", () => {
           suite({
             id: "workspace-unit",
             units: ["runtime/bakery/glaze.test.ts"],
-            needs: ["oven"],
+            needs: ["oven", TEST_PLATFORM.id],
           }),
         ]),
     });
@@ -306,6 +311,29 @@ describe("the capabilities the drift guard holds suites to", () => {
       repository: { ...needing.repository, capabilities: registry },
     };
     expect((await check({}, declaring)).findings).toEqual([]);
+  });
+
+  it("fails a suite a lane runs naming no platform, or two, and no verdict suite", () => {
+    const kiln = platform("kiln", "the kiln's runners", "nightly");
+    const findings = checkCapabilities([
+      suite({ id: "bake", needs: ["oven"] }),
+      suite({ id: "cool", needs: [TEST_PLATFORM.id, "kiln"] }),
+      suite({ id: "glaze" }),
+      suite({ id: "gates", needs: [], judges: new Map() }),
+    ], new Map([...registry, ["kiln", kiln]]));
+    expect(findings.map((finding) => [finding.fails, finding.message]))
+      .toEqual([
+        [
+          true,
+          "bake names no platform among its needs, and a suite a lane runs " +
+          "names exactly one",
+        ],
+        [
+          true,
+          `cool names the platforms ${TEST_PLATFORM.id}, kiln among its ` +
+          "needs, and a suite a lane runs names exactly one",
+        ],
+      ]);
   });
 });
 
@@ -353,6 +381,52 @@ describe("the store half of the drift guard", () => {
     }], HERE);
     expect(
       findings.some((finding) =>
+        finding.fails && finding.message.includes("both claim")
+      ),
+    ).toBe(true);
+  });
+
+  it("passes two suites sharing one record surface that each claim their own units", () => {
+    // A suite of the files that need a setup the others do not, beside
+    // the suite of the rest, records on the same kind and scope. What has
+    // to be one claimant is each identity, which the file settles.
+
+    const icing = suite({
+      id: "bakery-browser",
+      units: ["runtime/bakery/test/icing.test.ts"],
+      locate: (record) =>
+        record.file === "runtime/bakery/test/icing.test.ts"
+          ? { level: "unit", unit: record.file }
+          : undefined,
+    });
+    const recorded = (file: string) => ({
+      test: { k: "unit", s: "bakery", n: "sets" },
+      file,
+      commit: HERE,
+    });
+    const findings = checkStore([bakery, icing], [
+      recorded("runtime/bakery/test/glaze.test.ts"),
+      recorded("runtime/bakery/test/icing.test.ts"),
+    ], HERE);
+    expect(findings.filter((finding) => finding.fails)).toEqual([]);
+    expect(
+      checkTree([bakery, icing], [
+        "runtime/bakery/test/glaze.test.ts",
+        "runtime/bakery/test/icing.test.ts",
+      ]).filter((finding) => finding.fails),
+    ).toEqual([]);
+    // Either claiming the other's file as well is two claimants again.
+    const greedy = suite({
+      ...icing,
+      locate: (record) =>
+        record.file?.startsWith("runtime/bakery/test/")
+          ? { level: "unit", unit: record.file }
+          : undefined,
+    });
+    expect(
+      checkStore([bakery, greedy], [
+        recorded("runtime/bakery/test/glaze.test.ts"),
+      ], HERE).some((finding) =>
         finding.fails && finding.message.includes("both claim")
       ),
     ).toBe(true);

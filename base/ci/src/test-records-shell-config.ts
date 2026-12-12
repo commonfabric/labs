@@ -1,9 +1,10 @@
 /**
  * Putting an environment variable into the shell profiles a person's
- * terminals actually read. The key tool uses it to finish the opt-in:
- * installing a key file does nothing on its own, because recording turns
- * on when CF_TEST_RECORDS_KEY_FILE names it in the environment every
- * later shell inherits.
+ * terminals actually read. The key tool uses it to export
+ * CF_TEST_RECORDS_KEY_FILE, naming the key file it installed, to every
+ * later shell. Installing the key is what turns recording on, since a run
+ * with the variable unset reads the key at the path the tool installs it
+ * at; the export names that key explicitly.
  *
  * The lines carry a marker comment, so a second run recognizes its own
  * work and appends nothing. A line that sets the variable to something

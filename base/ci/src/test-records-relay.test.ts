@@ -3,6 +3,7 @@ import { join } from "@std/path";
 
 import {
   composeCiContext,
+  decideRun,
   main,
   memberActorIdsOf,
   parseRelayArgs,
@@ -10,6 +11,7 @@ import {
   runFactsOfPayload,
   shouldShipRun,
 } from "./test-records-relay.ts";
+import type { Json } from "./json.ts";
 import { testRepository } from "./test-selection/testing.ts";
 import { gunzipToText } from "@commonfabric/test-support/records";
 import {
@@ -91,11 +93,8 @@ describe("test-records-relay", () => {
       const forked = structuredClone(PAYLOAD);
       forked.workflow_run.head_repository.full_name = "attacker/bakery";
       expect(runFactsOfPayload(forked).fork).toBe(true);
-      const bare = structuredClone(PAYLOAD) as {
-        workflow_run: Record<string, unknown>;
-      };
-      delete bare.workflow_run.head_repository;
-      expect(runFactsOfPayload(bare).fork).toBe(true);
+      const { head_repository: _, ...bare } = PAYLOAD.workflow_run;
+      expect(runFactsOfPayload({ workflow_run: bare }).fork).toBe(true);
     });
 
     it("throws for a payload with no run facts", () => {
@@ -104,13 +103,13 @@ describe("test-records-relay", () => {
 
     it("throws for a payload that is not an object", () => {
       expect(() => runFactsOfPayload("CI")).toThrow(
-        "the event payload is not an object",
+        "the workflow_run payload is missing run facts",
       );
     });
 
     it("throws for a workflow_run that is not an object", () => {
       expect(() => runFactsOfPayload({ workflow_run: 987654 })).toThrow(
-        "the event payload has no workflow_run",
+        "the workflow_run payload is missing run facts",
       );
     });
   });
@@ -126,7 +125,7 @@ describe("test-records-relay", () => {
 
     /** The payload of a run of a fork that `owner` owns, started by `actor`. */
     const forkRun = (owner: number | undefined, actor: number | undefined) => {
-      const run: Record<string, unknown> = {
+      const run: { [key: string]: Json } = {
         ...PAYLOAD.workflow_run,
         head_repository: {
           full_name: "someone/bakery",
@@ -168,6 +167,78 @@ describe("test-records-relay", () => {
       expect(shouldShipRun(forkRun(5453321, 5453321), new Set<string>())).toBe(
         false,
       );
+    });
+  });
+
+  describe("decideRun()", () => {
+    const run = runFactsOfPayload(PAYLOAD);
+    const fork = runFactsOfPayload({
+      workflow_run: {
+        ...PAYLOAD.workflow_run,
+        head_repository: { full_name: "fork/bakery", owner: { id: 7 } },
+      },
+    });
+
+    it("returns ships and the lone artifact's name for a run with one test-records artifact", () => {
+      expect(
+        decideRun(run, new Set(), [
+          "lane-coverage-tests-1",
+          "test-records-x-a2",
+        ]),
+      ).toEqual({ ships: true, lone: "test-records-x-a2" });
+    });
+
+    it("returns ships and no lone name for a run with several", () => {
+      expect(
+        decideRun(run, new Set(), ["test-records-x-a2", "test-records-y-a2"]),
+      ).toEqual({ ships: true });
+    });
+
+    it("returns no ships for a run with no test-records artifact", () => {
+      expect(decideRun(run, new Set(), ["lane-coverage-tests-1"]))
+        .toEqual({ ships: false });
+      expect(decideRun(run, new Set(), [])).toEqual({ ships: false });
+    });
+
+    it("returns no ships for a run whose attempt uploaded none, whatever another did", () => {
+      expect(decideRun(run, new Set(), ["test-records-x-a1"]))
+        .toEqual({ ships: false });
+      expect(decideRun(run, new Set(), ["test-records-x-a3"]))
+        .toEqual({ ships: false });
+    });
+
+    it("returns no lone name where another attempt's artifact is downloaded too", () => {
+      // The download fetches every attempt's, so two directories land.
+      expect(
+        decideRun(run, new Set(), ["test-records-x-a1", "test-records-x-a2"]),
+      ).toEqual({ ships: true });
+    });
+
+    it("throws, naming it, for a test-records artifact naming no attempt", () => {
+      // Whatever else the run uploaded, and whether or not it ships: no
+      // relay can date such an artifact, so the decision fails rather than
+      // start a job holding the credential only for it to fail.
+      for (
+        const names of [
+          ["test-records-x"],
+          ["test-records-y-a2", "test-records-x"],
+        ]
+      ) {
+        expect(() => decideRun(run, new Set(), names)).toThrow(
+          "test-records-x names no attempt",
+        );
+        expect(() => decideRun(fork, new Set(), names)).toThrow(
+          "test-records-x names no attempt",
+        );
+      }
+    });
+
+    it("returns no ships, and no name, for a run the member gate refuses", () => {
+      expect(decideRun(fork, new Set(["5453321"]), ["test-records-x-a2"]))
+        .toEqual({ ships: false });
+      expect(
+        decideRun(fork, new Set(["5453321", "7"]), ["test-records-x-a2"]),
+      ).toEqual({ ships: true, lone: "test-records-x-a2" });
     });
   });
 
@@ -433,9 +504,9 @@ describe("test-records-relay", () => {
         repository: BAKERY,
         run: runFactsOfPayload(PAYLOAD),
         token: "t",
-        fetch: (() => {
+        fetch: () => {
           throw new Error("nothing must ship");
-        }) as unknown as typeof fetch,
+        },
       });
       expect(failed).toEqual(["test-records-check"]);
     });
@@ -504,7 +575,22 @@ describe("test-records-relay", () => {
         .toEqual({ artifactsDir: "d" });
     });
 
+    it("returns the payload and listing of a decision's command line", () => {
+      expect(parseRelayArgs(["--decide", "p.json", "--listing", "names"]))
+        .toEqual({ decide: "p.json", listing: "names" });
+    });
+
     it("returns undefined for malformed command lines", () => {
+      expect(parseRelayArgs(["--decide", "p.json"])).toBeUndefined();
+      expect(parseRelayArgs(["--listing", "names"])).toBeUndefined();
+      expect(
+        parseRelayArgs(["--decide", "p", "--listing", "n", "--artifacts", "d"]),
+      ).toBeUndefined();
+      expect(
+        parseRelayArgs(["--decide", "p", "--listing", "n", "--run-json", "r"]),
+      ).toBeUndefined();
+      expect(parseRelayArgs(["--artifacts", "d", "--artifacts", "e"]))
+        .toBeUndefined();
       expect(parseRelayArgs([])).toBeUndefined();
       expect(parseRelayArgs(["--artifacts"])).toBeUndefined();
       expect(parseRelayArgs(["--mystery", "x"])).toBeUndefined();
@@ -614,12 +700,123 @@ describe("test-records-relay", () => {
           repository: BAKERY,
           env: (name) =>
             name === "TEST_RECORDS_MEMBER_ACTOR_IDS" ? "1,2" : undefined,
-          fetch: (() => {
+          fetch: () => {
             throw new Error("nothing must ship");
-          }) as unknown as typeof fetch,
+          },
         },
       );
       expect(code).toBe(0);
+    });
+
+    describe("deciding", () => {
+      /** What `--decide` printed over `payload` and `listing`, and its status. */
+      async function decided(
+        payload: string,
+        listing: string,
+      ): Promise<{ code: number; printed: string[] }> {
+        const names = join(dir, "names");
+        await Deno.writeTextFile(names, listing);
+        const printed: string[] = [];
+        const code = await main(["--decide", payload, "--listing", names], {
+          repository: BAKERY,
+          // Whatever token the environment held, the decision reads none.
+          env: (name) =>
+            name === "TEST_RECORDS_GCS_TOKEN"
+              ? (() => {
+                throw new Error("a decision read the store token");
+              })()
+              : undefined,
+          fetch: () => {
+            throw new Error("a decision reached the store");
+          },
+          print: (line) => printed.push(line),
+        });
+        return { code, printed };
+      }
+
+      it("prints ships, the attempt, and the lone artifact's name for the workflow's output", async () => {
+        expect(
+          await decided(
+            await writePayload(PAYLOAD),
+            "lane-coverage-tests-1\ntest-records-check-a2\n",
+          ),
+        ).toEqual({
+          code: 0,
+          printed: ["ships=true", "attempt=2", "lone=test-records-check-a2"],
+        });
+      });
+
+      it("prints the attempt its payload describes, which the relay ships", async () => {
+        // The relay job ships the attempt printed here rather than asking
+        // for the run's latest again, which a later attempt can change.
+        const later = structuredClone(PAYLOAD);
+        later.workflow_run.run_attempt = 3;
+        expect(
+          (await decided(await writePayload(later), "test-records-check-a3\n"))
+            .printed,
+        ).toEqual(["ships=true", "attempt=3", "lone=test-records-check-a3"]);
+      });
+
+      it("prints that an attempt which uploaded nothing ships nothing", async () => {
+        // Attempt 1's artifact is attempt 1's relay's, so attempt 2 has no
+        // reason to ask for the store's credential.
+        expect(
+          await decided(await writePayload(PAYLOAD), "test-records-check-a1\n"),
+        ).toEqual({ code: 0, printed: ["ships=false", "attempt=2"] });
+      });
+
+      it("prints that a refused fork run ships nothing", async () => {
+        const forkPayload = structuredClone(PAYLOAD);
+        forkPayload.workflow_run.head_repository.full_name = "fork/bakery";
+        expect(
+          await decided(
+            await writePayload(forkPayload),
+            "test-records-check-a2\ntest-records-other-a2\n",
+          ),
+        ).toEqual({ code: 0, printed: ["ships=false", "attempt=2"] });
+      });
+
+      it("throws for a payload or a listing it cannot read", async () => {
+        const unreadable = join(dir, "unreadable.json");
+        await Deno.writeTextFile(unreadable, "{ not json");
+        await expect(decided(unreadable, "test-records-check-a2\n"))
+          .rejects.toThrow(SyntaxError);
+        await expect(decided(join(dir, "absent.json"), "")).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+        await expect(decided(await writePayload({ workflow_run: {} }), ""))
+          .rejects.toThrow("missing run facts");
+        await expect(
+          main(
+            [
+              "--decide",
+              await writePayload(PAYLOAD),
+              "--listing",
+              join(dir, "absent"),
+            ],
+            { repository: BAKERY, env: () => undefined },
+          ),
+        ).rejects.toThrow(Deno.errors.NotFound);
+      });
+
+      it("throws, printing nothing, for a listing naming an artifact with no attempt", async () => {
+        // The job holding the credential never starts for an artifact it
+        // could only fail on; the decision fails, naming it, instead.
+        const names = join(dir, "names");
+        await Deno.writeTextFile(
+          names,
+          "test-records-check-a2\ntest-records-x",
+        );
+        const printed: string[] = [];
+        await expect(
+          main(["--decide", await writePayload(PAYLOAD), "--listing", names], {
+            repository: BAKERY,
+            env: () => undefined,
+            print: (line) => printed.push(line),
+          }),
+        ).rejects.toThrow("test-records-x names no attempt");
+        expect(printed).toEqual([]);
+      });
     });
 
     it("returns one when an artifact fails to ship", async () => {
@@ -660,16 +857,17 @@ describe("test-records-relay", () => {
         code = await main(["--run-json", "payload.json"], {
           repository: BAKERY,
           env: () => undefined,
-          fetch: (() => {
+          fetch: () => {
             throw new Error("nothing must ship");
-          }) as unknown as typeof fetch,
+          },
         });
       } finally {
         console.error = error;
       }
       expect(code).toBe(2);
       expect(errors).toEqual([
-        "usage: records-relay --artifacts <dir> [--run-json <file>]",
+        "usage: records-relay --artifacts <dir> [--run-json <file>]\n" +
+        "       records-relay --decide <payload> --listing <file>",
       ]);
     });
   });

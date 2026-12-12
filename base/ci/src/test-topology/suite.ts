@@ -9,11 +9,15 @@
  */
 
 import * as path from "@std/path";
+import { globToRegExp } from "@std/path/posix/glob-to-regexp";
 import {
+  qualifiedName,
   recordingArguments,
+  type ResultsDeclaration,
   serializeSkipList,
   SKIP_LIST_VARIABLE,
   type SkipList,
+  skipListOf,
   type TestIdentity,
 } from "@commonfabric/test-support/records";
 import { shuffleFlag, shuffleSeed } from "@commonfabric/test-support/shuffle";
@@ -68,19 +72,33 @@ export interface UnitRequest {
   skip: readonly string[];
 }
 
-/** One command a suite runs, and what it leaves behind. */
-export interface Invocation {
-  command: readonly string[];
-  cwd: string;
-  env?: Record<string, string>;
-
-  /**
-   * How the results its tests write into the spool are recorded, where they
-   * write any: `readResults()` (`@commonfabric/test-support/records`) reads
-   * them back under this kind and scope.
-   */
-  results?: RecordSurface;
-}
+/**
+ * One command a suite runs, and what it leaves behind: either results its
+ * tests write into the spool, or an exit status that is itself the
+ * outcome, never both.
+ */
+export type Invocation =
+  & {
+    command: readonly string[];
+    cwd: string;
+    env?: Record<string, string>;
+  }
+  & ({
+    /**
+     * How the results its tests write into the spool are recorded, where
+     * they write any, as `readResults()` reads them back.
+     */
+    results?: ResultsDeclaration;
+    exitStatus?: never;
+  } | {
+    /**
+     * The identity this command's exit status is recorded as, for a
+     * command that is itself a check: passing where it exits with status
+     * zero and failing otherwise, with the time it took.
+     */
+    exitStatus: TestIdentity;
+    results?: never;
+  });
 
 /** What a suite is given when it builds its commands. */
 export interface CommandContext {
@@ -95,13 +113,13 @@ export interface CommandContext {
   outputDir: string;
 
   /**
-   * Where coverage profiles go. A suite whose runner is `deno test` over
-   * files writes one directory under it per workspace member, named by
-   * {@link coverageMemberDirectory}, so that what one member's tests
-   * reached is converted on its own; a suite that builds its own command
-   * line writes one directory named for itself.
-   * Absent where this batch is not being measured, which is every batch
-   * outside the coverage gate and the full run.
+   * Where coverage goes: one directory per coverage member measured, which
+   * {@link measuringInto} names, or one named for the suite where its
+   * command runs over no one member. A directory holds V8 profiles, LCOV
+   * reports a runner writes itself as files ending `.lcov`, or both, which
+   * the lane joins into one report. Absent where this batch is not being
+   * measured, which is every batch outside the coverage gate and the full
+   * run.
    */
   coverageDir?: string;
 
@@ -113,15 +131,6 @@ export interface CommandContext {
    * for.
    */
   measuredMembers?: ReadonlySet<string>;
-
-  /**
-   * Where a runner that writes LCOV reports of its own puts them, which no
-   * measured set is scored from. Such a runner has nowhere to put one under
-   * `coverageDir`, which holds profiles and is converted from them. Absent
-   * outside the full run, the only run whose repository-wide figure reads
-   * them.
-   */
-  unscoredCoverageDir?: string;
 
   /**
    * What this change is measured against, as a git revision. The gates
@@ -142,7 +151,10 @@ export interface Suite {
   /** Stable identifier. Appears in manifests, logs, and timing records. */
   id: string;
 
-  /** Every kind and scope this suite's records may carry. */
+  /**
+   * Every kind and scope this suite's records may carry. Other suites may
+   * carry one of them too: `locate()` gives each record to one suite.
+   */
   recordSurfaces: readonly RecordSurface[];
 
   /** The non-default configuration every one of its units runs in. */
@@ -261,10 +273,12 @@ export interface Judged {
  * unit outright is decided from one of these, so that one vocabulary
  * answers the question wherever it comes up.
  *
- * An entry ending in a slash is a directory and covers everything under
- * it; every other entry is one file; `**\/` in the middle of either
- * stands for any run of directories. An entry opening with `!` takes what
- * it names back out.
+ * An entry is a glob over repository-relative paths, as `@std/path` reads
+ * one: `*` stands for any run of characters within one segment of a path,
+ * and `**` for any run of whole segments, so `**` alone names every path
+ * of the tree. An entry ending in a slash is a directory and covers
+ * everything under it. An entry opening with `!` takes what it names back
+ * out.
  *
  * A declaration is bounded rather than exhaustive, and the bounds are
  * what keep this a fraction of what a lane runs rather than the bulk of
@@ -330,10 +344,10 @@ export function coverageMemberDirectory(member: string): string {
 }
 
 /**
- * Where an invocation over `member` writes its coverage profiles, or
- * nothing where it writes none. A batch with no coverage directory
- * measures nothing, and one measuring only some members measures none of
- * the others.
+ * Where an invocation over `member` writes its coverage, profiles or LCOV
+ * reports of a runner's own, or nothing where it writes none. A batch with
+ * no coverage directory measures nothing, and one measuring only some
+ * members measures none of the others.
  *
  * The directory rather than a yes or no, so that a caller cannot ask
  * whether it is measuring and then build the path from a directory the
@@ -350,22 +364,34 @@ export function measuringInto(
 }
 
 /**
- * Whether one entry names a path. `**\/` stands for any run of
- * directories, so the segments on either side of it are matched against
- * the ends of the path rather than against the whole of it.
+ * The environment that has an invocation over `member` measure into the
+ * directory {@link measuringInto} gives it: V8 profiles through
+ * `DENO_COVERAGE_DIR`, and the LCOV reports a runner writes itself through
+ * `lcovVariable`, where it writes any. Empty where it measures nothing.
  */
+export function coverageEnv(
+  context: Pick<CommandContext, "coverageDir" | "measuredMembers">,
+  member: string,
+  lcovVariable?: string,
+): Record<string, string> {
+  const measuring = measuringInto(context, member);
+  if (measuring === undefined) return {};
+  return {
+    DENO_COVERAGE_DIR: measuring,
+    ...(lcovVariable === undefined ? {} : { [lcovVariable]: measuring }),
+  };
+}
+
+/** Whether one entry names a path. */
 export function entryNames(entry: string, at: string): boolean {
-  const wildcard = entry.indexOf("**/");
-  if (wildcard === -1) {
-    return entry.endsWith("/") ? at.startsWith(entry) : at === entry;
-  }
-  const above = entry.slice(0, wildcard);
-  if (!at.startsWith(above)) return false;
-  const below = entry.slice(wildcard + "**/".length);
-  const rest = `/${at.slice(above.length)}`;
-  return below.endsWith("/")
-    ? rest.includes(`/${below}`)
-    : rest.endsWith(`/${below}`);
+  return entryPattern(entry).test(at);
+}
+
+/** One entry as the expression its paths match. */
+function entryPattern(entry: string): RegExp {
+  return globToRegExp(entry.endsWith("/") ? `${entry}**` : entry, {
+    extended: false,
+  });
 }
 
 /** Whether a declaration comes to any of the changed paths. */
@@ -373,15 +399,14 @@ export function reachedByChange(
   reachedBy: ReachedBy,
   changed: ReadonlySet<string>,
 ): boolean {
-  const taken = reachedBy.filter((entry) => !entry.startsWith("!"));
-  const dropped = reachedBy
-    .filter((entry) => entry.startsWith("!"))
-    .map((entry) => entry.slice(1));
-  for (const at of changed) {
-    if (dropped.some((entry) => entryNames(entry, at))) continue;
-    if (taken.some((entry) => entryNames(entry, at))) return true;
-  }
-  return false;
+  const taken = reachedBy.filter((entry) => !entry.startsWith("!"))
+    .map(entryPattern);
+  const dropped = reachedBy.filter((entry) => entry.startsWith("!"))
+    .map((entry) => entryPattern(entry.slice(1)));
+  return [...changed].some((at) =>
+    !dropped.some((entry) => entry.test(at)) &&
+    taken.some((entry) => entry.test(at))
+  );
 }
 
 /**
@@ -436,11 +461,13 @@ export interface ConfiguredSkip {
  * A whole-file entry leaves the file out of the variant suite's units. A
  * step-level entry leaves the file in and names the one leaf that does
  * not run, so that leaf is excluded from the unknown-identity rule while
- * every other identity in the file behaves normally.
+ * every other identity in the file behaves normally. `records` is how the
+ * suite's tests are recorded, which says how a leaf is named.
  */
 export function unavailableFrom(
   skips: readonly ConfiguredSkip[],
   packageDir: string,
+  records: ResultsDeclaration,
 ): { excluded: Set<Unit>; unavailable: Unavailable[] } {
   const excluded = new Set<Unit>();
   const unavailable: Unavailable[] = [];
@@ -449,7 +476,11 @@ export function unavailableFrom(
     if (skip.step === undefined) excluded.add(unit);
     unavailable.push({
       unit,
-      ...(skip.step === undefined ? {} : { leafName: skip.step }),
+      ...(skip.step === undefined ? {} : {
+        leafName: records.qualifiedByFile
+          ? qualifiedName(unit, skip.step)
+          : skip.step,
+      }),
       ...(skip.phase === undefined ? {} : { phase: skip.phase }),
       reason: skip.reason,
     });
@@ -517,16 +548,6 @@ export function denoTestCommand(
   ];
 }
 
-/** The skip list a set of unit requests comes to. */
-export function skipListOf(units: readonly UnitRequest[]): SkipList {
-  const skips: SkipList = {};
-  for (const request of units) {
-    if (request.skip.length === 0) continue;
-    skips[request.unit] = [...request.skip];
-  }
-  return skips;
-}
-
 /** One package's share of a `deno test` suite. */
 export interface FilePart {
   /** Where `deno test` runs, repository-relative. */
@@ -538,7 +559,7 @@ export interface FilePart {
   env?: Record<string, string>;
 
   /** What this part's tests are recorded as. */
-  records: RecordSurface;
+  records: ResultsDeclaration;
 
   /** Every available test file of this part, repository-relative. */
   files: readonly string[];
@@ -568,12 +589,11 @@ export interface FileSuiteOptions {
   parts: readonly FilePart[];
 
   /**
-   * The environment variable through which this suite's runner is told
-   * where to write the LCOV reports it writes itself, beside the V8
-   * profiles it leaves, which it is handed wherever the context names an
-   * `unscoredCoverageDir`. Absent for a runner that writes none.
+   * The variable naming the directory a runner writes its own LCOV reports
+   * into, as {@link coverageEnv} sets it. Absent for a runner that writes
+   * none.
    */
-  unscoredCoverageVariable?: string;
+  lcovVariable?: string;
 
   /** What this suite's coverage is gated on, where anything is. */
   measured?: readonly MeasuredSet[];
@@ -597,6 +617,10 @@ export function fileSuite(options: FileSuiteOptions): Suite {
     }
     for (const entry of part.unavailable ?? []) unavailable.push(entry);
   }
+  const leavesOf = (unit: Unit) =>
+    unavailable.flatMap((entry) =>
+      entry.unit === unit ? entry.leafName ?? [] : []
+    );
   const suite: Suite = {
     id: options.id,
     recordSurfaces,
@@ -634,27 +658,19 @@ export function fileSuite(options: FileSuiteOptions): Suite {
         const slug = `${options.id}-${
           part.records.scope.replaceAll("/", "__")
         }`;
-        const skips = skipListOf(group);
         // A leaf this configuration declares unavailable does not run,
         // whether or not the packer chose the rest of its unit. Saying so
         // in the skip list is what makes the declaration the thing that
         // stops it, rather than the test file remembering to guard
         // itself.
-        for (const { unit, leafName } of unavailable) {
-          if (leafName === undefined) continue;
-          if (!group.some((request) => request.unit === unit)) continue;
-          skips[unit] = [...new Set([...skips[unit] ?? [], leafName])];
-        }
+        const skips = skipListOf(
+          group.map(({ unit, skip }) => ({
+            unit,
+            skip: [...new Set([...skip, ...leavesOf(unit)])],
+          })),
+          part.records,
+        );
         const skipList = await writeBatchSkipList(context, slug, skips);
-        const env: Record<string, string> = { ...part.env, ...skipList.env };
-        const measuring = measuringInto(context, part.packageDir);
-        if (measuring !== undefined) env.DENO_COVERAGE_DIR = measuring;
-        if (
-          options.unscoredCoverageVariable !== undefined &&
-          context.unscoredCoverageDir !== undefined
-        ) {
-          env[options.unscoredCoverageVariable] = context.unscoredCoverageDir;
-        }
         invocations.push({
           command: denoTestCommand(
             part.flags,
@@ -665,7 +681,11 @@ export function fileSuite(options: FileSuiteOptions): Suite {
             skipList.path,
           ),
           cwd,
-          env,
+          env: {
+            ...part.env,
+            ...skipList.env,
+            ...coverageEnv(context, part.packageDir, options.lcovVariable),
+          },
           results: part.records,
         });
       }
@@ -673,4 +693,161 @@ export function fileSuite(options: FileSuiteOptions): Suite {
     },
   };
   return suite;
+}
+
+/**
+ * What `units` holds for `unit`, one of the units of the suite `suite`.
+ *
+ * @throws where the suite holds no such unit.
+ */
+function ownUnit<T>(
+  suite: string,
+  units: ReadonlyMap<Unit, T>,
+  unit: Unit,
+): T {
+  const value = units.get(unit);
+  if (value === undefined) {
+    throw new Error(`the suite ${suite} holds no unit ${unit}`);
+  }
+  return value;
+}
+
+/** One check a command suite runs: a command that is itself the check. */
+export interface Check {
+  /** The name of its one identity, which is also its unit. */
+  name: string;
+
+  /** The kind its identity is recorded under. */
+  kind: string;
+
+  /** The paths a change reaches it by, which may be none. */
+  reachedBy: ReachedBy;
+
+  /** The command that runs it, given the batch's context. */
+  command(context: CommandContext): readonly string[];
+
+  /** Where it runs, repository-relative, when that is not the root. */
+  cwd?: string;
+}
+
+/** What a suite of checks is built from. */
+export interface CommandSuiteOptions {
+  id: string;
+  needs: readonly string[];
+
+  /** The scope every check's identity is recorded under. */
+  scope: string;
+
+  checks: readonly Check[];
+}
+
+/**
+ * A suite of checks, each one unit holding one identity, which a lane runs
+ * whole and records from the command's exit status. What a change reaches
+ * is what each check declares.
+ */
+export function commandSuite(options: CommandSuiteOptions): Suite {
+  const names = options.checks.map((check) => check.name);
+  const twice = names.find((name, at) => names.indexOf(name) !== at);
+  if (twice !== undefined) {
+    throw new Error(
+      `the suite ${options.id} has two checks named ${twice}, which would ` +
+        "be one identity",
+    );
+  }
+  const byName = new Map(options.checks.map((check) => [check.name, check]));
+  const suite: Suite = {
+    id: options.id,
+    recordSurfaces: [...new Set(options.checks.map((check) => check.kind))]
+      .map((kind) => ({ kind, scope: options.scope })),
+    needs: options.needs,
+    units: names,
+    unavailable: [],
+    // Each check is one identity, so a unit holds nothing to leave out.
+    whole: names,
+    unitsForChange(changed) {
+      return options.checks
+        .filter((check) => reachedByChange(check.reachedBy, changed))
+        .map((check) => check.name);
+    },
+    locate({ test }): Location | undefined {
+      return claimsIdentity(suite, test) && byName.get(test.n)?.kind === test.k
+        ? { level: "unit", unit: test.n }
+        : undefined;
+    },
+    command(requests, context): Promise<Invocation[]> {
+      return Promise.try(() =>
+        requests.map(({ unit }) => {
+          const check = ownUnit(options.id, byName, unit);
+          return {
+            command: check.command(context),
+            cwd: path.join(context.root, check.cwd ?? "."),
+            exitStatus: { k: check.kind, s: options.scope, n: check.name },
+          };
+        })
+      );
+    },
+  };
+  return suite;
+}
+
+/** What a suite of paths is built from. */
+export interface PathSuiteOptions {
+  id: string;
+  needs: readonly string[];
+
+  /**
+   * The command, run in the repository root, that runs the tests at `paths`,
+   * each repository-relative, and records each as one identity under
+   * `records`, named by its path.
+   */
+  command(paths: readonly string[]): readonly string[];
+
+  /** Every path the command can be given, repository-relative. */
+  units: readonly string[];
+
+  /** The kind and scope the command records each test under. */
+  records: RecordSurface;
+
+  /** As {@link FileSuiteOptions.lcovVariable}. */
+  lcovVariable?: string;
+}
+
+/**
+ * A suite whose units are paths, each one test recorded under its own path,
+ * run by the command the repository gives it, such as `cf test` over pattern
+ * tests. The command is handed the paths to run on its command line. It
+ * measures into the directory {@link measuringInto} gives the suite's id.
+ */
+export function pathSuite(options: PathSuiteOptions): Suite {
+  const known = new Map(options.units.map((unit) => [unit, unit]));
+  const { kind, scope } = options.records;
+  return {
+    id: options.id,
+    recordSurfaces: [{ kind, scope }],
+    needs: options.needs,
+    units: options.units,
+    unavailable: [],
+    // Each path is one identity, so a unit holds nothing to leave out.
+    whole: options.units,
+    locate(record): Location | undefined {
+      const { k, s, n, v } = record.test;
+      return v === undefined && k === kind && s === scope && known.has(n)
+        ? { level: "unit", unit: n }
+        : undefined;
+    },
+    command(requests, context): Promise<Invocation[]> {
+      return Promise.try(() => {
+        const paths = requests.map(({ unit }) =>
+          ownUnit(options.id, known, unit)
+        );
+        if (paths.length === 0) return [];
+        return [{
+          command: options.command(paths),
+          cwd: context.root,
+          env: coverageEnv(context, options.id, options.lcovVariable),
+        }];
+      });
+    },
+  };
 }

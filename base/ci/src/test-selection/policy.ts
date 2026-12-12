@@ -59,9 +59,9 @@ export interface ChosenDials {
   readonly LANE_SAFETY_SECONDS: number;
 
   /**
-   * What a lane of the full run on `main` is packed to finish inside.
-   * `main` makes no promise about a first answer the way a pull request
-   * does, so this is chosen for how many jobs the run should take rather
+   * What a lane of the full run on the default branch is packed to finish
+   * inside. That run makes no promise about a first answer the way a pull
+   * request does, so this is chosen for how many jobs the run should take rather
    * than for how long anybody waits.
    */
   readonly FULL_LANE_BOUND_SECONDS: number;
@@ -143,7 +143,7 @@ export interface ChosenDials {
    */
   readonly NEW_REAL_TEST_FAILURE_WEIGHT_PR: number;
 
-  /** What a new real test failure on `main` counts for. */
+  /** What a new real test failure on the default branch counts for. */
   readonly NEW_REAL_TEST_FAILURE_WEIGHT_MAIN: number;
 
   /** Distinct sources at which `breadth` reaches half its ceiling. */
@@ -656,8 +656,8 @@ const dialNotes: readonly DialNote[] = [
   {
     name: "FULL_LANE_BOUND_SECONDS",
     unit: "seconds",
-    why: "Up when the run on `main` uses more jobs than it needs; down when " +
-      "`main` takes too long to say something broke.",
+    why: "Up when the run on the default branch uses more jobs than it " +
+      "needs; down when it takes too long to say something broke.",
   },
   {
     name: "FULL_LANE_BUDGET_SECONDS",
@@ -779,7 +779,8 @@ const dialNotes: readonly DialNote[] = [
     unit: "multiplier",
     why:
       "Up when an escape should pull harder on what gets selected next; down " +
-      "when the failures on `main` are mostly environmental rather than real.",
+      "when the failures on the default branch are mostly environmental " +
+      "rather than real.",
   },
   {
     name: "BREADTH_SATURATION",
@@ -960,7 +961,8 @@ const dialNotes: readonly DialNote[] = [
     name: "RERUN_EXECUTIONS",
     unit: "runs of one unit",
     why: "The most times the full run runs a unit again where a test in it " +
-      "failed every time. Up when flaky tests on `main` fail every rerun " +
+      "failed every time. Up when flaky tests on the default branch fail " +
+      "every rerun " +
       "and go on being counted as new real test failures; down when a real " +
       "break's reruns take time that tells nobody anything.",
   },
@@ -969,7 +971,8 @@ const dialNotes: readonly DialNote[] = [
     unit: "seconds",
     why: "What one lane of the full run may spend rerunning its failures. " +
       "Up when failures go without reruns for want of it; down when a " +
-      "broken `main` holds every lane this much longer than it needs.",
+      "broken default branch holds every lane this much longer than it " +
+      "needs.",
   },
   {
     name: "COVERAGE_COMMENT_LINES",

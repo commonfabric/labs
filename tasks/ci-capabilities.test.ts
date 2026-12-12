@@ -51,6 +51,7 @@ describe("ci capabilities", () => {
       "git-history",
       "github-api",
       "jq",
+      "linux",
       "local-dev-servers",
       "toolshed",
       "toolshed-baked",

@@ -1,0 +1,110 @@
+name: Decide whether a run's test records ship
+description: >-
+  The first job of a repository's test-records relay, which holds no store
+  credential. It resolves the run whose test-records artifacts the relay
+  ships, lists that run's artifacts, and decides from the trusted event
+  payload and that listing whether the run ships, so that the relay's second
+  job, the only one that asks for the store's credential, runs only for a run
+  that does. Deno must be on the path. `base/ci/README.md` says what it may run
+  from.
+
+inputs:
+  dispatcher:
+    description: >-
+      The repository's dispatcher script, relative to the working directory,
+      whose `records-relay` tool runs the relay with the repository's
+      records value (`tasks/ci.ts` in labs).
+    required: true
+  run-id:
+    description: >-
+      The run a dispatch asks to re-ship, by id; empty for a workflow_run
+      event, whose payload names the run.
+    required: false
+    default: ""
+  attempt:
+    description: The dispatched run's attempt; its latest where empty.
+    required: false
+    default: ""
+  member-actor-ids:
+    description: >-
+      The team's member list, comma-separated numeric GitHub ids, which
+      decides whether a fork's run ships.
+    required: false
+    default: ""
+  github-token:
+    description: A token that may read the run and list its artifacts.
+    required: true
+
+outputs:
+  ships:
+    description: "`true` where the run ships, and `false` otherwise."
+    value: ${{ steps.decide.outputs.ships }}
+  run-id:
+    description: The run whose artifacts ship.
+    value: ${{ steps.run.outputs.id }}
+  attempt:
+    description: >-
+      The run's attempt the decision read, which the relay ships and no
+      other, even where a later attempt has started since.
+    value: ${{ steps.decide.outputs.attempt }}
+  lone:
+    description: >-
+      The run's one test-records artifact, where it has exactly one, which
+      the download puts in the directory it is given rather than in one
+      named after it.
+    value: ${{ steps.decide.outputs.lone }}
+
+runs:
+  using: composite
+  steps:
+    - name: 🔍 Resolve the run to ship
+      id: run
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        DISPATCH_RUN_ID: ${{ inputs.run-id }}
+        DISPATCH_ATTEMPT: ${{ inputs.attempt }}
+        EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+      run: |
+        if [ -n "$DISPATCH_RUN_ID" ]; then
+          case "$DISPATCH_RUN_ID$DISPATCH_ATTEMPT" in
+            *[!0-9]*)
+              echo "run-id and attempt must be numeric" >&2
+              exit 1
+              ;;
+          esac
+          run_id="$DISPATCH_RUN_ID"
+          # The run itself describes its latest attempt; an attempt's own
+          # endpoint describes that attempt, start included.
+          run_path="repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}"
+          if [ -n "$DISPATCH_ATTEMPT" ]; then
+            run_path="${run_path}/attempts/${DISPATCH_ATTEMPT}"
+          fi
+          gh api "$run_path" > "$RUNNER_TEMP/test-records-run.json"
+          echo "payload=$RUNNER_TEMP/test-records-run.json" >> "$GITHUB_OUTPUT"
+        else
+          run_id="$EVENT_RUN_ID"
+          echo "payload=$GITHUB_EVENT_PATH" >> "$GITHUB_OUTPUT"
+        fi
+        echo "id=${run_id}" >> "$GITHUB_OUTPUT"
+        # Written to a file of its own, so that a listing that fails stops
+        # the step rather than reading as a run with no artifacts.
+        gh api --paginate \
+          "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts" \
+          --jq '.artifacts[].name' > "$RUNNER_TEMP/test-records-artifacts.txt"
+
+    # A run cancelled before any upload has no test-records artifacts, which
+    # ships nothing, and so does a fork's run whose owner or actor is not on
+    # the member list. The decision reads the payload and the listing, and
+    # nothing that could write the store.
+    - name: 🔎 Decide whether the run ships
+      id: decide
+      shell: bash
+      env:
+        DISPATCHER: ${{ inputs.dispatcher }}
+        PAYLOAD: ${{ steps.run.outputs.payload }}
+        TEST_RECORDS_MEMBER_ACTOR_IDS: ${{ inputs.member-actor-ids }}
+      run: >-
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env
+        "$DISPATCHER" records-relay --decide "$PAYLOAD"
+        --listing "$RUNNER_TEMP/test-records-artifacts.txt" >> "$GITHUB_OUTPUT"

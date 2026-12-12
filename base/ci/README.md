@@ -31,6 +31,14 @@ comments:
   planner relies on, such as fill shares that do not sum to one, a dial that is
   not a finite number, or a count that is not a whole number. `dialTable()` says
   what each dial does and which way to move it.
+- A platform is a capability `platform(id, description, fullRun)`
+  (`./capabilities`) builds, naming the kind of runner a lane runs on and when
+  its suites run whole: on every push to the default branch (`every-push`), or
+  only in the nightly run (`nightly`), a push then running of them what a pull
+  request would. Every suite a lane runs names exactly one platform among its
+  `needs`, and the lanes of each are counted, packed, and run apart; the
+  coverage gates over a platform's suites belong to it. Nothing names a default
+  platform, so a repository whose suites all run on one names it on each.
 - `COMMON_CAPABILITIES` (`./capabilities`) are the capabilities any repository
   can register: `deno`, `jq`, `browser`, `git-history`, and `github-api`. A
   repository spreads them into its registry and adds its own, such as a server
@@ -42,7 +50,11 @@ comments:
   (`WORKSPACE_GROUP`), the group of the repository-wide figure.
   `trackedSourceLineNumbers()` in `./coverage-metrics` counts a JavaScript or
   TypeScript file's lines, and `isCoverageIgnoredFile()` answers part of
-  `owes()` for Deno's coverage.
+  `owes()` for Deno's coverage. A repository whose producer reports every file
+  it measures, as coverage.py does for the packages named in its `source`
+  setting, makes `owes()` throw for those files. A counted file missing from a
+  report then fails the gate or the figure, naming the file, rather than being
+  charged in full or excused.
 - `commonfabricStore(name)` (`./record-store`) is the shared store of the
   `commonfabric` organization: for `commonfabric/<key>`, the bucket
   `cf-ci-metadata` with the areas `<key>/test-records` and
@@ -70,21 +82,53 @@ A `Suite` (`./suite`) is one test surface: what setup it `needs`, the `units` a
 lane can be pointed at, how it recognizes its own records (`recordSurfaces`,
 `variant`, `locate()`), which of its units its runner always runs whole, and the
 `command()` that runs a chosen set of units, given a `CommandContext` that says
-where its output, spool, skip list, and coverage go. A suite may declare
-`measured` sets, each a member's lines measured by some of its units, and the
-coverage gates are one more suite, built by `coverageGateSuite(suites,
-members)`
-(`./coverage-gates`), which a repository appends to its topology.
+where its output, spool, skip list, and coverage go. Two suites may record on
+one kind and scope, as long as each one's `locate()` claims only its own units'
+records: the drift guard holds each identity, not each surface, to one claimant.
+A suite may declare `measured` sets, each a member's lines measured by some of
+its units, and the coverage gates are one more suite, which
+`coverageGateSuite()` (`./coverage-gates`) builds from the suites and the
+coverage members, and which a repository appends to its topology.
 
 Most suites are `deno test` over files, which `fileSuite()` builds from
 `FilePart`s: the package directory, the flags, the files, and the kind and scope
 their records are written under; the command always passes `--no-check`, since a
 repository's type check covers every file a test loads. A runner that writes
-LCOV of its own, beside the V8 profiles Deno leaves, names in
-`unscoredCoverageVariable` the environment variable it reads the directory for
-those reports from; the full run hands it `lcov/unscored/<suite>` under the
-lane's coverage directory, and the repository-wide figure reads those reports
-while no measured set is scored from them.
+LCOV of its own, beside the V8 profiles Deno leaves, names in `lcovVariable` the
+environment variable it reads the directory for those reports from.
+
+Coverage goes in one directory per measured coverage member, which
+`measuringInto(context, member)` names and which is absent where the batch does
+not measure the member. A runner other than Deno, such as pytest with
+pytest-cov, writes an LCOV report there, each invocation a file of its own whose
+name ends `.lcov`, naming each source file by its path relative to the
+repository root or by an absolute path inside the root, as `isCheckoutFile()` in
+`./write-coverage-lcov` decides. A path relative to any other directory names
+the wrong file, so coverage.py runs from the root or is configured to write
+absolute paths. The lane converts the V8 profiles it finds there, joins every
+such report to them, and rewrites absolute paths inside the checkout as relative
+ones, so the coverage gate scores one report per measured set whatever language
+wrote its parts. A report that cannot be read, or that names a file the checkout
+does not hold, is left out of the set's report and fails the lane, naming the
+report and the line, once the lane has done and said everything else it does on
+the way out. A lane that converts nothing, because it was told to stop, leaves
+each such report under `lcov/runner/` (`RUNNER_REPORT_DIR`) in its coverage
+directory instead, which only the repository-wide figure reads.
+
+A command that is itself the check, such as a linter or a repository gate, is a
+check of a suite `commandSuite()` builds: one unit, run whole, holding one
+identity, which the lane records from the command's exit status
+(`Invocation.exitStatus`), so the command needs no wrapper of its own. A check's
+`reachedBy` names the paths a change reaches it by as globs over
+repository-relative paths (`ReachedBy`): a file, a directory such as `docs/`, a
+name within a directory such as `src/lib/search/eval_*.py`, or `**`, which every
+change reaches.
+
+A suite whose units are paths, each one test recorded under its own path, such
+as pattern tests, is one `pathSuite()` builds, given the command that runs the
+paths it is handed as repository-relative arguments, such as `cf test`; it
+measures into the directory `measuringInto()` gives its own name. A command
+suite or a path suite asked for a unit it does not hold throws.
 
 A runner other than `deno test` writes what a run did in the results-file format
 of `@commonfabric/test-support/records` into the spool the context names, reads
@@ -114,47 +158,159 @@ holding the store's write credentials loads nothing else of a repository's
 description. The coverage-comment poster, which holds a token that writes to
 pull requests, is likewise handed only that part's `name`.
 
-| Module               | What it does                                                    |
-| -------------------- | --------------------------------------------------------------- |
-| `./lane`             | Runs, plans (`--dry-run`), or counts (`--lane-count`) one lane. |
-| `./explain`          | Answers `dials`, `coverage`, `explain`, `plan`, and `health`.   |
-| `./publish`          | Folds the store and creates the day's manifest.                 |
-| `./coverage-gate`    | Judges the coverage gates the lanes measured.                   |
-| `./coverage-comment` | Posts the comment the coverage gate wrote on a pull request.    |
-| `./coverage-report`  | Publishes the full run's coverage figures.                      |
-| `./coverage-metrics` | Scores a coverage report over a tree.                           |
-| `./main-report`      | Tells a pull request what a later default-branch run found.     |
-| `./check-topology`   | The drift guard.                                                |
-| `./records-relay`    | Ships a finished run's records to the store.                    |
-| `./records-compact`  | Rolls a day's records up.                                       |
-| `./records-report`   | Reports slow tests from the store.                              |
+| Module                  | What it does                                                                  |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| `./lane`                | Runs, plans (`--dry-run`), or counts (`--lane-count`) one platform's lane.    |
+| `./explain`             | Answers `dials`, `coverage`, `explain`, `plan`, and `health`.                 |
+| `./publish`             | Folds the store and creates the day's manifest.                               |
+| `./coverage-gate`       | Judges the coverage gates the lanes measured.                                 |
+| `./coverage-comment`    | Posts the comment the coverage gate wrote on a pull request.                  |
+| `./coverage-report`     | Publishes the full run's coverage figures.                                    |
+| `./coverage-metrics`    | Scores a coverage report over a tree.                                         |
+| `./main-report`         | Tells a pull request what a later default-branch run found.                   |
+| `./check-topology`      | The drift guard.                                                              |
+| `./records-relay`       | Ships a finished run's records to the store.                                  |
+| `./records-compact`     | Rolls a day's records up.                                                     |
+| `./records-report`      | Reports slow tests from the store.                                            |
+| `./test-order-tomorrow` | Decides whether tomorrow's order runs the suites at a head.                   |
+| `./records-local`       | Runs `-- <command...>` as one recorded local run.                             |
+| `./records-key`         | The personal key tool: `setup [--rotate]`, `request`, `collect`, `uninstall`. |
+| `./personal-key`        | What a key broker names, and where a workstation keeps the personal key.      |
+| `./records-crypto`      | Seals a minted key to a delivery identity, and opens it.                      |
 
-Three take the same shape without a repository, since they read nothing of one:
+`./records-local` also exports `startRunRecording(repository)`, which a
+TypeScript entry point awaits before its own run, and
+`finishRunRecording(recording)`, which it calls after with the `RunRecording`
+the first returned. `recordingChildEnv(recording)` is what it starts the run's
+commands with: the spool in `CF_TEST_RECORDS_DIR`, and in `CF_TEST_ROOT` the
+directory the process was started in, with every symbolic link resolved, which
+its tests name their files relative to wherever the commands themselves start,
+and whose topology places their results. A repository starts it in its root.
+`startRunRecording()` takes a `LocalRepository`: a `RecordsRepository`, the
+`topology()` of the repository's `Repository`, and the `keyNames` saying where
+the personal key is (below). A run records under that repository's name into its
+store. Shipping a spool turns the results files its tests wrote into records as
+a lane running each test file would: under the kind and scope, and with the
+names qualified by file or not, as the command of the suite holding the file as
+a unit declares for its results, in the suite whose variant the tests ran in,
+which the test module marks its results with from `CF_TEST_RECORDS_VARIANT`. The
+topology is read only for a spool that holds results, and a file no such command
+declares results for is left out with a warning. Its
+`main(args, { repository })` takes `-- <command...>` and runs the command, as
+one recorded run with those variables, in the process's own working directory,
+whatever `INIT_CWD` an enclosing `deno task` set. A repository wires it as one
+more tool of its own dispatcher, handing it the repository's `LocalRepository`;
+cfs calls it so, as `records-local -- <command...>`.
+
+`./records-key` takes no repository: its `main()` is handed what
+`defaultDeps(broker)` builds from the `KeyBroker` (`./personal-key`), which
+names the minting workflow, the branch it is dispatched at, the `command` the
+repository's people type to run the tool, which its messages repeat, and the
+`KeyNames`: the directory, under the per-user configuration home, holding the
+key and its delivery identity, their file names, a legacy directory to move an
+older install out of, and what begins the address of each account the broker
+mints for. One key serves every repository the broker reports for, so each names
+the same `KeyNames`, and hands them to a run as its `LocalRepository`'s
+`keyNames`. A run reads the key `CF_TEST_RECORDS_KEY_FILE` names; with it unset,
+the key file in that directory under `$XDG_CONFIG_HOME`, or under `~/.config`
+where `XDG_CONFIG_HOME` is unset or empty (labs' is
+`~/.config/commonfabric/test-records-key.json`); with it empty, none, and
+recording is off.
+
+`./test-order-tomorrow` is handed, in place of a repository, the
+`OrderRepository` it reads: the repository's name, its CI workflow, and the name
+its tomorrow's-order workflow gives the job calling that workflow.
+
+Four take the same shape without a repository, since they read nothing of one:
 `./write-coverage-lcov`, which converts profiles to LCOV as a lane does and
 takes only the `tracks()` rule and the root of the working tree, so a
-repository's script for it loads nothing else; and `./records-gather` and
-`./step-summary`, which also run as scripts themselves. Labs' `tasks/ci.ts` is
-the worked example: one table names each tool and the value its `main()` takes,
-`LABS` or, for a tool holding a write token, `LABS_RECORDS`, and imports both
-only when the tool is named; `tasks/ci-repository.ts` holds `LABS`.
+repository's script for it loads nothing else; `./test-seed`, which prints the
+seed a repository's test runners shuffle by, or with `--tomorrow` the next
+Pacific day's, for a task to hand `deno test --shuffle=`; and `./records-gather`
+and `./step-summary`, which also run as scripts themselves. Labs' `tasks/ci.ts`
+is the worked example: one table names each tool and the value its `main()`
+takes, `LABS` or, for a tool holding a write token, `LABS_RECORDS`, or the few
+constants of `tasks/test-records-config.ts` a tool reads, and imports both only
+when the tool is named; `tasks/ci-repository.ts` holds `LABS`.
 
 ## What a repository's workflows hold
 
 The lanes' workflow, named by `Repository.workflow`, has:
 
-- a job that runs the lane entry point with `--lane-count` (and the pull
-  request's `--label`s) and hands every lane what it printed;
-- a matrix of lane jobs, each running the lane with `--dry-run` and then with
-  `--described`, uploading its coverage directory (`coverage/`) as
-  `lane-coverage-<job>-<lane>` and gathering and shipping its spool with
+- a job that runs the lane entry point with `--lane-count` and, on a pull
+  request, `--base` and its `--label`s; on a push to the default branch,
+  `--push --base <before>`, the commit before the push (`github.event.before`);
+  and on any other run of it, such as the nightly one, `--full`. A repository
+  with a platform run whole only nightly checks out, in this job, in that
+  platform's lanes, and in the job running the coverage gate, history reaching
+  `<before>` (`fetch-depth: 0`), since those lanes plan the push's change as a
+  pull request would, with `--partial`, and the gate plans them again from the
+  same words to know which gates they chose. Where `<before>` is not an ancestor
+  of the pushed commit, as on a first or forced push or in a checkout too
+  shallow to hold it, the count runs that platform whole instead. The job hands
+  each platform's lanes that platform's entry of what it printed: an object
+  naming, for each platform, `of`, how many lanes it takes, none where it has
+  nothing to run, and `args`, the words each of them is told. A repository whose
+  suites run on several platforms also tells each lane `--platform` and the name
+  its entry is under; one with a single platform need not;
+- for each platform, a matrix of lane jobs on that platform's runners, skipped
+  where it takes no lane, each running the lane with `--dry-run` and then with
+  `--described`, running a step that prepares for a capability, such as
+  restoring a cache, only where the dry run's `capabilities` step output (a JSON
+  array) holds that capability, uploading its coverage directory (`coverage/`)
+  as `lane-coverage-<job>-<lane>` and gathering and shipping its spool with
   `records-gather` as `test-records-<job>-<lane>-a<attempt>`;
-- a final job that downloads the lanes' coverage, runs the coverage gate (and on
-  the default branch, the coverage report), and ships what those recorded the
-  same way.
+- a final job that waits for every platform's lanes, runs the drift guard's
+  store half over their records where any lane ran (it fails on finding no
+  records), downloads the lanes' coverage, runs the coverage gate, handed the
+  whole count as `--count` (and on the default branch, the coverage report), and
+  ships what those recorded the same way.
 
 Beside it: a workflow that runs the relay on each finished run, one that runs
-the publisher daily, one that runs the compactor, and, for comments on pull
-requests, one that posts the gate's comment and one that runs the main-run
-report after each default-branch run. Each keeps its own file in the repository
-it serves, because the credentials that write the store are granted to a
-workflow file of that repository.
+the publisher daily, one that runs the compactor, one that runs the suites in
+tomorrow's order, and, for comments on pull requests, one that posts the gate's
+comment and one that runs the main-run report after each default-branch run.
+Each keeps its own file in the repository it serves, because the credentials
+that write the store are granted to a workflow file of that repository. The
+tomorrow's-order workflow names the job that calls the lanes' workflow
+`<job> (<seed>)`, where `<job>` is the `OrderRepository.job` it hands
+`./test-order-tomorrow` (labs' is `Tomorrow's order`), since that tool finds the
+runs that have already run a seed by that job's name.
+
+The relay's, the publisher's, and the compactor's steps are composite actions of
+this repository, under `.github/actions/`, each taking the repository's
+dispatcher script (the one that hands each tool's `main()` its repository value,
+`tasks/ci.ts` in labs) and its constants, the Google Cloud project, the Workload
+Identity Federation provider, and the service account, as inputs:
+
+| Action                      | What its job does                                      |
+| --------------------------- | ------------------------------------------------------ |
+| `test-records-relay-decide` | Decides, holding no credential, whether a run ships.   |
+| `test-records-relay`        | Ships the run's records, in a job run only if it does. |
+| `test-selection-publish`    | Builds the day's manifest, then creates it.            |
+| `test-records-compact`      | Rolls closed days of records up.                       |
+
+A workflow that can obtain a credential runs only code from the checkout of the
+default branch: its own repository's, and for a repository that vendors this
+one, the vendored copy at the commit its default branch pins. It never checks
+out or runs a pull request's code, not even a script or an action the pull
+request changed, since anything it runs can read the credential. So such a
+workflow is triggered by `workflow_run`, `schedule`, or `workflow_dispatch`,
+never by `pull_request` or `pull_request_target`, and it uses these actions by
+their path in its checkout: labs' own workflows as `./.github/actions/<action>`,
+and a repository vendoring labs as `./<vendored path>/.github/actions/<action>`.
+
+Nothing in the workflow keeps it on the default branch. `workflow_run` and
+`schedule` run the default branch's workflow file, but anyone with write access
+can dispatch a workflow on any branch, which runs that branch's file, and a
+checkout naming no ref checks out that branch. What protects the credential is
+the Workload Identity Federation provider alone: its attribute condition
+requires the token's `ref` to be `refs/heads/<default branch>` and its
+`workflow_ref` to be that one workflow file on the default branch (with the
+repository's and owner's numeric ids, and the events the workflow is run by),
+and the service account's binding names the same `workflow_ref`. A run on any
+other branch, of any other workflow file, or in any other repository is refused
+the credential. Labs' providers are in infra's `tofu/test-records`; a repository
+adopting these actions configures its own the same way. The relay's first job
+asks for no credential at all, so the job that does runs only for a run that
+ships.

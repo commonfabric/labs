@@ -203,7 +203,38 @@ export interface Capability {
     os?: typeof Deno.build.os,
   ): Promise<string | undefined>;
 
+  /**
+   * Where this is a platform, the kind of runner a lane runs on, when the
+   * suites naming it run whole. Every suite a lane runs names exactly one
+   * platform among its `needs`, and the lanes of each platform are packed
+   * and counted apart. Opening one prepares nothing.
+   */
+  platform?: { fullRun: FullRun };
+
   open(context: CapabilityContext): Promise<OpenCapability>;
+}
+
+/**
+ * When a platform's suites run whole. Under `every-push`, every push to the
+ * default branch runs them whole. Under `nightly`, the nightly run does, and
+ * a push runs what a pull request of the same change would; a push whose base
+ * is not an ancestor of it, such as a first or forced push, has no change to
+ * go by and runs them whole.
+ */
+export type FullRun = "every-push" | "nightly";
+
+/** A platform, which opening prepares nothing for. */
+export function platform(
+  id: string,
+  description: string,
+  fullRun: FullRun,
+): Capability {
+  return {
+    id,
+    description,
+    platform: { fullRun },
+    open: () => Promise.resolve(exported({})),
+  };
 }
 
 /** Nothing to undo. */

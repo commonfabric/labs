@@ -1,7 +1,15 @@
 import { expect } from "@std/expect";
 
-import { composeLocalContext } from "./test-records.ts";
+import { composeLocalContext } from "./test-records-local.ts";
+import { commonfabricStore } from "./record-store.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+
+/** The repository the runs here record for, which is no real one. */
+const BAKERY = {
+  name: "commonfabric/bakery",
+  store: commonfabricStore("commonfabric/bakery"),
+  aliases: "aliases",
+};
 
 describe("composeLocalContext() flap coverage", () => {
   // The arm of composeLocalContext() that records a branch runs when git named
@@ -13,7 +21,7 @@ describe("composeLocalContext() flap coverage", () => {
   // under every configuration.
 
   it("carries the branch when git named one", () => {
-    const context = composeLocalContext({
+    const context = composeLocalContext(BAKERY, {
       commit: "a".repeat(40),
       branch: "probe-branch",
       status: "",
@@ -27,7 +35,7 @@ describe("composeLocalContext() flap coverage", () => {
   it("leaves the branch off a detached checkout", () => {
     // `git branch --show-current` prints nothing when HEAD is detached, which
     // reaches the composition as an empty string.
-    const context = composeLocalContext({
+    const context = composeLocalContext(BAKERY, {
       commit: "b".repeat(40),
       branch: "",
       status: "",
@@ -39,22 +47,22 @@ describe("composeLocalContext() flap coverage", () => {
   it("records an unknown commit and a dirty tree outside git's reach", () => {
     // Every fact is absent when git could not answer, and a tree git reported
     // changes in is dirty.
-    const unnamed = composeLocalContext({}, () => undefined);
+    const unnamed = composeLocalContext(BAKERY, {}, () => undefined);
     expect(unnamed.commit).toBe("unknown");
     expect(Object.hasOwn(unnamed, "branch")).toBe(false);
     expect(unnamed.dirty).toBe(false);
 
-    const dirty = composeLocalContext({
+    const dirty = composeLocalContext(BAKERY, {
       commit: "c".repeat(40),
       branch: "probe-branch",
-      status: " M tasks/test-records.ts\n",
+      status: " M ovens/rye.ts\n",
     }, () => undefined);
     expect(dirty.dirty).toBe(true);
     expect(dirty.branch).toBe("probe-branch");
   });
 
   it("carries the seed the run shuffles by, and none where it has none", () => {
-    const seeded = composeLocalContext({
+    const seeded = composeLocalContext(BAKERY, {
       commit: "e".repeat(40),
       status: "",
       shuffleSeed: 20260922,
@@ -62,6 +70,7 @@ describe("composeLocalContext() flap coverage", () => {
     expect(seeded.shuffleSeed).toBe(20260922);
 
     const unseeded = composeLocalContext(
+      BAKERY,
       { commit: "e".repeat(40) },
       () => undefined,
     );
@@ -70,6 +79,7 @@ describe("composeLocalContext() flap coverage", () => {
 
   it("carries the agent label the environment names", () => {
     const context = composeLocalContext(
+      BAKERY,
       { commit: "d".repeat(40), branch: "probe-branch", status: "" },
       (name) => name === "CF_TEST_AGENT" ? "probe-agent" : undefined,
     );

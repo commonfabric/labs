@@ -4,7 +4,8 @@ import { parse as parseJsonc } from "@std/jsonc";
 import {
   FragmentWriter,
   markWholeRun,
-  repositoryRelativePath,
+  recordingTestRoot,
+  rootRelativePath,
 } from "@commonfabric/test-support/records";
 import {
   shuffled,
@@ -61,6 +62,15 @@ export class Runner {
 
   /** Runs all tests in the browser, returning whether all of them passed. */
   async run(): Promise<boolean> {
+    // A run that records names each file relative to the root of the
+    // working tree it tests, and refuses before running anything where it
+    // was given no root, or a file lies outside it.
+    const root = recordingTestRoot();
+    const names = new Map(
+      root === undefined ? [] : this.manifest.tests.map((
+        path,
+      ) => [path, rootRelativePath(path, root)]),
+    );
     this.reporter.onRunStart();
 
     // One browser-kind record per completed test, spooled as results
@@ -69,9 +79,10 @@ export class Runner {
     // directory the consuming task runs in; the directory's own name is
     // the fallback for a package without one. A file that fails to import
     // produces no per-test results and so records nothing; the run's
-    // failure stays visible in CI. A file inside no repository is no test
-    // of one and records nothing either.
-    const recordsFragment = FragmentWriter.openForRun();
+    // failure stays visible in CI.
+    const recordsFragment = root === undefined
+      ? undefined
+      : FragmentWriter.openForRun();
     const scope = await packageScope(Deno.cwd());
 
     // Files and the tests inside them both run in the order the seed
@@ -103,7 +114,7 @@ export class Runner {
 
         const testCount = await this.browser.getTestCount();
         this.reporter.onFileStart(tsTestPath, testCount);
-        const file = repositoryRelativePath(tsTestPath);
+        const file = names.get(tsTestPath);
 
         const order = shuffled(
           Array.from({ length: testCount }, (_, index) => index),
@@ -131,11 +142,10 @@ export class Runner {
         (total, file) => total + file.tests.length,
         0,
       );
-      // A file inside no repository is no test of one, so it has no place
-      // in the mark either, and a run of only such files leaves none.
+      // A run that does not record names nothing, and leaves no mark.
       const tests = Object.fromEntries(
         this.results.flatMap((file) => {
-          const path = repositoryRelativePath(file.fileName);
+          const path = names.get(file.fileName);
           return path === undefined
             ? []
             : [[path, file.tests.map((test) => test.name)]];

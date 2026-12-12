@@ -6,16 +6,17 @@
  * unit of each set whose gate the plan chose, with coverage turned on, and
  * each writes one report per set. This adds those reports up per set,
  * scores each set over its member's own lines, and compares the count
- * against what the same set measured at the newest `main` commit the
- * branch contains, which the manifest carries; on the default branch, it
- * compares against what the parent commit's own run measured. A rise
- * fails the gate, unless the pull request's description accepts it.
+ * against what the same set measured at the newest commit of the default
+ * branch that the change's branch contains, which the manifest carries; on
+ * the default branch, it compares against what the parent commit's own run
+ * measured. A rise fails the gate, unless the pull request's description
+ * accepts it.
  *
- * Which gates were chosen is worked out here by packing the plan the lanes
- * packed, from the same tree, the same manifest, and the lane count and
- * scale the job counting the lanes handed them, rather than read out of
- * what a lane reported. Two answers to that question would let a lane
- * talk this into judging something it did not measure, or into skipping
+ * Which gates were chosen is worked out here by packing each platform's
+ * plan as its lanes packed it, from the same tree, the same manifest, and
+ * the count and words the job counting the lanes handed them, rather than
+ * read out of what a lane reported. Two answers to that question would let a
+ * lane talk this into judging something it did not measure, or into skipping
  * something it did.
  *
  * Every gate it judges is recorded as a test, so that the publisher scores
@@ -30,9 +31,11 @@
  * A repository's dispatcher runs it as its `coverage-gate` tool, with the
  * arguments after the name, as in:
  *
- *   coverage-gate --base origin/main --scale 1 --of 5 --reports artifacts \
+ *   coverage-gate --count "$COUNT" --reports artifacts \
  *     [--comment coverage-comment.json --pr 123]
- *   coverage-gate --full --default-branch --of 30 --reports artifacts
+ *   coverage-gate --count "$COUNT" --default-branch --reports artifacts
+ *
+ * where `$COUNT` is what the lane count printed.
  */
 
 import * as path from "@std/path";
@@ -45,12 +48,12 @@ import {
   type TestRecord,
 } from "@commonfabric/test-support/records";
 import {
-  changedFiles,
   COVERAGE_FAILURE_MARKER,
   COVERAGE_REPORT_FILE,
-  landedFiles,
   measuredSetOfReport,
-  planOver,
+  parseLaneArgs,
+  type PlannedLane,
+  platformPlan,
   resolveManifest,
 } from "./ci-lane.ts";
 import {
@@ -69,44 +72,31 @@ import {
   measuredSets,
 } from "./test-topology/coverage-gates.ts";
 import type { Suite } from "./test-topology/suite.ts";
+import { platformShares } from "./test-topology.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
 import { fetchManifest, type ManifestFetch } from "./test-selection/store.ts";
 import type { CoverageBaseline } from "./test-selection/manifest.ts";
 import { deriveDials } from "./test-selection/policy.ts";
+import { joinPlans } from "./test-selection/plan.ts";
 import type {
   CoverageMember,
   CoverageSources,
   Repository,
 } from "./repository.ts";
 import { workingTreeRoot } from "./working-tree.ts";
+import { type Json, objectOf } from "./json.ts";
 
 /** What the command line asked for. */
 export interface GateOptions {
   /**
-   * What the change is measured against. Required on a pull request: with
-   * no diff the change reaches no set and nothing fails, which reads
-   * exactly like a change that touched nothing, so a workflow that lost the
-   * flag would pass every pull request and say nothing.
+   * Each platform's lanes, as the job counting the run's lanes counted them:
+   * how many, and the words every one of them was told, read as a lane
+   * reads them. A pull request's words name what its change is measured
+   * against: with no diff the change reaches no set and nothing fails, which
+   * reads exactly like a change that touched nothing, so a workflow that
+   * lost the base would pass every pull request and say nothing.
    */
-  base?: string;
-
-  /**
-   * Whether the run ran every test, which chooses every gate. The default
-   * branch's run does, and so does a pull request that asks for it.
-   */
-  full: boolean;
-
-  /**
-   * What multiplies a budgeted run's tests chosen by score, as the job
-   * counting the lanes decided. One where not given.
-   */
-  scale?: number;
-
-  /**
-   * How many lanes the run had, as the job counting them decided. Where
-   * it is not given, the plan counts them itself, the same way.
-   */
-  of?: number;
+  lanes: Map<string, PlannedLane>;
 
   /**
    * Whether the run is the default branch's, which has no change for a
@@ -143,13 +133,14 @@ export function parseGateArgs(
   root: string,
 ): GateOptions | undefined {
   const options: GateOptions = {
-    full: false,
+    lanes: new Map(),
     defaultBranch: false,
     reports: "coverage-artifacts",
     body: "",
     testsFailed: false,
     root,
   };
+  let count: GateOptions["lanes"] | undefined;
   let commentPath: string | undefined;
   let prNumber: number | undefined;
   const rest = [...args];
@@ -159,10 +150,6 @@ export function parseGateArgs(
       options.testsFailed = true;
       continue;
     }
-    if (flag === "--full") {
-      options.full = true;
-      continue;
-    }
     if (flag === "--default-branch") {
       options.defaultBranch = true;
       continue;
@@ -170,8 +157,9 @@ export function parseGateArgs(
     const value = rest.shift();
     if (value === undefined) return undefined;
     switch (flag) {
-      case "--base":
-        options.base = value;
+      case "--count":
+        count = countOf(value, root);
+        if (count === undefined) return undefined;
         break;
       case "--reports":
         options.reports = value;
@@ -186,30 +174,26 @@ export function parseGateArgs(
         if (!/^[1-9][0-9]*$/.test(value)) return undefined;
         prNumber = Number(value);
         break;
-      case "--of":
-        if (!/^[1-9][0-9]*$/.test(value)) return undefined;
-        options.of = Number(value);
-        break;
-      case "--scale": {
-        const scale = Number(value);
-        if (value.trim() === "" || !Number.isFinite(scale) || scale < 0) {
-          return undefined;
-        }
-        options.scale = scale;
-        break;
-      }
       default:
         return undefined;
     }
   }
-  // A pull request names what its change is measured against, and the
-  // default branch's run, which runs everything, names nothing. Either
-  // other shape is a workflow that lost a flag.
-  if (options.defaultBranch !== (options.base === undefined)) return undefined;
-  if (options.defaultBranch && !options.full) return undefined;
-  // A full run chooses nothing by score, so a scale beside it would be one
-  // nothing honored.
-  if (options.full && options.scale !== undefined) return undefined;
+  if (count === undefined) return undefined;
+  options.lanes = count;
+  // A pull request names what each platform's change is measured against,
+  // and runs nothing in part that its run would run whole. The default
+  // branch's run measures none for a platform it runs whole, and one for a
+  // platform it plans as a pull request would. Any other shape is a count
+  // from some other run.
+  if (
+    ![...count.values()].every((words) =>
+      options.defaultBranch
+        ? words.full === (words.base === undefined)
+        : words.base !== undefined && !words.partial
+    )
+  ) {
+    return undefined;
+  }
   if (commentPath === undefined && prNumber === undefined) return options;
   // A comment with no pull request has nowhere to go, and a pull request
   // with no comment file would be told nothing; either is a workflow that
@@ -217,6 +201,47 @@ export function parseGateArgs(
   if (commentPath === undefined || prNumber === undefined) return undefined;
   if (options.defaultBranch) return undefined;
   return { ...options, comment: { path: commentPath, prNumber } };
+}
+
+/**
+ * Each platform's lanes, from what the count printed, or undefined where
+ * that is not a count: an object naming each platform's `of`, a whole
+ * number, and `args`, the words a lane of it reads beside its platform.
+ */
+function countOf(
+  text: string,
+  root: string,
+): GateOptions["lanes"] | undefined {
+  let count: Json;
+  try {
+    count = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const lanes: GateOptions["lanes"] = new Map();
+  for (const [platform, entry] of Object.entries(objectOf(count) ?? [])) {
+    const { of, args } = objectOf(entry) ?? {};
+    if (
+      typeof of !== "number" || !Number.isInteger(of) || of < 0 ||
+      !Array.isArray(args)
+    ) {
+      return undefined;
+    }
+    const strings = args.flatMap((word) =>
+      typeof word === "string" ? [word] : []
+    );
+    const words = parseLaneArgs(["--platform", platform, ...strings], root);
+    if (
+      strings.length !== args.length || strings.includes("--platform") ||
+      words === undefined
+    ) {
+      return undefined;
+    }
+    // A platform the count found nothing to run on is packed into the one
+    // lane it was counted at, which holds nothing.
+    lanes.set(platform, { ...words, platform, of: Math.max(of, 1) });
+  }
+  return objectOf(count) === undefined ? undefined : lanes;
 }
 
 /** What the lanes wrote for the measured sets. */
@@ -289,7 +314,7 @@ export interface SetVerdict {
   /** What this run measured, absent where no report measured the set. */
   uncoveredLines?: number;
 
-  /** The `main` run this is compared against. */
+  /** The run of the default branch this is compared against. */
   baseline?: { commit: string; uncoveredLines: number };
 
   /** Lines the pull request's description accepts for this member. */
@@ -418,8 +443,8 @@ export async function nearestBaseline(
  * set, and it is reported as such rather than failed.
  *
  * Four verdicts compare nothing. A set with no baseline is one nothing has
- * measured on `main` yet, and the first pull request to reach a new
- * package should not inherit the whole of that package's debt. A run with
+ * measured on the default branch yet, and the first pull request to reach a
+ * new package should not inherit the whole of that package's debt. A run with
  * a failing test measures coverage through that failure, and so does a
  * set a lane marked as measured through one it excused: either says
  * nothing about whether the change was tested. And a set no report
@@ -599,7 +624,7 @@ const OUTCOME_PROSE: Record<SetVerdict["outcome"], string> = {
   passed: "no rise",
   rose: "rose",
   accepted: "rose, accepted",
-  "no-baseline": "no baseline on `main` yet, so nothing to compare",
+  "no-baseline": "no baseline on the default branch yet, so nothing to compare",
   "no-report": "no lane reported one, so a rise cannot be ruled out",
   "nothing-measured": "the reports name no line of this member, so a " +
     "rise cannot be ruled out",
@@ -871,46 +896,53 @@ export async function main(
   const options = parseGateArgs(args, root);
   if (options === undefined) {
     console.error(
-      "usage: coverage-gate --base <ref> [--full | --scale <n>] " +
-        "[--of <lanes>] [--reports <dir>] [--body <text>] [--tests-failed] " +
-        "[--comment <path> --pr <number>]\n" +
-        "       coverage-gate --full --default-branch [--of <lanes>] " +
+      "usage: coverage-gate --count <json> [--reports <dir>] " +
+        "[--body <text>] [--tests-failed] [--comment <path> --pr <number>]\n" +
+        "       coverage-gate --count <json> --default-branch " +
         "[--reports <dir>] [--body <text>] [--tests-failed]",
     );
     return 2;
   }
   const suites = await repository.topology(options.root);
-  const fetched = await resolveManifest({ root: options.root }, {
+  // A count naming other platforms than the suites run on would leave the
+  // gates of some platform unjudged, or judge a plan no lane packed.
+  const platforms = [...platformShares(suites, repository.capabilities).keys()];
+  const counted = [...options.lanes.keys()].sort();
+  if (counted.join("\n") !== platforms.join("\n")) {
+    console.error(
+      `coverage-gate: the count names the platforms ` +
+        `${counted.join(", ") || "none"}, and the suites run on ` +
+        `${platforms.join(", ")}`,
+    );
+    return 2;
+  }
+  // At the moment the lanes resolved theirs, which their words name where
+  // it is not the commit's.
+  const at = [...options.lanes.values()].find((words) => words.at)?.at;
+  const fetched = await resolveManifest({
+    root: options.root,
+    ...(at === undefined ? {} : { at }),
+  }, {
     repository,
     manifest: deps.manifest ??
       (({ at }) => fetchManifest({ at, store: repository.store })),
   });
   // A budgeted plan packed without the manifest the lanes read could name
   // gates they did not choose, and the lanes refuse to pack without it for
-  // the same reason. The full run chooses every gate whatever the store
-  // says, and lacks only its baselines.
-  if (fetched.unreachable && !options.full) {
+  // the same reason. A platform run whole chooses every gate whatever the
+  // store says, and lacks only its baselines.
+  if (fetched.unreachable && [...options.lanes.values()].some((w) => !w.full)) {
     return await conclude(options, false, [
       `The manifest store could not be read (${fetched.absent}), so which ` +
       `gates the lanes chose cannot be worked out.`,
     ]);
   }
-  const changed = await changedFiles(options.root, options.base);
-  const planned = planOver({
-    suites,
-    manifest: fetched.manifest,
-    changed,
-    landed: options.full ? new Set() : await landedFiles(
-      options.root,
-      options.base,
-      fetched.manifest?.commit,
+  const dials = deriveDials(repository.dials);
+  const planned = await Promise.all(
+    [...options.lanes.values()].map((words) =>
+      platformPlan(words, suites, fetched.manifest, repository, dials)
     ),
-    full: options.full,
-    ...(options.scale === undefined ? {} : { scale: options.scale }),
-    ...(options.of === undefined ? {} : { lanes: options.of }),
-    dials: deriveDials(repository.dials),
-    excluded: repository.coverage.excluded,
-  });
+  );
   let accepted: ReadonlyMap<string, number> = new Map();
   try {
     accepted = acceptedCoverageDebt(options.body);
@@ -931,9 +963,16 @@ export async function main(
   const members = await repository.coverage.members(options.root);
   const report = await runGate({
     root: options.root,
-    gate: planned.coverage,
+    // Each gate belongs to one platform, so the run's gates are those of
+    // every platform's plan together.
+    gate: {
+      sets: planned.flatMap((plan) => plan.coverage.sets),
+      reached: planned.flatMap((plan) => plan.coverage.reached),
+    },
     excused: new Set(
-      planned.laid.nonGating.map((entry) => testIdentityKey(entry.test)),
+      joinPlans(planned.map((plan) => plan.laid)).nonGating.map((entry) =>
+        testIdentityKey(entry.test)
+      ),
     ),
     ...await collectSetReports(path.resolve(options.root, options.reports)),
     members,

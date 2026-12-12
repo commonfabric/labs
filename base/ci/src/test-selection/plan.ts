@@ -39,8 +39,8 @@ export type SelectionReason =
   | "full";
 
 /**
- * How much of the corpus a plan runs, which is the whole of the
- * difference between what a pull request runs and what `main` runs.
+ * How much of the corpus a plan runs, which is the whole of the difference
+ * between what a pull request runs and what the default branch runs.
  *
  * `budgeted` spends a bounded amount on the tests worth the most, which
  * is the four passes below. `everything` runs the corpus it was given,
@@ -195,6 +195,29 @@ export interface Plan {
    * `coverage-gate`. Under the full policy every gate is here.
    */
   gates: Selection[];
+}
+
+/** What every platform's plan of one run holds, together. */
+export type JoinedPlan = Pick<
+  Plan,
+  | "lanes"
+  | "gates"
+  | "withheld"
+  | "nonGating"
+  | "unschedulable"
+  | "heldWithUnit"
+>;
+
+/** The plans of a run's platforms, as one: each list they hold, joined. */
+export function joinPlans(plans: readonly Plan[]): JoinedPlan {
+  return {
+    lanes: plans.flatMap((plan) => plan.lanes),
+    gates: plans.flatMap((plan) => plan.gates),
+    withheld: plans.flatMap((plan) => plan.withheld),
+    nonGating: plans.flatMap((plan) => plan.nonGating),
+    unschedulable: plans.flatMap((plan) => plan.unschedulable),
+    heldWithUnit: plans.flatMap((plan) => plan.heldWithUnit),
+  };
 }
 
 /**

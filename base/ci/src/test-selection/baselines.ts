@@ -1,10 +1,10 @@
 /**
  * Where a manifest's coverage baselines come from.
  *
- * A baseline is what one measured set counted at one `main` commit. The
- * full run on `main` writes those counts into the record store as
- * measurements, beside the repository-wide figure the dashboard reads, and
- * the publisher collects them from the objects it folds. The coverage gate
+ * A baseline is what one measured set counted at one commit of the default
+ * branch. The full run on that branch writes those counts into the record
+ * store as measurements, beside the repository-wide figure the dashboard
+ * reads, and the publisher collects them from the objects it folds. The coverage gate
  * then compares against data the newest manifest already holds, rather than
  * reading a run's output at the barrier.
  *
@@ -42,14 +42,17 @@ export function splitMeasuredSet(
  * The baselines one stored report holds: each measured set its records
  * count, against the commit the report ran at.
  *
- * Only a run of the head of `main` holds any, by the rule the fold places a
- * run on the default branch by. Any other run measured code the default
- * branch does not carry, so it is not something a later change should be
- * held to.
+ * Only a run of the head of `defaultBranch`, the repository's default branch,
+ * holds any, by the rule the fold places a run on that branch by. Any other
+ * run measured code that branch does not carry, so it is not something a
+ * later change should be held to.
  */
-export function baselinesOf(report: StoredReportGroup): CoverageBaseline[] {
+export function baselinesOf(
+  report: StoredReportGroup,
+  defaultBranch: string,
+): CoverageBaseline[] {
   const context = report.context;
-  if (context === undefined || !isMainRun(context)) return [];
+  if (context === undefined || !isMainRun(context, defaultBranch)) return [];
   return baselinesFrom(
     coverageFiguresOf(report.records),
     context.commit,

@@ -20,6 +20,7 @@ import {
   runGate,
   type SetVerdict,
 } from "./coverage-gate.ts";
+import { platform } from "./ci-capabilities.ts";
 import { COVERAGE_SUGGESTION_MARKER } from "./ci-check-lib.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
 import {
@@ -32,6 +33,7 @@ import type { ManifestFetch } from "./test-selection/store.ts";
 import {
   sampleEntry,
   sampleManifest,
+  TEST_PLATFORM,
   testRepository,
 } from "./test-selection/testing.ts";
 import { isCoverageIgnoredFile } from "./coverage-metrics.ts";
@@ -113,7 +115,7 @@ function suite(id: string, measured: MeasuredSet[]): Suite {
   return {
     id,
     recordSurfaces: [{ kind: "unit", scope: id }],
-    needs: [],
+    needs: [TEST_PLATFORM.id],
     units: measured.flatMap((set) => set.units),
     unavailable: [],
     whole: [],
@@ -122,6 +124,28 @@ function suite(id: string, measured: MeasuredSet[]): Suite {
     command: () => Promise.resolve([]),
   };
 }
+
+/**
+ * The `--count` the job counting a run's lanes hands the gate: `of` lanes on
+ * the tests' platform, each told `words`.
+ */
+function counted(of: number, ...words: string[]): string[] {
+  return [
+    "--count",
+    JSON.stringify({
+      [TEST_PLATFORM.id]: {
+        of,
+        args: [...words],
+      },
+    }),
+  ];
+}
+
+/** A pull request's count. */
+const PR = counted(3, "--base", "origin/main", "--scale", "1");
+
+/** The default branch's count. */
+const MAIN = counted(30, "--full");
 
 /**
  * A tree holding the source of the member `member`, one file of `lines`
@@ -883,7 +907,11 @@ describe("coverage-gate", () => {
         root,
         gate: chosen(suites, changed),
         excused: new Set([
-          JSON.stringify(["gate", "bakery", "coverage-gate workspace-unit"]),
+          JSON.stringify([
+            "gate",
+            "bakery",
+            "coverage-gate workspace-unit/runtime/bakery",
+          ]),
         ]),
         members: [coverageMember("runtime/bakery")],
       }));
@@ -1047,7 +1075,7 @@ describe("coverage-gate", () => {
       expect(records[0]?.test).toEqual({
         k: "gate",
         s: "a",
-        n: "coverage-gate workspace-unit",
+        n: "coverage-gate workspace-unit/runtime/a",
       });
     });
 
@@ -1454,7 +1482,7 @@ describe("coverage-gate", () => {
       let status: number;
       try {
         status = await main(
-          ["--base", "HEAD~1", "--reports", reports],
+          [...counted(1, "--base", "HEAD~1"), "--reports", reports],
           {
             root,
             env: () => undefined,
@@ -1476,6 +1504,86 @@ describe("coverage-gate", () => {
       const said = lines.join("\n");
       expect(said).toContain("workspace-unit/runtime/bakery");
       expect(said).toContain("no rise");
+    });
+
+    it("judges every platform's chosen gates, each planned from its own words, at the lanes' moment", async () => {
+      const { root, commit, reports, suites } = await job(10, 6);
+      const kiln = platform("kiln", "the kiln's runners", "nightly");
+      const fired = {
+        ...suite("kiln-unit", [{
+          member: "runtime/bakery",
+          units: ["runtime/bakery/fire.test.ts"],
+          reachedBy: [],
+        }]),
+        needs: [kiln.id],
+      };
+      const asked: string[] = [];
+      const said = async (kilnWords: string[]) => {
+        const lines: string[] = [];
+        const log = console.log;
+        console.log = (line: string) => lines.push(line);
+        try {
+          const status = await main([
+            "--count",
+            JSON.stringify({
+              [TEST_PLATFORM.id]: {
+                of: 1,
+                args: ["--base", "HEAD~1"],
+              },
+              kiln: { of: 1, args: [...kilnWords] },
+            }),
+            "--reports",
+            reports,
+          ], {
+            root,
+            env: () => undefined,
+            repository: {
+              ...bakeryRepository([
+                suites[0]!,
+                fired,
+                coverageGateSuite([suites[0]!, fired], [
+                  coverageMember("runtime/bakery"),
+                ]),
+              ]),
+              capabilities: new Map([
+                [TEST_PLATFORM.id, TEST_PLATFORM],
+                [kiln.id, kiln],
+              ]),
+            },
+            manifest: ({ at }) => {
+              asked.push(at);
+              return withBaselines([{
+                suite: "workspace-unit",
+                member: "runtime/bakery",
+                commit,
+                createdAt: "2026-09-01T00:00:00.000Z",
+                uncoveredLines: 4,
+              }]);
+            },
+          });
+          return { status, lines: lines.join("\n") };
+        } finally {
+          console.log = log;
+        }
+      };
+      // The kiln run whole, as only the nightly run runs it, chooses its
+      // gate, and a pull request's run of it that reaches nothing and
+      // chooses nothing by score does not.
+      const whole = await said([
+        "--base",
+        "HEAD~1",
+        "--full",
+        "--at",
+        "2026-09-02T00:00:00.000Z",
+      ]);
+      expect(whole.lines).toContain("workspace-unit/runtime/bakery");
+      expect(whole.lines).toContain("kiln-unit/runtime/bakery");
+      const idle = await said(["--base", "HEAD~1", "--scale", "0"]);
+      expect(idle.status).toBe(0);
+      expect(idle.lines).toContain("workspace-unit/runtime/bakery");
+      expect(idle.lines).not.toContain("kiln-unit/runtime/bakery");
+      expect(asked[0]).toBe("2026-09-02T00:00:00.000Z");
+      expect(asked[1]).not.toBe("2026-09-02T00:00:00.000Z");
     });
 
     it("judges only the gates the plan the lanes were handed chose", async () => {
@@ -1517,7 +1625,7 @@ describe("coverage-gate", () => {
         console.log = (line: string) => lines.push(line);
         try {
           const status = await main(
-            ["--base", "HEAD~1", "--reports", reports, ...extra],
+            [...counted(1, "--base", "HEAD~1", ...extra), "--reports", reports],
             {
               root,
               env: () => undefined,
@@ -1530,10 +1638,10 @@ describe("coverage-gate", () => {
           console.log = log;
         }
       };
-      const none = await said("--scale", "0", "--of", "1");
+      const none = await said("--scale", "0");
       expect(none.status).toBe(0);
       expect(none.lines).not.toContain("no rise");
-      const chosen = await said("--scale", "1", "--of", "1");
+      const chosen = await said("--scale", "1");
       expect(chosen.status).toBe(0);
       expect(chosen.lines).toContain("no rise");
     });
@@ -1554,7 +1662,7 @@ describe("coverage-gate", () => {
         console.log = (line: string) => lines.push(line);
         try {
           const status = await main(
-            ["--base", "HEAD~1", "--reports", reports],
+            [...counted(1, "--base", "HEAD~1"), "--reports", reports],
             {
               root,
               env: () => undefined,
@@ -1592,7 +1700,7 @@ describe("coverage-gate", () => {
       let status: number;
       try {
         status = await main(
-          ["--base", "HEAD~1", "--reports", reports],
+          [...counted(1, "--base", "HEAD~1"), "--reports", reports],
           {
             root,
             env: () => undefined,
@@ -1624,8 +1732,7 @@ describe("coverage-gate", () => {
       try {
         status = await main(
           [
-            "--base",
-            "HEAD~1",
+            ...counted(1, "--base", "HEAD~1"),
             "--reports",
             reports,
             "--body",
@@ -1660,8 +1767,7 @@ describe("coverage-gate", () => {
       try {
         status = await main(
           [
-            "--base",
-            "HEAD~1",
+            ...counted(1, "--base", "HEAD~1"),
             "--reports",
             reports,
             "--body",
@@ -1689,7 +1795,7 @@ describe("coverage-gate", () => {
       const log = console.log;
       console.log = () => {};
       try {
-        await main(["--base", "HEAD~1", "--reports", reports], {
+        await main([...counted(1, "--base", "HEAD~1"), "--reports", reports], {
           root,
           env: () => undefined,
           repository: bakeryRepository(suites),
@@ -1711,7 +1817,7 @@ describe("coverage-gate", () => {
       const log = console.log;
       console.log = () => {};
       try {
-        await main(["--base", "HEAD~1", "--reports", reports], {
+        await main([...counted(1, "--base", "HEAD~1"), "--reports", reports], {
           root,
           repository: bakeryRepository(suites),
           manifest: () =>
@@ -1730,7 +1836,11 @@ describe("coverage-gate", () => {
       const records = (await readSpool(spool)).records;
       await Deno.remove(spool, { recursive: true });
       expect(records.map((record) => [record.test, record.outcome])).toEqual([[
-        { k: "gate", s: "bakery", n: "coverage-gate workspace-unit" },
+        {
+          k: "gate",
+          s: "bakery",
+          n: "coverage-gate workspace-unit/runtime/bakery",
+        },
         "fail",
       ]]);
     });
@@ -1743,7 +1853,11 @@ describe("coverage-gate", () => {
       console.log = () => {};
       let status: number;
       try {
-        status = await main(["--base", "HEAD~1", "--reports", reports], {
+        status = await main([
+          ...counted(1, "--base", "HEAD~1"),
+          "--reports",
+          reports,
+        ], {
           root,
           env: () => undefined,
           repository: bakeryRepository(suites),
@@ -1764,7 +1878,7 @@ describe("coverage-gate", () => {
       let status: number;
       try {
         status = await main(
-          ["--full", "--default-branch", "--reports", reports],
+          [...counted(1, "--full"), "--default-branch", "--reports", reports],
           {
             root,
             env: () => undefined,
@@ -1798,7 +1912,7 @@ describe("coverage-gate", () => {
       try {
         status = await main(
           [
-            "--full",
+            ...counted(1, "--full"),
             "--default-branch",
             "--reports",
             reports,
@@ -1823,7 +1937,7 @@ describe("coverage-gate", () => {
       expect(status).toBe(0);
       const text = lines.join("\n");
       expect(text).toContain("ACCEPT_COVERAGE_DEBT");
-      expect(text).toContain("no baseline on `main` yet");
+      expect(text).toContain("no baseline on the default branch yet");
     });
 
     it("compares the default branch against its parent's own run", async () => {
@@ -1837,7 +1951,7 @@ describe("coverage-gate", () => {
       console.log = (line: string) => lines.push(line);
       try {
         await main(
-          ["--full", "--default-branch", "--reports", reports],
+          [...counted(1, "--full"), "--default-branch", "--reports", reports],
           {
             root,
             env: () => undefined,
@@ -1862,7 +1976,7 @@ describe("coverage-gate", () => {
       console.log = (line: string) => lines.push(line);
       try {
         await main(
-          ["--full", "--default-branch", "--reports", reports],
+          [...counted(1, "--full"), "--default-branch", "--reports", reports],
           {
             root,
             env: () => undefined,
@@ -1890,7 +2004,7 @@ describe("coverage-gate", () => {
       const log = console.log;
       console.log = () => {};
       try {
-        await main(["--base", "HEAD~1", "--reports", reports], {
+        await main([...counted(1, "--base", "HEAD~1"), "--reports", reports], {
           root,
           env: () => undefined,
           repository: bakeryRepository(suites),
@@ -1926,6 +2040,42 @@ describe("coverage-gate", () => {
       }
     });
 
+    it("refuses a count naming other platforms than the suites run on", async () => {
+      // Judging nothing would pass, and a gate of a platform the count
+      // leaves out would go unjudged.
+      const { root, suites } = await job(10, 6);
+      const lane = { of: 1, args: ["--base", "HEAD~1"] };
+      const told: string[] = [];
+      const error = console.error;
+      console.error = (line: string) => told.push(line);
+      try {
+        for (
+          const count of [{}, {
+            [TEST_PLATFORM.id]: lane,
+            kiln: lane,
+          }]
+        ) {
+          expect(
+            await main(["--count", JSON.stringify(count)], {
+              root,
+              env: () => undefined,
+              repository: bakeryRepository(suites),
+              manifest: () => withBaselines([]),
+            }),
+          ).toBe(2);
+        }
+      } finally {
+        console.error = error;
+      }
+      expect(told).toEqual([
+        "coverage-gate: the count names the platforms none, and the suites " +
+        `run on ${TEST_PLATFORM.id}`,
+        `coverage-gate: the count names the platforms ` +
+        `${[TEST_PLATFORM.id, "kiln"].sort().join(", ")}, and the suites ` +
+        `run on ${TEST_PLATFORM.id}`,
+      ]);
+    });
+
     describe("the pull-request comment", () => {
       /**
        * Runs the gate over `job(10, 6)`, held to a baseline of `baseline`
@@ -1942,7 +2092,7 @@ describe("coverage-gate", () => {
         let status: number;
         try {
           status = await main(
-            ["--base", "HEAD~1", "--reports", reports, ...extra],
+            [...counted(1, "--base", "HEAD~1"), "--reports", reports, ...extra],
             {
               root,
               env: () => undefined,
@@ -2076,34 +2226,31 @@ describe("coverage-gate", () => {
       } finally {
         console.error = error;
       }
-      expect(said.join("\n")).toContain("usage: coverage-gate --base <ref>");
+      expect(said.join("\n")).toContain("usage: coverage-gate --count <json>");
     });
 
-    it("refuses a command line with no base to measure against", () => {
-      // With no diff the gate reaches no set and passes, which reads the
-      // same as a change that touched nothing, so a workflow that lost the
-      // flag would pass every pull request in silence.
+    it("refuses a command line with no count", () => {
+      // Without one nothing says what any lane was told, and a pull
+      // request's base is among it.
       expect(parseGateArgs([], "/tmp/root")).toBeUndefined();
     });
 
     it("defaults to the artifact directory and a passing run", () => {
-      const options = parseGateArgs(["--base", "origin/main"], "/tmp/root");
+      const options = parseGateArgs(PR, "/tmp/root");
       expect(options?.reports).toBe("coverage-artifacts");
       expect(options?.testsFailed).toBe(false);
       expect(options?.body).toBe("");
     });
 
-    it("takes the base, the reports, the body, and the failure flag", () => {
+    it("takes the reports, the body, and the failure flag", () => {
       const options = parseGateArgs([
-        "--base",
-        "origin/main",
+        ...PR,
         "--reports",
         "downloaded",
         "--body",
         "ACCEPT_COVERAGE_DEBT: runtime/bakery +3 lines",
         "--tests-failed",
       ], "/tmp/root");
-      expect(options?.base).toBe("origin/main");
       expect(options?.reports).toBe("downloaded");
       expect(options?.body).toContain("ACCEPT_COVERAGE_DEBT");
       expect(options?.testsFailed).toBe(true);
@@ -2112,27 +2259,26 @@ describe("coverage-gate", () => {
     it("takes the comment file and the pull request it is for", () => {
       expect(
         parseGateArgs([
-          "--base",
-          "origin/main",
+          ...PR,
           "--comment",
           "coverage-comment.json",
           "--pr",
           "4211",
         ], "/tmp/root")?.comment,
       ).toEqual({ path: "coverage-comment.json", prNumber: 4211 });
-      expect(parseGateArgs(["--base", "origin/main"], "/tmp/root")?.comment)
+      expect(parseGateArgs(PR, "/tmp/root")?.comment)
         .toBeUndefined();
     });
 
     it("refuses a comment file without a pull request, and the reverse", () => {
       expect(
         parseGateArgs(
-          ["--base", "origin/main", "--comment", "coverage-comment.json"],
+          [...PR, "--comment", "coverage-comment.json"],
           "/tmp/root",
         ),
       ).toBeUndefined();
       expect(
-        parseGateArgs(["--base", "origin/main", "--pr", "4211"], "/tmp/root"),
+        parseGateArgs([...PR, "--pr", "4211"], "/tmp/root"),
       ).toBeUndefined();
     });
 
@@ -2140,8 +2286,7 @@ describe("coverage-gate", () => {
       for (const pr of ["0", "-3", "1.5", "12a", ""]) {
         expect(
           parseGateArgs([
-            "--base",
-            "origin/main",
+            ...PR,
             "--comment",
             "coverage-comment.json",
             "--pr",
@@ -2151,55 +2296,131 @@ describe("coverage-gate", () => {
       }
     });
 
-    it("takes the lane count and the scale the lanes were handed", () => {
-      expect(
-        parseGateArgs(
-          ["--base", "origin/main", "--scale", "2.5", "--of", "7"],
-          "/tmp/root",
-        ),
-      ).toMatchObject({ scale: 2.5, of: 7 });
-      const unsaid = parseGateArgs(["--base", "origin/main"], "/tmp/root");
-      expect(unsaid?.scale).toBeUndefined();
-      expect(unsaid?.of).toBeUndefined();
-      for (const bad of [["--scale", "-1"], ["--scale", ""], ["--of", "0"]]) {
-        expect(parseGateArgs(["--base", "origin/main", ...bad], "/tmp/root"))
-          .toBeUndefined();
-      }
+    it("takes each platform's count and the words its lanes were handed", () => {
+      const count = {
+        [TEST_PLATFORM.id]: {
+          of: 7,
+          args: [
+            "--base",
+            "b",
+            "--scale",
+            "2.5",
+          ],
+        },
+        kiln: { of: 0, args: ["--base", "b"] },
+      };
+      const options = parseGateArgs(
+        ["--count", JSON.stringify(count)],
+        "/tmp/root",
+      );
+      // A platform counted at no lane is packed into the one it counted.
+      expect(options?.lanes).toEqual(
+        new Map([
+          [
+            TEST_PLATFORM.id,
+            expect.objectContaining({
+              of: 7,
+              platform: TEST_PLATFORM.id,
+              base: "b",
+              scale: 2.5,
+              full: false,
+            }),
+          ],
+          [
+            "kiln",
+            expect.objectContaining({ of: 1, platform: "kiln", base: "b" }),
+          ],
+        ]),
+      );
+    });
+
+    it("refuses a count it cannot read, or words a lane would refuse", () => {
+      const refused = (count: unknown) =>
+        expect(
+          parseGateArgs(["--count", JSON.stringify(count)], "/tmp/root"),
+        ).toBeUndefined();
+      const words = ["--base", "b"];
+      expect(parseGateArgs(["--count", "{"], "/tmp/root")).toBeUndefined();
+      refused(null);
+      refused([]);
+      refused({ [TEST_PLATFORM.id]: [] });
+      refused({ [TEST_PLATFORM.id]: { of: 1, args: words.join(" ") } });
+      refused({ [TEST_PLATFORM.id]: { of: -1, args: words } });
+      refused({ [TEST_PLATFORM.id]: { of: 1.5, args: words } });
+      refused({ [TEST_PLATFORM.id]: { args: words } });
+      refused({ [TEST_PLATFORM.id]: { of: 1, args: [...words, 3] } });
+      // The count names each platform once, as the key its words are under.
+      refused({ kiln: { of: 1, args: ["--platform", "kiln", ...words] } });
       // A full run chooses nothing by score, so nothing would honor it.
+      refused({
+        [TEST_PLATFORM.id]: {
+          of: 1,
+          args: [...words, "--full", "--scale", "2"],
+        },
+      });
+    });
+
+    it("takes a lane run in part only in the default branch's count", () => {
+      // A pull request's run runs nothing whole that it ran in part, so a
+      // count saying so is one from some other run.
+      const partial = counted(
+        1,
+        "--base",
+        "parent",
+        "--scale",
+        "1",
+        "--partial",
+      );
+      expect(parseGateArgs(partial, "/tmp/root")).toBeUndefined();
       expect(
-        parseGateArgs(
-          ["--base", "origin/main", "--full", "--scale", "2"],
-          "/tmp/root",
-        ),
-      ).toBeUndefined();
+        parseGateArgs([...partial, "--default-branch"], "/tmp/root")?.lanes
+          .get(TEST_PLATFORM.id)?.partial,
+      ).toBe(true);
     });
 
     it("takes a run of every test, on a pull request or the default branch", () => {
-      expect(parseGateArgs(["--base", "origin/main", "--full"], "/tmp/root"))
-        .toMatchObject({
-          base: "origin/main",
-          full: true,
-          defaultBranch: false,
-        });
-      expect(parseGateArgs(["--full", "--default-branch"], "/tmp/root"))
-        .toMatchObject({ full: true, defaultBranch: true });
-      expect(parseGateArgs(["--full", "--default-branch"], "/tmp/root")?.base)
-        .toBeUndefined();
-    });
-
-    it("refuses the default branch with a base, or with less than every test", () => {
-      // The default branch's run has no change to measure, and runs
-      // everything; a command line saying otherwise lost a flag.
       expect(
         parseGateArgs(
-          ["--full", "--default-branch", "--base", "origin/main"],
+          counted(1, "--base", "origin/main", "--full"),
+          "/tmp/root",
+        ),
+      ).toMatchObject({ defaultBranch: false });
+      expect(
+        parseGateArgs([...MAIN, "--default-branch"], "/tmp/root"),
+      ).toMatchObject({ defaultBranch: true });
+      // A platform the default branch runs as a pull request would names the
+      // change it measures.
+      expect(
+        parseGateArgs([
+          ...counted(1, "--base", "parent", "--scale", "1"),
+          "--default-branch",
+        ], "/tmp/root"),
+      ).toMatchObject({ defaultBranch: true });
+    });
+
+    it("refuses a pull request with no base, and the default branch with one over every test", () => {
+      // A pull request's run, and the default branch's run of a platform it
+      // runs whole, are each a count from some other run with the base the
+      // other way.
+      expect(parseGateArgs(MAIN, "/tmp/root")).toBeUndefined();
+      expect(
+        parseGateArgs(
+          [
+            ...counted(1, "--base", "origin/main", "--full"),
+            "--default-branch",
+          ],
           "/tmp/root",
         ),
       ).toBeUndefined();
-      expect(parseGateArgs(["--default-branch"], "/tmp/root")).toBeUndefined();
+      expect(
+        parseGateArgs(
+          [...counted(1, "--scale", "1"), "--default-branch"],
+          "/tmp/root",
+        ),
+      ).toBeUndefined();
       expect(
         parseGateArgs([
-          "--full",
+          ...MAIN,
           "--default-branch",
           "--comment",
           "coverage-comment.json",
@@ -2211,7 +2432,7 @@ describe("coverage-gate", () => {
 
     it("refuses a flag it does not know, and one with no value", () => {
       expect(parseGateArgs(["--nonsense", "x"], "/tmp/root")).toBeUndefined();
-      expect(parseGateArgs(["--base"], "/tmp/root")).toBeUndefined();
+      expect(parseGateArgs(["--count"], "/tmp/root")).toBeUndefined();
     });
   });
 

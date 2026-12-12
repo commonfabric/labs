@@ -20,24 +20,26 @@ over its own tests and is a source group of its own in the figures, and
 the rest of the repository is. A repository describes its coverage in the `coverage` field of the
 one `Repository` value (`base/ci/src/repository.ts`) it hands every entry
 point. `members()` lists each `CoverageMember` a measured set may be declared
-over: a name, the identity scope its gate records under, and the directories
-holding its source. `excluded` names the members that carry no measured set,
-each with why. `sources` is the repository's `CoverageSources`, which says
-which files the figures count (`tracks()` for one path, over the `roots` the
-library walks for a tree's list, entering no directory `skippedDirectories`
-names), which source group a file's figure rolls up into (`group()`, which may
-not name `workspace`, the group of the repository-wide figure, so reading a
-counted file given it throws), which `TN:` names of an LCOV report its own instrumentation
-writes (`instrumented()`, so a report naming any other fails loudly), and
-whether a counted file that a report holds no record of owes its lines
-(`owes()`). The lines of a counted file that count are the library's rule for
-JavaScript and TypeScript. This repository's value is `LABS` in
-`tasks/ci-repository.ts`, which takes its members from `coverageMembers()` and
-its exclusions from `EXCLUDED_FROM_COVERAGE_GATE`, both in
-`tasks/test-topology/unit.ts`. Its source rules are `LABS.coverage.sources`,
+over: a name, the identity scope its gate records under, and the files and
+directories holding its source. A file belongs to the member listing the
+longest path that holds it; scoring throws where two members list one path, or
+where a member lists a file `sources` does not count. `excluded` names the
+members that carry no measured set, each with why. `sources` is the repository's
+`CoverageSources`, which says which files the figures count (`tracks()` for one
+path, over the `roots` the library walks for a tree's list, entering no
+directory `skippedDirectories` names), which source group a file's figure rolls
+up into (`group()`, which may not name `workspace`, the group of the
+repository-wide figure, so reading a counted file given it throws), which `TN:`
+names of an LCOV report its own instrumentation writes (`instrumented()`, so a
+report naming any other fails loudly), and whether a counted file that a report
+holds no record of owes its lines (`owes()`). The lines of a counted file that
+count are the library's rule for JavaScript and TypeScript. This repository's
+value is `LABS` in `tasks/ci-repository.ts`, which takes its members from
+`coverageMembers()` and its exclusions from `EXCLUDED_FROM_COVERAGE_GATE`, both
+in `tasks/test-topology/unit.ts`. Its source rules are `LABS.coverage.sources`,
 which states `owes()` itself and takes its path rules from
-`tasks/coverage-paths.ts`. The rules this document states about which files
-and lines count are those.
+`tasks/coverage-paths.ts`. The rules this document states about which files and
+lines count are those.
 
 ## Two kinds of code, two coverage mechanisms
 
@@ -853,10 +855,10 @@ line count.
 
 ### A fact the checkout supplies
 
-A line can also sit behind a fact the code reads from the machine it is
-running on: the branch the checkout is on, the platform, whether some tool is
-installed. `tasks/test-records.ts` stamps a local test run with the branch,
-and records one only when git names one. Continuous integration builds a pull
+A line can also sit behind a fact the code reads from the machine it is running
+on: the branch the checkout is on, the platform, whether some tool is installed.
+`base/ci/src/test-records-local.ts` stamps a local test run with the branch, and
+records one only when git names one. Continuous integration builds a pull
 request from a detached merge commit, where `git branch --show-current` prints
 nothing, so the arm that records a branch ran on a developer's machine and not
 in continuous integration. Its coverage then came from whatever else in the run
@@ -868,16 +870,16 @@ not settle the coverage, though, because it buys the line with a subprocess:
 the line is covered where git is installed, behaves as the test expects, and
 is allowed to run, and not elsewhere.
 
-Separate reading the facts from deciding what they mean.
-`buildLocalContext()` asks git for the commit, the branch and the status, and
-hands the three answers to `composeLocalContext()`, which turns them into the
-context. Reaching the arm that records a branch is then a matter of saying
-what git said, so a unit test states the facts and asserts the context they
-compose into. `tasks/test-records-flap-coverage.test.ts` holds one case per
-arm: a branch git named, the empty string a detached checkout produces, and
-the absent answer a directory outside a repository produces. Nothing in that
-file runs a subprocess or reads the surrounding checkout, so every arm runs on
-every machine.
+Separate reading the facts from deciding what they mean. `buildLocalContext()`
+asks git for the commit, the branch and the status, and hands the three answers
+to `composeLocalContext()`, which turns them into the context. Reaching the arm
+that records a branch is then a matter of saying what git said, so a unit test
+states the facts and asserts the context they compose into.
+`base/ci/src/test-records-local-flap-coverage.test.ts` holds one case per arm: a
+branch git named, the empty string a detached checkout produces, and the absent
+answer a directory outside a repository produces. Nothing in that file runs a
+subprocess or reads the surrounding checkout, so every arm runs on every
+machine.
 
 ### Modules a subprocess loads from V8's code cache
 
@@ -1113,7 +1115,10 @@ run that found it as most runs do (`OpenCapability` in
 and `writeIncomparable()` in `base/ci/src/ci-lane.ts` writes one
 `<capability>: <why>` line for each to `coverage-incomparable.txt` at the top of
 the lane's report directory, where the lane's coverage artifact carries it. A
-lane none of whose capabilities said anything writes no such file.
+lane told `--partial`, a push's lane of a platform run whole only nightly,
+writes a line naming the platform too, since it measured part of what the
+repository-wide figure counts. A lane that ran its
+share whole and none of whose capabilities said anything writes no such file.
 
 `tasks/ci.ts coverage-report` marks the run's coverage measurements `cold` when any
 lane's artifact holds that file, and not otherwise. The dashboard's
@@ -1211,17 +1216,26 @@ suites, which the topology declares:
 | `pattern-integration`, the arm with server execution off | yes | yes (browser worker collector) |
 | `pattern-reload` | yes | yes (browser worker collector) |
 
-A suite whose runner writes LCOV reports of its own declares the environment
-variable the runner reads the directory for them from, its
-`unscoredCoverageVariable` (`FileSuiteOptions` in
-`base/ci/src/test-topology/suite.ts`); these three suites declare
-`CF_PATTERN_COVERAGE_DIR`. In the full run, the lane
-(`base/ci/src/ci-lane.ts`) hands each measured batch of such a suite an
-unscored coverage directory, `lcov/unscored/<suite>` under the lane's coverage
-directory, through that variable, and rewrites the reports written there to
-name files relative to the checkout. The lane's upload carries them to the
-repository-wide figure, and no measured set is scored from them, so a pull
-request's lanes collect none.
+A suite whose runner writes LCOV reports of its own names the environment
+variable the runner reads the directory for them from, and the lane
+(`base/ci/src/ci-lane.ts`) hands each measured batch of such a suite the
+directory its V8 profiles go in through that variable too. The three pattern
+suites name `CF_PATTERN_COVERAGE_DIR`, each where its command is built in
+`tasks/test-topology/patterns.ts`: `pattern-integration` as the `lcovVariable`
+of `fileSuite()` and `pattern-unit` as that of `pathSuite()` (both in
+`base/ci/src/test-topology/suite.ts`), and `pattern-reload`, whose command
+that file builds itself, by setting the variable beside `DENO_COVERAGE_DIR`.
+When the lane converts the profiles it joins the reports written there to what
+they convert to, naming files relative to the checkout; a report that cannot
+be read, or that names a source file other than one the checkout holds, by its
+path inside the checkout or relative to it, fails the lane, naming the report
+and the line, once the lane has said everything else it says. A lane that
+converts nothing, because it was told to stop or threw, still leaves each such
+report, its paths made relative the same way, under `lcov/runner/` in its
+coverage directory, where the repository-wide figure reads it and no measured
+set is scored from it. The pattern suites declare no measured set, so only the
+full run measures them, and their reports reach the repository-wide figure
+alone.
 
 The pattern unit suite runs each `patterns/**/*.test.tsx` file through
 `cf test` in-process. The two integration suites run browser-driven `deno test`
@@ -1323,7 +1337,19 @@ instrumented bytes, so the fileName-plus-span-id keys line up: a realm that only
 warm-loaded already-instrumented bytes reports hits that merge cleanly against
 the realm that compiled them and holds the spans. The harness merges the realms'
 hits and writes a `*.pattern-coverage.lcov` tagged
-`TN:pattern-runtime-integration` into `CF_PATTERN_COVERAGE_DIR`.
+`TN:pattern-runtime-integration` into `CF_PATTERN_COVERAGE_DIR`. Every
+producer, this harness, the multi-runtime harness and `cf test` alike, writes
+through `writePatternCoverageLcov()` (`runtime/runner/src/pattern-coverage.ts`),
+which is handed the root of the checkout and names only the files of it that
+exist, by the lane's own rule for a runner's report (`isCheckoutFile()` in
+`@commonfabric/ci/write-coverage-lcov`). The integration harnesses hand it the
+directory above `patterns/` (`CHECKOUT_ROOT` in
+`runtime/integration/pattern-coverage.ts`), and `cf test` its working
+directory, which is where a lane runs it from. A `cf-mount/` record, which
+names a mounted module by identity, is left out, and so is a record for any
+other file, such as one that is not there or one outside the checkout, with a
+warning naming the coverage lost; none of them matches a file any figure
+counts.
 
 ### One report per test file, not one per batch
 

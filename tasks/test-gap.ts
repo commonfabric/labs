@@ -62,7 +62,7 @@ import {
   finishRunRecording,
   type RunRecording,
   startRunRecording,
-} from "./test-records.ts";
+} from "@commonfabric/ci/records-local";
 import {
   pricedForRun,
   type PricedManifest,
@@ -90,6 +90,7 @@ import {
 import type { Suite } from "@commonfabric/ci/suite";
 import { wholeUnits } from "@commonfabric/ci/topology";
 import { LABS } from "./ci-repository.ts";
+import { LABS_LOCAL } from "./local-recording.ts";
 import { BUILDING_SUITE } from "./test-topology/binaries.ts";
 import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
 
@@ -1039,7 +1040,7 @@ if (import.meta.main) {
     ...(githubToken === undefined ? {} : { githubToken }),
     manifest: ({ at }) => fetchManifest({ at, store: LABS.store }),
     repository: LABS,
-    recording: () => startRunRecording(),
+    recording: () => startRunRecording(LABS_LOCAL),
     stop: stopOnSignals,
   });
 }

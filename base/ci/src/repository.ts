@@ -20,8 +20,8 @@ import type { Suite } from "./test-topology/suite.ts";
 
 /**
  * One body of source a measured set may be declared over. It counts the
- * lines of the files under `sources` that no other member's source
- * directory nested inside one of them owns.
+ * lines of the files whose longest listed path, among every member's
+ * `sources`, is one of its own.
  */
 export interface CoverageMember {
   /** What a measured set calls it, such as `base/text`. */
@@ -34,7 +34,13 @@ export interface CoverageMember {
    */
   scope: string;
 
-  /** The directories holding its source, repository-relative. */
+  /**
+   * The files and directories holding its source, repository-relative, `.`
+   * naming the whole tree. A file belongs to the member listing the longest
+   * path holding it, the file itself or a directory above it. No two
+   * members list one path, and a listed file is one the coverage sources
+   * count.
+   */
   sources: readonly string[];
 }
 
@@ -111,6 +117,13 @@ export interface HandRecorded {
 export interface Repository extends RecordsRepository {
   /** The workflow running the lanes, by file name under `.github/workflows`. */
   workflow: string;
+
+  /**
+   * The branch whose head the full run tests and whose runs are the
+   * baselines, such as `main`. A record's run is of it when the record's
+   * context names it (`isMainRun()` in `@commonfabric/test-support/records`).
+   */
+  defaultBranch: string;
 
   /** The dials it chooses, which entry points complete with `deriveDials()`. */
   dials: ChosenDials;

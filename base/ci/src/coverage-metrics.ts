@@ -7,6 +7,7 @@
 
 import { parseArgs } from "@std/cli/parse-args";
 import * as path from "@std/path";
+import * as posix from "@std/path/posix";
 import { type LcovFileCoverage, parseLcovReports } from "./lcov.ts";
 import { normalizeLcovInstancePaths } from "./write-coverage-lcov.ts";
 import type {
@@ -145,10 +146,9 @@ export interface MeasuredSetDebtOptions {
   member: string;
 
   /**
-   * Every coverage member, so that a file under a source directory of a
-   * member nested inside one of this member's is charged to that member's
-   * set instead of to this one. A line belongs to one member rather than
-   * to two.
+   * Every coverage member, so that a file another member lists a longer
+   * path holding is charged to that member's set instead of to this one. A
+   * line belongs to one member rather than to two.
    */
   members: readonly CoverageMember[];
 }
@@ -198,8 +198,12 @@ export async function collectMeasuredSetDebt(
 
 /**
  * Helper for `collectMeasuredSetDebt()`, which returns the counted files
- * the member owns: those under one of its source directories, less those
- * under a deeper source directory of another member.
+ * the member owns: each whose longest listed path holding it, among every
+ * member's, is the member's own.
+ *
+ * @throws where two members list one path, which would charge its lines
+ * to both, or where the member lists a path the tree lacks or a file
+ * `sources` does not count, either of which would score nothing.
  */
 async function collectMemberSourceFiles(
   options: MeasuredSetDebtOptions,
@@ -209,24 +213,44 @@ async function collectMemberSourceFiles(
   if (member === undefined) {
     throw new Error(`no coverage member named ${options.member}`);
   }
-  const owned = member.sources.map(posixDirectory);
-  for (const directory of owned) {
-    // A member always has its source directories. Scoring an absent one as
-    // nothing uncovered would pass a gate over a name that measures
-    // nothing, which is the failure a count of zero cannot be told apart
-    // from.
-    if (!await existsDirectory(path.join(rootDir, directory))) {
+  const listers = new Map<string, CoverageMember>();
+  for (const lister of members) {
+    for (const listed of lister.sources.map(posixPath)) {
+      const earlier = listers.get(listed);
+      if (earlier !== undefined) {
+        throw new Error(
+          `${listed} is listed by both ${earlier.name} and ${lister.name}`,
+        );
+      }
+      listers.set(listed, lister);
+    }
+  }
+  const owned = member.sources.map(posixPath);
+  for (const listed of owned) {
+    // A member always has its source paths. Scoring an absent one, or a
+    // file that is not counted, as nothing uncovered would pass a gate over
+    // a name that measures nothing, which is the failure a count of zero
+    // cannot be told apart from.
+    const info = await statOf(path.join(rootDir, listed));
+    if (info === undefined) {
       throw new Error(
-        `no directory ${directory} for the member ${member.name}`,
+        `no file or directory ${listed} for the member ${member.name}`,
+      );
+    }
+    if (!info.isDirectory && !sources.tracks(listed)) {
+      throw new Error(
+        `${listed} is listed for the member ${member.name} and not counted`,
       );
     }
   }
-  const deeper = members
-    .filter((other) => other !== member)
-    .flatMap((other) => other.sources.map(posixDirectory))
-    .filter((other) => owned.some((mine) => other.startsWith(`${mine}/`)));
+  const ownerOf = (file: string): CoverageMember | undefined => {
+    for (let at = file;; at = posix.dirname(at)) {
+      const lister = listers.get(at);
+      if (lister !== undefined || at === ".") return lister;
+    }
+  };
   const files = (await countedFiles(rootDir, sources, owned)).filter((file) =>
-    !deeper.some((other) => file.startsWith(`${other}/`))
+    ownerOf(file) === member
   );
   return await Promise.all(
     files.map((file) => sourceFile(rootDir, file, sources)),
@@ -234,11 +258,12 @@ async function collectMemberSourceFiles(
 }
 
 /**
- * Every file `sources` counts at or under the repository-relative
- * directories `within` of the tree at `rootDir`, or under its roots, each
- * repository-relative and slash-separated, in path order. The walk enters
- * no directory `sources.skippedDirectories` names. A directory the tree
- * lacks holds none; one that cannot be read throws.
+ * Every file `sources` counts at or under the repository-relative paths
+ * `within` of the tree at `rootDir`, or under its roots, each
+ * repository-relative and slash-separated, in path order. A path may name
+ * a file or a directory. The walk enters no directory
+ * `sources.skippedDirectories` names. A path the tree lacks holds none; a
+ * directory that cannot be read throws.
  */
 async function countedFiles(
   rootDir: string,
@@ -246,27 +271,32 @@ async function countedFiles(
   within: readonly string[] = sources.roots,
 ): Promise<string[]> {
   const files = new Set<string>();
+  const count = (full: string) => {
+    const relativePath = toPosix(path.relative(rootDir, full));
+    if (sources.tracks(relativePath)) files.add(relativePath);
+  };
   const visit = async (directory: string): Promise<void> => {
     for await (const entry of Deno.readDir(directory)) {
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory) {
-        if (!sources.skippedDirectories.has(entry.name)) await visit(full);
-        continue;
-      }
-      const relativePath = toPosix(path.relative(rootDir, full));
-      if (sources.tracks(relativePath)) files.add(relativePath);
+      if (!entry.isDirectory) count(full);
+      else if (!sources.skippedDirectories.has(entry.name)) await visit(full);
     }
   };
-  for (const directory of within) {
-    const full = path.join(rootDir, directory);
-    if (await existsDirectory(full)) await visit(full);
+  for (const listed of within) {
+    const full = path.join(rootDir, listed);
+    const info = await statOf(full);
+    if (info?.isDirectory) await visit(full);
+    else if (info !== undefined) count(full);
   }
   return [...files].sort((a, b) => a.localeCompare(b));
 }
 
-/** A repository-relative directory, slash-separated and without `./`. */
-function posixDirectory(directory: string): string {
-  return toPosix(directory).replace(/^\.\//, "").replace(/\/+$/, "");
+/**
+ * A repository-relative path, slash-separated and normalized, with no
+ * trailing slash. The whole tree, however it is written, is `.`.
+ */
+function posixPath(listed: string): string {
+  return posix.normalize(toPosix(listed)).replace(/(.)\/+$/, "$1");
 }
 
 /**
@@ -477,11 +507,12 @@ export async function lcovFromCoverageProfile(
   return normalizeLcovInstancePaths(new TextDecoder().decode(result.stdout));
 }
 
-async function existsDirectory(dir: string): Promise<boolean> {
+/** What is at `at`, or undefined where nothing is. */
+async function statOf(at: string): Promise<Deno.FileInfo | undefined> {
   try {
-    return (await Deno.stat(dir)).isDirectory;
+    return await Deno.stat(at);
   } catch (error) {
-    if (error instanceof Deno.errors.NotFound) return false;
+    if (error instanceof Deno.errors.NotFound) return undefined;
     throw error;
   }
 }

@@ -818,6 +818,17 @@ The job matrix has to be known before any lane starts, so one job counts a
 run's lanes, and it hands them the count and the arguments every lane takes
 besides its own number. Each lane then packs the same plan over the same
 reading at that count, so what a lane runs passes through no job output.
+
+Every suite a lane runs names one platform among its needs, a capability
+carrying its full-run policy, and each platform is counted, packed and run
+apart, over its share of the topology: its suites, and the gates over them.
+The count names each platform's lanes and words, and a platform whose plan
+holds nothing takes none. A push is counted with the commit before it: a
+platform run whole on every push runs whole, and one run whole only nightly is
+planned as a pull request whose change is the push's own would plan it. Every
+other full run runs every platform whole. A lane that does not run its share
+whole records that it ran part, and a run of the default branch whose lane did
+is read as a pull request's.
 A later attempt of the lanes alone is handed what the count of the
 attempt it repeats decided. A later attempt of the whole run counts again
 from the same commit, change, labels and manifest, and so comes to the
@@ -932,11 +943,12 @@ Each measured set has a **gate**: the comparison of what the set's units
 reached in its member against what the same set reached on the default
 branch. A gate is a test in everything selection reads. It has an
 identity, of kind `gate`, owned by the member whose lines it counts and
-named for the suite whose units it judges, such as `coverage-gate
-workspace-unit`. Every run that reaches its verdict records it, and the
-publisher scores those records like any other identity's. A gate
-therefore earns a place in a pull request by its new real test failures,
-as a test does.
+named for its set, the suite whose units it judges and that member, such as
+`coverage-gate workspace-unit/runtime/memory`. Two sets never share a gate's
+identity, since two members can share an owner. Every run that reaches its
+verdict records it, and the publisher scores those records like any other
+identity's. A gate therefore earns a place in a pull request by its new real
+test failures, as a test does.
 
 What sets a gate apart is where its verdict is reached. Several lanes may
 share a set's units between them, so no lane can judge the set, and the
@@ -989,9 +1001,9 @@ of some of those suites. Each packing after the second offers fewer
 suites, so this ends, and it ends with every suite priced the way the
 lanes will run it.
 
-The job that joins the lanes packs the same plan, from the same tree, the
-same manifest, and the lane count and scale the lanes were handed, to learn
-which gates were chosen. On a pull request it
+The job that joins the lanes packs each platform's plan, from the same tree,
+the same manifest, and the whole count the lanes were handed, to learn which
+gates were chosen. On a pull request it
 refuses to judge anything where it cannot read the store, as a lane
 refuses to pack. A run of every test chooses every gate whatever the
 store says.

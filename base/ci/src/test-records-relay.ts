@@ -10,6 +10,7 @@
  * and is treated as shipped.
  *
  *   records-relay --artifacts <dir>
+ *   records-relay --decide <payload> --listing <file>
  *
  * The directory holds one subdirectory per downloaded artifact. The run's
  * facts come from the workflow_run event payload (GITHUB_EVENT_PATH), or
@@ -18,6 +19,13 @@
  * TEST_RECORDS_GCS_TOKEN.
  * A failed artifact is reported and the relay exits nonzero, visibly;
  * rerunning it re-ships only what is missing.
+ *
+ * `--decide` is the step ahead of all that, in a job holding no store
+ * credential: from the payload and the names of the run's artifacts, one
+ * per line of the listing, it prints the lines `decideRun()` describes and
+ * the attempt the payload describes, which a workflow appends to
+ * `$GITHUB_OUTPUT`, so that the job asking for the credential runs only for
+ * a run that ships, and ships exactly the attempt decided on.
  */
 
 import { join } from "@std/path";
@@ -36,7 +44,7 @@ import {
   shippedArtifact,
   type TestRecord,
 } from "@commonfabric/test-support/records";
-import { isObjectOrArray } from "@commonfabric/js-values/types";
+import { field, type Json, objectOf } from "./json.ts";
 import { ciSubmissionsPrefix, type RecordsRepository } from "./record-store.ts";
 
 /** The run facts the relay needs from the workflow_run payload. */
@@ -65,19 +73,9 @@ export interface RunFacts {
 }
 
 /** Extracts the run facts from a workflow_run event payload. */
-export function runFactsOfPayload(payload: unknown): RunFacts {
-  if (!isObjectOrArray(payload)) {
-    throw new Error("the event payload is not an object");
-  }
-  const run = (payload as Record<string, unknown>).workflow_run ?? payload;
-  if (!isObjectOrArray(run)) {
-    throw new Error("the event payload has no workflow_run");
-  }
-  const raw = run as Record<string, unknown>;
-  const id = raw.id;
-  const headSha = raw.head_sha;
-  const runStartedAt = raw.run_started_at;
-  const name = raw.name;
+export function runFactsOfPayload(payload: Json): RunFacts {
+  const raw = objectOf(field(payload, "workflow_run") ?? payload) ?? {};
+  const { id, head_sha: headSha, run_started_at: runStartedAt, name } = raw;
   if (
     (typeof id !== "number" && typeof id !== "string") ||
     typeof headSha !== "string" || typeof runStartedAt !== "string" ||
@@ -85,11 +83,8 @@ export function runFactsOfPayload(payload: unknown): RunFacts {
   ) {
     throw new Error("the workflow_run payload is missing run facts");
   }
-  const head = raw.head_repository as Record<string, unknown> | undefined;
-  const headRepository = head?.full_name;
-  const baseRepository = (raw.repository as
-    | Record<string, unknown>
-    | undefined)?.full_name;
+  const headRepository = field(raw.head_repository, "full_name");
+  const baseRepository = field(raw.repository, "full_name");
   const facts: RunFacts = {
     workflowRunId: String(id),
     runAttempt: typeof raw.run_attempt === "number" ? raw.run_attempt : 1,
@@ -108,11 +103,11 @@ export function runFactsOfPayload(payload: unknown): RunFacts {
   if (typeof raw.head_branch === "string" && raw.head_branch.length > 0) {
     facts.headBranch = raw.head_branch;
   }
-  const actorId = (raw.actor as Record<string, unknown> | undefined)?.id;
+  const actorId = field(raw.actor, "id");
   if (typeof actorId === "number" || typeof actorId === "string") {
     facts.actorId = String(actorId);
   }
-  const headOwnerId = (head?.owner as Record<string, unknown> | undefined)?.id;
+  const headOwnerId = field(field(raw.head_repository, "owner"), "id");
   if (typeof headOwnerId === "number" || typeof headOwnerId === "string") {
     facts.headOwnerId = String(headOwnerId);
   }
@@ -142,6 +137,56 @@ export function shouldShipRun(
     memberActorIds.has(run.headOwnerId);
 }
 
+/** What begins the name of every artifact the shipping action uploads. */
+const TEST_RECORDS_ARTIFACT_PREFIX = "test-records-";
+
+/** What `--decide` says about a run, for the job that would ship it. */
+export interface Decision {
+  /**
+   * Whether the run ships: it passes `shouldShipRun()`, and the attempt
+   * decided on uploaded at least one test-records artifact, so the job
+   * holding the credential has something to do.
+   */
+  ships: boolean;
+
+  /**
+   * The name of the run's one test-records artifact, where it has exactly
+   * one. The download puts each of several artifacts in a directory named
+   * after it, and a lone one's files in the directory it is given, so the
+   * job downloading it gives a lone one a directory of its name.
+   */
+  lone?: string;
+}
+
+/**
+ * What the run `run` comes to, given the team's member list and the names
+ * of every artifact the run uploaded, in any attempt. Names the shipping
+ * action did not give, such as the lanes' coverage, are not the relay's.
+ * The run ships when its attempt uploaded one of its own; another
+ * attempt's are that attempt's relay's to ship, but the download fetches
+ * them too. One naming no attempt no relay can ship, so it throws.
+ */
+export function decideRun(
+  run: RunFacts,
+  memberActorIds: ReadonlySet<string>,
+  artifactNames: readonly string[],
+): Decision {
+  const shipped = artifactNames.filter((name) =>
+    name.startsWith(TEST_RECORDS_ARTIFACT_PREFIX)
+  );
+  const attempts = shipped.map((name) => {
+    const attempt = shippedArtifact(name)?.attempt;
+    if (attempt === undefined) throw new Error(`${name} names no attempt`);
+    return attempt;
+  });
+  const ships = attempts.includes(run.runAttempt) &&
+    shouldShipRun(run, memberActorIds);
+  const [lone, ...others] = shipped;
+  return ships && lone !== undefined && others.length === 0
+    ? { ships, lone }
+    : { ships };
+}
+
 interface ArtifactFacts {
   job?: string;
   shard?: string;
@@ -153,12 +198,11 @@ interface ArtifactFacts {
   shuffleSeed?: number;
 }
 
-function artifactFactsOf(value: unknown): ArtifactFacts {
-  if (!isObjectOrArray(value)) return {};
-  const raw = value as Record<string, unknown>;
+function artifactFactsOf(json: Json): ArtifactFacts {
+  const raw = objectOf(json) ?? {};
   const facts: ArtifactFacts = {};
   for (
-    const field of [
+    const key of [
       "job",
       "shard",
       "commit",
@@ -168,8 +212,8 @@ function artifactFactsOf(value: unknown): ArtifactFacts {
       "denoVersion",
     ] as const
   ) {
-    const v = raw[field];
-    if (typeof v === "string" && v.length > 0) facts[field] = v;
+    const v = raw[key];
+    if (typeof v === "string" && v.length > 0) facts[key] = v;
   }
   if (isSeed(raw.shuffleSeed)) facts.shuffleSeed = raw.shuffleSeed;
   return facts;
@@ -324,29 +368,39 @@ export async function relayArtifacts(options: RelayOptions): Promise<string[]> {
   return failed;
 }
 
-const USAGE = "usage: records-relay --artifacts <dir> [--run-json <file>]";
+const USAGE = "usage: records-relay --artifacts <dir> [--run-json <file>]\n" +
+  "       records-relay --decide <payload> --listing <file>";
+
+/** What a command line asks the relay to do. */
+export type RelayArgs =
+  | { artifactsDir: string; runJson?: string }
+  | { decide: string; listing: string };
 
 /** Parses the command line; undefined means a malformed one. */
 export function parseRelayArgs(
-  argsIn: readonly string[],
-): { artifactsDir: string; runJson?: string } | undefined {
-  let artifactsDir: string | undefined;
-  let runJson: string | undefined;
-  const args = [...argsIn];
-  while (args.length > 0) {
-    const flag = args.shift()!;
-    const value = args.shift();
-    if (value === undefined) return undefined;
-    switch (flag) {
-      case "--artifacts":
-        artifactsDir = value;
-        break;
-      case "--run-json":
-        runJson = value;
-        break;
-      default:
-        return undefined;
+  args: readonly string[],
+): RelayArgs | undefined {
+  const values = new Map<string, string>();
+  for (let i = 0; i < args.length; i += 2) {
+    const flag = args[i];
+    const value = args[i + 1];
+    if (
+      flag === undefined || value === undefined || values.has(flag) ||
+      !["--artifacts", "--run-json", "--decide", "--listing"].includes(flag)
+    ) {
+      return undefined;
     }
+    values.set(flag, value);
+  }
+  const artifactsDir = values.get("--artifacts");
+  const runJson = values.get("--run-json");
+  const decide = values.get("--decide");
+  const listing = values.get("--listing");
+  if (decide !== undefined || listing !== undefined) {
+    return decide === undefined || listing === undefined ||
+        artifactsDir !== undefined || runJson !== undefined
+      ? undefined
+      : { decide, listing };
   }
   if (artifactsDir === undefined) return undefined;
   return { artifactsDir, ...(runJson === undefined ? {} : { runJson }) };
@@ -377,15 +431,20 @@ export interface RelayDeps {
 
   /** What creates the objects; the global `fetch` where not given. */
   fetch?: typeof fetch;
+
+  /** Where `--decide` prints its lines; standard output where not given. */
+  print?: (line: string) => void;
 }
 
 /**
  * The whole relay run a command line asks for: reads the payload, applies
- * the member gate, and ships every artifact to the repository's store.
- * Returns the process's exit code, 2 for a malformed command line.
+ * the member gate, and ships every artifact to the repository's store, or
+ * under `--decide` prints whether it would. Returns the process's exit
+ * code, 2 for a malformed command line.
  *
  * @throws where no payload is named, or no write token is set, for a run
- * that would ship.
+ * that would ship, where the payload or listing `--decide` names cannot be
+ * read, and where the listing names an artifact `decideRun()` refuses.
  */
 export async function main(
   args: readonly string[],
@@ -396,7 +455,24 @@ export async function main(
     console.error(USAGE);
     return 2;
   }
-  const { env = Deno.env.get, ...shipping } = deps;
+  const { env = Deno.env.get, print = console.log, ...shipping } = deps;
+  if ("decide" in parsed) {
+    const run = runFactsOfPayload(
+      JSON.parse(await Deno.readTextFile(parsed.decide)),
+    );
+    const listed = (await Deno.readTextFile(parsed.listing)).split("\n")
+      .filter((name) => name.length > 0);
+    const { ships, lone } = decideRun(run, memberActorIdsOf(env), listed);
+    console.error(
+      `test records: run ${run.workflowRunId} ` +
+        (ships ? "ships" : "ships nothing") + ` from ${listed.length} ` +
+        "artifact(s)",
+    );
+    print(`ships=${ships}`);
+    print(`attempt=${run.runAttempt}`);
+    if (lone !== undefined) print(`lone=${lone}`);
+    return 0;
+  }
   const payloadPath = parsed.runJson ?? readEnv("GITHUB_EVENT_PATH", env);
   if (payloadPath === undefined) {
     throw new Error("no event payload: set GITHUB_EVENT_PATH or --run-json");

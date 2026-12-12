@@ -25,14 +25,17 @@ A test's identity has three required parts, scoped within a repository:
   registered through `@commonfabric/test-support/test`, the names of the
   `describe`s enclosing it and its own, joined with `" > "`, and for a step
   a test runs, the test's name and the step's joined the same way; a
-  pattern test's repository-root-relative file path with forward slashes, a
+  pattern test's file path relative to the run's root with forward slashes, a
   task name, a script's own name (`acl.sh`), a script step
   (`integration.sh piece-values`), or a task-plus-item pair
   (`cfcheck <file>`, `pattern-compat <key>`,
   `pattern-vintage <testKey> <tier> <stamp>`). A name a call carries stands
   even where it is empty, so a chain can hold an empty element. Deno
   refuses an empty name for the outermost registration of a file, so an
-  empty element is never the first.
+  empty element is never the first. A suite whose names are qualified by
+  file puts the test's file, relative to the run's root, and `::` before any
+  of these ([Producers other than the test
+  module](#producers-other-than-the-test-module)).
 - **variant**, when present — a stable name for a non-default configuration
   that runs the same test. The default configuration has no variant. The
   server-execution deployed-topology lanes have stable `default` and
@@ -106,11 +109,12 @@ only when it is present.
 A record carries `outcome` (`pass`, `fail`, or `skip`), `durationMs` from the
 runner's own measurement (never a clock a test can replace: several packages
 fake the clock inside the test process, and the test module reads the real one
-before any test runs), and optionally `file`, the repository-relative source
-path when the producer reliably knows it — metadata, not identity. A reader
-drops a record whose `file`, or whose name where the kind is `pattern`, is
-absolute or climbs above the repository root. Such a path names a file outside
-the repository, and no test of the repository lives there. A `cfcheck` item's
+before any test runs), and optionally `file`, the source path relative to the
+run's root ("Which root", under "Producers other than the test module") when the
+producer reliably knows it — metadata, not identity. A reader drops a record
+whose `file`, or whose name where the kind is `pattern`, is absolute or climbs
+above the root. Such a path names a file outside the working tree the run
+tests, and no test of that tree lives there. A `cfcheck` item's
 duration is what the batch spent on that pattern's own files. The gate is its
 own runner and measures them itself: the compiler times each file it checks and
 each file it emits, and the batch charges every file to the one program that
@@ -129,11 +133,13 @@ are for.
 A test registered through `@commonfabric/test-support/test` takes its `file`
 from that module, which knows the test file its realm runs: Deno runs each test
 file in a realm of its own, with that file as `Deno.mainModule`, and the module
-names it relative to the repository the module belongs to. A file that
+names it relative to the root of the working tree the run tests, which whoever
+runs the tests names in `CF_TEST_ROOT` ("Which root", under "Producers other
+than the test module", is the contract every producer shares). A file that
 registers its cases through a shared module is therefore the file its records
-carry, and the file its skip list is keyed by. A test file outside the
-repository, such as a fixture a test wrote to a temporary directory, records
-nothing.
+carry, and the file its skip list is keyed by. A test file the root does not
+hold, such as a fixture a test wrote to a temporary directory, refuses to load
+where the run records or skips.
 
 The module does not write records, since it knows neither the kind nor the
 scope its run records under. It writes what it knows into the spool as it
@@ -152,6 +158,11 @@ failure carries what it threw:
 ```json
 { "line": "result", "file": "base/bakery/test/glaze.test.ts", "name": ["glaze", "thickens when heated"], "outcome": "pass", "durationMs": 12 }
 ```
+
+A process told a variant in `CF_TEST_RECORDS_VARIANT` marks each `result` line
+with it as `"variant"`, which says what configuration the test ran in, so that a
+reader placing the results with the suite that runs them can tell which suite
+that is.
 
 A skip the file's skip list caused carries `"listed": true`, and
 `readResults` returns it apart from the records: a skip of the run's share
@@ -172,10 +183,10 @@ Some failures happen outside any one test's body, and each still reaches a
   a guard that finds a production backstop fired, fails that suite on its own
   account, and so does a wrapper that does not run the suite exactly once.
 - A file's own hooks, those declared outside every `describe`, are written as a
-  group whose name is the file's repository-relative path. Its time is what
-  those hooks took, and a failure is its own. Since hooks that never settle end
-  the file with no event to write it from, it is written as failed before each
-  run of those hooks, as it stands once they finish, and again as the file
+  group whose name is the file's path relative to the run's root. Its time is
+  what those hooks took, and a failure is its own. Since hooks that never settle
+  end the file with no event to write it from, it is written as failed before
+  each run of those hooks, as it stands once they finish, and again as the file
   unloads, and a reader takes a process's last line for the group. A signal that
   cuts those hooks off therefore leaves the group failed. The file's `beforeAll`
   hooks run before its first test, with the file's own permissions, and only
@@ -208,8 +219,9 @@ module's sight, so the module refuses a test or step that turns one on. It
 also refuses a test, group or step whose full name another of its file has,
 since the two would be one identity, and a name holding the separator ` > `.
 
-A run's owner reads those lines back with the kind and scope the invocation
-ran under (`readResults` in `@commonfabric/test-support/records`). Every test
+A run's owner reads those lines back under the kind and scope it places each
+file's results in, the invocation's own for a runner that knows what it ran
+(`readResults` in `@commonfabric/test-support/records`). Every test
 becomes a record. A group becomes one only where it says something its tests do
 not, which [CI movement](#ci-movement) sets out, and it then takes the time it
 spent outside the groups and tests directly inside it. What each outermost
@@ -222,15 +234,20 @@ reads to tell a test the tree no longer holds from one a batch never reached.
 The module writes it from the file's first `beforeAll`, which Deno runs once
 the module has finished loading and before any of its tests, whether or not
 any of them runs. A module that stopped part way through loading therefore
-names nothing, and a unit that recorded nothing fails the run.
+names nothing. Where it had registered a test before an error stopped it, the
+module heard the error, and wrote the file's own group failed with it then,
+since nothing of the file runs after it; that is the record of a file that
+failed to load, as [for every producer](#producers-other-than-the-test-module).
+A module that stopped before that, such as one whose imports did not resolve,
+writes nothing, and a unit that recorded nothing fails the run.
 
 The browser test runner writes no results, and makes the same statement for the
-whole of a run with a mark named `whole-run-<uuid>.json`.
-The mark holds a JSON object with the `kind` and `scope` the run's records carry
-and `tests`, every test's name by the repository-relative file that registered
-it. The runner writes one only when it loaded every file it was handed and every
-test returned a result, so a run that stopped part way leaves none. No mark
-reaches the store: a spool shipped as a run ships only its records.
+whole of a run with a mark named `whole-run-<uuid>.json`. The mark holds a JSON
+object with the `kind` and `scope` the run's records carry and `tests`, every
+test's name by the file that registered it, relative to the run's root. The
+runner writes one only when it loaded every file it was handed and every test
+returned a result, so a run that stopped part way leaves none. No mark reaches
+the store: a spool shipped as a run ships only its records.
 
 The context line carries `schema` (this document describes version 1, the
 `v1` in object paths), a per-object ULID `reportId`, the canonical `repo`
@@ -286,11 +303,14 @@ as a child process hands it an empty `CF_TEST_RECORDS_DIR`, since the
 child reads its own environment; an empty value is recording off, the
 same as an unset one.
 
-A file no repository holds is no test of one. The pattern runner and the
-browser harness, which name each test by its file or record the file
-alongside it, record nothing for a file outside every repository. A
-fixture a test writes to a temporary directory is such a file, so either
-harness run over one records nothing even where the run inherited a spool.
+A file the run's root does not hold is no test of the tree the run tests.
+The pattern runner and the browser harness, which name each test by its
+file or record the file alongside it, name it relative to the root
+`CF_TEST_ROOT` names, as the test module does, and never by climbing to a
+`.git`, which in a repository vendoring another may be the wrong one's. A
+run of either that records refuses before it runs anything where it was
+given no root, or where the root does not hold one of its files, such as
+a fixture a test wrote to a temporary directory.
 
 A check that nothing can be asked to run is not recorded. A record is one
 execution of one test, and every history built from records — flake rate,
@@ -374,14 +394,18 @@ under the next day's seed
 is such a run, and its contexts' `shuffleSeed` is what tells its records
 apart from those of the commit's own run.
 
-`run-recorded` records the command it wraps, as one line carrying the
-identity the wrapper was given. It is therefore for a command that is
-itself the check — a formatter, a linter, a gate. A command whose own
-tests are the checks is not wrapped: its tests record through their own
-runner, and the wrapper's line would summarize an invocation beside
-them rather than record one execution of one test. The wrapper passes
-recording through to what it runs either way, so wrapping such a
-command adds that summary without changing what the tests below it
+A command that is itself the check — a formatter, a linter, a gate —
+is recorded from its exit status, as one line carrying the identity the
+command was given: in a lane, the identity its suite names in the
+invocation's `exitStatus`, which is the one way a lane records a
+command's exit; outside one, the identity a person gives `run-recorded`,
+which wraps the command. A command whose own tests are the checks is
+recorded neither way: its tests record through their own runner, and a
+line from its exit would summarize an invocation beside them rather than
+record one execution of one test. An invocation therefore names either
+the results its tests write or the identity of its exit, never both.
+`run-recorded` passes recording through to what it runs, so wrapping such
+a command adds that summary without changing what the tests below it
 record.
 
 A run's owner — locally `deno task test`, `deno task integration`, or
@@ -402,7 +426,10 @@ warning. Every opted-in run also sweeps the spool root, adopting any
 directory whose owner's lock is free — liveness is a kernel-reported
 fact, never a timestamp guess — and ships it under its own stamped
 context; an abandoned staging directory never had producers and is
-deleted.
+deleted. Results files a spool still holds when it ships become records
+there, each test file's under the kind and scope, and with the file
+qualification, the repository's topology gives a lane running that file in the
+variant its results carry.
 
 Every shipper makes exactly one attempt, and object names are
 deterministic, so re-shipping collides on create (which is not overwrite)
@@ -410,6 +437,117 @@ rather than writing a second copy. The CI area nonetheless holds second
 copies of some earlier reports, written before the relay took each
 object's date from the attempt that produced it; [discovery](#the-store)
 says what they are and how a reader recognizes one.
+
+## Producers other than the test module
+
+A runner other than `deno test` over the test module, such as pytest, records
+by writing the same results files the test module writes, so that a lane reads
+every runner's tests one way and needs no adapter for any of them. This section
+is the whole of what such a producer owes. The fixtures under
+`base/test-support/test/fixtures/producer-contract/` are what a producer checks
+itself against, and `base/test-support/test/records/producer-contract.test.ts`
+holds the readers to them. Each directory there but `malformed` is one case:
+`spool/` holds the results files a producer wrote, `declaration.json` the
+suite's results declaration, `expected.json` the records, listed records,
+failures and registered names a reader makes of them, and `skip-list.json` the
+skip list a lane asking to skip what was listed hands the runner.
+`malformed/refused.ndjson` holds lines a reader drops, and each line of
+`malformed/accepted.ndjson` is the line beside it there with the one field that
+made it malformed put right.
+
+**Where it writes.** Where `CF_TEST_RECORDS_DIR` names a directory, each
+process that runs tests creates the directory if it is missing and appends to a
+file of its own in it, `results-<ulid>.ndjson`, whose name no other process
+uses. Several processes of one run, such as the workers `pytest-xdist` starts,
+each write their own. An unset or empty variable is recording off, and the
+producer writes nothing. Each line is one JSON object followed by a newline,
+appended as the fact it states becomes known; a reader drops a torn final line,
+so a process killed part way through keeps every line it finished. A write that
+fails warns once and stops recording; it never fails a test.
+
+**Which root.** Whoever sets `CF_TEST_RECORDS_DIR` or `CF_TEST_SKIP_LIST` for a
+process that runs tests also sets `CF_TEST_ROOT` to the absolute path of the
+root of the working tree the run tests, with every symbolic link resolved: a
+lane to the root it hands its suites' commands, and an entry point that owns a
+run on a workstation to the directory it was started in. A CI job that names a
+spool for its steps names the root beside it. The producer names every test file
+relative to that root, and never to where its own code lies, since one
+repository may load it from another's checkout. It compares the two paths as
+written and reads nothing of the root, so a test process needs no permission to
+read it; a test file named from a working directory, which has its links
+resolved already, lies under the root as written. A producer asked to record or
+to skip with no root named, or running a test file the root does not hold as
+written, refuses to run rather than record or skip under a name that is no
+file's.
+
+**What it writes.** Every line names its test file by `file`, relative to the
+root and slash-separated; a line whose file is absolute or climbs above the root
+is dropped. A test is named by `name`, a list of the names that enclose it,
+outermost first and ending with its own. The list is never empty, and no element
+of it holds ` > `, which a reader joins the elements with. Two tests of one file
+never share a full name.
+
+- Once a file's tests are known and before any of them runs, one `registered`
+  line lists every test and group the file holds, each as its `name` list. It is
+  the producer's statement of what the file holds, which a lane reads to tell a
+  test the tree no longer holds from one a run never reached, so a file whose
+  collection failed writes none. A file several processes collect may be
+  registered by each of them.
+- A failure of the file rather than of any one test in it is a failure of the
+  file's own group, a `result` line with `"container": true` whose `name` is the
+  file's path alone, `[file]`. A file that fails to load writes that group,
+  failed and carrying what it threw, and no `registered` line; so does the test
+  module, where it was running when the file stopped. A producer whose own code
+  never ran writes nothing, and the lane fails the file as a unit that ran no
+  test.
+- As each test or group finishes, one `result` line carries its `name`, its
+  `outcome` (`pass`, `fail` or `skip`), and `durationMs`, a non-negative number
+  from the runner's own clock. A failure may carry `failure`, what it threw.
+- A group, a test that holds others, carries `"container": true`. Its outcome is
+  `fail` only where it failed on its own account, such as a fixture or hook of
+  its own throwing, and its duration includes everything inside it. A runner
+  with no groups writes none but the file's own.
+
+**Skips.** Where `CF_TEST_SKIP_LIST` names a file, the producer reads it before
+running anything: a JSON object from a test file, relative to the root, to a
+list of names, each the elements of a `name` list joined with ` > `. A listed
+name skips the test it names and every test it encloses. Each test so skipped
+still gets a `result` line, with outcome `skip` and `"listed": true`, which says
+the run's share left it out rather than that the test skipped itself. A listed
+name the file does not hold is passed over, since the test may have been renamed
+since the list was made. A list that cannot be read, or is not such an object,
+stops the run, since running everything is not what was asked.
+
+**Order.** The suite's command hands the runner the seed `shuffleSeed()`
+(`@commonfabric/test-support/shuffle`) returns, and the runner orders its tests
+by it, so that two runs given one seed run in one order.
+
+**Names qualified by file.** Where a scope's test names repeat across its
+files, the suite's results declaration (`ResultsDeclaration`, `qualifiedByFile`)
+says its names are qualified by file. The producer writes names exactly as
+above, without the file. Reading them, `readResults` and `readRegistered` put
+the file and `::` before the outermost name, so `["TestY::test_z[p]"]` in
+`tests/x/test_a.py` is the identity `tests/x/test_a.py::TestY::test_z[p]`, which
+for pytest is the node id. The file's own group already names its file and
+keeps its one name, so a file that failed to load is the identity of its path in
+every suite. A skip list holds the runner's own names, so a lane writing one for
+such a suite takes the file and `::` off again (`unqualifiedName`), and leaves
+the file's own group as it is. A pytest producer names each test by a
+one-element list holding the node id after its file and `::`, and writes no
+group but the file's own.
+
+**Coverage.** A runner that measures coverage itself writes an LCOV report into
+the directory `measuringInto()` (`@commonfabric/ci/suite`) names for each
+coverage member it measures, a file of its own per invocation whose name ends
+`.lcov`, naming each source file by its path relative to the repository root
+or by an absolute path inside the root, and only files the checkout holds
+once every symbolic link is resolved (`isCheckoutFile()` in
+`@commonfabric/ci/write-coverage-lcov`). A path relative to anything else names
+the wrong file, so a coverage.py run either starts at the root or is configured
+to write absolute paths. The lane joins those reports to whatever V8 profiles
+the same directory holds, so a measured set is scored from one report, and
+fails, naming the report and the line, on a report naming any other file, which
+it leaves out of the joined one.
 
 ## The store
 
@@ -667,6 +805,14 @@ display name, shuffle seed, and machine facts from the artifact's own
 `job.json`, which the payload does not carry) and creates one object per
 artifact.
 
+The relay is two jobs. The first holds no credential: from the trusted
+payload and the names of the run's artifacts alone, `records-relay --decide`
+says whether the run ships, which it does where the gate above passes and the
+run uploaded at least one `test-records-*` artifact. A `test-records-*`
+artifact whose name carries no attempt is one no relay can ship, so the
+decision fails on it, naming it. Only the second job can obtain the store's
+credential, and it runs only where the first said the run ships.
+
 ## Trust boundaries for consumers
 
 Write attribution and content trust are different properties. Objects
@@ -678,9 +824,9 @@ object in the store was authored under the write-access group's trust;
 trusted the same way a same-repository branch's is, and what the flag
 still tells a consumer is that the run executed unmerged pull-request
 code. Consumers that feed decisions read `submissions/ci/` only, and
-take baselines from runs of the head of `main` — `event` `"push"`,
-`"schedule"`, `"workflow_dispatch"` or `"workflow_run"` on branch `main` —
-whose code the tree itself carries. A
+take baselines from runs of the head of the default branch of the repository
+the records are of — `event` `"push"`, `"schedule"`, `"workflow_dispatch"` or
+`"workflow_run"` on that branch — whose code the tree itself carries. A
 `local/<username>/` prefix attributes records to the key's named holder
 under the trust of the repository's write-access group, since the minting
 workflow's username input lets any member mint for any username, with the
@@ -691,9 +837,9 @@ weights, failure-rate-driven selection — must additionally see that an
 identity it has no fresh records for runs: records exist only for tests
 that ran, so a selector that never re-runs the unselected starves its own
 data, and a renamed test is an unknown identity until an alias line lands.
-A consumer whose own runs on `main` run every identity meets this there
-for anything `main` already holds, and need only force in elsewhere what
-`main` does not.
+A consumer whose own runs on the default branch run every identity meets
+this there for anything that branch already holds, and need only force in
+elsewhere what it does not.
 
 Test selection reads `submissions/local/` as well, and weighs a failure
 seen there above one seen in continuous integration. That is a deliberate

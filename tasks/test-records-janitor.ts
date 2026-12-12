@@ -18,6 +18,7 @@
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
 import {
   KEY_HOLDER_PROJECT,
+  LABS_KEY_NAMES,
   REPORTING_REPOSITORIES,
 } from "./test-records-config.ts";
 import { usernameOfDisplayName } from "./test-records-mint.ts";
@@ -51,7 +52,7 @@ export function keyHolderAccounts(
   const holders: KeyHolderAccount[] = [];
   for (const account of accounts) {
     if (account.email === undefined) continue;
-    if (!account.email.startsWith("test-records-gh-")) continue;
+    if (!account.email.startsWith(LABS_KEY_NAMES.accountPrefix)) continue;
     const username = usernameOfDisplayName(account.displayName ?? "");
     if (username === undefined) continue;
     holders.push({

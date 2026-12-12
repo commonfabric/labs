@@ -40,12 +40,16 @@ export {
   commonFabricCacheDir,
   defaultSpoolRoot,
   readEnv,
+  recordingTestRoot,
   RECORDS_DIR_VARIABLE,
   RECORDS_KEY_FILE_VARIABLE,
+  RECORDS_VARIANT_VARIABLE,
   recordsDir,
-  repositoryRelativePath,
   repositoryRoot,
+  ROOT_VARIABLE,
+  rootRelativePath,
   SPOOL_ROOT_VARIABLE,
+  testRoot,
 } from "./paths.ts";
 export type { Environment } from "./paths.ts";
 export {
@@ -81,6 +85,7 @@ export {
   parseSkipList,
   serializeSkipList,
   SKIP_LIST_VARIABLE,
+  skipListOf,
 } from "./skip-list.ts";
 export type { SkipList } from "./skip-list.ts";
 export type { WholeRun } from "./whole-run.ts";
@@ -89,19 +94,23 @@ export { recordingArguments } from "./recording-arguments.ts";
 export type { RecordingPaths } from "./recording-arguments.ts";
 export {
   parseResultsLine,
+  qualifiedName,
   readRegistered,
   readResults,
   RESULTS_PREFIX,
   RESULTS_SUFFIX,
   resultsFiles,
   ResultsWriter,
+  unqualifiedName,
 } from "./results.ts";
 export type {
   Outcome,
+  Placement,
   ReadResultsOptions,
   RegisteredLine,
   ResultLine,
   Results,
+  ResultsDeclaration,
 } from "./results.ts";
 export {
   importRsaSigningKey,

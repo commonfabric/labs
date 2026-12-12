@@ -296,6 +296,7 @@ describe("pattern-key-moves", () => {
           "packages/",
           "patterns/",
           "runtime/",
+          "tasks/",
           "tools/",
         ].some((prefix) => from.p.startsWith(prefix))
       );

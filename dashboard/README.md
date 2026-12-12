@@ -1572,12 +1572,13 @@ of one repository are the same code as another's. An entry names:
 | `name` | `labs` | `cfs` | the first word of each tile's label, the first segment of the paths of its pages and routes (`/<name>/test-selection`, `/<name>/test-selection/flaky.json`, and `/<name>/test-selection/flaky/fixes`), and the middle of the names of its cache files (`fabric-wall-<name>-<kind>.json`) |
 | `repo` | `commonfabric/labs` | `commonfabric/cfs` | the repository whose page shows the tiles, whose commits a fix is checked against, and whose runs and commits the pages link to |
 | `store` | `labs/test-records`, `labs/test-selection` | `cfs/test-records`, `cfs/test-selection` | the bucket, `cf-ci-metadata` for both, and the folders of it holding the records and the manifests |
-| `coverageWorkflow` | `deno.yml` | `test-fast.yml` | the workflow whose `main` runs say whether a coverage measurement's attempt passed |
+| `defaultBranch` | `main` | `main` | the branch whose head the repository's full run tests, whose runs alone the coverage figures come from |
+| `coverageWorkflow` | `deno.yml` | `test-fast.yml` | the workflow whose runs on `defaultBranch` say whether a coverage measurement's attempt passed |
 | `selectionWorkflow` | `test-selection.yml` | none | the selection publisher whose runs light the **running** badge; with none, the tiles carry no badge |
 
 A repository whose area holds nothing yet has gray tiles that say so: `no
 selection manifest yet` on the two selection tiles, whose page says no manifest
-has been published, and `no main run has measured coverage yet` on the coverage
+has been published, and `no run has measured coverage yet` on the coverage
 debt tile. Each refresh of an empty area costs one listing of the manifests,
 and one listing of the records for each of today and yesterday once the first
 collection has listed the coverage window. Reading an empty area asks GitHub

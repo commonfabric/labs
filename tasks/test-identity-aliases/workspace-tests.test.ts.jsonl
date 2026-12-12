@@ -11,3 +11,4 @@
 {"date":"2026-11-22","from":{"k":"unit","s":"tasks","n":"runTests records into the spool and hands it to members for a caller that asked"},"to":{"k":"unit","s":"tasks","n":"runTests records into the spool for a caller that asked, handing each member a spool of its own"}}
 {"date":"2026-12-09","from":{"k":"unit","s":"tasks","n":"memberTestTask accepts a directory path as well as a URL"},"to":{"k":"unit","s":"tasks","n":"leafTask accepts a directory path as well as a URL"}}
 {"date":"2026-12-09","from":{"k":"unit","s":"tasks","n":"memberTestTask reads deno.json ahead of deno.jsonc"},"to":{"k":"unit","s":"tasks","n":"leafTask reads deno.json ahead of deno.jsonc"}}
+{"date":"2026-12-31","from":{"k":"unit","s":"tasks","n":"runRootTestTask points the members at the spool of a run it owns"},"to":{"k":"unit","s":"tasks","n":"runRootTestTask points the members at the spool and root of a run it owns"}}

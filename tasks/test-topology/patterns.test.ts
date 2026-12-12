@@ -2,7 +2,6 @@ import { expect } from "@std/expect";
 import { dirname, fromFileUrl } from "@std/path";
 import { SKIP_LIST_VARIABLE } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
-import { readPatternTestList } from "../integration.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
 import { loadPatternSuites } from "./patterns.ts";
 import { loadPackageIntegrationSuites } from "./package-integration.ts";
@@ -22,15 +21,9 @@ async function outputDir(): Promise<string> {
   return await Deno.makeTempDir({ prefix: "patterns-suite-" });
 }
 
-/** A context that measures both streams, writing into stated directories. */
+/** A context that measures, writing into a stated directory. */
 function measured(outputDir: string): CommandContext {
-  return {
-    root,
-    outputDir,
-    coverageDir: "/cov",
-    unscoredCoverageDir: "/pattern",
-    spoolDir: "/spool",
-  };
+  return { root, outputDir, coverageDir: "/cov", spoolDir: "/spool" };
 }
 
 /** The two pattern integration suites, named by the arm each resolves to. */
@@ -112,11 +105,11 @@ describe("the pattern and package suites", () => {
 
   it("gives every suite that measures a pattern somewhere to report it", async () => {
     // Authored-pattern coverage is LCOV the instrumentation writes for
-    // itself rather than a V8 profile the lane converts, so it needs a
-    // directory of its own. It is the only source of coverage for the
-    // pattern files, and a suite that measured one and reported nowhere
-    // would take that coverage out of the repository-wide figure with
-    // nothing saying so.
+    // itself rather than a V8 profile, and it goes beside the profiles the
+    // lane converts, which the lane joins it to. It is the only source of
+    // coverage for the pattern files, and a suite that measured one and
+    // reported nowhere would take that coverage out of the repository-wide
+    // figure with nothing saying so.
 
     const context = measured(await outputDir());
     for (const defaultEnabled of [true, false]) {
@@ -128,8 +121,9 @@ describe("the pattern and package suites", () => {
           [{ unit: suite.units[0]!, skip: [] }],
           context,
         );
-        expect(invocation!.env?.CF_PATTERN_COVERAGE_DIR).toBe("/pattern");
-        expect(invocation!.env?.DENO_COVERAGE_DIR).toBeDefined();
+        const profiles = invocation!.env?.DENO_COVERAGE_DIR;
+        expect(profiles?.startsWith("/cov/")).toBe(true);
+        expect(invocation!.env?.CF_PATTERN_COVERAGE_DIR).toBe(profiles);
       }
     }
   });
@@ -344,6 +338,37 @@ describe("the pattern and package suites", () => {
     ).toEqual([]);
   });
 
+  it("measures the reload suite into its own name where the batch measures that name", async () => {
+    const suite = byId("pattern-reload");
+    const coverageOf = async (
+      context: Pick<CommandContext, "coverageDir" | "measuredMembers">,
+    ) => {
+      const [invocation] = await suite.command(
+        [{ unit: suite.units[0]!, skip: [] }],
+        { root, outputDir: "/out", spoolDir: "/spool", ...context },
+      );
+      return [
+        invocation!.env?.DENO_COVERAGE_DIR,
+        invocation!.env?.CF_PATTERN_COVERAGE_DIR,
+      ];
+    };
+    const own = "/cov/pattern-reload";
+    expect(await coverageOf({ coverageDir: "/cov" })).toEqual([own, own]);
+    expect(
+      await coverageOf({
+        coverageDir: "/cov",
+        measuredMembers: new Set(["pattern-reload"]),
+      }),
+    ).toEqual([own, own]);
+    expect(
+      await coverageOf({
+        coverageDir: "/cov",
+        measuredMembers: new Set(["patterns"]),
+      }),
+    ).toEqual([undefined, undefined]);
+    expect(await coverageOf({})).toEqual([undefined, undefined]);
+  });
+
   it("returns the reload suite's test files as what its unit runs", () => {
     const suite = byId("pattern-reload");
     const sources = suite.sourcesOf?.(suite.units[0]!) ?? [];
@@ -375,38 +400,25 @@ describe("the pattern and package suites", () => {
     ).toBeUndefined();
   });
 
-  it("hands the pattern unit tests the files it was given", async () => {
-    // A selected set is a list of unrelated paths and no substring
-    // filter expresses one, so the files travel in a file.
-    const suite = byId("pattern-unit");
-    const out = await outputDir();
-    const chosen = suite.units.slice(0, 2);
-    const [invocation] = await suite.command(
-      chosen.map((unit) => ({ unit, skip: [] })),
-      { root, outputDir: out, spoolDir: "/spool" },
-    );
-    const flag = invocation!.command.find((arg) => arg.startsWith("--files="))!;
-    const listed = await Deno.readTextFile(flag.slice("--files=".length));
-    expect(listed.trim().split("\n")).toEqual(chosen);
-  });
-
   it("hands the pattern unit tests the files they are to run", async () => {
+    // A selected set is a list of unrelated paths and no substring filter
+    // expresses one, so the files themselves go on the command line.
     const suite = byId("pattern-unit");
-    const out = await outputDir();
     const [first, second] = suite.units;
     const [invocation] = await suite.command(
-      [{ unit: first!, skip: [] }, { unit: "no/such.test.tsx", skip: [] }, {
-        unit: second!,
-        skip: [],
-      }],
-      { root, outputDir: out, spoolDir: "/spool" },
+      [{ unit: first!, skip: [] }, { unit: second!, skip: [] }],
+      { root, outputDir: await outputDir(), spoolDir: "/spool" },
     );
-    const flag = invocation!.command.find((arg) => arg.startsWith("--files="))!;
-    expect(
-      readPatternTestList(
-        await Deno.readTextFile(flag.slice("--files=".length)),
-      ),
-    ).toEqual([first, second]);
+    // It runs the repository's own launcher task, as a person would.
+    expect(invocation!.command).toEqual([
+      Deno.execPath(),
+      "task",
+      "integration",
+      "pattern-tests",
+      "--",
+      first,
+      second,
+    ]);
   });
 
   it("names a pattern test by its own path", () => {

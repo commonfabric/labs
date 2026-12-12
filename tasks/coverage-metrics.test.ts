@@ -482,14 +482,22 @@ describe("coverage-gate", () => {
     it("exits 2 with its usage for a command line it cannot read", async () => {
       const { code, stderr, summary } = await script([]);
       expect(code).toBe(2);
-      expect(stderr).toContain("usage: coverage-gate --base <ref>");
+      expect(stderr).toContain("usage: coverage-gate --count <json>");
       expect(summary).toBeUndefined();
     });
 
     it("fails a pull request whose manifest store it cannot reach", async () => {
       // Without network access the default store's listing is refused, so
       // the plan the lanes packed cannot be reconstructed.
-      const { code, stderr, summary } = await script(["--base", "HEAD"]);
+      const { code, stderr, summary } = await script([
+        "--count",
+        JSON.stringify({
+          linux: {
+            of: 1,
+            args: ["--base", "HEAD", "--scale", "1"],
+          },
+        }),
+      ]);
       expect(code).toBe(1);
       expect(stderr).not.toContain("usage:");
       expect(summary).toContain("## Coverage gate");

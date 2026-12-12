@@ -49,20 +49,23 @@ export async function loadPackageIntegrationSuites(
     SERVER_EXECUTION_ON_SKIPS,
 ): Promise<Suite[]> {
   const packages = await Promise.all(
-    PACKAGES.map(async ({ scope, packageDir, headless }) => ({
-      packageDir,
-      records: { kind: "integration", scope },
-      files: await filesIn(root, `${packageDir}/integration`),
-      // The environment the package's own `integration` task sets, so the
-      // suite a lane runs and the suite somebody runs by hand are the same
-      // run. `HEADLESS` is not part of it: the task leaves the browser
-      // visible and CI hides it.
-      env: {
-        ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
-        ...(headless ? { HEADLESS: "1" } : {}),
-      },
-      on: unavailableFrom(skips[scope], packageDir),
-    })),
+    PACKAGES.map(async ({ scope, packageDir, headless }) => {
+      const records = { kind: "integration", scope };
+      return {
+        packageDir,
+        records,
+        files: await filesIn(root, `${packageDir}/integration`),
+        // The environment the package's own `integration` task sets, so the
+        // suite a lane runs and the suite somebody runs by hand are the same
+        // run. `HEADLESS` is not part of it: the task leaves the browser
+        // visible and CI hides it.
+        env: {
+          ...await taskEnvironment(`${root}/${packageDir}`, "integration"),
+          ...(headless ? { HEADLESS: "1" } : {}),
+        },
+        on: unavailableFrom(skips[scope], packageDir, records),
+      };
+    }),
   );
   const partsFor = (lane: ServerExecutionCiLane): FilePart[] =>
     packages.map(({ env, files, on, ...part }) => ({

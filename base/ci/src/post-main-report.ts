@@ -81,16 +81,23 @@ import {
   type TokenOptions,
   type WorkflowRun,
 } from "./ci-check-lib.ts";
-import { claimsFor } from "./test-topology.ts";
+import { claimsFor, platformShares } from "./test-topology.ts";
 import type { LocatableRecord, Suite } from "./test-topology/suite.ts";
-import { gainedSince, gitOutput, planOver, requestedRun } from "./ci-lane.ts";
+import {
+  gainedSince,
+  gitOutput,
+  planOver,
+  requestedRun,
+  resolveManifest,
+} from "./ci-lane.ts";
+import type { Capability } from "./ci-capabilities.ts";
 import { unknownIdentity } from "./test-selection/census.ts";
 import {
   coverageGateIdentity,
   measuredSetName,
   reachedSets,
 } from "./test-topology/coverage-gates.ts";
-import { placedOnlyMandatory } from "./test-selection/plan.ts";
+import { joinPlans, placedOnlyMandatory } from "./test-selection/plan.ts";
 import { fetchManifest, type ManifestFetch } from "./test-selection/store.ts";
 import type { Manifest, WithheldReason } from "./test-selection/manifest.ts";
 import { deriveDials } from "./test-selection/policy.ts";
@@ -108,9 +115,6 @@ import {
   type RunOutcomes,
   unknownPullRequest,
 } from "./test-selection/report.ts";
-
-/** The branch whose runs this reports on. */
-export const DEFAULT_BRANCH = "main";
 
 /**
  * The pull request a squash-merged commit's subject names. Undefined for
@@ -146,11 +150,14 @@ const REPORTABLE: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Whether a run is one this reports on: a push to the default branch,
+ * Whether a run is one this reports on: a push to `defaultBranch`,
  * finished, and of the workflow that runs the tests.
  */
-export function isReportable(run: WorkflowRun): boolean {
-  return run.event === "push" && run.head_branch === DEFAULT_BRANCH &&
+export function isReportable(
+  run: WorkflowRun,
+  defaultBranch: string,
+): boolean {
+  return run.event === "push" && run.head_branch === defaultBranch &&
     REPORTABLE.has(run.conclusion);
 }
 
@@ -280,6 +287,7 @@ export interface PullRequestFacts {
 export class GitHubRepository {
   #host: string;
   #workflow: string;
+  #defaultBranch: string;
   #auth: TokenOptions;
 
   /**
@@ -293,6 +301,7 @@ export class GitHubRepository {
   ) {
     this.#host = hostRepository(repository.name, env);
     this.#workflow = repository.workflow;
+    this.#defaultBranch = repository.defaultBranch;
     this.#auth = { token: env("GITHUB_TOKEN") };
   }
 
@@ -325,7 +334,7 @@ export class GitHubRepository {
       status: "completed",
       head_sha: commit,
       per_page: "10",
-      ...(event === "push" ? { branch: DEFAULT_BRANCH } : {}),
+      ...(event === "push" ? { branch: this.#defaultBranch } : {}),
     });
     return runs.find((run) => REPORTABLE.has(run.conclusion));
   }
@@ -410,7 +419,7 @@ export class GitHubRepository {
     for (let page = 1;; page++) {
       const found = await this.#runs({
         event: "push",
-        branch: DEFAULT_BRANCH,
+        branch: this.#defaultBranch,
         head_sha: commit,
         per_page: `${perPage}`,
         page: `${page}`,
@@ -668,13 +677,22 @@ export function manifestView(
   changed: ReadonlySet<string>,
   landed: ReadonlySet<string>,
   recorded: Iterable<LocatableRecord>,
-  run: Pick<
-    Parameters<typeof planOver>[0],
-    "full" | "scale" | "dials" | "excluded"
-  >,
+  run:
+    & Pick<
+      Parameters<typeof planOver>[0],
+      "full" | "scale" | "dials" | "excluded"
+    >
+    & { capabilities: ReadonlyMap<string, Capability> },
 ): Omit<PullRequestView, "ran"> {
-  // A pull request's run, packed into as many lanes as it would take.
-  const packed = planOver({ suites, manifest, changed, landed, ...run }).laid;
+  // A pull request's run, each platform's share packed into as many lanes
+  // as it would take.
+  const { capabilities, ...asked } = run;
+  const packed = joinPlans(
+    [...platformShares(suites, capabilities).values()].map((share) =>
+      planOver({ suites: share.suites, manifest, changed, landed, ...asked })
+        .laid
+    ),
+  );
   const selected = new Set<string>();
   const placed = new Set<string>();
   for (const lane of packed.lanes) {
@@ -826,11 +844,16 @@ async function report(
   const root = deps.root ?? workingTreeRoot();
   const git = deps.git ??
     ((...args) => gitOutput(root, args, `\`git ${args.join(" ")}\` failed`));
-  const manifestAt = deps.manifest ??
+  const fetchAt = deps.manifest ??
     (({ at }) => fetchManifest({ at, store: repository.store }));
+  // Read the way a lane reads it, under this checkout's alias lines, so
+  // that a test renamed after the manifest was published goes by the name
+  // the lanes gave it.
+  const manifestAt = ({ at }: { at: string }) =>
+    resolveManifest({ at, root }, { manifest: fetchAt, repository });
   const github = new GitHubRepository(repository, env);
   const run = await runUnderReport(github, env);
-  if (run === undefined || !isReportable(run)) {
+  if (run === undefined || !isReportable(run, repository.defaultBranch)) {
     console.log(
       `Nothing to report on: ${
         run === undefined ? "no run in the event" : `run ${run.id} is a ` +
@@ -854,8 +877,8 @@ async function report(
   const previousRun = await github.runAt(parent, "push");
   if (previousRun === undefined) {
     console.log(
-      `${parent} has no finished run on ${DEFAULT_BRANCH}, so nothing at ` +
-        `${commit} can be attributed to it.`,
+      `${parent} has no finished run on ${repository.defaultBranch}, so ` +
+        `nothing at ${commit} can be attributed to it.`,
     );
     return;
   }
@@ -922,7 +945,12 @@ async function report(
           changed,
           await gainedSince(git, fetched.manifest.commit, parent),
           reportsHere.flat(),
-          { ...requested, dials, excluded: repository.coverage.excluded },
+          {
+            ...requested,
+            dials,
+            excluded: repository.coverage.excluded,
+            capabilities: repository.capabilities,
+          },
         )),
       ...(ran === undefined ? {} : { ran: ran.outcomes }),
     };
