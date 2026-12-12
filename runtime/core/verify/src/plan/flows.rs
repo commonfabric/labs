@@ -1,18 +1,31 @@
-//! Admission of sink flows whose source and write ceiling are declared in the plan.
+//! Kernel flow checks shared by label derivations and write ceilings.
 
 use commonfabric_core_kernel as kernel;
 
 use super::{PlanRejection::*, *};
 
+pub(super) struct Flows<'a> {
+    indexes: PlanMap<PolicyId, u32>,
+    labels: &'a [Option<StaticLabel>],
+    policies: Vec<kernel::DeclaredPolicy<'a>>,
+}
+
+#[derive(Default)]
+pub(super) struct Join {
+    policies: Vec<PolicyId>,
+    runtime: bool,
+    integrity: bool,
+}
+
 impl Schema<'_> {
-    pub fn static_flows(&self) -> Check {
+    pub fn static_flows(&mut self) -> Check<VerifiedLabels> {
         let mut indexes = PlanMap::new();
         let mut labels = Vec::new();
         for (&id, policy) in &self.plan.policies {
             indexes.insert(id, labels.len() as u32);
             labels.push(static_label(policy));
         }
-        let policies: Vec<_> = labels
+        let policies = labels
             .iter()
             .map(|label| {
                 label
@@ -22,6 +35,12 @@ impl Schema<'_> {
                     })
             })
             .collect();
+        let flows = Flows {
+            indexes,
+            labels: &labels,
+            policies,
+        };
+        let verified = self.derivations(&flows)?;
         for (target, value) in &self.plan.labels {
             let LabelTarget::SinkValue { site } = target else {
                 continue;
@@ -39,8 +58,7 @@ impl Schema<'_> {
                     .values()
                     .filter_map(|field| field.write_ceiling),
             );
-            let mut sources = Vec::new();
-            let mut work = 0_usize;
+            let mut source = Join::default();
             for expression in [
                 Some(value),
                 self.plan
@@ -50,40 +68,97 @@ impl Schema<'_> {
                     .labels
                     .get(&LabelTarget::SinkBranch { site: site.clone() }),
             ] {
-                let Some(expression) = expression else {
-                    sources.push(kernel::LabelExpr::Dynamic);
-                    continue;
-                };
-                let mut pending = vec![expression];
-                while let Some(expression) = pending.pop() {
-                    self.charge(1)?;
-                    match expression {
-                        LabelExpr::Declared { policy } => {
-                            let index = indexes[policy];
-                            if let Some(label) = &labels[index as usize] {
-                                work = work.saturating_add(label.work);
-                            }
-                            sources.push(kernel::LabelExpr::Declared(index));
-                        }
-                        LabelExpr::Join { terms } => pending.extend(terms),
-                        _ => sources.push(kernel::LabelExpr::Dynamic),
-                    }
-                }
+                source.expression(expression, self);
             }
-            let source = kernel::LabelExpr::Join(&sources);
+            if source.runtime {
+                continue;
+            }
             for ceiling in ceilings {
-                let index = indexes[&ceiling];
-                let destination = kernel::LabelExpr::Declared(index);
-                let destination_work = labels[index as usize]
-                    .as_ref()
-                    .map_or(0, |label| label.work);
-                self.charge(sources.len() + work.saturating_mul(1 + destination_work))?;
-                let verdict = kernel::check_flows(&policies, &[(&source, &destination)])
-                    .map_err(|_| InvalidPolicy)?;
-                require(verdict != [kernel::FlowVerdict::Refused], UnderivableFlow)?;
+                let mut destination = Join::default();
+                destination.policy(ceiling);
+                flows.check(self, &source, &destination)?;
             }
         }
-        Ok(())
+        Ok(verified)
+    }
+}
+
+impl Join {
+    pub fn policy(&mut self, id: PolicyId) {
+        self.policies.push(id);
+    }
+
+    pub fn expression(&mut self, expression: Option<&LabelExpr>, schema: &Schema<'_>) {
+        match expression {
+            Some(LabelExpr::Declared { policy }) => {
+                self.integrity |= schema.plan.policies[policy].integrity != IntegrityExpr::None;
+                self.policy(*policy);
+            }
+            Some(LabelExpr::Join { terms }) => {
+                for term in terms {
+                    self.expression(Some(term), schema);
+                }
+            }
+            _ => self.runtime = true,
+        }
+    }
+}
+
+impl Flows<'_> {
+    fn lower(&self, join: &Join) -> (Vec<kernel::LabelExpr<'static>>, usize) {
+        let mut terms = Vec::with_capacity(join.policies.len());
+        let mut work = 0_usize;
+        for policy in &join.policies {
+            let index = self.indexes[policy];
+            if let Some(label) = &self.labels[index as usize] {
+                work = work.saturating_add(label.work);
+            }
+            terms.push(kernel::LabelExpr::Declared(index));
+        }
+        (terms, work)
+    }
+
+    fn check(&self, schema: &Schema<'_>, source: &Join, destination: &Join) -> Check<bool> {
+        schema.charge(1 + source.policies.len() + destination.policies.len())?;
+        let (source, source_work) = self.lower(source);
+        let (destination, destination_work) = self.lower(destination);
+        schema.charge(
+            source_work
+                .saturating_add(1)
+                .saturating_mul(destination_work.saturating_add(1)),
+        )?;
+        let pair = (
+            kernel::LabelExpr::Join(&source),
+            kernel::LabelExpr::Join(&destination),
+        );
+        let verdict = kernel::check_flows(&self.policies, &[(&pair.0, &pair.1)])
+            .map_err(|_| InvalidPolicy)?;
+        require(verdict != [kernel::FlowVerdict::Refused], UnderivableFlow)?;
+        Ok(verdict == [kernel::FlowVerdict::Allowed])
+    }
+
+    pub fn derive(
+        &self,
+        schema: &Schema<'_>,
+        source: &mut Join,
+        expression: &LabelExpr,
+    ) -> Check<bool> {
+        let mut destination = Join::default();
+        destination.expression(Some(expression), schema);
+        // CORE-99 cannot certify an integrity witness. A declaration that
+        // asserts one needs evidence the static checker cannot supply.
+        require(!destination.integrity, UnderivableFlow)?;
+        if destination.runtime {
+            return Ok(false);
+        }
+        // One runtime contributor makes the full pair NotStatic. Check the
+        // fixed contributors independently so a known refusal still rejects.
+        source.policies.retain(|id| {
+            let fixed = self.labels[self.indexes[id] as usize].is_some();
+            source.runtime |= !fixed;
+            fixed
+        });
+        Ok(self.check(schema, source, &destination)? && !source.runtime)
     }
 }
 
@@ -101,32 +176,28 @@ fn static_label(policy: &PolicyDef) -> Option<StaticLabel> {
         return None;
     }
     let mut work = 0;
-    let confidentiality = policy
-        .confidentiality
-        .clauses
-        .iter()
-        .map(|clause| {
-            work += 1;
-            clause
-                .alternatives
-                .iter()
-                .map(|atom| {
-                    // The bootstrap profile assigns tag zero to the User atom.
-                    let (0, [AtomParameter::Principal { value }], true, true) = (
-                        atom.kind,
-                        atom.parameters.as_slice(),
-                        atom.guards.is_empty(),
-                        atom.evidence.is_empty(),
-                    ) else {
-                        return None;
-                    };
-                    let units = value.to_utf16();
-                    work += 1 + units.len();
-                    String::from_utf16(&units).ok().map(kernel::Atom::User)
-                })
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect::<Option<Vec<_>>>()?;
+    let mut confidentiality = Vec::new();
+    for clause in &policy.confidentiality.clauses {
+        work += 1;
+        let mut alternatives = Vec::new();
+        for atom in &clause.alternatives {
+            let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
+                return None;
+            };
+            if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+                return None;
+            }
+            let name = std::str::from_utf8(value.index_key()).ok()?;
+            work += 1 + name.len();
+            alternatives.push(match atom.kind {
+                atom_kind::USER => kernel::Atom::User(name.into()),
+                atom_kind::SERVICE => kernel::Atom::Service(name.into()),
+                atom_kind::DISPLAYABLE_TO_USER => kernel::Atom::DisplayableToUser(name.into()),
+                _ => return None,
+            });
+        }
+        confidentiality.push(alternatives);
+    }
     Some(StaticLabel {
         value: kernel::Label {
             confidentiality,
