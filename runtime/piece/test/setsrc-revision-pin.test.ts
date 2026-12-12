@@ -186,6 +186,44 @@ describe("setsrc revision pin", () => {
     expect(after.pattern).toEqual(read.pattern);
   });
 
+  it("refuses a check pinned on a revision only when another write moves the piece to that revision while the check loads the pattern it judges", async () => {
+    // The check loads the pattern it judges the candidate against, then reads
+    // where the log ends to compare the pin. Here the other writer lands Q,
+    // as the revision the check was pinned to, between the two: the pin then
+    // holds over Q, and the verdict would be about P.
+    const piece = await pieces.create(named("P"), { input: {} });
+    await state(piece);
+    const writer = await otherWriter(piece);
+    const loaded = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const load = runtime.patternManager.loadPatternByIdentity.bind(
+      runtime.patternManager,
+    );
+    using _held = stub(
+      runtime.patternManager,
+      "loadPatternByIdentity",
+      async (...args) => {
+        const pattern = await load(...args);
+        loaded.resolve();
+        await released.promise;
+        return pattern;
+      },
+    );
+    const checking = piece.checkPattern(named("R"), {
+      expectedRevision: "cfs-lands-during-the-check",
+    });
+    await loaded.promise;
+    await writer.setPattern(named("Q"), {
+      revisionId: "cfs-lands-during-the-check",
+    });
+    await state(piece);
+    await piece.getCell().pull();
+    released.resolve();
+
+    const refusal = await checking.then(() => undefined, (error) => error);
+    expect(refusal).toBeInstanceOf(PieceSourceChangedError);
+  });
+
   it("refuses as held, writing nothing, an update whose id another writer lands between its read and its commit", async () => {
     const piece = await pieces.create(named("P"), { input: {} });
     const held = await otherWriter(piece);

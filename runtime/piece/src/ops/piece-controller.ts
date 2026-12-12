@@ -5811,20 +5811,32 @@ export class PieceController<T = unknown> {
           `this check was given as the id of the revision to append.`,
       );
     }
-    // The state read now has to be the one the review loaded: a piece that
-    // moved while the pattern loaded is judged on a pattern its pins no
-    // longer describe.
+    // The state the pins are compared with has to be the one the review
+    // loaded, whichever pin is given: a piece that moved while the pattern
+    // loaded would have its new state checked against the pins and its old
+    // pattern judged, and a revision pin satisfied by the move would approve
+    // a verdict about a pattern the piece no longer runs.
     const current = state?.pattern;
+    if (
+      (pinned !== undefined || expectedRevision !== undefined) &&
+      (current?.identity !== reviewed.identity ||
+        current.symbol !== reviewed.symbol)
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece moved to ${
+          current === undefined
+            ? "no pattern"
+            : `${current.identity}#${current.symbol}`
+        } while this check loaded ${reviewed.identity}#${reviewed.symbol}.`,
+      );
+    }
     if (
       pinned !== undefined &&
       (reviewed.identity !== pinned.identity ||
-        reviewed.symbol !== pinned.symbol ||
-        current?.identity !== reviewed.identity ||
-        current.symbol !== reviewed.symbol)
+        reviewed.symbol !== pinned.symbol)
     ) {
-      const on = current ?? reviewed;
       throw new PieceSourceChangedError(
-        `The piece is on ${on.identity}#${on.symbol}, not the ` +
+        `The piece is on ${reviewed.identity}#${reviewed.symbol}, not the ` +
           `${pinned.identity}#${pinned.symbol} this check was given.`,
       );
     }
