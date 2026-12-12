@@ -21,10 +21,17 @@ export interface RenderBatch {
   readonly changes: readonly Change[];
 }
 
-/** A local render batch and, for a durable action, one outbound event. */
-export interface SubmitResult extends RenderBatch {
-  readonly event?: EventMessage;
-}
+/**
+ * A local render batch and, for a durable action, its outbound event and the
+ * subscription that owns the gesture. The subscription number is host-side
+ * metadata, including for gestures in nested render instances.
+ */
+export type SubmitResult =
+  & RenderBatch
+  & (
+    | { readonly event?: undefined }
+    | { readonly event: EventMessage; readonly subId: number }
+  );
 
 /**
  * The browser core's representation of gestures and render batches. Reply

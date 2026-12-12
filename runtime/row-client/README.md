@@ -1,4 +1,29 @@
-# Row client renderer
+# Row client
+
+## Browser host and wire contract
+
+`RowClientHost` connects an authenticated row transport, a browser core, and the
+renderer. The TypeScript CRAB v1 envelope in
+[`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
+contract. M3.5 and M3.7 will wire it to the matching Rust `abi` encoding and
+`wasm` browser exports (`deliver`, `submit`, `tick`, and `unsubscribe`) and
+verify cross-language parity with golden vectors.
+
+When a sequence gap occurs, the host waits for a fresh baseline for each
+recovering subscription before applying more deltas or replaying events. A plan
+reload pauses event sends and retries for the affected space until its
+replacement baselines arrive. Unmounting a subscription drops its pending events
+and retry deadlines.
+
+The delivery queue holds at most 256 messages and defaults to a byte budget of
+two maximum-size CRAB frames. Set `maxQueuedDeliveryBytes` to change the byte
+budget. Overflow closes the session and reports the error through `onError`.
+When using `openWorkerCore()`, pass its `close` callback as `releaseCore`. The
+host terminates an owned worker immediately if a core call is outstanding. When
+the core is idle, it gives the session unsubscribe up to `shutdownTimeoutMs`
+(100 ms by default) before terminating the worker.
+
+## Renderer
 
 `@commonfabric/row-client/render` applies decoded core change lists to HTML
 under a browser root. Pass a browser `Document` and root container to

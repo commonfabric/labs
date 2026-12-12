@@ -38,9 +38,9 @@ export function openWorkerCore(
     worker.onmessage = null;
     worker.onmessageerror = null;
     worker.onerror = null;
-    worker.terminate();
     for (const call of calls.values()) call.reject(error);
     calls.clear();
+    worker.terminate();
   }
 
   worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
@@ -101,6 +101,6 @@ export function openWorkerCore(
       unsubscribe: (target) =>
         call({ id: ++nextId, entry: "unsubscribe", target }),
     },
-    close: () => stop(new Error("Browser core worker closed")),
+    close: () => stop(new Error("Browser core worker shut down")),
   };
 }

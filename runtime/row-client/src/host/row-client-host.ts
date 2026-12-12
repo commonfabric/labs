@@ -12,7 +12,7 @@ import {
   type ViewWindow,
   type WindowMessage,
 } from "../protocol/mod.ts";
-import { readCoreReply } from "../protocol/binary.ts";
+import { MAX_FRAME_BYTES, readCoreReply } from "../protocol/binary.ts";
 import {
   type DomContainer,
   type DomHost,
@@ -59,14 +59,21 @@ export interface RowClientHostOptions {
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
   readonly onError?: (error: unknown) => void;
+  /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
+  readonly maxQueuedDeliveryBytes?: number;
+  /** Milliseconds to wait for an idle core's session unsubscribe. Defaults to 100. */
+  readonly shutdownTimeoutMs?: number;
+  /** Terminates an owned worker and aborts any outstanding worker calls. */
   readonly releaseCore?: () => void;
 }
 
 type Request = SubscribeMessage | WindowMessage;
+type SubscriptionReply = Extract<ServerMessage, { kind: "first" | "refusal" }>;
 
 interface Subscription {
   readonly view: ViewSubscription;
   window: ViewWindow;
+  confirmedWindow?: ViewWindow;
   positions?: Positions;
   request?: Request;
   cancelRetry?: () => void;
@@ -78,7 +85,10 @@ interface Subscription {
 interface Job {
   readonly run: () => void | Promise<void>;
   readonly connectionScoped: boolean;
+  readonly deliveryBytes: number;
 }
+
+const maxQueuedDeliveries = 256;
 
 function copyWindow(window: ViewWindow): ViewWindow {
   return { cursor: window.cursor.slice(), count: window.count };
@@ -87,7 +97,7 @@ function copyWindow(window: ViewWindow): ViewWindow {
 /**
  * Owns the DOM and pending transmissions for one authenticated row session.
  * The session opener supplies the transport, byte codec, and core. Use
- * `releaseCore` to terminate an owned worker after the session unsubscribe.
+ * `releaseCore` to terminate an owned worker when the session closes.
  */
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
@@ -97,14 +107,21 @@ export class RowClientHost {
   readonly #pending = new PendingEvents();
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
+  readonly #recoveringSubs = new Set<number>();
+  readonly #recoveryReplies = new Set<number>();
+  readonly #reloadingSpaces = new Map<string, Set<number>>();
+  readonly #maxQueuedDeliveryBytes: number;
+  readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
+  #queuedDeliveryBytes = 0;
   #running = false;
   #closing: Promise<void> | undefined;
   #connected = false;
   #restoringConnection = false;
   #lastSeq = 0n;
-  #recoveryRequests: Map<number, number> | undefined;
+  #recoveryEpoch = 0;
+  #discardedRecoverySeq = 0n;
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
@@ -115,6 +132,16 @@ export class RowClientHost {
   /** Constructs an instance and attaches the session's transport and renderer. */
   constructor(options: RowClientHostOptions) {
     this.#options = options;
+    this.#maxQueuedDeliveryBytes = options.maxQueuedDeliveryBytes ??
+      MAX_FRAME_BYTES * 2;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 100;
+    if (
+      !Number.isSafeInteger(this.#maxQueuedDeliveryBytes) ||
+      this.#maxQueuedDeliveryBytes <= 0 ||
+      !Number.isFinite(this.#shutdownTimeoutMs) || this.#shutdownTimeoutMs < 0
+    ) {
+      throw new RangeError("Invalid row client delivery or shutdown limits");
+    }
     this.#clock = options.clock ?? browserClock;
     this.#scheduler = options.scheduler ?? browserFrameScheduler;
     this.#renderer = new Renderer(options.document, options.root, {
@@ -143,6 +170,8 @@ export class RowClientHost {
       includeChanges: view.includeChanges,
     };
     this.#subscriptions.set(view.subId, sub);
+    this.#reloadingSpaces.get(view.space)?.add(view.subId);
+    if (this.#recoveringSubs.size) this.#recoveringSubs.add(view.subId);
     this.#enqueue(() => {
       if (!this.#restoringConnection && !sub.request) {
         this.#request(sub, "subscribe");
@@ -158,9 +187,9 @@ export class RowClientHost {
     this.#enqueue(() => {
       if (
         !this.#restoringConnection && sub.window === desired &&
-        sub.request?.kind !== "subscribe" && sub.request?.window !== desired
+        sub.request?.window !== desired
       ) {
-        this.#request(sub, "window");
+        this.#syncWindow(sub);
       }
     });
   }
@@ -174,7 +203,10 @@ export class RowClientHost {
       const now = this.#clock.now();
       return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
         const result = codec.decodeSubmit(payload);
-        if (result.event) this.#pending.add(result.event);
+        if (result.event) {
+          if (!this.#subscriptions.has(result.subId)) return;
+          this.#pending.add(result.subId, result.event);
+        }
         this.#apply(result);
         this.#flushEvents();
       });
@@ -188,9 +220,15 @@ export class RowClientHost {
     if (!sub) return;
     this.#subscriptions.delete(subId);
     this.#cancelRequest(sub);
+    this.#pending.retire(subId);
+    this.#cancelEventRetry?.();
+    this.#cancelEventRetry = undefined;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
       this.#send({ kind: "unsubscribe", subId });
+      this.#finishBaseline(sub, true);
+      this.#flushEvents();
+      this.#requestPaint();
       return this.#enter(
         "unsubscribe",
         () => core.unsubscribe({ kind: "subscription", subId }),
@@ -202,36 +240,50 @@ export class RowClientHost {
   /** Releases the session, rendered DOM, listeners, and scheduled work. */
   close(): Promise<void> {
     if (this.#closing) return this.#closing;
-    const closing = Promise.withResolvers<void>();
-    this.#closing = closing.promise;
-    this.#removeTransportListener();
-    this.#cancelFrame?.();
-    this.#cancelEventRetry?.();
-    for (const sub of this.#subscriptions.values()) this.#cancelRequest(sub);
-    this.#subscriptions.clear();
-    this.#usedSubIds.clear();
-    this.#pending.clear();
-    this.#heldPlanHashes = [];
-    this.#recoveryRequests = undefined;
+    // Cleanup can dispose the renderer once a synchronous callback returns.
+    this.#closing = Promise.resolve().then(() => this.#releaseSession());
     this.#queue = [];
-    this.#options.transport.close();
-    this.#enqueue(() =>
-      this.#releaseSession().then(closing.resolve, closing.reject)
-    );
+    this.#queuedDeliveryBytes = 0;
     return this.#closing;
   }
 
   async #releaseSession(): Promise<void> {
     const { core, sessionId, releaseCore, entryCounter } = this.#options;
     try {
+      this.#removeTransportListener();
+      this.#cancelFrame?.();
+      this.#cancelEventRetry?.();
+      for (const sub of this.#subscriptions.values()) this.#cancelRequest(sub);
+      this.#subscriptions.clear();
+      this.#usedSubIds.clear();
+      this.#pending.clear();
+      this.#heldPlanHashes = [];
+      this.#recoveringSubs.clear();
+      this.#recoveryReplies.clear();
+      this.#reloadingSpaces.clear();
+      this.#options.transport.close();
       this.#renderer.dispose();
-    } finally {
-      try {
-        entryCounter.count("unsubscribe");
-        readCoreReply(await core.unsubscribe({ kind: "session", sessionId }));
-      } finally {
-        releaseCore?.();
+
+      // An outstanding entry can prevent the worker from reading another one.
+      if (this.#running) return;
+      entryCounter.count("unsubscribe");
+      const reply = core.unsubscribe({ kind: "session", sessionId });
+      if (!(reply instanceof Promise)) {
+        readCoreReply(reply);
+        return;
       }
+      const timeout = Promise.withResolvers<void>();
+      const cancel = this.#scheduler.delay(
+        () => timeout.resolve(),
+        this.#shutdownTimeoutMs,
+      );
+      try {
+        await Promise.race([reply.then(readCoreReply), timeout.promise]);
+      } finally {
+        cancel();
+      }
+    } finally {
+      releaseCore?.();
     }
   }
 
@@ -240,9 +292,14 @@ export class RowClientHost {
     this.#connected = connected;
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
-    this.#recoveryRequests = undefined;
+    this.#recoveryEpoch++;
+    this.#discardedRecoverySeq = 0n;
+    const recovering = this.#recoveringSubs.size > 0;
+    this.#recoveringSubs.clear();
+    this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
     for (const sub of this.#subscriptions.values()) {
+      if (recovering) this.#recoveringSubs.add(sub.view.subId);
       this.#cancelRequest(sub, true);
     }
     if (!connected) return;
@@ -267,61 +324,115 @@ export class RowClientHost {
       return;
     }
     if (message.seq <= this.#lastSeq) return;
-    if (this.#recoveryRequests) {
+    const response = message.kind === "first" || message.kind === "refusal"
+      ? message
+      : undefined;
+    const waitingForBaseline =
+      this.#recoveringSubs.size > this.#recoveryReplies.size;
+    if (waitingForBaseline) {
       if (
-        (message.kind !== "first" && message.kind !== "refusal") ||
-        this.#recoveryRequests.get(message.requestId) !== message.subId
-      ) return;
-      this.#recoveryRequests = undefined;
+        !response || !this.#matchesRequest(response) ||
+        !this.#recoveringSubs.has(response.subId) ||
+        this.#recoveryReplies.has(response.subId)
+      ) {
+        if (message.seq > this.#discardedRecoverySeq) {
+          this.#discardedRecoverySeq = message.seq;
+        }
+        return;
+      }
+      if (response.kind === "first" || response.reason === "refused") {
+        // Subsequent frames can queue behind the last baseline at the core.
+        this.#recoveryReplies.add(response.subId);
+      }
     } else if (message.seq !== this.#lastSeq + 1n) {
-      this.#recover();
+      this.#recover(message.seq);
       return;
     }
     this.#lastSeq = message.seq;
-    this.#enqueue(() => {
-      const { core, codec } = this.#options;
-      return this.#enter("deliver", () => core.deliver(bytes), (payload) => {
-        this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
-        this.#applyDelivery(message);
-        this.#dirty = true;
-        this.#requestPaint();
-      });
-    }, true);
+    if (
+      response && !waitingForBaseline &&
+      (!this.#matchesRequest(response) ||
+        this.#recoveryReplies.has(response.subId))
+    ) return;
+    const deliveryBytes = bytes.buffer.byteLength;
+    if (
+      this.#queue.length >= maxQueuedDeliveries ||
+      this.#queuedDeliveryBytes + deliveryBytes > this.#maxQueuedDeliveryBytes
+    ) {
+      this.#fail(new Error("Row client delivery backlog exceeded"));
+      return;
+    }
+    const epoch = this.#recoveryEpoch;
+    this.#enqueue(
+      () => {
+        if (response && !this.#matchesRequest(response)) return;
+        const { core, codec } = this.#options;
+        return this.#enter("deliver", () => core.deliver(bytes), (payload) => {
+          this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
+          this.#applyDelivery(message, epoch);
+          this.#dirty = true;
+          this.#requestPaint();
+        });
+      },
+      true,
+      deliveryBytes,
+    );
   }
 
-  #recover(): void {
+  /** Helper for receiving deliveries, which correlates a subscription reply. */
+  #matchesRequest(reply: SubscriptionReply): boolean {
+    const request = this.#subscriptions.get(reply.subId)?.request;
+    return request?.requestId === reply.requestId &&
+      (reply.kind !== "first" || request.kind === "subscribe");
+  }
+
+  #recover(gapSeq: bigint): void {
+    if (this.#subscriptions.size === 0) {
+      this.#fail(
+        new Error("Cannot recover row sequence without a subscription"),
+      );
+      return;
+    }
+    this.#recoveryEpoch++;
+    this.#discardedRecoverySeq = gapSeq;
+    this.#restoringConnection = true;
+    this.#recoveringSubs.clear();
+    this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
     for (const sub of this.#subscriptions.values()) {
-      sub.cancelRetry?.();
-      sub.cancelRetry = undefined;
+      this.#recoveringSubs.add(sub.view.subId);
+      this.#cancelRequest(sub, true);
     }
-    const requests = this.#recoveryRequests = new Map<number, number>();
     this.#enqueue(() => {
-      if (this.#subscriptions.size === 0) {
-        throw new Error("Cannot recover row sequence without a subscription");
-      }
       for (const sub of this.#subscriptions.values()) {
-        this.#request(sub, "subscribe", requests);
+        this.#request(sub, "subscribe");
       }
       this.#pending.resend();
+      this.#restoringConnection = false;
+      this.#flushEvents();
     }, true);
   }
 
   #discardQueuedDeliveries(): void {
     this.#queue = this.#queue.filter((job) => !job.connectionScoped);
+    this.#queuedDeliveryBytes = 0;
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
   }
 
-  #applyDelivery(message: ServerMessage): void {
+  #applyDelivery(message: ServerMessage, epoch: number): void {
     switch (message.kind) {
       case "first": {
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
           sub.positions = message.positions;
           sub.includeChanges = false;
-          if (sub.request?.requestId === message.requestId) {
+          if (
+            epoch === this.#recoveryEpoch &&
+            sub.request?.requestId === message.requestId
+          ) {
             this.#completeRequest(sub);
+            this.#finishBaseline(sub);
           }
         }
         break;
@@ -333,27 +444,21 @@ export class RowClientHost {
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&
+            sub.request?.kind === "window" &&
             delta.requestId === sub.request?.requestId
           ) {
             this.#completeRequest(sub);
           }
         }
-        const spaces = this.#pending.settle(
+        const reloads = this.#pending.settle(
           message.outcomes,
           this.#clock.now(),
         );
-        if (
-          this.#connected && !this.#recoveryRequests &&
-          !this.#restoringConnection
-        ) {
-          for (const sub of this.#subscriptions.values()) {
-            if (spaces.has(sub.view.space)) this.#request(sub, "subscribe");
-          }
-        }
+        this.#reloadPlans(reloads);
         break;
       }
       case "refusal":
-        this.#refusal(message);
+        if (epoch === this.#recoveryEpoch) this.#refusal(message);
         break;
       case "stream":
         break;
@@ -361,18 +466,51 @@ export class RowClientHost {
     this.#flushEvents();
   }
 
-  #request(
-    sub: Subscription,
-    kind: Request["kind"],
-    recoveryRequests = this.#recoveryRequests,
-  ): void {
-    if (!this.#subscriptions.has(sub.view.subId)) return;
-    const retryAt = (this.#restoringConnection || recoveryRequests) &&
-        kind === "subscribe"
+  /** Helper for applying deliveries, which fences events while plans reload. */
+  #reloadPlans(reloads: Map<string, Set<number>>): void {
+    const affected = new Set<Subscription>();
+    for (const [space, owners] of reloads) {
+      let waiting = this.#reloadingSpaces.get(space);
+      if (!waiting) this.#reloadingSpaces.set(space, waiting = new Set());
+      for (const [subId, sub] of this.#subscriptions) {
+        if (sub.view.space !== space && !owners.has(subId)) continue;
+        waiting.add(subId);
+        affected.add(sub);
+      }
+    }
+    if (this.#restoringConnection || !this.#connected) return;
+    for (const sub of affected) this.#request(sub, "subscribe");
+  }
+
+  /** Helper for completing recovery, which releases a view from the fences. */
+  #finishBaseline(sub: Subscription, unmounted = false): void {
+    const subId = sub.view.subId;
+    for (const [space, waiting] of this.#reloadingSpaces) {
+      if (waiting.delete(subId) && waiting.size === 0) {
+        this.#reloadingSpaces.delete(space);
+      }
+    }
+    this.#recoveryReplies.delete(subId);
+    if (this.#recoveringSubs.delete(subId) && !this.#recoveringSubs.size) {
+      // An unmount has no reply to anchor the sequence after skipped frames.
+      if (unmounted && this.#discardedRecoverySeq > this.#lastSeq) {
+        this.#lastSeq = this.#discardedRecoverySeq;
+      }
+      for (const active of this.#subscriptions.values()) {
+        this.#syncWindow(active);
+      }
+    }
+  }
+
+  #request(sub: Subscription, kind: Request["kind"]): void {
+    const subId = sub.view.subId;
+    if (this.#closing || !this.#subscriptions.has(subId)) return;
+    const retryAt = kind === "subscribe" &&
+        (this.#restoringConnection || this.#recoveringSubs.has(subId))
       ? sub.retryAt
       : undefined;
     this.#cancelRequest(sub);
-    if (!this.#connected || (kind === "window" && this.#recoveryRequests)) {
+    if (!this.#connected) {
       this.#setLoading(sub, true);
       return;
     }
@@ -389,9 +527,8 @@ export class RowClientHost {
         includeChanges: sub.includeChanges,
         heldPlanHashes: this.#heldPlanHashes,
       }
-      : { kind, requestId, subId: sub.view.subId, window };
+      : { kind, requestId, subId, window };
     sub.request = request;
-    if (kind === "subscribe") recoveryRequests?.set(requestId, sub.view.subId);
     this.#setLoading(sub, true);
     if (sub.request !== request) return;
     if (retryAt !== undefined && retryAt > this.#clock.now()) {
@@ -407,6 +544,11 @@ export class RowClientHost {
     if (!sub || !request || request.requestId !== message.requestId) return;
     if (message.reason === "refused") {
       this.#cancelRequest(sub);
+      if (request.kind === "subscribe") {
+        sub.confirmedWindow = undefined;
+        this.#pending.retire(message.subId);
+        this.#finishBaseline(sub);
+      }
       this.#setLoading(sub, false);
       this.#options.onSubscriptionRefused?.(message.subId);
       return;
@@ -425,9 +567,7 @@ export class RowClientHost {
     const retry = () => {
       sub.cancelRetry = undefined;
       if (
-        sub.request !== request || !this.#connected ||
-        (this.#recoveryRequests &&
-          !this.#recoveryRequests.has(request.requestId))
+        sub.request !== request || !this.#connected || this.#closing
       ) {
         return;
       }
@@ -446,10 +586,21 @@ export class RowClientHost {
   }
 
   #completeRequest(sub: Subscription): void {
-    const window = sub.request?.window;
+    sub.confirmedWindow = sub.request?.window;
     this.#cancelRequest(sub);
-    if (window === sub.window) this.#setLoading(sub, false);
-    else this.#request(sub, "window");
+    this.#syncWindow(sub);
+  }
+
+  /** Helper for completing requests, which sends a deferred window change. */
+  #syncWindow(sub: Subscription): void {
+    if (sub.request?.kind === "subscribe" || !sub.confirmedWindow) return;
+    if (sub.confirmedWindow === sub.window && !sub.request) {
+      this.#setLoading(sub, false);
+    } else if (
+      !this.#recoveringSubs.size && sub.request?.window !== sub.window
+    ) {
+      this.#request(sub, "window");
+    }
   }
 
   #cancelRequest(sub: Subscription, preserveRetry = false): void {
@@ -474,11 +625,11 @@ export class RowClientHost {
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
     if (
-      !this.#connected || this.#closing || this.#recoveryRequests ||
+      !this.#connected || this.#closing || this.#recoveringSubs.size ||
       this.#restoringConnection
     ) return;
     const now = this.#clock.now();
-    const retryAt = this.#pending.flush(now, (bytes) => {
+    const retryAt = this.#pending.flush(now, this.#reloadingSpaces, (bytes) => {
       return this.#options.transport.send(bytes);
     });
     if (retryAt !== undefined) {
@@ -490,7 +641,7 @@ export class RowClientHost {
 
   #requestPaint(): void {
     if (
-      this.#closing || this.#recoveryRequests || !this.#dirty ||
+      this.#closing || this.#recoveringSubs.size || !this.#dirty ||
       this.#cancelFrame || this.#tickQueued
     ) return;
     this.#cancelFrame = this.#scheduler.requestFrame(() => {
@@ -498,7 +649,7 @@ export class RowClientHost {
       this.#tickQueued = true;
       this.#enqueue(() => {
         this.#tickQueued = false;
-        if (this.#recoveryRequests) return;
+        if (this.#recoveringSubs.size) return;
         this.#dirty = false;
         const { core, codec } = this.#options;
         const now = this.#clock.now();
@@ -535,8 +686,14 @@ export class RowClientHost {
     receive(result);
   }
 
-  #enqueue(run: Job["run"], connectionScoped = false): void {
-    this.#queue.push({ run, connectionScoped });
+  #enqueue(
+    run: Job["run"],
+    connectionScoped = false,
+    deliveryBytes = 0,
+  ): void {
+    if (this.#closing) return;
+    this.#queuedDeliveryBytes += deliveryBytes;
+    this.#queue.push({ run, connectionScoped, deliveryBytes });
     if (!this.#running) this.#drain();
   }
 
@@ -544,6 +701,7 @@ export class RowClientHost {
     this.#running = true;
     let job: Job | undefined;
     while ((job = this.#queue.shift()) !== undefined) {
+      this.#queuedDeliveryBytes -= job.deliveryBytes;
       try {
         const result = job.run();
         if (result instanceof Promise) {
