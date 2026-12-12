@@ -3,8 +3,9 @@
  * "Reaping a deleted space"): the store is reduced to the deletion commit and
  * what that commit needs to stand, so the space goes on refusing every
  * principal as deleted, under the same `aclRevision`, and its DID never again
- * has no history. It runs offline, against a copy of the space's backup, and
- * never writes that copy: it writes a fresh result beside it.
+ * has no history, and to the space's root delegation, if it records one, so
+ * that its key stays retired. It runs offline, against a copy of the space's
+ * backup, and never writes that copy: it writes a fresh result beside it.
  */
 
 import { Database } from "@db/sqlite";

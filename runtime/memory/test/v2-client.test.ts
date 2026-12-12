@@ -641,7 +641,7 @@ const sessionOpenAnswering = (
 };
 
 test("memory v2 client keeps what an admitted open reports of the space's key, and nothing when it reports none", async () => {
-  for (const spaceKey of ["retired", "person", undefined] as const) {
+  for (const spaceKey of ["retired", "person", "active", undefined] as const) {
     const client = await connect({
       transport: sessionOpenAnswering({
         ok: {

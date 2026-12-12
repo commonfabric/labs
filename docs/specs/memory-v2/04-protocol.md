@@ -680,9 +680,10 @@ interface SessionOpenResult {
   spaceKind?: string;
   // To a service or delegating principal only: "retired" when the space's
   // own key is retired (section 4.5.1), "person" when it is a person's for
-  // good, so that another server can ask the one holding a key's space. A
-  // refusal of the open carries it too.
-  spaceKey?: "retired" | "person";
+  // good, and "active" otherwise, so that another server can ask the one
+  // holding a key's space. A refusal of the open carries it too, and a
+  // deleted space's refusal carries it for every opener.
+  spaceKey?: "retired" | "person" | "active";
   // The redemption of the invitation the open carried.
   invite?: {
     outcome: "redeemed" | "already-redeemed";

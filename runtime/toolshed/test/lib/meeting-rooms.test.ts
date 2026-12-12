@@ -294,6 +294,13 @@ describe("meeting-rooms", () => {
         rooms().ensure(space, { ...proposal(), candidate: { space } }),
       ).rejects.toThrow(MeetingRoomError);
       expect(allocations()).toHaveLength(0);
+      // Nor is a room created for it: the key is refused before any space.
+      const created = candidates.length;
+      await expect(rooms().ensure(space, proposal())).rejects.toThrow(
+        MeetingRoomError,
+      );
+      expect(candidates).toHaveLength(created);
+      expect(allocations()).toHaveLength(0);
     });
 
     it("propagates unreadable allocation storage without creating a space", async () => {

@@ -193,6 +193,13 @@ describe("storage-self-owned-space", () => {
       expect(await aclOf(space)).toEqual({ [owner.did()]: "OWNER" });
     });
 
+    it("returns the ordinary space it landed whose access list does not admit its creator", async () => {
+      const space = await losingManager(true).createSpace({
+        [other.did()]: "OWNER",
+      });
+      expect(await aclOf(space)).toEqual({ [other.did()]: "OWNER" });
+    });
+
     it("throws the loss when the genesis did not land", async () => {
       await expect(
         losingManager(false).createSelfOwnedSpace({ delegateTo: owner.did() }),
@@ -200,10 +207,13 @@ describe("storage-self-owned-space", () => {
       await expect(
         losingManager(false).createSpace({ [owner.did()]: "OWNER" }),
       ).rejects.toThrow("the connection was lost");
+      await expect(
+        losingManager(false).createSpace({ [other.did()]: "OWNER" }),
+      ).rejects.toThrow("the connection was lost");
     });
   });
 
-  it("reports what the server knows of a space's key to a delegating principal: retired for a profile, a person's for a Home, nothing for a space with no history", async () => {
+  it("reports what the server knows of a space's key to a delegating principal: retired for a profile, a person's for a Home, active for a space with no history", async () => {
     const delegating = StandaloneMemoryServer.start({
       namesInstances: namesInstancesByDefault,
       acl: { mode: "enforce", delegatingDids: [owner.did()] },
@@ -231,7 +241,25 @@ describe("storage-self-owned-space", () => {
 
     expect(
       await manager.spaceKeyStanding((await Identity.generate()).did()),
-    ).toBeUndefined();
+    ).toBe("active");
+
+    // A principal the server does not answer learns that it was not told,
+    // refused the space or admitted to it.
+    const stranger = StorageManager.open({
+      as: other,
+      memoryHost: delegating.url,
+    });
+    cleanups.push(() => stranger.close());
+    await expect(stranger.spaceKeyStanding(space)).rejects.toThrow(
+      "lacks READ",
+    );
+    const open = await manager.createSpace({
+      [owner.did()]: "OWNER",
+      "*": "READ",
+    });
+    await expect(stranger.spaceKeyStanding(open)).rejects.toThrow(
+      "says nothing of its key",
+    );
   });
 
   it("throws a failure to ask about a space's key other than the server's refusal", async () => {

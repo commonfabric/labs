@@ -1336,8 +1336,7 @@ export type SessionOpenResult = {
    * What the server holding the space knows of its own key, told to a
    * service or delegating principal, so that another memory server can ask
    * it (`docs/specs/profile-delegation.md`, "The root delegation is
-   * recorded"). Absent when the key is neither retired nor a person's for
-   * good, as before the space has history, or for any other opener.
+   * recorded"). Absent for any other opener.
    */
   spaceKey?: SpaceKeyStanding;
 
@@ -3188,7 +3187,8 @@ export type V2Error = {
   /**
    * On a refusal of a `session.open` a service or delegating principal made,
    * what `SessionOpenResult.spaceKey` would have said, so that a memory
-   * server learns it even of a space it may not read.
+   * server learns it even of a space it may not read. A deleted space's
+   * refusal, which precedes authentication, carries it for every opener.
    */
   spaceKey?: SpaceKeyStanding;
 };
@@ -3199,14 +3199,16 @@ export type V2Error = {
  * signs nothing but the space's root delegation, and `"person"` when the key
  * is a person's for good: the space's genesis made it its own OWNER, and the
  * space declares no kind and records no root delegation, none of which ever
- * changes.
+ * changes. `"active"` is any other key: it is not retired now and may come to
+ * be, as before its space has history.
  */
-export type SpaceKeyStanding = "retired" | "person";
+export type SpaceKeyStanding = "retired" | "person" | "active";
 
 /** Whether `value` is a {@link SpaceKeyStanding}. */
 export const isSpaceKeyStanding = (
   value: unknown,
-): value is SpaceKeyStanding => value === "retired" || value === "person";
+): value is SpaceKeyStanding =>
+  value === "retired" || value === "person" || value === "active";
 
 export type V2Result<Value> = { ok: Value } | { error: V2Error };
 

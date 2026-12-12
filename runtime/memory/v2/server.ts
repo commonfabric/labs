@@ -1131,7 +1131,7 @@ type AclState =
   | { kind: "invalid" }
   /** The space is deleted: its ACL document holds a deletion tombstone,
    * stored at `seq` (INV-15). */
-  | { kind: "deleted"; seq: number }
+  | { kind: "deleted"; seq: number; by: string }
   | { kind: "valid"; acl: Record<string, Capability | undefined> };
 
 /** The access list `engine` stores for `space`, classified. */
@@ -1142,7 +1142,9 @@ const readAclState = (engine: Engine.Engine, space: string): AclState => {
   // tombstone as public would turn deletion into an authorization bypass.
   if (state.document === null) return { kind: "invalid" };
   const acl = state.document.value;
-  if (isDeletionTombstone(acl)) return { kind: "deleted", seq: state.seq };
+  if (isDeletionTombstone(acl)) {
+    return { kind: "deleted", seq: state.seq, by: acl.deleted.by };
+  }
   if (!isACL(acl)) return { kind: "invalid" };
   const byPrincipal = acl as Record<string, Capability | undefined>;
   if (!hasConcreteOwner(byPrincipal)) return { kind: "invalid" };
@@ -4471,7 +4473,7 @@ export class Server {
        */
       spaceKeyStandingElsewhere?: (
         space: string,
-      ) => Promise<SpaceKeyStanding | undefined>;
+      ) => Promise<SpaceKeyStanding>;
       /**
        * Mode A: refuse missing ACLs and implicit legacy grants. A space with
        * no history admits only its own DID, to write its genesis ACL, and an
@@ -5095,7 +5097,8 @@ export class Server {
    * either its access list makes its own DID OWNER, as a Home's does, or its
    * genesis did, so that a Home's user who later hands ownership to someone
    * else keeps their key, or it has no access list, as a space older than
-   * access lists has not. Any other space's key exists to sign its genesis
+   * access lists has not, or the space's own identity deleted it, as only a
+   * Home's does, which outlives the genesis a reap removes. Any other space's key exists to sign its genesis
    * commit and, for a space that owns itself, its root delegation.
    */
   #ownKeyIsPerson(engine: Engine.Engine, space: string): boolean {
@@ -5103,6 +5106,7 @@ export class Server {
     return Engine.serverSeq(engine) > 0 &&
       (state.kind === "missing" ||
         (state.kind === "valid" && state.acl[space] === "OWNER") ||
+        (state.kind === "deleted" && state.by === space) ||
         genesisAclNamesSpaceOwner(engine, space)) &&
       !ownsItselfByDelegation(engine, this.#spaceKindOf(engine));
   }
@@ -5113,10 +5117,18 @@ export class Server {
    * ({@link #ownKeyIsPerson}). A session or delegation that key signs is
    * refused ({@link #retiredKeyRefusal}), and a check outside the memory
    * server of a caller asks this of the caller's DID. A space with no store
-   * has no history.
+   * has no history. Where another server holds `space`, it is asked only
+   * when `askElsewhere`: for a key the access list in question names, as
+   * {@link #retiredKeyRefusal} asks, since a grant to no one in particular is
+   * everyone's anyway.
+   *
+   * @throws When the server holding `space` cannot be asked.
    */
-  async spaceKeyRetired(space: string): Promise<boolean> {
-    return await this.#keyRetired(space, true);
+  async spaceKeyRetired(
+    space: string,
+    askElsewhere: boolean = true,
+  ): Promise<boolean> {
+    return await this.#keyRetired(space, askElsewhere);
   }
 
   /**
@@ -5142,19 +5154,18 @@ export class Server {
 
   /**
    * What this server knows of `space`'s own key (`SpaceKeyStanding`), against
-   * the engine open for it, or `undefined` when the key is neither retired
-   * nor a person's for good.
+   * the engine open for it.
    */
   #spaceKeyStanding(
     engine: Engine.Engine,
     space: string,
-  ): SpaceKeyStanding | undefined {
+  ): SpaceKeyStanding {
     if (this.#spaceKeyRetiredIn(engine, space)) return "retired";
     return this.#aclMode() !== "off" && Engine.serverSeq(engine) > 0 &&
         genesisAclNamesSpaceOwner(engine, space) &&
         !ownsItselfByDelegation(engine, this.#spaceKindOf(engine))
       ? "person"
-      : undefined;
+      : "active";
   }
 
   /**
@@ -5959,6 +5970,7 @@ export class Server {
       this.#bindToNewOwner(session, engine);
     }
     this.#revokeDeauthorizedSessions(engine, space, writerSessionId);
+    this.#revokeRetiredKeySessionsElsewhere(engine, space);
     this.#noticeAdmissions(engine, space);
     // A space that rests on `space` may hold an instance of an actor the
     // list no longer grants, so each pulls again before it rests on.
@@ -5986,6 +5998,33 @@ export class Server {
       sessionId: "invite-service",
       writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
     });
+  }
+
+  /**
+   * Revokes the sessions `space`'s key opened as itself in the other spaces
+   * this server holds, once the space's genesis has retired that key: they
+   * were admitted before the key was retired, and it now signs nothing. The
+   * key's sessions on `space` itself are {@link #revokeDeauthorizedSessions}'s.
+   */
+  #revokeRetiredKeySessionsElsewhere(
+    engine: Engine.Engine,
+    space: string,
+  ): void {
+    if (!this.#spaceKeyRetiredIn(engine, space)) return;
+    for (const session of this.#sessions.sessionsForPrincipal(space)) {
+      if (
+        session.space === space || session.capabilityPrincipal !== undefined ||
+        session.actingPrincipal !== undefined
+      ) continue;
+      this.#sessions.remove(session.space, session.id);
+      if (session.ownerConnectionId !== null) {
+        this.#connections.get(session.ownerConnectionId)?.revokeSession(
+          session.space,
+          session.id,
+          "unauthorized",
+        );
+      }
+    }
   }
 
   /**
@@ -7827,7 +7866,14 @@ export class Server {
       if (deleted !== null) {
         // Any session still open on the space learns of the deletion too.
         this.noticeDeletedSpace(message.space);
-        return respondTypedError<SessionOpenResult>(message.requestId, deleted);
+        // Nobody is authenticated yet, so the space's key is told to anyone.
+        return respondTypedError<SessionOpenResult>(message.requestId, {
+          ...deleted,
+          spaceKey: this.#spaceKeyStanding(
+            await this.#openEngine(message.space),
+            message.space,
+          ),
+        });
       }
       // An open naming a principal rests on the connection's authentication
       // of it, and uses no challenge.
@@ -7887,6 +7933,10 @@ export class Server {
           );
         }
       }
+      // A server asking about the space's key is told, admitted or not.
+      const toldOfSpaceKey = principal !== undefined &&
+        (this.#isServicePrincipal(principal) ||
+          this.#isDelegatingPrincipal(principal));
       // Mode A: a DID with no store here names a space nobody has created
       // here. Its own key may create it, and so may a delegating principal's
       // owner-bound open: a serving runtime that reaches the space before
@@ -7906,7 +7956,11 @@ export class Server {
             this.#isDelegatingPrincipal(principal))) ||
           this.options.createsSpace?.(message.space) === false)
       ) {
-        throw authorizationError("Routed memory request denied");
+        // A space with no store has no history, so its key is not retired.
+        return respondTypedError<SessionOpenResult>(message.requestId, {
+          ...toError("AuthorizationError", "Routed memory request denied"),
+          ...(toldOfSpaceKey ? { spaceKey: "active" as const } : {}),
+        });
       }
       const engine = await this.#openEngine(message.space);
       if (!connection.allowsRoutedOpen(message.space, named)) {
@@ -8038,10 +8092,7 @@ export class Server {
         }
         redemption = redeemed.receipt;
       }
-      // Told to a server asking about the space's key, admitted or not.
-      const spaceKey = principal !== undefined &&
-          (this.#isServicePrincipal(principal) ||
-            this.#isDelegatingPrincipal(principal))
+      const spaceKey = toldOfSpaceKey
         ? this.#spaceKeyStanding(engine, message.space)
         : undefined;
       const deny = this.#authorizeMessageWithEngine(

@@ -22,7 +22,8 @@ export default createIngestChannelsRouter({
     .map((did) => did.trim())
     .filter((did) => did.length > 0),
   hostsSpace: hostsSpaceInStore(memoryEngineStoreUrl),
-  spaceKeyRetired: (did) => memoryServer.spaceKeyRetired(did),
+  spaceKeyRetired: (did, askElsewhere) =>
+    memoryServer.spaceKeyRetired(did, askElsewhere),
   aclMode: env.MEMORY_ACL_MODE,
   apiUrl: env.API_URL,
   // Absent where Gmail push is off, and a mint carrying a proof is then

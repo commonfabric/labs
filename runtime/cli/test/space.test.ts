@@ -1262,6 +1262,19 @@ describe("cf space record-roots", () => {
         recorded: [],
         found: 3,
       });
+      // A run whose result could not be written records nothing.
+      for (
+        const [out, reason] of [
+          [`${root}/1`, "--out never overwrites"],
+          [`${root}/nowhere/3`, "is not in a directory that exists"],
+        ]
+      ) {
+        const unwritable = await cf(
+          argv`space record-roots ${profiles} --in ${root}/2 --out ${out} --before-cut-over`,
+        );
+        expect(unwritable.code).not.toBe(0);
+        expect(text(unwritable.stderr)).toContain(reason);
+      }
       // A run not told the deployment is before cut-over records nothing.
       const unstated = await cf(
         argv`space record-roots ${profiles} --in ${root}/2 --json`,

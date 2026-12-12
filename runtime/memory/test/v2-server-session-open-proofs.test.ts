@@ -5,6 +5,7 @@
  */
 
 import { expect } from "@std/expect";
+import { toFileUrl } from "@std/path";
 import type { FabricValue } from "@commonfabric/api";
 
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
@@ -19,6 +20,8 @@ import {
   createInviteCredentials,
   inviteCodeVerifier,
 } from "../space-invites.ts";
+import { spaceStorePath } from "../v2/dump.ts";
+import { reapStore } from "../v2/reap.ts";
 import { Server } from "../v2/server.ts";
 import {
   encodeMemoryBoundary,
@@ -33,6 +36,7 @@ import {
   type SessionOpenAuthMetadata,
   type SessionOpenResult,
   type SessionSync,
+  type SpaceKeyStanding,
 } from "../v2.ts";
 import { alice, bob, mallory, space } from "./principal.ts";
 
@@ -1321,10 +1325,94 @@ describe("v2-server-session-open-proofs", () => {
       }
     });
 
+    it("tells a delegating principal that the key of a space with no history is active, where a space with no store is refused, and tells no one else", async () => {
+      const server = new Server({
+        store: new URL("memory://space-key-told-unborn"),
+        authorizeSessionOpen: (message) => {
+          const iss = message.invocation?.iss;
+          return typeof iss === "string" ? iss : undefined;
+        },
+        sessionOpenAuth: { audience: TEST_AUDIENCE },
+        acl: { mode: "enforce", delegatingDids: [bob.did()] },
+        requireExplicitAcl: true,
+      });
+      try {
+        const asked = await opensWith(server, bob.did(), []);
+        expect(asked.error).toEqual({
+          name: "AuthorizationError",
+          message: "Routed memory request denied",
+          spaceKey: "active",
+        });
+        expect((await opensWith(server, mallory.did(), [])).error).toEqual({
+          name: "AuthorizationError",
+          message: "Routed memory request denied",
+        });
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("keeps the key of a person who deleted their Home, before and after its store is reaped, and tells of it in the deletion's refusal", async () => {
+      const directory = await Deno.makeTempDir({ prefix: "space-key-reaped-" });
+      const store = `${toFileUrl(directory)}/`;
+      const acl = { mode: "enforce", delegations: true } as const;
+      const standing = async (server: Server) => ({
+        retired: await server.spaceKeyRetired(space.did()),
+        told: (await opensWith(server, mallory.did(), [])).error?.spaceKey,
+      });
+      try {
+        const first = createServer(store, acl);
+        try {
+          await initializeSelfOwnedSpace(first);
+          const home = await connect(first);
+          const opened = await openSession(home, space.did());
+          expectExists(opened.ok, opened.error?.message);
+          expectExists(
+            (await transactSet(
+              home,
+              opened.ok.sessionId,
+              `of:${space.did()}`,
+              { deleted: { by: space.did() } },
+              1,
+            )).ok,
+          );
+          expect(await standing(first)).toEqual({
+            retired: false,
+            told: "person",
+          });
+        } finally {
+          await first.close();
+        }
+        const path = spaceStorePath(new URL(store), space.did());
+        expectExists(path);
+        const out = `${directory}/reaped.sqlite`;
+        await reapStore({ store: path, out });
+        for (const log of ["-wal", "-shm"]) {
+          await Deno.remove(`${path}${log}`).catch((error) => {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          });
+        }
+        await Deno.rename(out, path);
+
+        const second = createServer(store, acl);
+        try {
+          // The genesis that made the key a person's for good is gone.
+          expect(await standing(second)).toEqual({
+            retired: false,
+            told: "active",
+          });
+        } finally {
+          await second.close();
+        }
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
     it("asks the server holding a named principal's space what its key is, refusing a retired one and remembering a person's", async () => {
       const carol = await Identity.fromPassphrase("space-key-carol");
       const asked: string[] = [];
-      const standings = new Map<string, "retired" | "person">([
+      const standings = new Map<string, SpaceKeyStanding>([
         [alice.did(), "person"],
         [mallory.did(), "retired"],
       ]);
@@ -1346,7 +1434,7 @@ describe("v2-server-session-open-proofs", () => {
           if (did === carol.did()) {
             return Promise.reject(new Error("its server is unreachable"));
           }
-          return Promise.resolve(standings.get(did));
+          return Promise.resolve(standings.get(did) ?? "active");
         },
       });
       try {
@@ -1388,6 +1476,51 @@ describe("v2-server-session-open-proofs", () => {
         expect(asked.filter((did) => did === alice.did())).toHaveLength(1);
         expect(asked.filter((did) => did === mallory.did())).toHaveLength(2);
         expect(asked).not.toContain(bob.did());
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("revokes a session the space's key opened in another space once the space's genesis retires it, and keeps a person's", async () => {
+      const server = createServer("memory://space-key-elsewhere", {
+        mode: "enforce",
+        delegations: true,
+      });
+      try {
+        // Alice's space admits the space's key, and bob's, as readers.
+        const owner = await connect(server);
+        expectExists(
+          (await openSession(owner, alice.did(), [], {}, alice.did())).ok,
+        );
+        expectExists(
+          (await transactSet(
+            owner,
+            (await openSession(owner, alice.did(), [], {}, alice.did())).ok!
+              .sessionId,
+            `of:${alice.did()}`,
+            {
+              [alice.did()]: "OWNER",
+              [space.did()]: "READ",
+              [bob.did()]: "READ",
+            },
+            1,
+            {},
+            alice.did(),
+          )).ok,
+        );
+        const keyThere = await connect(server);
+        expectExists(
+          (await openSession(keyThere, space.did(), [], {}, alice.did())).ok,
+        );
+        const bobThere = await connect(server);
+        expectExists(
+          (await openSession(bobThere, bob.did(), [], {}, alice.did())).ok,
+        );
+
+        await initializeKindedSelfOwnedSpace(server, "profile");
+
+        expect(shiftMessage(keyThere.messages).type).toBe("session/revoked");
+        expect(bobThere.messages).toEqual([]);
       } finally {
         await server.close();
       }

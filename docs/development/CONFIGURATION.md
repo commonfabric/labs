@@ -196,9 +196,10 @@ Retracted, malformed, and ownerless ACLs fail closed.
 Creating a space writes its genesis document in a session authenticated as a
 key generated for that one commit: `{ [creator]: "OWNER" }` together with any
 grants the creator chose, so a new space is private to its creator unless it
-asked otherwise. After genesis the server refuses a session that space's own
-key signs, since that key is not a person's. A Home space's first open writes
-`{ [user]: "OWNER" }`. The space's owner shares it afterwards with `cf acl set`, and
+asked otherwise. After genesis the server refuses a session that generated key
+signs, since it is no person's identity. A Home space's first open writes
+`{ [user]: "OWNER" }`, and its key, being its user's identity, goes on signing.
+The space's owner shares it afterwards with `cf acl set`, and
 `cf acl set ANYONE WRITE` opens it to every authenticated principal. Legacy
 named spaces carry `"*": "WRITE"` in their genesis document, and
 `cf acl remove ANYONE` closes one (see

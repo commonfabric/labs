@@ -28,7 +28,7 @@
 // snapshot across operators).
 
 import { Command, ValidationError } from "@cliffy/command";
-import { basename, dirname, toFileUrl } from "@std/path";
+import { basename, dirname, resolve, toFileUrl } from "@std/path";
 import {
   configuredStorePath,
   resolveMemoryEngineStoreRootUrl,
@@ -995,6 +995,12 @@ export const space = new Command()
           "give --before-cut-over to state that the deployment has not passed it",
       );
     }
+    // Checked before anything is recorded, so that a run whose result cannot
+    // be written records nothing it could not report.
+    const unwritable = options.out === undefined
+      ? undefined
+      : newFileProblem(options.out);
+    if (unwritable !== undefined) throw new ValidationError(unwritable);
     const inputs = (options.in ?? []).map((path) => {
       const bytes = Deno.readFileSync(path);
       let value: DagCborValue;
@@ -1059,3 +1065,22 @@ export const space = new Command()
     buildRecreateRootCommand("space recreate-root"),
   )
   .command("invite", buildSpaceInviteCommand());
+
+/**
+ * Why a new file cannot be written at `path`, which `cf space record-roots
+ * --out` names, or `undefined` when one can.
+ */
+function newFileProblem(path: string): string | undefined {
+  try {
+    Deno.lstatSync(path);
+    return `${path} exists, and --out never overwrites`;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  try {
+    if (Deno.statSync(dirname(resolve(path))).isDirectory) return undefined;
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+  }
+  return `${path} is not in a directory that exists`;
+}

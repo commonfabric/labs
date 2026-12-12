@@ -58,12 +58,12 @@ export function genesisAclNamesSpaceOwner(
  * rather than through its own key, where its access list makes its own DID
  * OWNER: it declares a kind, as a profile does, or its store records a root
  * delegation (`docs/specs/profile-delegation.md`). Such a space is no Home,
- * and its key is no person's. `kind` is the kind the space declares, for a
- * caller that has read it already.
+ * and its key is no person's. `kind` is the kind the space declares
+ * (`readSpaceKind`), or `undefined` where it declares none.
  */
 export function ownsItselfByDelegation(
   engine: Engine,
-  kind: string | undefined = readSpaceKind(engine),
+  kind: string | undefined,
 ): boolean {
   return kind !== undefined || recordedRootDelegation(engine) !== undefined;
 }

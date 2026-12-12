@@ -100,7 +100,7 @@ describe("memory", () => {
   });
 
   describe("spaceKeyStandingElsewhere()", () => {
-    it("throws until an asker is set, then answers a DID through it and nothing for a space that is no DID", async () => {
+    it("throws until an asker is set, then answers a DID through it and `active` for a space that is no DID", async () => {
       // One test, since the asker, once set, stays set for the process.
       const space = (await Identity.generate()).did();
       expect(() => spaceKeyStandingElsewhere(space)).toThrow(
@@ -113,7 +113,7 @@ describe("memory", () => {
         return Promise.resolve("retired");
       });
       expect(await spaceKeyStandingElsewhere(space)).toBe("retired");
-      expect(await spaceKeyStandingElsewhere("not-a-did")).toBeUndefined();
+      expect(await spaceKeyStandingElsewhere("not-a-did")).toBe("active");
       expect(asked).toEqual([space]);
     });
   });

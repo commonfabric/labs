@@ -318,30 +318,30 @@ export { memoryEngineStoreUrl };
  * given here when it starts. Until then, such a question fails.
  */
 let spaceKeyStandingAsker:
-  | ((space: MemorySpace) => Promise<SpaceKeyStanding | undefined>)
+  | ((space: MemorySpace) => Promise<SpaceKeyStanding>)
   | undefined;
 
 /**
  * What the toolshed holding `space` knows of its key, asked through the
- * asker {@link askSpaceKeyStandingWith} set; `undefined` for a space that is
- * no DID, which names no key.
+ * asker {@link askSpaceKeyStandingWith} set; `"active"` for a space that is
+ * no DID, which names no key that could be retired.
  *
  * @throws Until an asker is set.
  */
 export function spaceKeyStandingElsewhere(
   space: string,
-): Promise<SpaceKeyStanding | undefined> {
+): Promise<SpaceKeyStanding> {
   if (spaceKeyStandingAsker === undefined) {
     throw new Error("This toolshed cannot yet ask another about a space's key");
   }
   return isDID(space)
     ? spaceKeyStandingAsker(space)
-    : Promise.resolve(undefined);
+    : Promise.resolve("active");
 }
 
 /** Sets how this toolshed asks another about a space's key. */
 export function askSpaceKeyStandingWith(
-  asker: (space: MemorySpace) => Promise<SpaceKeyStanding | undefined>,
+  asker: (space: MemorySpace) => Promise<SpaceKeyStanding>,
 ): void {
   spaceKeyStandingAsker = asker;
 }

@@ -2621,7 +2621,9 @@ export class StorageManager implements IStorageManager {
 
   /**
    * Whether `space` has history, as a session this manager opens on it now
-   * finds it. A space the session is refused is taken to have none.
+   * finds it. A refusal that its stored access list decided, which carries the
+   * list's `aclRevision`, is history too, since a space's genesis is what
+   * writes the first list. Any other failure to open it is taken for none.
    */
   async #hasHistory(space: MemorySpace): Promise<boolean> {
     let opened: OpenedSpaceSession;
@@ -2630,8 +2632,9 @@ export class StorageManager implements IStorageManager {
         sessionId: crypto.randomUUID(),
         ...this.#sessionDescriptorFields(space),
       });
-    } catch {
-      return false;
+    } catch (error) {
+      return error instanceof Error &&
+        authorizationMarkersOf(error).aclRevision !== undefined;
     }
     try {
       return opened.session.serverSeq > 0;
@@ -3003,7 +3006,7 @@ export class StorageManager implements IStorageManager {
   /** @inheritDoc */
   async spaceKeyStanding(
     space: MemorySpace,
-  ): Promise<SpaceKeyStanding | undefined> {
+  ): Promise<SpaceKeyStanding> {
     let opened: OpenedSpaceSession;
     try {
       // No binding or declaration: the open only asks, and creates nothing.
@@ -3011,14 +3014,18 @@ export class StorageManager implements IStorageManager {
         sessionId: crypto.randomUUID(),
       });
     } catch (error) {
-      if (!(error instanceof Error) || error.name !== "AuthorizationError") {
-        throw error;
-      }
-      const told = Reflect.get(error, "spaceKey");
-      return isSpaceKeyStanding(told) ? told : undefined;
+      const told = error instanceof Error
+        ? Reflect.get(error, "spaceKey")
+        : undefined;
+      if (isSpaceKeyStanding(told)) return told;
+      throw error;
     }
     try {
-      return opened.session.spaceKey;
+      const told = opened.session.spaceKey;
+      if (told === undefined) {
+        throw new Error(`The server holding ${space} says nothing of its key`);
+      }
+      return told;
     } finally {
       await opened.client.close();
     }

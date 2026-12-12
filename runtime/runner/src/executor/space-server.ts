@@ -62,6 +62,7 @@ import * as Engine from "@commonfabric/memory/v2/engine";
 import {
   ownsItselfByDelegation,
   readGenesisRoot,
+  readSpaceKind,
 } from "@commonfabric/memory/v2/genesis-root";
 import type { OutboxAppendRow } from "@commonfabric/memory/v2/execution-outbox";
 import type {
@@ -8665,7 +8666,8 @@ export class SpaceServer implements TransactionSealDestination {
         // userIdentityDID is the SERVICE DID; and a space that owns itself
         // through a delegation, a profile among them, is not a home
         // (docs/specs/profile-delegation.md).
-        isHomeSpace: owner === space && !ownsItselfByDelegation(engine),
+        isHomeSpace: owner === space &&
+          !ownsItselfByDelegation(engine, readSpaceKind(engine)),
         genesisRoot: readGenesisRoot(engine),
         stampCreationTx: (tx) => {
           runtime.stampServerRun(tx, {

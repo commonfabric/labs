@@ -121,7 +121,7 @@ export interface ControlDeps {
   hostsSpace: (space: string) => boolean;
 
   /** See `SpaceAuthorityDeps.spaceKeyRetired`. */
-  spaceKeyRetired: (did: string) => Promise<boolean>;
+  spaceKeyRetired: (did: string, askElsewhere: boolean) => Promise<boolean>;
 
   /** See SpaceAuthorityDeps.aclMode — gates the operator-write prediction only. */
   aclMode?: "off" | "observe" | "enforce";

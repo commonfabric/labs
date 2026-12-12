@@ -154,16 +154,18 @@ private key from its public key, anyone who knows the space's DID. So the
 server holds the key of every space whose key is not a person's identity to
 what it signed while it existed.
 
-A space's key is a person's identity where the space declares no kind, its
-store records no root delegation, and either its access list or the access
-list its genesis wrote makes the space's own DID OWNER, as a Home's does (its
-DID is its user's identity, and a user who later hands ownership to someone
-else keeps their key), or it has no access list, as a space older than access
-lists has not. Since a Home is recognized by its current access list,
-an owner who names a space's own DID OWNER makes that key a person's again, as
-any grant trusts the key it names. In every other space, once it has history,
-the key is **retired**, and the server holds it to that wherever it would act,
-in its own space or any other space the same server holds:
+A space's key is a person's identity where the space declares no kind, its store
+records no root delegation, and either its access list or the access list its
+genesis wrote makes the space's own DID OWNER, as a Home's does (its DID is its
+user's identity, and a user who later hands ownership to someone else keeps
+their key), or it has no access list, as a space older than access lists has
+not, or the space's own identity deleted it, as only a Home's does, so that the
+user keeps their key once the deleted Home's store is reaped. Since a Home is
+recognized by its current access list, an owner who names a space's own DID
+OWNER makes that key a person's again, as any grant trusts the key it names. In
+every other space, once it has history, the key is **retired**, and the server
+holds it to that wherever it would act, in its own space or any other space the
+same server holds:
 
 - a `session.open` signed by a retired key is refused, whatever an access
   list grants that key, and the session the key opened to commit its
@@ -232,19 +234,20 @@ webhooks, integrations, pattern deployment and meeting rooms, ask the memory
 server the same question (`Server.spaceKeyRetired`) and refuse a caller signing
 as a retired key.
 
-Only the server holding a key's space can tell whether the key is retired. In
-a deployment that spreads spaces across toolsheds (routed Mode A), a toolshed
-that meets a key whose space another toolshed holds, named by the access list
-of the space being opened or signing a delegation in its chain, asks that
-toolshed through its own runtime's connection to the space. The open it makes
-carries no binding and creates nothing. To a service or delegating principal,
-admitted or refused, the open reports `spaceKey`: `"retired"`, or `"person"`
-when the key is a person's for good, since the space's genesis made it its
-own OWNER and it declares no kind and records no root, none of which changes.
-A toolshed remembers the keys reported persons' and asks again about any
-other. A key the access list does not name holds only what everyone holds, so
-no toolshed is asked about it, and a question that cannot be answered refuses
-the open.
+Only the server holding a key's space can tell whether the key is retired. In a
+deployment that spreads spaces across toolsheds (routed Mode A), a toolshed that
+meets a key whose space another toolshed holds, named by the access list of the
+space being opened or signing a delegation in its chain, asks that toolshed
+through its own runtime's connection to the space. The open it makes carries no
+binding and creates nothing. To a service or delegating principal, admitted or
+refused, the open reports `spaceKey`: `"retired"`, or `"person"` when the key is
+a person's for good, since the space's genesis made it its own OWNER and it
+declares no kind and records no root, none of which changes, or `"active"` for
+any other key, as one whose space has no history yet. An answer that says
+nothing of the key is no answer: the question has failed. A toolshed remembers
+the keys reported persons' and asks again about any other. A key the access list
+does not name holds only what everyone holds, so no toolshed is asked about it,
+and a question that cannot be answered refuses the open.
 
 Whether a space that owns itself is a Home is decided in one place,
 `ownsItselfByDelegation` in `runtime/memory/v2/genesis-root.ts`: a space that

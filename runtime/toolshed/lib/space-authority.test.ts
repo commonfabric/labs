@@ -138,7 +138,8 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
     operatorDid: operator.did(),
     serviceDids: [] as readonly string[],
     hostsSpace: () => true,
-    spaceKeyRetired: (target: string) => server.spaceKeyRetired(target),
+    spaceKeyRetired: (target: string, askElsewhere: boolean) =>
+      server.spaceKeyRetired(target, askElsewhere),
   });
 
   beforeEach(async () => {
@@ -289,6 +290,52 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
       .toBe(true);
     expect((await authorizeSpaceWriter(deps(), home.did(), home.did())).ok)
       .toBe(true);
+  });
+
+  it("asks another toolshed about a caller's key only where the access list names the caller, and refuses a caller whose key it cannot learn about", async () => {
+    await genesisAcl(factory, spaceIdentity, {
+      [alice.did()]: "OWNER",
+      [operator.did()]: "WRITE",
+      "*": "WRITE",
+    });
+    const asked: [string, boolean][] = [];
+    const recording = {
+      ...deps(),
+      spaceKeyRetired: (target: string, askElsewhere: boolean) => {
+        asked.push([target, askElsewhere]);
+        return Promise.resolve(false);
+      },
+    };
+    expect((await authorizeSpaceWriter(recording, space, alice.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceWriter(recording, space, mallory.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceOwner(recording, space, alice.did())).ok)
+      .toBe(true);
+    expect(asked).toEqual([
+      [alice.did(), true],
+      [mallory.did(), false],
+      [alice.did(), true],
+    ]);
+
+    const failing = {
+      ...deps(),
+      spaceKeyRetired: () =>
+        Promise.reject(new Error("no route to the holder")),
+    };
+    for (
+      const denial of [
+        await authorizeSpaceWriter(failing, space, alice.did()),
+        await authorizeSpaceOwner(failing, space, alice.did()),
+      ]
+    ) {
+      assert(!denial.ok);
+      expect(denial.kind).toBe("not-owner");
+      expect(denial.logDetail).toContain(
+        "could not tell whether the caller's key is retired",
+      );
+      expect(denial.logDetail).toContain("no route to the holder");
+    }
   });
 
   it("admits an owner and a writer, and refuses a reader", async () => {

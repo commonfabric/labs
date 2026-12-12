@@ -189,6 +189,12 @@ export class MeetingRooms {
     request: MeetingRoomRequest,
     key: string,
   ): Promise<AllocationRow> {
+    // A retired space key signs nothing, so it is refused before a space is
+    // created for it. The room's access list names it as an owner, so
+    // another server holding its space is asked too.
+    if (await this.#server.spaceKeyRetired(principal)) {
+      throw new MeetingRoomError("not-owner");
+    }
     // A caller's candidate passed `isValidSpaceDid` when `ensure` parsed it.
     let space: string;
     if ("space" in request.candidate) {
@@ -198,10 +204,7 @@ export class MeetingRooms {
       if (!isValidSpaceDid(space)) throw new Error("Invalid created space DID");
     }
     const acl = await this.#server.readDocument(space, aclDocId(space));
-    if (
-      !isExplicitSpaceOwner(acl?.value, principal) ||
-      await this.#server.spaceKeyRetired(principal)
-    ) {
+    if (!isExplicitSpaceOwner(acl?.value, principal)) {
       throw new MeetingRoomError("not-owner");
     }
     await this.#server.flushSpace(space);
