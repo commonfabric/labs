@@ -7,14 +7,19 @@ if [[ $# != 1 ]]; then
   exit 2
 fi
 
-core=$(cd "$(dirname "$0")/.." && pwd)
+logical_core=$(cd "$(dirname "$0")/.." && pwd -L)
+core=$(cd "$logical_core" && pwd -P)
 target="$core/target/browser"
 (
   cd "$core"
-  # Keep caller locations relative to their source roots in the browser
-  # data segment. Cargo merges target flags with the workspace configuration.
+  # Cargo can pass either spelling of a source path to rustc. Map both
+  # before caller locations reach the browser data segment.
+  registry="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+  mkdir -p "$registry"
+  physical_registry=$(cd "$registry" && pwd -P)
   flags=()
-  for mapping in "$core=." "${CARGO_HOME:-$HOME/.cargo}/registry/src=registry"; do
+  for mapping in "$logical_core=." "$core=." \
+    "$registry=registry" "$physical_registry=registry"; do
     # Quote the path as a TOML string, including checkout paths with spaces.
     mapping=${mapping//\\/\\\\}
     mapping=${mapping//\"/\\\"}
