@@ -194,7 +194,8 @@ fn cased(mut chars: impl Iterator<Item = char>) -> bool {
 pub(crate) fn case(segment: &str, upper: bool, bytes: &mut Vec<u8>) {
     let table = if upper { &UPPER } else { &LOWER };
     let mut buffer = [0; 18];
-    for (offset, c) in segment.char_indices() {
+    let mut chars = segment.char_indices();
+    while let Some((offset, c)) = chars.next() {
         if c.is_ascii() {
             bytes.push(if upper {
                 c.to_ascii_uppercase()
@@ -203,8 +204,14 @@ pub(crate) fn case(segment: &str, upper: bool, bytes: &mut Vec<u8>) {
             } as u8);
         } else if !upper
             && c == 'Σ'
-            && cased(segment[..offset].chars().rev())
-            && !cased(segment[offset + c.len_utf8()..].chars())
+            && cased(
+                segment
+                    .get(..offset)
+                    .expect("scalar boundary")
+                    .chars()
+                    .rev(),
+            )
+            && !cased(chars.as_str().chars())
         {
             bytes.extend_from_slice("ς".as_bytes());
         } else if let Some(replacement) = table.get(c, None, &mut buffer) {

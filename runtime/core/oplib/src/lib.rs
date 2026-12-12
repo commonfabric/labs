@@ -32,6 +32,9 @@ pub mod search {
     pub use super::search_types::*;
     use super::{Fault, Fuel, text::Text};
 
+    /// Whether this build consumes materialized text documents.
+    pub const LOCAL_SCAN: bool = false;
+
     /// Refuses a local scan. Confirmed windows supply the results (SEARCH-35).
     pub fn search_text(
         _rows: &[Vec<Text>],

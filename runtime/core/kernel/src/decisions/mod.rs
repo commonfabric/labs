@@ -5,7 +5,10 @@ use super::{Atom, Clause, Confidentiality, IntegrityAtom, Label, Principal};
 /// Joins confidentiality by concatenating the two conjunctions.
 /// @spec 03-core-concepts.md §3.1.2 joinConfidentiality sha256:88d90dc528a9b95a9af8fdeab46bdc0bfa1547050fe4ca5585388b8a8e14edd6
 pub fn join_confidentiality(a: &[Clause], b: &[Clause]) -> Confidentiality {
-    a.iter().chain(b).cloned().collect()
+    let mut joined = Vec::with_capacity(a.len() + b.len());
+    joined.extend_from_slice(a);
+    joined.extend_from_slice(b);
+    joined
 }
 
 /// Retains hereditary integrity witnesses present in both operands.

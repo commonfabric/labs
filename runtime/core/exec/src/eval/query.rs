@@ -264,7 +264,7 @@ impl Read<'_, '_> {
             }
             params.push((parameter.id, (parameter, value)));
         }
-        let params: Params = params.into_iter().collect();
+        let params: Params = crate::table(params);
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
         }
@@ -404,7 +404,7 @@ impl Read<'_, '_> {
                 ));
             }
         }
-        Ok((rows, cursors.into_iter().collect()))
+        Ok((rows, crate::table(cursors)))
     }
 
     /// Keeps host reason scopes for verified consumers without explicit guard operands.
@@ -1985,7 +1985,7 @@ impl Evaluator<'_> {
             let value = self.query_parameter(query, parameter, &mut args, labels)?;
             params.push((parameter.id, (parameter, value)));
         }
-        let params: Params = params.into_iter().collect();
+        let params: Params = crate::table(params);
         let mut read = Read {
             evaluator: self,
             observation: output.existence.clone(),

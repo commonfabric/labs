@@ -4,14 +4,21 @@ use super::*;
 use kind::{BOOL, DECIMAL, INT, NUMBER};
 
 impl InstructionCheck<'_, '_, '_> {
-    /// Checks the operands in source order before the result. Fixed signatures
+    /// Checks operands in source order before the result. Fixed signatures
     /// have homogeneous operands and yield no reference origins.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn fixed(&self, operands: &[ValueId], input: u16, output: u16) -> Check<u128> {
-        for &id in operands {
+    fn fixed(
+        &self,
+        first: ValueId,
+        second: Option<ValueId>,
+        signature: &'static [u16; 2],
+    ) -> Check<u128> {
+        let &[input, output] = signature;
+        require(kind::accepts(self.ty(first)?, input), OperandType)?;
+        if let Some(id) = second {
             require(kind::accepts(self.ty(id)?, input), OperandType)?;
         }
-        require(kind::accepts(self.outcome()?, output), ResultType)?;
+        self.result_kind(output)?;
         Ok(0)
     }
 
@@ -33,29 +40,36 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
-            Operation::Not { value } => self.fixed(&[*value], BOOL, BOOL)?,
-            Operation::NumberNegate { value } => self.fixed(&[*value], NUMBER, NUMBER)?,
-            Operation::IntNegate { value } => self.fixed(&[*value], INT, INT)?,
-            Operation::OptionalIsSome { value } => self.fixed(&[*value], kind::OPTIONAL, BOOL)?,
-            Operation::UnionTag { value } => self.fixed(&[*value], kind::UNION, INT)?,
-            Operation::ArrayLen { array } => self.fixed(&[*array], kind::ARRAY, INT)?,
-            Operation::BoolEq { left, right } => self.fixed(&[*left, *right], BOOL, BOOL)?,
+            Operation::Not { value } => self.fixed(*value, None, &[BOOL, BOOL])?,
+            Operation::NumberNegate { value } => self.fixed(*value, None, &[NUMBER, NUMBER])?,
+            Operation::IntNegate { value } => self.fixed(*value, None, &[INT, INT])?,
+            Operation::OptionalIsSome { value } => {
+                self.fixed(*value, None, &[kind::OPTIONAL, BOOL])?
+            }
+            Operation::UnionTag { value } => self.fixed(*value, None, &[kind::UNION, INT])?,
+            Operation::ArrayLen { array } => self.fixed(*array, None, &[kind::ARRAY, INT])?,
+            Operation::ContextNumber { value } => {
+                self.fixed(*value, None, &[kind::DATE | kind::TIME, NUMBER])?
+            }
+            Operation::BoolEq { left, right } => self.fixed(*left, Some(*right), &[BOOL, BOOL])?,
             Operation::NumberArithmetic { left, right, .. } => {
-                self.fixed(&[*left, *right], NUMBER, NUMBER)?
+                self.fixed(*left, Some(*right), &[NUMBER, NUMBER])?
             }
             Operation::NumberCompare { left, right, .. } => {
-                self.fixed(&[*left, *right], NUMBER, BOOL)?
+                self.fixed(*left, Some(*right), &[NUMBER, BOOL])?
             }
             Operation::IntArithmetic { op, left, right } => {
                 require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
-                self.fixed(&[*left, *right], INT, INT)?
+                self.fixed(*left, Some(*right), &[INT, INT])?
             }
-            Operation::IntCompare { left, right, .. } => self.fixed(&[*left, *right], INT, BOOL)?,
+            Operation::IntCompare { left, right, .. } => {
+                self.fixed(*left, Some(*right), &[INT, BOOL])?
+            }
             Operation::DecimalCompare { left, right, .. } => {
-                self.fixed(&[*left, *right], DECIMAL, BOOL)?
+                self.fixed(*left, Some(*right), &[DECIMAL, BOOL])?
             }
             Operation::Distance { left, right, .. } => {
-                self.fixed(&[*left, *right], kind::VECTOR, NUMBER)?
+                self.fixed(*left, Some(*right), &[kind::VECTOR, NUMBER])?
             }
             Operation::DecimalArithmetic {
                 op,
@@ -172,7 +186,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let value = self.value(*left)?;
                 require(matches!(s.ty(value.ty)?, TypeDef::Enum { .. }), OperandType)?;
                 self.typed(*right, value.ty)?;
-                self.result(&TypeDef::Bool)?;
+                self.result_kind(kind::BOOL)?;
                 0
             }
             Operation::ArrayNew { elements } => {
@@ -195,7 +209,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::ArrayPush { array, value } => {
                 let (array, element) = self.array(*array)?;
                 let value = self.typed(*value, element)?;
-                self.result(&TypeDef::Int)?;
+                self.result_kind(kind::INT)?;
                 self.array_write(array, element, value.provenance.origins)?;
                 0
             }
@@ -301,7 +315,7 @@ impl InstructionCheck<'_, '_, '_> {
                             | self.typed(*id, *value)?.provenance.origins
                     }
                     Operation::MapHas { .. } => {
-                        self.result(&TypeDef::Bool)?;
+                        self.result_kind(kind::BOOL)?;
                         0
                     }
                     _ => {
@@ -318,7 +332,7 @@ impl InstructionCheck<'_, '_, '_> {
                     return Err(OperandType);
                 };
                 match operation {
-                    Operation::MapSize { .. } => self.result(&TypeDef::Int)?,
+                    Operation::MapSize { .. } => self.result_kind(kind::INT)?,
                     Operation::MapClear { .. } => self.exact_result(Some(map.ty))?,
                     _ => {
                         let element = self.array_result()?;
@@ -354,7 +368,7 @@ impl InstructionCheck<'_, '_, '_> {
                 };
                 let value = self.typed(*value, *element)?;
                 if matches!(operation, Operation::SetHas { .. }) {
-                    self.result(&TypeDef::Bool)?;
+                    self.result_kind(kind::BOOL)?;
                     0
                 } else {
                     self.exact_result(Some(set.ty))?;
@@ -369,7 +383,7 @@ impl InstructionCheck<'_, '_, '_> {
                     return Err(OperandType);
                 };
                 match operation {
-                    Operation::SetSize { .. } => self.result(&TypeDef::Int)?,
+                    Operation::SetSize { .. } => self.result_kind(kind::INT)?,
                     Operation::SetClear { .. } => self.exact_result(Some(set.ty))?,
                     _ => self.result(&TypeDef::Array { element: *element })?,
                 }
@@ -379,7 +393,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let left = self.value(*left)?;
                 self.schema().reference(left.ty)?;
                 self.typed(*right, left.ty)?;
-                self.result(&TypeDef::Bool)?;
+                self.result_kind(kind::BOOL)?;
                 0
             }
             Operation::ToVector { numbers } => {
@@ -442,7 +456,7 @@ impl InstructionCheck<'_, '_, '_> {
                     ),
                     OperandType,
                 )?;
-                self.result(&TypeDef::Bool)?;
+                self.result_kind(kind::BOOL)?;
                 0
             }
             _ => return self.state(operation),
@@ -518,7 +532,7 @@ impl InstructionCheck<'_, '_, '_> {
         for field in fields {
             entries.push((field.field, self.value(field.value)?.provenance));
         }
-        records.push(entries.into_iter().collect());
+        records.push(PlanMap::from_entries(entries));
         Ok(Provenance {
             origins,
             record: Some(index),

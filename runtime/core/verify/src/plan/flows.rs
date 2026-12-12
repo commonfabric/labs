@@ -20,22 +20,17 @@ impl Schema<'_> {
     pub fn static_flows(&mut self) -> Check<VerifiedLabels> {
         // Plan tables iterate in key order. The same position indexes both
         // the work estimates and the policies passed to the kernel.
-        let labels: Vec<_> = self
-            .plan
-            .policies
-            .iter()
-            .map(|(&id, policy)| (id, static_label(policy)))
-            .collect();
-        let policies = labels
-            .iter()
-            .map(|(_, label)| {
-                label
-                    .as_ref()
-                    .map_or(kernel::DeclaredPolicy::Runtime, |label| {
-                        kernel::DeclaredPolicy::ConfidentialityOnly(&label.value)
-                    })
-            })
-            .collect();
+        let mut labels = Vec::with_capacity(self.plan.policies.len());
+        for (&id, policy) in &self.plan.policies {
+            labels.push((id, static_label(policy)));
+        }
+        let mut policies = Vec::with_capacity(labels.len());
+        for (_, label) in &labels {
+            policies.push(match label {
+                None => kernel::DeclaredPolicy::Runtime,
+                Some(label) => kernel::DeclaredPolicy::ConfidentialityOnly(&label.value),
+            });
+        }
         let flows = Flows {
             labels: &labels,
             policies,

@@ -486,7 +486,10 @@ mod kind {
     pub const OPTIONAL: u16 = 1 << 10;
     pub const UNION: u16 = 1 << 11;
     pub const ARRAY: u16 = 1 << 12;
-    const DATE_TIME_ENUM: u16 = 1 << 13;
+    pub const DATE: u16 = 1 << 13;
+    pub const TIME: u16 = 1 << 14;
+    const ENUM: u16 = 1 << 15;
+    const DATE_TIME_ENUM: u16 = DATE | TIME | ENUM;
 
     pub const INDEX: u16 = INT | NUMBER;
     pub const NUMERIC: u16 = INDEX | DECIMAL;
@@ -508,7 +511,9 @@ mod kind {
             TypeDef::Optional { .. } => OPTIONAL,
             TypeDef::Union { .. } => UNION,
             TypeDef::Array { .. } => ARRAY,
-            TypeDef::Time | TypeDef::Date | TypeDef::Enum { .. } => DATE_TIME_ENUM,
+            TypeDef::Time => TIME,
+            TypeDef::Date => DATE,
+            TypeDef::Enum { .. } => ENUM,
             _ => 0,
         };
         bit & mask != 0

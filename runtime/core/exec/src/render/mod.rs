@@ -32,7 +32,7 @@ pub enum Parent {
 pub struct Registration {
     pub plan: PlanHash,
     pub id: TemplateId,
-    pub definition: TemplateDef,
+    pub definition: PlanTemplate,
     pub constants: PlanTable<ConstantId, Literal>,
 }
 

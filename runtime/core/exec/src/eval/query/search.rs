@@ -213,24 +213,27 @@ impl Read<'_, '_> {
             {
                 continue;
             }
-            let mut document = Vec::with_capacity(fields.len());
+            // Confirmed-window clients still check the predicate, visibility
+            // and field types before the scan is refused.
+            let mut document = search::scan_buffer(fields.len());
             for field in fields {
                 let value = row.field(field.column)?;
                 self.value(value)?;
-                let text = match &*value.value {
-                    Value::Text(text) => text.clone(),
-                    Value::Undefined => Text::from_utf16(&[]),
+                match &*value.value {
+                    Value::Text(text) if search::LOCAL_SCAN => document.push(text.clone()),
+                    Value::Undefined if search::LOCAL_SCAN => document.push(Text::from_utf16(&[])),
+                    Value::Text(_) | Value::Undefined => {}
                     _ => return Err(Refusal::InvalidInput),
-                };
-                document.push(text);
+                }
             }
-            documents.push(document);
-            readable_rows.push(row);
+            if search::LOCAL_SCAN {
+                documents.push(document);
+                readable_rows.push(row);
+            }
         }
         let options = search::Options {
-            weights: Some(crate::map_vec(fields, |field| {
-                f64::from_bits(field.weight.bits())
-            })),
+            weights: search::LOCAL_SCAN
+                .then(|| crate::map_vec(fields, |field| f64::from_bits(field.weight.bits()))),
             any: *mode == TextMatch::Any,
             prefix,
         };

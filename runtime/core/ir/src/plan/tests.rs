@@ -523,7 +523,7 @@ fn generated_plan(seed: u32) -> Plan {
     );
     executable.templates.insert(
         TemplateId(0),
-        TemplateDef {
+        PlanTemplate::from(TemplateDef {
             view: VIEW,
             root: TemplateNode::Element {
                 tag: "button".into(),
@@ -554,7 +554,7 @@ fn generated_plan(seed: u32) -> Plan {
                     sink: SinkClass::Text,
                 },
             )]),
-        },
+        }),
     );
     executable.sub_plans.insert(
         SubPlanUseId(0),
@@ -746,6 +746,19 @@ fn derived_operators_and_output_traces_encode_permanent_sites() {
         }
         assert_eq!(decode_plan(&bytes).unwrap(), plan);
     }
+}
+
+#[test]
+fn cloned_templates_can_be_edited_independently() {
+    let plan = generated_plan(1);
+    let original = encode_plan(&plan).unwrap();
+    let mut edited = plan.clone();
+    let template = edited.executable.templates.get_mut(&TemplateId(0)).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: Vec::new(),
+    };
+    assert_ne!(encode_plan(&edited).unwrap(), original);
+    assert_eq!(encode_plan(&plan).unwrap(), original);
 }
 
 #[test]

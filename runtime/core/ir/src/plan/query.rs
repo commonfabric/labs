@@ -225,32 +225,32 @@ tagged! {
     /// How an output element obtains its identity. Derived traces carry the operator's site.
     ElementIdentity {
         0 => Untraced,
-        1 => Input { from: NodeId },
-        2 => Join { left: NodeId, right: NodeId, site: SiteId },
-        3 => Group { key: FunctionId, site: SiteId },
-        4 => Distinct { key: FunctionId, site: SiteId },
-        5 => SubKey { from: NodeId, key: FunctionId, site: SiteId },
-    }
+        1 => Input { [from: NodeId] },
+        2 => Join { [left: NodeId, right: NodeId] site: SiteId },
+        3 => Group { [key: FunctionId] site: SiteId },
+        4 => Distinct { [key: FunctionId] site: SiteId },
+        5 => SubKey { [from: NodeId, key: FunctionId] site: SiteId },
+    } operands([0u32; 2])
 }
 
 tagged! {
     #[derive(Ord, PartialOrd)]
     ViewInput {
-        0 => Relation { relation: RelationId },
+        0 => Relation { [relation: RelationId] },
         1 => ThroughField { field: FieldUse, target: RelationId },
-        2 => Binding { input: InputId },
-        3 => BindingRelation { input: InputId, relation: RelationId },
+        2 => Binding { [input: InputId] },
+        3 => BindingRelation { [input: InputId, relation: RelationId] },
         4 => Override { field: FieldUse },
         5 => PolicyPosition,
         6 => GrantPosition,
         7 => Viewer,
         8 => CurrentDate,
         9 => TimeBucket { seconds: u64 },
-        10 => NextExpiry { relation: RelationId },
-        11 => MirrorPosition { input: InputId },
+        10 => NextExpiry { [relation: RelationId] },
+        11 => MirrorPosition { [input: InputId] },
         12 => Members { collection: CollectionSource, interface: InterfaceId },
-        13 => View { view: ViewId },
-    }
+        13 => View { [view: ViewId] },
+    } operands([0u32; 2])
 }
 
 tagged! {

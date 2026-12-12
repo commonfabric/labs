@@ -81,12 +81,9 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
             }
             Stored::Record(record)
         }
-        (TypeDef::Array { element }, Value::Array(items)) => Stored::Array(
-            items
-                .iter()
-                .map(|v| child(*element, v))
-                .collect::<Result<_, _>>()?,
-        ),
+        (TypeDef::Array { element }, Value::Array(items)) => {
+            Stored::Array(crate::try_map(items, |v| child(*element, v))?)
+        }
         (TypeDef::Bytes, Value::Bytes(v)) => Stored::Bytes(v.0.clone()),
         (TypeDef::Opaque, Value::Opaque(v)) => Stored::Opaque(v.0.clone()),
         (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
@@ -98,7 +95,7 @@ fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Sto
                 origin: VectorOrigin::Numbers,
                 components,
             },
-        ) => Stored::Vector(components.iter().map(|c| c.bits()).collect()),
+        ) => Stored::Vector(crate::map_vec(components, |c| c.bits())),
         _ => return Err(Refusal::InvalidInput),
     }))
 }
@@ -210,15 +207,12 @@ impl Confirmed {
     pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
         // Relations and their live slots are already in key order. Sort only
         // edits, keeping the last one for each key, then merge the two streams.
-        let changes: PlanMap<_, _> = edits
-            .iter()
-            .map(|edit| match edit {
-                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
-                    ((row.relation, row.row.id), Some(row.as_ref()))
-                }
-                RowEdit::Remove { relation, id } => ((*relation, *id), None),
-            })
-            .collect();
+        let changes = PlanMap::from_entries(crate::map_vec(edits, |edit| match edit {
+            RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                ((row.relation, row.row.id), Some(row.as_ref()))
+            }
+            RowEdit::Remove { relation, id } => ((*relation, *id), None),
+        }));
         let mut changes = changes.into_iter().peekable();
         let mut rows = Vec::new();
         for &relation in &self.relations {
@@ -320,7 +314,7 @@ pub fn materialize(
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
-    let references: PlanTable<_, _> = rows.iter().map(|r| (r.row.id, r.relation)).collect();
+    let references = crate::table(crate::map_vec(&rows, |r| (r.row.id, r.relation)));
     if references.len() != rows.len() {
         return Err(Refusal::InvalidInput);
     }
@@ -415,7 +409,7 @@ pub fn update_rows(
             key,
             Row {
                 existence,
-                fields: fields.into_iter().collect(),
+                fields: crate::table(fields),
             },
         );
     }
@@ -428,7 +422,7 @@ pub fn session_key(plan: &ExecutablePlan, relation: RelationId, partition: u32) 
     // These IDs are local to one browser image and never confer authority.
     let mut site = plan.header.lineage.0;
     site[..4].copy_from_slice(&relation.0.to_le_bytes());
-    let partition = partition.to_string().encode_utf16().collect::<Vec<_>>();
+    let partition = commonfabric_core_oplib::numeric::decimal_name(partition);
     RowKey {
         relation,
         id: mint(
@@ -619,7 +613,7 @@ pub(super) fn decode(
                     record.push((id, Datum::new(Value::Undefined, label.clone())));
                 }
             }
-            Value::Record(record.into_iter().collect())
+            Value::Record(crate::table(record))
         }
         (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
         (TypeDef::Union { cases }, S::Union(tag, value)) => {

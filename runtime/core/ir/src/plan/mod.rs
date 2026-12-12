@@ -45,6 +45,21 @@ macro_rules! record {
     };
 }
 
+// A group of wire words can contain IDs from several namespaces. Convert
+// each word to its declared type only after the shared arity check.
+trait Operand<T> {
+    fn operand(value: T) -> Self;
+}
+
+impl<T> Operand<T> for T {
+    fn operand(value: T) -> Self {
+        value
+    }
+}
+
+// Word-sized discriminants let Wasm copy aligned payloads in one block.
+// The wire tag stays one byte.
+//
 // Brackets group the leading operands that use the same reader. The
 // number of names determines the arity, including zero for other tags.
 macro_rules! tagged {
@@ -56,6 +71,7 @@ macro_rules! tagged {
     } $(operands($init:expr))? $(validate $validate:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Debug, Eq, PartialEq)]
+        #[cfg_attr(target_arch = "wasm32", repr(u32))]
         pub enum $name {
             $($variant $({ $($($id: $prefix,)+)? $($field: $ty),* })?),*
         }
@@ -81,12 +97,13 @@ macro_rules! tagged {
                         $($($($tag => [$(stringify!($id)),+].len() as u8,)?)?)*
                         _ => 0,
                     };
-                    $(let operands = reader.operands($init, usize::from(_arity))?;)?
+                    $(let mut operands = $init;
+                    reader.operands(&mut operands[..usize::from(_arity)])?;)?
                     let value = match tag {
                         $($tag => {
                             $($(let [$($id,)+ ..] = operands;)?)?
                             Self::$variant $({
-                                $($($id,)+)?
+                                $($($id: <$prefix as Operand<_>>::operand($id),)+)?
                                 $($field: read_field!(reader, $ty $(, $read)?)?),*
                             })?
                         },)*
@@ -105,6 +122,10 @@ macro_rules! identifiers {
         $(#[$meta])*
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name(pub $ty);
+
+        impl Operand<$ty> for $name {
+            fn operand(value: $ty) -> Self { Self(value) }
+        }
 
         impl Wire for $name {
             fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
@@ -174,7 +195,7 @@ record! {
         handlers: PlanTable<HandlerId, HandlerDef>,
         rules: PlanTable<RuleId, RuleDef>,
         effects: PlanTable<EffectId, EffectDef>,
-        templates: PlanTable<TemplateId, TemplateDef>,
+        templates: PlanTable<TemplateId, PlanTemplate>,
         sub_plans: PlanTable<SubPlanUseId, SubPlanUse>,
         policies: PlanTable<PolicyId, PolicyDef>,
         labels: PlanTable<LabelTarget, LabelExpr>,
@@ -224,18 +245,18 @@ tagged! {
 
 tagged! {
     RefKind {
-        0 => RowRef { row_type: TypeId },
-        1 => FieldRef { row_type: TypeId, field: FieldId },
-        2 => Writable { row_type: TypeId, field: FieldId },
-        3 => Collection { row_type: TypeId },
-        4 => Output { row_type: TypeId },
-        5 => Query { signature: TypeId },
-        6 => Members { interface: InterfaceId },
-        7 => PerRowRef { interface: InterfaceId, owner: TypeId },
-        8 => PatternRef { interface: InterfaceId },
-        9 => Verb { signature: TypeId },
-        10 => Instance { interface: InterfaceId },
-    }
+        0 => RowRef { [row_type: TypeId] },
+        1 => FieldRef { [row_type: TypeId, field: FieldId] },
+        2 => Writable { [row_type: TypeId, field: FieldId] },
+        3 => Collection { [row_type: TypeId] },
+        4 => Output { [row_type: TypeId] },
+        5 => Query { [signature: TypeId] },
+        6 => Members { [interface: InterfaceId] },
+        7 => PerRowRef { [interface: InterfaceId, owner: TypeId] },
+        8 => PatternRef { [interface: InterfaceId] },
+        9 => Verb { [signature: TypeId] },
+        10 => Instance { [interface: InterfaceId] },
+    } operands([0u32; 2])
 }
 
 tagged! {

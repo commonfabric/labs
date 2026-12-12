@@ -13,6 +13,14 @@ pub(crate) type ExchangeUnits = std::collections::HashSet<ExchangeUnit>;
 #[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
 pub(crate) type ExchangeUnits = crate::index::Index<ExchangeUnit, ()>;
 
+/// Copies two slices in order with a single allocation for the joined list.
+fn concatenate<T: Clone>(left: &[T], right: &[T]) -> Vec<T> {
+    let mut joined = Vec::with_capacity(left.len() + right.len());
+    joined.extend_from_slice(left);
+    joined.extend_from_slice(right);
+    joined
+}
+
 /// LABEL-62's atomic factor: default ceiling OR (lower ceiling AND release
 /// condition). Each component is a resolved confidentiality expression.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -109,7 +117,7 @@ impl ExchangeUnit {
                     .confidentiality
                     .iter()
                     .chain(&self.parts.release_condition.confidentiality)
-                    .map(move |released| default.iter().chain(released).cloned().collect())
+                    .map(move |released| concatenate(default, released))
             })
     }
 }
@@ -198,11 +206,7 @@ impl FactoredLabel {
     pub(crate) fn join(&self, other: &Self) -> Self {
         Self::canonicalize(
             join_labels(&self.plain, &other.plain),
-            self.exchange_units
-                .iter()
-                .chain(&other.exchange_units)
-                .cloned()
-                .collect(),
+            concatenate(&self.exchange_units, &other.exchange_units),
         )
     }
 
@@ -276,18 +280,15 @@ fn has_deadlines(clauses: &[Clause]) -> bool {
 
 // This shape is used only for identity. Every expiry has the same marker.
 fn mask_deadlines(clauses: &[Clause]) -> Confidentiality {
-    clauses
-        .iter()
-        .map(|clause| {
-            clause
-                .iter()
-                .map(|atom| match atom {
-                    Atom::Expires(_) => Atom::Expires(0),
-                    other => other.clone(),
-                })
-                .collect()
-        })
-        .collect()
+    let mut masked = clauses.to_vec();
+    for clause in &mut masked {
+        for atom in clause {
+            if let Atom::Expires(time) = atom {
+                *time = 0;
+            }
+        }
+    }
+    masked
 }
 
 fn clause_entails(stronger: &Clause, weaker: &Clause) -> bool {

@@ -317,7 +317,7 @@ fn query_fixture() -> ExecutablePlan {
     );
     plan.templates.insert(
         TEMPLATE,
-        TemplateDef {
+        PlanTemplate::from(TemplateDef {
             view: VIEW,
             holes: PlanTable::new(),
             root: TemplateNode::Element {
@@ -339,7 +339,7 @@ fn query_fixture() -> ExecutablePlan {
                     },
                 )]),
             },
-        },
+        }),
     );
     plan
 }
