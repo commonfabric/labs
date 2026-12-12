@@ -970,6 +970,52 @@ impl Wire for Component {
     }
 }
 
+// RULING-PENDING(LABEL-97). The wire frame is the signed payload followed
+// by the 64-byte Ed25519 signature. The prefix separates it from gestures.
+const SUCCESSION_DOMAIN: &[u8] = b"cf-succession\n";
+
+impl super::Succession {
+    /// Returns the exact bytes for Ed25519 signing and strict verification.
+    pub fn signing_bytes(&self) -> Result<Vec<u8>> {
+        let mut writer = Writer {
+            bytes: SUCCESSION_DOMAIN.to_vec(),
+            budget: Budget::default(),
+        };
+        self.write(&mut writer)?;
+        Ok(writer.bytes)
+    }
+
+    /// Signs with the host's key for `signer`.
+    pub fn sign(self, sign: impl FnOnce(&[u8]) -> [u8; 64]) -> Result<super::SuccessionStatement> {
+        let signature = sign(&self.signing_bytes()?);
+        Ok(super::SuccessionStatement {
+            claim: self,
+            signature,
+        })
+    }
+}
+
+// RULING-PENDING(LABEL-97).
+impl super::SuccessionStatement {
+    /// Encodes a single statement for storage or transport.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let mut bytes = self.claim.signing_bytes()?;
+        bytes.extend_from_slice(&self.signature);
+        Ok(bytes)
+    }
+
+    /// Reads exactly one canonical statement, leaving authentication to the kernel.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes
+            .strip_prefix(SUCCESSION_DOMAIN)
+            .ok_or(CodecError::InvalidMagic)?;
+        let mut reader = Reader::new(body);
+        let statement = Self::read(&mut reader)?;
+        reader.finish()?;
+        Ok(statement)
+    }
+}
+
 #[test]
 fn compact_tables_keep_wire_order_when_varint_order_differs_from_id_order() {
     use super::FieldId;

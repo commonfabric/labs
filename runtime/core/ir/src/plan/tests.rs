@@ -1486,3 +1486,68 @@ fn enforces_depth_and_total_entry_limits_on_both_paths() {
     bytes.splice(CONSTANTS..CONSTANTS + 1, section);
     assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
 }
+
+// T-LIFE-15. RULING-PENDING(LABEL-97).
+fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
+    Succession {
+        lineage: LineageId([1; 32]),
+        predecessor_plan_hash: PlanHash([2; 32]),
+        successor_plan_hash: PlanHash([3; 32]),
+        bundle_hash,
+        signer: [5; 32],
+    }
+}
+
+#[test]
+fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
+    for bundle in [None, Some([4; 32])] {
+        let mut expected = b"cf-succession\n".to_vec();
+        expected.extend([1; 32]);
+        expected.extend([2; 32]);
+        expected.extend([3; 32]);
+        if bundle.is_some() {
+            expected.push(1);
+            expected.extend([4; 32]);
+        } else {
+            expected.push(0);
+        }
+        expected.extend([5; 32]);
+        let statement = succession(bundle)
+            .sign(|message| {
+                assert_eq!(message, expected);
+                [6; 64]
+            })
+            .unwrap();
+        expected.extend([6; 64]);
+        assert_eq!(statement.encode().unwrap(), expected);
+        assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
+    }
+}
+
+#[test]
+fn t_life_15_succession_rejects_noncanonical_frames() {
+    let mut frame = succession(None)
+        .sign(|_| [0; 64])
+        .unwrap()
+        .encode()
+        .unwrap();
+    for end in 0..frame.len() {
+        assert!(SuccessionStatement::decode(&frame[..end]).is_err());
+    }
+    frame.push(0);
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::TrailingBytes)
+    );
+    frame.pop();
+    frame[b"cf-succession\n".len() + 96] = 2;
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::UnknownTag(2))
+    );
+    frame[0] ^= 1;
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::InvalidMagic)
+    );
+}

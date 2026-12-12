@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Label, can_write, join_labels};
 
+// RULING-PENDING(LABEL-97).
+mod succession;
+pub use succession::{Endorsement, PlanTrust, SuccessionEvidence, VerifiedSigner};
+
 pub type Values = BTreeMap<String, String>;
 pub type Positions = BTreeMap<String, u64>;
 
@@ -121,6 +125,13 @@ pub trait SessionCrypto {
 pub trait Transaction {
     fn review(&self, nonce: &str) -> Option<NonceRecord>;
     fn current(&self, record: &NonceRecord) -> Option<ReviewState>;
+
+    /// RULING-PENDING(LABEL-97). Loads the policy, live statements and
+    /// succession evidence under the same write lock as `current`.
+    fn plan_trust(&self, _record: &NonceRecord) -> PlanTrust<'_> {
+        PlanTrust::default()
+    }
+
     fn authorize(&self, action: &Action<'_>, state: &ReviewState) -> bool;
     fn consume_and_apply(&mut self, action: &Action<'_>) -> Result<(), Refusal>;
 }
@@ -192,7 +203,12 @@ pub fn commit(
     {
         return Err(Refusal::Position);
     }
-    if !state.endorsements.contains(&r.plan_hash) {
+    // RULING-PENDING(LABEL-97). Only endorsement can follow succession.
+    // The gesture, nonce and current target still name the same exact plan.
+    if !state.endorsements.contains(&r.plan_hash)
+        && !succession::review_hash(&r.plan_hash)
+            .is_some_and(|hash| tx.plan_trust(&r).endorses(crypto, hash))
+    {
         return Err(Refusal::Endorsement);
     }
     if state.requires_presence && !request.presence.is_some_and(|verify| verify(&e)) {
