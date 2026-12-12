@@ -1,7 +1,6 @@
 //! Confirmed rows in the portable memory image.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -23,12 +22,13 @@ pub struct ConfirmedRow {
 #[derive(Clone, Debug)]
 pub enum RowEdit {
     Put(Box<ConfirmedRow>),
+    PutSupport(Box<ConfirmedRow>),
     Remove { relation: RelationId, id: [u8; 32] },
 }
 
 pub(super) struct Confirmed {
     image: image::MemoryImage,
-    relations: BTreeSet<RelationId>,
+    relations: Vec<RelationId>,
     handles: BTreeSet<(RelationId, u32)>,
     lineage: LineageId,
 }
@@ -54,18 +54,16 @@ impl Confirmed {
                 relation,
                 lineage: plan.header.lineage,
             };
+            let mut fields = BTreeMap::new();
+            for (field, def) in &definition.fields {
+                let kind = column(plan, def.ty.ty).unwrap_or_else(|| {
+                    handles.insert((relation, field.0));
+                    image::FieldKind::Value(schema::key::Kind::Opaque)
+                });
+                fields.insert(field.0, kind);
+            }
             let spec = image::RelationColumnSpec {
-                fields: definition
-                    .fields
-                    .iter()
-                    .map(|(field, def)| {
-                        let kind = column(plan, def.ty.ty).unwrap_or_else(|| {
-                            handles.insert((relation, field.0));
-                            image::FieldKind::Value(schema::key::Kind::Opaque)
-                        });
-                        (field.0, kind)
-                    })
-                    .collect(),
+                fields,
                 indexes: BTreeMap::new(),
             };
             let mut rows = grouped.remove(&relation).unwrap_or_default();
@@ -93,7 +91,7 @@ impl Confirmed {
         let changes = edits
             .into_iter()
             .map(|edit| match edit {
-                RowEdit::Put(row) => {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
                     let ConfirmedRow { relation, mut row } = *row;
                     pack_handles(&self.handles, relation, &mut row);
                     image::RowChange::Upsert {
@@ -160,7 +158,7 @@ impl Confirmed {
         }
         for edit in edits {
             match edit {
-                RowEdit::Put(row) => {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
                     rows.insert((row.relation, row.row.id), *row);
                 }
                 RowEdit::Remove { relation, id } => {
@@ -248,6 +246,12 @@ pub fn materialize(
         }
     };
     for ConfirmedRow { relation, row } in rows {
+        if row
+            .expiry
+            .is_some_and(|end| end <= 0 || end as u64 <= policy.time)
+        {
+            continue;
+        }
         let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
         let existence = label(row.labels.existence)?;
         let key = RowKey {
@@ -297,12 +301,7 @@ pub fn materialize(
 }
 
 pub(crate) fn parse_id(bytes: &[u8; 32]) -> Id {
-    let mut id = String::with_capacity(71);
-    id.push_str("cfrow1:");
-    for byte in bytes {
-        write!(id, "{byte:02x}").expect("string write");
-    }
-    id.parse().expect("canonical identifier")
+    Id::from_bytes(*bytes)
 }
 
 fn decode(
@@ -344,11 +343,18 @@ fn decode(
         }
         (
             TypeDef::Reference {
-                kind: RefKind::RowRef { .. },
+                kind: RefKind::RowRef { row_type },
             },
             S::Ref(id),
         ) => {
             let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            if plan
+                .relations
+                .get(&relation)
+                .is_none_or(|def| def.row_type != *row_type)
+            {
+                return Err(Refusal::Refused);
+            }
             Value::Reference(Reference::Row(RowKey {
                 relation,
                 id: parse_id(&id),
@@ -361,10 +367,19 @@ fn decode(
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),
         (TypeDef::Reference { kind }, S::Ref(id)) => {
-            let (RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. }) = kind else {
+            let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
+                kind
+            else {
                 return Err(Refusal::Refused);
             };
             let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            if plan
+                .relations
+                .get(&relation)
+                .is_none_or(|def| def.row_type != *row_type)
+            {
+                return Err(Refusal::Refused);
+            }
             Value::Reference(Reference::Field {
                 row: RowKey {
                     relation,

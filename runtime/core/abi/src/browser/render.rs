@@ -297,9 +297,42 @@ fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
         EventBindingTarget::FieldRef { .. } => write.byte(2)?,
     }
     write.u32(binding.argument_row_type.0)?;
-    super::count(write, binding.arguments.len())?;
-    for (field, arg) in &binding.arguments {
-        write.u32(field.0)?;
+    arguments(write, binding.arguments.iter().map(|(id, arg)| (id.0, arg)))?;
+    super::count(write, binding.lookups.len())?;
+    for lookup in &binding.lookups {
+        write.u32(lookup.query.0)?;
+        arguments(write, lookup.parameters.iter().map(|(id, arg)| (id.0, arg)))?;
+    }
+    super::count(write, binding.session_reads.len())?;
+    for field in &binding.session_reads {
+        write.u32(field.relation.0)?;
+        write.u32(field.field.0)?;
+    }
+    match &binding.prediction {
+        Prediction::ConfirmedOnly => write.byte(0),
+        Prediction::Predict { holes } => {
+            write.byte(1)?;
+            super::count(write, holes.len())?;
+            for hole in holes {
+                write.u32(hole.0)?;
+            }
+            Ok(())
+        }
+        Prediction::SessionLocal => write.byte(2),
+    }
+}
+
+fn constant(value: &Literal, label: &commonfabric_core_kernel::TimedLabel) -> Result<Datum> {
+    Ok(commonfabric_core_exec::eval::constant_datum(value, label))
+}
+
+fn arguments<'a>(
+    write: &mut Writer,
+    args: impl ExactSizeIterator<Item = (u32, &'a EventArgument)>,
+) -> Result<()> {
+    super::count(write, args.len())?;
+    for (field, arg) in args {
+        write.u32(field)?;
         match arg {
             EventArgument::Column { field } => {
                 write.byte(0)?;
@@ -323,20 +356,5 @@ fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
             }
         }
     }
-    match &binding.prediction {
-        Prediction::ConfirmedOnly => write.byte(0),
-        Prediction::Predict { holes } => {
-            write.byte(1)?;
-            super::count(write, holes.len())?;
-            for hole in holes {
-                write.u32(hole.0)?;
-            }
-            Ok(())
-        }
-        Prediction::SessionLocal => write.byte(2),
-    }
-}
-
-fn constant(value: &Literal, label: &commonfabric_core_kernel::TimedLabel) -> Result<Datum> {
-    Ok(commonfabric_core_exec::eval::constant_datum(value, label))
+    Ok(())
 }

@@ -124,14 +124,7 @@ impl Core {
             )
         })?);
         let executable = input.rest();
-        let plan = ir::decode_executable_located(executable).map_err(Refusal::decode)?;
-        let digest = ir::executable_hash(&plan).map_err(|error| {
-            Refusal::new(
-                "invalid_plan",
-                format!("{error:?}"),
-                Location::section("executable"),
-            )
-        })?;
+        let (plan, digest) = ir::decode_hashed_executable(executable).map_err(Refusal::decode)?;
         if digest != claimed {
             return Err(Refusal::new(
                 "digest_mismatch",

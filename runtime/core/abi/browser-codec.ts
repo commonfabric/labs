@@ -158,7 +158,7 @@ function value(read: FrameReader, depth = 0): unknown {
 }
 
 function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
-  if (depth >= 32) throw new RangeError("Value nesting too deep");
+  if (depth >= 32) throw new RangeError("Gesture nesting limit");
   if (value === undefined) {
     write.u8(0);
   } else if (typeof value === "boolean") {
@@ -166,7 +166,8 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.bool(value);
   } else if (typeof value === "bigint") {
     if (BigInt.asIntN(64, value) !== value) {
-      throw new RangeError("Integer outside i64");
+      write.u8(0);
+      return;
     }
     write.u8(2);
     write.u64(BigInt.asUintN(64, value));
@@ -183,7 +184,7 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.u8(8);
     write.list(value, (item: unknown) => writeValue(write, item, depth + 1));
   } else {
-    throw new TypeError("Invalid gesture value");
+    write.u8(0);
   }
 }
 
@@ -297,6 +298,13 @@ function binding(read: FrameReader): EventBinding {
   }
   const argument_row_type = read.u32();
   const args = entries(read, () => read.u32(), () => argument(read));
+  const lookups = read.list(() => ({
+    query: read.u32(),
+    parameters: entries(read, () => read.u32(), () => argument(read)),
+  }));
+  const session_reads = new Set(
+    read.list(() => ({ relation: read.u32(), field: read.u32() })),
+  );
   let prediction: EventBinding["prediction"];
   switch (read.u8()) {
     case 0:
@@ -319,8 +327,8 @@ function binding(read: FrameReader): EventBinding {
     argument_row_type,
     arguments: args,
     prediction,
-    lookups: [],
-    session_reads: new Set(),
+    lookups,
+    session_reads,
   };
 }
 
@@ -428,13 +436,60 @@ function batch(read: FrameReader): RenderBatch {
   return { templates, changes: read.list(() => change(read)) };
 }
 
+function rowIdentity(id: unknown): id is string {
+  return typeof id === "string" && /^[0-9a-f]{64}$/.test(id);
+}
+
+function unsigned(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 &&
+    value <= 0xffffffff;
+}
+
+/** Encodes renderer references. The core resolves them against the mount. */
+function writeHandle(write: FrameWriter, value: unknown): void {
+  if (value && typeof value === "object") {
+    if ("handle" in value && rowIdentity(value.handle)) {
+      write.u8(22);
+      write.bytes(Uint8Array.fromHex(value.handle));
+      return;
+    }
+    if (
+      "relation" in value && unsigned(value.relation) && "id" in value &&
+      rowIdentity(value.id)
+    ) {
+      if ("field" in value) {
+        if (
+          !unsigned(value.field) || !("writable" in value) ||
+          typeof value.writable !== "boolean"
+        ) {
+          write.u8(0);
+          return;
+        }
+        write.u8(21);
+        write.u8(10);
+        write.u32(value.relation);
+        write.bytes(Uint8Array.fromHex(value.id));
+        write.u32(value.field);
+        write.bool(value.writable);
+        return;
+      }
+      write.u8(10);
+      write.u32(value.relation);
+      write.bytes(Uint8Array.fromHex(value.id));
+      return;
+    }
+  }
+  write.u8(0);
+}
+
 function gestures(
   write: FrameWriter,
   values: Readonly<Record<string, unknown>>,
+  encode: (write: FrameWriter, value: unknown) => void,
 ) {
   write.list(Object.entries(values), ([name, value]) => {
     write.text(name);
-    writeValue(write, value);
+    encode(write, value);
   });
 }
 
@@ -445,8 +500,8 @@ export const browserCoreCodec: HostCoreCodec = {
     writeInstance(write, event.instance);
     write.u32(event.bindingIndex);
     write.text(event.eventType);
-    gestures(write, event.handles);
-    gestures(write, event.payload ?? {});
+    gestures(write, event.handles, writeHandle);
+    gestures(write, event.payload ?? {}, writeValue);
     return write.finish();
   },
 
@@ -467,8 +522,12 @@ export const browserCoreCodec: HostCoreCodec = {
   decodeChanges(payload: Bytes): RenderBatch {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
-    read.end();
-    return render;
+    const tail = read.rest();
+    if (!tail.length) return render;
+    const deadline = new FrameReader(tail, "payload");
+    const deadlineMs = Number(deadline.u64()) * 1000;
+    deadline.end();
+    return { ...render, deadlineMs };
   },
 
   encodeDelivery(bytes, ordinal, mode) {
@@ -479,13 +538,19 @@ export const browserCoreCodec: HostCoreCodec = {
     return fragment;
   },
 
-  decodeDelivery(payload, ordinal) {
+  decodeDelivery(payload, ordinal, cancel) {
     const read = new FrameReader(payload, "payload");
     if (read.u64() !== ordinal) {
       throw new Error("Core delivery acknowledgment mismatch");
     }
     const hashes = read.list(() => rowId(read));
-    read.end();
+    const rest = read.rest();
+    if (rest.length) {
+      const cancellations = new FrameReader(rest, "payload");
+      const ids = cancellations.list(() => cancellations.identifier());
+      cancellations.end();
+      for (const id of ids) cancel?.(id);
+    }
     if (hashes.some((hash, index) => index > 0 && hashes[index - 1]! >= hash)) {
       throw new TypeError("Unsorted or duplicate plan hashes");
     }

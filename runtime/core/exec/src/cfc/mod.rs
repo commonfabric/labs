@@ -112,6 +112,17 @@ impl Session {
         ))
     }
 
+    pub(crate) fn event_time(&self) -> i64 {
+        self.time
+    }
+
+    pub(crate) fn at_event_time(&self, time: i64) -> Self {
+        Self {
+            time,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn partition(&self) -> &[u8] {
         &self.partition
     }
@@ -325,6 +336,46 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
         _ => return Ok(None),
     };
     Ok(Some(atom))
+}
+
+/// Checks each declared role against its own policy and authenticated evidence.
+pub(crate) fn check_roles(
+    plan: &ir::ExecutablePlan,
+    relation: ir::RelationId,
+    resolved: Option<&std::collections::BTreeMap<ir::PolicyId, TimedLabel>>,
+    authority: Option<&TimedLabel>,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let policies = &plan.relations[&relation].policies;
+    let mut require = |label: &TimedLabel| {
+        if labels
+            .can_access_id(clearance, label)
+            .map_err(|_| Refusal::Refused)?
+        {
+            Ok(())
+        } else {
+            Err(Refusal::Refused)
+        }
+    };
+    if let Some(label) = authority {
+        require(label)?;
+    }
+    for id in [
+        policies.authorship,
+        policies.represented_principal,
+        policies.authorized_writers,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        require(
+            resolved
+                .and_then(|map| map.get(&id))
+                .ok_or(Refusal::Refused)?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Resolves static declarations locally and dynamic declarations from the

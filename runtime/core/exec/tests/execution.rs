@@ -1141,6 +1141,10 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
                 .first(&first, std::slice::from_ref(&support), &table, false)
                 .is_err()
         );
+        let mut recipient = release::Recipient::new(first.session.clone());
+        recipient
+            .admit(&release.first(&first, &[], &[], false).unwrap())
+            .unwrap();
         first.rows.push(support);
         assert!(release.first(&first, &[], &table, false).is_err());
         let frame = Frame {
@@ -1156,8 +1160,75 @@ fn release_checks_both_images_and_expiry_against_authenticated_access() {
                 edits: vec![RowEdit::Put(Box::new(first.rows[1].clone()))],
             }],
         };
-        assert!(release::CheckedFrame::check(&frame, &table, &[(1, release)].into()).is_err());
+        assert!(
+            release::CheckedFrame::check(&frame, &table, &recipient, &[(1, release)].into())
+                .is_err()
+        );
     }
+}
+
+#[test]
+fn only_value_producing_instructions_extend_the_block_slots() {
+    let mut plan = fixture();
+    let function = &mut plan.functions[0];
+    function.locals.push(ROW);
+    function.body.instructions.insert(
+        0,
+        instruction(
+            None,
+            Operation::LocalSet {
+                local: LocalId(0),
+                value: ValueId(0),
+            },
+        ),
+    );
+    function.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    assert!(verify_plan(&plan).is_err());
+    plan.functions[0].body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let args = vec![Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+        labels.public(),
+    )];
+    let run = Evaluator::new(
+        &verified,
+        &world,
+        &viewer,
+        &identity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .function(FunctionId(0), args, &mut labels, 64)
+    .unwrap();
+    assert_eq!(*run.result.unwrap().value, Value::Int(7));
+    let env = Environment {
+        world: &oracle_world(&world),
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    let args = vec![oracle::Datum::new(
+        oracle::Value::Record(
+            [(
+                KEY.0,
+                oracle::Datum::new(oracle::Value::Int(7), labels.public()),
+            )]
+            .into(),
+        ),
+        labels.public(),
+    )];
+    let run = interpret(&plan, FunctionId(0), args, &env, &mut labels, 64).unwrap();
+    assert_eq!(*run.result.unwrap().value, oracle::Value::Int(7));
 }
 
 #[test]
@@ -1598,33 +1669,6 @@ fn every_delta_and_paint_reconstructs_three_fresh_reads() {
                     .collect::<Vec<_>>()
             );
         }
-    }
-}
-
-fn point_query() -> QueryDef {
-    QueryDef {
-        parameters: vec![Parameter {
-            id: ParameterId(0),
-            ty: REF,
-            source: ParameterSource::Caller,
-        }],
-        nodes: vec![QueryNode {
-            row_type: ROW,
-            operator: Operator::PointRead {
-                relation: REL,
-                reference: QueryArgument::Parameter { id: ParameterId(0) },
-            },
-        }],
-        output: QueryEdge {
-            node: NodeId(0),
-            row_type: ROW,
-        },
-        viewer_dependent: false,
-        inputs: [ViewInput::Relation { relation: REL }].into(),
-        identity: ElementIdentity::Input { from: NodeId(0) },
-        row_set_mode: RowSetMode::Strict,
-        evaluation: Evaluation::Recompute,
-        guards: vec![],
     }
 }
 
@@ -2078,37 +2122,6 @@ fn sink_checks_require_the_destination_and_the_grammar() {
     }
 }
 
-fn scan_template(plan: &mut ExecutablePlan, relation: RelationId, ty: TypeId) -> &mut EventBinding {
-    let query = QueryId(1);
-    let inputs: BTreeSet<_> = [ViewInput::Relation { relation }].into();
-    plan.queries.insert(
-        query,
-        QueryDef {
-            parameters: vec![],
-            nodes: vec![QueryNode {
-                row_type: ty,
-                operator: Operator::Scan { relation },
-            }],
-            output: QueryEdge {
-                node: NodeId(0),
-                row_type: ty,
-            },
-            inputs: inputs.clone(),
-            ..point_query()
-        },
-    );
-    let view = plan.views.get_mut(&VIEW).unwrap();
-    view.inputs = inputs;
-    view.query = query;
-    view.row_type = ty;
-    let def = plan.templates.get_mut(&TemplateId(0)).unwrap();
-    def.holes.get_mut(&HoleId(0)).unwrap().field = KEY;
-    let TemplateNode::Element { events, .. } = &mut def.root else {
-        unreachable!()
-    };
-    events.get_mut(&Text::from("click")).unwrap()
-}
-
 #[test]
 fn mounted_references_route_both_field_and_verb_gestures() {
     use commonfabric_core_store::schema::Value as Stored;
@@ -2301,4 +2314,668 @@ fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
         core.unsubscribe(1);
         assert!(core.tick(4.).unwrap().changes.is_empty());
     }
+}
+
+fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
+    Frame {
+        sequence,
+        plans: vec![],
+        settlements: vec![],
+        deltas: vec![ConfirmedDelta {
+            subscription: 1,
+            space_position: sequence,
+            user_position: None,
+            request_id: None,
+            policy: Some(Default::default()),
+            edits,
+        }],
+    }
+}
+
+fn settled(sequence: u64, id: Vec<u8>, outcome: Outcome) -> Frame {
+    Frame {
+        sequence,
+        plans: vec![],
+        settlements: vec![Settlement {
+            id,
+            outcome,
+            allocations: vec![],
+        }],
+        deltas: vec![],
+    }
+}
+
+#[test]
+fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
+    let plan = fixture();
+    for grants in [true, false] {
+        let mut core = BrowserCore::default();
+        core.first(baseline(&plan)).unwrap();
+        let old = hole(&core.tick(0.).unwrap(), 1);
+        let mut newer = baseline(&plan);
+        newer.sequence = 2;
+        newer.subscription.id = 2;
+        core.first(newer).unwrap();
+        core.tick(0.).unwrap();
+        let mut frame = delta(3, vec![]);
+        frame.deltas[0].subscription = 2;
+        let position = &mut frame.deltas[0].policy.as_mut().unwrap().position;
+        if grants {
+            position.grants = 1;
+        } else {
+            position.policy = 1;
+        }
+        core.frame(frame).unwrap();
+        assert!(
+            core.tick(1.).unwrap().changes.iter().any(
+                |c| matches!(c,Change::Unmount{instance:InstanceRef::Explicit(id)} if *id==old)
+            )
+        );
+        core.unsubscribe(2);
+        assert!(core.tick(2.).unwrap().changes.is_empty());
+        assert!(core.submit(click(old), 2.).is_err());
+        let mut independent = baseline(&plan);
+        independent.subscription.id = 3;
+        independent.subscription.space = vec![2];
+        independent.sequence = 4;
+        core.first(independent).unwrap();
+        let batch = core.tick(3.).unwrap();
+        assert_eq!(
+            batch
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::Mount { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn stored_expiry_is_exclusive_and_support_never_contributes_to_a_group() {
+    let plan = fixture();
+    let mut first = baseline(&plan);
+    first.rows[0].row.expiry = Some(2);
+    let verified = verify_plan(&plan).unwrap();
+    first.policy.time = 2;
+    let release = release::Release {
+        plan: &verified,
+        policy: &first.policy,
+        session: &first.session,
+    };
+    assert!(release.first(&first, &[], &[], false).is_err());
+    first.policy.time = 1;
+    let mut core = BrowserCore::default();
+    core.first_with_support(first, vec![confirmed(2, 1)], vec![])
+        .unwrap();
+    hole(&core.tick(1000.).unwrap(), 1);
+    assert_eq!(core.next_deadline(1000.), Some(2));
+    assert!(core.tick(1999.).unwrap().changes.is_empty());
+    let batch = core.tick(2000.).unwrap();
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Undefined))
+    );
+    assert_eq!(core.next_deadline(2000.), None);
+}
+
+#[test]
+fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
+    let mut plan = fixture();
+    let mut unrelated = plan.templates[&TemplateId(0)].clone();
+    unrelated.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
+    unrelated.root = TemplateNode::Element {
+        tag: "a".into(),
+        attributes: [("href".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+        children: vec![],
+        events: BTreeMap::new(),
+    };
+    plan.templates.insert(TemplateId(1), unrelated);
+    for active in [false, true] {
+        // The inactive template collides with a stored column. The active
+        // template routes the derived count, which has no stored column.
+        plan.templates
+            .get_mut(&TemplateId(1))
+            .unwrap()
+            .holes
+            .get_mut(&HoleId(0))
+            .unwrap()
+            .field = if active { COUNT } else { KEY };
+        plan.views.get_mut(&VIEW).unwrap().template = Some(TemplateId(active as u32));
+        let verified = verify_plan(&plan).unwrap();
+        let first = baseline(&plan);
+        let release = release::Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &first.session,
+        };
+        assert_eq!(release.first(&first, &[], &[], false).is_ok(), !active);
+        let mut only_support = first.clone();
+        only_support.rows.clear();
+        assert_eq!(
+            release
+                .first(&only_support, &first.rows, &[], false)
+                .is_ok(),
+            !active
+        );
+    }
+}
+
+fn linked_plan() -> ExecutablePlan {
+    let mut plan = fixture();
+    let ty = TypeId(9);
+    plan.types.extend([
+        TypeDef::Row {
+            fields: [(KEY, field(INT)), (COUNT, field(TypeId(10)))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ty },
+        },
+    ]);
+    let mut relation = plan.relations[&REL].clone();
+    relation.row_type = ty;
+    let mut link = relation.fields[&KEY].clone();
+    link.ty = field(TypeId(10));
+    relation.fields.insert(COUNT, link);
+    plan.relations.insert(RelationId(1), relation);
+    scan_template(&mut plan, RelationId(1), ty);
+    plan
+}
+
+fn linked(id: u8, target: u8) -> ConfirmedRow {
+    let mut row = confirmed(id, 1);
+    row.relation = RelationId(1);
+    row.row.fields.insert(
+        COUNT.0,
+        commonfabric_core_store::schema::Value::Ref([target; 32]),
+    );
+    row
+}
+
+#[test]
+fn checked_frames_require_this_recipients_prior_rows_and_event() {
+    use release::*;
+    let plan = linked_plan();
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 1)];
+    let release = Release {
+        plan: &verified,
+        policy: &first.policy,
+        session: &first.session,
+    };
+    let mut state = Recipient::new(first.session.clone());
+    state
+        .admit(&release.first(&first, &[], &[], false).unwrap())
+        .unwrap();
+    state.pending(1, vec![1]).unwrap();
+    let other = BrowserSession {
+        id: vec![2],
+        principal: "someone else".into(),
+    };
+    let foreign = [(
+        1,
+        Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &other,
+        },
+    )]
+    .into();
+    let releases = [(1, release)].into();
+    let valid = delta(2, vec![RowEdit::Put(Box::new(linked(2, 1)))]);
+    assert!(CheckedFrame::check(&valid, &[], &state, &foreign).is_err());
+    let state = CheckedFrame::check(&valid, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    for edit in [
+        RowEdit::Remove {
+            relation: REL,
+            id: [2; 32],
+        },
+        RowEdit::Remove {
+            relation: RelationId(1),
+            id: [3; 32],
+        },
+        RowEdit::Put(Box::new(linked(2, 3))),
+    ] {
+        assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
+    }
+    let remove = delta(
+        3,
+        vec![RowEdit::Remove {
+            relation: RelationId(1),
+            id: [2; 32],
+        }],
+    );
+    let removed = CheckedFrame::check(&remove, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    let mut commit = settled(4, vec![1], Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site: SiteId([3; 32]),
+        ordinal: 0,
+        confirmed: [2; 32],
+    });
+    assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
+    assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+    commit.settlements[0].id = vec![2];
+    assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
+}
+
+#[test]
+fn the_author_represented_principal_and_writer_have_independent_requirements() {
+    let mut plan = fixture();
+    let roles = ["author", "subject", "writer"];
+    for (i, role) in roles.iter().enumerate() {
+        plan.policies.insert(
+            PolicyId(i as u32),
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: [PolicyClause {
+                        alternatives: [PolicyAtom {
+                            kind: atom_kind::SERVICE,
+                            parameters: vec![AtomParameter::Principal {
+                                value: (*role).into(),
+                            }],
+                            guards: Default::default(),
+                            evidence: Default::default(),
+                        }]
+                        .into(),
+                    }]
+                    .into(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+    }
+    let policies = &mut plan.relations.get_mut(&REL).unwrap().policies;
+    policies.authorship = Some(PolicyId(0));
+    policies.represented_principal = Some(PolicyId(1));
+    policies.authorized_writers = Some(PolicyId(2));
+    for omit in 0..=roles.len() {
+        let mut core = BrowserCore::default();
+        let mut first = baseline(&plan);
+        for (i, role) in roles.iter().enumerate() {
+            if i != omit {
+                first
+                    .policy
+                    .access
+                    .facts
+                    .push(Atom::Service((*role).into()));
+            }
+        }
+        core.first(first).unwrap();
+        let instance = hole(&core.tick(0.).unwrap(), 1);
+        assert_eq!(
+            core.submit(click(instance), 1.).is_ok(),
+            omit == roles.len()
+        );
+    }
+}
+
+// The visible row supplies a scalar argument and a reference to the session
+// row to edit. The handler also creates a durable row in the same transaction.
+fn mixed_editor() -> ExecutablePlan {
+    let mut plan = linked_plan();
+    let local = RelationId(1);
+    plan.relations.get_mut(&local).unwrap().scope = Scope::PerSession;
+    let param = ParameterId(1);
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: TypeId(10),
+            kind: InputKind::Reference {
+                reads: [KEY].into(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    plan.types.extend([
+        TypeDef::Signature {
+            parameters: vec![ROW, TypeId(10)],
+            result: UNIT,
+        },
+        TypeDef::Reference {
+            kind: RefKind::Verb {
+                signature: TypeId(6),
+            },
+        },
+    ]);
+    let function = &mut plan.functions[1];
+    function.signature = TypeId(11);
+    function.body.parameters.push(TypeId(10));
+    function
+        .effects
+        .writes_through_parameters
+        .insert(param, [KEY].into());
+    function.effects.writes.insert(FieldUse {
+        relation: local,
+        field: KEY,
+    });
+    function.body.instructions.extend([
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(1),
+                field: KEY,
+                value: ValueId(3),
+            },
+        ),
+    ]);
+    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+    handler.state.insert(param, input);
+    handler.effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    let binding = scan_template(&mut plan, local, TypeId(9));
+    binding
+        .arguments
+        .insert(KEY, EventArgument::Column { field: KEY });
+    binding.target = EventBindingTarget::VerbRef {
+        reference: Binding::Verb {
+            handler: HANDLER,
+            state: [(param, Binding::Column { field: COUNT })].into(),
+        },
+    };
+    binding.prediction = Prediction::ConfirmedOnly;
+    plan
+}
+
+#[test]
+fn refusing_a_scalar_source_cancels_follow_up_gestures() {
+    let plan = mixed_editor();
+    verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 1)];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert_eq!(b.dependencies, vec![a.id.clone()]);
+    core.frame(settled(2, a.id, Outcome::Refused)).unwrap();
+    assert!(
+        core.tick(3.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::Refused{event:Some(id)} if *id==b.id))
+    );
+}
+
+#[test]
+fn a_missing_support_row_sends_the_event_without_partial_prediction() {
+    let plan = mixed_editor();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 2)];
+    let mut support = linked(2, 2);
+    support.row.expiry = Some(1);
+    let mut core = BrowserCore::default();
+    core.first_with_support(first, vec![support], vec![])
+        .unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let submission = core.submit(click(instance), 1000.).unwrap();
+    let event = submission.event.unwrap();
+    assert!(submission.render.changes.is_empty());
+    assert!(event.causes.is_empty());
+    assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
+    core.frame(settled(2, event.id, Outcome::Committed))
+        .unwrap();
+    assert!(core.tick(1001.).unwrap().changes.is_empty());
+}
+
+#[test]
+fn repeatedly_finalizing_one_session_field_does_not_consume_pending_capacity() {
+    let plan = mixed_editor();
+    let mut first = baseline(&plan);
+    let mut row = linked(1, 1);
+    row.row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Int(4));
+    first.rows = vec![row];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 4);
+    for i in 1..=1026 {
+        let event = core
+            .submit(click(instance), i as f64)
+            .unwrap()
+            .event
+            .unwrap();
+        assert_eq!(
+            *event.arguments[&0].value,
+            Value::Int(if i == 1 { 4 } else { 7 })
+        );
+        core.frame(settled(i + 1, event.id, Outcome::Committed))
+            .unwrap();
+        let batch = core.tick(i as f64).unwrap();
+        if i == 1 {
+            hole(&batch, 7);
+        } else {
+            assert!(batch.changes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_new_allocation_on_replay_can_be_named_then_settled() {
+    let mut plan = fixture();
+    let binding = scan_template(&mut plan, REL, ROW);
+    binding.lookups.push(EventLookup {
+        query: QUERY,
+        parameters: Default::default(),
+    });
+    plan.types.push(TypeDef::Bool);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let function = &mut plan.functions[1];
+    function.effects.reads.queries.insert(QUERY);
+    function.effects.reads.relations.insert(REL);
+    let arm = |exit| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                result: None,
+                instructions: vec![],
+                exit,
+            },
+        })
+    };
+    function.body.instructions.splice(
+        0..0,
+        [
+            instruction(
+                Some(TypeId(7)),
+                Operation::Query {
+                    query: QUERY,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+            ),
+            instruction(Some(INT), Operation::ArrayLen { array: ValueId(1) }),
+            instruction(
+                Some(INT),
+                Operation::Constant {
+                    constant: ConstantId(1),
+                },
+            ),
+            instruction(
+                Some(TypeId(9)),
+                Operation::IntCompare {
+                    op: Comparison::Equal,
+                    left: ValueId(2),
+                    right: ValueId(3),
+                },
+            ),
+            instruction(
+                None,
+                Operation::If {
+                    condition: ValueId(4),
+                    yes: arm(Exit::Yield { value: None }),
+                    no: arm(Exit::Return { value: None }),
+                },
+            ),
+        ],
+    );
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    verify_plan(&plan).unwrap();
+    let mut core = BrowserCore::default();
+    core.first(baseline(&plan)).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let creator = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    core.frame(delta(
+        2,
+        vec![RowEdit::Remove {
+            relation: REL,
+            id: [1; 32],
+        }],
+    ))
+    .unwrap();
+    core.tick(2.).unwrap();
+    let follow = core.submit(click(instance), 3.).unwrap().event.unwrap();
+    assert_eq!(follow.dependencies, vec![creator.id.clone()]);
+    assert_eq!(follow.causes.len(), 1);
+    let mut commit = settled(3, creator.id, Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site: SiteId([3; 32]),
+        ordinal: 0,
+        confirmed: [8; 32],
+    });
+    core.frame(commit).unwrap();
+    assert!(
+        !core
+            .tick(4.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Refused { .. }))
+    );
+    core.frame(settled(4, follow.id.clone(), Outcome::Refused))
+        .unwrap();
+    assert!(
+        core.tick(5.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::Refused{event:Some(id)} if *id==follow.id))
+    );
+}
+
+#[test]
+fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_time() {
+    let mut plan = mixed_editor();
+    let stamp = FieldId(2);
+    let time = TypeId(13);
+    plan.types.push(TypeDef::Time);
+    let TypeDef::Row { fields } = &mut plan.types[9] else {
+        unreachable!()
+    };
+    fields.insert(stamp, field(time));
+    let local = RelationId(1);
+    let def = plan.relations.get_mut(&local).unwrap();
+    let mut column = def.fields[&KEY].clone();
+    column.ty = field(time);
+    def.fields.insert(stamp, column);
+    let InputKind::Reference { writes, .. } = &mut plan.inputs.get_mut(&InputId(0)).unwrap().kind
+    else {
+        unreachable!()
+    };
+    writes.insert(stamp);
+    let function = &mut plan.functions[1];
+    function
+        .effects
+        .reads
+        .through_parameters
+        .insert(ParameterId(1), [KEY].into());
+    function
+        .effects
+        .writes_through_parameters
+        .get_mut(&ParameterId(1))
+        .unwrap()
+        .insert(stamp);
+    function.effects.context.insert(ContextValue::Time);
+    function.body.instructions[1] = instruction(
+        Some(INT),
+        Operation::RowGet {
+            row: ValueId(1),
+            field: KEY,
+        },
+    );
+    function.body.instructions.extend([
+        instruction(
+            Some(time),
+            Operation::Context {
+                value: ContextValue::Time,
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(1),
+                field: stamp,
+                value: ValueId(4),
+            },
+        ),
+    ]);
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.insert(
+        HoleId(1),
+        Hole {
+            field: stamp,
+            ty: time,
+            sink: SinkClass::Text,
+        },
+    );
+    let TemplateNode::Element { children, .. } = &mut template.root else {
+        unreachable!()
+    };
+    children.push(TemplateNode::Hole { hole: HoleId(1) });
+    verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    let mut row = linked(1, 1);
+    row.row
+        .fields
+        .insert(stamp.0, commonfabric_core_store::schema::Value::Int(0));
+    first.rows = vec![row.clone()];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let event = core.submit(click(instance), 3000.).unwrap().event.unwrap();
+    row.row.version = 2;
+    row.row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Int(11));
+    let mut update = delta(2, vec![RowEdit::Put(Box::new(row))]);
+    update.deltas[0].policy.as_mut().unwrap().time = 10;
+    core.frame(update).unwrap();
+    core.frame(settled(3, event.id, Outcome::Committed))
+        .unwrap();
+    let batch = core.tick(12000.).unwrap();
+    hole(&batch, 11);
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Time(3)))
+    );
 }

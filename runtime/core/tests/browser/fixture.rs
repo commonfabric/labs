@@ -368,3 +368,65 @@ pub fn baseline(plan: &ExecutablePlan) -> First {
         }],
     }
 }
+
+pub fn point_query() -> QueryDef {
+    QueryDef {
+        parameters: vec![Parameter {
+            id: ParameterId(0),
+            ty: REF,
+            source: ParameterSource::Caller,
+        }],
+        nodes: vec![QueryNode {
+            row_type: ROW,
+            operator: Operator::PointRead {
+                relation: REL,
+                reference: QueryArgument::Parameter { id: ParameterId(0) },
+            },
+        }],
+        output: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        viewer_dependent: false,
+        inputs: [ViewInput::Relation { relation: REL }].into(),
+        identity: ElementIdentity::Input { from: NodeId(0) },
+        row_set_mode: RowSetMode::Strict,
+        evaluation: Evaluation::Recompute,
+        guards: vec![],
+    }
+}
+
+pub fn scan_template(
+    plan: &mut ExecutablePlan,
+    relation: RelationId,
+    ty: TypeId,
+) -> &mut EventBinding {
+    let query = QueryId(1);
+    let inputs: BTreeSet<_> = [ViewInput::Relation { relation }].into();
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![QueryNode {
+                row_type: ty,
+                operator: Operator::Scan { relation },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type: ty,
+            },
+            inputs: inputs.clone(),
+            ..point_query()
+        },
+    );
+    let view = plan.views.get_mut(&VIEW).unwrap();
+    view.inputs = inputs;
+    view.query = query;
+    view.row_type = ty;
+    let def = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    def.holes.get_mut(&HoleId(0)).unwrap().field = KEY;
+    let TemplateNode::Element { events, .. } = &mut def.root else {
+        unreachable!()
+    };
+    events.get_mut(&Text::from("click")).unwrap()
+}

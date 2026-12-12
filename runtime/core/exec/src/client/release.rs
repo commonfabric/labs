@@ -36,10 +36,94 @@ impl CheckedFirst<'_> {
     }
 }
 
-/// A frame whose row edits passed the same checks as a baseline.
+/// Delivery history for one authenticated recipient. Only checked deliveries
+/// advance the history. The sender retains the successor after successful send.
+#[derive(Clone)]
+pub struct Recipient {
+    session: BrowserSession,
+    subscriptions: BTreeMap<u32, Admitted>,
+    labels: BTreeMap<u32, Label>,
+    events: BTreeMap<Vec<u8>, u32>,
+}
+
+#[derive(Clone)]
+struct Admitted {
+    request: BrowserSubscription,
+    policy: BrowserPolicy,
+    rows: BTreeMap<[u8; 32], ConfirmedRow>,
+    support: BTreeSet<[u8; 32]>,
+}
+
+impl Recipient {
+    pub fn new(session: BrowserSession) -> Self {
+        Self {
+            session,
+            subscriptions: Default::default(),
+            labels: Default::default(),
+            events: Default::default(),
+        }
+    }
+
+    fn extend_labels(&mut self, labels: &[(u32, Label)]) -> Result<(), Refusal> {
+        let mut seen = BTreeSet::new();
+        for (id, label) in labels {
+            if *id == 0 || !seen.insert(*id) || self.labels.get(id).is_some_and(|old| old != label)
+            {
+                return Err(Refusal::Refused);
+            }
+            self.labels.insert(*id, label.clone());
+        }
+        Ok(())
+    }
+
+    /// Records the exact visible and support images sent to this session.
+    pub fn admit(&mut self, first: &CheckedFirst) -> Result<(), Refusal> {
+        let (message, support, labels, _) = first.parts();
+        if message.session != self.session {
+            return Err(Refusal::Refused);
+        }
+        let mut next = self.clone();
+        next.extend_labels(labels)?;
+        next.subscriptions.insert(
+            message.subscription.id,
+            Admitted {
+                request: message.subscription.clone(),
+                policy: message.policy.clone(),
+                rows: message
+                    .rows
+                    .iter()
+                    .chain(support)
+                    .map(|r| (r.row.id, r.clone()))
+                    .collect(),
+                support: support.iter().map(|r| r.row.id).collect(),
+            },
+        );
+        *self = next;
+        Ok(())
+    }
+
+    /// Binds an authenticated incoming event to its originating subscription.
+    pub fn pending(&mut self, subscription: u32, id: Vec<u8>) -> Result<(), Refusal> {
+        if !self.subscriptions.contains_key(&subscription)
+            || self.events.get(&id).is_some_and(|old| *old != subscription)
+        {
+            return Err(Refusal::Refused);
+        }
+        self.events.insert(id, subscription);
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, id: u32) {
+        self.subscriptions.remove(&id);
+        self.events.retain(|_, sub| *sub != id);
+    }
+}
+
+/// An atomic release and the recipient image it establishes.
 pub struct CheckedFrame<'a> {
     message: &'a Frame,
     labels: &'a [(u32, Label)],
+    next: Recipient,
 }
 
 impl<'a> CheckedFrame<'a> {
@@ -47,28 +131,115 @@ impl<'a> CheckedFrame<'a> {
         (self.message, self.labels)
     }
 
+    pub fn into_recipient(self) -> Recipient {
+        self.next
+    }
+
     pub fn check(
         message: &'a Frame,
         labels: &'a [(u32, Label)],
+        recipient: &Recipient,
         releases: &BTreeMap<u32, Release<'_>>,
     ) -> Result<Self, Refusal> {
-        let mut used = BTreeSet::new();
+        let mut next = recipient.clone();
+        next.extend_labels(labels)?;
+        let mut touched = BTreeSet::new();
         for delta in &message.deltas {
-            let release = releases.get(&delta.subscription).ok_or(Refusal::Refused)?;
-            if delta.policy.as_ref() != Some(release.policy) {
+            let sub = delta.subscription;
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            if !touched.insert(sub) || delta.policy.as_ref() != Some(release.policy) {
+                return Err(Refusal::Refused);
+            }
+            let mut edited = BTreeSet::new();
+            for edit in &delta.edits {
+                let id = match edit {
+                    RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                        let id = row.row.id;
+                        if state
+                            .rows
+                            .get(&id)
+                            .is_some_and(|old| old.relation != row.relation)
+                        {
+                            return Err(Refusal::Refused);
+                        }
+                        if matches!(edit, RowEdit::PutSupport(_)) {
+                            state.support.insert(id);
+                        }
+                        state.rows.insert(id, *row.clone());
+                        id
+                    }
+                    RowEdit::Remove { relation, id } => {
+                        if state
+                            .rows
+                            .remove(id)
+                            .is_none_or(|old| old.relation != *relation)
+                        {
+                            return Err(Refusal::Refused);
+                        }
+                        state.support.remove(id);
+                        *id
+                    }
+                };
+                if !edited.insert(id) {
+                    return Err(Refusal::Refused);
+                }
+            }
+        }
+        let mut settled = BTreeSet::new();
+        for settlement in &message.settlements {
+            let sub = *next.events.get(&settlement.id).ok_or(Refusal::Refused)?;
+            if !settled.insert(&settlement.id) {
+                return Err(Refusal::Refused);
+            }
+            if settlement.outcome != Outcome::Busy {
+                next.events.remove(&settlement.id);
+            }
+            let mut ids = BTreeSet::new();
+            let mut sites = BTreeSet::new();
+            for allocation in &settlement.allocations {
+                if settlement.outcome != Outcome::Committed
+                    || !ids.insert(allocation.confirmed)
+                    || !sites.insert((allocation.site, allocation.ordinal))
+                    || !next.subscriptions[&sub]
+                        .rows
+                        .contains_key(&allocation.confirmed)
+                {
+                    return Err(Refusal::Refused);
+                }
+                touched.insert(sub);
+            }
+        }
+        let mut used = BTreeSet::new();
+        let table = next
+            .labels
+            .iter()
+            .map(|(id, l)| (*id, l.clone()))
+            .collect::<Vec<_>>();
+        for sub in touched {
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            if release.session != &next.session
+                || state.request.plan != release.plan.hash()
+                || !release.policy.succeeds(&state.policy)
+            {
                 return Err(Refusal::Refused);
             }
             release.rows(
-                delta.edits.iter().filter_map(|edit| match edit {
-                    RowEdit::Put(row) => Some(row.as_ref()),
-                    _ => None,
-                }),
-                labels,
+                &state.request,
+                state.rows.values(),
+                &state.support,
+                &table,
                 &mut used,
             )?;
+            state.policy = release.policy.clone();
         }
         check_table(labels, &used)?;
-        Ok(Self { message, labels })
+        Ok(Self {
+            message,
+            labels,
+            next,
+        })
     }
 }
 
@@ -94,12 +265,17 @@ impl Release<'_> {
             return Err(Refusal::Refused);
         }
         let mut used = BTreeSet::new();
-        self.rows(message.rows.iter().chain(support), labels, &mut used)?;
+        let ids = support.iter().map(|r| r.row.id).collect();
+        self.rows(
+            &message.subscription,
+            message.rows.iter().chain(support),
+            &ids,
+            labels,
+            &mut used,
+        )?;
         check_table(labels, &used)?;
         let changes = if include_changes {
-            let mut first = message.clone();
-            first.rows.extend_from_slice(support);
-            Some(first.initial_render(labels)?)
+            Some(message.initial_render_with_support(labels, support)?)
         } else {
             None
         };
@@ -113,7 +289,9 @@ impl Release<'_> {
 
     fn rows<'b>(
         &self,
+        request: &BrowserSubscription,
         rows: impl Iterator<Item = &'b ConfirmedRow>,
+        support: &BTreeSet<[u8; 32]>,
         labels: &[(u32, Label)],
         used: &mut BTreeSet<u32>,
     ) -> Result<(), Refusal> {
@@ -149,7 +327,7 @@ impl Release<'_> {
             if row.partition != partition
                 || row
                     .expiry
-                    .is_some_and(|end| end < 0 || (end as u64) < policy.time)
+                    .is_some_and(|end| end <= 0 || (end as u64) <= policy.time)
             {
                 return Err(Refusal::Refused);
             }
@@ -166,7 +344,7 @@ impl Release<'_> {
                 return Err(Refusal::Refused);
             }
         }
-        let world = materialize(
+        let mut world = materialize(
             policy,
             plan,
             rows.into_iter().cloned(),
@@ -202,17 +380,42 @@ impl Release<'_> {
                         return Err(Refusal::Refused);
                     }
                 }
-                for hole in plan
-                    .templates
-                    .values()
-                    .flat_map(|t| t.holes.values())
-                    .filter(|hole| hole.field == *field && hole.ty == def.fields[field].ty.ty)
-                {
-                    if !cfc::sink_allowed(&hole.sink, &value, &world, &display, &mut dictionary)? {
-                        return Err(Refusal::Refused);
-                    }
-                }
             }
+        }
+        let identity = prediction_identity(self.session);
+        let sub = Subscription {
+            space: request.space.clone(),
+            instance: request.instance.clone(),
+            plan: request.plan,
+            view: request.view,
+            session: viewer,
+            display,
+            parameters: request
+                .params
+                .iter()
+                .map(|p| crate::eval::constant_datum(p, &dictionary.public()))
+                .collect(),
+            window: Default::default(),
+        };
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let mut check = |world: &World| {
+            let evaluator = Evaluator::new(
+                self.plan,
+                world,
+                &sub.session,
+                &identity,
+                &bindings,
+                &authority,
+            );
+            crate::subs::check_projection(&evaluator, &sub, &mut dictionary, BUDGET)
+        };
+        check(&world)?;
+        if !support.is_empty() {
+            world
+                .rows
+                .retain(|key, _| !support.contains(key.id.as_bytes()));
+            check(&world)?;
         }
         Ok(())
     }
@@ -221,10 +424,18 @@ impl Release<'_> {
 impl First {
     /// Computes the portable first paint in a fresh mount namespace.
     pub fn initial_render(&self, labels: &[(u32, Label)]) -> Result<RenderBatch, Refusal> {
+        self.initial_render_with_support(labels, &[])
+    }
+
+    pub fn initial_render_with_support(
+        &self,
+        labels: &[(u32, Label)],
+        support: &[ConfirmedRow],
+    ) -> Result<RenderBatch, Refusal> {
         let mut baseline = self.clone();
         baseline.sequence = 1;
         let mut core = BrowserCore::default();
-        core.first_with_labels(baseline, labels.to_vec())?;
+        core.first_with_support(baseline, support.to_vec(), labels.to_vec())?;
         core.tick(self.policy.time as f64 * 1000.)
     }
 }

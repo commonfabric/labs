@@ -174,6 +174,10 @@ fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
             bytes.as_slice().try_into().map_err(|_| Error::Arguments)?,
         ))?;
     }
+    write.byte(u8::from(row.expiry.is_some()))?;
+    if let Some(end) = row.expiry {
+        write.bytes(&end.to_le_bytes())?;
+    }
     let keys: BTreeSet<_> = row
         .fields
         .keys()
@@ -318,8 +322,12 @@ fn frame(message: &Frame, labels: &[(u32, Label)]) -> Result<Vec<u8>> {
         }
         for edit in &delta.edits {
             match edit {
-                RowEdit::Put(value) => {
-                    edits.byte(0)?;
+                RowEdit::Put(value) | RowEdit::PutSupport(value) => {
+                    edits.byte(if matches!(edit, RowEdit::PutSupport(_)) {
+                        2
+                    } else {
+                        0
+                    })?;
                     row(&mut edits, value)?;
                 }
                 RowEdit::Remove { relation, id } => {

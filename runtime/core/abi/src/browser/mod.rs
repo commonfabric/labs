@@ -46,7 +46,7 @@ impl Core {
                 instance: render::read_instance(&mut read, 0)?,
                 binding: read.u32()?,
                 event_type: read_text(&mut read)?,
-                handles: named_values(&mut read)?,
+                handles: handles(&mut read)?,
                 payload: named_values(&mut read)?,
             };
             read.finish()?;
@@ -85,11 +85,15 @@ impl Core {
             let mut read = Reader::new(bytes)?;
             let now_ms = time(&mut read)?;
             read.finish()?;
+            let deadline = self.browser.next_deadline(now_ms);
             self.browser
                 .tick_with(now_ms, |batch| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::batch(&mut output, &batch)?;
+                        if let Some(deadline) = deadline {
+                            output.u64(deadline as u64)?;
+                        }
                         Ok(output)
                     })
                 })
@@ -142,8 +146,8 @@ impl Core {
                 let plans = plans(blob(&mut read)?)?;
                 let mut metadata = Reader::payload(blob(&mut read)?);
                 let label_bytes = blob(&mut read)?;
-                let mut rows = first_rows(blob(&mut read)?)?;
-                rows.extend(first_rows(blob(&mut read)?)?);
+                let rows = first_rows(blob(&mut read)?)?;
+                let support = first_rows(blob(&mut read)?)?;
                 let changes = optional_blob(&mut read)?;
                 read.finish()?;
                 let session = BrowserSession {
@@ -185,15 +189,22 @@ impl Core {
                     let mut verified = Writer::payload();
                     render::batch(
                         &mut verified,
-                        &first.initial_render(&classes).map_err(refusal)?,
+                        &first
+                            .initial_render_with_support(&classes, &support)
+                            .map_err(refusal)?,
                     )?;
                     if verified.finish() != changes {
                         return Err(Error::Encoding);
                     }
                 }
+                let adopt = sequence == 1 && changes.is_some();
+                let time = first.policy.time;
                 self.browser
-                    .first_with_labels(first, classes)
+                    .first_with_support(first, support, classes)
                     .map_err(refusal)?;
+                if adopt {
+                    self.browser.tick(time as f64 * 1000.).map_err(refusal)?;
+                }
             }
             5 => {
                 let plans = plans(blob(&mut read)?)?;
@@ -221,6 +232,7 @@ impl Core {
                         let mut data = Reader::payload(bytes);
                         let edits = list(&mut data, |read| match read.byte()? {
                             0 => Ok(RowEdit::Put(Box::new(row(read)?))),
+                            2 => Ok(RowEdit::PutSupport(Box::new(row(read)?))),
                             1 => Ok(RowEdit::Remove {
                                 relation: RelationId(read.u32()?),
                                 id: read.fixed()?,
@@ -240,13 +252,8 @@ impl Core {
                     })
                 })?;
                 // A recovery fragment carries the original frame's complete dictionaries.
-                if deltas
-                    .iter()
-                    .map(|delta| delta.subscription)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    != deltas.len()
-                {
+                let mut seen = BTreeSet::new();
+                if !deltas.iter().all(|delta| seen.insert(delta.subscription)) {
                     return Err(Error::Encoding);
                 }
                 let settlements = list(&mut read, |read| {
@@ -335,6 +342,13 @@ impl Core {
         for hash in hashes {
             output.bytes(&hash.0)?;
         }
+        let cancellations = self.browser.cancellations().collect::<Vec<_>>();
+        if !cancellations.is_empty() {
+            count(&mut output, cancellations.len())?;
+            for id in cancellations {
+                blob_out(&mut output, id)?;
+            }
+        }
         Ok(output)
     }
 }
@@ -395,12 +409,7 @@ fn identifier<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
 }
 
 fn id_from_bytes(bytes: &[u8; 32]) -> commonfabric_core_ir::identity::Id {
-    use std::fmt::Write;
-    let mut text = String::from("cfrow1:");
-    for byte in bytes {
-        write!(text, "{byte:02x}").expect("string write");
-    }
-    text.parse().expect("canonical identifier")
+    commonfabric_core_ir::identity::Id::from_bytes(*bytes)
 }
 
 fn list<T>(
@@ -436,13 +445,8 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
             bytes: blob(read)?.to_vec(),
         })
     })?;
-    if result
-        .iter()
-        .map(|entry| entry.hash)
-        .collect::<BTreeSet<_>>()
-        .len()
-        != result.len()
-    {
+    let mut seen = BTreeSet::new();
+    if !result.iter().all(|entry| seen.insert(entry.hash)) {
         return Err(Error::Encoding);
     }
     read.finish()?;
@@ -459,13 +463,23 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let time = read.u64()?;
     let partition = read.u32()?;
     let access = decode_binary(read)?;
-    let bindings = list(read, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
-    let floors = list(read, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
-    let sizes = (bindings.len(), floors.len());
-    let bindings: BTreeMap<_, _> = bindings.into_iter().collect();
-    let floors: BTreeMap<_, _> = floors.into_iter().collect();
-    if sizes != (bindings.len(), floors.len()) {
-        return Err(Error::Encoding);
+    let mut bindings = BTreeMap::new();
+    for _ in 0..read.count(MAX_ITEMS, 8)? {
+        if bindings
+            .insert(PolicyId(read.u32()?), read.u32()?)
+            .is_some()
+        {
+            return Err(Error::Encoding);
+        }
+    }
+    let mut floors = BTreeMap::new();
+    for _ in 0..read.count(MAX_ITEMS, 8)? {
+        if floors
+            .insert(PolicyId(read.u32()?), decode_binary(read)?)
+            .is_some()
+        {
+            return Err(Error::Encoding);
+        }
     }
     Ok(BrowserPolicy {
         position,
@@ -503,6 +517,7 @@ fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
     let version = read.u64()?.try_into().map_err(|_| Error::Arguments)?;
     let existence = read.u32()?;
     let occurrence = optional(read, |read| read.u64())?.map(|value| value.to_be_bytes().to_vec());
+    let expiry = optional(read, |r| Ok(i64::from_le_bytes(r.fixed()?)))?;
     let mut fields = BTreeMap::new();
     let mut field_labels = BTreeMap::new();
     for (field, label, value) in list(read, |read| {
@@ -525,6 +540,7 @@ fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
             id,
             version,
             occurrence,
+            expiry,
             fields,
             field_labels,
             labels: image::RowLabels {
@@ -576,6 +592,46 @@ fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
     })
 }
 
+fn handles(read: &mut Reader<'_>) -> Result<BTreeMap<Text, commonfabric_core_exec::Reference>> {
+    use commonfabric_core_exec::{Reference, RowKey};
+    let mut values = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for _ in 0..read.count(MAX_ITEMS, 1)? {
+        let name = read_text(read)?;
+        if !seen.insert(name.clone()) {
+            return Err(Error::Encoding);
+        }
+        let tag = read.byte()?;
+        let handle = match tag {
+            10 | 21 => {
+                if tag == 21 && read.byte()? != 10 {
+                    return Err(Error::Encoding);
+                }
+                let row = RowKey {
+                    relation: RelationId(read.u32()?),
+                    id: id_from_bytes(&read.fixed()?),
+                };
+                if tag == 10 {
+                    Reference::Row(row)
+                } else {
+                    Reference::Field {
+                        row,
+                        field: FieldId(read.u32()?),
+                        writable: boolean(read)?,
+                    }
+                }
+            }
+            22 => Reference::Handle(id_from_bytes(&read.fixed()?)),
+            _ => {
+                literal_tag(read, 0, tag)?;
+                continue;
+            }
+        };
+        values.insert(name, handle);
+    }
+    Ok(values)
+}
+
 fn named_values(read: &mut Reader<'_>) -> Result<BTreeMap<Text, Literal>> {
     let mut values = BTreeMap::new();
     for (key, value) in list(read, |read| Ok((read_text(read)?, literal(read, 0)?)))? {
@@ -587,10 +643,15 @@ fn named_values(read: &mut Reader<'_>) -> Result<BTreeMap<Text, Literal>> {
 }
 
 fn literal(read: &mut Reader<'_>, depth: usize) -> Result<Literal> {
+    let tag = read.byte()?;
+    literal_tag(read, depth, tag)
+}
+
+fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> {
     if depth >= 32 {
         return Err(Error::Limit);
     }
-    Ok(match read.byte()? {
+    Ok(match tag {
         0 => Literal::None,
         1 => Literal::Bool {
             value: boolean(read)?,

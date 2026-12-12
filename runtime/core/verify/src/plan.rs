@@ -12,6 +12,7 @@ mod profile;
 mod query;
 mod schema;
 mod sections;
+pub use sections::safe_property;
 
 pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
 use schema::Schema;
@@ -260,16 +261,22 @@ impl InstalledPlan {
         expected: PlanHash,
         imports: &[&InstalledPlan],
     ) -> Check<Self> {
-        Self::admit(decode_executable(bytes)?, expected, imports)
+        let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| error.rule)?;
+        Self::admit(plan, hash, expected, imports)
     }
 
     /// Admits an in-memory executable against its expected hash.
     pub fn from_executable(plan: ExecutablePlan, expected: PlanHash) -> Check<Self> {
-        Self::admit(plan, expected, &[])
+        let hash = executable_hash(&plan)?;
+        Self::admit(plan, hash, expected, &[])
     }
 
-    fn admit(plan: ExecutablePlan, expected: PlanHash, imports: &[&InstalledPlan]) -> Check<Self> {
-        let hash = executable_hash(&plan)?;
+    fn admit(
+        plan: ExecutablePlan,
+        hash: PlanHash,
+        expected: PlanHash,
+        imports: &[&InstalledPlan],
+    ) -> Check<Self> {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }

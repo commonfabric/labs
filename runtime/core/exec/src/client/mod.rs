@@ -130,7 +130,7 @@ pub struct Gesture {
     pub instance: InstanceRef,
     pub binding: u32,
     pub event_type: Text,
-    pub handles: BTreeMap<Text, Literal>,
+    pub handles: BTreeMap<Text, crate::Reference>,
     pub payload: BTreeMap<Text, Literal>,
 }
 
@@ -170,6 +170,8 @@ struct Snapshot {
     request_id: u32,
     request: BrowserSubscription,
     confirmed: image::Confirmed,
+    support: BTreeSet<Id>,
+    deadlines: Vec<(Id, i64)>,
     space_position: u64,
     user_position: Option<u64>,
 }
@@ -182,6 +184,7 @@ struct Pending {
     instance: Vec<u8>,
     plan: PlanHash,
     ordinal: u64,
+    time: i64,
     handler: Option<HandlerId>,
     args: Vec<Datum>,
     template: TemplateId,
@@ -199,6 +202,7 @@ pub struct BrowserCore {
     classes: BTreeMap<u32, TimedLabel>,
     plans: BTreeMap<PlanHash, Rc<InstalledPlan>>,
     snapshots: BTreeMap<u32, Snapshot>,
+    watermarks: BTreeMap<Vec<u8>, MemoPosition>,
     subscriptions: SubscriptionManager,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
@@ -242,8 +246,18 @@ impl BrowserCore {
         first: First,
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     ) -> Result<(), Refusal> {
+        self.first_with_support(first, vec![], classes)
+    }
+
+    /// Installs handler support separately from the rows used to evaluate views.
+    pub fn first_with_support(
+        &mut self,
+        first: First,
+        support: Vec<ConfirmedRow>,
+        classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+    ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
-        self.with_labels(classes, |core| core.first(first))
+        self.with_labels(classes, |core| core.baseline(first, support))
     }
 
     /// Applies a frame and its label dictionary entries as one delivery.
@@ -274,6 +288,10 @@ impl BrowserCore {
 
     /// Installs a verified baseline and stages the corresponding view changes.
     pub fn first(&mut self, first: First) -> Result<(), Refusal> {
+        self.baseline(first, vec![])
+    }
+
+    fn baseline(&mut self, mut first: First, support: Vec<ConfirmedRow>) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
         if self
             .session
@@ -308,6 +326,8 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         let plan = plans.get(&request.plan).ok_or(Refusal::Missing)?.verified();
+        let support_ids = support.iter().map(|r| image::parse_id(&r.row.id)).collect();
+        first.rows.extend(support);
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
             return Err(Refusal::InvalidInput);
         }
@@ -318,6 +338,11 @@ impl BrowserCore {
             &mut self.labels,
             &self.classes,
         )?;
+        let deadlines = first
+            .rows
+            .iter()
+            .filter_map(|r| r.row.expiry.map(|end| (image::parse_id(&r.row.id), end)))
+            .collect();
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let id = request.id;
         if first.request_id == 0
@@ -333,9 +358,17 @@ impl BrowserCore {
             request_id: first.request_id,
             request,
             confirmed,
+            support: support_ids,
+            deadlines,
             space_position: first.space_position,
             user_position: first.user_position,
         };
+        if self.watermarks.len() >= MAX_ROWS
+            && !self.watermarks.contains_key(&snapshot.request.space)
+        {
+            return Err(Refusal::Limit);
+        }
+        advance(&mut self.watermarks, &snapshot);
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.is_some() {
             let batch = self.subscriptions.unsubscribe(id);
@@ -344,6 +377,7 @@ impl BrowserCore {
         self.session = Some(first.session);
         self.plans = plans;
         self.last_sequence = first.sequence;
+        self.rebase();
         Ok(())
     }
 
@@ -373,6 +407,22 @@ impl BrowserCore {
             if !policy.succeeds(&snapshot.policy) {
                 return Err(Refusal::Refused);
             }
+            let deadlines = rows
+                .iter()
+                .filter_map(|r| r.row.expiry.map(|end| (image::parse_id(&r.row.id), end)))
+                .collect::<Vec<_>>();
+            let mut support = snapshot.support.clone();
+            for edit in &delta.edits {
+                match edit {
+                    RowEdit::PutSupport(row) => {
+                        support.insert(image::parse_id(&row.row.id));
+                    }
+                    RowEdit::Remove { id, .. } => {
+                        support.remove(&image::parse_id(id));
+                    }
+                    RowEdit::Put(_) => {}
+                }
+            }
             image::materialize(
                 policy,
                 plan.executable(),
@@ -380,7 +430,7 @@ impl BrowserCore {
                 &mut self.labels,
                 &self.classes,
             )?;
-            replacement.insert(delta.subscription, delta);
+            replacement.insert(delta.subscription, (delta, support, deadlines));
         }
         let mut rejected = BTreeSet::new();
         let mut completed = BTreeSet::new();
@@ -400,17 +450,31 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
-                    let mut mapped = BTreeSet::new();
+                    let mut mapped = BTreeMap::new();
                     let mut confirmed = BTreeSet::new();
                     for allocation in settlement.allocations {
-                        let cause = (allocation.site, allocation.ordinal);
-                        if !mapped.insert(cause) || !confirmed.insert(allocation.confirmed) {
+                        let key = (allocation.site, allocation.ordinal);
+                        if mapped
+                            .insert(key, image::parse_id(&allocation.confirmed))
+                            .is_some()
+                            || !confirmed.insert(allocation.confirmed)
+                        {
                             return Err(Refusal::InvalidInput);
                         }
-                        if let Some((&old, _)) =
-                            event.allocations.iter().find(|(_, site)| **site == cause)
-                        {
-                            rekeys.insert(old, image::parse_id(&allocation.confirmed));
+                    }
+                    for (&id, site) in &event.allocations {
+                        if let Some(&new) = mapped.get(site) {
+                            rekeys.insert(id, new);
+                        }
+                    }
+                    // A gesture can still name an earlier replay's provisional row.
+                    for dependent in &self.pending {
+                        for (&id, origin) in &dependent.causes {
+                            if origin.event == settlement.id
+                                && let Some(&new) = mapped.get(&(origin.site, origin.ordinal))
+                            {
+                                rekeys.insert(id, new);
+                            }
                         }
                     }
                     completed.insert(settlement.id);
@@ -478,13 +542,13 @@ impl BrowserCore {
             }
         }
         let mut staged = Vec::new();
-        for delta in replacement.into_values() {
+        for (delta, support, deadlines) in replacement.into_values() {
             let snapshot = self
                 .snapshots
                 .get_mut(&delta.subscription)
                 .expect("validated subscription");
             if let Err(error) = snapshot.confirmed.stage(delta.edits) {
-                for (id, _, _, _, _) in staged {
+                for (id, _, _, _, _, _, _) in staged {
                     self.snapshots
                         .get_mut(&id)
                         .expect("staged subscription")
@@ -499,11 +563,15 @@ impl BrowserCore {
                 delta.request_id,
                 delta.space_position,
                 delta.user_position,
+                support,
+                deadlines,
             ));
         }
-        for (id, policy, request_id, space_position, user_position) in staged {
+        for (id, policy, request_id, space_position, user_position, support, deadlines) in staged {
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
+            snapshot.support = support;
+            snapshot.deadlines = deadlines;
             if let Some(policy) = policy {
                 snapshot.policy = policy;
             }
@@ -512,10 +580,13 @@ impl BrowserCore {
             }
             snapshot.space_position = space_position;
             snapshot.user_position = user_position;
+            advance(&mut self.watermarks, snapshot);
         }
         self.pending = pending;
         self.plans = plans;
-        self.session_local.extend(finalized);
+        for overlay in finalized {
+            self.finalize(overlay);
+        }
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
                 self.staged
@@ -528,6 +599,7 @@ impl BrowserCore {
                 .map(|event| Change::Refused { event: Some(event) }),
         );
         self.last_sequence = frame.sequence;
+        self.rebase();
         Ok(())
     }
 
@@ -616,46 +688,80 @@ impl BrowserCore {
             render::event_binding(&definition.root, &mut (gesture.binding as usize))
                 .ok_or(Refusal::Missing)?;
         if event_type != &gesture.event_type {
-            return Err(Refusal::InvalidInput);
+            return Err(Refusal::Refused);
         }
         let session_local = binding.prediction == Prediction::SessionLocal;
-        if self.pending.len() >= MAX_PENDING || self.session_local.len() >= MAX_PENDING {
+        if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
         let identity = prediction_identity(&browser);
-        let policy = self.delivery_policy(id)?;
+        let mut policy = self.delivery_policy(id)?;
+        policy.time = policy.time.max(time as u64);
         let (session, _) = policy.session(&browser, time, &self.labels)?;
         let mut candidates = self.pending.clone();
         let mut world = self.world(&request, &policy)?;
         let authority = BTreeMap::new();
         let bindings = BTreeMap::new();
-        self.replay(
-            &request,
-            &verified,
-            &identity,
-            &mut candidates,
-            &mut world,
-            &session,
-        );
+        let mut failed = BTreeSet::new();
+        for event in candidates
+            .iter_mut()
+            .filter(|event| same_target(&request, event))
+        {
+            let run = event.replay(
+                &verified,
+                &identity,
+                &session,
+                &mut world,
+                &mut self.labels,
+                &mut failed,
+            );
+            event.record(run);
+        }
 
         let evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         let mut observed = crate::runtime::Observations::default();
         let mut fields = BTreeMap::new();
+        let owner = row
+            .as_ref()
+            .and_then(|row| world.rows.keys().find(|key| key.id == row.id));
+        // A deadline may pass between the last paint and this gesture.
+        if row.as_ref().is_some_and(|row| {
+            self.snapshots[&id]
+                .deadlines
+                .iter()
+                .any(|(key, end)| *key == row.id && (*end <= 0 || *end as u64 <= policy.time))
+        }) {
+            return Err(Refusal::Refused);
+        }
         for (&field, argument) in &binding.arguments {
             let value = match argument {
-                EventArgument::Column { field } => {
-                    row.as_ref().ok_or(Refusal::Missing)?.field(*field)?.clone()
-                }
+                EventArgument::Column { field } => prediction::captured(
+                    &Binding::Column { field: *field },
+                    row.as_ref(),
+                    &evaluator,
+                    &mut self.labels,
+                    &mut observed,
+                )?,
                 EventArgument::Constant { value } => evaluator.constant(*value, &self.labels)?,
-                EventArgument::Handle { name } | EventArgument::Payload { name } => {
-                    let values = if matches!(argument, EventArgument::Handle { .. }) {
-                        &gesture.handles
+                EventArgument::Handle { name } => {
+                    let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
+                    let mounted = row.as_ref().ok_or(Refusal::Refused)?;
+                    let value = Value::Reference(reference.clone());
+                    if matches!(reference,crate::Reference::Row(key) if Some(key)==owner) {
+                        Datum::new(value, mounted.record.label.clone())
                     } else {
-                        &gesture.payload
-                    };
-                    let value = values.get(name).ok_or(Refusal::InvalidInput)?;
+                        mounted
+                            .fields()?
+                            .values()
+                            .find(|field| *field.value == value)
+                            .ok_or(Refusal::Refused)?
+                            .clone()
+                    }
+                }
+                EventArgument::Payload { name } => {
+                    let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
                     crate::eval::constant_datum(value, &self.labels.public())
                 }
                 EventArgument::Compute { function } => {
@@ -678,13 +784,19 @@ impl BrowserCore {
             };
             fields.insert(field.0, value);
         }
-        let target =
-            prediction::resolve(&binding.target, row.as_ref(), &evaluator, &mut self.labels)?;
+        let target = prediction::resolve(
+            &binding.target,
+            row.as_ref(),
+            &evaluator,
+            &mut self.labels,
+            &mut observed,
+        )?;
         let mut args = vec![Datum::new(
             Value::Record(fields.clone()),
             self.labels.public(),
         )];
-        crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])?;
+        crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])
+            .map_err(|_| Refusal::Refused)?;
         let ordinal = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let mut event_id = browser.id.clone();
         event_id.extend_from_slice(&ordinal.to_le_bytes());
@@ -699,7 +811,9 @@ impl BrowserCore {
             let def = &verified.executable().handlers[id];
             verb = def.exported_verb;
             args.extend_from_slice(captures);
-            evaluator.check_arguments(def.function, &args)?;
+            evaluator
+                .check_arguments(def.function, &args)
+                .map_err(|_| Refusal::Refused)?;
             let effects = &def.effects;
             let writes_session = effects
                 .creates
@@ -711,8 +825,17 @@ impl BrowserCore {
                 || !binding.session_reads.is_empty()
                 || writes_session
             {
-                let run =
-                    evaluator.run_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)?;
+                let run = if session_local {
+                    evaluator.run_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)?
+                } else {
+                    evaluator.predict_handler(
+                        *id,
+                        args.clone(),
+                        ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                    )?
+                };
                 handler = Some(*id);
                 observed.rows.extend(run.observations.rows);
                 observed.fields.extend(run.observations.fields);
@@ -721,17 +844,15 @@ impl BrowserCore {
                 edits = run.changes;
             }
         }
-        let session_values = observed
-            .fields
-            .iter()
-            .filter(|((row, field), _)| {
-                binding.session_reads.contains(&FieldUse {
-                    relation: row.relation,
-                    field: *field,
-                })
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
+        let mut session_values = BTreeMap::new();
+        for ((row, field), value) in &observed.fields {
+            if binding.session_reads.contains(&FieldUse {
+                relation: row.relation,
+                field: *field,
+            }) {
+                session_values.insert((row.clone(), *field), value.clone());
+            }
+        }
         let (dependencies, causes) = prediction::dependencies(
             &candidates,
             &request,
@@ -770,6 +891,7 @@ impl BrowserCore {
                 instance: request.instance.clone(),
                 plan,
                 ordinal,
+                time: session.event_time(),
                 handler,
                 args,
                 template,
@@ -809,6 +931,10 @@ impl BrowserCore {
         if result.is_ok() {
             self.subscriptions = subscriptions;
             self.last_event = ordinal;
+            if session_local {
+                let overlay = self.session_local.pop().expect("published overlay");
+                self.finalize(overlay);
+            }
             self.staged = RenderBatch::default();
         } else if session_local {
             self.session_local.pop();
@@ -816,6 +942,31 @@ impl BrowserCore {
             self.pending.pop();
         }
         result
+    }
+
+    /// Earliest future deadline in the current subscription images, in seconds.
+    pub fn next_deadline(&self, now_ms: f64) -> Option<i64> {
+        let now = seconds(now_ms).ok()?;
+        self.snapshots
+            .values()
+            .filter_map(|snapshot| {
+                let time = now.max(i64::try_from(snapshot.policy.time).ok()?);
+                snapshot
+                    .deadlines
+                    .iter()
+                    .map(|(_, end)| *end)
+                    .filter(|end| *end > time)
+                    .min()
+            })
+            .min()
+    }
+
+    /// Cancellations to stop retransmitting before the next paint.
+    pub fn cancellations(&self) -> impl Iterator<Item = &[u8]> {
+        self.staged.changes.iter().filter_map(|c| match c {
+            Change::Refused { event: Some(id) } => Some(id.as_slice()),
+            _ => None,
+        })
     }
 
     /// Releases accumulated changes and checks current display clearance again.
@@ -891,11 +1042,8 @@ impl BrowserCore {
     fn delivery_policy(&mut self, id: u32) -> Result<BrowserPolicy, Refusal> {
         let snapshot = self.snapshots.get(&id).ok_or(Refusal::Missing)?;
         let mut policy = snapshot.policy.clone();
-        if self.snapshots.values().any(|other| {
-            other.request.space == snapshot.request.space
-                && (other.policy.position.grants > policy.position.grants
-                    || other.policy.position.policy > policy.position.policy)
-        }) {
+        let high = self.watermarks[&snapshot.request.space];
+        if high.grants > policy.position.grants || high.policy > policy.position.policy {
             return Err(Refusal::Refused);
         }
         policy.position = MemoPosition {
@@ -937,50 +1085,85 @@ impl BrowserCore {
         Ok(world)
     }
 
-    fn replay(
-        &mut self,
-        request: &BrowserSubscription,
-        plan: &crate::VerifiedPlan<'_>,
-        identity: &SpaceIdentity,
-        pending: &mut [Pending],
-        world: &mut World,
-        session: &Session,
-    ) {
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let mut failed = BTreeSet::new();
-        for event in pending
-            .iter_mut()
-            .filter(|entry| same_target(request, entry))
-        {
-            let Some(handler) = event.handler else {
-                continue;
-            };
-            let evaluator = Evaluator::new(plan, world, session, identity, &bindings, &authority);
-            let run = if event.dependencies.iter().any(|id| failed.contains(id)) {
-                Err(Refusal::Refused)
-            } else {
-                evaluator.run_handler(
-                    handler,
-                    event.args.clone(),
-                    event.ordinal,
-                    &mut self.labels,
-                    BUDGET,
-                )
-            };
-            match run {
-                Ok(run) => {
-                    event.edits = run.changes;
-                    event.allocations = run.observations.allocations;
-                    apply(world, &event.edits, session.partition());
+    // A finalized session owns current row state, independent of pending capacity.
+    fn finalize(&mut self, mut overlay: SessionOverlay) {
+        if overlay.edits.is_empty() {
+            return;
+        }
+        let current = self.session_local.iter_mut().find(|state| {
+            state.space == overlay.space
+                && state.instance == overlay.instance
+                && state.plan == overlay.plan
+        });
+        let Some(current) = current else {
+            self.session_local.push(overlay);
+            return;
+        };
+        for edit in overlay.edits.drain(..) {
+            match &edit.change {
+                RowChange::Set(key, field, _) => {
+                    current.edits.retain(
+                        |old| !matches!(&old.change, RowChange::Set(k,f,_) if k==key && f==field),
+                    );
                 }
-                Err(_) => {
-                    failed.insert(event.id.clone());
-                    event.edits.clear();
-                    event.allocations.clear();
+                RowChange::Create(key, _) | RowChange::Remove(key) => {
+                    current.edits.retain(|old| match &old.change {
+                        RowChange::Set(k, ..) | RowChange::Create(k, _) | RowChange::Remove(k) => {
+                            k != key
+                        }
+                        _ => unreachable!("session row edits"),
+                    });
+                }
+                _ => unreachable!("session row edits"),
+            }
+            current.edits.push(edit);
+        }
+    }
+
+    // A second frame can settle a gesture before the host requests a paint.
+    fn rebase(&mut self) {
+        let Some(browser) = self.session.clone() else {
+            return;
+        };
+        let identity = prediction_identity(&browser);
+        let mut pending = std::mem::take(&mut self.pending);
+        let mut owners = BTreeSet::new();
+        for event in &pending {
+            owners.insert(event.subscription);
+        }
+        for id in owners {
+            let request = self.snapshots[&id].request.clone();
+            let installed = self.plans[&request.plan].clone();
+            let state = self.delivery_policy(id).and_then(|policy| {
+                let (session, _) = policy.session(&browser, 0, &self.labels)?;
+                let world = self.world(&request, &policy)?;
+                Ok((session, world))
+            });
+            if let Ok((session, mut world)) = state {
+                let mut failed = BTreeSet::new();
+                for event in pending
+                    .iter_mut()
+                    .filter(|event| same_target(&request, event))
+                {
+                    let run = event.replay(
+                        &installed.verified(),
+                        &identity,
+                        &session,
+                        &mut world,
+                        &mut self.labels,
+                        &mut failed,
+                    );
+                    if event.subscription == id {
+                        event.record(run);
+                    }
+                }
+            } else {
+                for event in pending.iter_mut().filter(|event| event.subscription == id) {
+                    event.record(None);
                 }
             }
         }
+        self.pending = pending;
     }
 
     fn refresh(
@@ -994,7 +1177,7 @@ impl BrowserCore {
         };
         let identity = prediction_identity(&browser);
         let now = seconds(now_ms)?;
-        let candidates = self.pending.clone();
+
         let requests: Vec<_> = self
             .snapshots
             .values()
@@ -1005,11 +1188,12 @@ impl BrowserCore {
         for request in requests {
             let policy = self.delivery_policy(request.id);
             let stale = matches!(policy, Err(Refusal::Refused));
-            let policy = if stale {
+            let mut policy = if stale {
                 self.snapshots[&request.id].policy.clone()
             } else {
                 policy?
             };
+            policy.time = policy.time.max(now as u64);
             let (session, display) = policy.session(&browser, now, &self.labels)?;
             let installed = self.plans[&request.plan].clone();
             let verified = installed.verified();
@@ -1034,38 +1218,38 @@ impl BrowserCore {
                 continue;
             }
             let mut world = self.world(&request, &policy)?;
+            let support = &self.snapshots[&request.id].support;
             let compose = |world: &World,
                            labels: &mut LabelDictionary,
                            counters: &mut EvalCounters| {
+                let mut visible;
+                let world = if support.is_empty() {
+                    world
+                } else {
+                    visible = world.clone();
+                    visible.rows.retain(|key, _| !support.contains(&key.id));
+                    &visible
+                };
                 let evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);
             let mut failed = BTreeSet::new();
-            for event in candidates.iter().filter(|p| same_target(&request, p)) {
-                let Some(handler) = event.handler else {
-                    continue;
-                };
-                let evaluator = Evaluator::new(
-                    &verified, &world, &session, &identity, &bindings, &authority,
-                );
-                let result = if event.dependencies.iter().any(|id| failed.contains(id)) {
-                    Err(Refusal::Refused)
-                } else {
-                    evaluator.handler(
-                        handler,
-                        event.args.clone(),
-                        event.ordinal,
+            for event in self.pending.iter().filter(|p| same_target(&request, p)) {
+                if event
+                    .replay(
+                        &verified,
+                        &identity,
+                        &session,
+                        &mut world,
                         &mut self.labels,
-                        BUDGET,
+                        &mut failed,
                     )
-                };
-                let Ok(edits) = result else {
-                    failed.insert(event.id.clone());
+                    .is_none()
+                {
                     continue;
-                };
-                apply(&mut world, &edits, session.partition());
+                }
                 if !event.holes.is_empty()
                     && let (Some(current), Some(next)) = (
                         &mut scene,
@@ -1081,15 +1265,24 @@ impl BrowserCore {
     }
 }
 
+fn advance(marks: &mut BTreeMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
+    let mark = marks.entry(snapshot.request.space.clone()).or_default();
+    let position = snapshot.policy.position;
+    mark.policy = mark.policy.max(position.policy);
+    mark.grants = mark.grants.max(position.grants);
+}
+
 fn install_plans(
     plans: &mut BTreeMap<PlanHash, Rc<InstalledPlan>>,
     incoming: Vec<PlanBytes>,
 ) -> Result<(), Refusal> {
-    let mut incoming: BTreeMap<_, _> = incoming
-        .into_iter()
-        .map(|entry| (entry.hash, entry.bytes))
-        .collect();
-    incoming.retain(|hash, _| !plans.contains_key(hash));
+    let mut missing = BTreeMap::new();
+    for entry in incoming {
+        if !plans.contains_key(&entry.hash) && missing.insert(entry.hash, entry.bytes).is_some() {
+            return Err(Refusal::InvalidInput);
+        }
+    }
+    let mut incoming = missing;
     if plans.len() + incoming.len() > MAX_PLANS {
         return Err(Refusal::Limit);
     }
@@ -1177,6 +1370,7 @@ fn rewrite_reference(
 ) {
     let mut payload = (*value.value).clone();
     match &mut payload {
+        Value::Reference(crate::Reference::Handle(id)) if *id == old => *id = new,
         Value::Reference(crate::Reference::Row(row) | crate::Reference::Field { row, .. })
             if row.id == old =>
         {

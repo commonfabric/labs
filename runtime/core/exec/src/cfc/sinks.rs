@@ -42,7 +42,9 @@ pub fn sink_allowed(
         }
         SinkClass::Url if string.as_deref().is_some_and(safe_url) => labels.public(),
         SinkClass::Style if string.as_deref().is_some_and(safe_style) => labels.public(),
-        SinkClass::ComponentProperty { property } if safe_property(property.index_key()) => {
+        SinkClass::ComponentProperty { property }
+            if commonfabric_core_verify::safe_property(property) =>
+        {
             labels.public()
         }
         _ => return Ok(false),
@@ -164,51 +166,4 @@ fn safe_style(text: &str) -> bool {
                     | "width"
             ) && atom(value.trim())
         })
-}
-
-fn safe_property(name: &[u8]) -> bool {
-    let Ok(name) = std::str::from_utf8(name) else {
-        return false;
-    };
-    let name = name.to_ascii_lowercase();
-    !name.is_empty()
-        && !name.starts_with("on")
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
-        && !matches!(
-            name.as_str(),
-            "__proto__"
-                | "action"
-                | "archive"
-                | "attributionsrc"
-                | "background"
-                | "cite"
-                | "codebase"
-                | "constructor"
-                | "data"
-                | "formaction"
-                | "href"
-                | "http-equiv"
-                | "imagesrcset"
-                | "innerhtml"
-                | "innertext"
-                | "is"
-                | "longdesc"
-                | "manifest"
-                | "outerhtml"
-                | "outertext"
-                | "ping"
-                | "poster"
-                | "profile"
-                | "prototype"
-                | "src"
-                | "srcdoc"
-                | "srcset"
-                | "style"
-                | "textcontent"
-                | "usemap"
-                | "xlink:href"
-                | "form"
-        )
 }

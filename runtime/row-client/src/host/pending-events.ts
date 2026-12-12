@@ -145,18 +145,12 @@ export class PendingEvents {
 
   /** Cancels retries for a retired view and retains IDs awaiting a reply. */
   retire(subId: number): void {
-    const retired = new Set<string>();
-    for (const [id, pending] of this.#events) {
-      const { transmission } = pending;
-      if (
-        pending.subId !== subId &&
-        !pending.dependencies.some((id) => retired.has(id))
-      ) continue;
-      retired.add(id);
-      if (!transmission) continue;
-      if (pending.outstandingSends > 0) pending.transmission = undefined;
-      else this.#events.delete(id);
-    }
+    this.#cancel((_, pending) => pending.subId === subId);
+  }
+
+  /** Stops retries when local reconciliation rejects an event or its cause. */
+  cancel(event: string): void {
+    this.#cancel((id) => id === event);
   }
 
   /** Sends ready events in order and returns the next retry deadline. */
@@ -192,5 +186,21 @@ export class PendingEvents {
   /** Drops the session's cached events. */
   clear(): void {
     this.#events.clear();
+  }
+
+  /** Stops a gesture and every later gesture that depends on it. */
+  #cancel(matches: (id: string, pending: Pending) => boolean): void {
+    const retired = new Set<string>();
+    for (const [id, pending] of this.#events) {
+      const { transmission } = pending;
+      if (
+        !matches(id, pending) &&
+        !pending.dependencies.some((id) => retired.has(id))
+      ) continue;
+      retired.add(id);
+      if (!transmission) continue;
+      if (pending.outstandingSends > 0) pending.transmission = undefined;
+      else this.#events.delete(id);
+    }
   }
 }

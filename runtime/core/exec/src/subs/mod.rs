@@ -326,6 +326,7 @@ struct Frame<'a> {
     counters: &'a mut EvalCounters,
     fuel: u64,
     shared: Vec<Computation>,
+    releasing: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -335,6 +336,7 @@ impl<'a> Frame<'a> {
             counters,
             fuel,
             shared: Vec::new(),
+            releasing: false,
         }
     }
 
@@ -466,6 +468,8 @@ impl<'a> Frame<'a> {
                     }
                     if allowed {
                         fields.insert(id, value.clone());
+                    } else if self.releasing {
+                        return Err(Refusal::Refused);
                     }
                 }
             }
@@ -511,6 +515,19 @@ fn refresh(
         }
     }
     Ok(delivery)
+}
+
+/// Checks the subscribed projection before its source rows cross the wire.
+pub(crate) fn check_projection(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    budget: u64,
+) -> Result<(), Refusal> {
+    let mut counters = EvalCounters::default();
+    let mut frame = Frame::new(labels, &mut counters, budget);
+    frame.releasing = true;
+    evaluate(evaluator, request, &mut frame).map(|_| ())
 }
 
 pub(crate) fn compose(
@@ -603,6 +620,8 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(datum.clone()))
+            } else if frame.borrow().releasing {
+                Err(Refusal::Refused)
             } else {
                 Ok(None)
             }

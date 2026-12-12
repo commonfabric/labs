@@ -17,6 +17,9 @@ export interface TemplateRegistration {
 
 /** A core-produced batch of template registrations and DOM commands. */
 export interface RenderBatch {
+  /** Next stored row deadline, in host clock milliseconds. */
+  readonly deadlineMs?: number;
+
   readonly templates?: readonly TemplateRegistration[];
   readonly changes: readonly Change[];
 }
@@ -63,5 +66,9 @@ export interface HostCoreCodec {
   ): Bytes;
 
   /** Verifies the applied ordinal before returning the installed plans. */
-  decodeDelivery(payload: Bytes, ordinal: bigint): readonly string[];
+  decodeDelivery(
+    payload: Bytes,
+    ordinal: bigint,
+    cancel?: (id: string) => void,
+  ): readonly string[];
 }

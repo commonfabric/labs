@@ -24,20 +24,28 @@ limit nesting to 32 levels.
   delivery number starting at one. The tag's high nibble identifies a live
   delivery (0), replacement first (1), deferred frame fragment (2), or window
   refusal (3). The reply echoes the applied number followed by a sorted list of
-  plan hashes. A gap or repeat fails the call. The host advances confirmed
-  positions and settles events only after checking this acknowledgment.
+  plan hashes. If the core canceled events, a list of their identifiers follows
+  the hashes. A gap or repeat fails the call. The host advances confirmed
+  positions, settles events, and stops retries for canceled events on this
+  acknowledgment, before the next paint.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
-  list of named payload fields. Each entry is text then a value. Gesture values
-  use tags 0, 1, 2, 3, 4, 5, and 8 below. Its reply is a render batch followed
-  by an optional u32 subscription number and a blob containing the complete CRAB
-  `event` message. The event's `arguments` blob is a list of u32 field numbers
-  and values. A reference target prefixes that list with u32 0xffffffff and one
-  target — tag 0 with u32 handler and captured value list, tag 1 with a 32-byte
-  verb handle, or tag 2 with row target and u32 field. The session input blob is
-  empty or a list of row target, u32 field, and value triples. An expected
-  refusal succeeds with a Refused command and no outbound event.
+  list of named payload fields. Each entry is text then a value. Payload values
+  use tags 0, 1, 2, 3, 4, 5, and 8 below. Handles use tags 10, 21, and 22. The
+  core resolves each reference against the mounted row or one of its reference
+  fields. Missing or ill-typed arguments refuse only that gesture. The reply is
+  a render batch followed by an optional u32 subscription number and a blob
+  containing the complete CRAB `event` message. The event's `arguments` blob is
+  a list of u32 field numbers and values. A reference target prefixes that list
+  with u32 0xffffffff and one target — tag 0 with u32 handler and captured value
+  list, tag 1 with a 32-byte verb handle, or tag 2 with row target and u32
+  field. The session input blob is empty or a list of row target, u32 field, and
+  value triples. An expected refusal succeeds with a Refused command and no
+  outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
+  When a future stored deadline exists, the earliest one follows the batch as
+  u64 seconds. The host schedules another paint at that deadline, even if the
+  transport is idle.
 - `unsubscribe` accepts tag 0 with a u32 subscription or tag 1 with a session
   identifier. It replies with a render batch.
 
@@ -56,24 +64,35 @@ transport carries unchanged.
 - Labels are a list of u32 class number and binary label blob pairs. Class zero
   denotes the public label. The server encoder takes checked batches. Release
   checks visible rows and support rows with the current authenticated access and
-  the verified plan before encoding either list.
+  the subscribed view's verified projection before encoding either list. Each
+  recipient retains the admitted images, label dictionary, and originating
+  subscription of each pending event. Frame checks apply edits to a copy of that
+  state, check removals against the prior image and references and allocations
+  against the resulting image, and return the successor for the sender to retain
+  after delivery.
 - The first message's identifiers blob carries session identifier, principal
   text, space identifier, instance identifier, plan hash, u32 view number, a
   list of parameter values, optional row identity cursor, and optional u32
   count, then the policy record. A nonempty frame identifiers blob is a list of
   u32 subscription and policy record pairs. A split frame carries the full
   dictionary. Each fragment installs only its subscriptions' policy records.
-- A first or window delta carries the request ID it answers. Zero on a delta
-  denotes an unsolicited update. The server slices windows. A window refusal
-  retains the current image. Optional first changes encode a render batch in a
-  fresh mount namespace. The receiver checks the batch against the admitted
-  image and recomputes the paint with session mount IDs at the next tick.
+- A first or correlated delta carries the subscribe or window request ID it
+  answers. Zero on a delta denotes an unsolicited update. The server slices
+  windows. A window refusal retains the current image. Optional first changes
+  encode a render batch in a fresh mount namespace. On delivery one the host can
+  paint it immediately. The core checks the batch against the admitted image and
+  adopts those mounts. Later deliveries use the session's existing mount
+  namespace.
 - First rows and support rows are lists of rows. A row is u32 relation, row
   identity, u64 version, u32 existence class, optional u64 occurrence position,
-  and a list of fields. Each field is u32 field number, u32 label class, and
-  optional stored value.
+  optional i64 expiry in seconds, and a list of fields. At or after expiry the
+  row is unavailable. Each field is u32 field number, u32 label class, and
+  optional stored value. Handler support rows are excluded from view membership
+  even when their relation is visible.
 - A frame delta is a list of row edits. Tag 0 carries a row. Tag 1 carries a u32
-  relation and a row identity. A zero-length blob leaves rows unchanged.
+  relation and a row identity to remove. Tag 2 carries a support row. A tag 0
+  update preserves an existing row's support status. A zero-length blob leaves
+  rows unchanged.
 - A stream's hole blob carries an instance reference and a u32 hole number.
 
 Stored value tags are 0 unit, 1 Boolean byte, 2 i64, 3 binary64, 4 text, 5 blob
@@ -128,10 +147,13 @@ and attribute pairs. Attribute tag 0 carries a u32 constant and tag 1 carries a
 u32 hole. Events are lists of event name text and bindings. A binding starts
 with target tag 0 and u32 handler, tag 1 for verb reference, or tag 2 for field
 reference. The target is followed by u32 argument row type, a list of argument
-fields, and prediction tag. An argument field is a u32 field number and a tagged
-source. Source tags 0 through 4 are column (u32), compute (u32), handle (text),
-constant (u32), and payload (text). Prediction tags are 0 confirmed only, 1 with
-a list of u32 hole numbers, and 2 session local.
+fields, a list of lookups, a list of session reads, and a prediction tag. Each
+lookup is a u32 query and a list of u32 parameter numbers with tagged sources.
+Each session read is a u32 relation and u32 field. An argument field is a u32
+field number and a tagged source. Source tags 0 through 4 are column (u32),
+compute (u32), handle (text), constant (u32), and payload (text). Prediction
+tags are 0 confirmed only, 1 with a list of u32 hole numbers, and 2 session
+local.
 
 | Command    | Tag | Payload                                                              |
 | ---------- | --- | -------------------------------------------------------------------- |

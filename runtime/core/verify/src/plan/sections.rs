@@ -315,13 +315,23 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
-                for attribute in attributes.values() {
+                for (name, attribute) in attributes {
                     match attribute {
                         Attribute::Constant { value } => {
                             self.value_constant(*value)?;
                         }
                         Attribute::Hole { hole } => {
-                            lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                            let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                            let valid = match node {
+                                TemplateNode::Component { .. } => {
+                                    matches!(&hole.sink, SinkClass::ComponentProperty { property } if property == name && safe_property(name))
+                                }
+                                TemplateNode::Element { tag, .. } => {
+                                    attribute_sink(tag, name, &hole.sink)
+                                }
+                                _ => unreachable!(),
+                            };
+                            require(valid, InvalidTemplate)?;
                         }
                     }
                 }
@@ -339,7 +349,11 @@ impl Schema<'_> {
             }
             TemplateNode::Text { .. } => {}
             TemplateNode::Hole { hole } => {
-                lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                require(
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
+                    InvalidTemplate,
+                )?;
             }
             TemplateNode::Region {
                 selector,
@@ -582,12 +596,10 @@ impl Schema<'_> {
     }
 
     pub fn policies_and_labels(&self) -> Check {
-        let template_sizes: BTreeMap<_, _> = self
-            .plan
-            .templates
-            .iter()
-            .map(|(&id, template)| (id, (template, node_count(&template.root))))
-            .collect();
+        let mut template_sizes = BTreeMap::new();
+        for (&id, template) in &self.plan.templates {
+            template_sizes.insert(id, (template, node_count(&template.root)));
+        }
         for policy in self.plan.policies.values() {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
@@ -816,4 +828,51 @@ pub(super) fn instruction_site<'a>(
         .get(site.instruction as usize)
         .ok_or(InvalidLabelTarget)?
         .operation)
+}
+
+/// Matches the browser renderer's restrictions on named component properties.
+pub fn safe_property(name: &Text) -> bool {
+    matches!(destination(name), Some(SinkClass::Attribute))
+}
+
+fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass) -> bool {
+    let Some(expected) = destination(name) else {
+        return false;
+    };
+    if (tag.index_key().eq_ignore_ascii_case(b"form")
+        && name.index_key().eq_ignore_ascii_case(b"action"))
+        || ([b"input".as_slice(), b"button"]
+            .iter()
+            .any(|t| tag.index_key().eq_ignore_ascii_case(t))
+            && name.index_key().eq_ignore_ascii_case(b"formaction"))
+    {
+        return false;
+    }
+    *sink == expected
+        || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
+}
+
+fn destination(name: &Text) -> Option<SinkClass> {
+    let name = std::str::from_utf8(name.index_key())
+        .ok()?
+        .to_ascii_lowercase();
+    if name.starts_with("on")
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+    {
+        return None;
+    }
+    match name.as_str() {
+        "__proto__" | "archive" | "attributionsrc" | "codebase" | "constructor" | "http-equiv"
+        | "imagesrcset" | "innerhtml" | "innertext" | "is" | "outerhtml" | "outertext" | "ping"
+        | "prototype" | "srcdoc" | "srcset" | "textcontent" | "form" => None,
+        "action" | "background" | "cite" | "data" | "formaction" | "href" | "longdesc"
+        | "manifest" | "poster" | "profile" | "src" | "usemap" | "xlink:href" => {
+            Some(SinkClass::Url)
+        }
+        "style" => Some(SinkClass::Style),
+        _ => Some(SinkClass::Attribute),
+    }
 }

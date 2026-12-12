@@ -25,10 +25,18 @@ pub(super) fn captured(
     row: Option<&OutputRow>,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
+    observed: &mut Observations,
 ) -> Result<Datum, Refusal> {
     let mounted = || row.ok_or(Refusal::Refused);
     let value = match binding {
-        Binding::Column { field } => mounted()?.field(*field)?.clone(),
+        Binding::Column { field } => {
+            let mounted = mounted()?;
+            let value = mounted.field(*field)?.clone();
+            if let Some(key) = evaluator.world.rows.keys().find(|key| key.id == mounted.id) {
+                observed.fields.insert((key.clone(), *field), value.clone());
+            }
+            value
+        }
         Binding::FieldRef { row: column, field } => {
             let owner = mounted()?.field(*column)?;
             let Value::Reference(Reference::Row(key)) = &*owner.value else {
@@ -71,18 +79,14 @@ pub(super) fn resolve(
     row: Option<&OutputRow>,
     evaluator: &Evaluator,
     labels: &mut LabelDictionary,
+    observed: &mut Observations,
 ) -> Result<Target, Refusal> {
-    let mut read = |binding| captured(binding, row, evaluator, labels);
+    let mut read = |binding: &Binding| captured(binding, row, evaluator, labels, observed);
     match target {
         EventBindingTarget::Handler { handler } => {
             let mut values = Vec::new();
             for input in evaluator.plan().handlers[handler].state.values() {
-                values.push(captured(
-                    &Binding::Input { input: *input },
-                    row,
-                    evaluator,
-                    labels,
-                )?);
+                values.push(read(&Binding::Input { input: *input })?);
             }
             Ok(Target::Handler(*handler, values))
         }
@@ -189,4 +193,49 @@ pub(super) fn local(plan: &ExecutablePlan, entry: &Staged) -> bool {
         _ => return false,
     };
     plan.relations[&key.relation].scope == Scope::PerSession
+}
+
+impl Pending {
+    /// Replays at the original event time with the current authenticated clearance.
+    pub(super) fn replay(
+        &self,
+        plan: &crate::VerifiedPlan,
+        identity: &SpaceIdentity,
+        session: &Session,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+        failed: &mut BTreeSet<Vec<u8>>,
+    ) -> Option<crate::runtime::Run> {
+        if self.dependencies.iter().any(|id| failed.contains(id)) {
+            failed.insert(self.id.clone());
+            return None;
+        }
+        let handler = self.handler?;
+        let event_session = session.at_event_time(self.time);
+        let run = Evaluator::new(
+            plan,
+            world,
+            &event_session,
+            identity,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )
+        .run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET);
+        let Ok(run) = run else {
+            failed.insert(self.id.clone());
+            return None;
+        };
+        apply(world, &run.changes, session.partition());
+        Some(run)
+    }
+
+    pub(super) fn record(&mut self, run: Option<crate::runtime::Run>) {
+        if let Some(run) = run {
+            self.edits = run.changes;
+            self.allocations = run.observations.allocations;
+        } else {
+            self.edits.clear();
+            self.allocations.clear();
+        }
+    }
 }

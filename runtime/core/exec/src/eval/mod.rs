@@ -242,6 +242,22 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
+        let run = self.predict_handler(handler, args, ingress, labels, budget)?;
+        if run.result.is_err() {
+            return Err(Refusal::Refused);
+        }
+        Ok(run)
+    }
+
+    /// Preserves observations of unavailable support without publishing partial writes.
+    pub(crate) fn predict_handler(
+        &self,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        ingress: u64,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Run, Refusal> {
         let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
         if let Some(policy) = definition
             .exported_verb
@@ -263,7 +279,7 @@ impl<'a> Evaluator<'a> {
         let mut world = self.world.clone();
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        let run = execute(
+        let mut run = execute(
             self,
             &world,
             definition.function,
@@ -273,6 +289,18 @@ impl<'a> Evaluator<'a> {
             budget,
         )
         .map_err(|_| Refusal::Refused)?;
+        if let Err(fault) = &run.result
+            && fault.fault == crate::runtime::RunFault::MissingRow
+            && run.observations.rows.iter().any(|key| {
+                !world.rows.contains_key(key) && !run.observations.allocations.contains_key(&key.id)
+            })
+            && [&fault.label, &run.fuel_label]
+                .iter()
+                .all(|label| labels.can_access_id(self.session.clearance(), label) == Ok(true))
+        {
+            run.observations.allocations.clear();
+            return Ok(run);
+        }
         crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
         for entry in &run.changes {
             use crate::runtime::Destination;
@@ -280,21 +308,14 @@ impl<'a> Evaluator<'a> {
                 Destination::Field(relation, _) | Destination::Membership(relation) => relation,
                 _ => continue,
             };
-            let def = &self.plan().relations[&relation];
-            if let Some(authority) = self.writer_authority.get(&relation).or_else(|| {
-                def.policies
-                    .authorized_writers
-                    .and_then(|id| self.policies?.get(&id))
-            }) {
-                if !labels
-                    .can_access_id(self.session.clearance(), authority)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Err(Refusal::Refused);
-                }
-            } else if def.policies.authorized_writers.is_some() {
-                return Err(Refusal::Refused);
-            }
+            crate::cfc::check_roles(
+                self.plan(),
+                relation,
+                self.policies,
+                self.writer_authority.get(&relation),
+                self.session.clearance(),
+                labels,
+            )?;
         }
         Ok(run)
     }
