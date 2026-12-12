@@ -101,7 +101,8 @@ const rate = handler<{ flavor: Flavor; mark: Mark }, { ratings: Rating[] }>(
   },
 );
 
-export default pattern<Input>(({ title, flavors, ratings }, { viewer }) => {
+export default pattern((state: PatternState<Input>, { viewer }) => {
+  const { title, flavors, ratings } = state;
   const tallies = flavors.map((flavor) => {
     const marks = ratings.filter((r) => r.flavor === flavor);
     return {
@@ -137,8 +138,8 @@ list is separate and holds no control. Nothing in the example builds a key,
 and
 `r.flavor === flavor` compares two references. The names that are not
 JavaScript or TypeScript are `Statement`, `issuer`, `remove`, `PerSpace`,
-`handler`, `pattern`, and `UI`. The spellings are placeholders that
-[the language survey](#the-language-survey) settles.
+`handler`, `pattern`, `PatternState`, and `UI`. The spellings are
+placeholders that [the language survey](#the-language-survey) settles.
 
 ### Declarations by type
 
@@ -472,9 +473,18 @@ ends.
 
 ### Composition
 
-- **LANG-58.** A pattern is declared `pattern<Input, Output>(fn)`. It is
-  applied by calling it with its inputs, or as a JSX element. Its result is
-  its outputs, its verbs, and its view.
+- **LANG-58.** A pattern is declared `pattern(fn)`. The function's first
+  parameter is typed `PatternState<Input>`, which declares the pattern's
+  inputs, and the type of the function's result declares its outputs, so
+  neither is described a second time. `PatternState<T>` has the fields of
+  `T`, with each array of a row type as a collection (LANG-11), and it is
+  also the type of a handler's state. A pattern whose outputs are declared
+  apart from its body is written `pattern<Input, Output>(fn)`, and the
+  function's result is then assignable to `Output`. A call of `pattern`
+  with one type argument is outside the language, because TypeScript gives
+  such a pattern no outputs. A pattern is applied by calling it with its
+  inputs, or as a JSX element. Its result is its outputs, its verbs, and
+  its view.
 - **LANG-59.** An input is a value, a reference, or a query that takes
   parameters. Passing a field, a row, or a collection passes a reference to
   it and not a copy. Two sub-patterns that are passed the same field read
@@ -665,8 +675,9 @@ a checker of its own, by the rules of this section.
   type, where the use is a reference.
 - **LANG-102.** These positions carry a written type: a parameter of a
   function, unless the function is a callback in a position that gives its
-  parameters a type; the type arguments of `handler` and `pattern`
-  (LANG-8, LANG-58); a `let` with no initializer; an empty array literal,
+  parameters a type; the type arguments of `handler` (LANG-8); the first
+  parameter of the function given to `pattern`, or both type arguments of
+  that call (LANG-58); a `let` with no initializer; an empty array literal,
   `new Map()`, and `new Set()` where no expected type reaches them; and
   the result of a function that calls itself, directly or through other
   functions. Every other type is inferred.
@@ -1028,7 +1039,9 @@ implementation plan sets out.
   type" or "Type error" at the stated location. The rejected fixtures
   include each excluded form of type; an intersection of a string with a
   record, one of a record with a union, and one of two records that give
-  one field two types; a parameter with no written type; an empty array literal that no expected type reaches;
+  one field two types; a call of `pattern` with one type argument, and one
+  whose function's first parameter has no written type; a parameter with
+  no written type; an empty array literal that no expected type reaches;
   a function that calls itself with no written result; a generic call
   whose matching leaves a type parameter open, which compiles once the
   argument is written; an object literal with a field its expected type
@@ -1037,7 +1050,9 @@ implementation plan sets out.
   call of a helper that writes; an overload declaration; and `enum`. The
   accepted
   fixtures include an intersection of two records, which has the plan
-  type of the interface that extends both. Each accepted fixture passes plain evaluation.
+  type of the interface that extends both, and a pattern declared by its
+  function's parameter, whose outputs have the type of the function's
+  result. Each accepted fixture passes plain evaluation.
 
 ## Interfaces to other modules
 
