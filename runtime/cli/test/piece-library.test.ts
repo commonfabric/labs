@@ -638,7 +638,7 @@ export default pattern<{ title: string; settings: string | Record<string, string
         );
       });
 
-      it("reads whether the deployment takes origins and scopes from its server flags", async () => {
+      it("reads whether the deployment takes origins and scopes from one read of its server flags", async () => {
         const asked: string[] = [];
         const current = getMemoryProtocolFlags();
         // A server older than the two flags advertises neither.
@@ -662,21 +662,28 @@ export default pattern<{ title: string; settings: string | Record<string, string
             },
           },
           async (client) => {
-            answers.push(await client.takesOrigins?.(space));
-            answers.push(await client.takesScopes?.(space));
+            const read = async () => {
+              const { takesOrigins, takesScopes } =
+                await client.lifecycleFlags?.(space) ?? {};
+              answers.push([takesOrigins, takesScopes]);
+            };
+            await read();
             flags = older;
-            answers.push(await client.takesOrigins?.(space));
-            answers.push(await client.takesScopes?.(space));
+            await read();
             flags = undefined;
-            answers.push(await client.takesOrigins?.(space));
+            await read();
           },
         );
 
         // The older server's scopes are a field it does not advertise beside
-        // `patternLifecycle`, so the probe answers as the sending connection
-        // would: not taken.
-        expect(answers).toEqual([true, true, false, false, undefined]);
-        expect(asked).toEqual([space, space, space, space, space]);
+        // `patternLifecycle`, so the snapshot answers as the sending
+        // connection would: not taken. One read of the flags answers both.
+        expect(answers).toEqual([
+          [true, true],
+          [false, false],
+          [undefined, false],
+        ]);
+        expect(asked).toEqual([space, space, space]);
       });
     });
   });

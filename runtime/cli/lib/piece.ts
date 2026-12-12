@@ -1948,28 +1948,25 @@ function lifecycleClient(pieces: PiecesController): LifecycleClientConfig {
         ? storageManager.runPatternLifecycle(space, verb, body)
         : storageManager.runPatternLifecycle(space, verb, body, { requires });
     },
-    // Each answers as the connection that sends the verb decides
-    // (`patternLifecycleTakes`): a field is taken only beside
-    // `patternLifecycle`.
-    takesOrigins: async (space) => {
+    // One read of the flags, each field answered as the connection that
+    // sends the verb decides (`patternLifecycleTakes`): a field is taken
+    // only beside `patternLifecycle`.
+    lifecycleFlags: async (space) => {
       const flags = await storageManager?.serverFlags?.(space);
-      return flags === undefined
-        ? undefined
-        : patternLifecycleTakes(flags, "patternLifecycleOrigins");
-    },
-    takesScopes: async (space) =>
-      patternLifecycleTakes(
-        await storageManager?.serverFlags?.(space),
-        "patternLifecycleScopes",
-      ),
-    takesRevisions: async (space) =>
-      patternLifecycleTakes(
-        await storageManager?.serverFlags?.(space),
-        "patternLifecycleRevisions",
-      ),
-    servesLifecycle: async (space) => {
-      const flags = await storageManager?.serverFlags?.(space);
-      return flags === undefined ? undefined : flags?.patternLifecycle === true;
+      return {
+        ...(flags === undefined ? {} : {
+          takesOrigins: patternLifecycleTakes(
+            flags,
+            "patternLifecycleOrigins",
+          ),
+          servesLifecycle: flags?.patternLifecycle === true,
+        }),
+        takesScopes: patternLifecycleTakes(flags, "patternLifecycleScopes"),
+        takesRevisions: patternLifecycleTakes(
+          flags,
+          "patternLifecycleRevisions",
+        ),
+      };
     },
   };
 }

@@ -197,7 +197,7 @@ describe("pattern-lifecycle client", () => {
           detachedOrigin: null,
         })
       );
-      cfg.takesRevisions = () => Promise.resolve(true);
+      cfg.lifecycleFlags = () => Promise.resolve({ takesRevisions: true });
       await setPieceSourceOnServer(cfg, {
         space: SPACE_DID,
         piece: "p1",
@@ -227,9 +227,12 @@ describe("pattern-lifecycle client", () => {
 
     it("refuses a revision pin as `revision-unsupported` before a scope or an origin the deployment does not take either, as `setsrc --check` does", async () => {
       const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
-      cfg.takesRevisions = () => Promise.resolve(false);
-      cfg.takesScopes = () => Promise.resolve(false);
-      cfg.takesOrigins = () => Promise.resolve(false);
+      cfg.lifecycleFlags = () =>
+        Promise.resolve({
+          takesRevisions: false,
+          takesScopes: false,
+          takesOrigins: false,
+        });
 
       const failure = await setPieceSourceOnServer(cfg, {
         space: SPACE_DID,
@@ -296,7 +299,7 @@ describe("pattern-lifecycle client", () => {
         const cfg: LifecycleClientConfig = {
           session: (_space, verb, body, requires) =>
             session.runPatternLifecycle(verb, body, { requires }),
-          takesRevisions: () => Promise.resolve(true),
+          lifecycleFlags: () => Promise.resolve({ takesRevisions: true }),
         };
 
         const failure = await setPieceSourceOnServer(cfg, {
@@ -371,7 +374,7 @@ describe("pattern-lifecycle client", () => {
         const cfg: LifecycleClientConfig = {
           session: (_space, verb, body, requires) =>
             session.runPatternLifecycle(verb, body, { requires }),
-          takesRevisions: () => Promise.resolve(true),
+          lifecycleFlags: () => Promise.resolve({ takesRevisions: true }),
         };
 
         const failure = await setPieceSourceOnServer(cfg, {
@@ -419,7 +422,7 @@ describe("pattern-lifecycle client", () => {
         const cfg: LifecycleClientConfig = {
           session: (_space, verb, body, requires) =>
             session.runPatternLifecycle(verb, body, { requires }),
-          takesRevisions: () => Promise.resolve(true),
+          lifecycleFlags: () => Promise.resolve({ takesRevisions: true }),
         };
 
         const failure = await setPieceSourceOnServer(cfg, {
@@ -445,7 +448,7 @@ describe("pattern-lifecycle client", () => {
     ) {
       it(`refuses a revision pin or a revision id as \`revision-unsupported\`, sending nothing, to ${server}`, async () => {
         const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
-        cfg.takesRevisions = () => Promise.resolve(takes);
+        cfg.lifecycleFlags = () => Promise.resolve({ takesRevisions: takes });
         for (
           const extra of [{ expectedRevision: "cfs-r1" }, {
             expectedRevision: null,
@@ -543,7 +546,10 @@ describe("pattern-lifecycle client", () => {
         })
       );
       let takes: boolean | undefined = false;
-      const config = { ...cfg, takesOrigins: () => Promise.resolve(takes) };
+      const config = {
+        ...cfg,
+        lifecycleFlags: () => Promise.resolve({ takesOrigins: takes }),
+      };
       const follow = () =>
         followPieceOnServer(config, {
           space: SPACE_DID,
@@ -595,8 +601,8 @@ describe("pattern-lifecycle client", () => {
       let takes: boolean | undefined = false;
       const config = {
         ...cfg,
-        takesOrigins: () => Promise.resolve(true),
-        takesScopes: () => Promise.resolve(takes),
+        lifecycleFlags: () =>
+          Promise.resolve({ takesOrigins: true, takesScopes: takes }),
       };
       const follow = () =>
         followPieceOnServer(config, {

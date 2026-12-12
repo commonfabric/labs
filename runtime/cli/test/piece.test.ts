@@ -6429,6 +6429,21 @@ describe("cli piece parsing", () => {
     // finding 3).
     expect(await row(revisions, { origin: "system:entered.tsx" }))
       .toEqual(both("origin-unsupported"));
+    // The early refusals read one flags snapshot, in the order the sending
+    // connection refuses in: a revision update the first read would take and
+    // a second read finds unserved is refused as the connection refuses it,
+    // `revision-unsupported`, not `lifecycle-unsupported` by a second probe
+    // (#10535 round 5, finding 4).
+    expect(
+      (await row([revisions, unserved], {
+        expectedRevision: "revision-1",
+      })).update,
+    ).toBe("revision-unsupported");
+    expect(
+      (await row([unserved, revisions], {
+        expectedRevision: "revision-1",
+      })).update,
+    ).toBe("revision-unsupported");
   });
 
   it("checks one served target: the piece whose scope it checked is the piece whose compatibility it reviews (#10535 round 5, finding 2)", async () => {
