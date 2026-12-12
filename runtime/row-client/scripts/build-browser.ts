@@ -65,17 +65,12 @@ export async function build(
   ) {
     throw new Error("Expected a bootstrap object");
   }
+  const wasm = "commonfabric_core_wasm.wasm";
   await run(
     core,
-    "cargo",
-    "build",
-    "--locked",
-    "-p",
-    "commonfabric-core-wasm",
-    "--profile",
-    "wasm-release",
-    "--target",
-    "wasm32-unknown-unknown",
+    "bash",
+    "wasm/build-browser.sh",
+    resolve(assets, wasm),
   );
   await run(
     core,
@@ -84,11 +79,6 @@ export async function build(
     "--locked",
     "-p",
     "commonfabric-core-server",
-  );
-  const wasm = "commonfabric_core_wasm.wasm";
-  await Deno.copyFile(
-    resolve(core, "target/wasm32-unknown-unknown/wasm-release", wasm),
-    resolve(assets, wasm),
   );
   await run(
     root,

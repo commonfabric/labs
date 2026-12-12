@@ -18,7 +18,7 @@ tagged! {
                        children: Vec<TemplateNode>, events: BTreeMap<Text, EventBinding> },
         1 => Text { value: Text },
         2 => Hole { hole: HoleId },
-        3 => Region { selector: HoleId, arms: BTreeMap<u32, TemplateId>,
+        3 => Region { selector: HoleId, arms: PlanMap<u32, TemplateId>,
                       default: Option<TemplateId> },
         4 => List { view: ViewId, window: Window, item: TemplateId, key: ElementIdentity },
         5 => Application { sub_plan: SubPlanUseId, bindings: BTreeMap<InputId, Binding> },

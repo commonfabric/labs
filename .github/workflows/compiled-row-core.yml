@@ -49,21 +49,36 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
+          cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-      - name: Run native and WebAssembly tests
-        run: |
-          cargo test --locked --workspace
-          cargo test --locked --workspace --target wasm32-unknown-unknown --lib
-
-      - name: Report WebAssembly wire size against the proposed budget
-        run: |
-          cargo build --locked --package commonfabric-core-floors --target wasm32-unknown-unknown --profile wasm-release --lib
-          ./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm
-
-      - name: Build the WebAssembly ABI and report its gzipped size
-        run: |
-          cargo build --locked --package commonfabric-core-wasm --target wasm32-unknown-unknown --profile wasm-release
-          ./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+      - name: Run native tests
+        run: cargo test --locked --workspace
 
       - name: Compare both ABI builds and reject the UTF-16 mutant
         run: bash tests/two_builds/run.sh
+
+      - name: Run WebAssembly tests
+        run: |
+          cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
+          cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  wasm-budget:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the workspace toolchain
+        run: rustup show
+
+      - name: Enforce the CORE-17 browser startup budget
+        run: |
+          npm install --ignore-scripts --no-save --prefix "$RUNNER_TEMP/row-binaryen" binaryen@132.0.0
+          PATH="$RUNNER_TEMP/row-binaryen/node_modules/.bin:$PATH" bash wasm/build-browser.sh "$RUNNER_TEMP/row-browser.wasm"
+          ./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+          ./check-wasm-size.sh --enforce --browser-abi "$RUNNER_TEMP/row-browser.wasm"

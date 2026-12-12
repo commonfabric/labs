@@ -103,11 +103,13 @@ macro_rules! identifiers {
 
 mod codec;
 mod function;
+mod map;
 mod policy;
 mod query;
 mod template;
 
 pub use function::*;
+pub use map::PlanMap;
 pub use policy::*;
 pub use query::*;
 pub use template::*;
@@ -314,7 +316,7 @@ tagged! {
         0 => Stored,
         1 => Derived { query: QueryId, key: Vec<FieldId>, kind: DerivedKind },
         2 => Interface { collection: CollectionSource, interface: InterfaceId,
-                         fields: BTreeMap<FieldId, ExportFieldId> },
+                         fields: PlanMap<FieldId, ExportFieldId> },
         3 => Occurrences { member: FieldId, order: FieldId },
     }
 }
@@ -480,11 +482,11 @@ tagged! {
         0 => Input { input: InputId },
         1 => Constant { constant: ConstantId },
         2 => Compute { function: FunctionId },
-        3 => Query { query: QueryId, captured: BTreeMap<ParameterId, Binding> },
+        3 => Query { query: QueryId, captured: PlanMap<ParameterId, Binding> },
         4 => Column { field: FieldId },
         5 => FieldRef { row: FieldId, field: FieldId },
         6 => Collection { relation: RelationId },
-        7 => Verb { handler: HandlerId, state: BTreeMap<ParameterId, Binding> },
+        7 => Verb { handler: HandlerId, state: PlanMap<ParameterId, Binding> },
         8 => Output { instance: SubPlanUseId, view: ViewId },
     }
 }
@@ -493,14 +495,14 @@ tagged! {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
     pub outputs: BTreeMap<ViewId, ExportOutput>,
-    pub queries: BTreeMap<ExportQueryId, ExportQuery>,
+    pub queries: PlanMap<ExportQueryId, ExportQuery>,
     pub verbs: BTreeMap<VerbId, ExportVerb>,
     pub provides: BTreeMap<InterfaceId, MinimumInterface>,
     pub requires: BTreeMap<InterfaceId, MinimumInterface>,
-    pub relation_work: BTreeMap<RelationId, WorkCounts>,
-    pub collection_reads: BTreeMap<HandlerId, BTreeMap<InputId, CollectionRead>>,
-    pub collection_read_sites: BTreeMap<SiteId, CollectionRead>,
-    pub relation_work_sites: BTreeMap<SiteId, WorkCounts>,
+    pub relation_work: PlanMap<RelationId, WorkCounts>,
+    pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
+    pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
+    pub relation_work_sites: PlanMap<SiteId, WorkCounts>,
 }
 
 impl Wire for InterfaceDef {
@@ -525,21 +527,21 @@ impl Wire for InterfaceDef {
     fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
         let mut interface = reader.nested(|reader| {
             Ok(Self {
-                outputs: BTreeMap::read(reader)?,
-                queries: BTreeMap::read(reader)?,
-                verbs: BTreeMap::read(reader)?,
-                provides: BTreeMap::read(reader)?,
-                requires: BTreeMap::read(reader)?,
-                relation_work: BTreeMap::read(reader)?,
-                collection_reads: BTreeMap::read(reader)?,
+                outputs: Wire::read(reader)?,
+                queries: Wire::read(reader)?,
+                verbs: Wire::read(reader)?,
+                provides: Wire::read(reader)?,
+                requires: Wire::read(reader)?,
+                relation_work: Wire::read(reader)?,
+                collection_reads: Wire::read(reader)?,
                 ..Self::default()
             })
         })?;
         // A complete plan's debug suffix starts with 0 or 1.
         if reader.peek_tag() == Some(0xfe) {
             reader.tag()?;
-            interface.collection_read_sites = BTreeMap::read(reader)?;
-            interface.relation_work_sites = BTreeMap::read(reader)?;
+            interface.collection_read_sites = Wire::read(reader)?;
+            interface.relation_work_sites = Wire::read(reader)?;
             if interface.collection_read_sites.is_empty()
                 && interface.relation_work_sites.is_empty()
             {
@@ -657,8 +659,8 @@ record! {
         files: Vec<String>,
         spans: Vec<SourceSpan>,
         diagnostics: Vec<Diagnostic>,
-        author_names: BTreeMap<DebugEntity, String>,
-        influences: BTreeMap<InstructionSite, Vec<Influence>>,
+        author_names: PlanMap<DebugEntity, String>,
+        influences: PlanMap<InstructionSite, Vec<Influence>>,
     }
 }
 

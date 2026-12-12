@@ -1,8 +1,12 @@
 //! Bounded primitives for the canonical ABI frame.
 
+#[cfg(feature = "tooling")]
 use commonfabric_core_ir::function::Value;
+#[cfg(feature = "tooling")]
 use commonfabric_core_oplib::collections::{Data, MAX_DEPTH, MAX_ELEMENTS};
+#[cfg(feature = "tooling")]
 use commonfabric_core_verify::verify_value;
+#[cfg(feature = "tooling")]
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Error, MAX_FRAME_BYTES, Result};
@@ -10,12 +14,16 @@ use super::{Error, MAX_FRAME_BYTES, Result};
 pub(super) const HEADER: &[u8] = b"CRAB\x01";
 pub(super) const MAX_POLICY_BYTES: usize = 4_096;
 const MAX_TEXT_UNITS: usize = 32_768;
+#[cfg(feature = "tooling")]
 const DATA_SLOT_BYTES: usize = 64;
+#[cfg(feature = "tooling")]
 const RECORD_KEY_BYTES: usize = 64;
 
 /// Platform-independent allocation budget for one decoded operation payload.
+#[cfg(feature = "tooling")]
 pub(super) struct DataBudget(usize);
 
+#[cfg(feature = "tooling")]
 impl DataBudget {
     pub fn with_arguments(count: usize) -> Self {
         Self(8 * 1024 * 1024 - count * DATA_SLOT_BYTES)
@@ -91,11 +99,13 @@ impl<'a> Reader<'a> {
         self.take(count * 2)
     }
 
+    #[cfg(feature = "tooling")]
     pub fn name(&mut self) -> Result<&'a str> {
         let len = self.count(64, 1)?;
         std::str::from_utf8(self.take(len)?).map_err(|_| Error::Encoding)
     }
 
+    #[cfg(feature = "tooling")]
     pub fn policy<T: DeserializeOwned + Serialize>(&mut self) -> Result<(T, usize)> {
         let len = self.count(MAX_POLICY_BYTES, 1)?;
         let bytes = self.take(len)?;
@@ -106,11 +116,13 @@ impl<'a> Reader<'a> {
         Ok((value, len))
     }
 
+    #[cfg(feature = "tooling")]
     pub fn scalar(&mut self) -> Result<Value> {
         let tag = self.byte()?;
         self.scalar_with_tag(tag)
     }
 
+    #[cfg(feature = "tooling")]
     fn scalar_with_tag(&mut self, tag: u8) -> Result<Value> {
         let value = match tag {
             0 => Value::Unit,
@@ -128,6 +140,7 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
+    #[cfg(feature = "tooling")]
     pub fn data(&mut self, depth: usize, budget: &mut DataBudget) -> Result<Data> {
         if depth > MAX_DEPTH {
             return Err(Error::Limit);
@@ -249,6 +262,7 @@ impl Writer {
         Ok(())
     }
 
+    #[cfg(feature = "tooling")]
     pub fn policy<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let bytes = serde_json::to_vec(value).map_err(|_| Error::Encoding)?;
         if bytes.len() > MAX_POLICY_BYTES {
@@ -258,6 +272,7 @@ impl Writer {
         self.bytes(&bytes)
     }
 
+    #[cfg(feature = "tooling")]
     pub fn scalar(&mut self, value: &Value) -> Result<()> {
         match value {
             Value::Unit => self.byte(0),
@@ -282,6 +297,7 @@ impl Writer {
         }
     }
 
+    #[cfg(feature = "tooling")]
     pub fn data(&mut self, value: &Data) -> Result<()> {
         match value {
             Data::Scalar(value) => self.scalar(value),

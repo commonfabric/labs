@@ -12,7 +12,7 @@ use crate::integer;
 
 use super::{
     Constant, DebugInfo, ExecutablePlan, FlowCheck, FlowPair, InputKind, LabelExpr, Operator, Plan,
-    PlanHash, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
+    PlanHash, PlanMap, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -601,7 +601,17 @@ impl<'a> Reader<'a> {
         (0..count).map(|_| T::read(self)).collect()
     }
 
-    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<BTreeMap<K, V>> {
+    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<PlanMap<K, V>> {
+        let count = self.count_at_most(max)?;
+        let mut previous = None;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            entries.push((self.key(&mut previous)?, V::read(self)?));
+        }
+        PlanMap::from_unique(entries).ok_or(CodecError::UnorderedKey)
+    }
+
+    fn tree_map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<BTreeMap<K, V>> {
         let count = self.count_at_most(max)?;
         let mut previous = None;
         let mut map = BTreeMap::new();
@@ -615,7 +625,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(super) fn flow_policies(&mut self) -> Result<BTreeMap<PolicyId, PolicyDef>> {
-        self.map_at_most(
+        self.tree_map_at_most(
             self.flow_limits
                 .map_or(MAX_COUNT, |limits| limits.max_policies),
         )
@@ -847,6 +857,16 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
 }
 
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
+    fn write(&self, writer: &mut Writer) -> Result<()> {
+        writer.ordered(self.len(), self.iter(), |writer, value| value.write(writer))
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+        reader.tree_map_at_most(MAX_COUNT)
+    }
+}
+
+impl<K: Wire + Ord, V: Wire> Wire for PlanMap<K, V> {
     fn write(&self, writer: &mut Writer) -> Result<()> {
         writer.ordered(self.len(), self.iter(), |writer, value| value.write(writer))
     }
