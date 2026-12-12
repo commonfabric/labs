@@ -327,27 +327,27 @@ fn detail_diagnostics(cases: &mut [BoardCase]) {
         ]);
         for (operator, view, args) in [
             (
-                "detail_scan_filter",
+                "detail_equality",
                 DETAIL,
                 vec![commonfabric_core_exec::Value::Int(1)],
             ),
             (
-                "comments_scan_filter",
+                "comments_equality",
                 DETAIL_COMMENTS,
                 vec![reference(TOPICS, target)],
             ),
             (
-                "links_scan_filter",
+                "links_equality",
                 DETAIL_LINKS,
                 vec![reference(TOPICS, target)],
             ),
             (
-                "backlinks_scan_filter_join_distinct",
+                "backlinks_equality_join_distinct",
                 MENTIONED_BY,
                 vec![commonfabric_core_exec::Value::Int(1)],
             ),
         ] {
-            let (rows, work, evaluations) = board.read(view, &args, READER, false);
+            let (rows, work, evaluations) = board.read(view, &args, READER, true);
             let (output_rows, refusal) = match rows {
                 Ok(rows) => {
                     assert_eq!(rows.rows.len(), 1);
@@ -359,7 +359,7 @@ fn detail_diagnostics(cases: &mut [BoardCase]) {
                 "{}",
                 json!({"kind":"diagnostic","operation":operator,"topics":case.topics,
                 "rows_read":work.rows_read,"pages_read":work.pages_read,"bytes_read":work.bytes_read,
-                "rows_scanned":evaluations.rows_scanned,"output_rows":output_rows,"refusal":refusal})
+                "rows_decoded":work.rows_decoded,"rows_scanned":evaluations.rows_scanned,"output_rows":output_rows,"refusal":refusal})
             );
         }
     }

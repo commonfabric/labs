@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     demand::{Cached, Consumer, Key, Views},
     eval::{
         QueryOutput,
-        indexed::{Source, WindowRead},
+        indexed::{EqualitySeek, Source, WindowRead},
         invalidation::Positions,
     },
 };
@@ -225,7 +225,16 @@ fn check_views(
             .read(live, view, &args, viewer, false, (time, memo))
             .0;
         let actual = views.acquire(key, Consumer::Rule(1), time as u64, 0, &positions, |_| {
-            let indexed = matches!(view, ACTIVITY | LISTING);
+            let indexed = matches!(
+                view,
+                ACTIVITY
+                    | LISTING
+                    | DETAIL
+                    | DETAIL_COMMENTS
+                    | DETAIL_LINKS
+                    | MENTIONED_BY
+                    | STRICT_BACKLINKS
+            );
             Cached {
                 value: board
                     .engine
@@ -327,6 +336,69 @@ fn t_view_1_topics_views_agree_with_fresh_recomputation_at_each_position() {
     assert_eq!(views.retained(), 0);
     let memo = board.wake().labels().unwrap().position();
     check_views(&mut board, &mut views, READER, memo.grants);
+}
+
+#[test]
+fn t_view_17_parameter_ranges_decode_only_matches_and_join_sources() {
+    use commonfabric_core_store::schema::Value as Stored;
+    let dir = tempfile::tempdir().unwrap();
+    let mut counts = None;
+    for size in [100, 1_000, 10_000] {
+        let mut board = Fixture::new(&dir.path().join(size.to_string()), false, false);
+        board.seed(size, |_| String::new());
+        let target = board.topics[0];
+        let source = board.topics[1];
+        for topic in [target, source, target, board.topics[size - 1]] {
+            board.accepted(&[
+                Action::new(COMMENT, vec![reference(TOPICS, topic), text("Discussion")]),
+                Action::new(
+                    LINK,
+                    vec![
+                        reference(TOPICS, topic),
+                        text("https://example.com"),
+                        text("source"),
+                        text("Weather"),
+                    ],
+                ),
+                mention(source, topic),
+            ]);
+        }
+        board.park();
+        let mut observed = vec![];
+        for (view, arg, decoded, returned) in [
+            (DETAIL, Value::Int(1), 1, 1),
+            (DETAIL, Value::Int(-1), 0, 0),
+            (DETAIL_COMMENTS, reference(TOPICS, target), 2, 2),
+            (DETAIL_LINKS, reference(TOPICS, target), 2, 2),
+            (MENTIONED_BY, Value::Int(1), 3, 1),
+            (STRICT_BACKLINKS, Value::Int(1), 3, 1),
+            (MENTIONED_BY, Value::Int(2), 2, 0),
+        ] {
+            let args = [arg];
+            let (actual, work, counters) = board.read(view, &args, READER, true);
+            assert_eq!(actual.as_ref().unwrap().rows.len(), returned);
+            assert_eq!(work.rows_decoded, decoded, "{size} {view:?}");
+            assert_eq!(counters.rows_scanned, decoded);
+            assert_eq!(work.read_sorts, 0);
+            observed.push(work.rows_read);
+            let expected = board.read(view, &args, READER, false).0;
+            assert_equivalent(&actual, &expected);
+        }
+        assert_eq!(counts.get_or_insert_with(|| observed.clone()), &observed);
+        let plan = board.engine.plan();
+        let seek = EqualitySeek::parameter(plan, plan.views[&DETAIL].query).unwrap();
+        let columns = board.engine.topic_columns.clone();
+        let live = board.wake();
+        live.load_relation(seek.relation(), &columns).unwrap();
+        let image = live.loaded_relation(seek.relation()).unwrap();
+        live.take_work();
+        let rows = seek
+            .read(Source::Loaded(image), &[0], Stored::Int(1), 0)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, target);
+        assert_eq!(live.take_work().rows_read, 0);
+    }
 }
 
 fn window_counts(board: &mut Fixture, view: ViewId) -> (u64, u64, u64) {

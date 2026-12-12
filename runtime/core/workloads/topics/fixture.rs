@@ -12,7 +12,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserPolicy, ConfirmedRow},
     eval::{
         EvalCounters, Evaluator, QueryOutput,
-        indexed::{Access, Source},
+        indexed::{Access, EqualitySeek, Source},
     },
     runtime::{Change, Destination, WritePolicy},
 };
@@ -662,16 +662,104 @@ impl Engine {
         indexed: bool,
         (time, position): (i64, MemoPosition),
     ) -> binding::Result<(Result<QueryOutput, Refusal>, EvalCounters)> {
-        let world = if indexed {
+        let window = indexed && matches!(view, ACTIVITY | LISTING);
+        let world = if window {
             self.world(None)
+        } else if indexed
+            && self.restricted.is_none()
+            && matches!(
+                view,
+                DETAIL | DETAIL_COMMENTS | DETAIL_LINKS | MENTIONED_BY | STRICT_BACKLINKS
+            )
+        {
+            // This fixture has a single public class unless it installs a
+            // restricted class. Mixed boards need all skip audits and labels.
+            match self.selection(snapshot, view, args, time) {
+                Ok(world) => world,
+                Err(error) => return Ok((Err(error), EvalCounters::default())),
+            }
         } else {
             self.load_world(snapshot, view, time)?
         };
-        let source = indexed.then(|| Access {
+        let source = window.then(|| Access {
             source: Source::Sqlite(snapshot, self.key(TOPICS)),
             classes: &self.classes,
         });
         Ok(self.evaluate(&world, view, args, viewer, source, (time, position)))
+    }
+
+    /// Binds the leading equality and the independent source side of a backlink
+    /// at one snapshot. The verified graph still filters, deduplicates and joins.
+    fn selection(
+        &self,
+        snapshot: &Snapshot<'_>,
+        view: ViewId,
+        args: &[Value],
+        time: i64,
+    ) -> Result<World, Refusal> {
+        let plan = self.plan();
+        let query = plan.views[&view].query;
+        let seek = EqualitySeek::parameter(plan, query).ok_or(Refusal::InvalidInput)?;
+        let [argument] = args else {
+            return Err(Refusal::InvalidInput);
+        };
+        let value = client::encode_field(
+            plan,
+            plan.queries[&query].parameters[0].ty,
+            &Datum::new(argument.clone(), self.classes[&0].clone()),
+        )?;
+        let read = |seek: &EqualitySeek, value| {
+            seek.read(Source::Sqlite(snapshot, seek.relation()), &[0], value, time)
+        };
+        let mut rows = read(&seek, value)?
+            .into_iter()
+            .map(|row| ConfirmedRow {
+                relation: seek.relation().relation,
+                row,
+            })
+            .collect::<Vec<_>>();
+        let mut references = BTreeMap::new();
+        // Only topic references occur in these stored inputs. Handlers resolve
+        // them before insertion and the plan never removes a topic.
+        for input in &rows {
+            for value in input.row.fields.values() {
+                if let Stored::Ref(id) = value {
+                    references.insert(*id, TOPICS);
+                }
+            }
+        }
+        if seek.relation().relation == MENTIONS {
+            let topics = EqualitySeek::column(plan, TOPICS, NUMBER).ok_or(Refusal::InvalidInput)?;
+            let mut sources = BTreeSet::new();
+            for mention in &rows {
+                let Stored::Int(number) = mention.row.fields[&SOURCE_NUMBER.0] else {
+                    return Err(Refusal::InvalidInput);
+                };
+                sources.insert(number);
+            }
+            for number in sources {
+                rows.extend(read(&topics, Stored::Int(number))?.into_iter().map(|row| {
+                    ConfirmedRow {
+                        relation: TOPICS,
+                        row,
+                    }
+                }));
+            }
+        }
+        let mut world = self.world(None);
+        client::update_rows(
+            &mut world,
+            &BrowserPolicy {
+                time: time as u64,
+                ..Default::default()
+            },
+            plan,
+            rows,
+            &self.classes,
+            &self.classes[&0],
+            &references,
+        )?;
+        Ok(world)
     }
 
     pub fn load_world(

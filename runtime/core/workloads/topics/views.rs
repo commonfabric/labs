@@ -213,6 +213,27 @@ impl Board {
             None,
             RowSetMode::Strict,
         );
+        for (relation, reference) in [(COMMENTS, COMMENT_TOPIC), (LINKS, LINK_TOPIC)] {
+            builder
+                .plan
+                .relations
+                .get_mut(&relation)
+                .unwrap()
+                .indexes
+                .insert(SearchIndexId(0), IndexDef::Inverse { reference });
+        }
+        builder
+            .plan
+            .relations
+            .get_mut(&MENTIONS)
+            .unwrap()
+            .indexes
+            .insert(
+                SearchIndexId(0),
+                IndexDef::Ordered {
+                    keys: order(TARGET_NUMBER, Direction::Ascending),
+                },
+            );
         let topic = self.equals(builder, self.topics, NUMBER, self.int);
         view(
             builder,
@@ -241,9 +262,10 @@ impl Board {
             );
         }
 
-        let mut predicate = Body::new(vec![self.int, self.mentions.row]);
-        let target = predicate.read(self.mentions, ValueId(1), TARGET_NUMBER, self.int);
-        let source = predicate.read(self.mentions, ValueId(1), SOURCE_NUMBER, self.int);
+        let selected = self.equals(builder, self.mentions, TARGET_NUMBER, self.int);
+        let mut predicate = Body::new(vec![self.mentions.row]);
+        let target = predicate.read(self.mentions, ValueId(0), TARGET_NUMBER, self.int);
+        let source = predicate.read(self.mentions, ValueId(0), SOURCE_NUMBER, self.int);
         let other = predicate.value(
             self.boolean,
             Operation::IntCompare {
@@ -252,44 +274,14 @@ impl Board {
                 right: target,
             },
         );
-        let selected = predicate.value(
-            self.boolean,
-            Operation::IntCompare {
-                op: Comparison::Equal,
-                left: target,
-                right: ValueId(0),
+        let predicate = predicate.finish(builder, FunctionKind::Pure, self.boolean, Some(other));
+        let other = QueryNode {
+            row_type: self.mentions.row,
+            operator: Operator::Filter {
+                from: edge(1, self.mentions.row),
+                predicate,
             },
-        );
-        // Compare the selected flag with true only for a non-self mention.
-        let selected = predicate.value(
-            self.boolean,
-            Operation::If {
-                condition: other,
-                yes: Box::new(Arm {
-                    arguments: vec![selected],
-                    body: Block {
-                        parameters: vec![self.boolean],
-                        result: Some(self.boolean),
-                        instructions: vec![],
-                        exit: Exit::Yield {
-                            value: Some(ValueId(0)),
-                        },
-                    },
-                }),
-                no: Box::new(Arm {
-                    arguments: vec![other],
-                    body: Block {
-                        parameters: vec![self.boolean],
-                        result: Some(self.boolean),
-                        instructions: vec![],
-                        exit: Exit::Yield {
-                            value: Some(ValueId(0)),
-                        },
-                    },
-                }),
-            },
-        );
-        let predicate = predicate.finish(builder, FunctionKind::Pure, self.boolean, Some(selected));
+        };
         let number_type = row_type(builder, &[(SOURCE_NUMBER, self.int)]);
         let mut source_number = Body::new(vec![self.mentions.row]);
         let number = source_number.read(self.mentions, ValueId(0), SOURCE_NUMBER, self.int);
@@ -299,7 +291,7 @@ impl Board {
         let numbers = QueryNode {
             row_type: number_type,
             operator: Operator::Map {
-                from: edge(1, self.mentions.row),
+                from: edge(2, self.mentions.row),
                 function: source_number,
                 sub_key: None,
             },
@@ -310,15 +302,15 @@ impl Board {
         let distinct = QueryNode {
             row_type: number_type,
             operator: Operator::Distinct {
-                from: edge(2, number_type),
+                from: edge(3, number_type),
                 key,
                 site: SiteId([0x64; 32]),
             },
         };
         let backlinks = join(
             builder,
-            edge(3, number_type),
-            edge(4, self.topics.row),
+            edge(4, number_type),
+            edge(5, self.topics.row),
             JoinKey {
                 left: SOURCE_NUMBER,
                 right: NUMBER,
@@ -335,7 +327,7 @@ impl Board {
         let project = QueryNode {
             row_type: source_type,
             operator: Operator::Map {
-                from: edge(5, backlink_type),
+                from: edge(6, backlink_type),
                 function: project,
                 sub_key: None,
             },
@@ -349,13 +341,14 @@ impl Board {
                 id,
                 vec![
                     scan(self.mentions),
-                    filter(edge(0, self.mentions.row), predicate),
+                    filter(edge(0, self.mentions.row), selected),
+                    other.clone(),
                     numbers.clone(),
                     distinct.clone(),
                     scan(self.topics),
                     backlinks.clone(),
                     project.clone(),
-                    window(edge(6, source_type), filing.clone(), backlinks_limit),
+                    window(edge(7, source_type), filing.clone(), backlinks_limit),
                 ],
                 &[self.mentions, self.topics],
                 Some(self.int),
