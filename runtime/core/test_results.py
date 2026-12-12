@@ -14,7 +14,7 @@ SPEC = importlib.util.spec_from_file_location("results", Path(__file__).with_nam
 results = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(results)
 
-TARGETS = results.targets()
+TARGETS = results.live_targets()
 REVISION = "a" * 40
 MAIN_REVISION = "b" * 40
 
@@ -62,10 +62,93 @@ class ResultsTest(unittest.TestCase):
         floors, controls = fixture()
         results.validate_floors(floors, TARGETS)
         rows, misses = report(floors, controls, {})
-        self.assertEqual(len(rows), 38)
+        self.assertEqual(len(rows), 44)
         self.assertFalse(misses)
         self.assertIn("wireBytes=0", rows[0][7])
-        self.assertIn("No counterpart", rows[-1][6])
+        self.assertEqual([row[0] for row in rows], list(TARGETS))
+        for row in rows:
+            if TARGETS[row[0]].category in ("Search targets", "Mixed-kind targets"):
+                self.assertIn("No counterpart", row[6])
+
+    def test_gate_a_uses_its_measured_equations_after_validating_live_targets(self):
+        ledger = results.targets()
+        self.assertEqual(len(ledger), 38)
+        self.assertEqual(set(ledger), {
+            label for label, t in TARGETS.items() if t.category != "Shared-text targets"
+        })
+        added = next(label for label in ledger if label.startswith("Adding a topic"))
+        self.assertEqual(results.equation(ledger[added].floor), "0.001 × F14 + F5-native + F6")
+        self.assertEqual(results.equation(TARGETS[added].floor), "F5-native + F6 + F25")
+        self.assertEqual(
+            results.required_floors(TARGETS) - results.required_floors(ledger),
+            {"F24-10", "F24-50", "F25", "F26", "F27-local", "F27-remote", "F28", "F29"},
+        )
+
+    def test_shared_text_requires_its_floor_even_for_the_archive_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.md"
+            text = results.PLAN.read_text()
+            plan.write_text("\n".join(
+                line for line in text.splitlines() if "A caret shown in another" not in line
+            ))
+            for reader in (results.live_targets, results.targets):
+                with self.subTest(reader=reader), self.assertRaisesRegex(
+                    ValueError, "Floor mappings missing.*A caret",
+                ):
+                    reader(plan=plan)
+
+    def test_equations_follow_labels_and_reject_stale_or_ambiguous_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.md"
+            text = results.PLAN.read_text()
+            row = "  | One event | F5 |"
+            other = "  | One event through the durable commit | F5 + F6 |"
+            plan.write_text(text.replace(row + "\n" + other, other + "\n" + row))
+            self.assertEqual(results.live_targets(plan=plan), TARGETS)
+            for replacement, message in (
+                (row + "\n  | Unknown event | F5 |", "stale mappings.*Unknown event"),
+                (row + "\n" + row, "Duplicate plan row"),
+                (row + "\n  | One event: its handler, its CFC check, and one incremental derivation step | F6 |",
+                 "Duplicate floor mapping"),
+                ("  | One event | F5 + F99 |", "invalid floor term"),
+                ("  | One event | F5 under load |", "invalid floor term"),
+                ("  | One event | F5. Add F6. |", "unknown floor note"),
+                ("  | One event | 0 × F5 |", "invalid floor term"),
+            ):
+                with self.subTest(replacement=replacement), self.assertRaisesRegex(ValueError, message):
+                    plan.write_text(text.replace(row, replacement))
+                    results.live_targets(plan=plan)
+
+    def test_floor_definition_and_both_plan_delivery_sizes_are_required(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.md"
+            plan.write_text("\n".join(
+                line for line in results.PLAN.read_text().splitlines() if "| F24 |" not in line
+            ))
+            with self.assertRaisesRegex(ValueError, "Missing floor definitions.*F24"):
+                results.live_targets(plan=plan)
+        for key in ("F24-10", "F24-50"):
+            floors, _ = fixture()
+            del floors[key]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"Missing floors: {key}"):
+                results.validate_floors(floors, TARGETS)
+
+    def test_remote_write_includes_half_the_server_round_trip(self):
+        label = next(label for label in TARGETS if label.startswith("A write on a remote server"))
+        self.assertEqual(results.equation(TARGETS[label].floor), "0.5 × F16-servers + F5-native + F6")
+
+    def test_local_keystroke_must_fit_one_frame_without_a_round_trip(self):
+        floors, controls = fixture()
+        label = "A person's own keystroke shown in their editor"
+        target = TARGETS[label]
+        self.assertEqual(results.equation(target.floor), "F27-local")
+        self.assertTrue(results.over_budget(1, 17, target))
+        for trips in (0, 1, {"min": 0, "max": 1}):
+            figure = observation(results.required_target_counts(target))
+            figure["counts"]["roundTrips"] = trips
+            rows, _ = report(floors, controls, {label: figure})
+            row = next(row for row in rows if row[0] == label)
+            self.assertEqual("Target miss" in row[-1], trips != 0)
 
     def test_new_target_requires_an_explicit_mapping(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -76,17 +159,17 @@ class ResultsTest(unittest.TestCase):
                 "| Unmapped target | Start to end | 1 ms | 2 ms |\n\n## Server targets",
             ))
             with self.assertRaisesRegex(ValueError, "Floor mappings missing.*Unmapped target"):
-                results.targets(spec)
+                results.live_targets(spec)
 
     def test_missing_live_plan_mapping_fails_even_for_known_mixed_kind_target(self):
-        label = next(label for label, target in TARGETS.items() if target.category == "Mixed-kind targets")
+        label = "Cold open of a list of 1,000 messages of 10 plans"
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.md"
             plan.write_text("\n".join(
                 line for line in results.PLAN.read_text().splitlines() if f"| {label} |" not in line
             ))
             with self.assertRaisesRegex(ValueError, "Floor mappings missing"):
-                results.targets(plan=plan)
+                results.live_targets(plan=plan)
 
     def test_missing_floor_evidence_fails_before_output(self):
         floors, _ = fixture()
@@ -104,7 +187,7 @@ class ResultsTest(unittest.TestCase):
 
     def test_counterpart_cannot_be_omitted_or_waived_where_one_exists(self):
         floors, controls = fixture()
-        for category in ("End-to-end targets", "Server targets"):
+        for category in ("End-to-end targets", "Server targets", "Shared-text targets"):
             label = next(name for name in controls if TARGETS[name].category == category)
             waiver = {"noCounterpart": True, "reason": "fixture", "source": "fixture"}
             without_control = {name: value for name, value in controls.items() if name != label}
@@ -114,14 +197,24 @@ class ResultsTest(unittest.TestCase):
                         report(floors, records, {})
 
     def test_listed_server_waiver_requires_a_sourced_reason(self):
-        floors, controls = fixture()
         label = "Read a parked view that has not changed"
-        rows, _ = report(floors, controls, {})
-        row = next(row for row in rows if row[0] == label)
-        self.assertIn("M0.3", row[6])
-        controls[label] = {"noCounterpart": True, "reason": " ", "source": "M0.3"}
-        with self.assertRaisesRegex(ValueError, "needs a reason and source"):
-            report(floors, controls, {})
+        with self.assertRaisesRegex(ValueError, "missing required control"):
+            results.control_for(label, TARGETS[label], {})
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.md"
+            text = results.PLAN.read_text() + (
+                "\n| Server target without a counterpart | Reason |\n| --- | --- |\n"
+                f"| {label} | No stored view position. |\n"
+            )
+            plan.write_text(text)
+            target = results.live_targets(plan=plan)[label]
+            self.assertIn("M0.3", results.control_for(label, target, {}))
+            waiver = {"noCounterpart": True, "reason": " ", "source": "M0.3"}
+            with self.assertRaisesRegex(ValueError, "needs a reason and source"):
+                results.control_for(label, target, {label: waiver})
+            plan.write_text(text.replace(label, "Unknown operation"))
+            with self.assertRaisesRegex(ValueError, "Invalid server counterpart"):
+                results.live_targets(plan=plan)
 
     def test_searched_field_writes_require_index_write_counts(self):
         floors, controls = fixture()

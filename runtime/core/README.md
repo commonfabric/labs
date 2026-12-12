@@ -14,8 +14,9 @@ python3 -B -m unittest test_results.py floors/test_check_test_catalog.py
 ```
 
 The catalog checks definitions, references, and ownership for the compiled row
-specification. The two-column table in the execution plan supplies ownership for
-tests that work packages leave implicit.
+specification. It reads test IDs from work packages and the execution plan's
+assignment table. For tests described only in prose,
+`floors/catalog-assignments.txt` lists the test ID and its work packages.
 
 ## Native store recovery
 
@@ -34,36 +35,38 @@ input cursor together. The caller keeps the derived relation offline until the
 build completes. `trim_batch_log` advances the history floor in steps and
 releases the prior-value blob references owned by each removed batch.
 
-## Provisional CORE-17 ceiling
+## CORE-17 browser startup budget
 
-The proposed ceiling is 250,000 bytes of deterministic gzip for the startup Wasm
+The CI ceiling is 250,000 bytes of deterministic gzip for the startup Wasm
 artifact. The median cold-open target reserves 50 ms of its 250 ms for one round
 trip. At an assumed 20 Mbit/s of payload throughput, a 250,000-byte artifact
 takes 100 ms to transfer. That leaves 100 ms for all other first-screen bytes
-and for wake, evaluation, compilation, and render on a cache miss. This is a
-proposed allocation for owner approval. The assumed throughput and the rest of
-the response budget need verification with the full client.
+and for wake, evaluation, compilation, and render on a cache miss. The assumed
+throughput and the rest of the response budget need verification with the full
+client.
 
-CI reports the compressed size of the F5 browser artifact and warns if it
-exceeds the proposed budget. The production browser build becomes the measured
-artifact when it is added. The script accepts `--enforce` to fail on a budget
-overrun once the owner approves the ceiling.
+CI checks the production browser module's ABI and reports raw and compressed
+sizes for both Cargo's output and the final build. It enforces the ceiling on
+the final build. Use Binaryen 132 on `PATH` to reproduce the optimization step.
 
 ```sh
-cargo build --locked -p commonfabric-core-floors --profile wasm-release --target wasm32-unknown-unknown --lib
-./check-wasm-size.sh target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm
+bash wasm/build-browser.sh target/row-browser.wasm
+./check-wasm-size.sh --browser-abi target/browser/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm
+./check-wasm-size.sh --enforce --browser-abi target/row-browser.wasm
 ```
 
 ## Measuring floors
 
 From `runtime/core`, the following commands emit JSON Lines. Use a Chromium
-binary and Node with the built-in WebSocket client (Node 22 or later). Use
-`browser.mjs --test` for a two-sample correctness check. A native selector can
-be an entire floor such as `F1` or one variant such as `F1-sqlite`. The minimum
-benchmark sample count is 300. Native correctness tests cover the same code with
-smaller search fixtures.
+binary and Node with the built-in WebSocket client (Node 22 or later). The F5
+browser benchmark uses the separate floors module. Use `browser.mjs --test` for
+a two-sample correctness check. A native selector can be an entire floor such as
+`F1` or one variant such as `F1-sqlite`. The minimum benchmark sample count
+is 300. Native correctness tests cover the same code with smaller search
+fixtures.
 
 ```sh
+cargo build --locked -p commonfabric-core-floors --profile wasm-release --target wasm32-unknown-unknown --lib
 cargo run --locked --release -p commonfabric-core-floors -- > /tmp/native-floors.jsonl
 node floors/browser.mjs "$CHROMIUM" target/wasm32-unknown-unknown/wasm-release/commonfabric_core_floors.wasm > /tmp/browser-floors.jsonl
 python3 results.py --smoke --floor /tmp/native-floors.jsonl --floor /tmp/browser-floors.jsonl
@@ -124,9 +127,9 @@ entry after real controls are available.
   `rowsRead`, `rowsWritten`, `pagesRead`, `syncs`, `roundTrips`, `coreEntries`,
   and `wireBytes`, together with the counts specific to the operation. A control
   binding that cannot observe a count supplies `{unavailable: "reason"}` for
-  that count. The report uses the counterpart decisions in M0.3 for server
-  targets and TGT-16 for search and mixed-kind targets. An explicit waiver for
-  one of those operations supplies
+  that count. Server targets require a control unless M0.3 explicitly lists the
+  operation and its reason for having no counterpart. TGT-16 covers search and
+  mixed-kind targets. An explicit waiver for an exempt target supplies
   `{target, noCounterpart: true, reason, source}`.
 - Targets using the F7 batch floor require `transactions` and `syncs` in both
   control and engine evidence.
@@ -135,8 +138,16 @@ entry after real controls are available.
   `eventRowsWritten`, `indexEntriesWritten`, and `changeIndexEntriesWritten`.
   Text search reports `indexEntriesRead`, along with `indexEntriesWritten` for
   maintained text search after a write. Vector search reports `vectorsRead`.
-  Mixed-kind targets add `plansEvaluated`, `plansLoaded`, and `plansSent`.
-  Reference-qualified inputs carry `referenceQualified: true`.
+  Mixed-kind targets add `plansEvaluated`, `plansLoaded`, and `plansSent`. Text
+  edits using F26 also report `storeBytesWritten`. Reference-qualified inputs
+  carry `referenceQualified: true`.
+
+The live report covers all five target sections, including shared text.
+Publication requires evidence for F24 through F29 in addition to the variants
+the floor executables produce. Use `F24-10` and `F24-50` for plan delivery, and
+`F27-local` and `F27-remote` for editor changes. The Gate A record verifier
+checks the full mapping before reproducing its four-section ledger with the
+measured equations.
 
 The target-to-floor equations are in
 [M0.7](../../docs/plans/compiled-row-runtime/m0-controls-and-floors.md#m07-floors).

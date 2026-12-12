@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = ROOT / "docs/specs/compiled-row-runtime/01-targets-and-measurement.md"
 SECTIONS = {
     "End-to-end targets", "Server targets", "Search targets", "Mixed-kind targets",
+    "Shared-text targets",
 }
 
 PLAN = ROOT / "docs/plans/compiled-row-runtime/m0-controls-and-floors.md"
@@ -30,6 +31,106 @@ NO_COUNTERPART = {
     "Mixed-kind targets": "Today's runtime has no mixed-kind collection (TGT-16).",
 }
 STORED_VECTOR_TARGET = "The same with the relation not loaded, through the vector index"
+# M0.7 abbreviates some Module 01 labels. Match both texts exactly so
+# reordering either table cannot move an equation to another operation.
+PLAN_LABELS = {
+    "One event":
+        "One event: its handler, its CFC check, and one incremental derivation step",
+    "One event through the durable commit":
+        "The same, through the durable commit",
+    "A burst of 100 concurrent events":
+        "A burst of 100 concurrent events aimed at one pattern, until all are durably settled, "
+        "with no commit rolled back for a conflict",
+    "A two-hop join or walk over 2,000 rows":
+        "A two-hop join or walk over 2,000 rows, with no state kept for it",
+    "The CFC check of 800 reads and 200 writes":
+        "The CFC check of a commit with 800 reads and 200 writes",
+    "A 50-row window of a maintained view":
+        "Read a 50-row window of a maintained view",
+    "A board summary of about 200 rows":
+        "Read a board summary of about 200 rows from a maintained view",
+    "A parked view that has not changed":
+        "Read a parked view that has not changed",
+    "A parked view brought up to date with 50 changes":
+        "Bring a parked view up to date with 50 changes that concern it, among 10,000 commits "
+        "that do not",
+    "A cold view read once over 1,000 rows":
+        "Read a cold view once over 1,000 rows already in memory, writing nothing durable and "
+        "retaining no heap after returning. A `skip` read that owes an audit record is a "
+        "durable event and has that target (VIEW-10).",
+    "Waking a space parked on disk":
+        "Wake a space parked on disk, and return a read or fire a rule",
+    "A join across two spaces":
+        "A join across two spaces, or following a statement into another space",
+    "A rule fired across spaces, through both commits":
+        "A rule in one space fired by a commit in another, through both durable commits",
+    "A summary from 100 spaces in parallel":
+        "Read a summary and its labels from 100 spaces in parallel",
+    "The same with all 100 spaces parked":
+        "The same when all 100 spaces start parked on local solid-state storage",
+    "A read from a mirror under a current lease":
+        "Read from a mirror of a remote projection, held under a current lease",
+    "A write on a remote server, until a local view is updated and committed":
+        "A write on a remote server, until a local view or rule has been updated from it and "
+        "committed",
+    "A read that reaches 1 to 20 remote spaces":
+        "A read that reaches 1 to 20 spaces on remote servers, through several hops, from "
+        "parked or cold views",
+    "The same with the remote spaces parked":
+        "The same when the remote spaces start parked on disk",
+    "A text search window over 100,000 rows, with no state kept for it":
+        "A 20-row window of a text search for three words over 100,000 rows of about 200 words "
+        "each, of which up to 10,000 match, with no state kept for it",
+    "The same window of a maintained text search, after a commit that changes a searched field":
+        "The same window of a maintained text search, after a commit that changes a searched "
+        "field in a class the view reads",
+    "A nearest window over 50,000 vectors in memory":
+        "A 20-row window of a nearest search over 50,000 vectors of 768 dimensions, with the "
+        "relation in memory",
+    "The same through the vector index": STORED_VECTOR_TARGET,
+    "One event that writes a searched field and its vector":
+        "One event that writes a searched field of about 200 words and the row's vector, "
+        "through the durable commit",
+    "Cold open of a list of 1,000 messages of 10 plans":
+        "Cold open of a list of 1,000 messages of 10 plans, from navigation to an interactive "
+        "first screen of 50 messages",
+    "Read a 50-row window of a maintained board of 10,000 topics, each of a different plan":
+        "Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, "
+        "ordered by a field of the interface",
+    "Adding a topic of a plan the space does not hold":
+        "Adding a topic of a plan the space does not hold, where the process holds the verified "
+        "plan by its hash, through the shape check and the durable commit",
+    "Shared edit of a topic of a plan the second viewer's client does not hold":
+        "Shared edit of a topic of a plan the second viewer's client does not hold, from the "
+        "author's gesture to the second viewer seeing the board's row change",
+}
+SAME_FRAME = "In the same frame, with no round trip"
+FLOOR_NAMES = {
+    **{key: key for key in (
+        "F4", "F6", "F7", "F8", "F10", "F11", "F12", "F13", "F14",
+        "F15", "F15c", "F17", "F21", "F25", "F26", "F28", "F29",
+    )},
+    "F1 in SQLite": "F1-sqlite",
+    "F1 in memory": "F1-memory",
+    "F2 over 200 rows": "F2-200",
+    "F2 over 1,000 rows": "F2-1000",
+    "F3 within one set of arrays": "F3-single",
+    "F3 across two sets of arrays": "F3-cross",
+    "F5": "F5-native",
+    "F5 in the WebAssembly build": "F5-wasm",
+    "F9": "F9-single",
+    "F9 for one file": "F9-single",
+    "F9 for 100 files": "F9-parallel",
+    "F9 for 20 files": "F9-parallel-20",
+    "F13 over 20": "F13-20",
+    "F16": "F16-browser",
+    "F16 between servers": "F16-servers",
+    "F24 taken with 10 plans": "F24-10",
+    "F24": "F24-50",
+    "F27, for a local change": "F27-local",
+    "F27": "F27-remote",
+    **{key: f"{key}-100000-10-classes" for key in ("F18", "F19", "F20", "F22", "F23")},
+}
 Equation = tuple[tuple[str, float], ...]
 
 
@@ -66,15 +167,36 @@ def plan_rows(markdown, header):
 
 def parse_equations(text, label):
     """Read one sum or a pair of explicitly selected backend equations."""
+    # M0.7 follows some sums with an explanation of the final term.
+    # Only strip recognized notes so a second equation cannot disappear.
+    text, separator, note = text.partition(". ")
+    if separator and note not in {
+        "F15c is F15 taken in three browsers at once: one fan-out, timed to the last "
+        "browser's completion, for each sample. The three browsers draw at the same time, "
+        "so their work is not summed. The summed work is reported beside it.",
+        "The plans come in the same response, so no round trip is added.",
+        "F6 is the event's row, the log record, and the sync.",
+        "The comment writes one row and two anchors and changes no text.",
+        "Nothing is stored, so no commit is in the floor.",
+    }:
+        raise ValueError(f"{label}: unknown floor note {note}")
+    if text == "F20, or F23 where the vectors are an ordinary table (M4.10)":
+        text = "F20 or F23"
     equations = []
     for expression in text.split(" or "):
         terms = []
         for term in expression.split(" + "):
-            match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F[1-9]\d*[a-z]?(?:-[a-z0-9]+)*)", term)
+            if term == "Half of F16 between servers":
+                term = "0.5 × F16 between servers"
+            match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F.+)", term)
             if not match:
                 raise ValueError(f"{label}: invalid floor term {term}")
-            factor, floor = match.groups()
-            terms.append((floor, float(factor) if factor is not None else 1.0))
+            factor, name = match.groups()
+            floor = FLOOR_NAMES.get(name, name)
+            multiple = float(factor) if factor is not None else 1.0
+            if floor not in FLOOR_NAMES.values() or not 0 < multiple < math.inf:
+                raise ValueError(f"{label}: invalid floor term {term}")
+            terms.append((floor, multiple))
         equations.append(tuple(terms))
     expected = 2 if label == STORED_VECTOR_TARGET else 1
     if len(equations) != expected:
@@ -82,39 +204,93 @@ def parse_equations(text, label):
     return equations[0], equations[1] if expected == 2 else None
 
 
-def targets(spec=SPEC, plan=PLAN):
+def live_targets(spec=SPEC, plan=PLAN):
     """Join the target budgets and the floor and control decisions from the live plan."""
     markdown = plan.read_text(encoding="utf-8")
-    mappings = plan_rows(markdown, "| Target | Its floor |")
-    absences = plan_rows(markdown, "| Server target without a counterpart | Reason |")
+    mappings = {}
+    for short, expression in plan_rows(markdown, "| Target | Its floor |").items():
+        label = PLAN_LABELS.get(short, short)
+        if label in mappings:
+            raise ValueError(f"Duplicate floor mapping: {label}")
+        mappings[label] = expression
+    # M0.3 requires a control unless a server operation is explicitly listed.
+    header = "| Server target without a counterpart | Reason |"
+    absences = plan_rows(markdown, header) if header in markdown else {}
     section = None
     found = {}
     for line in spec.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
             section = line[3:]
-        if section not in SECTIONS or not line.startswith("| "):
+            if section.endswith(" targets") and section not in SECTIONS:
+                raise ValueError(f"Unknown target section: {section}")
+        if section not in SECTIONS or not line.strip().startswith("|"):
             continue
-        fields = [field.strip() for field in line.split("|")[1:-1]]
+        fields = [field.strip() for field in line.strip().split("|")[1:-1]]
+        if not line.rstrip().endswith("|") or len(fields) not in (3, 4) or not all(fields):
+            raise ValueError(f"Invalid target row: {line}")
         label = fields[0]
-        if label in ("Scenario", "Operation", "---"):
+        if all(field == "---" for field in fields) or (
+            label in ("Scenario", "Operation") and "Median" in fields and "p95" in fields
+        ):
             continue
         if label in found:
             raise ValueError(f"Duplicate target in specification: {label}")
         offset = 2 if section == "End-to-end targets" else 1
-        found[label] = (section, fields[offset], fields[offset + 1])
+        if len(fields) <= offset + 1:
+            raise ValueError(f"Invalid target row: {line}")
+        median, p95 = fields[offset:offset + 2]
+        budget_ms(median)
+        budget_ms(median if p95 == "The same" else p95)
+        found[label] = (section, median, p95)
     if found.keys() != mappings.keys():
         raise ValueError(
             f"Floor mappings missing for {sorted(found.keys() - mappings.keys())}; "
             f"stale mappings: {sorted(mappings.keys() - found.keys())}"
         )
+    missing = SECTIONS - {category for category, _, _ in found.values()}
+    if missing:
+        raise ValueError(f"Missing target sections: {sorted(missing)}")
     for label, reason in absences.items():
         if label not in found or found[label][0] != "Server targets" or not reason.strip():
             raise ValueError(f"Invalid server counterpart decision: {label}")
-    return {
+    joined = {
         label: Target(category, median, p95, *parse_equations(mappings[label], label),
                       absences.get(label, NO_COUNTERPART.get(category)))
         for label, (category, median, p95) in found.items()
     }
+    definitions = plan_rows(markdown, "| Floor | The operation, written by hand |")
+    # F15c is the concurrent variant of F15 defined in the convergence row.
+    used = {key.split("-")[0] for key in required_floors(joined)} - {"F15c"}
+    if definitions.keys() != used:
+        raise ValueError(
+            f"Missing floor definitions: {sorted(used - definitions.keys())}; "
+            f"unused floors: {sorted(definitions.keys() - used)}"
+        )
+    return joined
+
+
+def targets(spec=SPEC, plan=PLAN):
+    """Return the Gate A ledger used by workloads/document_control/record.py.
+
+    Validate the entire live join first. The archived measurement at 8009410b2a
+    covers four sections and uses the M0 equations from that measurement.
+    """
+    current = live_targets(spec, plan)
+    ledger = {label: target for label, target in current.items()
+              if target.category != "Shared-text targets"}
+    archived = {
+        PLAN_LABELS["Cold open of a list of 1,000 messages of 10 plans"]:
+            "F16 + F9 + F1 in SQLite + F17",
+        "The same when the 50 messages are of 50 plans and the client holds none of them":
+            "F16 + F9 + F1 in SQLite + F17",
+        PLAN_LABELS["Adding a topic of a plan the space does not hold"]:
+            "0.001 × F14 + F5 + F6",
+    }
+    for label, text in archived.items():
+        if label not in ledger:
+            raise ValueError(f"Missing Gate A target: {label}")
+        ledger[label] = ledger[label]._replace(floor=parse_equations(text, label)[0])
+    return ledger
 
 
 def search_variants(target):
@@ -159,6 +335,8 @@ def required_target_counts(target):
         counts.add("indexEntriesWritten")
     if operations & {"F19", "F20"}:
         counts.add("vectorsRead")
+    if "F26" in operations:
+        counts.add("storeBytesWritten")
     if target.category == "Mixed-kind targets":
         counts |= MIXED_COUNTS
     return counts
@@ -191,6 +369,12 @@ def required_floor_counts(key):
         "F21": STORE | {"rowsWritten", "logRowsWritten", "indexEntriesWritten"},
         "F22": STORE | {"rowsRead", "rowsWritten", "indexEntriesWritten"},
         "F23": STORE | {"rowsRead", "vectorsRead"},
+        "F24": {"plansLoaded", "plansSent", "wireBytes"},
+        "F25": {"fieldsCompared"},
+        "F26": STORE | {"rowsWritten", "storeBytesWritten"},
+        "F27": {"frames"},
+        "F28": {"wireBytes", "frames"},
+        "F29": STORE | {"rowsWritten"},
     }[operation]
 
 
@@ -251,7 +435,7 @@ def validate_record(key, record, required_counts, *, unavailable=False):
     for name, value in counts.items():
         if not valid_count(value, unavailable):
             raise ValueError(f"{key}: invalid count {name}")
-    expected_syncs = {"F6": 1, "F7": 1, "F8": 2, "F21": 1, "F22": 0}
+    expected_syncs = {"F6": 1, "F7": 1, "F8": 2, "F21": 1, "F22": 0, "F26": 0, "F29": 0}
     operation = key.split("-")[0]
     if operation in expected_syncs:
         expected_sync = expected_syncs[operation]
@@ -323,10 +507,12 @@ def times(record):
 
 
 def budget_ms(text):
-    if text == "One frame":
+    if text in ("One frame", SAME_FRAME):
         return 1000 / 60
-    value, unit = text.split()
-    return float(value) * {"ms": 1, "s": 1000}[unit]
+    match = re.fullmatch(r"(\d+(?:\.\d+)?) (ms|s)", text)
+    if not match:
+        raise ValueError(f"Invalid target budget: {text}")
+    return float(match[1]) * (1000 if match[2] == "s" else 1)
 
 
 def validate_floors(floors, target_data, *, complete=True):
@@ -369,7 +555,8 @@ def floor_rows(floors):
 
 
 def over_budget(median_ms, p95_ms, target):
-    return median_ms > budget_ms(target.median) or p95_ms > budget_ms(target.p95)
+    p95 = target.median if target.p95 == "The same" else target.p95
+    return median_ms > budget_ms(target.median) or p95_ms > budget_ms(p95)
 
 
 def trace_count(case, arm, record, field):
@@ -487,7 +674,12 @@ def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targ
                 observed = f"Rows: {observed} Documents: {figure_text(document)}"
             elif check_targets or "arm" in figure:
                 raise ValueError(f"T-TGT-13 {label}: missing documents figure")
-            if over_budget(figure["medianMs"], figure["p95Ms"], target):
+            trips = figure["counts"]["roundTrips"]
+            if isinstance(trips, dict):
+                trips = trips["max"]
+            if over_budget(figure["medianMs"], figure["p95Ms"], target) or (
+                target.median == SAME_FRAME and trips != 0
+            ):
                 status.append("Target miss")
             if figure["medianMs"] > 5 * floor_median or figure["p95Ms"] > 5 * floor_p95:
                 status.append("Investigate >5× floor")
@@ -578,7 +770,7 @@ def main(argv=None):
         pinned_main = args.expected_main_revision
         if not args.smoke and not valid_revision(pinned_main):
             raise ValueError("Publication requires --expected-main-revision with a full commit hash")
-        target_data = targets()
+        target_data = live_targets()
         floors = index(read_commands(args.floor, args.run_floor), "floor")
         validate_floors(floors, target_data, complete=not args.smoke)
         rows, misses = [], []

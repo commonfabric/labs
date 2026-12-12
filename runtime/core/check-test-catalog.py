@@ -108,7 +108,7 @@ def catalog_tests(spec_dir, errors):
 
 
 def assigned_tests(plan_dir, errors):
-    """Gather test ownership fields and the fallback assignment table."""
+    """Gather explicit ownership and validate assignments for tests described in prose."""
     assignments = set()
     packages = set()
     sources = [*plan_dir.glob("m[0-9]*.md"), plan_dir / "language-lane.md"]
@@ -158,6 +158,25 @@ def assigned_tests(plan_dir, errors):
             errors.append(f"Unknown work packages in assignment of {tests}: {unknown}")
             continue
         assignments.update(ids)
+
+    supplement = plan_dir.parents[2] / "runtime/core/floors/catalog-assignments.txt"
+    if supplement.exists():
+        for number, line in enumerate(supplement.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.strip() or line.startswith("#"):
+                continue
+            test, *owners = line.split()
+            if not re.fullmatch(TEST_ID, test) or not owners:
+                errors.append(f"{supplement.name}:{number}: invalid assignment: {line}")
+                continue
+            if test in assignments:
+                errors.append(f"{supplement.name}:{number}: redundant assignment for {test}")
+            if len(set(owners)) != len(owners):
+                errors.append(f"{supplement.name}:{number}: duplicate work package for {test}")
+            unknown = set(owners) - packages
+            if unknown:
+                errors.append(f"Unknown work packages in assignment of {test}: {', '.join(sorted(unknown))}")
+                continue
+            assignments.add(test)
 
     return assignments
 
