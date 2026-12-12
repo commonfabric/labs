@@ -11,7 +11,19 @@ impl<'a> Checker<'a, '_> {
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
                     if let Some(x) = e.expression.as_expression() {
-                        self.expr(x, None)?;
+                        let ty = self.expr(x, None)?;
+                        let inner = x.get_inner_expression();
+                        if ty == T::View
+                            && matches!(
+                                inner,
+                                Expression::ConditionalExpression(_)
+                                    | Expression::LogicalExpression(_)
+                            )
+                        {
+                            self.facts
+                                .regions
+                                .insert((self.file.clone(), inner.span().start));
+                        }
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -79,9 +91,18 @@ impl<'a> Checker<'a, '_> {
             } else if !c.table.native.contains(&tag) {
                 return Err(c.error(open.span, "unregistered component"));
             }
-            for n in ["class", "className", "title", "id", "aria-label", "role"] {
+            for n in [
+                "class",
+                "className",
+                "title",
+                "id",
+                "aria-label",
+                "role",
+                "style",
+            ] {
                 props.insert(n.into(), Field::new(T::String.optional()));
             }
+            props.insert("aria-pressed".into(), Field::new(T::Bool.optional()));
             for n in ["onClick", "onInput", "onSubmit", "onChange"] {
                 special.insert(n, "event");
             }
@@ -141,10 +162,15 @@ impl<'a> Checker<'a, '_> {
                         c.require(&actual, w, a.span)?
                     } else if !match special.get(k) {
                         Some(_) if k.starts_with("on") => {
-                            matches!(actual, T::Function(..) | T::Verb(_) | T::Writable(_))
+                            matches!(
+                                actual.present(),
+                                T::Function(..) | T::Verb(_) | T::Writable(_)
+                            )
                         }
                         Some(text) if text.starts_with("CellLike") => {
                             matches!(actual, T::Writable(_))
+                                || (*text == "CellLike<any>"
+                                    && matches!(actual, T::Row(..) | T::Instance(_)))
                                 || text.ends_with("| string") && actual.wide() == T::String
                         }
                         Some(&"TailwindNumberType" | &"number | string") => {

@@ -9,8 +9,8 @@ use commonfabric_core_compiler::{
     lock::{Declarations, Edits, LockError},
     *,
 };
+use commonfabric_core_ir::bundle as ir_bundle;
 use commonfabric_core_ir::plan::{LineageId, TypeDef, decode_executable, executable_hash};
-use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 
 fn request(source: &str) -> CompileRequest {
@@ -82,21 +82,9 @@ fn survey(name: &str, entry: &str, source: &str, json: &str) {
             include_str!("../../../../base/pattern-language/survey/topics/ui.tsx").into(),
         );
     }
-    let checked = parity(&req);
     let analysis = resolve_bindings(&req).unwrap();
-    let expected = req.lock.take().unwrap();
-    req.lock_mode = LockMode::Init;
-    assert_eq!(checked, parity(&req));
+    let expected = req.lock.as_ref().unwrap();
     let lineage = lock::default_lineage(&analysis, &req.entry);
-    let CompileResponse::Rejected(errors) = checked else {
-        panic!("survey omits pattern type arguments")
-    };
-    assert!(
-        errors
-            .iter()
-            .any(|d| d.rule == "Unresolved type" && d.message.contains("pattern")),
-        "{errors:?}"
-    );
     assert_eq!(lineage, expected.lineage);
     assert_eq!(analysis.len(), req.modules.len());
     for (file, module) in analysis {
@@ -228,11 +216,11 @@ fn bundle_hash_covers_entry_sources_and_optional_lock() {
     };
     let initial = b.hash().unwrap();
     let bytes = b.encode().unwrap();
-    assert_eq!(
-        bytes,
-        b"CFSB\x01\x93\xa4a.ts\x82\xa4a.ts\xa0\xa5z.tsx\xa2\xc3\xa9\xc0"
-    );
-    assert_eq!(initial, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    let shared = ir_bundle::SourceBundle::decode(&bytes).unwrap();
+    assert!(bytes.starts_with(b"CFSB\x02"));
+    assert_eq!(initial, shared.hash().unwrap().0);
+    assert_eq!(shared.modules, b.modules);
+    assert_eq!(shared.encode().unwrap(), bytes);
     assert_eq!(SourceBundle::decode(&bytes, initial).unwrap(), b);
     b.entry = "z.tsx".into();
     assert_ne!(initial, b.hash().unwrap());
@@ -243,6 +231,12 @@ fn bundle_hash_covers_entry_sources_and_optional_lock() {
     b.lock = Some(PlanLock::parse(include_str!("fixtures/home.plan.lock")).unwrap());
     assert_ne!(changed, b.hash().unwrap());
     let bytes = b.encode().unwrap();
+    let shared = ir_bundle::SourceBundle::decode(&bytes).unwrap();
+    assert_eq!(
+        shared.lock.as_deref(),
+        Some(include_bytes!("fixtures/home.plan.lock").as_slice())
+    );
+    assert_eq!(shared.hash().unwrap().0, b.hash().unwrap());
     assert_eq!(SourceBundle::decode(&bytes, b.hash().unwrap()).unwrap(), b);
     assert_eq!(
         SourceBundle::decode(&bytes, changed),
@@ -252,16 +246,33 @@ fn bundle_hash_covers_entry_sources_and_optional_lock() {
 
 #[test]
 fn duplicate_unsorted_trailing_or_oversized_frames_are_refused() {
-    for bytes in [
-        &b"CFSB\x01\x93\xa4a.ts\x82\xa4a.ts\xa0\xa4a.ts\xa0\xc0"[..],
-        b"CFSB\x01\x93\xa4a.ts\x82\xa4z.ts\xa0\xa4a.ts\xa0\xc0",
-        b"CFSB\x01\x93\xa4a.ts\x81\xa4a.ts\xa0\xc0\x00",
-    ] {
+    let req = request("test");
+    let bundle = SourceBundle {
+        entry: req.entry.clone(),
+        modules: [
+            ("main.tsx".into(), "test".into()),
+            ("more.tsx".into(), "".into()),
+        ]
+        .into(),
+        lock: None,
+    };
+    let hash = bundle.hash().unwrap();
+    let bytes = bundle.encode().unwrap();
+    for path in [b"main.tsx", b"aaaa.tsx"] {
+        let mut invalid = bytes.clone();
+        let i = bytes.windows(8).position(|w| w == b"more.tsx").unwrap();
+        invalid[i..i + 8].copy_from_slice(path);
         assert_eq!(
-            SourceBundle::decode(bytes, Sha256::digest(bytes).into()),
+            SourceBundle::decode(&invalid, hash),
             Err(WireError::Invalid)
         );
     }
+    let mut invalid = bytes;
+    invalid.push(0);
+    assert_eq!(
+        SourceBundle::decode(&invalid, hash),
+        Err(WireError::Invalid)
+    );
     assert!(matches!(
         read_frame(&[255; 4][..]),
         Err(Failure::Protocol(WireError::TooLarge))

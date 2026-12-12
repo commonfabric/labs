@@ -44,10 +44,8 @@ impl Budget {
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
-    path.len() <= 1024
-        && !path.contains(['\0', '\\', ':', '?', '#'])
+    commonfabric_core_ir::bundle::valid_path(path)
         && (path.ends_with(".ts") || path.ends_with(".tsx"))
-        && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
 
 pub(crate) fn validate(request: &CompileRequest) -> Result<Budget, Diagnostic> {

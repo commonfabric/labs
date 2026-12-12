@@ -5,7 +5,7 @@
       "function f(x:number):number; function f(x:number){return x}"
     ],
     [
-      "Unresolved type",
+      "ok",
       "type T={x:string}&{y:number}"
     ],
     [
@@ -232,7 +232,7 @@
     ],
     [
       "ok",
-      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language'; interface Row{n:number} const Child=pattern<{q:(x:number)=>Row[]},{v:number}>(s=>({v:s.q(1).length})); const Parent=pattern<{rows:Row[]}>(s=>({[UI]:<Child q={x=>s.rows.filter(r=>r.n===x)}/>}));"
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language'; interface Row{n:number} const Child=pattern<{q:(x:number)=>Row[]},{v:number}>(s=>({v:s.q(1).length})); const Parent=pattern<{rows:Row[]},{}>(s=>({[UI]:<Child q={x=>s.rows.filter(r=>r.n===x)}/>}));"
     ],
     [
       "Type error",
@@ -244,7 +244,7 @@
     ],
     [
       "Type error",
-      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';const P=pattern<{n:number}>(s=>({n:s.n}));const x=<P n='bad'/>"
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';const P=pattern<{n:number},{n:number}>(s=>({n:s.n}));const x=<P n='bad'/>"
     ],
     [
       "Type error",
@@ -256,7 +256,7 @@
     ],
     [
       "Type error",
-      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';pattern<{n:number}>((s)=>{s.n=2;return {}})"
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';pattern<{n:number},{}>((s)=>{s.n=2;return {}})"
     ]
   ],
   "substitutions_and_guards": [

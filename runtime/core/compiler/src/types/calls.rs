@@ -72,8 +72,8 @@ impl<'a> Checker<'a, '_> {
         let s = call.span;
         let args = self.args(&call.arguments)?;
         let outer = std::mem::take(&mut self.attributes);
-        let ts = self.arguments(call.type_arguments.as_deref())?;
-        let attributes = std::mem::replace(&mut self.attributes, outer);
+        let mut ts = self.arguments(call.type_arguments.as_deref())?;
+        let mut attributes = std::mem::replace(&mut self.attributes, outer);
         if let Some(a) = &call.type_arguments {
             for (node, ty) in a.params.iter().zip(&ts) {
                 self.save(node.span(), ty)?;
@@ -90,6 +90,20 @@ impl<'a> Checker<'a, '_> {
         } else if !ts.is_empty() && !matches!(callee, T::Author(_)) {
             return Err(self.error(s, "unexpected type arguments"));
         }
+        if matches!(&callee, T::Author(n) if n == "pattern") {
+            match ts.len() {
+                0 => {
+                    let [cb] = args.as_slice() else {
+                        return Err(self.bad(s, "expected one pattern function"));
+                    };
+                    let outer = std::mem::take(&mut self.attributes);
+                    ts.push(self.pattern_input(cb)?);
+                    attributes = std::mem::replace(&mut self.attributes, outer);
+                }
+                2 => {}
+                _ => return Err(self.bad(s, "write both pattern type arguments or type the first parameter as PatternState<Input>")),
+            }
+        }
         if !attributes.is_empty() && matches!(&callee, T::Author(n) if n=="pattern" || n=="handler")
         {
             self.facts
@@ -102,7 +116,19 @@ impl<'a> Checker<'a, '_> {
         );
         let args = args.as_slice();
         match (callee, args) {
-            (T::Author(n), _) => self.author(&n, &ts, args, s),
+            (T::Author(n), _) => {
+                let result = self.author(&n, &ts, args, s)?;
+                if let T::Pattern(_, output) = &result
+                    && ts.len() == 1
+                {
+                    ts.push((**output).clone());
+                    self.facts.calls.insert(
+                        (self.file.clone(), s.start, s.end),
+                        (call, T::Author(n), ts),
+                    );
+                }
+                Ok(result)
+            }
             (T::Builtin(n), [x]) => {
                 let t = self.expr(x, None)?;
                 match n.as_str() {
@@ -151,7 +177,60 @@ impl<'a> Checker<'a, '_> {
             _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
         }
     }
+    fn pattern_input(&mut self, cb: &'a Expression<'a>) -> Result<Ty> {
+        let missing = || {
+            self.bad(
+                cb.span(),
+                "type the first pattern parameter as PatternState<Input>",
+            )
+        };
+        let params = match cb.get_inner_expression() {
+            Expression::ArrowFunctionExpression(f) => &f.params,
+            Expression::FunctionExpression(f) => &f.params,
+            Expression::Identifier(id) => {
+                let Some(Origin::Local(file, symbol)) = self.origin(id) else {
+                    return Err(missing());
+                };
+                return self.at(&file, |c| match c.source().decls.get(&symbol).copied() {
+                    Some(AstKind::Function(f)) => c.pattern_parameter(&f.params),
+                    Some(AstKind::VariableDeclarator(v)) => c.pattern_input(
+                        v.init
+                            .as_ref()
+                            .ok_or_else(|| c.bad(id.span, "missing initializer"))?,
+                    ),
+                    _ => Err(c.bad(id.span, "expected a pattern function")),
+                });
+            }
+            _ => return Err(missing()),
+        };
+        self.pattern_parameter(params)
+    }
+
+    fn pattern_parameter(&mut self, params: &'a FormalParameters<'a>) -> Result<Ty> {
+        if let Some(p) = params.items.first()
+            && let Some(a) = &p.type_annotation
+            && let TSType::TSTypeReference(r) = &a.type_annotation
+            && matches!(self.type_name(&r.type_name), Some(Origin::Author(n)) if n == "PatternState")
+            && let Some(args) = r.type_arguments.as_ref()
+            && let [input] = args.params.as_slice()
+        {
+            return self.annotation(input);
+        }
+        Err(self.bad(
+            params.span,
+            "type the first pattern parameter as PatternState<Input>",
+        ))
+    }
+
     pub(super) fn creation(&self, t: &Ty, s: Span) -> Result<Ty> {
+        if let T::Union(arms) = t {
+            return Ok(T::Union(
+                arms.iter()
+                    .map(|arm| self.creation(arm, s))
+                    .collect::<Result<Vec<_>>>()?
+                    .into(),
+            ));
+        }
         let mut fs = t
             .fields()
             .ok_or_else(|| self.error(s, "expected a record"))?
@@ -327,7 +406,7 @@ impl<'a> Checker<'a, '_> {
             T::Pattern(..) => "PatternRef",
             _ => obj.owner(),
         };
-        let writes = self.table.writes(owner, n);
+        let writes = self.table.writes(owner, n) && !matches!(obj, T::Map(..) | T::Set(_));
         if writes {
             self.facts.writes.insert((self.file.clone(), s.start));
         }

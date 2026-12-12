@@ -40,6 +40,40 @@ impl<'a> Checker<'a, '_> {
                     oxc_ast::ast::TSLiteral::BooleanLiteral(x) => T::Boolean(x.value),
                     _ => return Err(c.bad(s, "write a scalar type")),
                 },
+                TSIntersectionType(i) => {
+                    // Diagnose a union operand before following recursive aliases in other operands.
+                    for operand in &i.types {
+                        let mut inner = operand;
+                        while let TSParenthesizedType(p) = inner {
+                            inner = &p.type_annotation;
+                        }
+                        if matches!(inner, TSUnionType(_)) {
+                            return Err(
+                                c.bad(inner.span(), "intersection requires records or rows")
+                            );
+                        }
+                    }
+                    let mut fields = Fields::new();
+                    for operand in &i.types {
+                        let t = c.annotation(operand)?;
+                        let (T::Record(fs) | T::Row(_, fs)) = &t else {
+                            return Err(
+                                c.bad(operand.span(), "intersection requires records or rows")
+                            );
+                        };
+                        c.charge_type(&t)?;
+                        for (name, field) in fs.iter() {
+                            if fields.get(name).is_some_and(|old| old != field) {
+                                return Err(c.bad(
+                                    operand.span(),
+                                    &format!("incompatible intersection field {name}"),
+                                ));
+                            }
+                            fields.insert(name.clone(), field.clone());
+                        }
+                    }
+                    T::Record(fields.into())
+                }
                 TSUnionType(u) => {
                     let ts = u
                         .types
@@ -72,8 +106,13 @@ impl<'a> Checker<'a, '_> {
                     T::Function(args.into(), result.into(), false)
                 }
                 TSTypeReference(r) => {
-                    let args = c.arguments(r.type_arguments.as_deref())?;
                     let origin = c.type_name(&r.type_name);
+                    let args = r
+                        .type_arguments
+                        .iter()
+                        .flat_map(|a| a.params.iter())
+                        .map(|arg| c.type_argument(arg))
+                        .collect::<Result<Vec<_>>>()?;
                     if let Some(o) = origin {
                         c.named(o, &args, s)?
                     } else if let TSTypeName::IdentifierReference(id) = &r.type_name {
@@ -82,16 +121,20 @@ impl<'a> Checker<'a, '_> {
                         return Err(c.bad(s, "unresolved qualified type"));
                     }
                 }
+                TSObjectKeyword(_) => {
+                    return Err(c.bad(
+                        s,
+                        "object is outside LANG-100, write a record type or JSX.Element",
+                    ));
+                }
                 TSAnyKeyword(_)
                 | TSIntrinsicKeyword(_)
                 | TSNeverKeyword(_)
-                | TSObjectKeyword(_)
                 | TSSymbolKeyword(_)
                 | TSConditionalType(_)
                 | TSConstructorType(_)
                 | TSImportType(_)
                 | TSInferType(_)
-                | TSIntersectionType(_)
                 | TSMappedType(_)
                 | TSNamedTupleMember(_)
                 | TSTemplateLiteralType(_)
@@ -106,7 +149,7 @@ impl<'a> Checker<'a, '_> {
             })
         })
     }
-    fn type_name(&self, n: &TSTypeName) -> Option<Origin> {
+    pub(super) fn type_name(&self, n: &TSTypeName) -> Option<Origin> {
         match n {
             TSTypeName::IdentifierReference(id) => self.origin(id),
             TSTypeName::QualifiedName(q) => match self.type_name(&q.left)? {
@@ -119,6 +162,26 @@ impl<'a> Checker<'a, '_> {
             TSTypeName::ThisExpression(_) => None,
         }
     }
+    // A writer can mention the row being declared in its own signature.
+    // Keep its binding through generic policy aliases without checking the
+    // handler body recursively.
+    fn type_argument(&mut self, arg: &'a TSType<'a>) -> Result<Ty> {
+        if let TSType::TSTypeQuery(q) = arg
+            && let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name
+            && let Some(Origin::Local(file, symbol)) = self.origin(id)
+            && let Some(AstKind::VariableDeclarator(v)) =
+                self.sources[file.as_str()].decls.get(&symbol)
+            && let Some(Expression::CallExpression(call)) = &v.init
+            && self.analysis[&file]
+                .references
+                .iter()
+                .any(|r| r.start == call.callee.span().start && r.export == "handler" && r.called)
+        {
+            return Ok(T::Writer((file, symbol)));
+        }
+        self.annotation(arg)
+    }
+
     pub(super) fn arguments(
         &mut self,
         params: Option<&'a TSTypeParameterInstantiation<'a>>,
@@ -150,7 +213,10 @@ impl<'a> Checker<'a, '_> {
                 ty = ty.optional()
             }
             if let Some(f) = fields.get(&name) {
-                self.require(&ty, &f.ty, p.span)?
+                self.require(&ty, &f.ty, p.span)?;
+                if f.attributes.iter().any(|attr| !attributes.contains(attr)) {
+                    return Err(self.error(p.span, "field drops an inherited wrapper"));
+                }
             }
             fields.insert(
                 name,
@@ -205,7 +271,13 @@ impl<'a> Checker<'a, '_> {
                     let mut tags = Set::new();
                     if items.iter().all(|x| {
                         let field = x.fields().and_then(|f| f.get(k));
-                        matches!(field.map(|f| &f.ty), Some(T::Literal(l)) if tags.insert(l))
+                        match field.map(|f| &f.ty) {
+                            Some(T::Literal(l)) => tags.insert(l),
+                            Some(T::Union(variants)) => variants
+                                .iter()
+                                .all(|v| matches!(v,T::Literal(l) if tags.insert(l))),
+                            _ => false,
+                        }
                     }) {
                         tagged = true;
                         break;
@@ -583,12 +655,17 @@ impl<'a> Checker<'a, '_> {
                         base.span,
                     )?;
                     self.save(base.span, &parent)?;
-                    fs.extend(
-                        parent
-                            .fields()
-                            .ok_or_else(|| self.error(base.span, "expected record"))?
-                            .clone(),
-                    );
+                    for (name, field) in parent
+                        .fields()
+                        .ok_or_else(|| self.error(base.span, "expected record"))?
+                    {
+                        if fs
+                            .insert(name.clone(), field.clone())
+                            .is_some_and(|old| old != *field)
+                        {
+                            return Err(self.error(base.span, "incompatible inherited field"));
+                        }
+                    }
                 }
                 let fs = self.properties(&i.body.body, fs)?;
                 for (name, f) in &fs {

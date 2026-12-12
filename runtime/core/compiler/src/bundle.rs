@@ -3,10 +3,10 @@
 
 use std::{collections::BTreeMap, io};
 
+use commonfabric_core_ir::bundle::{BundleError, SourceBundle as FrameBundle, SourceManifest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 
-use crate::{CompileRequest, CompileResponse, PlanLock, limits};
+use crate::{CompileRequest, CompileResponse, PlanLock};
 
 pub(crate) const MAX_FRAME: usize = 16 * 1024 * 1024;
 
@@ -59,49 +59,80 @@ fn decode<T: DeserializeOwned + Serialize>(tag: &[u8], bytes: &[u8]) -> Result<T
     Ok(value)
 }
 
-fn source(
+impl From<BundleError> for WireError {
+    fn from(error: BundleError) -> Self {
+        match error {
+            BundleError::LimitExceeded => Self::TooLarge,
+            BundleError::HashMismatch => Self::HashMismatch,
+            _ => Self::Invalid,
+        }
+    }
+}
+
+fn lock_bytes(lock: Option<&PlanLock>) -> Result<Option<Vec<u8>>, WireError> {
+    lock.map(|l| {
+        l.to_json()
+            .map(String::into_bytes)
+            .map_err(|_| WireError::Invalid)
+    })
+    .transpose()
+}
+
+fn identity(
     entry: &str,
     modules: &BTreeMap<String, String>,
     lock: Option<&PlanLock>,
-) -> Result<Vec<u8>, WireError> {
-    if !modules.contains_key(entry) || !modules.keys().all(|path| limits::valid_path(path)) {
-        return Err(WireError::Invalid);
-    }
-    let mut lock = lock.cloned();
-    if let Some(value) = &mut lock {
-        value.normalize().map_err(|_| WireError::Invalid)?;
-    }
-    encode(b"CFSB\x01", &(entry, modules, lock))
+) -> Result<[u8; 32], WireError> {
+    Ok(
+        SourceManifest::from_files(entry, modules, lock_bytes(lock)?.as_deref())?
+            .hash()?
+            .0,
+    )
 }
 
 impl SourceBundle {
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
-        source(&self.entry, &self.modules, self.lock.as_ref())
+        Ok(FrameBundle {
+            entry: self.entry.clone(),
+            modules: self.modules.clone(),
+            lock: lock_bytes(self.lock.as_ref())?,
+            debug_hash: None,
+        }
+        .encode()?)
     }
 
     pub fn hash(&self) -> Result<[u8; 32], WireError> {
-        Ok(Sha256::digest(self.encode()?).into())
+        identity(&self.entry, &self.modules, self.lock.as_ref())
     }
 
-    /// Rejects noncanonical bytes even if their supplied digest matches.
+    /// Checks the manifest identity and requires the canonical lock text.
     pub fn decode(bytes: &[u8], expected: [u8; 32]) -> Result<Self, WireError> {
-        if bytes.len() > MAX_FRAME {
-            return Err(WireError::TooLarge);
-        }
-        if <[u8; 32]>::from(Sha256::digest(bytes)) != expected {
+        let bundle = FrameBundle::decode(bytes)?;
+        if bundle.hash()?.0 != expected {
             return Err(WireError::HashMismatch);
         }
-        let value: Self = decode(b"CFSB\x01", bytes)?;
-        if value.encode()? != bytes {
+        let lock = bundle
+            .lock
+            .as_deref()
+            .map(|bytes| {
+                let text = str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
+                PlanLock::parse(text).map_err(|_| WireError::Invalid)
+            })
+            .transpose()?;
+        if lock_bytes(lock.as_ref())? != bundle.lock {
             return Err(WireError::Invalid);
         }
-        Ok(value)
+        Ok(Self {
+            entry: bundle.entry,
+            modules: bundle.modules,
+            lock,
+        })
     }
 }
 
 impl CompileRequest {
     pub fn bundle_hash(&self) -> Result<[u8; 32], WireError> {
-        Ok(Sha256::digest(source(&self.entry, &self.modules, self.lock.as_ref())?).into())
+        identity(&self.entry, &self.modules, self.lock.as_ref())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
