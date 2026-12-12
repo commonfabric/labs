@@ -83,6 +83,80 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     expression("[n, n++, n]", [2, 2, 3], "let n = 1; ++n; n *= 1;"),
   ),
   syntax(
+    "QuestionDotToken",
+    admitted(
+      `function read(row: { value: number } | undefined) { return row?.value; }
+      export function probe() { return [read({ value: 0 }), read(undefined)]; }`,
+      [0, undefined],
+    ),
+  ),
+  syntax(
+    "QuestionQuestionToken",
+    admitted(
+      `function fallback(): never { throw new Error("unreachable"); }
+      function keep(value: number | null) { return value ?? fallback(); }
+      function replace(value: number | null) { return value ?? 7; }
+      export function probe() { return [keep(0), replace(null)]; }`,
+      [0, 7],
+    ),
+  ),
+  syntax(
+    "AmpersandAmpersandToken",
+    admitted(
+      `function fallback(): never { throw new Error("unreachable"); }
+      function skip(value: boolean) { return value && fallback(); }
+      function take(value: boolean) { return value && 7; }
+      export function probe() { return [skip(false), take(true)]; }`,
+      [false, 7],
+    ),
+  ),
+  syntax(
+    "BarBarToken",
+    admitted(
+      `function fallback(): never { throw new Error("unreachable"); }
+      function skip(value: boolean) { return value || fallback(); }
+      function take(value: number) { return value || 7; }
+      export function probe() { return [skip(true), take(0)]; }`,
+      [true, 7],
+    ),
+  ),
+  syntax(
+    "QuestionQuestionEqualsToken",
+    admitted(
+      `function assign(input: number | undefined) {
+        let value = input;
+        value ??= 7;
+        return value;
+      }
+      export function probe() { return [assign(0), assign(undefined)]; }`,
+      [0, 7],
+    ),
+  ),
+  syntax(
+    "AmpersandAmpersandEqualsToken",
+    admitted(
+      `function assign(input: boolean) {
+        let value: boolean | number = input;
+        value &&= 7;
+        return value;
+      }
+      export function probe() { return [assign(false), assign(true)]; }`,
+      [false, 7],
+    ),
+  ),
+  syntax(
+    "BarBarEqualsToken",
+    admitted(
+      `function assign(input: number) {
+        let value = input;
+        value ||= 7;
+        return value;
+      }
+      export function probe() { return [assign(2), assign(0)]; }`,
+      [2, 7],
+    ),
+  ),
+  syntax(
     "TypeOfExpression VoidExpression",
     expression("[typeof 1, void 1]", ["number", undefined]),
   ),
@@ -304,11 +378,19 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     ),
   ),
   syntax(
-    "GetAccessor SetAccessor",
+    "GetAccessor",
     rejected(
-      "const box = { get value() { return 1; }, set value(n: number) {} };",
+      "const box = { get value() { return 1; } };",
       "LANG-35",
       "get value() { return 1; }",
+    ),
+  ),
+  syntax(
+    "SetAccessor",
+    rejected(
+      "const box = { set value(n: number) {} };",
+      "LANG-35",
+      "set value(n: number) {}",
     ),
   ),
   syntax(
@@ -555,6 +637,13 @@ export function authoredSyntaxKinds(): ReadonlySet<string> {
       value <= ts.SyntaxKind.LastTemplateToken) ||
       [
         "Identifier",
+        "QuestionDotToken",
+        "QuestionQuestionToken",
+        "AmpersandAmpersandToken",
+        "BarBarToken",
+        "QuestionQuestionEqualsToken",
+        "AmpersandAmpersandEqualsToken",
+        "BarBarEqualsToken",
         "PrivateIdentifier",
         "AnyKeyword",
         "AwaitKeyword",

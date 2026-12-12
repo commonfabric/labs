@@ -121,6 +121,7 @@ export function createHarnessProgram(
   source: string,
   file = "/fixture.tsx",
   modules: Readonly<Record<string, string>> = {},
+  options: Pick<ts.CompilerOptions, "noUnusedLocals"> = {},
 ): ts.Program {
   const readFile = (name: string) =>
     name === file ? source : modules[name] ?? libraryFiles.get(name)?.text;
@@ -143,5 +144,8 @@ export function createHarnessProgram(
     useCaseSensitiveFileNames: () => true,
     writeFile: () => {},
   };
-  return ts.createProgram([file, "/jsx.d.ts"], defaultOptions, host);
+  return ts.createProgram([file, "/jsx.d.ts"], {
+    ...defaultOptions,
+    ...options,
+  }, host);
 }

@@ -9,11 +9,14 @@ import {
   decodeExecutablePlan,
   encodeExecutablePlan,
   type ExecutablePlan,
+  type FunctionId,
+  type HandlerId,
   type LockOptions,
   parsePlanLock,
   type PatternCheckResult,
   type PlanLock,
   serializePlanLock,
+  type ViewId,
 } from "../../src/mod.ts";
 import { type Probe, type ProbeInputs, runPlainProbe } from "./plain-module.ts";
 import { createHarnessProgram } from "./program.ts";
@@ -30,15 +33,23 @@ export interface LoweringDiagnostic extends CheckDiagnostic {
 /** The input lock and the author's approved changes, if any. */
 export interface CompileOptions extends LockOptions {
   readonly entry: string;
+  readonly probes: readonly string[];
   readonly lock?: PlanLock;
 }
 
-/** Lowering produces an artifact or a structured rejection. */
+/** The emitted entry point for a named source observation. */
+export type ProbeTarget =
+  | { readonly kind: "function"; readonly id: FunctionId }
+  | { readonly kind: "view"; readonly id: ViewId }
+  | { readonly kind: "handler"; readonly id: HandlerId };
+
+/** Lowering produces an artifact with probe targets or a structured rejection. */
 export interface CompileResult {
   readonly accepted: boolean;
   readonly diagnostics: readonly LoweringDiagnostic[];
   readonly plan?: ExecutablePlan;
   readonly planBytes?: Uint8Array;
+  readonly probes?: ReadonlyMap<string, ProbeTarget>;
   readonly lock?: PlanLock;
 }
 
@@ -77,6 +88,7 @@ export interface HarnessFixture {
   readonly modules?: Readonly<Record<string, string>>;
   readonly probes?: readonly Probe[];
   readonly requiredSections?: readonly PlanSection[];
+  readonly verifyPlan?: (plan: ExecutablePlan) => void;
   readonly rejection?:
     | { readonly stage: "check"; readonly diagnostic: ExpectedDiagnostic }
     | {
@@ -92,14 +104,16 @@ export interface HarnessArtifact {
   readonly lock?: PlanLock;
 }
 
-/** Execution adapters observe the decoded artifact with independent inputs. */
-export interface HarnessOptions extends Partial<Omit<CompileOptions, "entry">> {
+/** Accepted plans require semantic verification and execution of each target. */
+export interface HarnessOptions
+  extends Partial<Omit<CompileOptions, "entry" | "probes">> {
   readonly probes?: readonly Probe[];
   readonly verify?: (artifact: HarnessArtifact) => void | Promise<void>;
   readonly execute?: (
     artifact: HarnessArtifact,
-    probe: string,
+    target: ProbeTarget,
     inputs: ProbeInputs,
+    name: string,
   ) => unknown | Promise<unknown>;
 }
 
@@ -198,6 +212,7 @@ export async function runLoweringHarness(
   try {
     result = await compiler.compile(program, {
       entry,
+      probes: probes?.map(({ name }) => name) ?? [],
       lock: frozenLock === undefined ? undefined : parsePlanLock(frozenLock),
       updateLock: options.updateLock ?? false,
       renames: options.renames,
@@ -218,7 +233,10 @@ export async function runLoweringHarness(
   if (!result.accepted && errors.length === 0) {
     throw new Error("Rule 5: lowering rejected without a structured error");
   }
-  if (!result.accepted && (result.plan || result.planBytes || result.lock)) {
+  if (
+    !result.accepted &&
+    (result.plan || result.planBytes || result.lock || result.probes)
+  ) {
     throw new Error("Rule 5: rejected lowering emitted an artifact");
   }
   if (fixture.rejection?.stage === "lower") {
@@ -251,21 +269,36 @@ export async function runLoweringHarness(
       );
     }
   }
-  await options.verify?.(artifact);
-  if (!probes?.length || !options.execute) {
+  if (!probes?.length) {
+    throw new Error("T-PLAN-1: accepted lowering requires probes");
+  }
+  const names = new Set<string>();
+  const resolved = probes.map((probe) => {
+    const { name } = probe;
+    if (names.has(name)) throw new Error(`Duplicate probe ${name}`);
+    names.add(name);
+    const target = result.probes?.get(name);
+    if (!target || !hasProbeTarget(artifact.plan, target)) {
+      throw new Error(
+        `Rule 5: probe ${name} does not resolve to an emitted function, view, or handler`,
+      );
+    }
+    return { probe, target };
+  });
+  if (!options.verify || !options.execute) {
     throw new Error(
-      "T-PLAN-1: accepted lowering requires probes and a plan executor",
+      "T-PLAN-1: accepted lowering requires a semantic plan verifier and executor",
     );
   }
-  for (const probe of probes) {
-    if (observations.has(probe.name)) {
-      throw new Error(`Duplicate probe ${probe.name}`);
-    }
+  await options.verify(artifact);
+  fixture.verifyPlan?.(artifact.plan);
+  for (const { probe, target } of resolved) {
     const expected = runPlainProbe(program, entry, probe);
     const actual = await options.execute(
       artifact,
-      probe.name,
+      target,
       probe.inputs?.() ?? { args: [] },
+      probe.name,
     );
     assertEquals(
       actual,
@@ -275,6 +308,20 @@ export async function runLoweringHarness(
     observations.set(probe.name, actual);
   }
   return { check, artifact, observations };
+}
+
+/** Checks the ID in the decoded plan's corresponding executable section. */
+function hasProbeTarget(plan: ExecutablePlan, target: ProbeTarget): boolean {
+  const { id } = target;
+  if (!Number.isSafeInteger(id) || id < 0) return false;
+  switch (target.kind) {
+    case "function":
+      return id < plan.functions.length;
+    case "view":
+      return plan.views.has(id);
+    case "handler":
+      return plan.handlers.has(id);
+  }
 }
 
 /** Round-trips the artifact before giving any consumer access to it. */

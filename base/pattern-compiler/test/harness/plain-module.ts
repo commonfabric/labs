@@ -6,7 +6,9 @@ import * as language from "@commonfabric/pattern-language";
 import { createEmbedForTestingOnly } from "@commonfabric/pattern-language/for-testing-only";
 import type { PlainEvalIntegrityGuard } from "@commonfabric/pattern-language/plain-eval";
 
+import { resolveValue, symbolAt, Symbols } from "../../src/check/symbols.ts";
 import { evaluatePlain, evaluatePlainSource } from "../../src/mod.ts";
+import { decodeBoundary, jsonBoundaryType } from "./json-boundary.ts";
 
 type Exports = Readonly<Record<string, unknown>>;
 type FixtureRecord = Record<PropertyKey, unknown>;
@@ -58,6 +60,7 @@ function jsx(tag: unknown, props: FixtureRecord): unknown {
 }
 
 const authoring = {
+  __esModule: true,
   ...language,
   UI: ui,
   pattern,
@@ -71,45 +74,103 @@ const authoring = {
 const jsxRuntime = { jsx, jsxs: jsx, Fragment: fragment };
 
 /**
- * Emits named imports as local values so the plain oracle can recognize calls
- * to integrity guards even when the author renamed the import.
+ * Prepares typed boundaries while the authored type information is available.
+ * TypeScript's module emitter preserves the imported bindings for later reads.
  */
-function localImports(file: ts.SourceFile): string {
-  let source = file.text;
-  const imports: string[] = [];
-  for (const statement of [...file.statements].reverse()) {
-    if (!ts.isImportDeclaration(statement)) continue;
-    const clause = statement.importClause;
-    const specifier = statement.moduleSpecifier.getText(file);
-    let replacement = "";
-    if (clause === undefined) {
-      replacement = `require(${specifier});`;
-    } else if (!clause.isTypeOnly) {
-      const bindings = clause.namedBindings;
-      const locals: string[] = [];
-      if (clause.name) locals.push(`default: ${clause.name.text}`);
-      if (bindings && ts.isNamedImports(bindings)) {
-        for (const binding of bindings.elements) {
-          if (binding.isTypeOnly) continue;
-          const local = binding.name.text;
-          const imported = binding.propertyName?.text ?? local;
-          locals.push(`${JSON.stringify(imported)}: ${local}`);
-        }
+function prepareModule(file: ts.SourceFile, symbols: Symbols): {
+  readonly source: string;
+  readonly bindings: Exports;
+} {
+  const decoders: ((value: string) => unknown)[] = [];
+  const { checker } = symbols;
+  const transform: ts.TransformerFactory<ts.SourceFile> = (context) => {
+    const { factory } = context;
+    const helpers = factory.createUniqueName("__fixtureOracle");
+    const guard = factory.createUniqueName("__fixtureGuard");
+    let needsGuard = false;
+    const visit: ts.Visitor = (node) => {
+      const visited = ts.visitEachChild(node, visit, context);
+      if (!ts.isCallExpression(node) || !ts.isCallExpression(visited)) {
+        return visited;
       }
-      if (locals.length) {
-        replacement += `const { ${
-          locals.join(", ")
-        } } = require(${specifier});`;
+      const boundary = jsonBoundaryType(node, symbols);
+      if (boundary) {
+        const index = decoders.length;
+        decoders.push((value) =>
+          decodeBoundary(value, boundary, checker, node)
+        );
+        return factory.createCallExpression(
+          factory.createElementAccessExpression(helpers, index),
+          undefined,
+          visited.arguments,
+        );
       }
-      if (bindings && ts.isNamespaceImport(bindings)) {
-        replacement += `const ${bindings.name.text} = require(${specifier});`;
+      if (
+        symbols.isNamed(
+          symbolAt(checker, resolveValue(checker, node.expression)),
+          "hasIntegrity",
+        )
+      ) {
+        // The plain evaluator captures a field's origin at calls to the guard.
+        needsGuard = true;
+        return factory.updateCallExpression(
+          visited,
+          guard,
+          visited.typeArguments,
+          visited.arguments,
+        );
       }
-    }
-    imports.unshift(replacement);
-    source = source.slice(0, statement.getStart(file)) +
-      source.slice(statement.end);
+      return visited;
+    };
+
+    return (source) => {
+      const visited = ts.visitEachChild(source, visit, context);
+      const dependencies = visited.statements.filter((statement) =>
+        ts.isImportDeclaration(statement) ||
+        (ts.isExportDeclaration(statement) && statement.moduleSpecifier)
+      );
+      const dependencySet = new Set(dependencies);
+      const bindings: [ts.Identifier, string][] = [];
+      if (decoders.length) bindings.push([helpers, "decode"]);
+      if (needsGuard) bindings.push([guard, "hasIntegrity"]);
+      const declarations = bindings.map(([name, key]) =>
+        factory.createVariableStatement(
+          undefined,
+          factory.createVariableDeclarationList([
+            factory.createVariableDeclaration(
+              name,
+              undefined,
+              undefined,
+              factory.createPropertyAccessExpression(
+                factory.createCallExpression(
+                  factory.createIdentifier("require"),
+                  undefined,
+                  [factory.createStringLiteral("fixture:oracle")],
+                ),
+                key,
+              ),
+            ),
+          ], ts.NodeFlags.Const),
+        )
+      );
+      return factory.updateSourceFile(visited, [
+        ...dependencies,
+        ...declarations,
+        ...visited.statements.filter((statement) =>
+          !dependencySet.has(statement)
+        ),
+      ]);
+    };
+  };
+  const transformed = ts.transform(file, [transform]);
+  try {
+    return {
+      source: ts.createPrinter().printFile(transformed.transformed[0]),
+      bindings: { decode: decoders, hasIntegrity: language.hasIntegrity },
+    };
+  } finally {
+    transformed.dispose();
   }
-  return `${imports.join("\n")}\n${source}`;
 }
 
 /** Evaluates an authored module graph with only the supplied fixture modules. */
@@ -127,13 +188,16 @@ function loadModules(
     ),
   };
   const evaluated = new Map<string, Record<string, unknown>>();
-  const checker = program.getTypeChecker();
+  const symbols = new Symbols(program);
+  const { checker } = symbols;
   const load = (file: ts.SourceFile): Exports => {
     const previous = evaluated.get(file.fileName);
     if (previous) return previous;
     const exports: Record<string, unknown> = {};
     evaluated.set(file.fileName, exports);
+    const prepared = prepareModule(file, symbols);
     const require = (specifier: string): Exports => {
+      if (specifier === "fixture:oracle") return prepared.bindings;
       if (specifier === "@commonfabric/pattern-language") {
         return authoringBindings;
       }
@@ -162,7 +226,7 @@ function loadModules(
         `No plain-evaluation binding for ${specifier} from ${file.fileName}`,
       );
     };
-    const { outputText, diagnostics } = ts.transpileModule(localImports(file), {
+    const { outputText, diagnostics } = ts.transpileModule(prepared.source, {
       fileName: file.fileName,
       compilerOptions: {
         target: ts.ScriptTarget.ESNext,

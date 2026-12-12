@@ -372,9 +372,98 @@ export interface StdlibCase {
   readonly test: FixtureCase;
 }
 
+type CollectionRow = { n: number };
+
+const collectionMutations = {
+  push: ["rows.push({ n: 4 })", [1, 2, 3, 4], 4],
+  remove: ["rows.remove(rows[1])", [1, 3], undefined],
+  insertBefore: [
+    "rows.insertBefore({ n: 4 }, rows[1])",
+    [1, 4, 2, 3],
+    undefined,
+  ],
+  insertAfter: ["rows.insertAfter({ n: 4 }, rows[1])", [1, 2, 4, 3], undefined],
+  moveBefore: ["rows.moveBefore(rows[2], rows[0])", [3, 1, 2], undefined],
+  moveAfter: ["rows.moveAfter(rows[0], rows[2])", [2, 3, 1], undefined],
+} as const;
+
+/** Supplies fresh rows with the collection's identity-based edits. */
+function fixtureCollection(): CollectionRow[] {
+  const rows = [{ n: 1 }, { n: 2 }, { n: 3 }];
+  const indexOf = (row: CollectionRow) => {
+    const index = rows.indexOf(row);
+    if (index === -1) throw new Error("Expected a row from this collection");
+    return index;
+  };
+  const remove = (row: CollectionRow) => {
+    rows.splice(indexOf(row), 1);
+  };
+  const insert = (
+    row: CollectionRow,
+    anchor: CollectionRow,
+    offset: number,
+  ) => {
+    rows.splice(indexOf(anchor) + offset, 0, row);
+  };
+  return Object.assign(rows, {
+    remove,
+    insertBefore: (row: CollectionRow, anchor: CollectionRow) =>
+      insert(row, anchor, 0),
+    insertAfter: (row: CollectionRow, anchor: CollectionRow) =>
+      insert(row, anchor, 1),
+    moveBefore: (row: CollectionRow, anchor: CollectionRow) => {
+      remove(row);
+      insert(row, anchor, 0);
+    },
+    moveAfter: (row: CollectionRow, anchor: CollectionRow) => {
+      remove(row);
+      insert(row, anchor, 1);
+    },
+  });
+}
+
+/** Observes each authored collection mutation from a bound handler. */
+function collectionMutation(
+  [call, values, length]:
+    (typeof collectionMutations)[keyof typeof collectionMutations],
+): FixtureCase {
+  const mutation = length === undefined
+    ? `${call};`
+    : `state.length = ${call};`;
+  return admitted(
+    `
+      import { handler, pattern, type Collection } from "@commonfabric/pattern-language";
+      type State = { rows: Collection<{ n: number }>; length?: number };
+      const edit = handler<void, State>((_, state) => {
+        const rows = state.rows;
+        ${mutation}
+      });
+      export const probe = pattern<State>((state) => ({
+        values: state.rows.map((row) => row.n), length: state.length, edit: edit(state),
+      }));
+    `,
+    { values, length },
+    {
+      requiredSections: ["relations", "handlers"],
+      probes: [{
+        name: "probe",
+        inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
+        observe: ({ probe }, state) => {
+          if (typeof probe !== "function") {
+            throw new Error("Missing collection pattern");
+          }
+          probe(state).edit();
+          const { values, length } = probe(state);
+          return { values, length };
+        },
+      }],
+    },
+  );
+}
+
 /** The pinned ES2023 member matrix, including rejected members and symbol hooks. */
-export const stdlibMatrix: readonly StdlibCase[] = Object.entries(surfaces)
-  .flatMap(([owner, surface]) => [
+export const stdlibMatrix: readonly StdlibCase[] = [
+  ...Object.entries(surfaces).flatMap(([owner, surface]) => [
     ...Object.entries(surface.accepted ?? {}).map(([member, example]) => ({
       owner,
       member,
@@ -385,13 +474,54 @@ export const stdlibMatrix: readonly StdlibCase[] = Object.entries(surfaces)
       member,
       test: rejectedMember(surface, member),
     })),
-  ]);
+  ]),
+  ...Object.entries(collectionMutations).map(([member, example]) => ({
+    owner: "Collection",
+    member,
+    test: collectionMutation(example),
+  })),
+];
 
-/** Reads the merged ES2023 declarations independently of the fixture lists. */
+// These are the owner families of the Pattern Language standard-library
+// table. Their merged declarations come from the harness's pinned ES library.
+const standardLibraryTypes = [
+  "Array<number>",
+  "ArrayConstructor",
+  "ReadonlyArray<number>",
+  "String",
+  "StringConstructor",
+  "Number",
+  "NumberConstructor",
+  "BigInt",
+  "BigIntConstructor",
+  "Boolean",
+  "BooleanConstructor",
+  "Math",
+  "Object",
+  "ObjectConstructor",
+  "RegExp",
+  "RegExpConstructor",
+  "Map<string, number>",
+  "MapConstructor",
+  "ReadonlyMap<string, number>",
+  "Set<number>",
+  "SetConstructor",
+  "ReadonlySet<number>",
+  "JSON",
+  "Uint8Array",
+  "Uint8ArrayConstructor",
+  "Date",
+  "DateConstructor",
+  "Collection<{ n: number }>",
+];
+
+/** Reads each member of the pinned library or the authored Collection type. */
 export function declaredStdlibMembers(): ReadonlySet<string> {
-  const source = Object.entries(surfaces).map(([name, { type }]) =>
-    `type ${name}Surface = ${type};`
-  ).join("\n");
+  const source =
+    'import type { Collection } from "@commonfabric/pattern-language";\n' +
+    standardLibraryTypes.map((type) =>
+      `type ${type.split("<")[0]}Surface = ${type};`
+    ).join("\n");
   const program = createHarnessProgram(source);
   const file = program.getSourceFile("/fixture.tsx")!;
   const checker = program.getTypeChecker();
@@ -400,7 +530,19 @@ export function declaredStdlibMembers(): ReadonlySet<string> {
     if (!ts.isTypeAliasDeclaration(statement)) continue;
     const owner = statement.name.text.replace(/Surface$/u, "");
     const type = checker.getTypeFromTypeNode(statement.type);
-    for (const symbol of checker.getPropertiesOfType(type)) {
+    const properties = checker.getPropertiesOfType(type);
+    if (properties.length === 0) {
+      throw new Error(`No standard-library declarations resolved for ${owner}`);
+    }
+    for (const symbol of properties) {
+      // Inherited array members are counted under Array. Collection
+      // contributes its own mutations, including its overload of push.
+      if (
+        owner === "Collection" &&
+        !symbol.declarations?.some((node) =>
+          node.getSourceFile().fileName === "/authoring.ts"
+        )
+      ) continue;
       const declaration = symbol.declarations?.[0];
       const name = declaration && ts.getNameOfDeclaration(declaration);
       const member = name && ts.isComputedPropertyName(name)
@@ -453,6 +595,33 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     "CORE-88",
     "/(?<=a)b/",
   ),
+  "bulk collection rewrites": rejected(
+    `import { handler, type Collection } from "${authoring}";
+    handler<void, { rows: Collection<{ n: number }> }>((_, { rows }) => { rows.reverse(); });`,
+    "LANG-37",
+    "rows.reverse()",
+  ),
+  "collection row field assignment": admitted(
+    `import { handler, pattern, type Collection } from "${authoring}";
+    type State = { rows: Collection<{ n: number }> };
+    const edit = handler<number, State>((value, { rows }) => { rows[0].n = value; });
+    export const probe = pattern<State>((state) => ({ n: state.rows[0].n, edit: edit(state) }));`,
+    7,
+    {
+      requiredSections: ["relations", "handlers"],
+      probes: [{
+        name: "probe",
+        inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
+        observe: ({ probe }, state) => {
+          if (typeof probe !== "function") {
+            throw new Error("Missing collection pattern");
+          }
+          probe(state).edit(7);
+          return probe(state).n;
+        },
+      }],
+    },
+  ),
   "unknown array method": rejected(
     "function probe() { return [1, 2].missing(); }",
     "LANG-70",
@@ -494,6 +663,30 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     'function probe() { return JSON.parse("2"); }',
     "LANG-21",
     'JSON.parse("2")',
+  ),
+  "malformed typed JSON boundary": admitted(
+    `export function probe(raw: string) {
+      const decoded: { count: number } = JSON.parse(raw);
+      return { count: decoded.count };
+    }`,
+    { fault: "decode" },
+    {
+      probes: [{
+        name: "probe",
+        inputs: () => ({ args: ['{"count":"wrong"}'] }),
+        observe: ({ probe }, raw) => {
+          if (typeof probe !== "function") {
+            throw new Error("Missing JSON probe");
+          }
+          try {
+            return probe(raw);
+          } catch (error) {
+            if (error instanceof TypeError) return { fault: "decode" };
+            throw error;
+          }
+        },
+      }],
+    },
   ),
   "JSON replacer": rejected(
     "function probe() { return JSON.stringify(2, []); }",
