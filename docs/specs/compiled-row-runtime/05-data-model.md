@@ -368,9 +368,11 @@ name.
   passing it there, copies no plan: the value says where the plan is. A
   space that makes an instance from the reference, or applies it per row,
   reads the plan from the home by its hash, checks it against the hash,
-  verifies it, and installs it then (PLAN-19). While the home cannot be
-  reached and the space lacks the plan, the instance cannot be made and a
-  per-row application is unavailable (XSPACE-1, VIEW-79).
+  verifies it, and installs it then (PLAN-19). It copies no bundle: the
+  plan has no source record in that space (LIFE-58), and its source is
+  requested from the home. While the home cannot be reached and the space
+  lacks the plan, the instance cannot be made and a per-row application
+  is unavailable (XSPACE-1, VIEW-79).
 - **DATA-73.** Binding gives the row for the old bindings and the new ones
   together. An input that is bound is refused a second binding, and an
   input the plan does not have is refused. Each bound value or reference

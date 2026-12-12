@@ -112,6 +112,11 @@ source with the plan.
   lock the save returns names it. A copy of a pattern is its bundle with
   the lineage removed from the lock, saved again. The copy shares no
   identifier and no state with the pattern it was copied from.
+- **LIFE-58.** A plan may be installed with no bundle. A plan written by
+  hand has none, and neither has a plan a space read from another space
+  (DATA-72). Such a plan has no source record, and a `source` request for
+  it says so. Nothing else about the plan, its instances, or what it may
+  do differs, in any space.
 
 ### Plan upgrades
 
@@ -437,7 +442,9 @@ and a case that shows it:
   stored lock is refused. After a restart, and after a replay of the log
   on a server with no compiler, the space holds the same plans, bundles,
   and records. A bundle saved with its lineage removed installs a second
-  pattern that shares no relation and no state with the first.
+  pattern that shares no relation and no state with the first. The same
+  plan installed in another space with no bundle gives the same outcome
+  for every event of a generated sequence.
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says
