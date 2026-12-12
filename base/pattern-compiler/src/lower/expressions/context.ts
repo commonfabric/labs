@@ -14,6 +14,8 @@ import type {
   HandlerId,
   IndexDef,
   InputId,
+  Operation,
+  Parameter,
   ParameterSource,
   PolicyId,
   QueryDef,
@@ -51,6 +53,8 @@ export interface ExpressionInput {
   readonly input: InputId;
   readonly element: TypeId;
   readonly singleton?: boolean;
+  readonly negated?: boolean;
+  readonly parameters?: readonly Parameter[];
   readonly source?: ParameterSource;
   readonly requiresIntegrity?: PolicyId;
   readonly bound?: number;
@@ -68,6 +72,7 @@ export interface PatternBinding {
  * owns these tables and discards them when a lowering error aborts the plan.
  */
 export interface ExpressionLowerContext {
+  readonly origins?: Map<Operation, ts.Node>;
   readonly folds?: ReadonlyMap<ts.Symbol, readonly ts.Statement[]>;
   readonly program: ts.Program;
   readonly checker: ts.TypeChecker;
@@ -87,10 +92,14 @@ export interface ExpressionLowerContext {
   addSearchIndex(relation: RelationId, index: IndexDef): SearchIndexId;
   recordCollectionRead(site: SiteId, read: CollectionRead): void;
   recordWork(site: SiteId, work: WorkCounts): void;
+  copyLayout?(source: TypeId, target: TypeId, names: string[]): void;
   resolveField?(type: TypeId, name: string): FieldBinding | undefined;
   relationsForType?(row: TypeId): readonly RelationBinding[];
   resolveInput?(node: ts.Expression): ExpressionInput | undefined;
-  resolvePattern?(node: ts.Expression): PatternBinding | undefined;
+  resolvePattern?(
+    node: ts.Expression,
+    reference?: number,
+  ): PatternBinding | undefined;
   addPerRowRef?(
     element: ts.JsxElement | ts.JsxSelfClosingElement,
     owner: QueryId,

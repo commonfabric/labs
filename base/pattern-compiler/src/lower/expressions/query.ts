@@ -208,6 +208,7 @@ class QueryBuilder {
   readonly #scans = new Map<RelationId, Collection>();
   readonly #active = new Set<ts.Expression>();
   #scoped = false;
+  #list = false;
 
   /** Constructs an instance with no operators or query parameters. */
   constructor(
@@ -221,6 +222,33 @@ class QueryBuilder {
   /** Chooses the evaluation strategy after the source graph is known. */
   build(node: ts.Expression, kept: boolean): LoweredQuery {
     const base = unwrap(node);
+    if (
+      this.#context.addPerRowRef && ts.isCallExpression(base) &&
+      isMember(base.expression) &&
+      method(this.#context, base.expression) === "Array.map"
+    ) {
+      const callback = base.arguments[0] &&
+        bodyOf(this.#context.checker, base.arguments[0]);
+      const element = callback && singleResult(callback.body);
+      if (
+        callback && element &&
+        (ts.isJsxElement(element) || ts.isJsxSelfClosingElement(element))
+      ) {
+        const result = this.#perRowRef(
+          element,
+          callback,
+          this.#lower(base.expression.expression),
+        );
+        const definition = this.#definition(result);
+        return {
+          query: this.#context.addQuery(definition),
+          definition,
+          arguments: this.#arguments,
+          cardinality: "Many",
+          kept: undefined,
+        };
+      }
+    }
     const occurrence = this.#collectionType(base);
     const find = ts.isCallExpression(base) && isMember(base.expression) &&
       method(this.#context, base.expression) === "Array.find";
@@ -286,8 +314,29 @@ class QueryBuilder {
   /** Uses one query builder for both the list key and its item projection. */
   list(node: ts.Expression) {
     if (this.#collectionType(node) === undefined) return;
-    const from = this.#lower(node);
-    if (from.identity.variant === "Untraced" || this.#arguments.size) return;
+    this.#list = true;
+    const from = { ...this.#lower(node) };
+    if (this.#arguments.size) return;
+    if (from.identity.variant === "Untraced") {
+      // Recomputed slices still carry the source row references. A map
+      // producing display records cannot supply persistent application state.
+      const row = this.#context.typeDef(from.edge.rowType);
+      const source = this.#nodes.findIndex(({ operator }) =>
+        operator.variant === "Scan" || operator.variant === "Input"
+      );
+      const expression = initializer(this.#context, node) ?? node;
+      if (
+        row.variant === "Reference" && row.kind.variant === "RowRef" &&
+        source >= 0
+      ) {
+        from.identity = { variant: "Input", from: source };
+      } else if (
+        ts.isCallExpression(expression) && isMember(expression.expression) &&
+        method(this.#context, expression.expression) === "Array.map"
+      ) {
+        from.identity = { variant: "Input", from: from.edge.node };
+      } else return;
+    }
     return {
       key: from.identity,
       project: (projection: QueryProjection) =>
@@ -461,11 +510,23 @@ class QueryBuilder {
     const input = this.#context.resolveInput?.(node);
     if (!input || input.singleton) return;
     this.#input({ variant: "Binding", input: input.input });
+    const args = new Map<number, QueryArgument>();
+    if (input.parameters && ts.isCallExpression(node)) {
+      for (const param of input.parameters) {
+        const value = node.arguments[param.id];
+        if (value) args.set(param.id, this.#argument(value, param.ty));
+        else refuse(node, "A bound query argument is missing.");
+      }
+    }
     const source = this.#add(input.element, {
       variant: "Input",
       input: input.input,
-      arguments: new Map(),
-    }, { bound: input.bound, incremental: true });
+      arguments: args,
+    }, {
+      bound: input.bound,
+      incremental: !input.parameters,
+      identity: { variant: "Input", from: this.#nodes.length },
+    });
     return { node, source };
   }
 
@@ -1219,6 +1280,19 @@ class QueryBuilder {
         }),
       };
     }
+    if (
+      ts.isNumericLiteral(node) &&
+      this.#context.typeDef(required).variant === "Number"
+    ) {
+      return {
+        variant: "Constant",
+        id: this.#context.internConstant({
+          variant: "Value",
+          ty: required,
+          value: { variant: "Number", value: Number(node.text) },
+        }),
+      };
+    }
     const binding = this.#scalarBinding(node);
     if (binding && binding.type !== required) {
       refuse(node, "The argument type disagrees with its operator.");
@@ -1344,6 +1418,11 @@ class QueryBuilder {
   ): Collection | undefined {
     const [start, end] = call.arguments;
     if (call.arguments.length > 2) return;
+    if (
+      call.arguments.some((arg) =>
+        ts.isPrefixUnaryExpression(arg) && !ts.isNumericLiteral(arg.operand)
+      )
+    ) return;
     const offset = start ? this.#nonnegative(start) : 0;
     const endIndex = end && this.#nonnegative(end);
     const sorted = prepared ? undefined : this.#sortable(receiver);
@@ -1376,6 +1455,20 @@ class QueryBuilder {
             variant: "Value",
             ty: this.#context.internTypeDef({ variant: "Unit" }),
             value: { variant: "Unit" },
+          }),
+        };
+      }
+      if (
+        ts.isPrefixUnaryExpression(node) &&
+        node.operator === ts.SyntaxKind.MinusToken &&
+        ts.isNumericLiteral(node.operand)
+      ) {
+        return {
+          variant: "Constant",
+          id: this.#context.internConstant({
+            variant: "Value",
+            ty: this.#type(node),
+            value: { variant: "Number", value: -Number(node.operand.text) },
           }),
         };
       }
@@ -1713,6 +1806,7 @@ class QueryBuilder {
       type: TypeId;
       argument: QueryArgument;
       requirement?: number;
+      negated?: boolean;
       guard?: Omit<GuardedInput, "consumer">;
     }>();
     const expanded = new Set<ts.Expression>();
@@ -1978,6 +2072,7 @@ class QueryBuilder {
             type: scalar.type,
             argument: this.#parameter(raw, scalar.type, scalar.source),
             requirement: scalar.binding?.requiresIntegrity,
+            negated: scalar.binding?.negated,
           });
           return;
         }
@@ -2065,6 +2160,14 @@ class QueryBuilder {
             value = scope.emit(
               { variant: "ContextNumber", value: scope.slot(value) },
               this.#type(node),
+            );
+          }
+          if (scalars[index].negated) {
+            value = scope.compare(
+              value,
+              scope.literal({ variant: "Bool", value: false }),
+              "Equal",
+              node,
             );
           }
           if (scalars[index].guard) scope.bindOccurrence(node, value);
@@ -2242,11 +2345,11 @@ class QueryBuilder {
     }
     const target = text ? second : third;
     const spec = this.#searchSpec(call, options, text);
-    const resultType = this.#collectionType(call);
+    let resultType = this.#collectionType(call);
     if (resultType === undefined) {
       refuse(call, "Search hits need an authored result layout.", name);
     }
-    const branches = this.#searchSources(receiver);
+    let branches = this.#searchSources(receiver);
     const site = this.#site(call, name);
     const keyType = spec.variant === "Text"
       ? this.#array(this.#context.internTypeDef({ variant: "String" }))
@@ -2261,6 +2364,36 @@ class QueryBuilder {
     let fallback: Collection | undefined;
     let rows = this.#collectionType(receiver);
     let reason = this.#searchFallbackReason(receiver);
+    // Index key functions consume materialized rows. Keep that layout through
+    // the hit and its item projection when the view reads the hit's fields.
+    if (
+      this.#list && branches?.length === 1 && !branches[0].projections.length &&
+      rows !== undefined
+    ) {
+      const ref = this.#context.typeDef(rows);
+      const hit = this.#context.typeDef(resultType);
+      const item = fieldAt(this.#context, resultType, "row");
+      if (
+        ref.variant === "Reference" && ref.kind.variant === "RowRef" &&
+        hit.variant === "Record" && item
+      ) {
+        const branch = branches[0];
+        const original = resultType;
+        rows = ref.kind.rowType;
+        branches = [{
+          ...branch,
+          relation: { ...branch.relation, rowType: rows },
+        }];
+        const fields = new Map(hit.fields);
+        fields.set(item.fieldId, { ...fields.get(item.fieldId)!, ty: rows });
+        resultType = this.#context.internTypeDef({ variant: "Record", fields });
+        this.#context.copyLayout?.(original, resultType, [
+          "row",
+          "score",
+          "spans",
+        ]);
+      }
+    }
     if (branches && rows !== undefined) {
       try {
         const indexes = branches.map((branch) =>

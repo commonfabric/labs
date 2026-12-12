@@ -56,7 +56,24 @@ export function resolveBoundHandler(
   state: ts.ParameterDeclaration | undefined,
 ): BoundHandler | undefined {
   const checker = context.checker;
-  const binding = resolveValue(checker, expression);
+  let binding = resolveValue(checker, expression);
+  if (ts.isPropertyAccessExpression(binding)) {
+    const name = binding.name.text;
+    const target = resolveValue(checker, binding.expression);
+    const object =
+      ts.isConditionalExpression(target) && ts.isIdentifier(target.whenFalse) &&
+        target.whenFalse.text === "undefined"
+        ? target.whenTrue
+        : target;
+    if (ts.isObjectLiteralExpression(object)) {
+      const property = object.properties.find((p) =>
+        p.name?.getText() === name
+      );
+      if (property && ts.isPropertyAssignment(property)) {
+        binding = resolveValue(checker, property.initializer);
+      }
+    }
+  }
   if (!ts.isCallExpression(binding)) return;
   const symbol = symbolAt(checker, binding.expression);
   const factory = resolveValue(checker, binding.expression);
@@ -66,7 +83,8 @@ export function resolveBoundHandler(
   if (id === undefined) return;
   if (
     binding.arguments.length !== 1 ||
-    parameterPath(checker, binding.arguments[0], state)?.length !== 0
+    !declarations.symbols.selected?.has(id) &&
+      parameterPath(checker, binding.arguments[0], state)?.length !== 0
   ) {
     refuse(
       binding,
@@ -153,6 +171,7 @@ export function lowerHandlers(
         entry.body,
         entry.type,
         exports.get(id),
+        declarations.symbols.selected?.get(id),
       );
       for (const diagnostic of value.diagnostics) {
         diagnostics.push(diagnostic);
@@ -219,6 +238,7 @@ function lowerWithState(
   body: Body,
   argumentRowType: number,
   exportedVerb: VerbId | undefined,
+  selected?: ReadonlyMap<string, string>,
 ): LowerResult<HandlerDef> {
   const { expressions, declarations, pattern } = context;
   const { checker } = expressions;
@@ -245,7 +265,7 @@ function lowerWithState(
     for (
       const { name } of checker.getTypeAtLocation(authoredState).getProperties()
     ) {
-      const path = childPath(pattern, name);
+      const path = childPath(pattern, selected?.get(name) ?? name);
       const input = declarations.symbols.inputByPath.get(path);
       const binding = input === undefined
         ? undefined

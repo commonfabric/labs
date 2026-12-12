@@ -2,6 +2,8 @@
 
 import ts from "typescript";
 
+import type { Projection } from "../../flow/mod.ts";
+import { bindApplication } from "../composition/mod.ts";
 import { resolveValue, unwrap } from "../../check/symbols.ts";
 import type {
   EventArgument,
@@ -64,6 +66,8 @@ export function assembleViews(
   expression: ts.Expression,
   stateParameter: ts.ParameterDeclaration | undefined,
   diagnostics: LowerDiagnostic[],
+  gate?: { condition: ts.Expression; fallback: ts.Expression },
+  flow?: Projection[],
 ): {
   readonly views: ReadonlyMap<number, ViewDef>;
   readonly templates: ReadonlyMap<number, TemplateDef>;
@@ -194,7 +198,7 @@ export function assembleViews(
       });
     },
     bindListSource(node, scope, callback) {
-      if (scope.item || scope.guards.length) {
+      if (scope.item) {
         refuse(
           node,
           "A nested or conditional list needs a view query bound to its enclosing row.",
@@ -415,6 +419,24 @@ export function assembleViews(
       };
       const query = projection.source?.project(columns) ??
         buildProjection(context, projection.node, columns, diagnostics);
+      flow?.push({
+        node: projection.node,
+        values: [...projection.columns.values()].flatMap(({ node, use }) =>
+          use?.variant === "Constant" || use?.variant === "Selector"
+            ? []
+            : [node]
+        ),
+        controls: [
+          ...(projection.source ? [projection.node] : []),
+          ...[...projection.columns.values()].flatMap((
+            { node, guards, use },
+          ) => [
+            ...guards.map((guard) => guard.condition),
+            ...(use?.variant === "Selector" ? [node] : []),
+          ]),
+        ],
+        query: projection.query,
+      });
       queries.set(projection.query, query);
       return {
         query: projection.query,
@@ -425,14 +447,26 @@ export function assembleViews(
         label: { variant: "Dynamic" },
       };
     },
-    bindSubPattern(tag) {
-      refuse(
+    bindSubPattern(tag, attributes, scope) {
+      return bindApplication(
+        state,
+        declarations,
         tag,
-        "Pattern applications in views require M7.6 composition binding.",
+        attributes,
+        scope,
+        (node, ty) =>
+          addColumn(scope, {
+            node,
+            type: {
+              ...shape(ty),
+              optional: shape(ty).optional || scope.guards.length > 0,
+            },
+            guards: scope.guards,
+          }).field,
       );
     },
   };
-  const result = lowerView(expression, root, viewContext);
+  const result = lowerView(expression, root, viewContext, gate);
   if (!("views" in result)) {
     const [diagnostic] = result.diagnostics;
     throw new LoweringError({
