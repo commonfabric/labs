@@ -19,6 +19,33 @@ class LayoutTest(unittest.TestCase):
     def test_binaryen(self):
         self.check_references(["wasm-as", "--all-features", "-o", "-", "-"])
 
+    def test_redirects_private_copies_and_their_callers(self):
+        # The two exported functions and the table entry have identical code.
+        # Each must retain its own identity. The last body has a different type.
+        types = b"\x01\x08\x02\x60\x00\x00\x60\x01\x7f\x00"
+        exports = b"\x07\x09\x02\x01a\x00\x00\x01b\x00\x01"
+        table = b"\x04\x04\x01\x70\x00\x01"
+        elem = b"\x09\x07\x01\x00\x41\x00\x0b\x01\x02"
+        empty = b"\x00\x0b"
+
+        def call(index):
+            return b"\x00\x10" + layout.leb(index) + b"\x0b"
+
+        def module(bodies):
+            count = layout.leb(len(bodies))
+            signatures = bytes(len(bodies) - 1) + b"\x01"
+            code = b"".join(layout.frame(body) for body in bodies)
+            return (
+                layout.HEADER + types + b"\x03" + layout.frame(count + signatures)
+                + table + exports + elem + b"\x0a" + layout.frame(count + code)
+            )
+
+        visible = [empty] * 3
+        source = module(visible + [call(0), call(0), call(3), call(4), call(6), empty])
+        expected = module(visible + [call(0), call(3), call(4), empty])
+        self.assertEqual(layout.deduplicate(source), expected)
+        self.assertEqual(layout.deduplicate(expected), expected)
+
     def test_indices_crossing_one_byte_boundary(self):
         # Both the call index and the size of the caller change LEB widths.
         types = b"\x01\x04\x01\x60\x00\x00"

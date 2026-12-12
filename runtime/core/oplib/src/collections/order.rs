@@ -59,3 +59,42 @@ fn sort_unique(len: usize, entries: &mut dyn Entries) -> bool {
 pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
     order_entries(values.len(), &mut (values, compare));
 }
+
+/// Local collection operations index at most MAX_ELEMENTS keys. Store the
+/// insertion position separately so updates retain enumeration order.
+pub(super) struct Positions<K>(Vec<(K, usize)>);
+
+impl<K: Ord> Positions<K> {
+    pub(super) fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&usize>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let i = self.0.binary_search_by(|(k, _)| k.borrow().cmp(key)).ok()?;
+        Some(&self.0[i].1)
+    }
+
+    pub(super) fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.get(key).is_some()
+    }
+
+    pub(super) fn insert(&mut self, key: K, value: usize) -> Option<usize> {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => Some(mem::replace(&mut self.0[i].1, value)),
+            Err(i) => {
+                self.0.insert(i, (key, value));
+                None
+            }
+        }
+    }
+}

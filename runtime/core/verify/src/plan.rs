@@ -1,8 +1,24 @@
 //! Whole-plan admission and handles for checked plans.
 
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{error::Error, fmt};
 
 use commonfabric_core_ir::plan::*;
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        fn stored_null(_: std::marker::PhantomData<TypeId>) -> PlanRejection {
+            PlanRejection::StoredNull
+        }
+        #[cfg(target_arch = "wasm32")]
+        type TypePairs = commonfabric_core_kernel::index::Index<(TypeId, TypeId), bool>;
+        #[cfg(not(target_arch = "wasm32"))]
+        type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
+    }
+    full {
+        use reasons::StoredNull as stored_null;
+        type TypePairs = std::collections::BTreeMap<(TypeId, TypeId), bool>;
+    }
+}
 
 mod body;
 mod derivations;
@@ -163,7 +179,7 @@ rejections! {
 impl From<CodecError> for PlanRejection {
     fn from(value: CodecError) -> Self {
         match value {
-            CodecError::FunctionLocalType(ty) => reasons::StoredNull(ty),
+            CodecError::FunctionLocalType(ty) => stored_null(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
             other => reasons::Encoding(other),

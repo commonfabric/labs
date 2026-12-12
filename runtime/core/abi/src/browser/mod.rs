@@ -304,11 +304,7 @@ impl Core {
                     })
                 })?;
                 // A recovery fragment carries the original frame's complete dictionaries.
-                let subscriptions: PlanSet<_> =
-                    deltas.iter().map(|delta| delta.subscription).collect();
-                if subscriptions.len() != deltas.len() {
-                    return Err(Error::Encoding);
-                }
+                unique_keys(deltas.iter().map(|delta| delta.subscription))?;
                 let projected = unique(projected)?;
                 let settlements = list(&mut read, |read| {
                     let id = identifier(read)?.to_vec();
@@ -510,6 +506,14 @@ commonfabric_core_oplib::select_build! {
     }
 }
 
+/// Checks keys without changing the wire order of their associated values.
+fn unique_keys<K: Ord>(keys: impl Iterator<Item = K>) -> Result<()> {
+    let mut keys: Vec<_> = keys.collect();
+    commonfabric_core_oplib::collections::sort_unique_by(&mut keys, Ord::cmp)
+        .then_some(())
+        .ok_or(Error::Encoding)
+}
+
 fn table<K: Ord, V>(
     read: &mut Reader<'_>,
     min_bytes: usize,
@@ -545,10 +549,7 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
             bytes: blob(read)?.to_vec(),
         })
     })?;
-    let hashes: PlanSet<_> = result.iter().map(|entry| entry.hash).collect();
-    if hashes.len() != result.len() {
-        return Err(Error::Encoding);
-    }
+    unique_keys(result.iter().map(|entry| entry.hash))?;
     read.finish()?;
     Ok(result)
 }

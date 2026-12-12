@@ -890,7 +890,10 @@ fn rejects_truncation_trailing_bytes_unknown_tags_and_padded_integers() {
     plan.debug = None;
     let mut bytes = encode_plan(&plan).unwrap();
     *bytes.last_mut().unwrap() = 2;
-    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(2)));
+    assert_eq!(
+        decode_plan(&bytes),
+        Err(CodecError::UnknownTag(codec::detail(2)))
+    );
 
     bytes.splice(5..6, [0x81, 0x00]);
     assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidInteger));
@@ -1042,12 +1045,18 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
         let mut bytes = prefix.clone();
         bytes.extend(removed_literal);
         bytes.extend(&empty[77..]);
-        assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(18)));
+        assert_eq!(
+            decode_plan(&bytes),
+            Err(CodecError::UnknownTag(codec::detail(18)))
+        );
     }
 
     let mut bytes = encode_plan(&plan).unwrap();
     bytes[72] = 24; // The retired null type tag inside the optional field type.
-    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(24)));
+    assert_eq!(
+        decode_plan(&bytes),
+        Err(CodecError::UnknownTag(codec::detail(24)))
+    );
 }
 
 #[test]
@@ -1197,7 +1206,7 @@ fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
     plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
         ty: FunctionType::Null,
     };
-    let error = CodecError::FunctionLocalType(leaf);
+    let error = CodecError::FunctionLocalType(codec::detail(leaf));
     assert_eq!(encode_plan(&plan), Err(error), "{name}");
     assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
 
@@ -1300,9 +1309,15 @@ fn record_literals_preserve_field_order_and_reject_duplicate_ids() {
 
     let mut duplicate = record(2);
     duplicate.executable.types.push(TypeDef::Bool);
-    assert_eq!(encode_plan(&duplicate), Err(CodecError::DuplicateField(2)));
+    assert_eq!(
+        encode_plan(&duplicate),
+        Err(CodecError::DuplicateField(codec::detail(2)))
+    );
     bytes[start + 8] = 2;
-    assert_eq!(decode_plan(&bytes), Err(CodecError::DuplicateField(2)));
+    assert_eq!(
+        decode_plan(&bytes),
+        Err(CodecError::DuplicateField(codec::detail(2)))
+    );
 }
 
 #[test]
@@ -1414,7 +1429,10 @@ fn rejects_integer_overflow_and_unknown_section_tags() {
 
     let mut invalid = bytes;
     invalid.splice(71..72, [1, 255]);
-    assert_eq!(decode_plan(&invalid), Err(CodecError::UnknownTag(255)));
+    assert_eq!(
+        decode_plan(&invalid),
+        Err(CodecError::UnknownTag(codec::detail(255)))
+    );
 }
 
 #[test]
@@ -1543,7 +1561,7 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
     frame[b"cf-succession\n".len() + 96] = 2;
     assert_eq!(
         SuccessionStatement::decode(&frame),
-        Err(CodecError::UnknownTag(2))
+        Err(CodecError::UnknownTag(codec::detail(2)))
     );
     frame[0] ^= 1;
     assert_eq!(

@@ -23,21 +23,34 @@ const MAX_ENTRIES: usize = 262_144;
 const MAX_DEPTH: usize = 64;
 const FORMAT_VERSION: u32 = 1;
 
+// Browser install failures report only the rule. Keep large diagnostic
+// payloads out of the result returned by every nested wire reader.
+commonfabric_core_oplib::select_build! {
+    browser {
+        type Detail<T> = std::marker::PhantomData<T>;
+        pub(super) fn detail<T>(_: T) -> Detail<T> { std::marker::PhantomData }
+    }
+    full {
+        type Detail<T> = T;
+        pub(super) use std::convert::identity as detail;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodecError {
     UnexpectedEnd,
     InvalidMagic,
     UnsupportedFormat,
-    UnknownTag(u8),
+    UnknownTag(Detail<u8>),
     InvalidInteger,
     InvalidFloat,
     InvalidText,
     UnorderedKey,
-    DuplicateField(u32),
+    DuplicateField(Detail<u32>),
     LimitExceeded,
     TrailingBytes,
     InvalidDebugHash,
-    FunctionLocalType(TypeId),
+    FunctionLocalType(Detail<TypeId>),
 }
 
 impl fmt::Display for CodecError {
@@ -171,7 +184,7 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
             }
             Some(debug)
         }
-        tag => return Err(CodecError::UnknownTag(tag)),
+        tag => return Err(CodecError::UnknownTag(detail(tag))),
     };
     reader.finish()?;
     check_stored_types(&executable)?;
@@ -355,7 +368,7 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
             continue;
         }
         match &plan.types[id.0 as usize] {
-            TypeDef::FunctionLocal { .. } => return Err(CodecError::FunctionLocalType(id)),
+            TypeDef::FunctionLocal { .. } => return Err(CodecError::FunctionLocalType(detail(id))),
             TypeDef::Record { fields } => pending.extend(fields.values().map(|field| field.ty)),
             TypeDef::Row { fields } => pending.extend(fields.values().map(|field| field.ty)),
             TypeDef::Union { cases } => pending.extend(cases.values().copied()),
@@ -781,7 +794,7 @@ impl Wire for bool {
         match reader.tag()? {
             0 => Ok(false),
             1 => Ok(true),
-            tag => Err(CodecError::UnknownTag(tag)),
+            tag => Err(CodecError::UnknownTag(detail(tag))),
         }
     }
 }
@@ -830,7 +843,7 @@ impl<T: Wire> Wire for Option<T> {
         match reader.tag()? {
             0 => Ok(None),
             1 => Ok(Some(T::read(reader)?)),
-            tag => Err(CodecError::UnknownTag(tag)),
+            tag => Err(CodecError::UnknownTag(detail(tag))),
         }
     }
 }

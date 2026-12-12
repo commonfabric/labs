@@ -1,10 +1,8 @@
 //! Local Map and Set operations with scalar keys and insertion order.
 
-use std::collections::BTreeMap;
-
 use crate::{Fuel, value::ScalarValue};
 
-use super::{Data, Error, Result, UNDEFINED, array_with_part, boolean, elements};
+use super::{Data, Error, Positions, Result, UNDEFINED, array_with_part, boolean, elements};
 
 fn key(value: &mut Data, fuel: &mut Fuel) -> Result<Vec<u16>> {
     fuel.charge((value.weight()? * 64) as u64)?;
@@ -45,14 +43,14 @@ fn append_bits(key: &mut Vec<u16>, bits: u64) {
 
 struct Entries {
     ordered: Vec<Option<(Data, Data)>>,
-    index: BTreeMap<Vec<u16>, usize>,
+    index: Positions<Vec<u16>>,
 }
 
 impl Entries {
     fn new() -> Self {
         Self {
             ordered: Vec::new(),
-            index: BTreeMap::new(),
+            index: Positions::new(),
         }
     }
 

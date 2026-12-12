@@ -1,10 +1,8 @@
 //! Detached ordered-row edits with explicit, distinct identities.
 
-use std::collections::BTreeMap;
-
 use crate::Fuel;
 
-use super::{Data, Error, Result, VALUE_HEADER, elements, text};
+use super::{Data, Error, Positions, Result, VALUE_HEADER, elements, text};
 
 fn field(row: &Data, name: &[u16], fuel: &mut Fuel) -> Result<usize> {
     let Data::Record(fields) = row else {
@@ -35,7 +33,7 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
         return Err(Error::InvalidOperands);
     };
     let identity = text(&identity)?;
-    let mut positions = BTreeMap::new();
+    let mut positions = Positions::new();
     for (index, row) in rows.iter().enumerate() {
         let id = row_id(row, identity, fuel)?;
         charge_key(id, fuel)?;

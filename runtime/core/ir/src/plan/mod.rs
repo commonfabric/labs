@@ -90,7 +90,7 @@ macro_rules! tagged {
                                 $($field: read_field!(reader, $ty $(, $read)?)?),*
                             })?
                         },)*
-                        tag => return Err(CodecError::UnknownTag(tag)),
+                        tag => return Err(CodecError::UnknownTag(codec::detail(tag))),
                     };
                     $(value.$validate()?;)?
                     Ok(value)
@@ -426,7 +426,9 @@ impl Literal {
         if let Self::Record { fields } = self
             && let Some(index) = first_duplicate(fields.iter().map(|field| field.field))
         {
-            return Err(CodecError::DuplicateField(fields[index].field));
+            return Err(CodecError::DuplicateField(codec::detail(
+                fields[index].field,
+            )));
         }
         Ok(())
     }

@@ -7,7 +7,7 @@ impl InstructionCheck<'_, '_, '_> {
     /// Checks the operands in source order before the result. Fixed signatures
     /// have homogeneous operands and yield no reference origins.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn fixed(&self, operands: &[ValueId], &[input, output]: &'static [u16; 2]) -> Check<u128> {
+    fn fixed(&self, operands: &[ValueId], input: u16, output: u16) -> Check<u128> {
         for &id in operands {
             require(kind::accepts(self.ty(id)?, input), OperandType)?;
         }
@@ -33,33 +33,29 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
-            Operation::Not { value } => self.fixed(&[*value], &[BOOL, BOOL])?,
-            Operation::NumberNegate { value } => self.fixed(&[*value], &[NUMBER, NUMBER])?,
-            Operation::IntNegate { value } => self.fixed(&[*value], &[INT, INT])?,
-            Operation::OptionalIsSome { value } => {
-                self.fixed(&[*value], &[kind::OPTIONAL, BOOL])?
-            }
-            Operation::UnionTag { value } => self.fixed(&[*value], &[kind::UNION, INT])?,
-            Operation::ArrayLen { array } => self.fixed(&[*array], &[kind::ARRAY, INT])?,
-            Operation::BoolEq { left, right } => self.fixed(&[*left, *right], &[BOOL, BOOL])?,
+            Operation::Not { value } => self.fixed(&[*value], BOOL, BOOL)?,
+            Operation::NumberNegate { value } => self.fixed(&[*value], NUMBER, NUMBER)?,
+            Operation::IntNegate { value } => self.fixed(&[*value], INT, INT)?,
+            Operation::OptionalIsSome { value } => self.fixed(&[*value], kind::OPTIONAL, BOOL)?,
+            Operation::UnionTag { value } => self.fixed(&[*value], kind::UNION, INT)?,
+            Operation::ArrayLen { array } => self.fixed(&[*array], kind::ARRAY, INT)?,
+            Operation::BoolEq { left, right } => self.fixed(&[*left, *right], BOOL, BOOL)?,
             Operation::NumberArithmetic { left, right, .. } => {
-                self.fixed(&[*left, *right], &[NUMBER, NUMBER])?
+                self.fixed(&[*left, *right], NUMBER, NUMBER)?
             }
             Operation::NumberCompare { left, right, .. } => {
-                self.fixed(&[*left, *right], &[NUMBER, BOOL])?
+                self.fixed(&[*left, *right], NUMBER, BOOL)?
             }
             Operation::IntArithmetic { op, left, right } => {
                 require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
-                self.fixed(&[*left, *right], &[INT, INT])?
+                self.fixed(&[*left, *right], INT, INT)?
             }
-            Operation::IntCompare { left, right, .. } => {
-                self.fixed(&[*left, *right], &[INT, BOOL])?
-            }
+            Operation::IntCompare { left, right, .. } => self.fixed(&[*left, *right], INT, BOOL)?,
             Operation::DecimalCompare { left, right, .. } => {
-                self.fixed(&[*left, *right], &[DECIMAL, BOOL])?
+                self.fixed(&[*left, *right], DECIMAL, BOOL)?
             }
             Operation::Distance { left, right, .. } => {
-                self.fixed(&[*left, *right], &[kind::VECTOR, NUMBER])?
+                self.fixed(&[*left, *right], kind::VECTOR, NUMBER)?
             }
             Operation::DecimalArithmetic {
                 op,

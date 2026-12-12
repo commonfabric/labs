@@ -16,7 +16,7 @@ impl Mapping {
         second: Option<char>,
         buffer: &'a mut [u32; 18],
     ) -> Option<&'a [u32]> {
-        let page = (c as u32 >> 5) as u16;
+        let page = (c as u32 >> 8) as u16;
         let index = self
             .pages
             .binary_search_by_key(&page, |entry| entry.0)
@@ -25,16 +25,19 @@ impl Mapping {
             self.bytes[self.pages[index].1 as usize..self.pages[index + 1].1 as usize].iter();
         buffer.fill(0);
         let mut key = 0;
-        let target = c as u8 & 31;
+        let target = c as u8;
         while let Some(&header) = data.next() {
-            key += header & 31;
+            let (gap, len) = match header >> 5 {
+                7 => {
+                    let extra = *data.next()?;
+                    ((header & 31) | (extra & 0xe0), extra & 31)
+                }
+                n => (header & 31, n + 1),
+            };
+            key += gap;
             if key > target {
                 break;
             }
-            let len = match header >> 5 {
-                7 => *data.next()?,
-                n => n + 1,
-            };
             let row = &mut buffer[..len as usize];
             for scalar in row.iter_mut() {
                 let mut delta = 0u32;

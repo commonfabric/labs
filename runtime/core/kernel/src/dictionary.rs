@@ -1,13 +1,17 @@
 //! Space-local label interning and memoization over immutable entries.
 
-use std::collections::{HashMap, HashSet};
+#[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
+use crate::index::Index as DictionaryMap;
+#[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
+use std::collections::HashMap as DictionaryMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::clearance::AccessRequirements;
-use crate::{Clearance, ExchangeUnit, FactoredLabel};
+use crate::factored::ExchangeUnits;
+use crate::{Clearance, FactoredLabel};
 
 static NEXT_DICTIONARY_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +24,10 @@ pub struct LabelId {
 
 /// The canonical class shape. Use `resolve` on the dictionary for decisions.
 #[derive(Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(feature = "serde")),
+    derive(Ord, PartialOrd)
+)]
 pub struct LabelClass(pub(crate) FactoredLabel);
 
 /// A class handle with its expiry bindings, if any.
@@ -96,13 +104,13 @@ impl From<Infallible> for KernelFault {
 pub struct LabelDictionary {
     dictionary_id: u64,
     labels: Vec<Arc<LabelClass>>,
-    ids: HashMap<Arc<LabelClass>, LabelId>,
-    exchange_units: HashSet<ExchangeUnit>,
+    ids: DictionaryMap<Arc<LabelClass>, LabelId>,
+    exchange_units: ExchangeUnits,
     position: MemoPosition,
-    joins: HashMap<(LabelId, LabelId), LabelId>,
-    writes: HashMap<(LabelId, LabelId), bool>,
+    joins: DictionaryMap<(LabelId, LabelId), LabelId>,
+    writes: DictionaryMap<(LabelId, LabelId), bool>,
     access_time: Option<u64>,
-    access: HashMap<(LabelId, Arc<AccessRequirements>), bool>,
+    access: DictionaryMap<(LabelId, Arc<AccessRequirements>), bool>,
 }
 
 impl Default for LabelDictionary {
@@ -121,19 +129,19 @@ impl LabelDictionary {
         Self {
             dictionary_id,
             labels: vec![Arc::clone(&public)],
-            ids: HashMap::from([(
+            ids: DictionaryMap::from([(
                 public,
                 LabelId {
                     dictionary_id,
                     index: 0,
                 },
             )]),
-            exchange_units: HashSet::new(),
+            exchange_units: ExchangeUnits::new(),
             position: MemoPosition::default(),
-            joins: HashMap::new(),
-            writes: HashMap::new(),
+            joins: DictionaryMap::new(),
+            writes: DictionaryMap::new(),
             access_time: None,
-            access: HashMap::new(),
+            access: DictionaryMap::new(),
         }
     }
 
