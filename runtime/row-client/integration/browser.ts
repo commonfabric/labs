@@ -12,13 +12,16 @@ export const unitOnly =
 export const root = new URL("../../../", import.meta.url);
 
 /** Launches a fresh Chrome process and profile, always draining the driver. */
-export async function chrome(run: (page: Page) => Promise<void>) {
+export async function chrome(
+  run: (page: Page) => Promise<void>,
+  args: string[] = [],
+) {
   // deno-lint-ignore cf-imports/no-inline-module-import -- Playwright reads the process environment when imported, outside the unit runner’s grants.
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     channel: "chrome",
     headless: true,
-    args: ["--use-mock-keychain", "--password-store=basic"],
+    args: ["--use-mock-keychain", "--password-store=basic", ...args],
   });
   try {
     const context = await browser.newContext();

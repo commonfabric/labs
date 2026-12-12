@@ -1,6 +1,7 @@
 /**
  * Runs the survey Home with labeled fixtures on the shared development host.
- * Pass --serve --port 8093 to listen on loopback or --verify to run Chrome.
+ * Pass `--serve --port 8093` to listen on loopback or `--verify` to run Chrome.
+ * Add `--cache-assets` to either command to reuse the browser build on reload.
  */
 
 import { expect } from "@std/expect";
