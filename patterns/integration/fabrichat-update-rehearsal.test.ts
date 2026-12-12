@@ -459,7 +459,8 @@ const rehearse = (
           storedSlots(runtime, each.getArgumentCell<unknown>()!)
         ),
       ),
-      // Kept per user, outside the room's argument.
+      // Kept per user, outside the room's argument, and offered by the
+      // deployed release alone.
       addRequests: await room.key("addRequests").pull(),
       bodies: await Promise.all(
         (await latest()).map((message) => message.key("body").pull()),
@@ -832,7 +833,7 @@ const rehearse = (
       }
     });
 
-    it("reads back every stored slot and per-user outcome the deployed release wrote", () => {
+    it("reads back every stored slot the deployed release wrote, and offers none of its adds' outcomes", () => {
       // The update may add slots, each with its default; every slot the
       // deployed release stored has to read back as it was.
       expect(
@@ -845,7 +846,9 @@ const rehearse = (
           `Room ${index}'s stored slots changed`,
         ).toEqual(before.rooms[index])
       );
-      expect(after.addRequests).toEqual(before.addRequests);
+      // The room offers no add of its own, so it no longer offers the
+      // outcomes of the adds the deployed release made.
+      expect(after.addRequests).toBeUndefined();
       expect(after.bodies).toEqual(before.bodies);
     });
 
@@ -1083,22 +1086,6 @@ const rehearse = (
 
         expect(stampedBefore).toBe(true);
         expect(stampedAfter).toBe(false);
-      });
-
-      it("commits the outcome of an add made after the update", async () => {
-        await send(
-          room,
-          "addMember",
-          trusted(
-            { requestId: "add after the update", target: { value: added } },
-            "ChatAddMemberSurface",
-            "ChatAddMember",
-          ),
-        );
-        await runtime.idle();
-        expect(
-          await room.key("addRequests").key("add after the update").pull(),
-        ).toMatchObject({ status: "done" });
       });
     }
   });

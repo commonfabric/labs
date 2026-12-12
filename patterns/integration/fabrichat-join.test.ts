@@ -7,16 +7,15 @@
  * sees the room listed in their manager, and follows the link their notice
  * shows to the room's page. The second opens that page and sends a message,
  * which the first sees on the room's page. Sending it joins the second to the
- * room, so each sees the other among its participants, and the second's
- * manager then lists the room too. Last, the
- * first opens their manager again, creates a group from the group controls of
- * that new page, and starts another chat, whose row's link opens the new room.
- * Then someone who shares a direct chat with another person adds them to a
- * group from its page, by address alone; their manager offers it to the
- * person through the profile it lists for them, the room's page shows it was
- * offered, and the person's own manager lists it once they open it. And
- * someone a group names by address alone, who is offered nothing, finds it in
- * their chats once they have only opened its page, which joins them to it.
+ * room, so each sees the other among its participants, and the second's manager
+ * then lists the room too. Last, the first opens their manager again, creates a
+ * group from the group controls of that new page, and starts another chat,
+ * whose row's link opens the new room. Then someone who shares a group with
+ * another person picks them from their chats for a new group; their manager
+ * offers it to the person through the profile picked, and the person's own
+ * manager lists it once they open it. And someone a group names by address
+ * alone, who is offered nothing, finds it in their chats once they have only
+ * opened its page, which joins them to it.
  */
 
 import type { DID } from "@commonfabric/identity";
@@ -31,8 +30,6 @@ import {
   collectBrowserLoadSummary,
   fillCfInput,
   fillCfTextarea,
-  readTextProbe,
-  settleView,
   waitForRuntimeIdle,
   waitForSettledText,
   waitForText,
@@ -45,11 +42,10 @@ import { clickCellLink } from "./topics-navigation-helpers.ts";
 const { API_URL, FRONTEND_URL } = env;
 
 // Trusted action names: the runtime's profile create form, and FabriChat's
-// chat start, message write and member add (`system/fabrichat/schemas.tsx`).
+// chat start and message write (`system/fabrichat/schemas.tsx`).
 const PROFILE_CREATE_ACTION = "CreateProfile";
 const START_ACTION = "ChatStart";
 const SEND_ACTION = "ChatSend";
-const ADD_MEMBER_ACTION = "ChatAddMember";
 
 // What a direct room calls itself, which is also what a link to it shows.
 const DIRECT_ROOM_NAME = "Direct chat";
@@ -74,7 +70,7 @@ describe("fabrichat-join", () => {
   let groupOwnerIdentity: Identity;
   let groupMemberIdentity: Identity;
 
-  // Two people who share a direct room, one of whom adds the other to a group.
+  // Two people who share a group, one of whom picks the other for another.
   let adderIdentity: Identity;
   let addedIdentity: Identity;
 
@@ -239,7 +235,7 @@ describe("fabrichat-join", () => {
     );
   });
 
-  it("offers a group to someone its owner adds from the room, through the owner's manager", async () => {
+  it("offers a group to someone its creator picks from their chats, through the creator's manager", async () => {
     const adder = firstShell.page();
     const added = secondShell.page();
 
@@ -248,8 +244,8 @@ describe("fabrichat-join", () => {
     await openChatManager(secondShell, addedIdentity);
     const addedAddress = await readChatAddress(added);
 
-    // The adder creates a group with the person they will add, who writes in
-    // it, which joins them to it: it puts them on its roster, and so among the
+    // The adder creates a group with the person they will pick, who writes in
+    // it, having opened it, which put them on its roster, and so among the
     // adder's people.
     const firstTitle = "Met team";
     await gotoHome(firstShell, adderIdentity);
@@ -272,64 +268,20 @@ describe("fabrichat-join", () => {
     await waitForText(added, "#fabrichat-messages", "Hello from Grace");
     await waitForSettledText(adder, "cf-profile-badge", "Grace Hopper");
 
-    // Start a direct chat from Grace's own roster chip. Address-only offers
-    // consult that room's roster, not the roster of an unrelated group.
-    await clickTrustedAction(adder, START_ACTION);
-    await openChatManager(firstShell, adderIdentity);
-    await waitForSettledText(
-      adder,
-      "#fabrichat-rooms",
-      directRoomLabel(addedAddress),
-    );
-
-    // The adder creates a second group, of their own alone, and opens it. Its
-    // add control offers the person from their chats. The manager's views read
-    // no room's roster until a picker of the people is opened, so the group
-    // control lists the person once the adder asks for the people from their
-    // chats (#10040), and the room's add control lists them once the adder
-    // opens its picker.
-    const secondTitle = "Added team";
+    // The adder creates a second group, naming the person picked from their
+    // chats. The manager's views read no room's roster until the session asks
+    // for the people, so the group control lists the person once the adder
+    // asks for the people from their chats, and the group is offered to them
+    // through the profile picked, which points at their Home's private inbox.
+    const secondTitle = "Picked team";
     await openChatManager(firstShell, adderIdentity);
     await clickButtonWithExactText(adder, "Add people from your chats");
     await waitForSettledText(adder, "#fabrichat-group-people", "Grace Hopper");
+    await clickButtonWithExactText(adder, "Add");
+    await waitForSettledText(adder, "#fabrichat-group-people", "Added");
     await fillCfInput(adder, "#fabrichat-group-title", secondTitle);
     await clickButtonWithExactText(adder, "Create group");
     await waitForSettledText(adder, "#fabrichat-rooms", secondTitle);
-    const secondRoomId = await clickCellLink(adder, secondTitle);
-    const secondRoomView = await waitForPieceSelected(adder, secondRoomId);
-    await clickButtonWithExactText(adder, "Add people from your chats");
-    await waitForSettledText(
-      adder,
-      "#fabrichat-add-member-people",
-      "Grace Hopper",
-    );
-
-    // Added by their address alone, the person is offered the room through
-    // the profile the adder's manager lists for them, which points at their
-    // Home's private inbox, and the room's page, reading the manager's verdict
-    // from the adder's home, says so. The offer reads the profile from their
-    // direct room's roster, independent of the session's people picker.
-    const outcome = `Added ${addedAddress}, and offered them this chat.`;
-    await fillCfInput(adder, "#fabrichat-add-member-address", addedAddress);
-    await clickTrustedAction(adder, ADD_MEMBER_ACTION);
-    await waitForSettledText(adder, "#fabrichat-add-member-outcome", outcome);
-    // The page goes on saying so once it has settled.
-    await waitForRuntimeIdle(adder);
-    await settleView(adder);
-    expect(
-      (await readTextProbe(adder, "#fabrichat-add-member-outcome")).matches
-        .map((match) => match.text),
-    ).toEqual([outcome]);
-
-    // The adds the room records are the adder's own: the adder reads theirs
-    // through the room, and the person added, a member of the room now, reads
-    // none of them.
-    expect(
-      Object.values(
-        await addRequestsAs(adderIdentity, secondRoomView),
-      ).map((outcome) => (outcome as { delivery?: string }).delivery),
-    ).toEqual(["offered"]);
-    expect(await addRequestsAs(addedIdentity, secondRoomView)).toEqual({});
 
     // The person opens their manager in a page that never asks for their
     // Home's root, and finds the room offered to them in their chats: the
@@ -372,24 +324,6 @@ describe("fabrichat-join", () => {
     await waitForSettledText(visitor, "#fabrichat-rooms", title);
   });
 });
-
-/** The room's `addRequests`, as `identity` reads it through the room. */
-async function addRequestsAs(
-  identity: Identity,
-  roomView: { spaceDid: DID; pieceId: string },
-): Promise<Record<string, unknown>> {
-  const controller = await initializePiecesController({
-    space: roomView.spaceDid,
-    apiUrl: new URL(API_URL),
-    identity,
-  });
-  try {
-    const room = await controller.get(roomView.pieceId, true);
-    return (await room.result.get(["addRequests"])) as Record<string, unknown>;
-  } finally {
-    await controller.dispose();
-  }
-}
 
 /** Opens `identity`'s home on `shell`. */
 async function gotoHome(

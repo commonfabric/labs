@@ -1,11 +1,9 @@
 /**
  * When a FabriChat manager reads its rooms' rosters for the people it lists:
- * a client rendering Home's view, which shows the manager, or a room's view,
- * which shows its add panel's picker, runs no reader of another room's roster
- * until the session asks for the people, as opening a picker of them does,
- * and Home's runs one per listed room once it has. An add naming its member
- * by principal alone reads the roster of the room it adds them to, and of no
- * other room.
+ * a client rendering Home's view, which shows the manager, runs no reader of
+ * a room's roster until the session asks for the people, as opening the group
+ * control's picker of them does, and runs one per listed room once it has. A
+ * client rendering a room's view runs no reader of another room's roster.
  */
 
 import { expect } from "@std/expect";
@@ -253,54 +251,10 @@ describe("fabrichat-lazy-people", () => {
     });
   });
 
-  describe("an add naming no profile", () => {
-    it("offers the room through the profile the room's roster lists, reading no other room", async () => {
-      // A client of the owner's of its own, which renders nothing, has the
-      // manager offer the first room to the member, named by principal alone,
-      // as a room's add does once it has admitted them.
-
-      const adder = await homeOf(server, apiUrl, owner, {
-        serverExecution: false,
-      });
-      try {
-        const requestId = "add-member-by-principal";
-        await send(adder.runtime, adder.home, ["chatManager", "offerRoom"], {
-          requestId,
-          room: adder.runtime.getCellFromLink(
-            rooms[0].getAsNormalizedFullLink(),
-          ),
-          member: member.did(),
-        });
-        await adder.runtime.idle();
-        const outcome = await adder.home.key("chatManager").key("requests")
-          .key(requestId).asSchema(
-            {
-              type: "object",
-              properties: {
-                status: { type: "string" },
-                delivery: { type: "string" },
-              },
-            } as const,
-          ).pull();
-        const others = rooms.slice(1).map((room) => room.space);
-        const held = (adder.runtime.getSizes().storage?.bySpace ?? [])
-          .filter((entry) => others.includes(entry.space))
-          .reduce((sum, entry) => sum + entry.documents, 0);
-
-        expect(outcome).toEqual({ status: "done", delivery: "offered" });
-        expect(held).toBe(0);
-      } finally {
-        await adder.runtime.dispose();
-        await adder.storage.close();
-      }
-    });
-  });
-
   describe("a rendered room", () => {
-    it("runs no reader of another room's roster before the session asks for the people", async () => {
+    it("runs no reader of another room's roster", async () => {
       // The room is started and its view rendered on a client of the owner's
-      // of its own, as a page opening the room does; the owner can add
-      // people to it, so its view holds the add panel's picker.
+      // of its own, as a page opening the room does.
 
       const viewer = await homeOf(server, apiUrl, owner, {
         serverExecution: false,
