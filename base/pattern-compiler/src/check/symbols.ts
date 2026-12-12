@@ -127,12 +127,54 @@ export function isAssignment(node: ts.BinaryExpression): boolean {
 
 export function writtenTarget(node: ts.Node): ts.Expression | undefined {
   if (ts.isBinaryExpression(node) && isAssignment(node)) return node.left;
+  if (
+    (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+    !ts.isVariableDeclarationList(node.initializer)
+  ) return node.initializer;
   if (ts.isDeleteExpression(node)) return node.expression;
   if (
     (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
     (node.operator === ts.SyntaxKind.PlusPlusToken ||
       node.operator === ts.SyntaxKind.MinusMinusToken)
   ) return node.operand;
+}
+
+/** Pairs a resolved signature's type parameters with its inferred or explicit arguments. */
+export function signatureTypeBindings(
+  checker: ts.TypeChecker,
+  signature: ts.Signature | undefined,
+  outer: ReadonlyMap<ts.Symbol, ts.Type>,
+): ReadonlyMap<ts.Symbol, ts.Type> {
+  const parameters = signature?.declaration?.typeParameters;
+  if (!signature || !parameters?.length) return outer;
+  const args = checker.getTypeArgumentsForResolvedSignature(signature);
+  if (!args?.length) return outer;
+  const bindings = new Map(outer);
+  parameters.forEach((parameter, index) => {
+    if (!ts.isTypeParameterDeclaration(parameter)) return;
+    const symbol = symbolAt(checker, parameter.name);
+    const argument = args[index];
+    if (symbol && argument) {
+      bindings.set(symbol, boundType(argument, outer));
+    }
+  });
+  return bindings;
+}
+
+/** Resolves a type parameter through the bindings in scope. */
+export function boundType(
+  type: ts.Type,
+  bindings: ReadonlyMap<ts.Symbol, ts.Type>,
+): ts.Type {
+  const seen = new Set<ts.Type>();
+  while (type.flags & ts.TypeFlags.TypeParameter && !seen.has(type)) {
+    const symbol = type.getSymbol();
+    const argument = symbol && bindings.get(symbol);
+    if (!argument) break;
+    seen.add(type);
+    type = argument;
+  }
+  return type;
 }
 
 const authoringPackage = "@commonfabric/pattern-language";
@@ -272,7 +314,7 @@ export class Symbols {
           ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent)
         ) {
           const owner = symbolAt(this.checker, parent.name);
-          for (const name of ["Writable", "Collection"]) {
+          for (const name of ["Writable", "Collection", "PatternRef"]) {
             if (this.isNamed(owner, name)) return `${name}.${symbol!.name}`;
           }
           break;

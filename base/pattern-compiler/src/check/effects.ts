@@ -41,6 +41,18 @@ interface CallbackResult {
 
 type Source = Origin | Argument | CallbackResult;
 
+/** A binding or one of its fields can acquire an alias through assignment. */
+interface Rebinding {
+  /** The value on the right of the assignment. */
+  readonly value: ts.Expression;
+
+  /** Projection through the assignment target. */
+  readonly targetPath: readonly string[];
+
+  /** Projection through the value, for a destructuring or loop assignment. */
+  readonly sourcePath: readonly string[];
+}
+
 interface Frame {
   readonly parameters: ReadonlyMap<ts.ParameterDeclaration, readonly Source[]>;
 }
@@ -122,10 +134,7 @@ export class EffectChecks {
   readonly #roots: Root[] = [];
   readonly #calls: ts.CallExpression[] = [];
   readonly #assignments = new Map<ts.Symbol, ts.Expression[]>();
-  readonly #rebindings = new Map<
-    ts.Symbol,
-    { value: ts.Expression; path: readonly string[] }[]
-  >();
+  readonly #rebindings = new Map<ts.Symbol, Rebinding[]>();
   readonly #writes: { target: ts.Expression; node: ts.Node }[] = [];
   readonly #kept: ts.VariableDeclaration[] = [];
   readonly #closures: Body[] = [];
@@ -161,15 +170,13 @@ export class EffectChecks {
     if (ts.isVariableDeclaration(node) && this.#schema.kept(node)) {
       this.#kept.push(node);
     }
-    if (
-      ts.isForOfStatement(node) &&
-      !ts.isVariableDeclarationList(node.initializer)
-    ) {
-      this.#recordAssignment(node.initializer, node.expression, ["[]"]);
-    }
     const target = writtenTarget(node);
     if (!target) return;
     this.#writes.push({ target, node });
+    if (ts.isForOfStatement(node)) {
+      this.#recordAssignment(target, node.expression, ["[]"]);
+      return;
+    }
     this.#recordAssignment(
       target,
       ts.isBinaryExpression(node) && isAssignment(node) &&
@@ -269,16 +276,28 @@ export class EffectChecks {
       }
       return;
     }
-    const symbol = symbolAt(this.#checker, target);
-    if (ts.isIdentifier(target) && symbol) {
+    const targetPath: string[] = [];
+    let root = target;
+    while (
+      ts.isPropertyAccessExpression(root) || ts.isElementAccessExpression(root)
+    ) {
+      targetPath.unshift(memberKey(root, this.#checker) ?? "[]");
+      root = unwrap(root.expression);
+    }
+    if (!ts.isIdentifier(root)) return;
+    const symbol = ts.isShorthandPropertyAssignment(root.parent)
+      ? this.#checker.getShorthandAssignmentValueSymbol(root.parent)
+      : symbolAt(this.#checker, root);
+    if (!symbol) return;
+    if (!targetPath.length) {
       const assignments = this.#assignments.get(symbol) ?? [];
-      assignments.push(target);
+      assignments.push(root);
       this.#assignments.set(symbol, assignments);
-      if (value) {
-        const sources = this.#rebindings.get(symbol) ?? [];
-        sources.push({ value, path });
-        this.#rebindings.set(symbol, sources);
-      }
+    }
+    if (value) {
+      const sources = this.#rebindings.get(symbol) ?? [];
+      sources.push({ value, targetPath, sourcePath: path });
+      this.#rebindings.set(symbol, sources);
     }
   }
 
@@ -330,10 +349,16 @@ export class EffectChecks {
       const symbol = ts.isIdentifier(declaration.name) &&
         symbolAt(this.#checker, declaration.name);
       for (const source of (symbol && this.#rebindings.get(symbol)) || []) {
+        if (
+          !source.targetPath.every((key, index) =>
+            index < suffix.length &&
+            (key === suffix[index] || key === "[]" || suffix[index] === "[]")
+          )
+        ) continue;
         result.push(
           this.#origins(source.value, frame, path, [
-            ...source.path,
-            ...suffix,
+            ...source.sourcePath,
+            ...suffix.slice(source.targetPath.length),
           ]),
         );
       }
@@ -708,13 +733,30 @@ export class EffectChecks {
     return { parameters };
   }
 
-  #patternBody(expression: ts.Expression): Body | undefined {
+  #patternBody(
+    expression: ts.Expression,
+    seen = new Set<ts.Node>(),
+  ): Body | undefined {
     const value = resolveValue(this.#checker, expression);
-    if (
-      ts.isCallExpression(value) && this.#symbols.callName(value) === "pattern"
-    ) {
+    if (seen.has(value) || !ts.isCallExpression(value)) return undefined;
+    seen.add(value);
+    if (this.#symbols.callName(value) === "pattern") {
       return this.#roots.find((root) => root.call === value)?.body;
     }
+    const receiver = this.#bindReceiver(
+      resolveValue(this.#checker, value.expression),
+    );
+    if (receiver) return this.#patternBody(receiver, seen);
+  }
+
+  /** Returns the receiver of the authoring language's partial application. */
+  #bindReceiver(target: ts.Expression): ts.Expression | undefined {
+    if (
+      (ts.isPropertyAccessExpression(target) ||
+        ts.isElementAccessExpression(target)) &&
+      this.#symbols.authoringMember(symbolAt(this.#checker, target)) ===
+        "PatternRef.bind"
+    ) return target.expression;
   }
 
   #collectPassedFields(): void {
@@ -842,12 +884,13 @@ export class EffectChecks {
   }
 
   #write(
-    target: ts.Expression,
+    initial: ts.Expression,
     node: ts.Node,
     frame: Frame,
     kind: ScanKind,
     from?: ts.Node,
   ): void {
+    const target = unwrap(initial);
     if (
       ts.isArrayLiteralExpression(target) ||
       ts.isObjectLiteralExpression(target)
@@ -1046,7 +1089,7 @@ export class EffectChecks {
       this.#symbols.callName(node) === "pattern"
     ) return;
     if (kind === "bindings" && node.arguments[0]) {
-      const applied = this.#patternBody(target);
+      const applied = this.#patternBody(this.#bindReceiver(target) ?? target);
       if (applied) this.#bindInput(applied, node.arguments[0], frame);
       const handler = ts.isCallExpression(target) &&
         this.#roots.find((root) =>

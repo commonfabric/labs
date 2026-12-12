@@ -5,12 +5,15 @@ import ts from "typescript";
 import type { Report } from "./diagnostic.ts";
 import type { SchemaChecks } from "./schema.ts";
 import {
+  type Body,
   bodyOf,
+  boundType,
   containingBody,
   isAssignment,
   isBody,
   memberKey,
   resolveValue,
+  signatureTypeBindings,
   symbolAt,
   type Symbols,
   unwrap,
@@ -136,6 +139,15 @@ const memberRewrites: Readonly<Record<string, string>> = {
 };
 const principalRewrite =
   "Keep the `Principal` opaque, compare it with `===`, or look up a readable display field by principal.";
+
+/** Concrete helper arguments and the call that supplies them. */
+interface Instantiation {
+  /** Type arguments visible inside the helper. */
+  readonly bindings: ReadonlyMap<ts.Symbol, ts.Type>;
+
+  /** Location of a violation that depends on these arguments. */
+  readonly call: ts.CallExpression;
+}
 
 export class LanguageChecks {
   readonly #symbols: Symbols;
@@ -347,6 +359,20 @@ export class LanguageChecks {
         "Use a plain record literal with ordinary fields.",
       );
     }
+    if (
+      ts.isComputedPropertyName(node) &&
+      ts.isObjectLiteralExpression(node.parent.parent)
+    ) {
+      const key = this.#checker.getTypeAtLocation(node.expression);
+      if (key.isStringLiteral() && key.value === "__proto__") {
+        this.#report(
+          node,
+          "LANG-70",
+          "A computed prototype key is outside the language.",
+          "Use a plain record literal with ordinary fields.",
+        );
+      }
+    }
     if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name)) {
       if (node.name.text === "key" && this.#jsxIdentityKey(node)) {
         this.#report(
@@ -501,22 +527,14 @@ export class LanguageChecks {
       return;
     }
     if (name) {
-      this.#libraryCall(node, target, name, args);
+      this.#restrictedCallTypes(node, target, name);
+      this.#libraryCall(node, name, args);
       return;
     }
     if (
       global && (ts.isNewExpression(node) ? constructors : globals).has(global)
     ) {
-      if (
-        args[0] && this.#principal(this.#checker.getTypeAtLocation(args[0]))
-      ) {
-        this.#report(
-          args[0],
-          "LANG-81",
-          "A principal cannot be converted to a primitive.",
-          principalRewrite,
-        );
-      }
+      this.#restrictedCallTypes(node, target, global);
       return;
     }
     if (ts.isNewExpression(node)) {
@@ -530,6 +548,7 @@ export class LanguageChecks {
     }
     const declaration = this.#checker.getResolvedSignature(node)?.declaration;
     const body = bodyOf(this.#checker, target);
+    if (body) this.#instantiateHelper(node, body, undefined, new Set());
     if (
       this.#symbols.isAuthoringDeclaration(declaration) ||
       (ts.isCallExpression(target) &&
@@ -561,6 +580,107 @@ export class LanguageChecks {
     );
   }
 
+  /** Rechecks library operations whose operand types depend on a helper call. */
+  #instantiateHelper(
+    call: ts.CallExpression,
+    body: Body,
+    outer: Instantiation | undefined,
+    active: Set<Body>,
+  ): void {
+    if (active.has(body) || !this.#authored.has(body.getSourceFile())) return;
+    const signature = this.#checker.getResolvedSignature(call);
+    const bindings = signatureTypeBindings(
+      this.#checker,
+      signature,
+      outer?.bindings ?? new Map(),
+    );
+    if (!bindings.size) return;
+    const instantiation = { bindings, call: outer?.call ?? call };
+    active.add(body);
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+        const target = resolveValue(this.#checker, node.expression);
+        const symbol = symbolAt(this.#checker, target);
+        const name = this.#symbols.libraryMember(symbol) ??
+          (this.#symbols.librarySymbol(symbol) ? symbol?.name : undefined);
+        if (name) this.#restrictedCallTypes(node, target, name, instantiation);
+        else if (ts.isCallExpression(node)) {
+          const helper = bodyOf(this.#checker, target);
+          if (helper) {
+            this.#instantiateHelper(node, helper, instantiation, active);
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(body.body);
+    active.delete(body);
+  }
+
+  /** Applies operand restrictions to a library call in its current type bindings. */
+  #restrictedCallTypes(
+    node: ts.CallExpression | ts.NewExpression,
+    target: ts.Expression,
+    name: string,
+    instantiation?: Instantiation,
+  ): void {
+    const bindings = instantiation?.bindings;
+    const report = (operand: ts.Expression, message: string, rewrite: string) =>
+      this.#report(instantiation?.call ?? operand, "LANG-81", message, rewrite);
+    const opaque = (type: ts.Type, operand: ts.Expression) =>
+      this.#opaque(type, operand, new Set(), bindings) &&
+      (!instantiation || !this.#opaque(type, operand, new Set()));
+    if (
+      (name === "Array.join" || name === "ReadonlyArray.join") &&
+      (ts.isPropertyAccessExpression(target) ||
+        ts.isElementAccessExpression(target))
+    ) {
+      const array = target.expression;
+      const type = this.#checker.getTypeAtLocation(array);
+      const receiver = bindings ? boundType(type, bindings) : type;
+      const element = this.#checker.getIndexTypeOfType(
+        receiver,
+        ts.IndexKind.Number,
+      );
+      const original = this.#checker.getIndexTypeOfType(
+        type,
+        ts.IndexKind.Number,
+      );
+      if (
+        element && this.#opaque(element, array, new Set(), bindings) &&
+        (!instantiation || !original ||
+          !this.#opaque(original, array, new Set()))
+      ) {
+        report(
+          array,
+          "`join()` cannot convert principals, vectors, or references to text.",
+          "Project readable strings first, as in `rows.map((row) => row.title).join(', ')`.",
+        );
+      }
+    }
+    const operand = node.arguments?.[0];
+    if (!operand) return;
+    const type = this.#checker.getTypeAtLocation(operand);
+    if (name === "JSON.stringify" && opaque(type, operand)) {
+      report(
+        operand,
+        "JSON cannot serialize a principal or a reference, including inside a record or array.",
+        "Project the data to a reference-free record such as `{ title: row.title }` before serializing it.",
+      );
+    } else if ((ts.isNewExpression(node) ? constructors : globals).has(name)) {
+      const concrete = bindings ? boundType(type, bindings) : type;
+      if (
+        this.#principal(concrete) && (!instantiation || !this.#principal(type))
+      ) {
+        report(
+          operand,
+          "A principal cannot be converted to a primitive.",
+          principalRewrite,
+        );
+      }
+    }
+  }
+
   #allowedCallable(target: ts.Expression): boolean {
     const type = this.#checker.getTypeAtLocation(target);
     if (
@@ -584,7 +704,6 @@ export class LanguageChecks {
 
   #libraryCall(
     node: ts.CallExpression | ts.NewExpression,
-    target: ts.Expression,
     name: string,
     args: readonly ts.Expression[],
   ): void {
@@ -600,25 +719,6 @@ export class LanguageChecks {
             "Project the permitted fields explicitly, as in `Object.assign(row, { title: patch.title })`.",
           );
         }
-      }
-    }
-    if (
-      (name === "Array.join" || name === "ReadonlyArray.join") &&
-      (ts.isPropertyAccessExpression(target) ||
-        ts.isElementAccessExpression(target))
-    ) {
-      const array = target.expression;
-      const element = this.#checker.getIndexTypeOfType(
-        this.#checker.getTypeAtLocation(array),
-        ts.IndexKind.Number,
-      );
-      if (element && this.#opaque(element, array, new Set())) {
-        this.#report(
-          array,
-          "LANG-81",
-          "`join()` cannot convert principals, vectors, or references to text.",
-          "Project readable strings first, as in `rows.map((row) => row.title).join(', ')`.",
-        );
       }
     }
     if (name === "NumberConstructor.parseInt" && args.length < 2) {
@@ -676,21 +776,6 @@ export class LanguageChecks {
           "Project a typed record and call `JSON.stringify(record)` without a replacer.",
         );
       }
-      if (
-        args[0] &&
-        this.#opaque(
-          this.#checker.getTypeAtLocation(args[0]),
-          args[0],
-          new Set(),
-        )
-      ) {
-        this.#report(
-          args[0],
-          "LANG-81",
-          "JSON cannot serialize a principal or a reference, including inside a record or array.",
-          "Project the data to a reference-free record such as `{ title: row.title }` before serializing it.",
-        );
-      }
     }
   }
 
@@ -729,7 +814,13 @@ export class LanguageChecks {
     );
   }
 
-  #opaque(type: ts.Type, node: ts.Node, seen: Set<ts.Type>): boolean {
+  #opaque(
+    type: ts.Type,
+    node: ts.Node,
+    seen: Set<ts.Type>,
+    bindings?: ReadonlyMap<ts.Symbol, ts.Type>,
+  ): boolean {
+    if (bindings) type = boundType(type, bindings);
     if (
       this.#principal(type) || this.#schema.isRow(type) ||
       ["PatternRef", "Writable", "Verb", "Members", "InstanceRef", "Vector"]
@@ -740,16 +831,19 @@ export class LanguageChecks {
     if (seen.has(type)) return false;
     seen.add(type);
     if (type.isUnionOrIntersection()) {
-      return type.types.some((part) => this.#opaque(part, node, seen));
+      return type.types.some((part) =>
+        this.#opaque(part, node, seen, bindings)
+      );
     }
     if (!(type.flags & ts.TypeFlags.Object)) return false;
     const element = this.#checker.getIndexTypeOfType(type, ts.IndexKind.Number);
-    if (element && this.#opaque(element, node, seen)) return true;
+    if (element && this.#opaque(element, node, seen, bindings)) return true;
     return type.getProperties().some((property) =>
       this.#opaque(
         this.#checker.getTypeOfSymbolAtLocation(property, node),
         node,
         seen,
+        bindings,
       )
     );
   }

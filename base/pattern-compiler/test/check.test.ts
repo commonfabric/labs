@@ -735,6 +735,50 @@ describe("checkPattern()", () => {
   });
 
   describe("binding and declaration invariance", () => {
+    it("reports context projections nested in event type arguments", () => {
+      for (
+        const event of [
+          'HandlerContext["time"][]',
+          'Box<HandlerContext["time"]>',
+          'readonly [stamp: HandlerContext["time"] | string]',
+          '{ label: string } & Box<HandlerContext["time"]>',
+        ]
+      ) {
+        const source = imports + `
+          interface Box<T> { value: T }
+          handler<${event}, {}>(() => {});
+        `;
+        expect(diagnosticSpans(source, "LANG-32")).toEqual([
+          'HandlerContext["time"]',
+        ]);
+        expect(
+          check(source.replace('HandlerContext["time"]', "number"))
+            .diagnostics,
+        ).toEqual([]);
+      }
+    });
+
+    it("reports context projections in generic members and default arguments", () => {
+      const source = imports + `
+        interface Box<T = HandlerContext["time"]> { value: T }
+        type Clock<C extends { time: number }> = { value: C["time"] };
+        handler<Box, {}>(() => {});
+        handler<Clock<HandlerContext>, {}>(() => {});
+      `;
+      expect(diagnosticSpans(source, "LANG-32")).toEqual([
+        'HandlerContext["time"]',
+        'C["time"]',
+      ]);
+      expect(
+        check(
+          source
+            .replace('HandlerContext["time"]', "number")
+            .replace("Clock<HandlerContext>", "Clock<{ time: number }>"),
+        ).diagnostics,
+      )
+        .toEqual([]);
+    });
+
     it("checks both handler declarations when event types resolve to the same scalar", () => {
       const handlers = [
         'handler<HandlerContext["time"], {}>(() => {});',
@@ -798,6 +842,42 @@ describe("checkPattern()", () => {
   });
 
   describe("stored schemas", () => {
+    it("checks an indexed access against the concrete wrapper argument", () => {
+      const source = (value: string) =>
+        imports + `
+        type Box<T extends { value: unknown }> = Collection<{ value: T["value"] }>;
+        pattern<{ rows: Box<{ value: ${value}; unrelated: null }> }>(() => ({}));
+      `;
+      expect(diagnosticSpans(source("string | null"), "LANG-96")).toEqual([
+        'T["value"]',
+      ]);
+      expect(check(source("string")).diagnostics).toEqual([]);
+    });
+
+    it("checks erased generic helper returns inside an inferred callable output", () => {
+      const source = (value: string, load: string) =>
+        imports + `
+        type Item = { value: ${value} };
+        function rows<T extends object>(sample?: T): Collection<T> {
+          throw new Error("unavailable");
+        }
+        function item(): Item { return { value: "label" }; }
+        function forward<T extends object>() { return rows<T>(); }
+        pattern<{}>(() => ({ load: ${load} }));
+      `;
+      for (
+        const load of [
+          "() => rows<Item>()",
+          "() => { return rows(item()); }",
+          "() => forward<Item>()",
+        ]
+      ) {
+        expect(diagnosticSpans(source("string | null", load), "LANG-97"))
+          .toEqual(["string | null"]);
+        expect(check(source("string", load)).diagnostics).toEqual([]);
+      }
+    });
+
     const wrappers = {
       Collection: "Collection<Row>",
       Default: 'Default<Row, { value: "" }>',
@@ -878,6 +958,49 @@ describe("checkPattern()", () => {
   });
 
   describe("policy constants", () => {
+    it("requires type queries in interface members to name policy constants", () => {
+      const source = (role: string) =>
+        imports + `
+        ${role}
+        interface Atom { role: typeof role }
+        pattern<{ title: Confidential<string, readonly [Atom]> }>(() => ({}));
+      `;
+      expect(
+        diagnosticSpans(source('declare const role: "member";'), "LANG-27"),
+      )
+        .toEqual(["readonly [Atom]"]);
+      expect(check(source('const role = "member";')).diagnostics).toEqual([]);
+    });
+
+    it("tracks assignments that destructure aliases of a policy atom", () => {
+      for (
+        const assignment of [
+          "({ current } = { current: atom });",
+          "({ alias: current } = { alias: atom });",
+          "[current] = [atom];",
+        ]
+      ) {
+        const source = imports + `
+          type Atom = { role: "member" };
+          const atom: Atom = { role: "member" };
+          const readers: readonly [Atom] = [atom];
+          pattern<{ title: Confidential<string, typeof readers> }>(() => ({}));
+          function update() {
+            let current: Atom;
+            ${assignment}
+            current.role = "member";
+          }
+        `;
+        expect(diagnosticSpans(source, "LANG-27")).toEqual(["current.role"]);
+        expect(
+          check(source.replace(
+            assignment,
+            assignment.replace("atom", '{ role: "member" }'),
+          )).diagnostics,
+        ).toEqual([]);
+      }
+    });
+
     it("validates policies in concrete generic interfaces and their bases", () => {
       const source = (reader: string, writer: string) =>
         imports + `
@@ -946,6 +1069,57 @@ describe("checkPattern()", () => {
   });
 
   describe("writes through aliases", () => {
+    it("reports writes through the targets of for-of and for-in loops", () => {
+      const source = imports + `
+        pattern<{ row: string; rows: string[] }>((state) => {
+          for (state.row of state.rows) {}
+          for (state.row in state.rows) {}
+          return {};
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        "for (state.row of state.rows) {}",
+        "for (state.row in state.rows) {}",
+      ]);
+    });
+
+    it("tracks stored row aliases assigned through local object properties", () => {
+      const source = imports + `
+        type Row = { count: number };
+        pattern<{ rows: Row[] }>(({ rows }) => {
+          const alias = { row: { count: 0 }, local: { count: 0 } };
+          alias.row = rows[0];
+          alias.row.count++;
+          alias.local.count++;
+          return {};
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual(["alias.row.count++"]);
+    });
+
+    it("requires a writable reference for inputs passed through a pattern bind", () => {
+      const source = (writable: boolean) =>
+        imports + `
+        type Input = { row: { details: { count: ${
+          writable ? "Writable<number>" : "number"
+        } } } };
+        const update = handler<void, Input>((_, { row }) => {
+          ${writable ? "row.details.count.set(1);" : "row.details.count++;"}
+        });
+        const Panel = pattern<Input, { update: Verb<void> }>((state) => ({
+          update: update(state),
+        }));
+        pattern<Input>(({ row }) => {
+          const Bound = Panel.bind({ row });
+          return { update: Bound({}).update };
+        });
+      `;
+      expect(diagnosticSpans(source(false), "LANG-16")).toEqual([
+        "row.details.count",
+      ]);
+      expect(check(source(true)).diagnostics).toEqual([]);
+    });
+
     it("tracks for-of rows, including destructuring, and later reassignments", () => {
       const source = imports + `
         type Row = { details: { count: number } };
@@ -1060,6 +1234,63 @@ describe("checkPattern()", () => {
   });
 
   describe("excluded operations", () => {
+    it("reports computed prototype keys in a helper with a narrower return type", () => {
+      const source = imports + `
+        function patch(): { title: string } {
+          return { title: "updated", ...{ ["__proto__"]: {} } };
+        }
+        handler<void, { title: string }>((_, row) => {
+          Object.assign(row, patch());
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-70")).toEqual(['["__proto__"]']);
+      expect(check(source.replace('"__proto__"', '"extra"')).diagnostics)
+        .toEqual([]);
+    });
+
+    it("reports dynamic object literal keys while accepting constant keys", () => {
+      const source = imports + `
+        function fields(key: string) {
+          return { [key]: "dynamic", ["title"]: "static", [0]: "index" };
+        }
+      `;
+      expect(diagnosticSpans(source, "LANG-9")).toEqual(["[key]"]);
+    });
+
+    it("checks library calls against inferred and explicit generic arguments", () => {
+      const source = imports + `
+        function join<T>(values: T[]) { return values.join(","); }
+        function forward<T>(value: T) { return join([value]); }
+        function stringify<T>(value: T) { return JSON.stringify({ value }); }
+        function convert<T>(value: T) { return String(value); }
+        pattern<{}>((_, { viewer }) => ({
+          text: join(["label"]),
+          nestedText: forward("label"),
+          json: stringify("label"),
+          converted: convert("label"),
+          inferred: join([viewer]),
+          explicit: join<Principal>([viewer]),
+          nested: forward(viewer),
+          opaque: stringify(viewer),
+          primitive: convert(viewer),
+        }));
+      `;
+      expect(diagnosticSpans(source, "LANG-81")).toEqual([
+        "join([viewer])",
+        "join<Principal>([viewer])",
+        "forward(viewer)",
+        "stringify(viewer)",
+        "convert(viewer)",
+      ]);
+      expect(
+        check(
+          source.replaceAll("[viewer]", '["label"]')
+            .replace("join<Principal>", "join<string>")
+            .replaceAll("(viewer)", '("label")'),
+        ).diagnostics,
+      ).toEqual([]);
+    });
+
     it("requires known, ordinary keys in Object.assign patches", () => {
       const source = imports + `
         handler<void, { title: string; constructor: string; prototype: string }>((_, row) => {
