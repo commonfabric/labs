@@ -9,6 +9,7 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
 import { Identity } from "@commonfabric/identity";
+import { joinVisitedRoomOf } from "@commonfabric/piece/ops";
 import {
   type Cell,
   Runtime,
@@ -530,7 +531,7 @@ describe("fabrichat-container-index", () => {
     expect(entries.get()).toEqual([]);
   });
 
-  it("joins an unsaved container's real room when its viewer sends a message", async () => {
+  it("lists an unsaved container's real room on a visit and not on its viewer's message, and notes the next one", async () => {
     const social = await runtime.createSpace({});
     const profile = await writeOwnProfile(runtime, social, "profile", "Sender");
     let tx = runtime.edit();
@@ -597,29 +598,53 @@ describe("fabrichat-container-index", () => {
     expect(room.key("canSend").get()).toBe(true);
     const entries = manager.key("rooms").asSchema<Entry[]>(entriesSchema);
     expect(entries.get()).toEqual([]);
-    const click = {
-      type: "click",
-      requestId: "placed-message",
-      target: { value: "Our shared photos" },
-      provenance: reviewedActionProvenance("dom", {
-        surface: "ChatSendSurface",
-        action: "ChatSend",
-      }),
+    const activity = manager.key("rooms").key(0).key("activity").asSchema<
+      { count: number } | undefined
+    >({ type: "object", properties: { count: { type: "number" } } });
+
+    /** Sends `text` in the room as its viewer, as its send surface does. */
+    const sendMessage = async (requestId: string, text: string) => {
+      const click = {
+        type: "click",
+        requestId,
+        target: { value: text },
+        provenance: reviewedActionProvenance("dom", {
+          surface: "ChatSendSurface",
+          action: "ChatSend",
+        }),
+      };
+      markRendererTrustedEvent(click);
+      const sendTx = runtime.edit();
+      room.withTx(sendTx).key("sendMessage").send(click);
+      expect((await sendTx.commit().settled).error).toBeUndefined();
+      await runtime.idle();
+      await room.pull();
+      await manager.pull();
     };
-    markRendererTrustedEvent(click);
-    tx = runtime.edit();
-    room.withTx(tx).key("sendMessage").send(click);
-    expect((await tx.commit().settled).error).toBeUndefined();
-    await runtime.idle();
-    await room.pull();
-    await manager.pull();
+
+    // A message lists the room nowhere.
+    await sendMessage("first-message", "Our shared photos");
     expect(room.key("messages").key("count").get()).toBe(1);
+    expect(entries.get()).toEqual([]);
+
+    // A visit lists it, as a room and not as a saved container.
+    expect(await joinVisitedRoomOf(runtime, homeRoot, home, social))
+      .toBe("sent");
+    await runtime.idle();
+    await manager.pull();
     expect(entries.get()).toHaveLength(1);
     expect(entries.get()[0].room.equals(room)).toBe(true);
+    expect(activity.get()?.count).toBe(1);
     expect(manager.key("sharedSpaceCatalog").get()).toEqual({
       entries: {},
       offers: {},
     });
+
+    // The next message brings where the listed room stands up to date.
+    await sendMessage("second-message", "And the album");
+    expect(room.key("messages").key("count").get()).toBe(2);
+    expect(entries.get()).toHaveLength(1);
+    expect(activity.get()?.count).toBe(2);
   });
 
   it("lists a declared chat reached through a document holding only a link while the list carries a label", async () => {
