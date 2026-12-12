@@ -1,0 +1,1 @@
+{"date":"2026-12-11","from":{"k":"unit","s":"runner","n":"first-party toolshed HTTP request proofs > accepts a proof that names the server's public origin, and no other"},"to":{"k":"unit","s":"runner","n":"first-party toolshed HTTP request proofs > accepts a proof that names a served origin, and no other"}}

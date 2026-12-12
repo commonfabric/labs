@@ -6,6 +6,15 @@ import env from "@/env.ts";
 import type { AppBindings } from "@/lib/types.ts";
 
 /**
+ * The origins the toolshed is reached at: its public origin, the listener its
+ * own runtimes send their requests to, and the origin its sandboxes call it
+ * at.
+ */
+const servedOrigins = () =>
+  [env.API_URL, env.API_INTERNAL_URL, env.SANDBOX_TOOLSHED_URL]
+    .flatMap((origin) => origin ? [new URL(origin)] : []);
+
+/**
  * Admit only a request carrying a valid first-party proof; the verified
  * DID lands on the context for the route's own authorization. A route
  * whose refusals carry a stable code passes the code its 401 should name,
@@ -21,7 +30,7 @@ export function requireFirstPartyHttpAuth(
     try {
       ({ userDid } = await verifyFirstPartyHttpRequest({
         request: c.req.raw,
-        publicOrigin: new URL(env.API_URL),
+        servedOrigins: servedOrigins(),
       }));
     } catch (error) {
       c.get("logger").warn(

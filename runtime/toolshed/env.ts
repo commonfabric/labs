@@ -530,7 +530,21 @@ export const EnvSchema = z.object({
 
   // URL that sandboxes should use to reach the toolshed API (injected as
   // CF_API_URL into every sandbox exec). Defaults to API_URL if not set.
-  SANDBOX_TOOLSHED_URL: z.string().optional(),
+  // Anything but an HTTP or HTTPS origin, or nothing, refuses startup.
+  SANDBOX_TOOLSHED_URL: z.string().default("").transform((value, ctx) => {
+    const source = value.trim();
+    if (source === "") return undefined;
+    const read = readHttpOrigin(source, "SANDBOX_TOOLSHED_URL");
+    if ("refused" in read) {
+      ctx.addIssue({
+        code: "custom",
+        message: `SANDBOX_TOOLSHED_URL must be an HTTP or HTTPS origin: ` +
+          read.refused,
+      });
+      return z.NEVER;
+    }
+    return read.origin.origin;
+  }),
 }).refine(
   (parsed) => !parsed.EXPOSE_GC || TEST_ENVIRONMENTS.has(parsed.ENV),
   {

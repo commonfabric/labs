@@ -1,10 +1,16 @@
 import { expect } from "@std/expect";
 import { Identity } from "@commonfabric/identity";
 import { signFirstPartyHttpRequest } from "@commonfabric/runner/toolshed-http-auth";
-import { describe, it } from "@commonfabric/test-support/test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  it,
+} from "@commonfabric/test-support/test";
 import { pino } from "pino";
 
 import { requireFirstPartyHttpAuth } from "./first-party-http-auth.ts";
+import env from "@/env.ts";
 import { createRouter } from "@/lib/create-app.ts";
 import { firstPartyRequest } from "@/test/support/first-party-request.ts";
 
@@ -88,6 +94,69 @@ describe("first-party-http-auth", () => {
 
       expect(response.status).toBe(401);
       expect(await response.json()).toEqual({ error: "Unauthorized" });
+    });
+
+    describe("with the toolshed reached at named origins", () => {
+      const origins = {
+        API_URL: "https://public.example",
+        API_INTERNAL_URL: "http://internal.example:8007",
+        SANDBOX_TOOLSHED_URL: "http://sandbox.example:8000",
+      };
+      let previous: Pick<typeof env, keyof typeof origins>;
+      beforeEach(() => {
+        previous = {
+          API_URL: env.API_URL,
+          API_INTERNAL_URL: env.API_INTERNAL_URL,
+          SANDBOX_TOOLSHED_URL: env.SANDBOX_TOOLSHED_URL,
+        };
+        Object.assign(env, origins);
+      });
+      afterEach(() => {
+        Object.assign(env, previous);
+      });
+
+      /** The status of a call sent to `sentTo` with a proof for `signedFor`. */
+      async function status(sentTo: string, signedFor = sentTo) {
+        const { router } = routed();
+        const response = await router.request(new URL("/call", sentTo), {
+          method: "POST",
+          headers: await signFirstPartyHttpRequest({
+            url: new URL("/call", signedFor),
+            method: "POST",
+            body,
+            signer: caller,
+          }),
+          body,
+        });
+        return response.status;
+      }
+
+      it("admits a call to each origin's host, localhost, or an IP address, signed for it", async () => {
+        for (
+          const origin of [
+            ...Object.values(origins),
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+          ]
+        ) {
+          expect(await status(origin)).toBe(200);
+        }
+      });
+
+      it("admits a call to the internal listener signed for the public origin", async () => {
+        expect(await status(origins.API_INTERNAL_URL, origins.API_URL)).toBe(
+          200,
+        );
+      });
+
+      it("refuses with 401 a call to another host, whatever its proof names", async () => {
+        // A page on a domain that resolves to the toolshed's address sends
+        // same-origin calls naming that domain, signed by a key the page made.
+
+        const rebound = "http://rebound.example:8000";
+        expect(await status(rebound)).toBe(401);
+        expect(await status(rebound, origins.API_URL)).toBe(401);
+      });
     });
   });
 });
