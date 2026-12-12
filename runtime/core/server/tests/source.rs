@@ -679,13 +679,13 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
     assert_eq!(stored.bundle_hash, update.bundle_hash().unwrap());
 }
 
-/// Exercises the production TypeScript lowerer on a closed, single-module
-/// fixture. No executable is supplied by the caller of the save service.
+/// Exercises the native Rust lowerer on a closed, single-module fixture. No
+/// executable is supplied by the caller of the save service.
 struct ReferenceCompiler;
 
 impl PlanEmitter for ReferenceCompiler {
     fn version(&self) -> &str {
-        "pattern-compiler"
+        "commonfabric-core-compiler"
     }
 
     fn emit(
@@ -695,42 +695,30 @@ impl PlanEmitter for ReferenceCompiler {
         _: &Analysis,
     ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
         assert_eq!(std::thread::current().name(), Some("row-compile"));
-        let dir = tempfile::tempdir().unwrap();
-        let entry = dir.path().join("main.tsx");
-        let lock = dir.path().join("main.lock");
-        let plan = dir.path().join("main.plan");
-        fs::write(&entry, &request.modules["main.tsx"]).unwrap();
-        let mut command = std::process::Command::new("deno");
-        command
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."))
-            .args([
-                "run",
-                "--frozen",
-                "--allow-read",
-                "--allow-env=TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
-            ])
-            .arg(format!("--allow-write={}", dir.path().display()))
-            .arg("base/pattern-compiler/src/cli/compile.ts")
-            .arg(entry)
-            .arg("--out-plan")
-            .arg(&plan);
-        if let Some(stored) = &request.lock {
-            fs::write(&lock, stored.to_json().unwrap()).unwrap();
-            command.arg("--lock");
-        } else {
-            command.arg("--init-lock");
+        match commonfabric_core_compiler::compile_in_process(request) {
+            commonfabric_core_compiler::CompileResponse::Rejected(errors) => Err(errors),
+            commonfabric_core_compiler::CompileResponse::Analyzed {
+                lineage: compiled_lineage,
+                executable: Some(compiled),
+                ..
+            } => {
+                assert_eq!(compiled_lineage, lineage);
+                let hash =
+                    executable_hash(&decode_executable(&compiled.plan_bytes).unwrap()).unwrap();
+                assert_eq!(hash.0, compiled.plan_hash);
+                assert_eq!(compiled.updated_lock.lineage, lineage);
+                Ok((
+                    Artifact {
+                        bytes: compiled.plan_bytes,
+                        hash,
+                    },
+                    compiled.updated_lock,
+                ))
+            }
+            commonfabric_core_compiler::CompileResponse::Analyzed {
+                executable: None, ..
+            } => panic!("expected native Rust compiler to emit executable"),
         }
-        let output = command.arg(&lock).output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let bytes = fs::read(plan).unwrap();
-        let hash = executable_hash(&decode_executable(&bytes).unwrap()).unwrap();
-        let lock = PlanLock::parse(&fs::read_to_string(lock).unwrap()).unwrap();
-        assert_eq!(lock.lineage, lineage);
-        Ok((Artifact { bytes, hash }, lock))
     }
 }
 
