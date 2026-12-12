@@ -97,7 +97,7 @@ impl Module {
                 .arg(&source)
                 .arg("--out-plan")
                 .arg(&path)
-                .arg("--out-lock")
+                .arg("--init-lock")
                 .arg(&lock_path)
                 .status()
                 .unwrap()
