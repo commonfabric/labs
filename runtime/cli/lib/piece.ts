@@ -2499,6 +2499,22 @@ function sourceTarget(
   cell: Cell<unknown>,
   address: string,
 ): { id: string; scope: PieceConfig["pieceScope"] } {
+  const link = assertSourceTargetHere(pieces, cell, address);
+  return { id: pieceId(cell), scope: link.scope ?? "space" };
+}
+
+/**
+ * {@link sourceTarget}'s refusal alone, for a verb that acts on the opened
+ * controller rather than naming the target: `cell`'s link, once it is in
+ * this space.
+ *
+ * @throws Error when `cell` is in another space.
+ */
+function assertSourceTargetHere(
+  pieces: PiecesController,
+  cell: Cell<unknown>,
+  address: string,
+): NormalizedFullLink {
   const link = cell.getAsNormalizedFullLink();
   if (link.space !== pieces.getSpace()) {
     throw new Error(
@@ -2506,7 +2522,7 @@ function sourceTarget(
         `address that piece in its own space.`,
     );
   }
-  return { id: pieceId(cell), scope: link.scope ?? "space" };
+  return link;
 }
 
 /**
@@ -2723,7 +2739,7 @@ export async function followPieceSource(
     undefined,
     resolvedConfig.pieceScope,
   );
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   const action = { kind: "repoint" as const, url: origin };
   const pins = followPins(options);
   const reviewed = await piece.changeSource(action, pins);
@@ -2900,7 +2916,7 @@ export async function setPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   const receipt = await piece.setPattern(program, {
     repository: entry.repository,
     ...(options.dangerouslyAllowIncompatibleSchema
@@ -2990,7 +3006,7 @@ export async function checkPiecePattern(
   );
   // The cell the review reads is validated as the update validates the cell
   // it writes.
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   // The preconditions are compared with the state the review reads, so the
   // verdict is about the piece they describe.
   return await piece.checkPattern(program, {

@@ -6216,8 +6216,10 @@ describe("cli piece parsing", () => {
     const deps = {
       loadPieces: () =>
         Promise.resolve({
+          getSpace: () => SPACE_DID,
           get: () =>
             Promise.resolve({
+              getCell: () => servedPieceCell(),
               setPattern: (_program: unknown, options: unknown) => {
                 setPatternOptions = options;
                 return Promise.resolve({
@@ -6450,9 +6452,11 @@ describe("cli piece parsing", () => {
       {
         loadPieces: () =>
           Promise.resolve({
+            getSpace: () => SPACE_DID,
             get: (id: string) => {
               resolvedPiece = id;
               return Promise.resolve({
+                getCell: () => servedPieceCell(),
                 checkPattern: (candidate: unknown) => {
                   checkedProgram = candidate;
                   return Promise.resolve(report);
