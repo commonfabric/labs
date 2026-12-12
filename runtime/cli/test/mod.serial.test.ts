@@ -106,6 +106,41 @@ describe("main()", () => {
     expect(printed.message).toBe(printed.message.trim());
   });
 
+  it("prints `piece setsrc --json`'s `invalid-arguments` object once for arguments its handler refuses", async () => {
+    // The handler prints the object and throws the usage error on, and the
+    // parser's error handler meets that same error afterwards.
+
+    const log = console.log;
+    const stdout: string[] = [];
+    console.log = (...args: unknown[]) => {
+      stdout.push(args.map(String).join(" "));
+    };
+    const exits: number[] = [];
+    try {
+      await main([
+        "piece",
+        "setsrc",
+        "--json",
+        "--no-index-version",
+        "--version-description",
+        "a description",
+        "main.tsx",
+      ], {
+        exit: (code) => {
+          exits.push(code);
+        },
+      });
+    } finally {
+      console.log = log;
+    }
+
+    expect(exits).toEqual([1]);
+    expect(stdout).toHaveLength(1);
+    const printed = JSON.parse(stdout[0]);
+    expect(printed.code).toBe("invalid-arguments");
+    expect(printed.message).toContain("--no-index-version");
+  });
+
   it("ends 0 when the command left the default", async () => {
     const exits: number[] = [];
 

@@ -6210,12 +6210,21 @@ export type SetsrcFailureCode =
   | "outcome-unknown";
 
 /**
+ * The failures `applyPieceSourceCommandAction` has printed its `--json`
+ * object for and thrown on. The command's error handler meets those too, and
+ * leaves them alone, so that stdout carries one object.
+ */
+const setsrcFailuresPrinted = new WeakSet<object>();
+
+/**
  * The parser's error handler for `piece setsrc`: under `--json`, a command
  * line the parser refuses prints its `invalid-arguments` object on stdout,
  * as every failure the handler meets does, since the parser refuses it
  * before the handler runs. The error is then thrown on, so the message goes
  * to stderr and the command ends with the usage error's status, without the
- * help screen that would otherwise share stdout with the object.
+ * help screen that would otherwise share stdout with the object. The parser
+ * calls this for a failure the handler threw on as well, which already
+ * printed its object.
  */
 export function printSetsrcUsageErrorJson(
   error: Error,
@@ -6223,7 +6232,9 @@ export function printSetsrcUsageErrorJson(
   printOut: (line: string) => void = console.log,
 ): void {
   if (!hasJsonArgument(command.getMainCommand().getRawArgs())) return;
-  if (error instanceof ValidationError) {
+  if (
+    error instanceof ValidationError && !setsrcFailuresPrinted.has(error)
+  ) {
     printOut(
       safeStringify(setsrcFailureJson("invalid-arguments", error.message)),
     );
@@ -6507,6 +6518,9 @@ export async function applyPieceSourceCommandAction(
             : "outcome-unknown"),
         error instanceof Error ? error.message : String(error),
       )));
+      if (typeof error === "object" && error !== null) {
+        setsrcFailuresPrinted.add(error);
+      }
     }
     if (refusal === undefined) throw error;
     // A refusal the caller asked for, or one no retry against this
