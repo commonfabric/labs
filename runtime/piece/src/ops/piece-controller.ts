@@ -449,6 +449,37 @@ export class PieceSourceChangedError extends Error {
 }
 
 /**
+ * What loading a piece's current pattern throws when the piece carries no
+ * pattern pointer: a document running no pattern, which no pin describes. A
+ * pinned caller tells it from every other load failure by its type, and
+ * refuses the pin.
+ */
+class PieceMissingPatternError extends Error {
+  constructor() {
+    super("piece missing pattern identity");
+    this.name = "PieceMissingPatternError";
+  }
+}
+
+/**
+ * Helper for `checkPattern()` and `#updatePattern()`: the pin refusal a
+ * pinned call over a piece running no pattern meets, or `failure` itself when
+ * the call is unpinned or the load failed for another reason.
+ */
+function noPatternPinRefusal(
+  failure: unknown,
+  pinned: { identity: string; symbol: string } | undefined,
+): unknown {
+  if (pinned === undefined || !(failure instanceof PieceMissingPatternError)) {
+    return failure;
+  }
+  return new PieceSourceChangedError(
+    `The piece runs no pattern, not the ${pinned.identity}#${pinned.symbol} ` +
+      `this call was given.`,
+  );
+}
+
+/**
  * Translate the transition layer's stale-source failure into the refusal a
  * pinned caller can act on, and leave every other error alone.
  *
@@ -4307,7 +4338,7 @@ export async function loadPiecePattern(
   );
   if (denied !== undefined) throw denied;
   const ref = piecePatternPointer(runtime, piece);
-  if (!ref) throw new Error("piece missing pattern identity");
+  if (!ref) throw new PieceMissingPatternError();
   const pattern = await runtime.patternManager.loadPatternByIdentity(
     ref.identity,
     ref.symbol,
@@ -5627,16 +5658,19 @@ export class PieceController<T = unknown> {
    * refused rather than judged on another pattern.
    *
    * @throws PieceSourceChangedError when the pattern the review would read is
-   * not `options.expectedPattern`.
+   * not `options.expectedPattern`, a piece running no pattern included.
    */
   async checkPattern(
     program: RuntimeProgram,
     options: { expectedPattern?: { identity: string; symbol: string } } = {},
   ): Promise<PatternCompatibilityReport> {
     await this.#loadResult();
-    const previous = await this
-      .#loadCurrentPatternOrPointer({ repairCache: false });
     const pinned = options.expectedPattern;
+    const previous = await this
+      .#loadCurrentPatternOrPointer({ repairCache: false })
+      .catch((failure) => {
+        throw noPatternPinRefusal(failure, pinned);
+      });
     if (
       pinned !== undefined &&
       (previous.ref.identity !== pinned.identity ||
@@ -5793,6 +5827,8 @@ export class PieceController<T = unknown> {
         // should rest on or answer for.
         const previous = await this.#loadCurrentPatternOrPointer({
           repairCache: options?.served === undefined,
+        }).catch((failure) => {
+          throw noPatternPinRefusal(failure, options?.expectedPattern);
         });
         const previousPattern = previous.pattern;
         const previousRef = previous.ref;

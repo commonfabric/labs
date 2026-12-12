@@ -948,6 +948,23 @@ describe("piece-controller", () => {
       expect(new PieceController(pieces, piece.getCell()).id).toBe(piece.id);
     });
 
+    it("refuses a pinned check and a pinned update of a cell running no pattern as moved, and an unpinned one as missing its identity", async () => {
+      // A pin names a pattern the piece must be on, and a document running
+      // none is definitely not on it: the caller hears the pin refusal, not
+      // an operational failure.
+      const plain = await documentHolding("plain", { n: 0 });
+      const piece = new PieceController(pieces, plain);
+      const expectedPattern = { identity: "A".repeat(43), symbol: "default" };
+
+      await expect(piece.checkPattern(counterProgram(), { expectedPattern }))
+        .rejects.toThrow(PieceSourceChangedError);
+      await expect(piece.setPattern(counterProgram(), { expectedPattern }))
+        .rejects.toThrow(PieceSourceChangedError);
+      await expect(piece.checkPattern(counterProgram())).rejects.toThrow(
+        "piece missing pattern identity",
+      );
+    });
+
     it("refuses to read the source program of a cell running no pattern", async () => {
       const plain = await documentHolding("plain", { n: 0 });
       await expect(
